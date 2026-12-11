@@ -27,7 +27,7 @@ Evaluates every request before Layer 1 executes it.
   - `observe.pixels` (screenshots, video frames)
   - `act.background` (AX actions, window-targeted events, CDP)
   - `act.foreground` (window focus/raise, real pointer control, global shortcuts)
-  - `act.sensitive` (password/secure fields, payment sheets, system settings, destructive/external actions)
+  - `act.sensitive` (password/secure fields, payment and authentication sheets, and any act marked sensitive)
 - **Built-in risk profiles**:
   - `readonly`: observe only (`hidden` apps still excluded).
   - `supervised`: background actions allowed; foreground and sensitive actions require approval via `ApprovalHandler`.
