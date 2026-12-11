@@ -54,6 +54,10 @@ export interface PolicyRequest {
   actionClass: ActionClass
   /** The target app. Leave out only when there is no single target (window list, display shot). */
   bundle?: string
+  /** True for macOS's own chrome (Window Server Menubar, Dock, Control Center): allowed without a bundle id when systemChrome is on. */
+  systemChrome?: boolean
+  /** True when the helper will run the live foreground handoff prompt if the person is active. */
+  foregroundHandoff?: boolean
   /** Whether the user is working right now. Unknown counts as active where a profile is idle-only. */
   userActive?: boolean
   /** Shown to the person approving, such as `click "Send" in Mail`. */

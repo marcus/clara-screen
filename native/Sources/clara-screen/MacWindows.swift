@@ -216,11 +216,14 @@ enum Windows {
       else if r.frame.width < 40 || r.frame.height < 40 { continue }
       let b = bundle(r.pid)
       if hiddenApps.contains(b) { continue }
-      let app = NSRunningApplication(processIdentifier: r.pid)
-      if !r.onscreen, app?.activationPolicy != .regular { continue }
-      let minimized = !r.onscreen && AX.isMinimized(pid: r.pid, window: r.id)
-      if !r.onscreen && !minimized && r.title.isEmpty { continue }   // offscreen helper windows, other Spaces' unnamed panels
-      if isZombie(r, minimized: minimized) { continue }
+      var minimized = false
+      if !chrome {
+        let app = NSRunningApplication(processIdentifier: r.pid)
+        if !r.onscreen, app?.activationPolicy != .regular { continue }
+        minimized = !r.onscreen && AX.isMinimized(pid: r.pid, window: r.id)
+        if !r.onscreen && !minimized && r.title.isEmpty { continue }   // offscreen helper windows, other Spaces' unnamed panels
+        if isZombie(r, minimized: minimized) { continue }
+      }
       var j: JSON = ["window": Int(r.id), "pid": Int(r.pid), "bundle": b, "app": r.app, "title": r.title, "frame": rectJSON(r.frame),
                      "display": Int(displays.display(for: r.frame)?.id ?? 0), "front": r.id == frontWindow,
                      "minimized": minimized, "onscreen": r.onscreen]

@@ -95,16 +95,17 @@ export class PolicyEngine {
 
     const act = isActClass(actionClass)
     const rule = this.rule(bundle)
-    const app = rule.label ?? bundle ?? 'an app without a bundle id'
+    const allowedChrome = !bundle && request.systemChrome === true && this.systemChrome
+    const app = rule.label ?? bundle ?? (allowedChrome ? 'system chrome' : 'an app without a bundle id')
     const ruleName = bundle ? `${rule.source === 'default' ? 'default' : 'bundle'}:${rule.bundle}:${rule.access}` : 'bundle:unidentified:look'
     if (bundle && rule.access === 'hidden') return decide('deny', ruleName, `${app} is hidden from agents`, 'hidden_app')
-    if (act && rule.access === 'look') return decide('deny', ruleName, bundle ? `${app} is look-only` : 'an app without a bundle id is look-only', 'look_only')
+    if (act && !allowedChrome && rule.access === 'look') return decide('deny', ruleName, bundle ? `${app} is look-only` : 'an app without a bundle id is look-only', 'look_only')
 
     const effect = profile.effects[actionClass]
     const profileRule = `profile:${profile.name}:${actionClass}`
     const bound = source === 'default' ? 'the default profile' : `the profile bound to this ${source === 'caller' ? 'caller' : 'trust tier'}`
     if (effect === 'deny') return decide('deny', profileRule, `${bound} (${profile.name}) denies ${actionClass}`, 'policy_denied')
-    if (actionClass === 'act.foreground' && profile.idleOnlyForeground && request.userActive !== false) {
+    if (actionClass === 'act.foreground' && profile.idleOnlyForeground && !request.foregroundHandoff && request.userActive !== false) {
       return decide('deny', `profile:${profile.name}:idleOnlyForeground`, request.userActive ? 'the user is active; the foreground is only available while they are idle' : 'user activity is unknown; the foreground is only available while they are idle', 'user_active', true)
     }
     if (effect === 'prompt') return decide('prompt', profileRule, `${bound} (${profile.name}) needs approval for ${actionClass}`)

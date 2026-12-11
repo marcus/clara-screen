@@ -187,7 +187,10 @@ export class DesktopSession {
 
   /** Policy says yes, or this throws the refusal. */
   private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string): Promise<void> {
-    if (actionClass === 'act.foreground' && this.userActive() === undefined && this.watchingSince !== undefined && !this.options.userActive) {
+    // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
+    // non-activating pill if Marcus is active) rather than pre-blocking or sleeping idleMs before asking.
+    const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
+    if (actionClass === 'act.foreground' && !foregroundHandoff && this.userActive() === undefined && this.watchingSince !== undefined && !this.options.userActive) {
       // Just connected: watch for input for the idle window instead of guessing either way.
       await new Promise(r => setTimeout(r, Math.max(0, this.idleMs - (this.now() - this.watchingSince!))))
     }
@@ -195,6 +198,8 @@ export class DesktopSession {
     const decision = await this.policy.authorize({
       caller, actionClass,
       ...(info?.bundle ? { bundle: info.bundle } : {}),
+      ...(info?.systemChrome ? { systemChrome: true } : {}),
+      ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
       ...(targetDescription ? { targetDescription } : {}),
     })
@@ -529,7 +534,7 @@ export class DesktopSession {
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
-      const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, userActive: false }))
+      const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }))
       if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
       routed = this.withPoints(intent, info)
       lease = await this.lease(caller, intent.window)

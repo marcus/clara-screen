@@ -375,3 +375,20 @@ test('system chrome is a preference that is on by default, under every profile, 
   assert.equal(parsePolicyConfig(saved).config.systemChrome, false)
   assert.equal(new PolicyEngine(parsePolicyConfig(saved).config).systemChrome, false)
 })
+
+test('bundle-less system chrome (such as Window Server Menubar) can be driven when systemChrome is on', () => {
+  const on = withProfile('unattended')
+  assert.equal(on.evaluate({ caller: agent, actionClass: 'act.foreground', systemChrome: true }).effect, 'allow')
+  assert.equal(on.evaluate({ caller: agent, actionClass: 'act.foreground' }).code, 'look_only')
+  const off = withProfile('unattended', { systemChrome: false })
+  assert.equal(off.evaluate({ caller: agent, actionClass: 'act.foreground', systemChrome: true }).code, 'look_only')
+  assert.equal(withProfile('readonly').evaluate({ caller: agent, actionClass: 'act.foreground', systemChrome: true }).code, 'policy_denied')
+})
+
+test('concurrent defers idleOnlyForeground to the helper handoff prompt when foregroundHandoff is set', () => {
+  const concurrent = withProfile('concurrent')
+  assert.equal(concurrent.evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).effect, 'allow')
+  assert.equal(concurrent.evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true }).code, 'user_active')
+  assert.equal(withProfile('readonly').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).code, 'policy_denied')
+  assert.equal(withProfile('supervised').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).effect, 'prompt')
+})
