@@ -12,11 +12,16 @@
  * surface. Every frame it gets must be exactly that size, and it takes a session only for a size it has been warmed
  * for. So the surface is told to cut its frames to the rect, and this file alone converts pointer positions between
  * the rect (what the model sees and answers in) and the whole surface (what a VlaSurface speaks).
+ *
+ * Playback follows the server's own client (its StepPlayer). The server acknowledges every observation at once and
+ * answers a request with a chunk of rows some frames later. Each chunk is a step on the frame clock: it starts where
+ * the one before it ends and is played to its last row, and the next request goes out only when the step it would
+ * replace is nearly spent. Asking more often throws rows away and keeps the model busy for nothing.
  */
 import { decode, encode } from '@msgpack/msgpack'
 import { ScreenRefusal } from '../types.ts'
 import { clamp } from './types.ts'
-import type { BackendHealth, CapabilityBackend, MouseButton, SurfaceTarget, VlaSurface } from './types.ts'
+import type { ActEffect, ActResult, BackendHealth, CapabilityBackend, MouseButton, SurfaceTarget, VlaSurface } from './types.ts'
 
 export const VLA_PROTOCOL_VERSION = 106
 export const VLA_PACKAGE_VERSION = '0.1.0'
@@ -151,6 +156,75 @@ export function decodeVla(data: Uint8Array | ArrayBuffer): VlaMessage {
   return validateVla(raw)
 }
 
+// Steps
+
+/** A chunk of rows on the frame clock: `source.rows[i]` plays at frame `start + i`, and `end` is the first frame after it. */
+export interface VlaStep { start: number; end: number; source: VlaActions }
+
+/** Whether a chunk presses the left or the right button twice (a double click), counted as rising edges. */
+export function pressesTwice(rows: readonly VlaRow[], buttonAt: number): boolean {
+  for (const column of [2, 3] as const) {
+    let before = false, presses = 0
+    for (const row of rows) {
+      const now = row[column] >= buttonAt
+      if (now && !before) presses += 1
+      before = now
+    }
+    if (presses >= 2) return true
+  }
+  return false
+}
+
+/**
+ * Which row plays at which frame, and at which frame the next chunk is asked for. Frames are counted by the caller:
+ * one per observation sent.
+ */
+export class VlaStepPlayer {
+  private steps: VlaStep[] = []
+  private lastRequestFrame: number | undefined
+  private requestAfter = 0
+  private awaiting = false
+  private requestStride: number
+  private buttonAt: number
+
+  constructor(requestStride: number, buttonAt: number) { this.requestStride = Math.max(1, requestStride); this.buttonAt = buttonAt }
+
+  /** A request is out and its chunk has not come yet. */
+  get awaitingStep(): boolean { return this.awaiting }
+  /** The steps still to play, oldest first. */
+  get pending(): readonly VlaStep[] { return this.steps }
+
+  /** Takes a chunk that arrived before frame `frame` was played. It queues behind whatever is still playing. */
+  accept(frame: number, source: VlaActions): VlaStep {
+    const live = this.steps.filter(s => s.end > frame)
+    const start = Math.max(frame, ...live.map(s => s.end))
+    const step = { start, end: start + source.rows.length, source }
+    this.steps = [...live, step]
+    this.awaiting = false
+    // A double click is played whole: a chunk asked for in the middle of it could cut the second press.
+    this.requestAfter = pressesTwice(source.rows, this.buttonAt)
+      ? step.end
+      // The answer takes about as many frames as this one did, so ask that long before the step runs out.
+      : step.start + Math.max(1, source.rows.length - (source.first_frame_id - source.read_frame_id))
+    return step
+  }
+
+  /** Whether the observation for this frame should ask for a chunk. */
+  requestDue(frame: number): boolean {
+    if (this.lastRequestFrame === undefined) return true
+    return !this.awaiting && frame >= this.requestAfter && frame - this.lastRequestFrame >= this.requestStride
+  }
+
+  /** The observation for this frame asked for a chunk. */
+  requested(frame: number): void { this.lastRequestFrame = frame; this.awaiting = true }
+
+  /** The row to play at this frame, if a step covers it. */
+  row(frame: number): VlaRow | undefined {
+    const step = this.steps.find(s => s.start <= frame && frame < s.end)
+    return step?.source.rows[frame - step.start]
+  }
+}
+
 // Transport
 
 export interface VlaTransport {
@@ -266,7 +340,20 @@ export interface VlaRunResult {
   end: { x: number; y: number }
   endpoint: string
   model?: string
+  /** Whether this instruction paid for a warmup frame first. In a sequence only the first one can. */
+  warmed?: boolean
+  /** How long that warmup took. Not part of `elapsedMs`. Present when `warmed`. */
+  warmupMs?: number
+  /** What the surface's last act of this instruction did, when the surface reports it (a helper window does). */
+  effect?: ActEffect
+  /** Whether any act of this instruction took the foreground. */
+  tookFocus?: boolean
+  /** Whether the window in front before that act is in front again. */
+  focusRestored?: boolean
 }
+
+/** One connection, past the handshake. */
+interface VlaLink { endpoint: Endpoint; transport: VlaTransport; config: VlaServerConfig; capture: VlaRect; queuedMs: number; warmed: boolean; warmupMs?: number }
 
 export interface VlaEndpointStatus {
   url: string
@@ -467,7 +554,8 @@ export class VlaBackend implements CapabilityBackend {
     return this.connected(surface, options, async link => {
       const results: VlaRunResult[] = []
       for (const instruction of instructions) {
-        const result = await this.play(link.endpoint, link.transport, link.config, surface, link.capture, instruction, options, link.queuedMs)
+        // The warmup was paid once, before the first instruction.
+        const result = await this.play(results.length ? { ...link, warmed: false, warmupMs: undefined } : link, surface, instruction, options)
         results.push(result)
         if (!result.ok) break
       }
@@ -487,7 +575,7 @@ export class VlaBackend implements CapabilityBackend {
    * One connection to an endpoint, taken through the handshake: config, the view, the captured rect set on the
    * surface, and a warmup when this frame size needs one. `body` then has the endpoint to itself.
    */
-  private async connected<T>(surface: VlaSurface, options: VlaRunOptions, body: (link: { endpoint: Endpoint; transport: VlaTransport; config: VlaServerConfig; capture: VlaRect; queuedMs: number; warmed: boolean }) => Promise<T>): Promise<T> {
+  private async connected<T>(surface: VlaSurface, options: VlaRunOptions, body: (link: VlaLink) => Promise<T>): Promise<T> {
     const queuedAt = this.now()
     let busyTries = 0
     for (;;) {
@@ -514,14 +602,17 @@ export class VlaBackend implements CapabilityBackend {
         // After the rect is set, so the warmup frame is the size every later frame will be.
         const size = `${capture.w}x${capture.h}`
         const warm = options.warmup === true || (options.warmup !== false && !e.warmed.has(size))
+        let warmupMs: number | undefined
         if (warm) {
+          const warmAt = this.now()
           const frame = await onSurface(() => surface.captureJpeg())
           transport.send(encodeVla({ type: 'warmup', frame }))
           for (let m = await this.next(transport, 60_000); m.type !== 'warmup_done'; m = await this.next(transport, 60_000)) { /* drain */ }
           e.warmed.add(size)
+          warmupMs = this.now() - warmAt
         }
         started = true
-        return await body({ endpoint: e, transport, config, capture, queuedMs, warmed: warm })
+        return await body({ endpoint: e, transport, config, capture, queuedMs, warmed: warm, ...(warmupMs !== undefined ? { warmupMs } : {}) })
       } catch (error) {
         // The window or page failed, not the server: the endpoint stays in service for the next caller.
         if (error instanceof SurfaceFailure) {
@@ -556,74 +647,116 @@ export class VlaBackend implements CapabilityBackend {
     }
   }
 
-  private async play(e: Endpoint, transport: VlaTransport, config: VlaServerConfig, surface: VlaSurface, capture: VlaRect, instruction: string, options: VlaRunOptions, queuedMs: number): Promise<VlaRunResult> {
+  private async play(link: VlaLink, surface: VlaSurface, instruction: string, options: VlaRunOptions): Promise<VlaRunResult> {
+    const { endpoint: e, transport, config, capture } = link
     const endRule = options.endRule ?? 'release'
     const timeoutMs = options.timeoutMs ?? 8_000
     const recvMs = this.options.recvTimeoutMs ?? 20_000
     const sid = `cs-${process.pid}-${++this.sessions}`
     const stepMs = 1000 / config.control_hz
-    const requestStride = config.image_schedule.request_stride
     const buttonAt = config.play.button_threshold || 0.5
     const scrollAt = config.play.scroll_threshold || 0.5
+    const scrollGain = config.play.scroll_gain || 1
+    const deadzone = config.play.cursor_deadzone || 0
+    const player = new VlaStepPlayer(config.image_schedule.request_stride, buttonAt)
     transport.send(encodeVla({ type: 'session_begin', session_id: sid }))
     while ((await this.next(transport, recvMs)).type !== 'session_ready') { /* drain */ }
     transport.send(encodeVla({ type: 'instruction', session_id: sid, text: instruction, frame_id: 0 }))
 
-    let pending: VlaRow[] = []
     let scrollAcc = 0, unreportedScroll = 0, frames = 0, calls = 0, inferenceMs = 0
     let outcome = 'timeout'
+    let status: VlaStepStatus | undefined
+    /** Where the pointer is held, as the model's fractions of the captured rect. */
+    let held: [number, number] | undefined
+    // What the surface says its acts did. Only acts of this instruction count, not ones left from the one before.
+    let seenAct: ActResult | undefined = surface.lastAct, act: ActResult | undefined, tookFocus: boolean | undefined
+    const noteAct = () => {
+      const last = surface.lastAct
+      if (!last || last === seenAct) return
+      seenAct = act = last
+      if (last.tookFocus !== undefined) tookFocus = tookFocus || last.tookFocus
+    }
+    /** A chunk is placed at the frame about to be played, whenever it lands. Anything else is passed over. */
+    const ingest = (m: VlaMessage) => {
+      if (m.type !== 'actions' || m.session_id !== sid) return
+      calls += 1; inferenceMs += m.inference_ms
+      player.accept(frames, m)
+      if (m.step_status === 'complete' || m.step_status === 'impossible') status = m.step_status
+    }
+    // The model giving up ends either rule; saying it is done only ends the one that waits for that.
+    const ended = () => status === 'impossible' || (status !== undefined && endRule === 'status')
     const t0 = this.now()
     try {
       while (this.now() - t0 < timeoutMs) {
         const stepStart = this.now()
-        const row = pending.shift()
+        const row = player.row(frames)
         if (row) {
           const scroll = Math.abs(row[4]) >= scrollAt ? row[4] : 0
-          scrollAcc += scroll
+          scrollAcc += scroll * scrollGain
           const ticks = Math.trunc(scrollAcc)
           scrollAcc -= ticks
           if (Math.abs(scroll) > Math.abs(unreportedScroll)) unreportedScroll = scroll
+          const left = row[2] >= buttonAt, right = row[3] >= buttonAt
+          // A button comes up where the pointer was last sent, so a release row that wanders does not move the click.
+          const releasing = (surface.mouse.left && !left) || (surface.mouse.right && !right)
+          if (!held || !releasing) {
+            const dx = held ? row[0] - held[0] : 0, dy = held ? row[1] - held[1] : 0
+            if (!held || deadzone === 0 || dx * dx + dy * dy >= deadzone * deadzone) held = [row[0], row[1]]
+          }
           // Rows are fractions of the frame the model saw; the surface takes whole-surface pixels.
-          const x = capture.x + row[0] * capture.w, y = capture.y + row[1] * capture.h
-          const released: ReadonlySet<MouseButton> = await onSurface(() => surface.applyMouse(x, y, row[2] > buttonAt, row[3] > buttonAt, ticks))
+          const x = capture.x + held[0] * capture.w, y = capture.y + held[1] * capture.h
+          const released: ReadonlySet<MouseButton> = await onSurface(() => surface.applyMouse(x, y, left, right, ticks))
+          noteAct()
           if (endRule === 'release' && released.size) { outcome = `released:${[...released].sort()[0]}`; break }
         }
         const jpeg = await onSurface(() => surface.captureJpeg())
         const mouse = surface.mouse
+        const request = player.requestDue(frames)
         transport.send(encodeVla({
           type: 'obs', session_id: sid, frame: jpeg,
           // The pointer as the model sees it: a fraction of the captured rect, held at its edge when it is outside.
           state: [clamp((mouse.x - capture.x) / capture.w, 0, 1), clamp((mouse.y - capture.y) / capture.h, 0, 1), mouse.left ? 1 : 0, mouse.right ? 1 : 0, unreportedScroll],
-          frame_id: frames, t: frames / config.control_hz, request: frames % requestStride === 0,
+          frame_id: frames, t: frames / config.control_hz, request,
         }))
+        if (request) player.requested(frames)
         unreportedScroll = 0
         frames += 1
-        let status: VlaStepStatus | undefined
-        for (;;) {
-          const m = await this.next(transport, recvMs)
-          if (m.type === 'actions') {
-            calls += 1; inferenceMs += m.inference_ms
-            pending = [...m.rows]
-            if (m.step_status === 'complete' || m.step_status === 'impossible') status = m.step_status
-          } else if (m.type === 'obs_ack') break
+        // The acknowledgement comes at once and paces the loop. A chunk that lands ahead of it is taken in on the way.
+        for (let m = await this.next(transport, recvMs); m.type !== 'obs_ack'; m = await this.next(transport, recvMs)) ingest(m)
+        if (ended()) break
+        // The chunk itself comes when inference is done, usually inside this frame's rest or the next one's. While one
+        // is owed the rest is spent listening for it; with none owed nothing is read, so nothing can be waited on.
+        let rest = stepMs - (this.now() - stepStart)
+        while (rest > 0 && player.awaitingStep) {
+          let data: Uint8Array
+          // Nothing came in the time left. A connection that closed says so at the next frame.
+          try { data = await transport.recv(rest) } catch { rest = 0; break }
+          ingest(decodeVla(data))
+          rest = stepMs - (this.now() - stepStart)
         }
-        // The model giving up ends either rule; saying it is done only ends the one that waits for that.
-        if (status === 'impossible' || (status && endRule === 'status')) { outcome = `status:${status}`; break }
-        const rest = stepMs - (this.now() - stepStart)
+        if (ended()) break
         if (rest > 0) await this.sleep(rest)
       }
+      if (ended()) outcome = `status:${status}`
     } finally {
       // Never leave a button held on the surface, whatever ended the loop.
       if (surface.mouse.left || surface.mouse.right) await surface.applyMouse(surface.mouse.x, surface.mouse.y, false, false, 0).catch(() => {})
+      noteAct()
     }
+    // Nothing is being read here, so the reply to this cannot be taken by a reader left over from the loop.
     transport.send(encodeVla({ type: 'session_end', session_id: sid }))
     while ((await this.next(transport, recvMs)).type !== 'session_ended') { /* drain */ }
+    const done: ActResult | undefined = act
     return {
       ok: outcome.startsWith('released') || outcome === 'status:complete',
-      instruction, outcome, elapsedMs: this.now() - t0, queuedMs, frames, calls,
+      instruction, outcome, elapsedMs: this.now() - t0, queuedMs: link.queuedMs, frames, calls,
       ...(calls ? { inferenceMsAvg: Math.round(inferenceMs / calls * 10) / 10 } : {}),
       end: { x: Math.round(surface.mouse.x * 10) / 10, y: Math.round(surface.mouse.y * 10) / 10 },
       endpoint: e.url, ...(e.model ? { model: e.model } : {}),
+      warmed: link.warmed, ...(link.warmupMs !== undefined ? { warmupMs: link.warmupMs } : {}),
+      ...(done?.effect ? { effect: done.effect } : {}),
+      ...(tookFocus !== undefined ? { tookFocus } : {}),
+      ...(done?.focusRestored !== undefined ? { focusRestored: done.focusRestored } : {}),
     }
   }
 }

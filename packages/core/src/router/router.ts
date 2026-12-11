@@ -250,8 +250,12 @@ export class IntentRouter {
 
   private vlaOutcome(run: { results: VlaRunResult[]; done: boolean }): Outcome {
     const last = run.results.at(-1)
+    // What the surface said the model's last act did, where it can tell (a helper window).
+    const told = { ...(last?.effect ? { effect: last.effect } : {}), ...(last?.tookFocus !== undefined ? { tookFocus: last.tookFocus } : {}) }
+    // Delivered, and the app took no notice (some ignore background events): not a success, so the next route gets its turn.
+    if (run.done && last?.effect === 'no_effect') return fail('no_effect', `the pointer model finished "${last.instruction}" and it changed nothing`, { detail: { vla: run.results, ...told } })
     return run.done
-      ? ok({ vla: run.results })
+      ? ok({ vla: run.results, ...told })
       : fail(last?.outcome === 'timeout' ? 'timeout' : 'failed', `the pointer model did not finish "${last?.instruction ?? ''}" (${last?.outcome ?? 'no result'})`, { detail: { vla: run.results } })
   }
 

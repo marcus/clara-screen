@@ -426,6 +426,7 @@ export interface HelperVlaSurfaceOptions {
   lease?: string
   /** `event` posts to the window in the background; `foreground` uses the real pointer, which drags need on macOS. */
   method?: 'event' | 'foreground'
+  /** Frames per second of the window stream. 30 by default, the rate a pointer model such as Dexter-1 runs at. */
   fps?: number
   edge?: number
   quality?: number
@@ -439,7 +440,7 @@ export interface HelperVlaSurfaceOptions {
 /**
  * A window stream plus helper input as a VlaSurface. The helper has whole gestures and no bare button events, so a
  * press is held here and sent at release: as a click when the pointer stayed put, as a drag along the path it took
- * otherwise.
+ * otherwise. A drag needs the real pointer: with `method: 'event'` it is refused as `needs_foreground`.
  */
 export class HelperVlaSurface implements VlaSurface {
   private state: MouseState
@@ -447,6 +448,8 @@ export class HelperVlaSurface implements VlaSurface {
   /** Input went to the window since the last frame, so a repaint may be on its way. */
   private acted = false
   private down?: { x: number; y: number; path: { x: number; y: number }[] }
+  private last?: ActResult
+  private focusTaken = false
   private captureRect?: CaptureRect
   private info: StreamInfo
   private helper: HelperClient
@@ -458,13 +461,17 @@ export class HelperVlaSurface implements VlaSurface {
   }
 
   static async open(helper: HelperClient, options: HelperVlaSurfaceOptions): Promise<HelperVlaSurface> {
-    const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 15, edge: options.edge ?? 1280, quality: options.quality ?? 0.8 })
+    const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge: options.edge ?? 1280, quality: options.quality ?? 0.8 })
     return new HelperVlaSurface(helper, info, options)
   }
 
   get width(): number { return this.info.width }
   get height(): number { return this.info.height }
   get mouse(): Readonly<MouseState> { return this.state }
+  /** The helper's reply to the most recent click, drag or scroll. */
+  get lastAct(): ActResult | undefined { return this.last }
+  /** Whether any input sent through this surface took the foreground. */
+  get tookFocus(): boolean { return this.focusTaken }
 
   /** The helper cuts each frame to the rect after drawing the cursor, so the pointer keeps its whole-frame place. */
   setCaptureRect(rect: CaptureRect | undefined): void { this.captureRect = rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : undefined }
@@ -496,7 +503,8 @@ export class HelperVlaSurface implements VlaSurface {
 
   private async input(request: ActRequest): Promise<void> {
     this.acted = true
-    await this.helper.act(request)
+    this.last = await this.helper.act(request)
+    if (this.last.tookFocus) this.focusTaken = true
   }
 
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
@@ -513,6 +521,8 @@ export class HelperVlaSurface implements VlaSurface {
       this.down = undefined
       const far = Math.hypot(s.x - from.x, s.y - from.y) > (this.options.dragThresholdPx ?? 6)
       if (far) {
+        // macOS drops a drag posted to a background window, so sending one would report a drag that never happened.
+        if (method === 'event') throw new ScreenRefusal('needs_foreground', 'pointer model produced a drag, which requires foreground on macOS; retry with foreground: true', { retryable: true })
         // A few points of the path the model took, so a drag around an obstacle keeps its shape.
         const step = Math.max(1, Math.ceil(from.path.length / 8))
         const path = [...from.path.filter((_, i) => i % step === step - 1).slice(0, -1), { x: s.x, y: s.y }].map(p => ({ point: this.local(p.x, p.y) }))

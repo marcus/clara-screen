@@ -7,7 +7,8 @@ import type { Duplex } from 'node:stream'
 import { test } from 'node:test'
 import { decode, encode } from '@msgpack/msgpack'
 import { VLA_PROTOCOL_VERSION, VlaBackend, connectVlaWebSocket, decodeVla, encodeVla, validateVla } from '../src/capabilities/index.ts'
-import type { CaptureRect, MouseButton, MouseState, VlaConnector, VlaMessage, VlaRect, VlaRow, VlaSurface } from '../src/capabilities/index.ts'
+import type { CaptureRect, MouseButton, MouseState, VlaActions, VlaConnector, VlaMessage, VlaObs, VlaRect, VlaRow, VlaServerConfig, VlaStepStatus, VlaSurface } from '../src/capabilities/index.ts'
+import { VlaStepPlayer, pressesTwice } from '../src/capabilities/vla-backend.ts'
 import { ScreenRefusal } from '../src/types.ts'
 
 // A stand-in for dexter-server: a real WebSocket endpoint that holds one client at a time and plays scripted rows.
@@ -134,6 +135,8 @@ class FakeSurface implements VlaSurface {
   readonly height: number
   private state: MouseState
   events: string[] = []
+  /** Where every applyMouse put the pointer, button or not. */
+  points: string[] = []
   frames = 0
   /** What the backend last asked frames to be cut to, and every value it was given. */
   rect: CaptureRect | undefined
@@ -156,6 +159,7 @@ class FakeSurface implements VlaSurface {
     if (this.failMouse) throw this.failMouse
     const released = new Set<MouseButton>()
     this.state.x = x; this.state.y = y
+    this.points.push(`${x},${y}`)
     if (left && !this.state.left) { this.state.left = true; this.events.push(`down ${x},${y}`) }
     else if (!left && this.state.left) { this.state.left = false; this.events.push(`up ${x},${y}`); released.add('left') }
     else if (this.state.left) this.events.push(`move ${x},${y}`)
@@ -656,4 +660,214 @@ test('a surface that fails mid-run does not trip the endpoint breaker', async ()
       assert.equal(other.status().endpoints[0]!.circuit, 'open')
     } finally { await dying.close() }
   } finally { await mock.close() }
+})
+
+// The step player: chunks on the frame clock
+
+interface Answer { rows: VlaRow[]; /** first_frame_id - read_frame_id. */ offset?: number; status?: VlaStepStatus }
+interface ScriptedOptions {
+  answer(obs: VlaObs, call: number): Answer
+  hz?: number
+  stride?: number
+  play?: Partial<VlaServerConfig['play']>
+  /** The chunk comes after the acknowledgement of the observation this many frames after the one that asked. */
+  lagObs?: number
+  /** The chunk comes this long after the acknowledgement, on a real timer. */
+  delayMs?: number
+}
+
+/**
+ * A pointer model in memory that answers like dexter-server: every observation is acknowledged at once, and the
+ * chunk a request asked for comes after it, on its own. The clock is the model's (`t`), and it stands still unless a
+ * test moves it, so every frame has its whole rest and nothing depends on how fast the machine is.
+ */
+function scriptedModel(options: ScriptedOptions) {
+  const model = { t: 0, obs: [] as VlaObs[], reading: 0, opened: 0, closed: 0, sent: [] as VlaMessage[], requests: () => model.obs.filter(o => o.request).map(o => o.frame_id) }
+  const connect: VlaConnector = async () => {
+    model.opened += 1
+    const inbox: Uint8Array[] = []
+    let waiter: { resolve(data: Uint8Array): void; timer: ReturnType<typeof setTimeout> } | undefined
+    let calls = 0
+    const owed: { at: number; message: VlaActions }[] = []
+    const push = (m: VlaMessage) => { const bytes = encodeVla(m); if (waiter) { const w = waiter; waiter = undefined; clearTimeout(w.timer); model.reading -= 1; w.resolve(bytes) } else inbox.push(bytes) }
+    return {
+      send(data) {
+        const m = decodeVla(data)
+        model.sent.push(m)
+        if (m.type === 'config') push({ type: 'server_config', protocol_version: 106, control_hz: options.hz ?? 1000, image_schedule: { request_stride: options.stride ?? 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1, ...options.play }, combine: { name: 'replace', numbers: {} }, allowed_features: [], model: 'scripted-pointer' })
+        else if (m.type === 'view') push({ type: 'view_set', capture: m.wanted })
+        else if (m.type === 'warmup') { model.t += 40; push({ type: 'warmup_done' }) }
+        else if (m.type === 'session_begin') { calls = 0; push({ type: 'session_ready', session_id: m.session_id }) }
+        else if (m.type === 'session_end') push({ type: 'session_ended', session_id: m.session_id })
+        else if (m.type === 'obs') {
+          model.obs.push(m)
+          push({ type: 'obs_ack', session_id: m.session_id, frame_id: m.frame_id })
+          if (m.request) {
+            const a = options.answer(m, calls++)
+            const message: VlaActions = { type: 'actions', session_id: m.session_id, rows: a.rows, first_frame_id: m.frame_id + (a.offset ?? 1), read_frame_id: m.frame_id, inference_ms: 40, ...(a.status ? { step_status: a.status } : {}) }
+            if (options.delayMs) setTimeout(() => push(message), options.delayMs)
+            else owed.push({ at: m.frame_id + (options.lagObs ?? 0), message })
+          }
+          while (owed.length && owed[0]!.at <= m.frame_id) push(owed.shift()!.message)
+        }
+      },
+      recv: ms => new Promise<Uint8Array>((resolve, reject) => {
+        const ready = inbox.shift()
+        if (ready) { resolve(ready); return }
+        model.reading += 1
+        waiter = { resolve, timer: setTimeout(() => { waiter = undefined; model.reading -= 1; reject(new Error(`no message within ${ms} ms`)) }, ms) }
+      }),
+      close() { model.closed += 1 },
+    }
+  }
+  // A reply that has to be waited for longer than this fails the run, so a loop that reads when nothing is owed shows.
+  const vla = new VlaBackend({ endpoints: ['ws://scripted/ws'], connect, recvTimeoutMs: 300, now: () => model.t, sleep: async () => {} })
+  return { model, vla }
+}
+
+const move = (x: number, y = 0.5): VlaRow => [x, y, 0, 0, 0]
+const DONE: Answer = { rows: [move(0.5)], status: 'complete' }
+
+test('pressesTwice counts presses of one button, and the player places chunks end to end', () => {
+  const down = (left: number, right = 0): VlaRow => [0.5, 0.5, left, right, 0]
+  assert.equal(pressesTwice([down(0), down(1), down(0), down(1), down(0)], 0.5), true)
+  assert.equal(pressesTwice([down(0, 1), down(0, 0), down(0, 1)], 0.5), true, 'the right button counts too')
+  assert.equal(pressesTwice([down(0), down(1), down(1), down(1), down(0)], 0.5), false, 'a held button is one press')
+  assert.equal(pressesTwice([down(1, 0), down(0, 1)], 0.5), false, 'one press of each is not a double click')
+  assert.equal(pressesTwice([down(0.5), down(0.4), down(0.5)], 0.5), true, 'at the threshold is down')
+
+  const chunk = (rows: VlaRow[], read: number, offset = 1): VlaActions => ({ type: 'actions', session_id: 's', rows, first_frame_id: read + offset, read_frame_id: read, inference_ms: 1 })
+  const player = new VlaStepPlayer(4, 0.5)
+  assert.equal(player.requestDue(0), true, 'the first observation always asks')
+  player.requested(0)
+  assert.equal(player.awaitingStep, true)
+  assert.equal(player.requestDue(4), false, 'nothing is asked for while a chunk is owed, however many frames go by')
+  const first = player.accept(1, chunk([move(0.1), move(0.2), move(0.3), move(0.4), move(0.5), move(0.6)], 0, 3))
+  assert.deepEqual([first.start, first.end, player.awaitingStep], [1, 7, false])
+  assert.deepEqual([player.row(0), player.row(1), player.row(6), player.row(7)], [undefined, move(0.1), move(0.6), undefined])
+  assert.deepEqual([3, 4, 5].map(f => player.requestDue(f)), [false, true, true], 'due three frames before the step ends, and a stride after the last request')
+  player.requested(4)
+  // A chunk that comes while the one before is still playing waits its turn; it does not replace it.
+  const second = player.accept(5, chunk([move(0.7), move(0.8)], 4))
+  assert.deepEqual([second.start, second.end], [7, 9])
+  assert.deepEqual([player.row(6), player.row(7), player.row(8)], [move(0.6), move(0.7), move(0.8)])
+  assert.deepEqual(player.pending.map(s => s.start), [1, 7])
+  // One that comes late starts at the frame it came at, and what has been played is dropped.
+  const late = player.accept(12, chunk([move(0.9)], 8))
+  assert.deepEqual([late.start, late.end, player.pending.length], [12, 13, 1])
+})
+
+test('a chunk longer than the request stride is played to its last row, with no request in the middle of it', async () => {
+  const xs = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+  const rows: VlaRow[] = [...xs.map(x => move(x)), [0.9, 0.5, 1, 0, 0], [0.9, 0.5, 0, 0, 0]]
+  const { model, vla } = scriptedModel({ answer: () => ({ rows }) })
+  const surface = new FakeSurface(1000, 600)
+  const result = await vla.run(surface, 'Click "Save"')
+  assert.deepEqual([result.ok, result.outcome, result.calls, result.frames], [true, 'released:left', 1, 11])
+  assert.deepEqual(surface.points, [...xs, 0.9, 0.9].map(x => `${x * 1000},300`), 'all eleven rows, in order: none thrown away at frames 4 and 8')
+  assert.deepEqual(surface.events, ['down 900,300', 'up 900,300'])
+  assert.deepEqual(model.requests(), [0], 'one chunk was enough, so one was asked for')
+  assert.deepEqual(model.obs.map(o => o.frame_id), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'an observation every frame all the same')
+  assert.deepEqual([model.reading, model.closed], [0, 1], 'nothing is left reading the connection')
+})
+
+test('the next request goes out as the step runs out: early by the answer\'s delay, never inside a stride, and after a double click', async () => {
+  const six = (from: number): VlaRow[] => [0, 1, 2, 3, 4, 5].map(i => move((from + i) / 100))
+  // Chunks the server says took three frames to make: asked for three frames before each one ends.
+  const delayed = scriptedModel({ answer: (_obs, call) => call === 0 ? { rows: six(1), offset: 3 } : call === 1 ? { rows: six(11), offset: 3 } : DONE })
+  const surface = new FakeSurface(1000, 600)
+  const result = await delayed.vla.run(surface, 'Scroll to the end', { endRule: 'status' })
+  assert.deepEqual([result.outcome, result.calls], ['status:complete', 3])
+  assert.deepEqual(delayed.model.requests(), [0, 4, 10], 'the first step is frames 1 to 6, the second 7 to 12')
+  assert.deepEqual(surface.points.map(p => Number(p.split(',')[0])), [10, 20, 30, 40, 50, 60, 110, 120, 130, 140], 'the second chunk came at frame 5 and waited for the first to finish')
+
+  // Short chunks cannot make it ask more often than the stride.
+  const short = scriptedModel({ answer: (_obs, call) => call < 2 ? { rows: [move(0.1 + call / 10), move(0.15 + call / 10)] } : DONE })
+  const brief = new FakeSurface(1000, 600)
+  await short.vla.run(brief, 'Scroll to the end', { endRule: 'status' })
+  assert.deepEqual(short.model.requests(), [0, 4, 8])
+  assert.deepEqual(brief.points, ['100,300', '150,300', '200,300', '250,300'], 'with no row to play the pointer stays where it is')
+
+  // Seven rows with one press: asked for at the last row. With two presses: only once the whole step has played.
+  const press = (left: number): VlaRow => [0.5, 0.5, left, 0, 0]
+  const once = scriptedModel({ answer: (_obs, call) => call === 0 ? { rows: [press(0), press(1), press(1), press(1), press(0), press(0), press(0)] } : DONE })
+  await once.vla.run(new FakeSurface(), 'Press and hold', { endRule: 'status' })
+  assert.deepEqual(once.model.requests(), [0, 7])
+  const twice = scriptedModel({ answer: (_obs, call) => call === 0 ? { rows: [press(0), press(1), press(0), press(1), press(0), press(0), press(0)] } : DONE })
+  const clicked = new FakeSurface()
+  await twice.vla.run(clicked, 'Double click the file', { endRule: 'status' })
+  assert.deepEqual(twice.model.requests(), [0, 8])
+  assert.deepEqual(clicked.events, ['down 400,300', 'up 400,300', 'down 400,300', 'up 400,300'])
+})
+
+test('a chunk that comes after its acknowledgement is taken in when it lands, and the loop never waits when none is owed', async () => {
+  // Inference takes two frames: the acknowledgements come at once, the chunk after the third.
+  const slow = scriptedModel({ lagObs: 2, answer: () => CLICK('') })
+  const surface = new FakeSurface()
+  const result = await slow.vla.run(surface, 'Click "Save"')
+  assert.deepEqual([result.outcome, result.calls, result.frames], ['released:left', 1, 5])
+  assert.deepEqual(surface.events, ['down 200,300', 'up 200,300'])
+  assert.deepEqual(slow.model.requests(), [0], 'frames 1 and 2 were sent without asking again while the chunk was owed')
+  assert.deepEqual(surface.points.length, 3, 'played at frames 3, 4 and 5: the frame after it came, not the one after the next observation')
+  assert.deepEqual(slow.model.sent.slice(-2).map(m => m.type), ['obs', 'session_end'])
+  assert.deepEqual([slow.model.reading, slow.model.closed], [0, 1])
+
+  // On a real timer, inside the frame's rest (5 ms of 20): it starts at the very next frame.
+  const timed = scriptedModel({ hz: 50, delayMs: 5, answer: () => CLICK('') })
+  const quick = await timed.vla.run(new FakeSurface(), 'Click "Save"')
+  assert.deepEqual([quick.outcome, quick.frames, timed.model.requests()], ['released:left', 3, [0]])
+  assert.deepEqual([timed.model.reading, timed.model.closed], [0, 1])
+
+  // A second instruction on the same connection starts clean: its session_ended is not eaten by a leftover read.
+  const both = scriptedModel({ lagObs: 1, answer: () => CLICK('') })
+  const pair = await both.vla.runSequence(new FakeSurface(), ['Click "File"', 'Click "Print"'])
+  assert.deepEqual(pair.map(r => [r.outcome, r.calls]), [['released:left', 1], ['released:left', 1]])
+  assert.deepEqual([both.model.opened, both.model.reading], [1, 0])
+})
+
+test('the server\'s play settings are honoured: the deadzone holds the pointer, the gain scales scrolling, and a release lands where the press was', async () => {
+  // Moves under a twentieth of the frame are not made. The release row drifts a long way and is not followed either.
+  const steady = scriptedModel({ play: { cursor_deadzone: 0.05 }, answer: () => ({ rows: [move(0.5), move(0.52), move(0.6), [0.61, 0.5, 1, 0, 0], [0.7, 0.5, 0, 0, 0]] }) })
+  const surface = new FakeSurface(1000, 600)
+  const result = await steady.vla.run(surface, 'Click "Save"')
+  assert.deepEqual(surface.points, ['500,300', '500,300', '600,300', '600,300', '600,300'])
+  assert.deepEqual(surface.events, ['down 600,300', 'up 600,300'])
+  assert.deepEqual(result.end, { x: 600, y: 300 })
+  assert.deepEqual(steady.model.obs.at(-1)!.state.slice(0, 3), [0.6, 0.5, 1], 'the model is told where the pointer really is')
+
+  // With no deadzone every move is made, and the button still comes up at the last point before the release row.
+  const jitter = scriptedModel({ answer: () => ({ rows: [move(0.25), [0.26, 0.5, 1, 0, 0], [0.3, 0.55, 0, 0, 0]] }) })
+  const plain = new FakeSurface(1000, 600)
+  await jitter.vla.run(plain, 'Click "Save"')
+  assert.deepEqual(plain.events, ['down 260,300', 'up 260,300'])
+  // A drag is not shortened by it: the last held row is where it ends.
+  const drag = scriptedModel({ answer: () => DRAG('') })
+  const dragged = new FakeSurface()
+  await drag.vla.run(dragged, 'Drag the card')
+  assert.deepEqual(dragged.events, ['down 80,60', 'move 320,240', 'move 640,480', 'up 640,480'])
+
+  // Two rows of one notch each at a gain of 2.5 are five ticks, the half carried over; a row under the threshold is none.
+  const scroll = (s: number): VlaRow => [0.5, 0.5, 0, 0, s]
+  const geared = scriptedModel({ play: { scroll_gain: 2.5 }, answer: (_obs, call) => call === 0 ? { rows: [scroll(1), scroll(1), scroll(0.2)] } : DONE })
+  const wheel = new FakeSurface()
+  await geared.vla.run(wheel, 'Scroll down', { endRule: 'status' })
+  assert.deepEqual(wheel.events, ['scroll 2', 'scroll 3'])
+  assert.deepEqual(geared.model.obs.slice(1, 4).map(o => o.state[4]), [1, 1, 0], 'the model is told what it scrolled, not what the gain made of it')
+  const ungeared = scriptedModel({ answer: (_obs, call) => call === 0 ? { rows: [scroll(-1), scroll(-1)] } : DONE })
+  const even = new FakeSurface()
+  await ungeared.vla.run(even, 'Scroll up', { endRule: 'status' })
+  assert.deepEqual(even.events, ['scroll -1', 'scroll -1'])
+})
+
+test('a result says whether its instruction paid for a warmup, and how long that took', async () => {
+  const { vla } = scriptedModel({ answer: () => CLICK('') })
+  const cold = await vla.run(new FakeSurface(), 'Click "Save"')
+  assert.deepEqual([cold.warmed, cold.warmupMs, cold.elapsedMs], [true, 40, 0], 'the warmup is counted apart from the instruction')
+  const warm = await vla.run(new FakeSurface(), 'Click "Save"')
+  assert.deepEqual([warm.warmed, 'warmupMs' in warm], [false, false])
+  // In a sequence the connection is warmed once, before the first instruction.
+  const sequence = await vla.runSequence(new FakeSurface(640, 480), ['Click "File"', 'Click "Print"'])
+  assert.deepEqual(sequence.map(r => [r.warmed, r.warmupMs]), [[true, 40], [false, undefined]])
+  // A surface that reports nothing about its acts adds nothing.
+  assert.deepEqual(['effect' in cold, 'tookFocus' in cold, 'focusRestored' in cold], [false, false, false])
 })
