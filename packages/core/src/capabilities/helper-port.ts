@@ -275,6 +275,15 @@ export interface LeaseSetOptions {
   reason?: string
 }
 export interface StreamStartOptions { window: number; fps?: number; edge?: number; quality?: number; idleMs?: number }
+export interface PointerStepOptions {
+  window: number; lease: string
+  /** Window points from the window's top left. */
+  x: number; y: number
+  left: boolean; right: boolean
+  /** Scroll in lines, positive down. */
+  scrollDy?: number
+}
+export interface PointerStepReply { tookFocus?: boolean; effect?: ActEffect; raw: HelperReply }
 export interface StreamInfo { stream: string; window: number; frame: Frame; width: number; height: number; fps: number }
 export interface StreamFrameOptions {
   afterSeq?: number
@@ -334,8 +343,8 @@ export class HelperClient {
     return await this.port.request('hello', { version: HELPER_PROTOCOL_VERSION }, 5_000) as HelperHello
   }
 
-  async windows(): Promise<(WindowInfo & { heldBy?: string })[]> {
-    const reply = await this.request('windows')
+  async windows(options: { app?: string } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
+    const reply = await this.request('windows', defined({ app: options.app }))
     return (Array.isArray(reply.windows) ? reply.windows : []).map(windowFromHelper)
   }
 
@@ -417,6 +426,23 @@ export class HelperClient {
     const reply = await this.request('stream_frame', defined({ stream, after_seq: options.afterSeq, timeout_ms: timeoutMs, cursor: options.cursor, crop: options.crop }), timeoutMs + 5_000)
     return { stream, seq: Number(reply.seq ?? 0), tsMs: Number(reply.ts_ms ?? 0), width: Number(reply.width), height: Number(reply.height), jpeg: Buffer.from(String(reply.jpeg_base64 ?? ''), 'base64') }
   }
+  /**
+   * One step of a live pointer on the real desktop: moves to the point (window points), brings the buttons to the
+   * wanted state and scrolls, and returns at once. Only for a helper whose hello says `capabilities.pointer_step`.
+   */
+  async pointerStep(options: PointerStepOptions): Promise<PointerStepReply> {
+    const reply = await this.request('pointer_step', defined({
+      window: options.window, lease: options.lease, x: options.x, y: options.y, left: options.left, right: options.right,
+      scroll_dy: options.scrollDy || undefined, scroll_unit: options.scrollDy ? 'line' : undefined,
+    }))
+    return {
+      ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
+      ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),
+      raw: reply,
+    }
+  }
+  /** Lifts every button a live pointer holds for this lease. Safe to send when none is held. */
+  async pointerRelease(lease: string): Promise<void> { await this.request('pointer_release', { lease }) }
   async streamStop(stream: string): Promise<void> { await this.request('stream_stop', { stream }) }
 }
 
@@ -436,6 +462,11 @@ export interface HelperVlaSurfaceOptions {
   scrollLinesPerTick?: number
   /** After input, how long a frame read waits for the window to repaint before it takes the newest frame as it is. */
   repaintWaitMs?: number
+  /**
+   * Stream every pointer step to the helper (`pointer_step`) instead of buffering a press until its release. Used with
+   * `method: foreground` and a lease. Unset: on when the helper's hello says `capabilities.pointer_step`.
+   */
+  livePointer?: boolean
 }
 
 /**
@@ -456,14 +487,16 @@ export class HelperVlaSurface implements VlaSurface {
   private helper: HelperClient
   private options: HelperVlaSurfaceOptions
 
-  private constructor(helper: HelperClient, info: StreamInfo, options: HelperVlaSurfaceOptions) {
-    this.helper = helper; this.info = info; this.options = options
+  private live: boolean
+  private constructor(helper: HelperClient, info: StreamInfo, options: HelperVlaSurfaceOptions, live = false) {
+    this.helper = helper; this.info = info; this.options = options; this.live = live
     this.state = { x: info.width / 2, y: info.height / 2, left: false, right: false }
   }
 
   static async open(helper: HelperClient, options: HelperVlaSurfaceOptions): Promise<HelperVlaSurface> {
-    const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge: options.edge ?? 1280, quality: options.quality ?? 0.8 })
-    return new HelperVlaSurface(helper, info, options)
+    const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge: options.edge ?? 1280, quality: options.quality ?? 0.5 })
+    const live = (options.livePointer ?? helper.port.state().hello?.capabilities?.pointer_step === true) && options.method === 'foreground' && Boolean(options.lease)
+    return new HelperVlaSurface(helper, info, options, live)
   }
 
   get width(): number { return this.info.width }
@@ -492,7 +525,8 @@ export class HelperVlaSurface implements VlaSurface {
     const cursor = this.local(this.state.x, this.state.y)
     const crop = this.captureRect ? { crop: this.captureRect } : {}
     let frame: StreamFrame | undefined
-    if (this.acted && this.lastSeq > 0) {
+    // A live pointer repaints the window as it moves: the newest frame is the right one, and waiting would cap the rate.
+    if (this.acted && this.lastSeq > 0 && !this.live) {
       try { frame = await this.helper.streamFrame(this.info.stream, { afterSeq: this.lastSeq, timeoutMs: this.options.repaintWaitMs ?? 250, cursor, ...crop }) }
       catch (error) { if (!(error instanceof ScreenRefusal && error.code === 'timeout')) throw error }
     }
@@ -508,7 +542,34 @@ export class HelperVlaSurface implements VlaSurface {
     if (this.last.tookFocus) this.focusTaken = true
   }
 
+  /** Every step to the real pointer as it comes, with the button edges noted for the caller. */
+  private async liveStep(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
+    const released = new Set<MouseButton>()
+    const s = this.state
+    s.x = clamp(x, 0, this.info.width - 1); s.y = clamp(y, 0, this.info.height - 1)
+    const releasedLeft = !left && s.left, releasedRight = !right && s.right
+    const point = this.local(s.x, s.y)
+    s.left = left; s.right = right
+    const reply = await this.helper.pointerStep({
+      window: this.options.window, lease: this.options.lease!, x: point.x, y: point.y, left, right,
+      ...(scrollTicks !== 0 ? { scrollDy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3) } : {}),
+    })
+    const newlyFocused = reply.tookFocus === true && !this.focusTaken
+    if (reply.tookFocus) this.focusTaken = true
+    if (releasedLeft) released.add('left')
+    if (releasedRight) released.add('right')
+    // A new result only when something worth reporting happened, so a run reads a release or first focus as an act.
+    if (newlyFocused || released.size) {
+      this.last = {
+        methodUsed: 'foreground', tookFocus: this.focusTaken,
+        effect: released.size ? reply.effect ?? 'unknown' : this.last?.effect ?? 'unknown', raw: reply.raw,
+      }
+    }
+    return released
+  }
+
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
+    if (this.live) return this.liveStep(x, y, left, right, scrollTicks)
     const released = new Set<MouseButton>()
     const s = this.state
     s.x = clamp(x, 0, this.info.width - 1); s.y = clamp(y, 0, this.info.height - 1)
@@ -541,5 +602,8 @@ export class HelperVlaSurface implements VlaSurface {
     return released
   }
 
-  async close(): Promise<void> { try { await this.helper.streamStop(this.info.stream) } catch { /* the stream ends on its own when idle */ } }
+  async close(): Promise<void> {
+    // Before the stream goes: no button may stay held on the real pointer.
+    if (this.live && this.options.lease) await this.helper.pointerRelease(this.options.lease).catch(() => {})
+    try { await this.helper.streamStop(this.info.stream) } catch { /* the stream ends on its own when idle */ } }
 }

@@ -305,6 +305,8 @@ export interface VlaBackendOptions {
   connectTimeoutMs?: number
   /** Budget for a single reply during a run. */
   recvTimeoutMs?: number
+  /** How many `obs` frames may be sent before their `obs_ack` is back. Default 4; 1 is the old send-and-wait. */
+  maxInFlightAcks?: number
   /** How long an instruction may wait for an endpoint. */
   queueTimeoutMs?: number
   platform?: VlaPlatform
@@ -652,6 +654,7 @@ export class VlaBackend implements CapabilityBackend {
     const endRule = options.endRule ?? 'release'
     const timeoutMs = options.timeoutMs ?? 8_000
     const recvMs = this.options.recvTimeoutMs ?? 20_000
+    const maxInFlightAcks = Math.max(1, Math.floor(this.options.maxInFlightAcks ?? 4))
     const sid = `cs-${process.pid}-${++this.sessions}`
     const stepMs = 1000 / config.control_hz
     const buttonAt = config.play.button_threshold || 0.5
@@ -683,6 +686,8 @@ export class VlaBackend implements CapabilityBackend {
       player.accept(frames, m)
       if (m.step_status === 'complete' || m.step_status === 'impossible') status = m.step_status
     }
+    let inFlightAcks = 0
+    const handle = (m: VlaMessage) => { if (m.type === 'obs_ack') inFlightAcks = Math.max(0, inFlightAcks - 1); else ingest(m) }
     // The model giving up ends either rule; saying it is done only ends the one that waits for that.
     const ended = () => status === 'impossible' || (status !== undefined && endRule === 'status')
     const t0 = this.now()
@@ -721,17 +726,19 @@ export class VlaBackend implements CapabilityBackend {
         if (request) player.requested(frames)
         unreportedScroll = 0
         frames += 1
-        // The acknowledgement comes at once and paces the loop. A chunk that lands ahead of it is taken in on the way.
-        for (let m = await this.next(transport, recvMs); m.type !== 'obs_ack'; m = await this.next(transport, recvMs)) ingest(m)
+        inFlightAcks += 1
+        // Acknowledgements are pipelined: up to `maxInFlightAcks` frames may be unacknowledged, so the loop holds the
+        // model's frame clock instead of one capture plus one round trip per frame. A chunk that lands is taken in.
+        while (inFlightAcks >= maxInFlightAcks && !ended()) handle(await this.next(transport, recvMs))
         if (ended()) break
-        // The chunk itself comes when inference is done, usually inside this frame's rest or the next one's. While one
-        // is owed the rest is spent listening for it; with none owed nothing is read, so nothing can be waited on.
+        // The chunk itself comes when inference is done, usually inside this frame's rest or the next one's. While an
+        // acknowledgement or a chunk is owed the rest is spent listening; with nothing owed nothing is read.
         let rest = stepMs - (this.now() - stepStart)
-        while (rest > 0 && player.awaitingStep) {
+        while (rest > 0 && (inFlightAcks > 0 || player.awaitingStep)) {
           let data: Uint8Array
           // Nothing came in the time left. A connection that closed says so at the next frame.
           try { data = await transport.recv(rest) } catch { rest = 0; break }
-          ingest(decodeVla(data))
+          handle(decodeVla(data))
           rest = stepMs - (this.now() - stepStart)
         }
         if (ended()) break
@@ -744,6 +751,7 @@ export class VlaBackend implements CapabilityBackend {
       noteAct()
     }
     // Nothing is being read here, so the reply to this cannot be taken by a reader left over from the loop.
+    // Late `obs_ack`s and chunks are drained by the wait for `session_ended` below.
     transport.send(encodeVla({ type: 'session_end', session_id: sid }))
     while ((await this.next(transport, recvMs)).type !== 'session_ended') { /* drain */ }
     const done: ActResult | undefined = act

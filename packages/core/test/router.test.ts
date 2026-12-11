@@ -1419,3 +1419,91 @@ test('quit asks an app to stop, waits for it to go, and says what is left when i
   await assert.rejects(broken.session.quit(alice, { app: 'TextEdit' }), /not permitted/)
   assert.equal(broken.audit.find(e => e.event === 'screen.quit')!.effect, 'refused')
 })
+
+// Round 4: batch-scoped foreground hold, windows --app, open's running
+
+const foregroundLeases = (desktop: Desktop) => desktop.calls.filter(c => c.op === 'lease_set' && c.fields.foreground === true).length
+const clears = (desktop: Desktop) => desktop.calls.filter(c => c.op === 'lease_clear').length
+const settle = () => new Promise(r => setTimeout(r, 5))
+
+test('a foreground hold takes the foreground lease once for many steps and gives it back once', async () => {
+  const { desktop, session } = sessionFor()
+  const fg = (window = MAIL) => session.act(alice, { act: 'click', window, target: { point: { x: 1, y: 1 } }, method: 'foreground' })
+  // Without a hold every step takes and gives back its own.
+  await fg(); await fg(); await settle()
+  const before = [foregroundLeases(desktop), session.leases.holds('foreground', alice.id)]
+  assert.deepEqual(before, [2, false])
+  const clearsBefore = clears(desktop)
+
+  await session.withForegroundHold(alice, async () => {
+    await fg(); await settle()
+    assert.equal(session.leases.holds('foreground', alice.id), true)
+    await fg(NOTES); await session.intent(alice, { verb: 'click', window: MAIL, target: { point: { x: 2, y: 2 } }, strategy: 'foreground' })
+    await settle()
+    assert.equal(session.leases.holds('foreground', alice.id), true, 'still held between steps, so focus is not handed back')
+    assert.equal(clears(desktop) - clearsBefore, 0)
+  })
+  await settle()
+  assert.equal(session.leases.holds('foreground', alice.id), false)
+  assert.equal(foregroundLeases(desktop) - 2, 1, 'one lease for the whole hold')
+  assert.equal(desktop.calls.filter(c => c.op === 'act' && c.fields.method === 'foreground').length >= 5, true)
+})
+
+test('a hold with no foreground step never takes the foreground, and holds nest and clean up after an error', async () => {
+  const { desktop, session } = sessionFor()
+  await session.withForegroundHold(alice, async () => {
+    await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+    await session.windows(alice)
+  })
+  assert.equal(foregroundLeases(desktop), 0)
+  assert.equal(session.leases.holds('foreground', alice.id), false)
+
+  // Nested: only the outermost gives it back.
+  await session.withForegroundHold(alice, async () => {
+    await session.withForegroundHold(alice, async () => { await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' }) })
+    assert.equal(session.leases.holds('foreground', alice.id), true, 'the inner hold ending does not give it back')
+  })
+  assert.equal(session.leases.holds('foreground', alice.id), false)
+  assert.equal(foregroundLeases(desktop), 1)
+
+  // A throwing body still gives it back, once, and leaves no hold behind.
+  await assert.rejects(session.withForegroundHold(alice, async () => {
+    await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' })
+    throw new Error('boom')
+  }), /boom/)
+  assert.equal(session.leases.holds('foreground', alice.id), false)
+  await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' })
+  assert.equal(session.leases.holds('foreground', alice.id), false, 'later steps are not held by a finished hold')
+
+  // A foreground lease the caller held before the hold is not the hold's to give back.
+  await session.lease(alice, 'foreground')
+  await session.withForegroundHold(alice, async () => { await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' }) })
+  assert.equal(session.leases.holds('foreground', alice.id), true)
+  // Another caller's hold is its own.
+  const bob: Caller = { id: 'agent-b', name: 'Agent B' }
+  await session.withForegroundHold(bob, async () => { assert.equal(session.leases.holds('foreground', bob.id), false) })
+})
+
+test('windows takes an app filter: sent to the helper, and applied here too so an older helper answers the same', async () => {
+  const { desktop, session } = sessionFor()
+  const named = await session.windows(alice, { app: 'MAIL' })
+  assert.deepEqual(named.map(w => w.window), [MAIL])
+  assert.equal(desktop.calls.filter(c => c.op === 'windows').at(-1)!.fields.app, 'MAIL', 'the helper is asked to filter')
+  assert.deepEqual((await session.windows(alice, { app: 'apple.notes' })).map(w => w.window), [NOTES], 'a bundle id matches too')
+  assert.deepEqual((await session.windows(alice, { app: 'nothing' })).map(w => w.window), [])
+  desktop.windows.push({ window: 40, pid: 9, bundle: 'com.apple.appkit.xpc.openandsavepanelservice', app: 'Open and Save Panel Service', panel_for: 'Numbers', title: 'Open', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: true })
+  assert.deepEqual((await session.windows(alice, { app: 'numbers' })).map(w => w.window), [40], 'a panel is listed under the app that asked')
+  assert.ok((await session.windows(alice)).length >= 5, 'no filter lists everything, and sends none')
+  assert.equal('app' in desktop.calls.filter(c => c.op === 'windows').at(-1)!.fields, false)
+})
+
+test('open says whether the app is running when no window appeared by the deadline', async () => {
+  const mk = (isRunning?: (b: string) => Promise<boolean>) => sessionFor({ openSettleMs: 0, launcher: { bundleOf: async () => 'com.apple.iWork.Numbers', launch: async () => {}, ...(isRunning ? { isRunning } : {}) } }).session
+  const cold = await mk(async () => true).open(alice, { app: 'Numbers', timeoutMs: 30 })
+  assert.deepEqual([cold.timedOut, cold.running, cold.windows.length], [true, true, 0])
+  assert.equal((await mk(async () => false).open(alice, { app: 'Numbers', timeoutMs: 30 })).running, false)
+  const unknown = await mk().open(alice, { app: 'Numbers', timeoutMs: 30 })
+  assert.deepEqual([unknown.timedOut, 'running' in unknown], [true, false], 'a launcher that cannot say leaves it out')
+  const shown = await sessionFor({ openSettleMs: 0, launcher: { bundleOf: async () => 'com.apple.Mail', launch: async () => {}, isRunning: async () => { throw new Error('not asked') } } }).session.open(alice, { app: 'Mail', timeoutMs: 30 })
+  assert.deepEqual([shown.timedOut, 'running' in shown], [undefined, false], 'with a window, running is not asked')
+})
