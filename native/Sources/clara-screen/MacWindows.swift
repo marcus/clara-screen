@@ -307,19 +307,23 @@ enum Windows {
   /// Apps and their windows for screen_windows, and with `systemChrome` the system's own (the Dock, the menu bar,
   /// status items), each marked `system_chrome`. Hidden apps are left out entirely. System chrome never counts toward
   /// which window is in front.
-  static func list(displays: DisplayMap, systemChrome: Bool = true, app: String? = nil, leased: (UInt32) -> String?) -> [JSON] {
+  static func list(displays: DisplayMap, systemChrome: Bool = true, app: String? = nil, ownerBundle: String? = nil,
+                   onScreenOnly: Bool = false, leased: (UInt32) -> String?) -> [JSON] {
     let frames = displayFrames(), reads = Reads()
     let filter = WindowFilter.normalize(app)
     let onscreen = raw([.optionOnScreenOnly, .excludeDesktopElements])
     let order = Dictionary(onscreen.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
     let front = frontWindow(onscreen, displays: frames, bundle: reads.bundle)
     var out: [(Int, JSON)] = []
-    for r in raw([.optionAll, .excludeDesktopElements]) {
+    // A visible-only read already has its candidates in stacking order. Never ask an off-screen app for AX here.
+    let candidates = onScreenOnly ? onscreen : raw([.optionAll, .excludeDesktopElements])
+    for r in candidates {
       let chrome = !isAppWindow(r, displays: frames, bundle: reads.bundle)
       if chrome { guard systemChrome, isSystemChrome(r, displays: frames, bundle: reads.bundle) else { continue } }
       else if r.frame.width < 40 || r.frame.height < 40 { continue }
       let b = reads.bundle(r.pid)
       if hiddenApps.contains(b) { continue }
+      guard WindowFilter.candidate(bundle: b, owner: ownerBundle, onscreen: r.onscreen, onScreenOnly: onScreenOnly) else { continue }
       // An app filter decides per process, before any off-screen accessibility read of its windows.
       if let filter, !WindowFilter.matches(filter, app: r.app, bundle: b, panelFor: reads.panelHost(r.pid)) { continue }
       var minimized = false

@@ -1044,3 +1044,18 @@ test('an exact-name act uses a fresh unique ref and generation, never asks for f
   assert.ok(TOOLS.find(t => t.name === 'desktop_ax')!.inputSchema.properties.waitMs)
   rt.session.close()
 })
+
+test('windows --on-screen-only reaches the helper and filters a legacy listing in the session too', async () => {
+  assert.deepEqual(toolCall(['windows'], { 'on-screen-only': true }), { name: 'desktop_windows', args: { onScreenOnly: true } })
+  assert.match((await run('help')).out, /--on-screen-only/)
+  const schema = TOOLS.find(t => t.name === 'desktop_windows')!.inputSchema as { properties: Record<string, { type: string }> }
+  assert.equal(schema.properties.onScreenOnly?.type, 'boolean')
+  const { helper, rt } = await runtime()
+  const old = { app: 'Mail', bundle: 'com.apple.Mail', frame: { x: 0, y: 0, width: 800, height: 600 } }
+  helper.extraWindows.push({ ...old, window: 13, onscreen: false }, { ...old, window: 14, minimized: true })
+  const visible = await callTool(rt, 'desktop_windows', { app: 'Mail', onScreenOnly: true }) as { windows: { window: number }[] }
+  assert.deepEqual(visible.windows.map(w => w.window), [11])
+  assert.equal(helper.of('windows').at(-1)?.on_screen_only, true)
+  assert.equal((await callTool(rt, 'desktop_windows', {}) as { windows: unknown[] }).windows.length, 4)
+  await rt.session.close()
+})

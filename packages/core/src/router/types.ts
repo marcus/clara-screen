@@ -91,6 +91,8 @@ export interface IntentResult {
 
 /** What a host wraps around each attempt. DesktopSession supplies policy and leases here. */
 export interface RouteContext {
+  /** The frame the host already resolved for this window, for a scroll without a container. */
+  frame?: { width: number; height: number }
   /** The helper lease that covers the window. */
   lease?: string
   /** The helper lease on the real pointer, while a foreground route is being attempted. The gate sets and clears it. */

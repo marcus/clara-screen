@@ -232,6 +232,15 @@ final class Round4Tests: XCTestCase {
 
   // MARK: windows app filter
 
+  func testWindowCandidatesSkipUnrelatedAppsButKeepPanelsAndOtherSpacesForOpen() {
+    let owner = "com.apple.Mail"
+    XCTAssertTrue(WindowFilter.candidate(bundle: "com.apple.mail", owner: owner, onscreen: false, onScreenOnly: false))
+    XCTAssertTrue(WindowFilter.candidate(bundle: Stacking.openSavePanelBundle, owner: owner, onscreen: true, onScreenOnly: false))
+    XCTAssertFalse(WindowFilter.candidate(bundle: "com.apple.Mail.helper", owner: owner, onscreen: true, onScreenOnly: false))
+    XCTAssertFalse(WindowFilter.candidate(bundle: owner, owner: nil, onscreen: false, onScreenOnly: true))
+    XCTAssertTrue(WindowFilter.candidate(bundle: "com.apple.UserNotificationCenter", owner: nil, onscreen: true, onScreenOnly: true))
+  }
+
   func testAppFilterMatchesAppBundleAndPanelHostCaseInsensitively() {
     XCTAssertTrue(WindowFilter.matches("safari", app: "Safari", bundle: "com.apple.Safari", panelFor: nil))
     XCTAssertTrue(WindowFilter.matches("COM.APPLE.SAF", app: "Safari", bundle: "com.apple.Safari", panelFor: nil))

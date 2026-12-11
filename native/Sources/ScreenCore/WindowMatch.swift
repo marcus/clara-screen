@@ -70,6 +70,14 @@ public enum WindowFilter {
     guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
     return t
   }
+  /// Open and quit poll one bundle. Keep panel candidates for the caller to match by host app.
+  public static func candidate(bundle: String, owner: String?, onscreen: Bool, onScreenOnly: Bool) -> Bool {
+    if onScreenOnly && !onscreen { return false }
+    guard let owner else { return true }
+    return bundle.caseInsensitiveCompare(owner) == .orderedSame ||
+      bundle.caseInsensitiveCompare(Stacking.openSavePanelBundle) == .orderedSame
+  }
+
   public static func matches(_ filter: String, app: String, bundle: String, panelFor: String?) -> Bool {
     [app, bundle, panelFor ?? ""].contains { $0.range(of: filter, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
   }

@@ -124,7 +124,7 @@ export class CapabilityRegistry {
     try {
       const hello = await this.helper.hello()
       if (hello.locked) return { kind: 'locked', message: blockerMessage('locked'), surface: this.surface, detectedBy: 'helper.hello' }
-      return blockerFromWindows(await this.helper.windows(), this.surface)
+      return blockerFromWindows(await this.helper.windows({ onScreenOnly: true }), this.surface)
     } catch (error) {
       return error instanceof ScreenRefusal ? blockerFromError(error, this.surface) : undefined
     }

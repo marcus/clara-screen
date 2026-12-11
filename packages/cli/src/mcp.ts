@@ -130,7 +130,7 @@ export const TOOLS: readonly ToolDef[] = [
       },
     },
   },
-  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' } } } },
+  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
   {
     name: 'desktop_look',
     description: 'Screenshot a window. Returns a shot id and the image path; shot pixels can be used as targets, in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied.',
@@ -422,7 +422,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const intent = { ...picked, window: windowOf(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
-    case 'desktop_windows': return { windows: await session.windows(caller, typeof args.app === 'string' && args.app.trim() ? { app: args.app } : {}) }
+    case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined

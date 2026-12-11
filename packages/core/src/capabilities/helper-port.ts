@@ -345,8 +345,8 @@ export class HelperClient {
     return await this.port.request('hello', { version: HELPER_PROTOCOL_VERSION }, 5_000) as HelperHello
   }
 
-  async windows(options: { app?: string } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
-    const reply = await this.request('windows', defined({ app: options.app }))
+  async windows(options: { app?: string; ownerBundle?: string; onScreenOnly?: boolean } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
+    const reply = await this.request('windows', defined({ app: options.app, owner_bundle: options.ownerBundle, on_screen_only: options.onScreenOnly }))
     return (Array.isArray(reply.windows) ? reply.windows : []).map(windowFromHelper)
   }
 

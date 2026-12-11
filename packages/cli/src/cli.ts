@@ -15,7 +15,7 @@ Usage: clara-screen [options] <command> [arguments]
 Commands
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
-  windows [--app Numbers]               list windows; --app keeps one app's (part of its name or bundle id)
+  windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
@@ -74,7 +74,7 @@ Options
   --compact               one-line JSON
 `
 
-const BOOLEAN = new Set(['force', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'sensitive', 'activate', 'continue-on-error'])
+const BOOLEAN = new Set(['force', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'sensitive', 'activate', 'continue-on-error'])
 const REPEATED = new Set(['vla-url'])
 
 class UsageError extends Error {}
@@ -129,7 +129,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
   const window = text(flags, 'window') === 'foreground' ? undefined : number(flags, 'window')
   switch (command) {
     case 'health': return { name: 'desktop_health', args: defined({ force: flags.force }) }
-    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app') }) }
+    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'] }) }
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined

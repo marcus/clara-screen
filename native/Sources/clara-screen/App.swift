@@ -79,7 +79,10 @@ final class Helper {
     case "hello": return hello()
     case "windows":
       if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
-      let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome(), app: r.string("app")) { [leases] w in leases.lease(forWindow: w)?.agent.id }
+      let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome(), app: r.string("app"),
+                              ownerBundle: WindowFilter.normalize(r.string("owner_bundle")), onScreenOnly: try r.flag("on_screen_only", default: false)) {
+        [leases] w in leases.lease(forWindow: w)?.agent.id
+      }
       return ["windows": list]
     case "window_info": return try windowInfo(r)
     case "capture": return try capture(r)

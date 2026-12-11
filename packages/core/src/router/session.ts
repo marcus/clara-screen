@@ -313,7 +313,7 @@ export class DesktopSession {
 
   // Windows
 
-  private async listWindows(options?: { app?: string }): Promise<WindowInfo[]> {
+  private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean }): Promise<WindowInfo[]> {
     const helper = this.registry.helper
     const pages = await this.registry.virtualWindows()
     let real: WindowInfo[] = []
@@ -363,7 +363,7 @@ export class DesktopSession {
    */
   private async appWindows(bundle: string, app: string): Promise<WindowInfo[]> {
     const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase()
-    return (await this.listWindows()).filter(w => {
+    return (await this.listWindows({ ownerBundle: bundle })).filter(w => {
       if (w.minimized) return false
       const owner = w.bundle?.toLowerCase()
       return owner === key || (owner === PANEL_SERVICE_BUNDLE && (w.panelFor ?? w.app)?.toLowerCase() === name)
@@ -374,7 +374,7 @@ export class DesktopSession {
   get systemChrome(): boolean { return this.registry.helper?.systemChrome ?? this.options.systemChrome ?? this.policy.systemChrome }
 
   /** Every window the caller may know about. Apps policy hides are left out, and macOS's own windows when `systemChrome` is off. */
-  async windows(caller: Caller, options: { app?: string } = {}): Promise<WindowInfo[]> {
+  async windows(caller: Caller, options: { app?: string; onScreenOnly?: boolean } = {}): Promise<WindowInfo[]> {
     await this.authorize(caller, 'observe.metadata')
     const chrome = this.systemChrome
     // Case- and accent-insensitive like the helper's filter, so this second pass never drops a window it kept.
@@ -382,7 +382,9 @@ export class DesktopSession {
     const app = options.app?.trim() ? fold(options.app.trim()) : undefined
     // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
     const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app))
-    return (await this.listWindows(options.app?.trim() ? { app: options.app.trim() } : undefined)).filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w))
+    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}) })
+    return windows.filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
+      && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
   }
 
   /**
@@ -855,7 +857,7 @@ export class DesktopSession {
     const describe = describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     let restored: boolean | undefined
     const ctx: RouteContext = {
-      lease: lease.id,
+      lease: lease.id, frame: info.frame,
       gate: async step => {
         const foreground = isForegroundStep(step)
         if (step.startsWith('vla')) await this.authorize(caller, 'observe.pixels', info)
@@ -872,8 +874,11 @@ export class DesktopSession {
     if (restored !== undefined && result.backendUsed && isForegroundStep(result.backendUsed)) {
       result.detail = { ...result.detail, focusRestored: restored }
     }
-    // The router looks for a blocker when it fails. One can be up while the intent went through, too.
-    if (!result.blocker) { const blocker = await this.blockerNow(intent.window); if (blocker) result.blocker = blocker }
+    // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
+    if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
+      const blocker = await this.blockerNow(intent.window)
+      if (blocker) result.blocker = blocker
+    }
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',

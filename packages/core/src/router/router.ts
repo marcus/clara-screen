@@ -504,8 +504,8 @@ export class IntentRouter {
 
     const visibleInAx = async (): Promise<boolean> => (await r.ax!.findAll(window, { text: targetText }, { fresh: true })).length > 0
     const centre = async (): Promise<Point | undefined> => {
-      const info = (await r.helper!.windows()).find(w => w.window === window)
-      return info ? { x: Math.round(info.frame.width / 2), y: Math.round(info.frame.height / 2) } : undefined
+      const frame = ctx.frame ?? (await r.helper!.windows()).find(w => w.window === window)?.frame
+      return frame ? { x: Math.round(frame.width / 2), y: Math.round(frame.height / 2) } : undefined
     }
 
     const eventRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({

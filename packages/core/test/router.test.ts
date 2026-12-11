@@ -1673,3 +1673,29 @@ test('a lease that ends during approval cannot authorize a late action', async (
   assert.equal(desktop.of('lease_clear').length, 2)
   assert.equal(session.leases.get('foreground'), undefined)
 })
+
+test('launch polls restrict helper reads by bundle and still reject panels owned by other apps', async () => {
+  const { session, desktop } = sessionFor({ launcher: { bundleOf: async () => 'com.apple.Mail', launch: async () => {} } })
+  const panel = { bundle: 'com.apple.appkit.xpc.openAndSavePanelService', frame: desktop.windows[0]!.frame }
+  desktop.windows.push({ ...panel, window: 41, panel_for: 'Mail' }, { ...panel, window: 42, panel_for: 'Notes' })
+  const opened = await session.open(alice, { app: '/Applications/Mail.app' })
+  assert.deepEqual(opened.windows.map(w => w.window), [MAIL, 41])
+  assert.deepEqual(desktop.of('windows').map(f => f.owner_bundle), ['com.apple.Mail', 'com.apple.Mail'])
+})
+
+test('one visible blocker read per intent, including a missed target and scroll without a container', async () => {
+  const { session, desktop } = sessionFor()
+  await session.windows(alice)
+  desktop.calls = []
+  const miss = await session.intent(alice, { verb: 'click', window: MAIL, target: { name: 'missing' }, strategy: 'ax' })
+  assert.equal(miss.ok, false)
+  assert.deepEqual(desktop.of('windows').map(f => f.on_screen_only), [true])
+  desktop.windows.push(PROMPT)
+  const found = await session.intent(alice, { verb: 'scroll_until', window: MAIL, targetText: 'Message 1', strategy: 'event' })
+  assert.equal(found.ok, true)
+  assert.equal(found.blocker?.kind, 'tcc_modal')
+  assert.deepEqual(desktop.of('windows').map(f => f.on_screen_only), [true, true])
+  const invalid = await session.intent(alice, { verb: 'menu', window: MAIL, path: [] })
+  assert.equal(invalid.blocker?.kind, 'tcc_modal')
+  assert.deepEqual(desktop.of('windows').map(f => f.on_screen_only), [true, true, true])
+})
