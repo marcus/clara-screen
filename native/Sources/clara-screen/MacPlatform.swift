@@ -320,7 +320,7 @@ final class MacPlatform: Platform {
     Capture.probe(window: w, around: local)
   }
 
-  func glide(agent: Agent, window w: WindowInfo, to global: CGPoint, label: String) {
+  func glide(agent: Agent, window w: WindowInfo, to global: CGPoint?, label: String) {
     let d = overlay.glide(agent: agent, window: w, to: global, label: label)
     if d > 0 { Thread.sleep(forTimeInterval: d) }
   }

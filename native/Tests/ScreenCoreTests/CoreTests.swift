@@ -482,4 +482,44 @@ final class SafetyCoreTests: XCTestCase {
     XCTAssertTrue(Liveness.locked(screenLocked: false, asleep: false, offConsole: true))
     XCTAssertFalse(Liveness.locked(screenLocked: false, asleep: false, offConsole: false))
   }
+
+  // MARK: the agent cursor's path between actions
+
+  let cursorWindow = CGRect(x: 100, y: 100, width: 600, height: 400)
+
+  func testACursorHiddenBetweenCallsGlidesOnFromWhereItWas() {
+    let last = CGPoint(x: 200, y: 200), target = CGPoint(x: 500, y: 300)
+    let m = CursorPath.plan(target: target, window: cursorWindow, last: last, age: 4, visible: false)
+    XCTAssertEqual(m, CursorPath.Move(from: last, to: target, duration: Glide.duration(from: last, to: target)))
+    XCTAssertEqual(CursorPath.plan(target: target, window: cursorWindow, last: last, age: 500, visible: true).from, last,
+                   "a showing cursor is where it is, however long ago it moved")
+    XCTAssertEqual(CursorPath.plan(target: last, window: cursorWindow, last: last, age: 1, visible: true).duration, 0)
+  }
+
+  func testANewOrForgottenCursorAppearsBesideItsTargetNotFromTheWindowTop() {
+    let target = CGPoint(x: 500, y: 450)
+    for (last, age) in [(nil, nil), (CGPoint(x: 200, y: 200), 30), (CGPoint(x: 200, y: 200), nil)] as [(CGPoint?, TimeInterval?)] {
+      let m = CursorPath.plan(target: target, window: cursorWindow, last: last, age: age, visible: false)
+      XCTAssertEqual(m.to, target)
+      XCTAssertLessThan(hypot(m.from.x - target.x, m.from.y - target.y), 40, "a short entry")
+      XCTAssertNotEqual(m.from, CGPoint(x: cursorWindow.midX, y: cursorWindow.minY + 12))
+      XCTAssertGreaterThan(m.duration, 0); XCTAssertLessThan(m.duration, 0.15)
+    }
+  }
+
+  func testTypingAndKeysLeaveTheCursorParked() {
+    let centre = WindowSpace.center(cursorWindow)
+    let parked = CGPoint(x: 150, y: 480)
+    XCTAssertEqual(CursorPath.plan(target: nil, window: cursorWindow, last: parked, age: 3, visible: false),
+                   CursorPath.Move(from: parked, to: parked, duration: 0))
+    let near = CGPoint(x: 70, y: 530)   // 30 pt outside the frame
+    XCTAssertEqual(CursorPath.plan(target: nil, window: cursorWindow, last: near, age: nil, visible: true).to, near)
+    // Far from the window, forgotten, or never placed: at the window's middle, with no travel.
+    let far = CGPoint(x: 59, y: 300)
+    for m in [CursorPath.plan(target: nil, window: cursorWindow, last: far, age: 1, visible: true),
+              CursorPath.plan(target: nil, window: cursorWindow, last: parked, age: 31, visible: false),
+              CursorPath.plan(target: nil, window: cursorWindow, last: nil, age: nil, visible: false)] {
+      XCTAssertEqual(m, CursorPath.Move(from: centre, to: centre, duration: 0))
+    }
+  }
 }

@@ -92,3 +92,28 @@ public enum CursorOverlayPoint {
                        y: window.height > 0 ? point.y / window.height : 0), pixels: pixels)
   }
 }
+
+/// A crop of a frame to an exact pixel size. The crop rect has a top-left origin in the frame's pixels.
+public enum FrameCrop {
+  public static let maxSide = 8192
+
+  /// {x, y, w, h}: integers, x and y at least 0, w and h from 1 to `maxSide`.
+  public static func parse(_ value: Any?) throws -> CGRect {
+    let bad = ScreenError(.badRequest, "crop needs integer x >= 0, y >= 0, w >= 1 and h >= 1 (at most \(maxSide))")
+    guard let obj = value as? JSON else { throw bad }
+    let r = Request(obj)
+    func whole(_ key: String, min: Int) throws -> Int {
+      guard let d = r.double(key), d == d.rounded(), let n = r.int(key), n >= min, n <= 1_000_000 else { throw bad }
+      return n
+    }
+    let x = try whole("x", min: 0), y = try whole("y", min: 0), w = try whole("w", min: 1), h = try whole("h", min: 1)
+    guard w <= maxSide, h <= maxSide else { throw bad }
+    return CGRect(x: x, y: y, width: w, height: h)
+  }
+
+  /// Where to draw the whole image in a CGContext (bottom-left origin) of the crop's size, so the context holds the
+  /// crop. Parts of the crop outside the image are left to the context's fill.
+  public static func drawRect(image: CGSize, crop: CGRect) -> CGRect {
+    CGRect(x: -crop.minX, y: crop.minY + crop.height - image.height, width: image.width, height: image.height)
+  }
+}

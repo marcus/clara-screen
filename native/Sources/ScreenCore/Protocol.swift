@@ -195,8 +195,8 @@ extension Request {
     return id
   }
 
-  /// after_seq is exclusive. A zero timeout polls without waiting.
-  public func streamFrameOptions() throws -> (after: Int, cursor: CGPoint?, timeout: TimeInterval) {
+  /// after_seq is exclusive. A zero timeout polls without waiting. `crop` is a top-left pixel rect of the frame.
+  public func streamFrameOptions() throws -> (after: Int, cursor: CGPoint?, timeout: TimeInterval, crop: CGRect?) {
     let after = try streamInteger("after_seq", default: 0)
     guard after >= 0 else { throw ScreenError(.badRequest, "after_seq must be nonnegative") }
     let timeout = try streamNumber("timeout_ms", default: 1000)
@@ -207,6 +207,7 @@ extension Request {
       }
       point = CGPoint(x: x, y: y)
     }
-    return (after, point, min(10000, max(0, timeout)) / 1000)
+    let crop = raw["crop"] == nil ? nil : try FrameCrop.parse(raw["crop"])
+    return (after, point, min(10000, max(0, timeout)) / 1000, crop)
   }
 }

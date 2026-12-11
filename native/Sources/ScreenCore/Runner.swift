@@ -98,7 +98,9 @@ public protocol Platform: AnyObject {
 
   /// A small grayscale capture of the window, and one of the area around a window-local point, for the effect check.
   func effectProbe(window: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])?
-  func glide(agent: Agent, window: WindowInfo, to global: CGPoint, label: String)
+  /// Shows the agent's cursor for an action. `global` nil is an action with no point (typing, keys): the cursor stays
+  /// where it is rather than travelling to the window's middle.
+  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String)
   func pause(_ seconds: Double)
 
   /// True when the app's focused element is a password field, for stopping typing before it reaches one.
@@ -237,7 +239,7 @@ public final class Runner<P: Platform> {
       throw ScreenError(.hiddenApp, "\(top.app) is over that point and hidden from agents")
     }
 
-    platform.glide(agent: lease.agent, window: w, to: globalPoint ?? WindowSpace.center(w.frame), label: describe(a, w, elementInfo))
+    platform.glide(agent: lease.agent, window: w, to: globalPoint, label: describe(a, w, elementInfo))
     try checkCancelled(start, a, foreground)
 
     // A watch still running from an earlier action is checked once and ended, so focus is read as Marcus left it.
@@ -486,6 +488,13 @@ public final class Runner<P: Platform> {
       menuItems = try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
     case .foreground:
       methodUsed = "foreground"
+      if a.op == .focus {
+        // Focus with no target: the window itself comes forward, and no input follows.
+        let wasFront = isFront(w, keyboard: false)
+        focusReport.took = try bringForward(w, keyboard: false, d)
+        axEffect = focusReport.took || (!wasFront && isFront(w, keyboard: false)) ? .changed : .noEffect
+        break
+      }
       focusReport.took = try bringForward(w, keyboard: a.op == .keys || a.op == .type, d)
       if let p = globalPoint, let top = platform.topWindow(at: p), top.pid != w.pid {
         if let b = blockersBefore.first(where: { $0.window.id == top.id }) {
@@ -573,6 +582,9 @@ public final class Runner<P: Platform> {
     if let axEffect { reply["effect"] = axEffect.rawValue }
     else if let element, let stateBefore {
       reply["effect"] = Effect.ax(before: stateBefore, after: platform.state(element), targeted: targeted, focus: plan == .axFocus).rawValue
+    } else if before != nil, platform.window(w.id) == nil {
+      // The click closed its window (a popover's item, an alert's button): nothing is left to compare, and that is a change.
+      reply["effect"] = Effect.changed.rawValue
     } else if let before, let lp = probePoint, let after = platform.effectProbe(window: w, around: lp) {
       let t = Effect.differs(before.thumb, after.thumb), r = Effect.differs(before.region, after.region, fraction: 0.01)
       if t == nil && r == nil { reply["effect"] = Effect.unknown.rawValue }

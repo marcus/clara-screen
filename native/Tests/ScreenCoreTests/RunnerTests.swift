@@ -125,7 +125,8 @@ final class FakeMac: Platform {
     guard !probes.isEmpty else { return nil }
     let p = probes.removeFirst(); return (p, p)
   }
-  func glide(agent: Agent, window: WindowInfo, to global: CGPoint, label: String) { log.append("glide \(agent.name): \(label)") }
+  var glides: [CGPoint?] = []
+  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)") }
   var onPause: (() -> Void)?
   func pause(_ seconds: Double) { onPause?() }
   /// Menu items by key equivalent; a hit is logged and its path returned.
@@ -841,6 +842,80 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+
+  // MARK: cursor target, window focus, and a click that closes its window
+
+  func testActionsWithNoPointGiveTheCursorNoTarget() throws {
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") }
+    _ = try act(.type, nil) { $0.text = "a" }
+    _ = try act(.click, .point(CGPoint(x: 50, y: 60))) { $0.method = .event }
+    XCTAssertEqual(mac.glides, [nil, nil, CGPoint(x: 150, y: 160)], "typing and keys park the cursor; only a point moves it")
+  }
+
+  func testFocusWithoutATargetIsRefusedInTheBackground() throws {
+    for method in [InputMethod.auto, .ax, .event] {
+      let e = error { try self.act(.focus, nil) { $0.method = method } }
+      XCTAssertEqual(e?.code, .badRequest, "\(method)")
+      XCTAssertEqual(e?.retryable, true)
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") || $0.hasPrefix("glide") }, "\(mac.log)")
+    XCTAssertEqual(mac.front, 100)
+    // The wire refuses it too, and still takes focus on a ref or with method foreground.
+    XCTAssertThrowsError(try ActRequest.parse(Request(["act": "focus", "window": 7]))) { XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest) }
+    XCTAssertThrowsError(try ActRequest.parse(Request(["act": "focus", "window": 7, "method": "auto"])))
+    XCTAssertNoThrow(try ActRequest.parse(Request(["act": "focus", "window": 7, "method": "foreground"])))
+    XCTAssertNoThrow(try ActRequest.parse(Request(["act": "focus", "window": 7, "target": ["ref": "e1"]])))
+    // Foreground without the foreground lease is refused as any foreground act is.
+    XCTAssertEqual(code { try self.act(.focus, nil) { $0.method = .foreground } }, .notLeased)
+  }
+
+  func testForegroundFocusWithoutATargetBringsTheWindowForward() throws {
+    try foregroundLease()
+    mac.front = 100; mac.keyWindow = 8
+    let r = try act(.focus, nil) { $0.method = .foreground }
+    XCTAssertEqual(r["method_used"] as? String, "foreground")
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertTrue(mac.log.contains("activate 200") && mac.log.contains("raise 7"), "\(mac.log)")
+    XCTAssertEqual(mac.front, 200, "it stays in front: nothing is restored")
+    XCTAssertEqual(mac.keyWindow, 7)
+    XCTAssertTrue(mac.posted.isEmpty, "no input follows")
+    XCTAssertFalse(mac.log.contains("warp"))
+    // Already in front: nothing to do.
+    mac.log = []
+    let again = try act(.focus, nil) { $0.method = .foreground }
+    XCTAssertEqual(again["effect"] as? String, "no_effect")
+    XCTAssertEqual(again["took_focus"] as? Bool, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") })
+    // Its app in front with a sibling window key: the window comes up without focus changing apps.
+    mac.keyWindow = 8
+    let sibling = try act(.focus, nil) { $0.method = .foreground }
+    XCTAssertEqual(sibling["took_focus"] as? Bool, false)
+    XCTAssertEqual(sibling["effect"] as? String, "changed")
+  }
+
+  func testFocusOnARefStillFocusesTheElement() throws {
+    let r = try act(.focus, ref("field"))
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertTrue(mac.log.contains("focus field"))
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("raise") })
+    try foregroundLease()
+    let fg = try act(.focus, ref("field")) { $0.method = .foreground }
+    XCTAssertEqual(fg["method_used"] as? String, "ax", "a ref keeps the element focus under any method")
+  }
+
+  func testAClickThatClosesItsWindowReportsChanged() throws {
+    // A popover's item or an alert's button: the window is gone by the time the effect is read.
+    mac.probes = [[UInt8](repeating: 10, count: 64)]
+    mac.onPost = { if case .mouse(.up, _, _, _, _, _) = $0 { self.mac.windows[7] = nil } }
+    let r = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    // Still there and unchanged: no effect, as before.
+    setUp()
+    mac.probes = [[UInt8](repeating: 10, count: 64), [UInt8](repeating: 10, count: 64)]
+    let same = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }
+    XCTAssertEqual(same["effect"] as? String, "no_effect")
+  }
 }
 
 
