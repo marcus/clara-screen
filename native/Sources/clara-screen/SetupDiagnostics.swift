@@ -37,7 +37,7 @@ enum SetupDiagnostics {
     state.cli = tools?.contains(where: { $0["name"] as? String == "desktop_health" }) == true ? .ready : .unavailable
     let request: JSON = ["jsonrpc": "2.0", "id": 1, "method": "initialize",
                          "params": ["protocolVersion": "2025-06-18", "capabilities": JSON(),
-                                    "clientInfo": ["name": "setup", "version": helperVersion]]]
+                                    "clientInfo": ["name": "setup", "version": reportedVersion]]]
     let response = probe(launcher, ["mcp"], input: Wire.encode(request))?["result"] as? JSON
     let server = response?["serverInfo"] as? JSON
     state.mcp = server?["name"] as? String == "clara-screen" ? .ready : .unavailable

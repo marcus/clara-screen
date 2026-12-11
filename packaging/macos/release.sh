@@ -47,6 +47,7 @@ if [[ "${1:-}" == --draft ]]; then
 fi
 if [[ "$mode" == developer-id ]]; then
   [[ -f LICENSE ]] || fail "include the project LICENSE before signing"
+  [[ "$(node packages/cli/src/cli.ts version)" == "$version" ]] || fail "align the CLI and MCP version with VERSION before signing"
   [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || fail "sign from a clean checkout"
 fi
 mkdir -p "$dist"
@@ -110,6 +111,8 @@ ditto -x -k "$assets/$zip" "$work/check"
 restored="$work/check/Clara Screen.app"
 codesign --verify --deep --strict "$restored"
 if [[ "$mode" == developer-id ]]; then xcrun stapler validate "$restored"; fi
+native_version=$("$restored/Contents/MacOS/clara-screen" version)
+[[ "$native_version" == "clara-screen $version (protocol "* ]] || fail "native helper version does not match the app"
 cli="$restored/Contents/Resources/bin/clara-screen"
 "$cli" tools >/dev/null
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release","version":"1"}}}' |

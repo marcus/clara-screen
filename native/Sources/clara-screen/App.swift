@@ -67,7 +67,7 @@ final class Helper {
     timer.resume()
     keep = timer
     let grants = grantWatch.read()
-    log("clara-screen \(helperVersion) listening on \(socketPath); ax=\(grants.ax) screen=\(grants.screen) skylight=\(slPostToPid != nil) windowLocation=\(setWindowLocation != nil)")
+    log("clara-screen \(reportedVersion) listening on \(socketPath); ax=\(grants.ax) screen=\(grants.screen) skylight=\(slPostToPid != nil) windowLocation=\(setWindowLocation != nil)")
   }
   private var keep: Any?
 
@@ -126,7 +126,7 @@ final class Helper {
   /// not push hello past the client's connect timeout. Displays come from the window server alone.
   func hello() -> JSON {
     let grants = grantWatch.read()
-    return ["helper_version": helperVersion, "protocol": protocolVersion, "pid": Int(getpid()),
+    return ["helper_version": reportedVersion, "protocol": protocolVersion, "pid": Int(getpid()),
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
