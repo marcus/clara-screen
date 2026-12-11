@@ -11,7 +11,8 @@ import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, WindowInfo } from '../types.ts'
 import { clamp } from './types.ts'
-import type { ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface } from './types.ts'
+import { ACT_EFFECTS } from './types.ts'
+import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -215,7 +216,11 @@ export class OffHelperPort implements HelperPort {
 
 // Typed ops
 
-export interface CaptureOptions { window?: number; display?: number; out?: string; edge?: number; quality?: number; annotate?: boolean; maxBytes?: number }
+export interface CaptureOptions {
+  window?: number; display?: number; out?: string; edge?: number; quality?: number; annotate?: boolean; maxBytes?: number
+  /** Only this part of the window, in window points from its top left. A helper that cannot crop sends the whole window, and its reply says so by its frame. */
+  rect?: Frame
+}
 export interface CaptureReply {
   path: string
   size: { width: number; height: number }
@@ -226,6 +231,12 @@ export interface CaptureReply {
   display?: number
   generation?: number
   ax?: string
+  /** The longest side the helper allowed, when it says so. */
+  edge?: number
+  /** True when the helper held the image below the edge asked for. */
+  clamped?: boolean
+  /** The part of the window the helper cut out, in window points, when it honoured `rect`. */
+  rect?: Frame
   raw: HelperReply
 }
 export interface AxTreeOptions {
@@ -267,7 +278,7 @@ export interface StreamFrame { stream: string; seq: number; tsMs: number; width:
 const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
 const frameOf = (raw: any): Frame => ({ x: Number(raw?.x ?? 0), y: Number(raw?.y ?? 0), width: Number(raw?.width ?? raw?.w ?? 0), height: Number(raw?.height ?? raw?.h ?? 0) })
 
-export function windowFromHelper(raw: HelperReply): WindowInfo & { front?: boolean; heldBy?: string } {
+export function windowFromHelper(raw: HelperReply): WindowInfo & { heldBy?: string } {
   return {
     window: Number(raw.window), frame: frameOf(raw.frame),
     ...(typeof raw.pid === 'number' ? { pid: raw.pid } : {}),
@@ -312,7 +323,7 @@ export class HelperClient {
     return await this.port.request('hello', { version: HELPER_PROTOCOL_VERSION }, 5_000) as HelperHello
   }
 
-  async windows(): Promise<(WindowInfo & { front?: boolean; heldBy?: string })[]> {
+  async windows(): Promise<(WindowInfo & { heldBy?: string })[]> {
     const reply = await this.request('windows')
     return (Array.isArray(reply.windows) ? reply.windows : []).map(windowFromHelper)
   }
@@ -326,7 +337,7 @@ export class HelperClient {
 
   async capture(options: CaptureOptions): Promise<CaptureReply> {
     const target = options.window !== undefined ? { window: options.window } : { display: options.display ?? 0 }
-    const reply = await this.request('capture', defined({ target, out: options.out, edge: options.edge, quality: options.quality, annotate: options.annotate, max_bytes: options.maxBytes }))
+    const reply = await this.request('capture', defined({ target, out: options.out, edge: options.edge, quality: options.quality, annotate: options.annotate, max_bytes: options.maxBytes, rect: options.rect }))
     return {
       path: String(reply.path), size: { width: Number(reply.size?.width ?? 0), height: Number(reply.size?.height ?? 0) }, scale: Number(reply.scale ?? 1),
       frame: frameOf(reply.frame),
@@ -335,6 +346,9 @@ export class HelperClient {
       ...(typeof reply.display === 'number' ? { display: reply.display } : {}),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.ax === 'string' ? { ax: reply.ax } : {}),
+      ...(typeof reply.edge === 'number' ? { edge: reply.edge } : {}),
+      ...(typeof reply.clamped === 'boolean' ? { clamped: reply.clamped } : {}),
+      ...(reply.rect && typeof reply.rect === 'object' ? { rect: frameOf(reply.rect) } : {}),
       raw: reply,
     }
   }
@@ -360,6 +374,8 @@ export class HelperClient {
       methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
+      ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),
+      ...(typeof reply.focus_restored === 'boolean' ? { focusRestored: reply.focus_restored } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
       raw: reply,

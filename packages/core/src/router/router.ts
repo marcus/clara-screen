@@ -203,7 +203,7 @@ export class IntentRouter {
   /** An act's reply as an outcome: input another window took did not reach its target. */
   private acted(result: ActResult, extra: Record<string, unknown> = {}): Outcome {
     if (result.blockedBy) return fail('blocked', `a window in front took the input${result.blockedBy.title ? `: ${result.blockedBy.title}` : ''}`, { terminal: true, detail: { blockedBy: result.blockedBy } })
-    return ok({ methodUsed: result.methodUsed, ...(result.acted ? { acted: result.acted } : {}), ...extra })
+    return ok({ methodUsed: result.methodUsed, ...(result.acted ? { acted: result.acted } : {}), ...(result.effect ? { effect: result.effect } : {}), ...extra })
   }
 
   private async axRef(window: number, t: TargetSpec, options: { menubar?: boolean; prefer?: readonly string[] } = {}): Promise<string | undefined> {

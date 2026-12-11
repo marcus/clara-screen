@@ -41,7 +41,18 @@ export interface RuntimeOptions {
   helper?: HelperPort
   /** For tests: how desktop_open finds and starts an app, instead of Launch Services. */
   launcher?: AppLauncher
+  /**
+   * The file shots are kept in between processes, or `off` for memory only (CLARA_SCREEN_SHOTS_FILE). Default:
+   * `~/Library/Caches/clara-screen/shots.json`, except with an injected `helper`, where the default is memory only so
+   * a test never writes to the home folder.
+   */
+  shotsPath?: string
+  /** How long desktop_open watches a just-started app's first window (see SessionOptions.openSettleMs). */
+  openSettleMs?: number
 }
+
+/** Where shots are kept between CLI invocations unless told otherwise. */
+export const defaultShotsPath = (): string => join(homedir(), 'Library/Caches/clara-screen/shots.json')
 
 export interface Runtime { session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string }
 
@@ -77,7 +88,12 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   const auditPath = options.auditPath ?? env('CLARA_SCREEN_AUDIT')
   const audit: AuditSink | undefined = auditPath ? { record: entry => appendFileSync(auditPath, JSON.stringify(entry) + '\n') } : undefined
   const id = options.caller ?? env('CLARA_SCREEN_CALLER') ?? `cli-${userInfo().username}`
-  const session = new DesktopSession({ registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}) })
+  const shotsGiven = options.shotsPath ?? env('CLARA_SCREEN_SHOTS_FILE') ?? (options.helper ? 'off' : defaultShotsPath())
+  const shotsPath = shotsGiven === 'off' ? undefined : shotsGiven
+  const session = new DesktopSession({
+    registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
+    ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
+  })
   return { session, registry, caller: { id, name: id }, warnings, ...(policyPath ? { policyPath } : {}) }
 }
 
@@ -117,8 +133,8 @@ export const TOOLS: readonly ToolDef[] = [
   { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here.', inputSchema: { type: 'object', properties: {} } },
   {
     name: 'desktop_look',
-    description: 'Screenshot a window. Returns a shot id and the image path; shot pixels can be used as targets.',
-    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer' }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+    description: 'Screenshot a window. Returns a shot id and the image path; shot pixels can be used as targets, in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied.',
+    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h".', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
   },
   {
     name: 'desktop_ax',
@@ -127,7 +143,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act, delivered exactly as asked. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A refusal names a blocker on the desktop in error.detail.blocker.',
+    description: 'One low-level act, delivered exactly as asked. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. A refusal names a blocker on the desktop in error.detail.blocker.',
     inputSchema: {
       type: 'object', required: ['act', 'window'],
       properties: {
@@ -145,16 +161,16 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. An app that policy hides or makes look-only is refused before it starts.',
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled). activated is what was asked; front is whether the app is in front now, which an app can do by itself. An app that policy hides or makes look-only is refused before it starts.',
     inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 5000).' } } },
   },
   {
     name: 'desktop_batch',
-    description: 'Run several tool calls in order on one connection and one window lease: no start-up cost per step, and the agent cursor stays put between them. For typing into cells, filling a form, or any run of steps planned ahead. Stops at the first step that fails unless continueOnError is set. Returns ok, completed, failedAt and a result or error per step.',
+    description: 'Run several tool calls in order on one connection and one window lease: no start-up cost per step, and the agent cursor stays put between them. For typing into cells, filling a form, or any run of steps planned ahead. Stops at the first step that fails unless continueOnError is set. A step with requireEffect: true fails as no_effect when its act was delivered and changed nothing (a background click that selected no cell), so the steps after it do not type into the wrong place; requireEffect: "changed" also fails it when the effect is unknown. Returns ok, completed, failedAt and a result or error per step.',
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
-        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name, such as desktop_act.' }, args: { type: 'object' } } } },
+        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name, such as desktop_act.' }, args: { type: 'object' }, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
         continueOnError: { type: 'boolean' },
       },
     },
@@ -215,12 +231,15 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   if (steps.length > MAX_BATCH_STEPS) throw bad(`a batch takes at most ${MAX_BATCH_STEPS} steps`)
   // The whole list is checked before the first step runs: a typo in step 9 must not leave steps 1 to 8 done.
   const calls = steps.map((step, i) => {
-    const s = step as { tool?: unknown; args?: unknown } | null
+    const s = step as { tool?: unknown; args?: unknown; requireEffect?: unknown; expectChanged?: unknown } | null
     if (!s || typeof s !== 'object' || typeof s.tool !== 'string') throw bad(`steps[${i}] needs a tool name`)
     if (s.tool === 'desktop_batch') throw bad(`steps[${i}]: a batch cannot hold a batch`)
     if (!TOOLS.some(t => t.name === s.tool)) throw bad(`steps[${i}]: unknown tool ${s.tool}`)
     if (s.args !== undefined && (s.args === null || typeof s.args !== 'object' || Array.isArray(s.args))) throw bad(`steps[${i}]: args is an object`)
-    return { tool: s.tool, args: (s.args ?? {}) as Args }
+    const wanted = s.requireEffect ?? s.expectChanged
+    if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is true or "changed"`)
+    if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
+    return { tool: s.tool, args: (s.args ?? {}) as Args, ...(wanted ? { requireEffect: wanted as true | 'changed' } : {}) }
   })
   const results: BatchStepResult[] = []
   let failedAt: number | undefined
@@ -230,6 +249,9 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     try {
       const result = await callTool(runtime, call.tool, call.args)
       entry = { tool: call.tool, ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
+      const missed = entry.ok && call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
+      // The step ran, so its result stays; the error says why the batch does not go on from here.
+      if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
     } catch (error) {
       entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
     }
@@ -242,6 +264,23 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   }
 }
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message)
+
+/** What an act or an intent says it did: `effect` on an act result, `detail.effect` on an intent's. */
+export function effectOf(result: unknown): string | undefined {
+  const r = result as { effect?: unknown; detail?: { effect?: unknown } } | null
+  const effect = r?.effect ?? r?.detail?.effect
+  return typeof effect === 'string' ? effect : undefined
+}
+function effectMissed(step: number, result: unknown, required: true | 'changed'): ScreenRefusal | undefined {
+  const effect = effectOf(result) ?? 'unknown'
+  if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
+  const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
+  const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
+  const message = effect === 'no_effect'
+    ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing, so the batch stopped before the steps that depend on it; look again, or retry it with method foreground`
+    : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
+  return new ScreenRefusal('no_effect', message, { retryable: true, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
+}
 const windowOf = (args: Args): number => {
   const w = typeof args.window === 'string' && /^-?\d+$/.test(args.window) ? Number(args.window) : args.window
   if (typeof w !== 'number' || !Number.isInteger(w)) throw bad('window must be a window number')
@@ -316,6 +355,18 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
   return out
 }
 
+/** A crop in either spelling, `{x, y, width, height}` (or `w`, `h`) or `"x,y,w,h"`, in window points. */
+export function cropOf(value: unknown): { x: number; y: number; width: number; height: number } {
+  const wrong = (): ScreenRefusal => bad('crop is {x, y, width, height} or "x,y,w,h" in window points, with a width and height above zero')
+  let n: unknown[]
+  if (typeof value === 'string') { n = value.split(','); if (n.length !== 4 || n.some(v => !String(v).trim())) throw wrong(); n = n.map(Number) }
+  else if (isObject(value)) n = [value.x, value.y, value.width ?? value.w, value.height ?? value.h]
+  else throw wrong()
+  const [x, y, width, height] = n
+  if (!finite(x) || !finite(y) || !finite(width) || !finite(height) || x < 0 || y < 0 || width <= 0 || height <= 0) throw wrong()
+  return { x, y, width, height }
+}
+
 const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(keys.filter(k => args[k] !== undefined && args[k] !== null).map(k => [k, args[k]]))
 
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
@@ -332,7 +383,11 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       return session.intent(caller, intent)
     }
     case 'desktop_windows': return { windows: await session.windows(caller) }
-    case 'desktop_look': return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']) })
+    case 'desktop_look': {
+      if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
+      const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
+      return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
+    }
     case 'desktop_ax': return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'maxBytes']) })
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
@@ -489,6 +544,7 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
       case 'caller': options.caller = value; used(); break
       case 'surface': options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
+      case 'shots-file': options.shotsPath = value; used(); break
       default: break
     }
   }

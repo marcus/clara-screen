@@ -17,6 +17,8 @@ export type ScreenErrorCode =
   | 'user_denied'
   // lookups and input
   | 'no_window' | 'no_shot' | 'bad_point' | 'bad_request' | 'bad_config'
+  // a batch step that had to change something was delivered and changed nothing: look again, or retry in the foreground
+  | 'no_effect'
   // infrastructure
   | 'unavailable' | 'no_grant' | 'vla_unavailable'
 
@@ -61,6 +63,8 @@ export interface WindowInfo {
   display?: number
   minimized?: boolean
   onScreen?: boolean
+  /** The window is the frontmost one, when the capability layer says which is. */
+  front?: boolean
   /** Bumped by the capability layer when the window's content structure changes. */
   generation?: number
   /** The window is part of macOS itself (menu bar extras, the Dock, Control Center). Listed unless `systemChrome` is switched off. */

@@ -147,10 +147,20 @@ export interface ActRequest {
 
 export interface BlockedBy { window?: number; title?: string; app?: string; bundle?: string }
 
+export type ActEffect = 'changed' | 'no_effect' | 'unknown'
+export const ACT_EFFECTS: readonly ActEffect[] = ['changed', 'no_effect', 'unknown']
+
 export interface ActResult {
   methodUsed: string
   generation?: number
   tookFocus?: boolean
+  /**
+   * What the act did, as far as the backend could tell: `changed`, `no_effect` (delivered, and nothing it watches
+   * moved), or `unknown` (nothing to watch, as on a custom canvas). Delivery is `methodUsed`; this is the verdict.
+   */
+  effect?: ActEffect
+  /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
+  focusRestored?: boolean
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
   acted?: { role?: string; label?: string }

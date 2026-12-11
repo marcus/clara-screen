@@ -24,7 +24,7 @@ import type { ActionClass, PolicyConfig } from '../policy/index.ts'
 import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
-import type { ApprovalHandler, AuditSink, Caller, Point, ShotPoint, WindowInfo } from '../types.ts'
+import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
 import { IntentRouter, describeIntent } from './router.ts'
 import type { Intent, IntentResult, RouteContext, RouteStep, TargetInput, TargetSpec } from './types.ts'
 
@@ -47,8 +47,22 @@ export interface SessionOptions {
   systemChrome?: boolean
   /** Whether the helper asks the person before it hands the foreground over. Unset leaves it to the helper. */
   promptForeground?: boolean
-  /** Apps where every act is `act.sensitive`. */
+  /**
+   * Apps where every act is `act.sensitive`. Default: `SENSITIVE_BUNDLES`, the system's own password and
+   * authentication prompts. Starting an app is never sensitive on this account: `open` is a background or a
+   * foreground act, and an app a person wants asked about first is `prompt` in the policy's `bundles`.
+   */
   sensitiveBundles?: readonly string[]
+  /**
+   * A JSON file shots are also kept in, so a shot one process took resolves in the next (a `look`, then an `act`
+   * on `shot:<id>:x,y`). Unset: memory only. Ignored when `shots` is given.
+   */
+  shotsPath?: string
+  /**
+   * How long `open` watches a just-started app's first window before it answers, so a splash screen that is about
+   * to close is not handed back as the app's window. Default 350; 0 answers with the first window listed.
+   */
+  openSettleMs?: number
   /** Where page screenshots go. Helper shots go where the helper puts them. */
   shotDir?: string
   /** How `open` finds and starts apps. Default: Launch Services on this Mac (`osascript` for the id, `/usr/bin/open`). */
@@ -67,8 +81,20 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   sensitive?: boolean
   targetDescription?: string
 }
-export interface LookOptions { window: number; out?: string; edge?: number; quality?: number; annotate?: boolean }
-export interface LookResult { shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string }
+export interface LookOptions {
+  window: number; out?: string; quality?: number; annotate?: boolean
+  /** The image's longest side in pixels. The helper has a ceiling of its own; the result says when it applied. */
+  edge?: number
+  /** Only this part of the window, in window points from its top left. */
+  crop?: Frame
+}
+export interface LookResult {
+  shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string
+  /** Set when an edge was asked for: what came back, and whether it is smaller than asked (the helper's ceiling, or a window with fewer pixels). */
+  edge?: { requested: number; longest: number; clamped: boolean; max?: number }
+  /** Set when a crop was asked for. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
+  crop?: { requested: Frame; applied: boolean; rect?: Frame }
+}
 export interface AxResult { window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string }
 export interface VlaRequest { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
 export interface OpenRequest {
@@ -79,7 +105,16 @@ export interface OpenRequest {
   /** How long to wait for a window of it to be listed. */
   timeoutMs?: number
 }
-export interface OpenResult { app: string; bundle: string; activated: boolean; windows: WindowInfo[]; waitedMs: number; timedOut?: boolean }
+export interface OpenResult {
+  app: string; bundle: string
+  /** Whether activation was asked for. What happened is `front`. */
+  activated: boolean
+  /** Whether one of the app's windows is the frontmost one now, from the window list. True with `activated: false` means the app or macOS brought it forward by itself. Missing when the list does not say. */
+  front?: boolean
+  windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
+  /** True when the first window listed (a splash screen) was gone or joined by another after the settle wait; `windows` is what was there after it. */
+  settled?: boolean
+}
 export interface AppLauncher {
   /** The bundle id of an app, by name or by the path of its bundle, without starting it. Undefined: no such app. */
   bundleOf(app: string): Promise<string | undefined>
@@ -88,7 +123,13 @@ export interface AppLauncher {
 }
 export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
 
-export const SENSITIVE_BUNDLES: readonly string[] = ['com.apple.systempreferences', 'com.apple.SecurityAgent', 'com.apple.LocalAuthentication.UIAgent']
+/**
+ * The system's own password and Touch ID prompts. System Settings is not here: it is driven like any app, macOS
+ * guards the settings that matter with its own authentication and privacy prompts, and a person who wants to be
+ * asked first sets `"com.apple.systempreferences": "prompt"` in the policy's `bundles`.
+ */
+export const SENSITIVE_BUNDLES: readonly string[] = ['com.apple.SecurityAgent', 'com.apple.LocalAuthentication.UIAgent']
+const OPEN_SETTLE_MS = 350
 const HELPER_LEASE_MS = 60_000
 const WINDOW_CACHE_MS = 1_500
 
@@ -143,7 +184,7 @@ export class DesktopSession {
       id: () => `cs_${randomUUID().slice(0, 12)}`,
       onEnd: lease => this.forgetHelperLease(lease),
     })
-    this.shots = options.shots ?? new Shots()
+    this.shots = options.shots ?? new Shots({ ...(options.shotsPath ? { path: options.shotsPath } : {}), ...(options.now ? { now: options.now } : {}) })
     this.router = options.router ?? new IntentRouter(this.registry, options.now ? { now: options.now } : {})
     this.sensitive = new Set((options.sensitiveBundles ?? SENSITIVE_BUNDLES).map(b => b.toLowerCase()))
     const helper = this.registry.helper
@@ -250,7 +291,12 @@ export class DesktopSession {
   /**
    * Starts an app and waits for a window of it to be listed. In the background unless `activate` is set, which is
    * a foreground act. The app's bundle id is found first, without starting it, so policy decides as it does for any
-   * act on that app: a hidden or look-only app is refused before it runs.
+   * act on that app: a hidden or look-only app is refused before it runs, and one the policy file marks `prompt` is
+   * asked about. Starting an app is never `act.sensitive` because of which app it is.
+   *
+   * An app that was not showing a window gets `openSettleMs` after its first one appears, and the list is read
+   * again: a splash screen that closed is replaced by the window that followed it. `activated` is what was asked;
+   * `front` is what the window list shows afterwards.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     const app = typeof request.app === 'string' ? request.app.trim() : ''
@@ -261,23 +307,41 @@ export class DesktopSession {
     await this.authorize(caller, 'observe.metadata')
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
-    const actionClass = this.actClass({ window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, activate)
+    const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
     await this.authorize(caller, actionClass, { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
     const started = this.now()
     const key = bundle.toLowerCase()
     const matching = async (): Promise<WindowInfo[]> => (await this.listWindows()).filter(w => !w.minimized && w.bundle?.toLowerCase() === key)
+    const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
+    // Only an app with no window yet can be showing a splash screen next.
+    const fresh = !(await matching()).length
     try { await launcher.launch(app, { activate }) } catch (error) {
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
       throw error
     }
     const deadline = Date.now() + Math.max(0, request.timeoutMs ?? 5_000)
+    const settleMs = fresh ? Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS) : 0
     let windows = await matching()
-    while (!windows.length && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, Math.min(200, Math.max(1, deadline - Date.now()))))
+    let first: number[] | undefined
+    for (;;) {
+      while (!windows.length && Date.now() < deadline) {
+        await sleep(Math.min(200, Math.max(1, deadline - Date.now())))
+        windows = await matching()
+      }
+      if (!windows.length || !settleMs || first) break
+      // The first window of a starting app may be its splash screen: give it a moment, then go by what is there.
+      // If nothing is, the wait for a window goes on until the deadline.
+      first = windows.map(w => w.window)
+      await sleep(settleMs)
       windows = await matching()
     }
-    this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window) } })
-    return { app, bundle, activated: activate, windows, waitedMs: this.now() - started, ...(windows.length ? {} : { timedOut: true }) }
+    const changed = first !== undefined && (first.length !== windows.length || windows.some(w => !first.includes(w.window)))
+    const front = windows.some(w => typeof w.front === 'boolean') ? windows.some(w => w.front === true) : undefined
+    this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...(front !== undefined ? { front } : {}) } })
+    return {
+      app, bundle, activated: activate, ...(front !== undefined ? { front } : {}), windows, waitedMs: this.now() - started,
+      ...(windows.length ? {} : { timedOut: true }), ...(changed ? { settled: true } : {}),
+    }
   }
 
   // Leases
@@ -351,6 +415,7 @@ export class DesktopSession {
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
     let result: LookResult, shot: Shot
+    let edgeMax: number | undefined, clamped: boolean | undefined, cropped: Frame | undefined
     if (page && (options.window < 0 || !this.registry.helper)) {
       const [jpeg, view] = await Promise.all([page.screenshot({ format: 'jpeg', quality: Math.round((options.quality ?? 0.85) * 100) }), page.viewport()])
       const dir = this.options.shotDir ?? join(tmpdir(), 'clara-screen-shots')
@@ -363,13 +428,21 @@ export class DesktopSession {
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
-      const reply = await helper.capture({ window: options.window, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}) })
+      const reply = await helper.capture({ window: options.window, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(options.crop ? { rect: options.crop } : {}) })
+      if (reply.edge !== undefined) edgeMax = reply.edge
+      if (reply.clamped !== undefined) clamped = reply.clamped
+      if (reply.rect) cropped = reply.rect
       shot = {
         id, caller: caller.id, kind: 'window', window: options.window, frame: reply.frame, scale: reply.scale, size: reply.size, at: this.now(), path: reply.path,
         ...(reply.windowFrame ? { windowFrame: reply.windowFrame } : {}), ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
       }
       result = { shot: id, path: reply.path, size: reply.size, scale: reply.scale, window: options.window, ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.ax ? { ax: reply.ax } : {}) }
     }
+    if (options.edge) {
+      const longest = Math.max(result.size.width, result.size.height)
+      result.edge = { requested: options.edge, longest, clamped: clamped ?? longest < options.edge, ...(edgeMax !== undefined ? { max: edgeMax } : {}) }
+    }
+    if (options.crop) result.crop = { requested: options.crop, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
     this.shots.add(shot)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
     return result

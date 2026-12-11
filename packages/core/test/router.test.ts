@@ -701,9 +701,13 @@ test('sensitive apps, look-only apps and profile bindings are honoured per call'
     config: { bundles: { 'com.apple.Notes': 'look' }, callers: { 'agent-b': 'readonly' }, trustTiers: { 'small-model': 'supervised' } },
     approvals: { requestApproval: async request => { asked.push(request); return { approved: request.caller.id === 'agent-a' } } },
   })
-  // System Settings is act.sensitive, which the default profile prompts for.
+  // System Settings is driven like any app: nobody is asked.
   assert.equal((await session.act(alice, { act: 'press', window: SETTINGS, target: { ref: 'e3' } })).methodUsed, 'auto')
-  assert.deepEqual(asked.map(r => r.actionClass), ['act.sensitive'])
+  assert.equal(asked.length, 0)
+  // The system's own password prompt is act.sensitive, which the default profile prompts for.
+  desktop.windows.push({ window: 16, pid: 6, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true })
+  await session.act(alice, { act: 'press', window: 16, target: { ref: 'e3' } })
+  assert.deepEqual(asked.map(r => [r.actionClass, r.bundle]), [['act.sensitive', 'com.apple.SecurityAgent']])
   // A caller can mark any act as sensitive.
   await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, sensitive: true })
   assert.equal(asked.length, 2)
@@ -716,8 +720,104 @@ test('sensitive apps, look-only apps and profile bindings are honoured per call'
   // Bob is bound to readonly; a small model is supervised.
   await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), refusal('policy_denied'))
   const small: Caller = { id: 'agent-c', name: 'Agent C', trustTier: 'small-model' }
-  await assert.rejects(session.act(small, { act: 'click', window: SETTINGS, target: { ref: 'e3' } }), refusal('approval_denied'))
+  await assert.rejects(session.act(small, { act: 'click', window: SETTINGS, target: { ref: 'e3' }, sensitive: true }), refusal('approval_denied'))
+  assert.equal(desktop.of('act').length, 3)
+})
+
+test('System Settings opens and is driven under the default profile with nobody to ask; password managers stay hidden and marked acts still prompt', async () => {
+  const launches: string[] = []
+  const ids: Record<string, string> = { 'System Settings': 'com.apple.systempreferences', '1Password': 'com.1password.1password', SecurityAgent: 'com.apple.SecurityAgent' }
+  const launcher = { bundleOf: async (app: string) => ids[app], launch: async (app: string) => { launches.push(app) } }
+  // No approval handler at all, as on the standalone CLI.
+  const { desktop, session, audit } = sessionFor({ launcher, openSettleMs: 0 })
+  assert.equal(session.policy.profileFor(alice).profile.name, 'concurrent')
+
+  const opened = await session.open(alice, { app: 'System Settings' })
+  assert.deepEqual([opened.bundle, opened.windows.map(w => w.window), launches], ['com.apple.systempreferences', [SETTINGS], ['System Settings']])
+  assert.equal(audit.find(e => e.event === 'screen.open')?.actionClass, 'act.background', 'starting an app is not a sensitive act')
+  assert.equal((await session.act(alice, { act: 'press', window: SETTINGS, target: { ref: 'e3' } })).methodUsed, 'auto')
+  const toggled = await session.intent(alice, { verb: 'click', window: SETTINGS, target: 'Save' })
+  assert.deepEqual([toggled.ok, toggled.backendUsed], [true, 'ax'])
+  assert.deepEqual(desktop.of('act').map(a => a.window), [SETTINGS, SETTINGS])
+  // Bringing it forward is a foreground act, not a sensitive one.
+  await session.open(alice, { app: 'System Settings', activate: true })
+  assert.equal(audit.filter(e => e.event === 'screen.open').at(-1)?.actionClass, 'act.foreground')
+
+  // A password manager is hidden: not listed, not opened, not driven.
+  assert.equal((await session.windows(alice)).some(w => w.window === VAULT), false)
+  await assert.rejects(session.open(alice, { app: '1Password' }), refusal('hidden_app'))
+  await assert.rejects(session.act(alice, { act: 'press', window: VAULT, target: { ref: 'e3' } }), refusal('hidden_app'))
+  // An act the caller marks sensitive still needs a person, and so does the system's password prompt.
+  await assert.rejects(session.act(alice, { act: 'press', window: SETTINGS, target: { ref: 'e3' }, sensitive: true }), refusal('approval_unavailable'))
+  desktop.windows.push({ window: 16, pid: 6, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true })
+  await assert.rejects(session.act(alice, { act: 'type', window: 16, text: 'hunter2' }), refusal('approval_unavailable'))
+  assert.deepEqual(launches, ['System Settings', 'System Settings'])
   assert.equal(desktop.of('act').length, 2)
+
+  // A person who wants to be asked about System Settings says so in the policy file, and then the launch asks too.
+  const strict = sessionFor({ launcher, openSettleMs: 0, config: { bundles: { 'com.apple.systempreferences': 'prompt' } } })
+  await assert.rejects(strict.session.open(alice, { app: 'System Settings' }), refusal('approval_unavailable'))
+  await assert.rejects(strict.session.act(alice, { act: 'press', window: SETTINGS, target: { ref: 'e3' } }), refusal('approval_unavailable'))
+  assert.equal(launches.length, 2)
+})
+
+test('open waits out a splash screen and says what is in front, apart from what was asked', async () => {
+  const app = { pid: 9, bundle: 'org.audacityteam.audacity', app: 'Audacity', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
+  const splash = { ...app, window: 70, title: '' }, main = { ...app, window: 71, title: 'Audacity', front: true }
+  const scripted = (after: (desktop: Desktop) => void, options: Partial<SessionOptions> = {}) => {
+    const made = sessionFor({ openSettleMs: 80, ...options, launcher: { bundleOf: async () => app.bundle, launch: async () => { made.desktop.windows.push(splash); setTimeout(() => after(made.desktop), 30) } } })
+    return made
+  }
+  const swap = (desktop: Desktop): void => { desktop.windows = desktop.windows.filter(w => w.window !== 70).concat(main) }
+
+  // The splash is listed first and is gone a moment later: the window that replaced it is the one returned.
+  const replaced = await scripted(swap).session.open(alice, { app: 'Audacity' })
+  assert.deepEqual([replaced.windows.map(w => w.window), replaced.settled, replaced.timedOut], [[71], true, undefined])
+  // It was started in the background and came forward by itself: both are said.
+  assert.deepEqual([replaced.activated, replaced.front], [false, true])
+
+  // With no settle wait the first window listed is the answer, as before.
+  const hasty = await scripted(swap, { openSettleMs: 0 }).session.open(alice, { app: 'Audacity' })
+  assert.deepEqual([hasty.windows.map(w => w.window), hasty.settled], [[70], undefined])
+
+  // The splash closes before the main window is up: the wait for a window goes on.
+  const gap = await scripted(desktop => { desktop.windows = desktop.windows.filter(w => w.window !== 70); setTimeout(() => desktop.windows.push({ ...main, front: false }), 150) }).session.open(alice, { app: 'Audacity' })
+  assert.deepEqual([gap.windows.map(w => w.window), gap.settled, gap.front], [[71], true, false])
+  // And when none ever comes, that is a timeout, not a dead window number.
+  const dead = await scripted(desktop => { desktop.windows = desktop.windows.filter(w => w.window !== 70) }).session.open(alice, { app: 'Audacity', timeoutMs: 200 })
+  assert.deepEqual([dead.windows, dead.timedOut], [[], true])
+
+  // A window that stays is returned unchanged, and an app that already had one is not waited on.
+  const steady = scripted(() => {})
+  const kept = await steady.session.open(alice, { app: 'Audacity' })
+  assert.deepEqual([kept.windows.map(w => w.window), kept.settled, kept.front], [[70], undefined, undefined])
+  const lists = steady.desktop.of('windows').length
+  await steady.session.open(alice, { app: 'Audacity', activate: true })
+  assert.equal(steady.desktop.of('windows').length, lists + 2, 'one list before the launch and one after: no settle read')
+})
+
+test('an act says what it did apart from how it was delivered, and a look says when its edge was clamped or its crop applied', async () => {
+  const { desktop, session } = sessionFor()
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: f.act === 'click' ? 'no_effect' : f.act === 'type' ? 'changed' : 'odd', took_focus: true, focus_restored: f.act === 'type' })
+  const click = await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 98, y: 182 } }, method: 'event' })
+  assert.deepEqual([click.methodUsed, click.effect, click.tookFocus, click.focusRestored], ['event', 'no_effect', true, false])
+  const typed = await session.act(alice, { act: 'type', window: MAIL, text: 'Drink' })
+  assert.deepEqual([typed.effect, typed.focusRestored], ['changed', true])
+  assert.equal('effect' in await session.act(alice, { act: 'keys', window: MAIL, keys: ['return'] }), false, 'a verdict the helper did not give is not made up')
+  // An intent carries the verdict of the act that did it.
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'unknown' })
+  assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).detail?.effect, 'unknown')
+
+  // This helper caps the long side at 1600 pixels and cannot crop.
+  const wide = await session.look(alice, { window: MAIL, edge: 3008, crop: { x: 10, y: 20, width: 300, height: 40 } })
+  const sent = desktop.of('capture').at(-1)!
+  assert.deepEqual([sent.target, sent.edge, sent.rect], [{ window: MAIL }, 3008, { x: 10, y: 20, width: 300, height: 40 }])
+  assert.deepEqual(wide.edge, { requested: 3008, longest: 1600, clamped: true })
+  assert.deepEqual(wide.crop, { requested: { x: 10, y: 20, width: 300, height: 40 }, applied: false })
+  const fits = await session.look(alice, { window: MAIL, edge: 1280 })
+  assert.deepEqual([fits.edge, fits.crop], [{ requested: 1280, longest: 1600, clamped: false }, undefined])
+  const plain = await session.look(alice, { window: MAIL })
+  assert.deepEqual([plain.edge, 'edge' in desktop.of('capture').at(-1)!, 'rect' in desktop.of('capture').at(-1)!], [undefined, false, false])
 })
 
 // Session: many agents

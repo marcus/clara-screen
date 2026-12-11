@@ -6,7 +6,7 @@
  */
 import { BACKEND_IDS, ScreenRefusal, VlaBackend } from '../../core/src/index.ts'
 import { readFileSync } from 'node:fs'
-import { TOOLS, VERSION, actTargetOf, callTool, createRuntime, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed } from './mcp.ts'
+import { TOOLS, VERSION, actTargetOf, callTool, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -17,8 +17,12 @@ Commands
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
   windows                               list windows
   open --app "Numbers" [--activate] [--timeout-ms n]
-                                        start an app behind what is in front and wait for its window
-  look --window N [--out file.jpg] [--annotate]
+                                        start an app behind what is in front and wait for its window; a splash
+                                        screen is waited out. activated is what was asked, front what happened
+  look --window N [--out file.jpg] [--annotate] [--edge 1920] [--crop x,y,w,h] [--quality 0.8]
+                                        --edge is the longest side in pixels; the reply's edge says when it was
+                                        clamped. --crop is part of the window in window points; the reply's crop
+                                        says whether it was applied. The shot id works in later commands too
   ax --window N [--query text] [--role r] [--menubar] [--ref e12]
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
@@ -27,11 +31,15 @@ Commands
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
          drag also takes --from P for --target, as intent drag does; --method foreground takes the foreground itself
+         the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
+         whether the window that was in front is in front again
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{...}}, ...]' [--continue-on-error]
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
+                                        a step with "requireEffect": true stops the batch as no_effect when its act
+                                        changed nothing (click a cell, then type); "changed" also stops on unknown
   lease list|hold|release [--window N|foreground]
   tools                                 the tool table shared with the MCP server
   call <tool> [--args '{...}']          run any tool with JSON arguments
@@ -48,6 +56,8 @@ Options
   --profile <name>        override the default profile: readonly, supervised, concurrent, unattended
   --caller <id>           who is asking (CLARA_SCREEN_CALLER)
   --audit <file>          append the audit trail as JSON lines (CLARA_SCREEN_AUDIT)
+  --shots-file <file|off> where shot ids are kept between commands (CLARA_SCREEN_SHOTS_FILE,
+                          else ~/Library/Caches/clara-screen/shots.json); off keeps them in memory only
   --compact               one-line JSON
 `
 
@@ -112,7 +122,10 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined
       return { name: 'desktop_policy', args: defined({ action, actionClass: text(flags, 'class'), bundle: text(flags, 'bundle'), userActive, caller: text(flags, 'for'), trustTier: text(flags, 'trust-tier') }) }
     }
-    case 'look': return { name: 'desktop_look', args: defined({ window, out: text(flags, 'out'), edge: number(flags, 'edge'), quality: number(flags, 'quality'), annotate: flags.annotate }) }
+    case 'look': {
+      const crop = text(flags, 'crop')
+      return { name: 'desktop_look', args: defined({ window, out: text(flags, 'out'), edge: number(flags, 'edge'), crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), quality: number(flags, 'quality'), annotate: flags.annotate }) }
+    }
     case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
       if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu or scroll_until')

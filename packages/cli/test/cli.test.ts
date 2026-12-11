@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -13,7 +13,7 @@ import { rmSync } from 'node:fs'
 import { ScreenRefusal, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { main, toolCall } from '../src/cli.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, runtimeOptionsFromArgv, toolFailed } from '../src/mcp.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -24,8 +24,10 @@ const POLICY = join(scratch, 'policy.json')
 writeFileSync(POLICY, JSON.stringify({ version: 1, bundles: { 'com.apple.Notes': 'look' } }))
 const SHOT = join(scratch, 'shot.jpg')
 writeFileSync(SHOT, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+// Shot ids stay in memory unless a test names a file of its own: nothing here writes to the home folder.
+process.env.CLARA_SCREEN_SHOTS_FILE = 'off'
 // Nothing here may reach a real screen: the helper is off for every process we start.
-const ENV = { ...process.env, CLARA_SCREEN_SOCKET: 'off', CLARA_SCREEN_POLICY: POLICY, CLARA_SCREEN_VLA_URLS: '', CLARA_SCREEN_CDP_URL: '', CLARA_SCREEN_CALLER: '', CLARA_SCREEN_AUDIT: '' }
+const ENV = { ...process.env, CLARA_SCREEN_SOCKET: 'off', CLARA_SCREEN_SHOTS_FILE: 'off', CLARA_SCREEN_POLICY: POLICY, CLARA_SCREEN_VLA_URLS: '', CLARA_SCREEN_CDP_URL: '', CLARA_SCREEN_CALLER: '', CLARA_SCREEN_AUDIT: '' }
 const OFF = ['--socket', 'off', '--policy', POLICY]
 
 /** Runs the CLI in this process and collects what it printed. */
@@ -282,17 +284,18 @@ test('open starts an app in the background, waits for its window, and only comes
   await assert.rejects(callTool(rt, 'desktop_open', { app: 'Notes' }), refusedAs('look_only'))
   await assert.rejects(callTool(rt, 'desktop_open', { app: '1Password' }), refusedAs('hidden_app'))
   await assert.rejects(callTool(rt, 'desktop_open', { app: 'Nope' }), (e: unknown) => refusedAs('unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'no_such_app')
-  // System Settings is a sensitive app: opening it is the strictest class, which this profile asks about, and nobody is here to ask.
-  await assert.rejects(callTool(rt, 'desktop_open', { app: 'System Settings' }), refusedAs('approval_unavailable'))
   for (const bad of [{}, { app: '' }, { app: '   ' }, { app: '-b com.apple.Terminal' }]) await assert.rejects(callTool(rt, 'desktop_open', bad), refusedAs('bad_request'), JSON.stringify(bad))
   assert.equal(launches.length, 3, 'none of those started anything')
   assert.equal(launcher.asked.includes('-b com.apple.Terminal'), false, 'an option-like name never reaches a command line')
+  // System Settings starts like any app, with nobody to ask: a launch is not a sensitive act.
+  const settings = await callTool(rt, 'desktop_open', { app: 'System Settings', timeoutMs: 60 }) as { bundle: string; timedOut?: boolean }
+  assert.deepEqual([settings.bundle, settings.timedOut, launches.at(-1)], ['com.apple.systempreferences', true, { app: 'System Settings', activate: false }])
   rt.session.close()
 
   // The readonly profile denies the launch, and a launch that fails is a refusal the caller can read.
   const readonly = await createRuntime({ helper: new MemoryHelper(), policyPath: POLICY, caller: 'tester', profile: 'readonly', launcher })
   await assert.rejects(callTool(readonly, 'desktop_open', { app: 'Numbers' }), refusedAs('policy_denied'))
-  assert.equal(launches.length, 3)
+  assert.equal(launches.length, 4)
   readonly.session.close()
   const broken = await createRuntime({ helper: new MemoryHelper(), policyPath: POLICY, caller: 'tester', launcher: { bundleOf: launcher.bundleOf, launch: async app => { throw new ScreenRefusal('unavailable', `could not open ${app}: LSOpenURLsWithRole() failed`) } } })
   await assert.rejects(callTool(broken, 'desktop_open', { app: 'Numbers' }), (e: unknown) => refusedAs('unavailable')(e) && /LSOpenURLsWithRole/.test((e as Error).message))
@@ -301,6 +304,175 @@ test('open starts an app in the background, waits for its window, and only comes
   const headless = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: POLICY })
   await assert.rejects(callTool(headless, 'desktop_open', { app: 'Numbers' }), refusedAs('unavailable'))
   headless.session.close()
+})
+
+/** A helper whose windows, captures and act replies a test sets. */
+class ScriptedHelper extends MemoryHelper {
+  capture: Record<string, unknown> = {}
+  act: (fields: Record<string, any>) => HelperReply = f => ({ method_used: f.method ?? 'auto' })
+  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    const reply = await super.request(op, op === 'act' ? { ...fields, method: undefined } : fields)
+    if (op === 'capture') return { ...reply, ...this.capture }
+    if (op === 'act') return this.act(fields as Record<string, any>)
+    return reply
+  }
+}
+
+test('a shot taken by one invocation resolves in the next through the shots file, and expired or stale ones are refused', async () => {
+  const dir = mkdtempSync(join(scratch, 'shots-'))
+  const file = join(dir, 'nested', 'shots.json')
+  // The flag and the variable name the file; a test helper without either keeps shots in memory.
+  assert.deepEqual(runtimeOptionsFromArgv(['look', '--window', '11', '--shots-file', file]), { shotsPath: file })
+  assert.match(defaultShotsPath(), /Library\/Caches\/clara-screen\/shots\.json$/)
+  assert.equal((await runtime()).rt.session.shots.file, undefined)
+  const sheet = (generation: number) => ({ window: 40, bundle: 'com.apple.iWork.Numbers', app: 'Numbers', title: 'Blank', frame: { x: 50, y: 60, width: 800, height: 600 }, onscreen: true, generation })
+  const invocation = async (generation = 1) => {
+    const helper = new ScriptedHelper()
+    helper.extraWindows = [sheet(generation)]
+    return { helper, rt: await createRuntime({ helper, policyPath: POLICY, caller: 'tester', shotsPath: file }) }
+  }
+
+  // clara-screen look --window 40
+  const first = await invocation()
+  const look = await callTool(first.rt, 'desktop_look', { window: 40 }) as { shot: string }
+  first.rt.session.close()
+  const saved = JSON.parse(readFileSync(file, 'utf8')) as { version: number; shots: Record<string, unknown>[] }
+  assert.deepEqual(saved.shots, [{ id: look.shot, caller: 'tester', kind: 'window', window: 40, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 1600, height: 1200, scale: 2, generation: 1, at: saved.shots[0]!.at }])
+  assert.deepEqual(readdirSync(join(dir, 'nested')), ['shots.json'], 'written whole and renamed: no temp file is left')
+
+  // clara-screen act click --window 40 --target shot:<id>:100,185, in a process that never took the shot.
+  const call = toolCall(['act', 'click'], { window: '40', target: `shot:${look.shot}:100,185` })
+  const second = await invocation()
+  assert.equal(second.rt.session.shots.size, 0)
+  await callTool(second.rt, call.name, call.args)
+  assert.deepEqual(second.helper.of('act').map(a => a.target), [{ point: { x: 50, y: 92.5 } }], 'shot pixels became window points')
+  // A batch in a third process, and a second look there, share the file.
+  const third = await invocation()
+  const batch = await callTool(third.rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'click', window: 40, target: `shot:${look.shot}:200,100` } }] }) as { ok: boolean }
+  assert.equal(batch.ok, true)
+  const again = await callTool(third.rt, 'desktop_look', { window: 40 }) as { shot: string }
+  assert.deepEqual((JSON.parse(readFileSync(file, 'utf8')) as typeof saved).shots.map(s => s.id), [look.shot, again.shot])
+  third.rt.session.close()
+  second.rt.session.close()
+
+  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
+  // The window's content changed since the shot: its pixels mean nothing now.
+  const changed = await invocation(2)
+  await assert.rejects(callTool(changed.rt, call.name, call.args), refusedAs('stale_shot'))
+  assert.equal(changed.helper.of('act').length, 0)
+  changed.rt.session.close()
+  // A shot of another window is not a point in this one, and an id nobody took is no shot.
+  const other = await invocation()
+  await assert.rejects(callTool(other.rt, 'desktop_act', { act: 'click', window: 11, target: `shot:${look.shot}:100,185` }), refusedAs('bad_point'))
+  await assert.rejects(callTool(other.rt, 'desktop_act', { act: 'click', window: 40, target: 'shot:shot_nope:1,1' }), refusedAs('no_shot'))
+  other.rt.session.close()
+
+  // Thirty-one minutes later the shot has expired, and the next look drops it from the file.
+  writeFileSync(file, JSON.stringify({ version: 1, shots: saved.shots.map(s => ({ ...s, at: Date.now() - 31 * 60_000 })) }))
+  const late = await invocation()
+  await assert.rejects(callTool(late.rt, call.name, call.args), refusedAs('no_shot'))
+  const fresh = await callTool(late.rt, 'desktop_look', { window: 40 }) as { shot: string }
+  assert.deepEqual((JSON.parse(readFileSync(file, 'utf8')) as typeof saved).shots.map(s => s.id), [fresh.shot])
+  // A damaged file is no shots, and the next look replaces it.
+  writeFileSync(file, '{"shots": [{"id": 7}, "x"')
+  await assert.rejects(callTool(late.rt, call.name, call.args), refusedAs('no_shot'))
+  const healed = await callTool(late.rt, 'desktop_look', { window: 40 }) as { shot: string }
+  assert.deepEqual((JSON.parse(readFileSync(file, 'utf8')) as typeof saved).shots.map(s => s.id), [healed.shot])
+  late.rt.session.close()
+
+  // With the file off, a shot another process took is unknown, and the refusal says why.
+  const memory = await createRuntime({ helper: new ScriptedHelper(), policyPath: POLICY, caller: 'tester', shotsPath: 'off' })
+  await assert.rejects(callTool(memory, 'desktop_act', { act: 'click', window: 11, target: `shot:${healed.shot}:1,1` }), (e: unknown) => refusedAs('no_shot')(e) && /another process/.test((e as Error).message))
+  memory.session.close()
+  assert.equal(existsSync(join(scratch, 'shots.json')), false)
+})
+
+test('look takes --edge and --crop, and the reply says what the helper did with them', async () => {
+  assert.deepEqual(toolCall(['look'], { window: '11', edge: '3008', crop: '10,20,300,40', quality: '0.9' }), { name: 'desktop_look', args: { window: 11, edge: 3008, crop: { x: 10, y: 20, width: 300, height: 40 }, quality: 0.9 } })
+  assert.deepEqual(toolCall(['look'], { window: '11', crop: '{"x":1,"y":2,"w":30,"h":4}' }).args.crop, { x: 1, y: 2, width: 30, height: 4 })
+  for (const bad of ['1,2,3', '1,2,0,4', 'a,b,c,d', '1,2,3,4,5', '-1,2,3,4', '{"x":1}']) {
+    const wrong = await run('look', '--window', '11', '--crop', bad, ...OFF)
+    assert.deepEqual([wrong.code, /--crop is \{x, y, width, height\} or "x,y,w,h"/.test(wrong.err)], [2, true], bad)
+  }
+  assert.equal((await run('look', '--window', '11', '--edge', 'big', ...OFF)).code, 2)
+  const help = (await run('help')).out
+  for (const word of ['--edge 1920', '--crop x,y,w,h', '--shots-file', 'requireEffect', 'no_effect', 'focusRestored', 'front what happened']) assert.ok(help.includes(word), word)
+  const schema = TOOLS.find(t => t.name === 'desktop_look')!.inputSchema.properties
+  assert.ok(schema.edge && schema.crop)
+
+  // This helper holds the long side at 1600 pixels and cannot crop: both are said, and the shot is of the whole window.
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const capped = await callTool(rt, 'desktop_look', { window: 11, edge: 3008, crop: '10,20,300,40' }) as { shot: string; edge: unknown; crop: unknown }
+  assert.deepEqual([helper.of('capture')[0]!.edge, helper.of('capture')[0]!.rect], [3008, { x: 10, y: 20, width: 300, height: 40 }])
+  assert.deepEqual([capped.edge, capped.crop], [{ requested: 3008, longest: 1600, clamped: true }, { requested: { x: 10, y: 20, width: 300, height: 40 }, applied: false }])
+  await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: `shot:${capped.shot}:100,40` })
+  assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 50, y: 20 } })
+
+  // A helper that crops says so, and names its ceiling: shot pixels then start at the crop's corner.
+  helper.capture = { size: { width: 600, height: 80 }, frame: { x: 10, y: 20, width: 300, height: 40 }, window_frame: { x: 0, y: 0, width: 800, height: 600 }, rect: { x: 10, y: 20, width: 300, height: 40 }, edge: 1920, clamped: false }
+  const cut = await callTool(rt, 'desktop_look', { window: 11, edge: 600, crop: { x: 10, y: 20, width: 300, height: 40 } }) as { shot: string; size: unknown; edge: unknown; crop: unknown }
+  assert.deepEqual([cut.size, cut.edge, cut.crop], [{ width: 600, height: 80 }, { requested: 600, longest: 600, clamped: false, max: 1920 }, { requested: { x: 10, y: 20, width: 300, height: 40 }, applied: true, rect: { x: 10, y: 20, width: 300, height: 40 } }])
+  await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: `shot:${cut.shot}:100,40` })
+  assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 60, y: 40 } })
+
+  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
+  for (const bad of [{ crop: [1, 2, 3, 4] }, { crop: { x: 0, y: 0, width: 0, height: 5 } }, { edge: 0 }, { edge: 'wide' }]) await assert.rejects(callTool(rt, 'desktop_look', { window: 11, ...bad }), refusedAs('bad_request'), JSON.stringify(bad))
+  rt.session.close()
+})
+
+test('an act reports its effect at the top level, and a batch step that requires one stops the batch when nothing changed', async () => {
+  const helper = new ScriptedHelper()
+  // A background click that selects no cell: delivered, and nothing moved. Typing always lands somewhere.
+  let click = 'no_effect'
+  helper.act = f => ({ ok: true, method_used: f.method ?? 'auto', effect: f.act === 'click' ? click : 'changed', took_focus: f.act === 'click', ...(f.act === 'click' ? { focus_restored: false } : {}) })
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const alone = await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: 'point:98,182' }) as Record<string, unknown>
+  assert.deepEqual([alone.methodUsed, alone.effect, alone.tookFocus, alone.focusRestored], ['auto', 'no_effect', true, false])
+  const cell = { tool: 'desktop_act', args: { act: 'click', window: 11, target: 'point:98,182' } }
+  const type = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Drink\tPrice' } }
+  type Batch = { ok: boolean; completed: number; failedAt?: number; stopped?: boolean; results: { ok: boolean; result?: any; error?: { code: string; message: string; retryable?: boolean; detail?: any } }[] }
+  const typed = (): number => helper.of('act').filter(a => a.act === 'type').length
+
+  // Without the flag the batch goes on, as it always did: the result still says no_effect.
+  const blind = await callTool(rt, 'desktop_batch', { steps: [cell, type] }) as Batch
+  assert.deepEqual([blind.ok, blind.completed, blind.results[0]!.result.effect, typed()], [true, 2, 'no_effect', 1])
+
+  // With it, the text is never typed into the wrong cell.
+  const guarded = await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: true }, type] }) as Batch
+  assert.deepEqual([guarded.ok, guarded.completed, guarded.failedAt, guarded.stopped, guarded.results.length, typed()], [false, 0, 0, true, 1, 1])
+  const failed = guarded.results[0]!
+  assert.deepEqual([failed.ok, failed.result.effect, failed.error!.code, failed.error!.retryable, failed.error!.detail], [false, 'no_effect', 'no_effect', true, { step: 0, effect: 'no_effect', required: 'not_no_effect', methodUsed: 'auto' }])
+  assert.match(failed.error!.message, /steps\[0\] was delivered by auto and changed nothing.*method foreground/)
+  assert.equal(toolFailed('desktop_batch', guarded), true)
+  // expectChanged is the same flag, and continueOnError still runs the rest.
+  const onward = await callTool(rt, 'desktop_batch', { steps: [{ ...cell, expectChanged: true }, type], continueOnError: true }) as Batch
+  assert.deepEqual([onward.ok, onward.failedAt, onward.results.map(r => r.ok), typed()], [false, 0, [false, true], 2])
+
+  // A canvas with nothing to watch is unknown: true lets it pass, "changed" does not.
+  click = 'unknown'
+  assert.equal((await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: true }, type] }) as Batch).ok, true)
+  const strict = await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: 'changed' }, type] }) as Batch
+  assert.deepEqual([strict.ok, strict.results[0]!.error!.code, strict.results[0]!.error!.detail.effect, strict.results[0]!.error!.detail.required, typed()], [false, 'no_effect', 'unknown', 'changed', 3])
+  click = 'changed'
+  const fine = await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: 'changed' }, { ...type, requireEffect: true }] }) as Batch
+  assert.deepEqual([fine.ok, fine.completed, typed()], [true, 2, 4])
+  // An intent step is held to the same thing, by the effect of the act that did it.
+  click = 'no_effect'
+  helper.act = f => ({ method_used: f.method ?? 'auto', effect: 'no_effect' })
+  const intent = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' }, requireEffect: true }, type] }) as Batch
+  assert.deepEqual([intent.ok, intent.results[0]!.result.ok, intent.results[0]!.error!.code, intent.results[0]!.error!.detail.methodUsed, intent.results.length], [false, true, 'no_effect', 'ax', 1])
+
+  // The flag is checked with the rest of the list, before anything runs.
+  const before = helper.of('act').length
+  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
+  await assert.rejects(callTool(rt, 'desktop_batch', { steps: [type, { ...cell, requireEffect: 'yes' }] }), refusedAs('bad_request'))
+  await assert.rejects(callTool(rt, 'desktop_batch', { steps: [type, { tool: 'desktop_windows', requireEffect: true }] }), refusedAs('bad_request'))
+  assert.equal(helper.of('act').length, before)
+  // From the command line, the flag rides in the steps.
+  const parsed = toolCall(['batch'], { steps: JSON.stringify([{ ...cell, requireEffect: true }, type]) })
+  assert.deepEqual((parsed.args.steps as { requireEffect?: boolean }[]).map(s => s.requireEffect), [true, undefined])
+  rt.session.close()
 })
 
 test('an audit file gets a line per decision', async () => {

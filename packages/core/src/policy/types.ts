@@ -8,7 +8,7 @@ import type { Caller, ScreenErrorCode } from '../types.ts'
  * - observe.pixels: screenshots, video frames
  * - act.background: AX actions, window-targeted events, CDP
  * - act.foreground: focus or raise, the real pointer, global shortcuts
- * - act.sensitive: secure fields, payment sheets, system settings, destructive or external actions
+ * - act.sensitive: secure fields, payment and authentication sheets, and any act the caller marks as sensitive
  */
 export type ActionClass = 'observe.metadata' | 'observe.ax' | 'observe.pixels' | 'act.background' | 'act.foreground' | 'act.sensitive'
 
