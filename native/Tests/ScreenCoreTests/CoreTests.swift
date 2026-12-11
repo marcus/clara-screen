@@ -34,7 +34,7 @@ final class GeometryTests: XCTestCase {
     // A small window on the 1x display is never upscaled.
     let small = Shot.outputSize(points: CGSize(width: 400, height: 300), scale: 1, edge: 1280)
     XCTAssertEqual(small.width, 400); XCTAssertEqual(small.height, 300)
-    XCTAssertEqual(Shot.clampEdge(5000), 1920); XCTAssertEqual(Shot.clampEdge(nil), 1280)
+    XCTAssertEqual(Shot.clampEdge(5000), 3840); XCTAssertEqual(Shot.clampEdge(nil), 1280); XCTAssertEqual(Shot.clampEdge(10), 64)
   }
 
   func testWindowLocalPointsOnTheSecondDisplay() {

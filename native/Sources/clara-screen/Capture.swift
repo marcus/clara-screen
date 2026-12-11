@@ -50,10 +50,27 @@ enum Capture {
     var fit: String?
     /// The window's global frame when the shot covers only part of it (fit "display_region"), so pixels map back.
     var windowFrame: CGRect?
+    /// The longest side the shot was sized to, and whether the requested edge was cut down (or raised) to it.
+    var edge = 0
+    var clamped = false
   }
 
   /// Captures a target from a request: {window}, {display}, {desktop: true} or {region, display}.
-  static func shot(_ target: JSON, edge: Int, displays: DisplayMap, systemChrome: Bool = true) throws -> Shot {
+  /// `edge` nil is the default size (Shot.resolveEdge); an explicit one is honoured up to its cap and says when it was not.
+  static func shot(_ target: JSON, edge requested: Int?, displays: DisplayMap, systemChrome: Bool = true) throws -> Shot {
+    var edge = ScreenCore.Shot.defaultEdge, clamped = false
+    func resolve(_ points: CGSize, _ scale: CGFloat) {
+      let r = ScreenCore.Shot.resolveEdge(requested: requested, points: points, scale: scale)
+      edge = r.edge; clamped = r.clamped
+    }
+    var shot = try sized(target, displays: displays, systemChrome: systemChrome, resolve: resolve) { edge }
+    shot.edge = edge; shot.clamped = clamped
+    return shot
+  }
+
+  private static func sized(_ target: JSON, displays: DisplayMap, systemChrome: Bool, resolve: (CGSize, CGFloat) -> Void,
+                            edge current: () -> Int) throws -> Shot {
+    var edge: Int { current() }
     let content = try content()
     if let wid = (target["window"] as? NSNumber)?.uint32Value {
       guard let info = Windows.info(wid, systemChrome: systemChrome) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
@@ -68,6 +85,8 @@ enum Capture {
       let filter = SCContentFilter(desktopIndependentWindow: w)
       let cr = filter.contentRect
       let contentSize = cr.isEmpty ? w.frame.size : cr.size
+      // The edge is settled from the window's own size, so a popup widening the content does not change the answer.
+      resolve(info.frame.size, scale)
       let out = ScreenCore.Shot.outputSize(points: contentSize, scale: scale, edge: edge)
       let s = CGFloat(out.width) / max(1, contentSize.width)
       switch ScreenCore.Shot.windowFit(content: cr, window: info.frame, scale: s) {
@@ -86,6 +105,7 @@ enum Capture {
         let frame = info.frame.intersection(d.frame)
         guard !frame.isNull, frame.width >= 1, frame.height >= 1 else { throw ScreenError(.failed, "window \(wid) is off screen") }
         log("capture \(wid): content \(cr) does not place the window \(info.frame); captured its screen region")
+        resolve(frame.size, d.scale)
         let out = ScreenCore.Shot.outputSize(points: frame.size, scale: d.scale, edge: edge)
         let img = try image(SCContentFilter(display: scd, excludingApplications: excluded(content), exceptingWindows: []), width: out.width, height: out.height,
                             source: CGRect(x: frame.minX - d.frame.minX, y: frame.minY - d.frame.minY, width: frame.width, height: frame.height))
@@ -95,6 +115,7 @@ enum Capture {
     if target["desktop"] as? Bool == true {
       let all = displays.desktop
       let maxScale = displays.displays.map(\.scale).max() ?? 2
+      resolve(all.size, maxScale)
       let out = ScreenCore.Shot.outputSize(points: all.size, scale: maxScale, edge: edge)
       let s = CGFloat(out.width) / all.width
       guard let ctx = CGContext(data: nil, width: out.width, height: out.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -127,6 +148,7 @@ enum Capture {
       guard !frame.isNull, frame.width >= 1, frame.height >= 1 else { throw ScreenError(.badRequest, "region is outside display \(d.id)") }
       source = CGRect(x: frame.minX - d.frame.minX, y: frame.minY - d.frame.minY, width: frame.width, height: frame.height)
     }
+    resolve(frame.size, d.scale)
     let out = ScreenCore.Shot.outputSize(points: frame.size, scale: d.scale, edge: edge)
     let img = try image(SCContentFilter(display: scd, excludingApplications: excluded(content), exceptingWindows: []),
                         width: out.width, height: out.height, source: source)

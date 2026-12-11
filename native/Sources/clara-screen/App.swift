@@ -116,7 +116,8 @@ final class Helper {
   func capture(_ r: Request) throws -> JSON {
     if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
     let target = try r.require(r.object("target"), "target")
-    let edge = Shot.clampEdge(r.int("edge"))
+    // Sized against the target once its shape is known (Shot.resolveEdge): a thin strip may exceed the usual cap.
+    let edge = r.int("edge")
     let quality = min(1, max(0.3, r.double("quality") ?? 0.75))
     let t0 = Date()
     let shot = try Capture.shot(target, edge: edge, displays: Displays.current(), systemChrome: try r.systemChrome())
@@ -156,6 +157,10 @@ final class Helper {
     }
     if let d = shot.display { reply["display"] = Int(d) }
     if let fit = shot.fit { reply["fit"] = fit }
+    // Whether the requested edge was cut down (or raised) to the one used, so a caller never mistakes a capped
+    // shot for the size it asked for.
+    reply["edge"] = shot.edge; reply["clamped"] = shot.clamped
+    if shot.clamped, let edge { reply["requested_edge"] = edge }
     if let ax { reply["ax"] = ax.text; reply["refs"] = ax.refs; reply["truncated"] = ax.truncated }
     return reply
   }
@@ -206,13 +211,23 @@ final class Helper {
     } else {
       root = AX.root(window: w)
     }
-    guard let root else {
-      // The menu bar's own window belongs to the window server, which has no accessibility tree: each app's menus and
-      // status items are read through that app.
-      if w.systemChrome, !menubar {
-        throw ScreenError(.noWindow, "\(w.app) exposes no accessibility elements for window \(wid); look at it instead, or read an app's menus with menubar: true")
+    // The menu bar's own window belongs to the window server, which has no accessibility tree: its status items are
+    // read from the processes that own them (StatusItems), and each app's menus through that app.
+    var status: StatusItems.Read?
+    var statusShift: CGVector?
+    if root == nil, ref == nil, !menubar, StatusBar.isMenuBar(w, displays: Windows.displayFrames()) {
+      let read = StatusItems.read()
+      if !read.items.isEmpty, let shift = StatusBar.shift(items: read.items.map(\.frame), menubar: w.frame, displays: Windows.displayFrames()) {
+        status = read; statusShift = shift
       }
-      throw ScreenError(.noWindow, "\(w.app) exposes no accessibility \(menubar ? "menu bar" : "window") for \(wid)")
+    }
+    if root == nil, status == nil {
+      if w.systemChrome, !menubar {
+        throw ScreenError(.noWindow, "\(w.app) exposes no accessibility elements for window \(wid); look at it instead (its frame is in this reply), or read an app's menus with menubar: true",
+                          extra: Self.pixelFallback(w))
+      }
+      throw ScreenError(.noWindow, "\(w.app) exposes no accessibility \(menubar ? "menu bar" : "window") for \(wid)\(menubar ? "" : "; look at it instead (its frame is in this reply)")",
+                        extra: menubar ? [:] : Self.pixelFallback(w))
     }
     let focused = AX.focusedElement(pid: w.pid)
     // Menus report 0×0 frames while closed, and so does a background-launched app's whole menu bar.
@@ -222,14 +237,24 @@ final class Helper {
                                  collapseAppleMenu: menubar, deadline: Date().addingTimeInterval(6))
     // What is open over a whole window (sheets, dialogs, popovers, a menu) leads the text. A context or pop-up menu is
     // not in the window's tree, so it is also read in full after the window.
-    let open = ref == nil && !menubar && exactName == nil ? AX.openSurfaces(window: w) : []
+    let open = ref == nil && !menubar && exactName == nil && status == nil ? AX.openSurfaces(window: w) : []
     let menu = open.first { (AX.attr($0, kAXRoleAttribute) as? String) == kAXMenuRole }
-    let surface = ref == nil && !menubar ? (exactName == nil ? menu : AX.openMenu(window: w)).map(El.init) : nil
+    let surface = ref == nil && !menubar && status == nil ? (exactName == nil ? menu : AX.openMenu(window: w)).map(El.init) : nil
     // An auto-hidden Dock's AXList sits just beyond the display edge, so skip frame clipping for off-screen chrome.
     let clip: CGRect? = (menubar || (w.systemChrome && !w.onscreen)) ? nil : w.frame
-    let res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: clip,
-                            maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface, surfaces: open.map(El.init)) {
-      self.refs.ref(for: $0, window: wid, info: $1)
+    let res: AXTree.Result
+    if let status, let statusShift {
+      // A made-up root (never listed, so it gets no ref) holds every process's items.
+      let source = StatusBarAX(items: status.items.map(\.element), frame: w.frame, shift: statusShift)
+      res = AXTree.render(root: source.root, source: source, clip: clip, maxBytes: maxBytes, maxDepth: maxDepth, options: options) {
+        self.refs.ref(for: $0, window: wid, info: $1)
+      }
+    } else {
+      let root = root!
+      res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: clip,
+                          maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface, surfaces: open.map(El.init)) {
+        self.refs.ref(for: $0, window: wid, info: $1)
+      }
     }
     let surfaces: [JSON] = res.surfaces.map { s in
       var j: JSON = ["ref": s.ref, "role": s.info.role, "label": AXTree.displayLabel(s.info)]
@@ -240,9 +265,9 @@ final class Helper {
       }
       return j
     }
-    let element = ref.flatMap { AX.elementJSON(root, ref: $0, window: w.frame, focused: focused) }
+    let element = ref.flatMap { r in root.flatMap { AX.elementJSON($0, ref: r, window: w.frame, focused: focused) } }
     // An open surface comes and goes quickly, and a timed-out read is incomplete, so neither is cached.
-    if exactName == nil, surfaces.isEmpty, !res.timedOut {
+    if exactName == nil, surfaces.isEmpty, !res.timedOut, (status?.skipped ?? 0) == 0 {
       cacheLock.withLock { axCache[key] = Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, element: element, at: Date()) }
     }
     var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "cached": false,
@@ -252,7 +277,23 @@ final class Helper {
     if !surfaces.isEmpty { reply["surfaces"] = surfaces }
     if res.omitted > 0 { reply["omitted"] = res.omitted }
     if res.timedOut { reply["timed_out"] = true }
+    if let status, let statusShift {
+      reply["status_items"] = status.items.count
+      reply["status_ms"] = status.ms
+      // Frames moved from the display accessibility reports the items on to this one's bar: right for a look and a
+      // point click here, while a press by ref goes to the item itself.
+      if statusShift != .zero { reply["status_items_mirrored"] = true }
+      if status.skipped > 0 { reply["status_hosts_skipped"] = status.skipped }
+    }
     return reply
+  }
+
+  /// What a caller needs to go on by pixels when a window has no accessibility tree: where it is and whose it is,
+  /// so a look or a point click needs no windows call first.
+  static func pixelFallback(_ w: WindowInfo) -> JSON {
+    var j: JSON = ["window": Int(w.id), "frame": rectJSON(w.frame), "app": w.app, "title": w.title, "fallback": "look"]
+    if w.systemChrome { j["system_chrome"] = true }
+    return j
   }
 
   /// Restore, minimize, close, move or resize a window through accessibility, then report what it became.
@@ -281,7 +322,7 @@ final class Helper {
     // Like input, managing a window needs core's lease on it: a caller that skips core cannot close or move windows.
     // A minimized window can be leased (Windows.info lists it), so restore works under the lease too.
     _ = try leases.check(lease: r.string("lease"), window: wid, foreground: false, now: Date())
-    guard let el = AX.window(pid: w.pid, id: wid) else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(wid)") }
+    guard let el = AX.window(w) else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(wid)", extra: Self.pixelFallback(w)) }
     let focusBefore = Focus.focusedPid()
     func set(_ attr: String, _ v: CFTypeRef) throws {
       let err = AXUIElementSetAttributeValue(el, attr as CFString, v)

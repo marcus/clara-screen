@@ -203,10 +203,16 @@ enum AX {
       // names one, so it does not count.
       let needValue = !secure && (AXTree.valueRoles.contains(r) || !labels.prefix(3).contains { !($0 ?? "").isEmpty })
       let titleElement = element(at(13))
-      let (label, value) = AXTree.labelAndValue(role: r, subrole: subrole, labels: labels, value: needValue ? value(e, role: r, secure: secure) : nil) {
+      var (label, value) = AXTree.labelAndValue(role: r, subrole: subrole, labels: labels, value: needValue ? value(e, role: r, secure: secure) : nil,
+                                                childText: { childText(e) }) {
         // AXTitleUIElement came in the batch: only an element that has one costs a read.
         guard let titleElement else { return nil }
         return attr(titleElement, kAXValueAttribute) as? String ?? attr(titleElement, kAXTitleAttribute) as? String
+      }
+      // A status item that says nothing of itself (Docker's, Ollama's) is at least its app's.
+      if label.isEmpty, r == kAXMenuBarItemRole {
+        var pid: pid_t = 0
+        if AXUIElementGetPid(e, &pid) == .success, let name = NSRunningApplication(processIdentifier: pid)?.localizedName { label = name }
       }
       var shortcut: MenuShortcut?
       if r == kAXMenuItemRole {
@@ -219,6 +225,26 @@ enum AX {
   }
 
   static func info(_ e: AXUIElement) -> NodeInfo? { try? infoResult(e).get() }
+
+  /// The static text inside a control, for naming one that names itself nowhere else: its own children and theirs,
+  /// a dozen elements at most, joined in order.
+  static func childText(_ e: AXUIElement) -> String? {
+    var parts: [String] = [], seen = 0
+    func walk(_ el: AXUIElement, _ depth: Int) {
+      for c in children(el).prefix(8) {
+        guard seen < 12, parts.count < 3 else { return }
+        seen += 1
+        let role = attr(c, kAXRoleAttribute) as? String
+        if role == kAXStaticTextRole {
+          if let t = (attr(c, kAXValueAttribute) as? String) ?? (attr(c, kAXTitleAttribute) as? String), !t.isEmpty { parts.append(t) }
+        } else if depth < 2, role == kAXGroupRole || role == kAXCellRole || role == "AXGenericElement" || role == kAXUnknownRole {
+          walk(c, depth + 1)
+        }
+      }
+    }
+    walk(e, 1)
+    return parts.isEmpty ? nil : parts.joined(separator: " ")
+  }
 
   static func frame(_ pv: AnyObject?, _ sv: AnyObject?) -> CGRect? {
     guard let pv, let sv, CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
@@ -278,7 +304,7 @@ enum AX {
       el = (p as! AXUIElement)
     }
     // AppKit context menu inside the window's own AX tree (e.g. under AXTextArea).
-    if let win = AX.window(pid: window.pid, id: window.id) {
+    if let win = AX.window(window) {
       var queue: [(AXUIElement, Int)] = [(win, 0)]
       var visited = 0
       while !queue.isEmpty, visited < 120 {
@@ -324,7 +350,7 @@ enum AX {
   /// chain hangs from is `window.id`; a popover or sheet counts when it is found inside this window's own tree, or
   /// that same id check passes. Another window's sheet, or a free-standing alert of the same app, is never listed.
   static func openSurfaces(window: WindowInfo) -> [AXUIElement] {
-    guard let root = AX.window(pid: window.pid, id: window.id) else { return openMenu(window: window).map { [$0] } ?? [] }
+    guard let root = AX.window(window) else { return openMenu(window: window).map { [$0] } ?? [] }
     var out: [AXUIElement] = []
     var seen: Set<El> = [El(e: root)]
     func add(_ e: AXUIElement) { if seen.insert(El(e: e)).inserted { out.append(e) } }
@@ -504,13 +530,51 @@ enum AX {
     return nil
   }
 
+  /// The AX window for `w`: by its window number, else the app's one window, sheet or dialog that is certainly it by
+  /// frame or title (WindowMatch). wxWidgets dialogs (Audacity's discard prompt) are listed by the window server
+  /// while _AXUIElementGetWindow fails for their accessibility element. Never used for liveness checks: those ask
+  /// for the exact number.
+  static func window(_ w: WindowInfo) -> AXUIElement? {
+    if let direct = window(pid: w.pid, id: w.id) { return direct }
+    if w.systemChrome { return nil }
+    return matchedWindow(w)
+  }
+
+  private static func matchedWindow(_ w: WindowInfo) -> AXUIElement? {
+    let a = app(w.pid)
+    var seen = Set<El>(), found: [AXUIElement] = []
+    func add(_ e: AXUIElement?) { if let e, found.count < 48, seen.insert(El(e: e)).inserted { found.append(e) } }
+    let wins = attr(a, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    for e in wins.prefix(32) { add(e) }
+    add(element(attr(a, kAXFocusedWindowAttribute)))
+    add(element(attr(a, kAXMainWindowAttribute)))
+    // A dialog the app hangs off its application element without listing it as a window.
+    let windowish: Set<String> = [kAXWindowRole, kAXSheetRole, "AXDialog", "AXSystemDialog"]
+    for c in children(a).prefix(48) {
+      let role = attr(c, kAXRoleAttribute) as? String ?? ""
+      if windowish.contains(role) || windowish.contains(attr(c, kAXSubroleAttribute) as? String ?? "") { add(c) }
+    }
+    for e in found { for sheet in (attr(e, "AXSheets") as? [AXUIElement] ?? []).prefix(8) { add(sheet) } }
+    guard !found.isEmpty else { return nil }
+    // The app's other windows the window server knows: an element that says it is one of those is not this one.
+    let others = Set(Windows.raw([.optionAll, .excludeDesktopElements]).filter { $0.pid == w.pid && $0.id != w.id }.map(\.id))
+    let candidates = found.map { e -> WindowMatch.Candidate in
+      let id = windowID(e)
+      return WindowMatch.Candidate(frame: frame(e), title: attr(e, kAXTitleAttribute) as? String ?? "", windowID: id,
+                                   claimedElsewhere: id.map(others.contains) ?? false)
+    }
+    guard let i = WindowMatch.pick(frame: w.frame, title: w.title, candidates: candidates) else { return nil }
+    log("ax window \(w.id) (\(w.app)): no element has its number; matched by \(candidates[i].frame.map { WindowMatch.sameFrame($0, w.frame) } == true ? "frame" : "title")")
+    return found[i]
+  }
+
   /// The element an accessibility read of `w` starts from. An app window's is its AX window. System chrome has none
   /// (the Dock's items hang straight off its application element, as do an open Dock menu and a status item's), so
   /// there it is the application's child that lies most within the window's frame, else the application itself; the
   /// read is clipped to the window's frame either way. Nil for a process with no accessibility tree (the window
   /// server, which owns the menu bar's own window).
   static func root(window w: WindowInfo) -> AXUIElement? {
-    if let direct = window(pid: w.pid, id: w.id) { return direct }
+    if let direct = window(w) { return direct }
     guard w.systemChrome else { return nil }
     let a = app(w.pid)
     guard attr(a, kAXRoleAttribute) != nil else { return nil }

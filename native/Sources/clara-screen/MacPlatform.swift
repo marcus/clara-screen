@@ -22,6 +22,7 @@ final class MacPlatform: Platform {
   func topWindow(at p: CGPoint) -> WindowInfo? { Windows.top(at: p) }
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }
   func blockers(_ w: WindowInfo) -> [Blocker] { Windows.blockers(w) }
+  func chromeWindows() -> Set<UInt32> { Windows.chromeWindows() }
   func keyboardFocusPid() -> Int32? { Focus.keyboardPid() }
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision {
     overlay.requestForegroundApproval(agent: agent, reason: reason, timeout: timeout)
@@ -314,7 +315,7 @@ final class MacPlatform: Platform {
   func activate(pid: Int32) -> Bool { Focus.activate(pid) }
   func raise(window w: WindowInfo) -> Bool {
     if w.systemChrome { return false }
-    guard let el = AX.window(pid: w.pid, id: w.id) else { return false }
+    guard let el = AX.window(w) else { return false }
     AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue)
     return AXUIElementPerformAction(el, kAXRaiseAction as CFString) == .success
   }

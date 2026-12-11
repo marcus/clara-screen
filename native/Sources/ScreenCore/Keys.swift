@@ -35,6 +35,8 @@ public enum Keys {
     "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
     "forwarddelete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
     "left": 123, "right": 124, "down": 125, "up": 126,
+    "spacebar": 49, "del": 51, "ret": 36, "fwddelete": 117, "arrowleft": 123, "arrowright": 124, "arrowdown": 125, "arrowup": 126,
+    "leftarrow": 123, "rightarrow": 124, "downarrow": 125, "uparrow": 126, "pgup": 116, "pgdn": 121, "pgdown": 121,
     "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
   ]
   static let chars: [Character: UInt16] = [
@@ -43,6 +45,20 @@ public enum Keys {
     "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41,
     "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
   ]
+
+  /// Spelled-out names for punctuation keys, each the character it types ("period" is "."), so a sequence written
+  /// with commas or in a shell needs no quoting.
+  static let aliases: [String: Character] = [
+    "period": ".", "dot": ".", "fullstop": ".", "comma": ",", "slash": "/", "forwardslash": "/",
+    "minus": "-", "dash": "-", "hyphen": "-", "equal": "=", "equals": "=", "semicolon": ";",
+    "quote": "'", "apostrophe": "'", "singlequote": "'",
+    "bracketleft": "[", "lbracket": "[", "leftbracket": "[", "openbracket": "[",
+    "bracketright": "]", "rbracket": "]", "rightbracket": "]", "closebracket": "]",
+    "backslash": "\\", "grave": "`", "backtick": "`", "backquote": "`",
+  ]
+
+  /// The grammar, for errors and help: copyable as it stands.
+  public static let grammar = "keys are combinations separated by spaces or commas, each [modifier+]...key: modifiers cmd (command, meta, super), shift, opt (option, alt), ctrl (control), fn; keys a-z, 0-9, punctuation or its name (period, comma, slash, minus, equal, semicolon, quote, bracketleft, bracketright, backslash, grave, plus), return (enter), tab, space, delete (backspace, del), forwarddelete, escape (esc), home, end, pageup, pagedown, left, right, up, down, f1-f12; e.g. \"cmd+a,2,period,5,return\""
 
   public struct Combo: Equatable {
     public let mods: [Modifier]
@@ -60,10 +76,11 @@ public enum Keys {
       guard let m = Modifier.parse(p) else { throw ScreenError(.badRequest, "unknown modifier \"\(p)\" in \"\(s)\"") }
       if !mods.contains(m) { mods.append(m) }
     }
-    let key = last.lowercased() == "plus" ? "=" : last
-    if let code = named[key.lowercased()] { return Combo(mods: mods, keyCode: code, char: nil) }
-    if key.count == 1, let c = key.lowercased().first, let code = chars[c] { return Combo(mods: mods, keyCode: code, char: key.lowercased()) }
-    throw ScreenError(.badRequest, "unknown key \"\(last)\" in \"\(s)\"")
+    let lower = last.lowercased()
+    let key = lower == "plus" ? "=" : aliases[lower].map(String.init) ?? lower
+    if let code = named[key] { return Combo(mods: mods, keyCode: code, char: nil) }
+    if key.count == 1, let c = key.first, let code = chars[c] { return Combo(mods: mods, keyCode: code, char: key) }
+    throw ScreenError(.badRequest, "unknown key \"\(last)\" in \"\(s)\"", extra: ["reason": "unknown_key"])
   }
 
   /// Session shortcuts no agent sends: log out, Force Quit, lock screen and Empty Trash. Compared by key code, so
@@ -101,15 +118,47 @@ public enum Keys {
     return (Modifier.allCases.filter(c.mods.contains).map(\.rawValue) + [key]).joined(separator: "+")
   }
 
-  /// A sequence such as "cmd+a delete" or ["cmd+a", "delete"].
+  /// Splits a written sequence on spaces and commas. A comma is the key itself only straight after a "+"
+  /// ("cmd+,", so "cmd+,,return" is cmd+comma then return) or as the whole text (","); anywhere else it separates,
+  /// and the key is written "comma".
+  public static func splitSequence(_ s: String) -> [String] {
+    if s.trimmingCharacters(in: .whitespaces) == "," { return [","] }
+    var out: [String] = [], cur = ""
+    func flush() { if !cur.isEmpty { out.append(cur); cur = "" } }
+    for ch in s {
+      if ch == " " || ch == "\t" || ch == "\n" { flush(); continue }
+      if ch == ",", !cur.hasSuffix("+") { flush(); continue }
+      cur.append(ch)
+    }
+    flush()
+    return out
+  }
+
+  /// A sequence such as "cmd+a delete", "cmd+a,delete" or ["cmd+a", "delete"]. Every combination is parsed and
+  /// checked here, before the request reaches the runner, so one bad name anywhere in the list means no key at all
+  /// was sent: a typo at index 2 never leaves cmd+a done on its own. The error names the place and the grammar.
   public static func parseSequence(_ v: Any?) throws -> [Combo] {
     let items: [String]
-    if let s = v as? String { items = s.split(separator: " ").map(String.init) }
-    else if let a = v as? [String] { items = a }
+    if let s = v as? String { items = splitSequence(s) }
+    else if let a = v as? [String] { items = a.flatMap(splitSequence) }
     else { throw ScreenError(.badRequest, "keys must be a string such as \"cmd+s\" or a list of them") }
     guard !items.isEmpty, items.count <= 32 else { throw ScreenError(.badRequest, "between 1 and 32 key combinations") }
-    let combos = try items.map(parseCombo)
-    for c in combos { try refuseBlocked(c) }
+    var combos: [Combo] = []
+    for (i, item) in items.enumerated() {
+      do {
+        let c = try parseCombo(item)
+        try refuseBlocked(c)
+        combos.append(c)
+      } catch var e as ScreenError {
+        guard items.count > 1 || e.extra["reason"] as? String == "unknown_key" else { throw e }
+        var extra = e.extra
+        extra["index"] = i; extra["count"] = items.count; extra["sent"] = 0
+        if extra["reason"] as? String == "unknown_key" { extra["grammar"] = grammar }
+        let place = items.count > 1 ? " (key \(i + 1) of \(items.count)); nothing was sent" : ""
+        e = ScreenError(e.code, e.detail + place, retryable: e.retryable, extra: extra)
+        throw e
+      }
+    }
     return combos
   }
 

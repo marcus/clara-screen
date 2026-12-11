@@ -136,6 +136,9 @@ public protocol Platform: AnyObject {
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
+  /// On-screen windows above the app layer (system chrome, its panels, pop-up menus), for telling whether an action
+  /// on system chrome opened or closed one.
+  func chromeWindows() -> Set<UInt32>
   /// The process that owns the keyboard focus (the system-wide focused element's), which for an Open or Save panel is
   /// AppKit's service rather than the app in front; nil when it cannot be read.
   func keyboardFocusPid() -> Int32?
@@ -155,6 +158,7 @@ public extension Platform {
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome { .unsupported("no selection write") }
   func elementWindowID(_ e: Element) -> UInt32? { nil }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
+  func chromeWindows() -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
   /// With nobody to ask (a test, a platform with no screen of its own), the request stands.
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision { .allowOnce }
@@ -360,6 +364,9 @@ public final class Runner<P: Platform> {
     if plan == .events, isPointTarget, a.op == .click || a.op == .press, let p = globalPoint {
       try refuseSecure(platform.pickCandidates(pid: w.pid, at: p).filter { $0.window == nil || $0.window == w.id }.map(\.info))
     }
+
+    // A click on system chrome shows in other windows, not its own: the menu bar looks the same with Control Center open.
+    let chromeBefore: Set<UInt32>? = w.systemChrome ? platform.chromeWindows() : nil
 
     sent = true
     // Safari accepts AXValue and AXConfirm outside an editing session without navigating. Focus the field before
@@ -649,6 +656,19 @@ public final class Runner<P: Platform> {
       if t == nil && r == nil { reply["effect"] = Effect.unknown.rawValue }
       else { reply["effect"] = (t == true || r == true) ? Effect.changed.rawValue : Effect.noEffect.rawValue }
     } else { reply["effect"] = Effect.unknown.rawValue }
+    if let chromeBefore {
+      var after = platform.chromeWindows()
+      // A panel animates in or out (Control Center: about 0.2 s to open, 0.35 s to close): a few more looks before
+      // the action is called ineffective.
+      if after == chromeBefore, reply["effect"] as? String != Effect.changed.rawValue {
+        for _ in 0..<8 { platform.pause(0.05); after = platform.chromeWindows(); if after != chromeBefore { break } }
+      }
+      if let c = StatusBar.changes(before: chromeBefore, after: after) {
+        reply["effect"] = Effect.changed.rawValue
+        if !c.opened.isEmpty { reply["chrome_opened"] = c.opened.map(Int.init) }
+        if !c.closed.isEmpty { reply["chrome_closed"] = c.closed.map(Int.init) }
+      }
+    }
     if !blockersBefore.isEmpty {
       // Where the input went: keys to the keyboard's owner; a pointer event to whatever is under its point. An
       // accessibility press reaches its element through any window in front, so only a modal one can block it.

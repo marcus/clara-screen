@@ -1,0 +1,63 @@
+// Matching a window-server window to an accessibility window when the app does not tie the two together.
+// Cross-platform toolkits (wxWidgets, as in Audacity's discard dialog) can show a modal dialog the window server
+// lists while _AXUIElementGetWindow fails for its accessibility element, or answers for none of the app's windows.
+import CoreGraphics
+import Foundation
+
+public enum WindowMatch {
+  /// One accessibility window, sheet or dialog of the app. `windowID` is what the element says its window number
+  /// is, nil when it cannot say. `claimedElsewhere`: that number belongs to another live window of the app, so the
+  /// element is certainly not the one looked for.
+  public struct Candidate: Equatable {
+    public var frame: CGRect?
+    public var title: String
+    public var windowID: UInt32?
+    public var claimedElsewhere: Bool
+    public init(frame: CGRect?, title: String = "", windowID: UInt32? = nil, claimedElsewhere: Bool = false) {
+      self.frame = frame; self.title = title; self.windowID = windowID; self.claimedElsewhere = claimedElsewhere
+    }
+  }
+
+  public static let minIoU: CGFloat = 0.85
+  public static let tolerance: CGFloat = 12
+
+  /// Intersection over union of two rects; 0 when either is empty.
+  public static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
+    guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return 0 }
+    let i = a.intersection(b)
+    guard !i.isNull else { return 0 }
+    let inter = i.width * i.height
+    return inter / (a.width * a.height + b.width * b.height - inter)
+  }
+
+  /// Whether two frames are the same window's: they overlap almost wholly, or their centers and sizes agree within
+  /// `tolerance` points (a window server frame can include a border the accessibility frame leaves out).
+  public static func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
+    guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
+    if iou(a, b) >= minIoU { return true }
+    return abs(a.midX - b.midX) <= tolerance && abs(a.midY - b.midY) <= tolerance
+      && abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+  }
+
+  /// The index of the candidate that is the window with `frame` and `title`, or nil. Never one that says it is
+  /// another live window. By frame first: the closest overlap wins, and two that fit equally well (stacked windows
+  /// of one size) are told apart by the title, or left unmatched. Then by an exact, non-empty title only one
+  /// candidate carries. A wrong match would aim an agent's input at another window, so a doubt is no match.
+  public static func pick(frame: CGRect, title: String, candidates: [Candidate]) -> Int? {
+    let open = candidates.enumerated().filter { !$0.element.claimedElsewhere }
+    let byFrame = open.filter { c in c.element.frame.map { sameFrame($0, frame) } ?? false }
+    if byFrame.count == 1 { return byFrame[0].offset }
+    if byFrame.count > 1 {
+      if !title.isEmpty {
+        let titled = byFrame.filter { $0.element.title == title }
+        if titled.count == 1 { return titled[0].offset }
+        if titled.count > 1 { return nil }
+      }
+      let scored = byFrame.map { ($0.offset, iou($0.element.frame!, frame)) }.sorted { $0.1 > $1.1 }
+      return scored[0].1 - scored[1].1 > 0.05 ? scored[0].0 : nil
+    }
+    guard !title.isEmpty else { return nil }
+    let titled = open.filter { $0.element.title == title }
+    return titled.count == 1 ? titled[0].offset : nil
+  }
+}

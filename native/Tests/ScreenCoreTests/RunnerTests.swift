@@ -27,6 +27,8 @@ final class FakeMac: Platform {
   var raiseOnPost = false                     // AppKit ordering the window front on a background click
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { behind ? behindIt : inFront }
   func isLocked() -> Bool { locked }
+  var chrome: Set<UInt32> = []               // on-screen windows above the app layer
+  func chromeWindows() -> Set<UInt32> { chrome }
   func isHidden(bundle: String) -> Bool { hidden.contains(bundle) }
   func info(_ e: String) -> NodeInfo? { nodes[e] }
   var liveReadOverride: [String: ElementRead] = [:]
@@ -690,6 +692,70 @@ final class RunnerTests: XCTestCase {
     mac.candidates = [(element: "ok", info: mac.nodes["ok"]!, selectable: false, focusable: false, window: nil)]
     XCTAssertEqual(try act(.click, .point(CGPoint(x: 60, y: 60)))["method_used"] as? String, "event")
     XCTAssertFalse(mac.log.contains("perform ok AXPress"))
+  }
+
+  /// The menu bar as the helper lists it: the window server's strip, with no accessibility tree of its own.
+  func menuBar() throws {
+    mac.windows[30] = WindowInfo(id: 30, pid: 439, bundle: "", app: "Window Server", title: "Menubar",
+                                 frame: CGRect(x: 0, y: 0, width: 3008, height: 30), systemChrome: true)
+    mac.chrome = [30, 20]
+    try leases.set(Lease(id: "M", agent: Agent(name: "clara", colour: "#0a0"), window: 30, expires: t0.addingTimeInterval(60)))
+  }
+  func menuBarClick(_ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: .click, window: 30); a.lease = "M"; a.target = .point(CGPoint(x: 2811, y: 15)); edit(&a)
+    return try runner.act(a)
+  }
+
+  func testAClickOnTheMenuBarThatOpensAPanelChangedSomething() throws {
+    try menuBar()
+    // The menu bar's own pixels are the same before and after: only Control Center's window is new.
+    mac.probes = [[1, 2, 3], [1, 2, 3]]
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { mac.chrome.insert(60765) } }
+    let r = try menuBarClick()
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["chrome_opened"] as? [Int], [60765])
+    XCTAssertNil(r["chrome_closed"])
+    // The next click closes it again.
+    mac.probes = [[1, 2, 3], [1, 2, 3]]
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { mac.chrome.remove(60765) } }
+    let closed = try menuBarClick()
+    XCTAssertEqual(closed["effect"] as? String, "changed")
+    XCTAssertEqual(closed["chrome_closed"] as? [Int], [60765])
+  }
+
+  func testAPanelThatAnimatesInIsStillSeen() throws {
+    try menuBar()
+    mac.probes = [[1, 2, 3], [1, 2, 3]]
+    var pauses = 0
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { pauses = 0; mac.onPause = { pauses += 1; if pauses == 4 { self.mac.chrome.insert(60765) } } } }
+    XCTAssertEqual(try menuBarClick()["effect"] as? String, "changed")
+  }
+
+  func testAClickOnSystemChromeThatOpensNothingKeepsItsOwnVerdict() throws {
+    try menuBar()
+    mac.probes = [[1, 2, 3], [1, 2, 3]]
+    let r = try menuBarClick()
+    XCTAssertNotEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["chrome_opened"]); XCTAssertNil(r["chrome_closed"])
+    // An app window's click never reads system chrome: a panel opening by chance says nothing about it.
+    mac.probes = [[1, 2, 3], [1, 2, 3]]
+    mac.onPost = { [unowned self] _ in mac.chrome.insert(777) }
+    let app = try act(.click, .point(CGPoint(x: 60, y: 60)))
+    XCTAssertNil(app["chrome_opened"])
+    XCTAssertNotEqual(app["effect"] as? String, "changed")
+  }
+
+  func testPressingAStatusItemByRefReportsThePanelItOpened() throws {
+    try menuBar()
+    mac.nodes["cc"] = NodeInfo(role: "AXMenuBarItem", subrole: "AXMenuExtra", label: "Control Center", actions: ["AXPress", "AXShowMenu"],
+                               frame: CGRect(x: 2800, y: 0, width: 22, height: 30))
+    mac.onPress = { [unowned self] e in if e == "cc" { mac.chrome.insert(60765) } }
+    runner.refs.observe(30, size: mac.windows[30]!.frame.size)
+    var a = ActRequest(op: .click, window: 30); a.lease = "M"; a.target = .ref(runner.refs.ref(for: "cc", window: 30))
+    let r = try runner.act(a)
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["chrome_opened"] as? [Int], [60765])
   }
 
   func testAForegroundClickInTheDockNeverTriesToActivateOrRaiseIt() throws {
