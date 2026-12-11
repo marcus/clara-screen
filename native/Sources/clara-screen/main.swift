@@ -36,7 +36,10 @@ case "serve", nil, "--resume-setup":
     exit(64)
   }
   if args.first == "--resume-setup", let previous = args.last.flatMap(Int32.init), previous > 0 {
-    for _ in 0..<100 where kill(previous, 0) == 0 { usleep(50_000) }
+    for _ in 0..<100 {
+      if kill(previous, 0) != 0 { break }
+      usleep(50_000)
+    }
   }
   if (try? Client.call(["op": "hello"], timeout: 2)) != nil {
     if !background { SetupDiagnostics.request(headless: false) }
@@ -68,7 +71,6 @@ case "doctor":
   let r = Doctor.run(restart: !flags.contains("--no-restart"), fix: !flags.contains("--no-fix"))
   if flags.contains("--json") { emit(r) } else { Doctor.print(r) }
   exit(r["ok"] as? Bool == true ? 0 : 1)
-
   #endif
 case "call":
   let text = args.dropFirst().first { !$0.hasPrefix("--") } ?? String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)

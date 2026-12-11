@@ -15,6 +15,9 @@ struct SetupView: View {
   @State private var client = "Claude Code"
   @State private var copied: String?
   private var state: OnboardingState { controller.state }
+  private var clients: [String] {
+    ["Claude Code", "Codex", "Cursor", "Generic MCP", "CLI", "Install CLI"].filter { state.snippets[$0] != nil }
+  }
 
   var body: some View {
     VStack(spacing: 22) {
@@ -77,11 +80,13 @@ struct SetupView: View {
     VStack(alignment: .leading, spacing: 14) {
       Text("Connect an agent").font(.title.bold())
       Picker("Client", selection: $client) {
-        ForEach(["Claude Code", "Codex", "Cursor", "Generic MCP", "CLI"], id: \.self) { Text($0) }
+        ForEach(clients, id: \.self) { Text($0) }
       }.pickerStyle(.segmented).labelsHidden()
+        .onChange(of: client) { copied = nil }
       HStack {
         Text(client == "Cursor" ? "Merge into ~/.cursor/mcp.json." :
-              client == "Generic MCP" ? "Add as a stdio server in your MCP client." : "Run in Terminal.")
+              client == "Generic MCP" ? "Add as a stdio server in your MCP client." :
+              client == "Install CLI" ? "Run in Terminal to link the tool in ~/.local/bin." : "Run in Terminal.")
         Spacer()
         Button(copied == client ? "Copied" : "Copy") {
           NSPasteboard.general.clearContents()

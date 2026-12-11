@@ -7,7 +7,7 @@ enum SetupDiagnostics {
   static let bundle = Bundle.main.bundleURL
   static let launcher = bundle.appendingPathComponent("Contents/Resources/bin/clara-screen").path
   static let bundled = FileManager.default.isExecutableFile(atPath: launcher)
-  static var initial: OnboardingState { OnboardingState(command: bundled ? launcher : "clara-screen") }
+  static var initial: OnboardingState { OnboardingState(command: bundled ? launcher : "clara-screen", bundled: bundled) }
 
   /// Run in the helper, so macOS attributes the child to the app, not the terminal.
   /// CoreGraphics can cache the first answer until the process exits.
@@ -77,6 +77,8 @@ enum SetupDiagnostics {
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     open.arguments = pid.map { ["-n", bundle.path, "--args", "--resume-setup", String($0)] } ?? [bundle.path]
     do { try open.run() } catch { return false }
+    // A replacement waits for this instance to exit before binding the socket.
+    if pid != nil { return true }
     open.waitUntilExit()
     return open.terminationStatus == 0
   }

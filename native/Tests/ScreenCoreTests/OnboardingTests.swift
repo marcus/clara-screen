@@ -53,7 +53,9 @@ final class OnboardingTests: XCTestCase {
 
   func testSnippetsQuotePathsForEachClient() throws {
     let path = "/A 'quoted' \"folder\"/clara-screen"
-    let snippets = OnboardingState(command: path).snippets
+    XCTAssertNil(OnboardingState(command: "clara-screen").snippets["Install CLI"])
+    let snippets = OnboardingState(command: path, bundled: true).snippets
+    XCTAssertTrue(try XCTUnwrap(snippets["Install CLI"]).hasSuffix("' install-cli"))
     for client in ["Claude Code", "Codex", "CLI"] {
       XCTAssertTrue(try XCTUnwrap(snippets[client]).contains("'\\''quoted'\\''"))
     }

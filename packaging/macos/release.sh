@@ -1,0 +1,124 @@
+#!/bin/bash
+# Local build by default. A signed build always notarizes both containers.
+# --draft uploads only the signed assets for an existing tag on GitHub.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd -P)
+root=$(cd "$here/../.." && pwd -P)
+cd "$root"
+fail() { echo "release: $*" >&2; exit 2; }
+[[ $# -le 1 ]] || fail "usage: $0 [--dry-run|--draft]"
+case "${1:-}" in ""|--dry-run|--draft) ;; *) fail "unknown option $1" ;; esac
+version=${VERSION:-$(node -p 'require("./package.json").version')}
+build=${BUILD_NUMBER:-$(git rev-list --count HEAD)}
+arch=${ARCH:-arm64}
+bundle_id=${CLARA_SCREEN_BUNDLE_ID:-com.opentangle.clara-screen}
+identity=${APPLE_SIGNING_IDENTITY:--}
+dist=${DIST_DIR:-"$root/dist"}
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "expected VERSION=X.Y.Z"
+[[ "$build" =~ ^[1-9][0-9]*$ ]] || fail "expected a positive BUILD_NUMBER"
+[[ "$bundle_id" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || fail "invalid CLARA_SCREEN_BUNDLE_ID"
+case "$arch" in
+  arm64) arches=(--arch arm64) ;;
+  universal) arches=(--arch arm64 --arch x86_64) ;;
+  *) fail "expected ARCH=arm64 or universal" ;;
+esac
+stem="clara-screen-$version-macos-$arch"
+zip="$stem.zip"
+dmg="$stem.dmg"
+mode=adhoc
+sign=(--force --sign "$identity" --options runtime)
+if [[ "$identity" != - ]]; then
+  [[ "$identity" == "Developer ID Application: "* ]] || fail "use the full Developer ID Application identity"
+  [[ -n "${APPLE_NOTARY_PROFILE:-}" ]] || fail "set APPLE_NOTARY_PROFILE to a notarytool keychain profile"
+  mode=developer-id
+  sign+=(--timestamp)
+fi
+if [[ "${1:-}" == --dry-run ]]; then
+  printf '{"version":"%s","build":"%s","arch":"%s","bundleId":"%s","signing":"%s","artifacts":["%s","%s","SHA256SUMS"]}\n' \
+    "$version" "$build" "$arch" "$bundle_id" "$mode" "$dmg" "$zip"
+  exit 0
+fi
+if [[ "${1:-}" == --draft ]]; then
+  [[ "$mode" == developer-id ]] || fail "GitHub drafts require signed, notarized artifacts"
+  [[ "$(git rev-parse "v$version^{commit}")" == "$(git rev-parse HEAD)" ]] || fail "check out the release tag v$version"
+  gh auth status >/dev/null 2>&1 || fail "authenticate gh for the release repository"
+  remote_head=$(gh api "repos/{owner}/{repo}/commits/v$version" --jq .sha)
+  [[ "$remote_head" == "$(git rev-parse HEAD)" ]] || fail "the GitHub tag points to a different commit"
+fi
+if [[ "$mode" == developer-id ]]; then
+  [[ -f LICENSE ]] || fail "include the project LICENSE before signing"
+  [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || fail "sign from a clean checkout"
+fi
+mkdir -p "$dist"
+dist=$(cd "$dist" && pwd -P)
+out="$dist/$stem"
+[[ ! -e "$out" ]] || fail "$out already exists. Choose a fresh DIST_DIR."
+work=$(mktemp -d "$dist/.clara-screen.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+stage="$work/stage"
+assets="$work/assets"
+app="$stage/Clara Screen.app"
+contents="$app/Contents"
+mkdir -p "$assets" "$contents/MacOS" "$contents/Resources"
+opts=(--package-path native --scratch-path "native/.build/public-$arch" -c release --product clara-screen "${arches[@]}" -Xswiftc -DPUBLIC_RELEASE)
+swift build "${opts[@]}"
+bindir=$(swift build "${opts[@]}" --show-bin-path)
+cp "$bindir/clara-screen" "$contents/MacOS/"
+lipo -verify_arch arm64 "$contents/MacOS/clara-screen"
+if [[ "$arch" == universal ]]; then lipo -verify_arch x86_64 "$contents/MacOS/clara-screen"; fi
+cp native/Resources/AppIcon.icns THIRD_PARTY_NOTICES.md "$contents/Resources/"
+cp LICENSE "$contents/Resources/"
+info="$contents/Info.plist"
+cp "$here/Info.plist" "$info"
+plutil -replace CFBundleIdentifier -string "$bundle_id" "$info"
+plutil -replace CFBundleVersion -string "$build" "$info"
+plutil -replace CFBundleShortVersionString -string "$version" "$info"
+plutil -lint "$info"
+scripts/package-cli.sh "$contents" "$arch"
+codesign "${sign[@]}" --identifier "$bundle_id.node" --entitlements "$here/node.entitlements.plist" "$contents/Helpers/clara-screen-node"
+codesign "${sign[@]}" "$app"
+codesign --verify --deep --strict "$app"
+
+notarize() {
+  local submission=$1 target=$2
+  xcrun notarytool submit "$submission" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait --output-format plist > "$work/notary.plist"
+  [[ "$(plutil -extract status raw "$work/notary.plist")" == Accepted ]] || fail "notarization failed, check notarytool history"
+  xcrun stapler staple "$target"
+  xcrun stapler validate "$target"
+}
+
+if [[ "$mode" == developer-id ]]; then
+  ditto -c -k --sequesterRsrc --keepParent "$app" "$work/submission.zip"
+  notarize "$work/submission.zip" "$app"
+  spctl --assess --type execute "$app"
+fi
+# Build both artifacts from the same stapled app. Finder never needs to run.
+ditto -c -k --sequesterRsrc --keepParent "$app" "$assets/$zip"
+ln -s /Applications "$stage/Applications"
+if diskutil image create from --help >/dev/null 2>&1; then
+  diskutil image create from --format UDZO --volumeName "Clara Screen" "$stage" "$assets/$dmg"
+else
+  hdiutil create -fs APFS -format UDZO -volname "Clara Screen" -srcfolder "$stage" "$assets/$dmg"
+fi
+if [[ "$mode" == developer-id ]]; then
+  codesign --force --timestamp --sign "$identity" "$assets/$dmg"
+  notarize "$assets/$dmg" "$assets/$dmg"
+  spctl --assess --type open --context context:primary-signature "$assets/$dmg"
+fi
+hdiutil verify "$assets/$dmg"
+ditto -x -k "$assets/$zip" "$work/check"
+restored="$work/check/Clara Screen.app"
+codesign --verify --deep --strict "$restored"
+if [[ "$mode" == developer-id ]]; then xcrun stapler validate "$restored"; fi
+cli="$restored/Contents/Resources/bin/clara-screen"
+"$cli" tools >/dev/null
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release","version":"1"}}}' |
+  "$cli" --socket off --shots-file off mcp |
+  node -e 'if (JSON.parse(require("fs").readFileSync(0, "utf8")).result.serverInfo.name !== "clara-screen") process.exit(1)'
+(cd "$assets" && shasum -a 256 "$dmg" "$zip" >SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+mv "$assets" "$out"
+echo "Verified $out"
+if [[ "${1:-}" == --draft ]]; then
+  gh release create "v$version" --verify-tag --draft --generate-notes --title "Clara Screen $version" \
+    "$out/$dmg" "$out/$zip" "$out/SHA256SUMS"
+fi

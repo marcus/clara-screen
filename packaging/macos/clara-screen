@@ -1,0 +1,23 @@
+#!/bin/bash
+# Resolve ~/.local/bin links and paths containing spaces without a login shell.
+set -euo pipefail
+self=$(/bin/realpath "$0")
+contents=${self%/Resources/bin/clara-screen}
+case "${1:-}" in
+  setup|doctor) exec "$contents/MacOS/clara-screen" "$@" ;;
+  install-cli)
+    dir="$HOME/.local/bin"
+    target="$dir/clara-screen"
+    mkdir -p "$dir"
+    if [[ -L "$target" && "$(/bin/realpath "$target" 2>/dev/null || true)" == "$self" ]]; then
+      echo '{"ok":true,"installed":false,"alreadyLinked":true}'
+    elif [[ -e "$target" || -L "$target" ]]; then
+      echo '{"ok":false,"error":"~/.local/bin/clara-screen already exists. Choose a different link name."}'
+      exit 1
+    else
+      ln -s "$self" "$target"
+      echo '{"ok":true,"installed":true,"directory":"~/.local/bin"}'
+    fi
+    exit 0 ;;
+esac
+exec "$contents/Helpers/clara-screen-node" "$contents/Resources/cli/packages/cli/src/cli.ts" "$@"

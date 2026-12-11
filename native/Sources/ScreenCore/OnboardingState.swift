@@ -35,9 +35,11 @@ public struct OnboardingState: Encodable, Equatable, Sendable {
   public var mcp: ConnectionStatus = .unchecked
   public let snippets: [String: String]
 
-  public init(command: String, launchAgent: AgentStatus = .notInstalled) {
+  public init(command: String, launchAgent: AgentStatus = .notInstalled, bundled: Bool = false) {
     self.launchAgent = launchAgent
-    snippets = Self.commands(command)
+    var commands = Self.commands(command)
+    if bundled { commands["Install CLI"] = Self.shellQuote(command) + " install-cli" }
+    snippets = commands
   }
 
   public subscript(permission: SetupPermission) -> PermissionStatus {
@@ -59,8 +61,12 @@ public struct OnboardingState: Encodable, Equatable, Sendable {
     helperConnected && cli == .ready && mcp == .ready && accessibility == .granted && screenRecording == .granted
   }
 
+  private static func shellQuote(_ command: String) -> String {
+    "'" + command.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+
   private static func commands(_ command: String) -> [String: String] {
-    let shell = "'" + command.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    let shell = shellQuote(command)
     let server: [String: Any] = ["command": command, "args": ["mcp"]]
     func json(_ obj: [String: Any]) -> String {
       // Only strings, arrays and dictionaries constructed here.

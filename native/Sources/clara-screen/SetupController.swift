@@ -134,7 +134,9 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     panel.level = .floating
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     panel.delegate = self
-    panel.contentViewController = NSHostingController(rootView: PermissionGuide(controller: self, permission: permission))
+    let content = NSHostingController(rootView: PermissionGuide(controller: self, permission: permission))
+    panel.contentViewController = content
+    panel.setContentSize(content.view.fittingSize)
     guide = panel
     followSettings(panel)
   }
