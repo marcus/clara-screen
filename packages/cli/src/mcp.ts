@@ -3,7 +3,7 @@
  * clara-screen as a stdio MCP server: JSON-RPC 2.0, one message per line, no SDK. The same tool table backs the
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
- * Porcelain: desktop_intent, desktop_open, desktop_batch. Plumbing: desktop_windows, desktop_look, desktop_ax,
+ * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_look, desktop_ax,
  * desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
@@ -39,7 +39,7 @@ export interface RuntimeOptions {
   auditPath?: string
   /** For tests: a helper port to use instead of the socket. */
   helper?: HelperPort
-  /** For tests: how desktop_open finds and starts an app, instead of Launch Services. */
+  /** For tests: how desktop_open and desktop_quit find, start and stop an app, instead of Launch Services. */
   launcher?: AppLauncher
   /**
    * The file shots are kept in between processes, or `off` for memory only (CLARA_SCREEN_SHOTS_FILE). Default:
@@ -162,7 +162,12 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_open',
     description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled). activated is what was asked; front is whether the app is in front now, which an app can do by itself. An app that policy hides or makes look-only is refused before it starts.',
-    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 5000).' } } },
+    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
+  },
+  {
+    name: 'desktop_quit',
+    description: 'Ask an app to quit, by name, and wait for it to stop and its windows to go. The app is asked, never killed: one that stops to ask about unsaved changes is still there at the deadline, and the reply has quit: false, timedOut and the windows it shows (the sheet or Save panel to answer). An app that was not running is quit: true at once. running is whether its process is still there. An app that policy hides or makes look-only is refused.',
+    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "TextEdit", or the path of its bundle.' }, timeoutMs: { type: 'integer', description: 'How long to wait for it to go (default 3000).' } } },
   },
   {
     name: 'desktop_batch',
@@ -405,6 +410,10 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')
       return session.open(caller, { app: args.app, ...(args.activate === true ? { activate: true } : {}), ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
     }
+    case 'desktop_quit': {
+      if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "TextEdit"')
+      return session.quit(caller, { app: args.app, ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
+    }
     case 'desktop_batch': return runBatch(runtime, args)
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
@@ -467,7 +476,7 @@ export class McpServer {
           protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'clara-screen', version: VERSION },
-          instructions: 'See and drive desktop windows. Start with desktop_windows (desktop_open starts an app that is not running), then desktop_ax or desktop_look. Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. Send a run of steps you have already planned as one desktop_batch. A result with a blocker needs a person: stop and say so.',
+          instructions: 'See and drive desktop windows. Start with desktop_windows (desktop_open starts an app that is not running, desktop_quit stops one), then desktop_ax or desktop_look. Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. Send a run of steps you have already planned as one desktop_batch. A result with a blocker needs a person: stop and say so.',
         })
       }
       case 'notifications/initialized': this.initialized = true; return undefined
