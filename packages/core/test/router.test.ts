@@ -1029,6 +1029,9 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
     assert.deepEqual(log.slice(5), ['click 300,200', 'insert hello', 'key Enter', 'wheel 120'])
     await assert.rejects(session.act(alice, { act: 'click', window: page, target: { ref: 'e3' } }), refusal('bad_request'))
     assert.match((await session.ax(alice, { window: page, query: 'save' })).text, /^button "Save"/)
+    assert.equal((await session.ax(alice, { window: page, query: 'save', waitMs: 0 })).reads, 1)
+    await assert.rejects(session.ax(alice, { window: page, role: 'button', waitMs: 0 }), refusal('bad_request'))
+    await assert.rejects(session.ax(alice, { window: page, query: 'missing', waitMs: 0 }), refusal('timeout'))
     assert.deepEqual(await session.cdp(alice, { window: page, method: 'Page.reload' }), { ok: true })
 
     // Policy still applies to a page: it has a bundle id like any app.
@@ -1577,4 +1580,12 @@ test('partial typing, a secure field and takeover refusals never fall through to
     assert.deepEqual([result.ok, result.error?.code, result.error?.detail], [false, error.code, error.detail])
     assert.deepEqual(desktop.acts(), ['set_value:ax'])
   }
+})
+
+test('waits and exact-name acts require AX permission even when driving the window is allowed', async () => {
+  const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'deny' as const }
+  const { desktop, session } = sessionFor({ config: { profiles: { blind: { name: 'blind', description: 'No AX', effects } }, defaultProfile: 'blind' } })
+  await assert.rejects(session.ax(alice, { window: MAIL, role: 'button', waitMs: 5000 }), refusal('policy_denied'))
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'Save' } }), refusal('policy_denied'))
+  assert.equal(desktop.of('ax_tree').length + desktop.of('act').length, 0)
 })

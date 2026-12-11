@@ -26,9 +26,11 @@ Commands
                                         --edge is the longest side in pixels; the reply's edge says when it was
                                         clamped. --crop is part of the window in window points; the reply's crop
                                         says whether it was applied. The shot id works in later commands too
-  ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n]
+  ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n] [--wait-ms n]
                                         --exact-name with --role finds the one element with exactly that name;
                                         --skeleton lists only the containers; --fresh reads past the helper's cache;
+                                        --wait-ms 5000 polls fresh reads for a query, role or exact name and fails on timeout
+                                        the budget limits new reads. CDP pages support --query for waits
                                         --max-bytes is the budget for the text (512 to 65536)
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
@@ -57,6 +59,7 @@ Commands
 
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
+For a unique fresh AX match use --target "name:Go Back" or --target '{"exactName":"Go Back","role":"button"}'.
 
 Options
   --socket <path|off>     helper socket (CLARA_SCREEN_SOCKET); off for a host with no helper
@@ -136,7 +139,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       const crop = text(flags, 'crop')
       return { name: 'desktop_look', args: defined({ window, out: text(flags, 'out'), edge: number(flags, 'edge'), crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), quality: number(flags, 'quality'), annotate: flags.annotate }) }
     }
-    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, maxBytes: number(flags, 'max-bytes') }) }
+    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
       if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu or scroll_until')
       const path = text(flags, 'path')

@@ -11,6 +11,15 @@ private final class StepClock {
 }
 
 final class AXTreeUpgradesTests: XCTestCase {
+  func testTransientReadsAreNeverCacheHits() {
+    XCTAssertTrue(render(app()).cacheable)
+    XCTAssertFalse(render(app(), AXTree.Options(query: "missing item")).cacheable)
+    XCTAssertFalse(render(app(), surfaces: ["sheet"]).cacheable)
+    var incomplete = render(app())
+    incomplete.timedOut = true
+    XCTAssertFalse(incomplete.cacheable)
+  }
+
   let win = CGRect(x: 100, y: 200, width: 800, height: 600)
   func r(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat = 40, _ h: CGFloat = 20) -> CGRect { CGRect(x: 100 + x, y: 200 + y, width: w, height: h) }
   func lines(_ res: AXTree.Result) -> [String] { res.text.split(separator: "\n").map(String.init) }
@@ -512,6 +521,15 @@ final class PagedCollectionTests: XCTestCase {
     XCTAssertEqual(src.pages.count, 5, "600 rows in pages of 128")
     XCTAssertEqual(res.omitted, 0)
     XCTAssertFalse(res.omittedAtLeast)
+  }
+
+  func testNodeLimitAtAPageBoundaryCannotClaimAUniqueTarget() {
+    let src = bigTable(rows: AXTree.maxNodes, rowFrame: { _ in CGRect(x: 0, y: 50, width: 800, height: 20) })
+    let res = AXTree.render(root: "table", source: src, clip: win, maxBytes: 8192, maxDepth: 40,
+                            options: AXTree.Options(exactName: "file0.txt")) { $0 }
+    XCTAssertEqual(res.refs, 1)
+    XCTAssertTrue(res.truncated)
+    XCTAssertNil(res.uniqueRef)
   }
 
   func testAFailedPageLeavesTheSearchIncomplete() {

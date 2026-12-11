@@ -72,7 +72,8 @@ export interface SessionOptions {
 
 export type PointInput = ActTarget | ShotPoint
 export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
-  target?: PointInput
+  /** A named target must resolve to one live AX ref in a fresh, complete read. */
+  target?: PointInput | { exactName: string; role?: string }
   to?: PointInput
   path?: PointInput[]
   /** `cdp` sends the act to the page attached to the window. */
@@ -95,7 +96,14 @@ export interface LookResult {
   /** Set when a crop was asked for. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
   crop?: { requested: Frame; applied: boolean; rect?: Frame }
 }
-export interface AxResult { window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string }
+export interface AxOptions extends AxTreeOptions {
+  /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
+  waitMs?: number
+}
+export interface AxResult {
+  window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string
+  cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
+}
 export interface VlaRequest { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
 export interface OpenRequest {
   /** The app's name as Launch Services knows it (`Numbers`), or a path to its bundle. */
@@ -609,7 +617,36 @@ export class DesktopSession {
   }
 
   /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
-  async ax(caller: Caller, options: AxTreeOptions): Promise<AxResult> {
+  async ax(caller: Caller, options: AxOptions): Promise<AxResult> {
+    const { waitMs, ...query } = options
+    if (waitMs === undefined) return this.readAx(caller, query)
+    if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30_000) throw new ScreenRefusal('bad_request', 'waitMs must be an integer from 0 to 30000')
+    const filters = [query.query, query.exactName, query.role].filter(v => v !== undefined)
+    if (!filters.length || filters.some(v => typeof v !== 'string' || !v.trim()) || query.skeleton) {
+      throw new ScreenRefusal('bad_request', 'an AX wait needs a nonempty query, role or exactName without skeleton')
+    }
+    const outline = this.registry.cdpFor(query.window) && (query.window < 0 || !this.registry.ax)
+    if (outline && (query.exactName || query.role || query.ref || query.menubar)) {
+      throw new ScreenRefusal('bad_request', 'waiting for a CDP outline supports query only')
+    }
+    const start = performance.now()
+    const elapsed = () => Math.round(performance.now() - start)
+    let reads = 0
+    for (;;) {
+      const result = await this.readAx(caller, { ...query, fresh: true })
+      reads++
+      // Open surface headers, truncation notices and omitted rows can all produce text with no matches.
+      const matched = outline ? result.text.trim() !== '' : result.refs > 0
+      if (matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
+      const left = waitMs - elapsed()
+      if (left > 0) await sleep(Math.min(150, left))
+      if (elapsed() >= waitMs) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.', {
+        retryable: true, detail: { window: query.window, reads, waitedMs: elapsed(), truncated: result.truncated },
+      })
+    }
+  }
+
+  private async readAx(caller: Caller, options: AxTreeOptions): Promise<AxResult> {
     const info = await this.windowInfo(options.window)
     await this.authorize(caller, 'observe.ax', info)
     const page = this.registry.cdpFor(options.window)
@@ -622,6 +659,8 @@ export class DesktopSession {
     const reply = await this.registry.ax.tree(options)
     return {
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
+      ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
+      ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
     }
   }
@@ -662,12 +701,28 @@ export class DesktopSession {
     const lease = await this.lease(caller, request.window)
     let leave: (() => void) | undefined
     try {
-      if (foreground) leave = await this.enterForeground(caller, describe)
+      let resolved: ActTarget | undefined
+      if (isObject(target) && 'exactName' in target) {
+        if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
+            || Object.keys(target).some(k => k !== 'exactName' && k !== 'role')
+            || (target.role !== undefined && (typeof target.role !== 'string' || !target.role.trim()))) {
+          throw new ScreenRefusal('bad_request', 'an AX target needs an exactName and optional role')
+        }
+        const tree = await this.ax(caller, { window: info.window, exactName: target.exactName, role: target.role, fresh: true })
+        if (!tree.uniqueRef || tree.refs !== 1 || tree.truncated || tree.timedOut || tree.cached) {
+          throw new ScreenRefusal('stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', {
+            detail: { window: info.window, matches: tree.refs, truncated: tree.truncated },
+          })
+        }
+        resolved = { ref: tree.uniqueRef }
+        rest.generation ??= tree.generation
+      } else if (target) resolved = this.target(target, info)
       const points = {
-        ...(target ? { target: this.target(target, info) } : {}),
+        ...(resolved ? { target: resolved } : {}),
         ...(to ? { to: this.target(to, info) } : {}),
         ...(path ? { path: path.map(p => this.target(p, info)) } : {}),
       }
+      if (foreground) leave = await this.enterForeground(caller, describe)
       const page = this.registry.cdpFor(request.window)
       const result = method === 'cdp' || (page && request.window < 0)
         ? await this.actOnPage(request.window, { ...rest, ...points })

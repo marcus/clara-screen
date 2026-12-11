@@ -130,6 +130,8 @@ public enum AXTree {
     public var timedOut = false
     /// The open surfaces passed in, with the refs they were given, in the order listed.
     public var surfaces: [(ref: String, info: NodeInfo)] = []
+    /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL.
+    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut }
   }
 
   /// How a walk lists elements. Without `query` or `role` it lists the pruned tree, indented; with either it lists every
@@ -550,7 +552,7 @@ public enum AXTree {
         if at == page.count {
           guard paged.rows == nil, read < paged.total else { break }
           let room = nodeLimit - visited
-          guard room > 0 else { break }
+          guard room > 0 else { truncated = true; stopped = true; nodeHit = true; break }
           guard let next = source.children(e, from: read, maxCount: min(pageSize, paged.total - read, room)), !next.isEmpty else {
             failed = true; break
           }

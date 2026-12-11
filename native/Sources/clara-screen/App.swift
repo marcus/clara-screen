@@ -306,9 +306,12 @@ final class Helper {
       return j
     }
     let element = ref.flatMap { r in root.flatMap { AX.elementJSON($0, ref: r, window: w.frame, focused: focused) } }
-    // An open surface comes and goes quickly, and a timed-out read is incomplete, so neither is cached.
-    if exactName == nil, surfaces.isEmpty, !res.timedOut, (status?.skipped ?? 0) == 0 {
-      cacheLock.withLock { axCache[key] = Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, element: element, at: Date()) }
+    // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own.
+    if exactName == nil {
+      cacheLock.withLock {
+        axCache[key] = res.cacheable && (status?.skipped ?? 0) == 0
+          ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, element: element, at: Date()) : nil
+      }
     }
     var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "cached": false,
                        "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]

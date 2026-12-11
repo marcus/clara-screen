@@ -988,3 +988,59 @@ test('batch accepts the CLI menu path and refuses ambiguous intent names before 
   for (const term of ['desktop_intent', 'desktop_ax', 'native drag needs --method foreground', 'Drink\\tPrice', 'unverified']) assert.ok(help.includes(term), term)
   rt.session.close()
 })
+
+test('AX waits ignore stale hits and surface headers, return fresh matches, and stop a batch on timeout', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const match = { text: 'e7 AXButton "Most stars"', refs: 1, cached: false }
+  helper.tree = () => {
+    switch (helper.of('ax_tree').length) {
+      case 1: return { ...match, cached: true }
+      case 2: return { text: 'open surfaces:\ne5 AXMenu ""', refs: 0, cached: false }
+      default: return match
+    }
+  }
+  const wait = toolCall(['ax'], { window: '11', query: 'Most stars', 'wait-ms': '5000' })
+  const reply = await callTool(rt, wait.name, wait.args) as any
+  assert.deepEqual([reply.text, reply.reads, reply.cached], [match.text, 3, false])
+  assert.ok(helper.of('ax_tree').every(f => f.fresh === true && f.query === 'Most stars' && !('waitMs' in f)))
+  helper.tree = () => ({ text: '… incomplete', refs: 0, truncated: true, timed_out: true })
+  const batch = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+    name: 'desktop_batch', arguments: { steps: [
+      { tool: 'desktop_ax', args: { window: 11, role: 'heading', waitMs: 0 } },
+      { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['return'] } },
+    ] },
+  } })
+  const { isError, structuredContent } = batch!.result as any
+  assert.deepEqual([isError, structuredContent.failedAt, structuredContent.stopped, helper.of('act').length], [true, 0, true, 0])
+  const error = structuredContent.results[0].error
+  assert.deepEqual([error.code, error.detail.reads, error.detail.truncated], ['timeout', 1, true])
+  assert.equal((await callTool(rt, 'desktop_ax', { window: 11 }) as any).timedOut, true)
+  const before = helper.calls.length
+  for (const bad of [{ waitMs: -1 }, { waitMs: 30001 }, { waitMs: '100' }, { query: ' ' }, { skeleton: true }]) {
+    await assert.rejects(callTool(rt, wait.name, { ...wait.args, ...bad }), (e: any) => e.code === 'bad_request')
+  }
+  assert.equal(helper.calls.length, before)
+  rt.session.close()
+})
+
+test('an exact-name act uses a fresh unique ref and generation, never asks for foreground on ambiguity', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const named = toolCall(['act', 'press'], { window: '11', target: 'name:Go Back' })
+  const match = { refs: 1, unique_ref: 'e31', generation: 7, cached: false }
+  helper.tree = () => match
+  await callTool(rt, named.name, named.args)
+  assert.deepEqual(helper.of('ax_tree').map(f => [f.fresh, f.exact_name]), [[true, 'Go Back']])
+  assert.deepEqual(helper.of('act').map(f => [f.target, f.generation]), [[{ ref: 'e31' }, 7]])
+  for (const bad of [{ refs: 0 }, { refs: 2 }, { unique_ref: undefined }, { truncated: true }, { cached: true }, { timed_out: true }]) {
+    helper.tree = () => ({ ...match, ...bad })
+    await assert.rejects(callTool(rt, named.name, { ...named.args, target: { exactName: 'Go Back', role: 'button' }, method: 'foreground' }), (e: any) => e.code === 'stale_ref')
+  }
+  assert.equal(helper.of('ax_tree').at(-1)!.role, 'button')
+  assert.equal(helper.of('act').length, 1)
+  assert.equal(helper.of('lease_set').some(f => f.foreground), false)
+  assert.match((await run('help')).out, /name:Go Back/)
+  assert.ok(TOOLS.find(t => t.name === 'desktop_ax')!.inputSchema.properties.waitMs)
+  rt.session.close()
+})
