@@ -28,6 +28,21 @@ final class WindowListingTests: XCTestCase {
     XCTAssertNil(w.listing(display: 1, front: false, heldBy: nil)["system_chrome"])
   }
 
+  func testAnOpenPanelIsNamedForTheAppItIsShownFor() {
+    // The service process's localized names as macOS gives them; the window server's owner name is the service's own.
+    XCTAssertEqual(Stacking.panelHost(serviceName: "Open and Save Panel Service (TextEdit)"), "TextEdit")
+    XCTAssertEqual(Stacking.panelHost(serviceName: "Open and Save Panel Service (QuickTime Player)"), "QuickTime Player")
+    XCTAssertEqual(Stacking.panelHost(serviceName: "Open and Save Panel Service (com.apple.Safari.SandboxBroker (Safari))"), "Safari")
+    XCTAssertNil(Stacking.panelHost(serviceName: "Open and Save Panel Service"))
+    XCTAssertNil(Stacking.panelHost(serviceName: "Open and Save Panel Service ()"))
+    XCTAssertNil(Stacking.panelHost(serviceName: nil))
+    let panel = WindowInfo(id: 57773, pid: 30442, bundle: Stacking.openSavePanelBundle, app: "Open and Save Panel Service", title: "Open",
+                           frame: CGRect(x: 0, y: 0, width: 600, height: 400))
+    XCTAssertEqual(panel.listing(display: 1, front: true, heldBy: nil, panelFor: "TextEdit")["panel_for"] as? String, "TextEdit")
+    XCTAssertNil(panel.listing(display: 1, front: true, heldBy: nil)["panel_for"])
+    XCTAssertNil(w.listing(display: 1, front: true, heldBy: nil, panelFor: "TextEdit")["panel_for"], "only a panel is named for another app")
+  }
+
   /// window_info's `front` is Stacking.frontWindow over on-screen windows alone, as a listing's is.
   func testFrontComesFromOnScreenWindowsAlone() {
     let other = Stacking.Listed(id: 9, pid: 300, frame: CGRect(x: 0, y: 0, width: 800, height: 600), panel: false)
@@ -171,6 +186,24 @@ final class PointClickEffectTests: XCTestCase {
     // It was open before this click and still is: the click did not open it.
     mac.probes = [still, still]; mac.onPost = nil
     XCTAssertEqual(try act(at) { $0.button = .right }["effect"] as? String, "no_effect")
+  }
+
+  func testOnlyAContextClickReadsTheAccessibilityMenu() throws {
+    // A left click never walks the window for a menu: it stays as fast as before.
+    mac.probes = [still, still]; mac.log = []
+    XCTAssertEqual(try act(at)["effect"] as? String, "no_effect")
+    XCTAssertFalse(mac.log.contains("open-menu?"))
+    // A pop-up button's menu still shows: it is a window above the app layer.
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.chrome.insert(5151) }
+    XCTAssertEqual(try act(at)["effect"] as? String, "changed")
+    mac.chrome = []; mac.onPost = nil
+    // A control-click is a context click: it reads the menu before and after, and one that opened is a change.
+    mac.nodes["menu"] = NodeInfo(role: "AXMenu")
+    mac.probes = [still, still]; mac.log = []
+    onUp { [unowned self] in mac.openMenuElement = "menu" }
+    XCTAssertEqual(try act(at) { $0.mods = [.ctrl] }["effect"] as? String, "changed")
+    XCTAssertEqual(mac.log.filter { $0 == "open-menu?" }.count, 2)
   }
 
   func testKeyboardFocusMovingToAnotherElementIsAChange() throws {

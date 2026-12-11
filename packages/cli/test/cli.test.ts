@@ -316,7 +316,7 @@ test('quit asks an app to stop from the command line and over MCP, and the help 
   const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
   const IDS: Record<string, string> = { textedit: 'com.apple.TextEdit', notes: 'com.apple.Notes', '1password': 'com.1password.1password' }
   const doc = { window: 51, bundle: 'com.apple.TextEdit', app: 'TextEdit', title: 'Untitled', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }
-  const sheet = { window: 52, bundle: 'com.apple.appkit.xpc.openAndSavePanelService', app: 'TextEdit', title: 'Save', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true }
+  const sheet = { window: 52, bundle: 'com.apple.appkit.xpc.openAndSavePanelService', app: 'Open and Save Panel Service', panel_for: 'TextEdit', title: 'Save', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true }
   const helper = new MemoryHelper()
   helper.extraWindows = [doc]
   const app = { running: true, quits: [] as string[], saves: false }

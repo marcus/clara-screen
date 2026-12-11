@@ -69,6 +69,11 @@ export interface WindowInfo {
   generation?: number
   /** The window is part of macOS itself (menu bar extras, the Dock, Control Center). Listed unless `systemChrome` is switched off. */
   systemChrome?: boolean
+  /**
+   * For an Open or Save panel, which AppKit runs in its own service and lists under that service's name: the name of
+   * the app it is shown for (`TextEdit`).
+   */
+  panelFor?: string
 }
 
 export interface DisplayInfo { display: number; frame: Frame; scale: number; main?: boolean }

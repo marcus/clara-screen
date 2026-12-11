@@ -23,6 +23,8 @@ interface MockOptions {
    * size that has not been warmed. A rejection drops the connection. Frame sizes are read from FakeSurface's bytes.
    */
   strict?: boolean
+  /** Like dexter-server: the acknowledgement goes at once and the chunk this long after it, on a real timer. */
+  chunkAfterMs?: number
 }
 interface Mock {
   /** Sizes warmed so far. They outlive a connection, as they do in the real server. */
@@ -90,6 +92,13 @@ async function mockVlaServer(options: MockOptions = {}): Promise<Mock> {
         obsCount += 1
         if (options.dieAfterObs && obsCount >= options.dieAfterObs) { socket.destroy(); return }
         if (options.delayMs) await new Promise(r => setTimeout(r, options.delayMs))
+        if (m.request && options.chunkAfterMs !== undefined) {
+          const rows = current.rows.length ? current.rows : [[m.state[0], m.state[1], 0, 0, 0] as VlaRow]
+          current = { rows: [], status: current.status }
+          send({ type: 'obs_ack', session_id: m.session_id, frame_id: m.frame_id })
+          setTimeout(() => send({ type: 'actions', session_id: m.session_id, rows, first_frame_id: m.frame_id + 2, read_frame_id: m.frame_id, inference_ms: options.chunkAfterMs! }), options.chunkAfterMs)
+          return
+        }
         if (m.request) {
           // By frame f the client has played f rows, so what is left starts there.
           const left = current.rows.slice(m.frame_id)
@@ -870,4 +879,21 @@ test('a result says whether its instruction paid for a warmup, and how long that
   assert.deepEqual(sequence.map(r => [r.warmed, r.warmupMs]), [[true, 40], [false, undefined]])
   // A surface that reports nothing about its acts adds nothing.
   assert.deepEqual(['effect' in cold, 'tookFocus' in cold, 'focusRestored' in cold], [false, false, false])
+})
+
+test('over a real WebSocket, a chunk slower than a frame (45 ms at 30 Hz) is taken in a frame later, not lost or fatal', async () => {
+  const mock = await mockVlaServer({ controlHz: 30, chunkAfterMs: 45 })
+  try {
+    const vla = new VlaBackend({ endpoints: [mock.url], connect: connectVlaWebSocket, recvTimeoutMs: 2_000 })
+    const surface = new FakeSurface()
+    const first = await vla.run(surface, 'Click "Save"')
+    assert.deepEqual([first.ok, first.outcome, first.calls], [true, 'released:left', 1])
+    assert.deepEqual(surface.events, ['down 200,300', 'up 200,300'])
+    const requests = mock.received.filter((m): m is VlaObs => m.type === 'obs' && m.request).map(m => m.frame_id)
+    assert.deepEqual(requests, [0], 'no second request while the slow chunk was owed')
+    assert.ok(first.frames >= 4, `the chunk landed after at least one empty frame (${first.frames} frames)`)
+    // The connection is still in step: a second instruction on a fresh session works.
+    const second = await vla.run(new FakeSurface(), 'Click "Save"')
+    assert.equal(second.outcome, 'released:left')
+  } finally { await mock.close() }
 })

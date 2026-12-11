@@ -82,6 +82,10 @@ enum Windows {
       bundles[pid] = b
       return b
     }
+    /// The app an Open or Save panel process shows panels for; nil for any other process.
+    func panelHost(_ pid: pid_t) -> String? {
+      bundle(pid) == Stacking.openSavePanelBundle ? Stacking.panelHost(serviceName: app(pid)?.localizedName) : nil
+    }
     func ax(_ pid: pid_t) -> AXWindows {
       if let known = axWindows[pid] { return known }
       let w = axTrusted ? AXWindows(pid: pid) : AXWindows()
@@ -325,7 +329,8 @@ enum Windows {
       }
       let w = WindowInfo(id: r.id, pid: r.pid, bundle: b, app: r.app, title: r.title, frame: r.frame,
                          onscreen: r.onscreen, minimized: minimized, systemChrome: chrome)
-      out.append((order[r.id] ?? Int.max, w.listing(display: displays.display(for: r.frame)?.id, front: r.id == front, heldBy: leased(r.id))))
+      out.append((order[r.id] ?? Int.max, w.listing(display: displays.display(for: r.frame)?.id, front: r.id == front, heldBy: leased(r.id),
+                                                                panelFor: reads.panelHost(r.pid))))
     }
     return out.sorted { $0.0 < $1.0 }.map(\.1)
   }

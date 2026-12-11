@@ -18,8 +18,8 @@ export type { CdpLocated, CdpOptions, CdpQuery, CdpTarget, WebSocketFactory, Web
 export { CdpBackend, CdpVlaSurface, listCdpTargets } from './cdp-backend.ts'
 export type {
   VlaActions, VlaBackendOptions, VlaConfig, VlaConnector, VlaEndRule, VlaEndpointStatus, VlaInstruction, VlaMessage, VlaObs, VlaObsAck, VlaPlatform, VlaRect, VlaRow,
-  VlaRunOptions, VlaRunResult, VlaServerConfig, VlaSession, VlaSignal, VlaStepStatus, VlaTransport, VlaView, VlaViewRefused, VlaViewSet, VlaWarmup,
+  VlaRunOptions, VlaRunResult, VlaServerConfig, VlaSession, VlaSignal, VlaStep, VlaStepStatus, VlaTransport, VlaView, VlaViewRefused, VlaViewSet, VlaWarmup,
 } from './vla-backend.ts'
-export { VLA_CLOSE_REFUSED, VLA_PACKAGE_VERSION, VLA_PROTOCOL_VERSION, VlaBackend, VlaClosed, connectVlaWebSocket, decodeVla, encodeVla, validateVla } from './vla-backend.ts'
+export { VLA_CLOSE_REFUSED, VLA_PACKAGE_VERSION, VLA_PROTOCOL_VERSION, VlaBackend, VlaClosed, VlaStepPlayer, connectVlaWebSocket, decodeVla, encodeVla, pressesTwice, validateVla } from './vla-backend.ts'
 export type { HealthReport, RegistryOptions } from './registry.ts'
 export { CapabilityRegistry } from './registry.ts'

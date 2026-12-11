@@ -22,12 +22,14 @@ public struct WindowInfo: Equatable {
   }
 
   /// The window as `windows` lists it and `window_info` returns it, so the two never differ in shape. `display` is
-  /// the display holding most of it, `front` whether it is the window in front, `heldBy` the agent leasing it.
-  public func listing(display: UInt32?, front: Bool, heldBy: String?) -> JSON {
+  /// the display holding most of it, `front` whether it is the window in front, `heldBy` the agent leasing it,
+  /// `panelFor` the app an Open or Save panel is shown for (Stacking.panelHost).
+  public func listing(display: UInt32?, front: Bool, heldBy: String?, panelFor: String? = nil) -> JSON {
     var j: JSON = ["window": Int(id), "pid": Int(pid), "bundle": bundle, "app": app, "title": title, "frame": rectJSON(frame),
                    "display": Int(display ?? 0), "front": front, "minimized": minimized, "onscreen": onscreen]
     if systemChrome { j["system_chrome"] = true }
     if let heldBy { j["held_by"] = heldBy }
+    if let panelFor, bundle == Stacking.openSavePanelBundle { j["panel_for"] = panelFor }
     return j
   }
 }
@@ -341,6 +343,10 @@ public final class Runner<P: Platform> {
     let probePoint = (a.op == .click || a.op == .press) ? globalPoint.map { WindowSpace.toLocal($0, frame: w.frame) } : nil
     let isPointTarget: Bool = { if case .point = a.target { return true }; return false }()
     let pointClick = isPointTarget && (a.op == .click || a.op == .press)
+    // A right click or a control-click by point: the clicks that open a context menu. Only these pay for the menu
+    // read (a walk of up to 120 accessibility nodes) and wait for a menu to animate in. A left click's pop-up menu is
+    // a window above the app layer, which the chrome read before and after already catches.
+    let contextClick = pointClick && (a.button == .right || a.mods.contains(.ctrl))
     // Only clicks by point sent as events get the before-and-after check: an accessibility press reports its own
     // success, and a ref's click is aimed at a known element.
     var before: (thumb: [UInt8], region: [UInt8])?
@@ -388,7 +394,7 @@ public final class Runner<P: Platform> {
     // A click by point in an app window can too: a context menu is a window of its own above the app layer, and
     // neither it nor a move of keyboard focus need change a pixel near the point.
     let chromeBefore: Set<UInt32>? = w.systemChrome || pointClick ? platform.chromeWindows() : nil
-    let menuBefore: Bool? = pointClick ? platform.openMenu(window: w) != nil : nil
+    let menuBefore: Bool? = contextClick ? platform.openMenu(window: w) != nil : nil
     let focusedBefore: P.Element? = pointClick ? platform.focusedElement(pid: w.pid) : nil
 
     sent = true
@@ -686,9 +692,9 @@ public final class Runner<P: Platform> {
     if let chromeBefore {
       var after = platform.chromeWindows()
       // A panel animates in or out (Control Center: about 0.2 s to open, 0.35 s to close): a few more looks before
-      // the action is called ineffective. A context menu is quicker, and only a right click waits for one.
+      // the action is called ineffective. A context menu is quicker, and only a context click waits for one.
       if after == chromeBefore, effect != .changed {
-        let (looks, gap) = w.systemChrome ? (8, 0.05) : (pointClick && a.button == .right ? (4, 0.03) : (0, 0))
+        let (looks, gap) = w.systemChrome ? (8, 0.05) : (contextClick ? (4, 0.03) : (0, 0))
         for _ in 0..<looks { platform.pause(gap); after = platform.chromeWindows(); if after != chromeBefore { break } }
       }
       if let c = StatusBar.changes(before: chromeBefore, after: after) {

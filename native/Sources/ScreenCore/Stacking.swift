@@ -6,6 +6,15 @@ import Foundation
 public enum Stacking {
   /// Open and Save panels run out of process, in AppKit's XPC service, not in the app that asked for them.
   public static let openSavePanelBundle = "com.apple.appkit.xpc.openAndSavePanelService"
+  /// The app an Open or Save panel is shown for. The window server lists every panel under the service's own name
+  /// ("Open and Save Panel Service"); only the service process's localized name says whose it is, in its last
+  /// parentheses: "Open and Save Panel Service (TextEdit)", or "... (com.apple.Safari.SandboxBroker (Safari))".
+  public static func panelHost(serviceName: String?) -> String? {
+    guard let name = serviceName?.trimmingCharacters(in: .whitespaces), name.hasSuffix(")"),
+          let open = name.lastIndex(of: "(") else { return nil }
+    let host = name[name.index(after: open)...].trimmingCharacters(in: CharacterSet(charactersIn: ")").union(.whitespaces))
+    return host.isEmpty ? nil : host
+  }
   /// The highest window layer an app's own windows use: normal windows are 0, floating panels 3
   /// (kCGFloatingWindowLevel) and modal panels and alerts 8 (kCGModalPanelWindowLevel). Above that sit utility
   /// windows (19), the Dock (20), the menu bar (24), status items (25), pop-up menus (101) and overlays.

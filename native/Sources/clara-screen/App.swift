@@ -124,7 +124,9 @@ final class Helper {
     // Only an on-screen app window can be the one in front.
     let front = w.onscreen && !w.systemChrome && Windows.isFront(wid)
     return ["window": w.listing(display: Displays.current().display(for: w.frame)?.id, front: front,
-                                heldBy: leases.lease(forWindow: wid)?.agent.id)]
+                                heldBy: leases.lease(forWindow: wid)?.agent.id,
+                                panelFor: w.bundle == Stacking.openSavePanelBundle
+                                  ? Stacking.panelHost(serviceName: NSRunningApplication(processIdentifier: w.pid)?.localizedName) : nil)]
   }
 
   func capture(_ r: Request) throws -> JSON {

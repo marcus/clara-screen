@@ -1311,6 +1311,11 @@ test('open counts the Open panel macOS runs for a document app as that app\'s wi
   // A cold TextEdit shows no window of its own, only the panel, under the panel service's bundle id.
   const textedit = await scripted([{ window: 80, pid: 9, bundle: PANEL, app: 'TextEdit', title: 'Open', frame, onscreen: true }]).session.open(alice, { app: 'TextEdit' })
   assert.deepEqual([textedit.bundle, textedit.timedOut, textedit.windows.map(w => [w.window, w.bundle, w.app])], ['com.apple.TextEdit', undefined, [[80, PANEL, 'TextEdit']]])
+  // As the helper really lists one: under the service's own name, with the app it is shown for in panel_for.
+  const real = await scripted([{ window: 79, pid: 9, bundle: PANEL, app: 'Open and Save Panel Service', panel_for: 'TextEdit', title: 'Open', frame, onscreen: true }]).session.open(alice, { app: 'TextEdit' })
+  assert.deepEqual([real.timedOut, real.windows.map(w => [w.window, w.panelFor])], [undefined, [[79, 'TextEdit']]])
+  const foreign = await scripted([{ window: 78, pid: 9, bundle: PANEL, app: 'Open and Save Panel Service', panel_for: 'Preview', title: 'Open', frame, onscreen: true }]).session.open(alice, { app: 'TextEdit', timeoutMs: 200 })
+  assert.deepEqual([foreign.windows, foreign.timedOut], [[], true], 'another app\'s panel, named as the helper names it')
   // By path, in any letter case, and beside the app's own window.
   const numbers = await scripted([{ window: 81, pid: 9, bundle: PANEL.toLowerCase(), app: 'numbers', title: 'Open', frame, onscreen: true }, { window: 82, pid: 8, bundle: 'com.apple.iWork.Numbers', app: 'Numbers', title: 'Untitled', frame, onscreen: true }]).session.open(alice, { app: '/Applications/Numbers.app' })
   assert.deepEqual(numbers.windows.map(w => w.window), [81, 82])
@@ -1330,7 +1335,7 @@ test('quit asks an app to stop, waits for it to go, and says what is left when i
   const frame = { x: 0, y: 0, width: 600, height: 400 }
   const ids: Record<string, string> = { TextEdit: 'com.apple.TextEdit', Notes: 'com.apple.Notes', '1Password': 'com.1password.1password', Mail: 'com.apple.Mail' }
   const doc = { window: 90, pid: 9, bundle: 'com.apple.TextEdit', app: 'TextEdit', title: 'Untitled', frame, onscreen: true }
-  const sheet = { window: 91, pid: 10, bundle: PANEL, app: 'TextEdit', title: 'Save', frame, onscreen: true }
+  const sheet = { window: 91, pid: 10, bundle: PANEL, app: 'Open and Save Panel Service', panel_for: 'TextEdit', title: 'Save', frame, onscreen: true }
   /** An app that is running with `shown`, and does `onQuit` a moment after it is asked. */
   const scripted = (shown: Record<string, unknown>[], onQuit: (app: { running: boolean; desktop: Desktop }) => void, options: Partial<SessionOptions> & { config?: PolicyConfig; probe?: boolean } = {}) => {
     const { probe = true, ...rest } = options

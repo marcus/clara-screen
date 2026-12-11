@@ -337,14 +337,15 @@ export class DesktopSession {
 
   /**
    * The windows an app shows: its own that are not minimized, and the Open and Save panels macOS runs for it in
-   * another process, which are listed under the panel service's bundle id and the app's name.
+   * another process. Those are listed under the panel service's bundle id and name; the helper says whose each one
+   * is (`panelFor`). A listing without it falls back to the window's app name.
    */
   private async appWindows(bundle: string, app: string): Promise<WindowInfo[]> {
     const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase()
     return (await this.listWindows()).filter(w => {
       if (w.minimized) return false
       const owner = w.bundle?.toLowerCase()
-      return owner === key || (owner === PANEL_SERVICE_BUNDLE && w.app?.toLowerCase() === name)
+      return owner === key || (owner === PANEL_SERVICE_BUNDLE && (w.panelFor ?? w.app)?.toLowerCase() === name)
     })
   }
 
