@@ -30,6 +30,8 @@ public enum Stacking {
     return true
   }
 
+  /// The Dock's own window layer (kCGDockWindowLevel).
+  public static let dockLayer = 20
   /// The highest layer system chrome is listed at: pop-up menus (kCGPopUpMenuWindowLevel), which Dock stacks, Dock
   /// menus and status item menus use. Above it sit drag images, the screen saver and the pointer.
   public static let maxChromeLayer = 101
@@ -40,11 +42,14 @@ public enum Stacking {
   /// flyouts and menus (up to 101), the menu bar and status items (24 and 25), Notification Center, Control Centre,
   /// Spotlight and the like. Never an app's own window (`isAppWindow`), an invisible or degenerate one, anything
   /// below the app layers (wallpaper, desktop icons, widgets), or a title-less surface covering a whole display (a
-  /// compositor backstop or a transparent catch-all, such as Notification Center's). Windows of a known system
-  /// process count at any layer above 0; anyone else's only from above the app layers up to pop-up menus.
+  /// compositor backstop or a transparent catch-all, such as Notification Center's). An auto-hidden Dock reports
+  /// `onscreen: false`, but its accessibility tree stays live and pressable, so the Dock's own layer-20 window is
+  /// still listed while hidden. Windows of a known system process count at any layer above 0; anyone else's only from
+  /// above the app layers up to pop-up menus.
   public static func isSystemChrome(layer: Int, onscreen: Bool, alpha: Double, frame: CGRect, bundle: String, owner: String,
                                     title: String, displays: [CGRect]) -> Bool {
-    guard layer > 0, onscreen, alpha > 0, frame.width >= minChromeSide, frame.height >= minChromeSide else { return false }
+    let autoHiddenDock = !onscreen && layer == dockLayer && title == "Dock" && (bundle == "com.apple.dock" || owner == "Dock")
+    guard layer > 0, (onscreen || autoHiddenDock), alpha > 0, frame.width >= minChromeSide, frame.height >= minChromeSide else { return false }
     if isAppWindow(layer: layer, onscreen: onscreen, alpha: alpha, frame: frame, bundle: bundle, owner: owner, displays: displays) { return false }
     if title.isEmpty, displays.contains(where: { frame.contains($0) }) { return false }
     if systemBundles.contains(bundle) { return true }

@@ -53,7 +53,9 @@ final class StackingTests: XCTestCase {
 
   func testInvisibleDegenerateDesktopAndOverlaySurfacesAreNot() {
     let dock = { (f: CGRect, on: Bool, a: Double) in self.chrome(20, f, bundle: "com.apple.dock", owner: "Dock", title: "Dock", onscreen: on, alpha: a) }
-    XCTAssertFalse(dock(dockStrip, false, 1), "not on screen")
+    XCTAssertTrue(dock(display, false, 1), "auto-hidden Dock stays listed because its AX tree is still live")
+    XCTAssertFalse(chrome(101, CGRect(x: 700, y: 500, width: 260, height: 380), bundle: "com.apple.dock", owner: "Dock", onscreen: false), "an off-screen Dock flyout is not listed")
+    XCTAssertFalse(chrome(23, display, bundle: "com.apple.notificationcenterui", owner: "Notification Center", title: "Notification Center", onscreen: false), "off-screen Notification Center is not listed")
     XCTAssertFalse(dock(dockStrip, true, 0), "transparent")
     XCTAssertFalse(dock(CGRect(x: 0, y: 0, width: 15, height: 200), true, 1), "narrower than 16")
     XCTAssertFalse(dock(CGRect(x: 0, y: 0, width: 200, height: 15), true, 1), "shorter than 16")

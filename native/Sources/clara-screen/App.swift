@@ -225,7 +225,9 @@ final class Helper {
     let open = ref == nil && !menubar && exactName == nil ? AX.openSurfaces(window: w) : []
     let menu = open.first { (AX.attr($0, kAXRoleAttribute) as? String) == kAXMenuRole }
     let surface = ref == nil && !menubar ? (exactName == nil ? menu : AX.openMenu(window: w)).map(El.init) : nil
-    let res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: menubar ? nil : w.frame,
+    // An auto-hidden Dock's AXList sits just beyond the display edge, so skip frame clipping for off-screen chrome.
+    let clip: CGRect? = (menubar || (w.systemChrome && !w.onscreen)) ? nil : w.frame
+    let res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: clip,
                             maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface, surfaces: open.map(El.init)) {
       self.refs.ref(for: $0, window: wid, info: $1)
     }

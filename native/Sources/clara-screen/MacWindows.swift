@@ -98,7 +98,7 @@ enum Windows {
     guard isAppWindow(r, displays: displays) else {
       guard systemChrome, isSystemChrome(r, displays: displays) else { return nil }
       return WindowInfo(id: r.id, pid: r.pid, bundle: bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
-                        onscreen: true, minimized: false, systemChrome: true)
+                        onscreen: r.onscreen, minimized: false, systemChrome: true)
     }
     let minimized = !r.onscreen && AX.isMinimized(pid: r.pid, window: r.id)
     if isZombie(r, minimized: minimized) { return nil }

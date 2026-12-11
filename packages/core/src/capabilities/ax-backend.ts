@@ -34,7 +34,7 @@ const SURFACE_RANK: Readonly<Record<AxSurface, number>> = { dialog: 1, sheet: 1,
 
 /** Controls that take a press or a value themselves. */
 export const AX_INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
-  'button', 'popupbutton', 'menubutton', 'checkbox', 'radiobutton', 'menuitem', 'menubaritem', 'link', 'textfield', 'securetextfield', 'textarea', 'searchfield',
+  'button', 'popupbutton', 'menubutton', 'checkbox', 'radiobutton', 'menuitem', 'menubaritem', 'dockitem', 'link', 'textfield', 'securetextfield', 'textarea', 'searchfield',
   'incrementor', 'slider', 'combobox', 'tab', 'switch', 'segmentedcontrol', 'disclosuretriangle', 'colorwell',
 ])
 /** Structure around controls: a press on one of these seldom does what a press on the control inside it does. */
