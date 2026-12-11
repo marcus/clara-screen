@@ -99,7 +99,8 @@ JSON and writes no files. Each build creates a new directory such as
    Gatekeeper, first launch, grant and revoke, relaunch, and a client handshake
    before publishing. For a universal release repeat on Intel.
 
-The build signs Node first with JIT and unsigned executable memory entitlements,
+The build strips debug paths from the staged helper. It signs Node first
+with JIT and unsigned executable memory entitlements,
 then the app with hardened runtime. It submits a temporary ZIP, staples and
 validates the app, and creates both downloads from that copy. It signs,
 notarizes and staples the DMG separately. It verifies the disk image, extracts

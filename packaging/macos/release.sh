@@ -65,6 +65,11 @@ opts=(--package-path native --scratch-path "native/.build/public-$arch" -c relea
 swift build "${opts[@]}"
 bindir=$(swift build "${opts[@]}" --show-bin-path)
 cp "$bindir/clara-screen" "$contents/MacOS/"
+# SwiftPM release binaries retain debug references to the build machine. Strip the staging copy before signing.
+strip -S "$contents/MacOS/clara-screen"
+if LC_ALL=C grep -aFq "$root/" "$contents/MacOS/clara-screen"; then
+  fail "the staged helper still contains a local checkout path"
+fi
 lipo -verify_arch arm64 "$contents/MacOS/clara-screen"
 if [[ "$arch" == universal ]]; then lipo -verify_arch x86_64 "$contents/MacOS/clara-screen"; fi
 cp native/Resources/AppIcon.icns THIRD_PARTY_NOTICES.md "$contents/Resources/"
