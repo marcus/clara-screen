@@ -39,6 +39,8 @@ final class Helper {
     tap.anyLease = { [unowned self] in !leases.isEmpty }
     tap.onSwitchInput = { [unowned self] at, click in leases.noteSwitchInput(now: at, click: click) }
     tap.onSwitchPlaced = { [unowned self] at, pid in leases.placeSwitchInput(at: at, pid: pid) }
+    tap.onActivity = { [unowned self] at in leases.noteUserActivity(now: at) }
+    tap.onOwnControls = { [unowned self] p in overlay.promptContains(p) }
     runner.trace = { log($0) }
     runner.onLateFocus = { [unowned self] e in
       log("late focus: \(e["app"] ?? "?") came forward \(e["after_ms"] ?? "?") ms after an action by \(e["name"] ?? "?"); restored=\(e["restored"] ?? false)")
@@ -77,7 +79,7 @@ final class Helper {
     case "hello": return hello()
     case "windows":
       if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
-      let list = Windows.list(displays: Displays.current()) { [leases] w in leases.lease(forWindow: w)?.agent.id }
+      let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome()) { [leases] w in leases.lease(forWindow: w)?.agent.id }
       return ["windows": list]
     case "capture": return try capture(r)
     case "stream_start": return try streams.start(r, leases: leases)
@@ -117,7 +119,7 @@ final class Helper {
     let edge = Shot.clampEdge(r.int("edge"))
     let quality = min(1, max(0.3, r.double("quality") ?? 0.75))
     let t0 = Date()
-    let shot = try Capture.shot(target, edge: edge, displays: Displays.current())
+    let shot = try Capture.shot(target, edge: edge, displays: Displays.current(), systemChrome: try r.systemChrome())
     let out = r.string("out") ?? Capture.shotsDir + "/\(UUID().uuidString).jpg"
     // Only JPEGs under the home folder: never overwrite arbitrary files, and never write to an external volume,
     // which can raise a removable-volume prompt on Marcus's screen.
@@ -130,7 +132,7 @@ final class Helper {
     var image = shot.image
     var ax: AXTree.Result?
     if r.bool("annotate") == true, let wid = shot.window, AXIsProcessTrusted(),
-       let w = Windows.info(wid), let root = AX.window(pid: w.pid, id: wid) {
+       let w = Windows.info(wid), let root = AX.root(window: w) {
       // Set-of-Marks: the same refs an ax_tree read gives, drawn where their elements are. Without AX the plain shot stands.
       _ = refs.observe(wid, size: w.frame.size)
       // Each ref records the role and label drawn, for the live identity check before an act.
@@ -166,7 +168,7 @@ final class Helper {
     if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
     guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted; run clara-screen doctor") }
     let wid = try r.require(r.windowID("window"), "window")
-    guard let w = Windows.info(wid) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
+    guard let w = Windows.info(wid, systemChrome: try r.systemChrome()) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
     if hiddenApps.contains(w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     if w.minimized { throw ScreenError(.minimized, "window \(wid) is minimized") }
     let menubar = r.bool("menubar") ?? false
@@ -202,9 +204,16 @@ final class Helper {
     } else if menubar {
       root = AX.menuBar(pid: w.pid)
     } else {
-      root = AX.window(pid: w.pid, id: wid)
+      root = AX.root(window: w)
     }
-    guard let root else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility \(menubar ? "menu bar" : "window") for \(wid)") }
+    guard let root else {
+      // The menu bar's own window belongs to the window server, which has no accessibility tree: each app's menus and
+      // status items are read through that app.
+      if w.systemChrome, !menubar {
+        throw ScreenError(.noWindow, "\(w.app) exposes no accessibility elements for window \(wid); look at it instead, or read an app's menus with menubar: true")
+      }
+      throw ScreenError(.noWindow, "\(w.app) exposes no accessibility \(menubar ? "menu bar" : "window") for \(wid)")
+    }
     let focused = AX.focusedElement(pid: w.pid)
     // Menus report 0×0 frames while closed, and so does a background-launched app's whole menu bar.
     // Frames on lines are window-local; menu bar frames are on the screen, so they carry none. A read gets 6 seconds.
@@ -330,25 +339,37 @@ final class Helper {
     let id = try r.require(r.string("lease"), "lease")
     guard let agent = Agent.parse(r.raw["agent"]) else { throw ScreenError(.badRequest, "agent {name, colour} is required") }
     let fg = r.bool("foreground") ?? false
+    let prompt = try r.flag("prompt_foreground", default: true)
+    let chrome = try r.systemChrome()
     let window = r.windowID("window")
     if r.raw["window"] != nil, window == nil { throw ScreenError(.badRequest, "window must be a window number") }
     guard fg != (window != nil) else { throw ScreenError(.badRequest, "lease_set takes window or foreground: true") }
     let expires = r.double("expires").map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date().addingTimeInterval(60)
     var info: WindowInfo?
     if let window {
-      guard let w = Windows.info(window) else { throw ScreenError(.noWindow, "window \(window) is gone") }
+      guard let w = Windows.info(window, systemChrome: chrome) else { throw ScreenError(.noWindow, "window \(window) is gone") }
       if hiddenApps.contains(w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
       info = w
     }
-    let displaced = try leases.set(Lease(id: id, agent: agent, window: window, expires: expires))
-    dropped(displaced)
+    let lease = Lease(id: id, agent: agent, window: window, expires: expires)
+    var reply: JSON = [:]
+    if fg {
+      // Asks Marcus first when he is at the Mac (Runner.setForegroundLease); this call waits for his answer.
+      let granted = try runner.setForegroundLease(lease, prompt: prompt, reason: r.string("reason"))
+      dropped(granted.displaced)
+      reply["foreground_grant"] = granted.grant.rawValue
+      log("foreground lease \(id) for \(agent.name): \(granted.grant.rawValue)")
+    } else {
+      dropped(try leases.set(lease))
+    }
     if let info {
       overlay.outline(lease: id, agent: agent, window: info)
       let gen = refs.observe(info.id, size: info.frame.size).generation
       trackLock.withLock { tracked[id] = info.frame; announced[info.id] = announced[info.id] ?? gen }
     }
-    if fg { overlay.foregroundBorder(agent); runner.endWatches() }
-    return ["armed": leases.armed]
+    if fg { overlay.foregroundBorder(agent) }
+    reply["armed"] = leases.armed
+    return reply
   }
 
   func cursor(_ r: Request) throws -> JSON {
@@ -364,6 +385,7 @@ final class Helper {
   func stop(reason: String) {
     FileManager.default.createFile(atPath: stoppedFlag, contents: Data(reason.utf8))
     let gone = leases.stop()
+    runner.foregroundStopped()
     streams.stopAll(ScreenError(.stopped, "screen control is stopped"))
     overlay.stopped(true)
     trackLock.withLock { tracked = [:] }
@@ -380,6 +402,7 @@ final class Helper {
 
   func stopAgent(_ id: String) {
     let gone = leases.clear(agent: id)
+    runner.revokeForegroundGrant(agent: id)
     dropped(gone)
     overlay.hide(agent: id, linger: false)
     server.broadcast(["event": "agent_stop", "agent": id, "leases": gone.map(\.id)])
@@ -387,7 +410,7 @@ final class Helper {
 
   private func dropped(_ ls: [Lease]) {
     for l in ls {
-      if l.foreground { overlay.foregroundBorder(nil) } else { overlay.removeOutline(lease: l.id) }
+      if l.foreground { overlay.foregroundBorder(nil); runner.foregroundEnded(l) } else { overlay.removeOutline(lease: l.id) }
       trackLock.withLock { tracked[l.id] = nil }
     }
     let holders = Set(leases.all.map(\.agent.id))

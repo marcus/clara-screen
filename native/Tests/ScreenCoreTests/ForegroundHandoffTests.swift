@@ -1,0 +1,329 @@
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+/// Asking Marcus before an agent takes the foreground: only while he is at the Mac, never when nobody could answer,
+/// and telling him when it is over.
+final class ForegroundHandoffTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  var t = Date(timeIntervalSince1970: 2_000_000)
+  let clara = Agent(id: "a1", name: "Clara", colour: "#0a0")
+  let other = Agent(id: "a2", name: "Otto", colour: "#00a")
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t }
+    runner.spawn = { _ in }
+    runner.promptsForForeground = true   // whatever CLARA_SCREEN_NO_PROMPT says where the tests run
+  }
+
+  func fg(_ id: String = "F", _ agent: Agent? = nil, seconds: TimeInterval = 600) -> Lease {
+    Lease(id: id, agent: agent ?? clara, window: nil, expires: t.addingTimeInterval(seconds))
+  }
+  func marcusIsHere(_ ago: TimeInterval = 2) { leases.noteUserActivity(now: t.addingTimeInterval(-ago)) }
+  func refusal(_ f: () throws -> Any) -> ScreenError? { do { _ = try f(); return nil } catch { return error as? ScreenError } }
+  /// Releases a lease the way the helper does: clear it, then tell the runner.
+  func release(_ id: String = "F") { if let l = leases.clear(id) { runner.foregroundEnded(l) } }
+  func foregroundClick() throws -> JSON {
+    var a = ActRequest(op: .click, window: 7); a.lease = "F"; a.target = .point(CGPoint(x: 10, y: 10)); a.method = .foreground
+    return try runner.act(a)
+  }
+
+  // MARK: when he is asked
+
+  func testWithMarcusAwayTheForegroundIsGrantedWithoutAsking() throws {
+    XCTAssertEqual(try runner.setForegroundLease(fg()).grant, .idle, "no input seen at all: an unattended run or a VM eval")
+    XCTAssertTrue(mac.prompts.isEmpty)
+    XCTAssertEqual(leases.foregroundLease?.id, "F")
+    release()
+    marcusIsHere(LeaseTable.userRecent + 1)
+    XCTAssertEqual(try runner.setForegroundLease(fg()).grant, .idle, "he stopped 16 s ago")
+    XCTAssertTrue(mac.prompts.isEmpty)
+    XCTAssertFalse(leases.userRecentlyActive(now: t))
+    XCTAssertTrue(leases.userRecentlyActive(now: t.addingTimeInterval(-5)))
+  }
+
+  func testInputInALeasedWindowCountsAsMarcusBeingThere() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    _ = leases.noteUserInput(window: 7, now: t.addingTimeInterval(-3), kind: "key")
+    XCTAssertEqual(try runner.setForegroundLease(fg()).grant, .allowOnce)
+    XCTAssertEqual(mac.prompts.count, 1)
+  }
+
+  func testAllowOnceGrantsThisLeaseAndAsksAgainNextTime() throws {
+    marcusIsHere()
+    mac.foregroundAnswer = .allowOnce
+    let r = try runner.setForegroundLease(fg(), reason: "  drag the layer\ninto place ")
+    XCTAssertEqual(r.grant, .allowOnce)
+    XCTAssertEqual(mac.prompts.count, 1)
+    XCTAssertEqual(mac.prompts[0].agent, "Clara")
+    XCTAssertEqual(mac.prompts[0].reason, "drag the layer into place", "one line, trimmed")
+    XCTAssertEqual(mac.prompts[0].timeout, 60)
+    XCTAssertEqual(leases.foregroundLease?.agent.id, "a1")
+    XCTAssertFalse(runner.hasForegroundGrant("a1"))
+    release()
+    _ = try runner.setForegroundLease(fg("F2"))
+    XCTAssertEqual(mac.prompts.count, 2, "allow once is for one lease")
+  }
+
+  func testAnEmptyOrLongReasonIsTidied() throws {
+    marcusIsHere()
+    _ = try runner.setForegroundLease(fg(), reason: "   ")
+    XCTAssertNil(mac.prompts[0].reason)
+    release()
+    _ = try runner.setForegroundLease(fg(), reason: String(repeating: "x", count: 400))
+    XCTAssertEqual(mac.prompts[1].reason?.count, 121, "120 characters and an ellipsis")
+  }
+
+  func testAllow60sIsReusedByTheSameAgentUntilItRunsOut() throws {
+    marcusIsHere()
+    mac.foregroundAnswer = .allowTimed(60)
+    XCTAssertEqual(try runner.setForegroundLease(fg()).grant, .allowTimed)
+    XCTAssertTrue(runner.hasForegroundGrant("a1"))
+    release()
+    t += 30; marcusIsHere()
+    XCTAssertEqual(try runner.setForegroundLease(fg("F2")).grant, .timedGrant)
+    XCTAssertEqual(mac.prompts.count, 1, "still inside the 60 s: not asked again")
+    release("F2")
+    // Another agent is not covered by it.
+    mac.foregroundAnswer = .deny
+    XCTAssertEqual(refusal { try self.runner.setForegroundLease(self.fg("G", self.other)) }?.code, .userDenied)
+    XCTAssertEqual(mac.prompts.count, 2)
+    XCTAssertEqual(mac.prompts[1].agent, "Otto")
+    // Past 60 s it is asked again.
+    t += 31; marcusIsHere()
+    XCTAssertFalse(runner.hasForegroundGrant("a1"))
+    mac.foregroundAnswer = .allowOnce
+    XCTAssertEqual(try runner.setForegroundLease(fg("F3")).grant, .allowOnce)
+    XCTAssertEqual(mac.prompts.count, 3)
+  }
+
+  func testStoppingAnAgentOrEverythingEndsItsTimedGrant() throws {
+    marcusIsHere()
+    mac.foregroundAnswer = .allowTimed(60)
+    _ = try runner.setForegroundLease(fg())
+    runner.revokeForegroundGrant(agent: "a1")
+    XCTAssertFalse(runner.hasForegroundGrant("a1"))
+    release()
+    _ = try runner.setForegroundLease(fg("F2"))
+    XCTAssertEqual(mac.prompts.count, 2)
+    XCTAssertTrue(runner.hasForegroundGrant("a1"))
+    let notes = mac.doneNotes.count
+    let gone = leases.stop(); runner.foregroundStopped()
+    XCTAssertFalse(runner.hasForegroundGrant("a1"))
+    gone.forEach(runner.foregroundEnded)
+    XCTAssertEqual(mac.doneNotes.count, notes, "the stop key announces nothing more")
+  }
+
+  func testDenyRefusesWithUserDeniedAndGrantsNothing() throws {
+    marcusIsHere()
+    mac.foregroundAnswer = .deny
+    let e = refusal { try self.runner.setForegroundLease(self.fg(), reason: "rename a file") }
+    XCTAssertEqual(e, ScreenError(.userDenied, "Marcus declined foreground control", retryable: false))
+    XCTAssertNil(leases.foregroundLease)
+    let wire = Wire.failure(1, e!)
+    XCTAssertEqual(wire["error"] as? String, "user_denied")
+    XCTAssertEqual(wire["retryable"] as? Bool, false)
+    release()
+    XCTAssertTrue(mac.doneNotes.isEmpty, "nothing was taken, so nothing is announced")
+  }
+
+  func testNoAnswerRefusesAsUserActiveAndCanBeSentAgain() throws {
+    marcusIsHere()
+    mac.foregroundAnswer = .timeout
+    let e = refusal { try self.runner.setForegroundLease(self.fg()) }
+    XCTAssertEqual(e, ScreenError(.userActive, "foreground request timed out waiting for Marcus", retryable: true))
+    XCTAssertNil(leases.foregroundLease)
+  }
+
+  func testPromptForegroundFalseAndNoPromptModeNeverAsk() throws {
+    marcusIsHere()
+    mac.foregroundAnswer = .deny   // he would say no, were he asked
+    XCTAssertEqual(try runner.setForegroundLease(fg(), prompt: false).grant, .noPrompt)
+    release()
+    runner.promptsForForeground = false   // CLARA_SCREEN_NO_PROMPT=1
+    XCTAssertEqual(try runner.setForegroundLease(fg("F2")).grant, .noPrompt)
+    XCTAssertTrue(mac.prompts.isEmpty)
+    XCTAssertEqual(leases.foregroundLease?.id, "F2")
+  }
+
+  func testRenewingAHeldLeaseNeverAsksAgain() throws {
+    marcusIsHere()
+    _ = try runner.setForegroundLease(fg(seconds: 30))
+    t += 20; marcusIsHere()
+    mac.foregroundAnswer = .deny
+    XCTAssertEqual(try runner.setForegroundLease(fg(seconds: 60)).grant, .renewed)
+    XCTAssertEqual(mac.prompts.count, 1)
+    XCTAssertEqual(leases.foregroundLease?.expires, t.addingTimeInterval(60))
+  }
+
+  func testARequestThatCannotStandNeverReachesMarcus() throws {
+    marcusIsHere()
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(refusal { try self.runner.setForegroundLease(self.fg("G", self.other)) }?.code, .notLeased, "another agent holds it")
+    XCTAssertEqual(mac.prompts.count, 1)
+    _ = leases.stop(); runner.foregroundStopped()
+    XCTAssertEqual(refusal { try self.runner.setForegroundLease(self.fg("H")) }?.code, .stopped)
+    XCTAssertEqual(mac.prompts.count, 1)
+  }
+
+  func testStopWhileThePromptIsUpGrantsNothing() throws {
+    marcusIsHere()
+    mac.onPrompt = { [unowned self] in _ = self.leases.stop() }
+    XCTAssertEqual(refusal { try self.runner.setForegroundLease(self.fg()) }?.code, .stopped)
+    XCTAssertNil(leases.foregroundLease)
+  }
+
+  func testTakingTheForegroundLeaseEndsFocusWatches() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    var held: [() -> Void] = []
+    runner.spawn = { held.append($0) }
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    var a = ActRequest(op: .click, window: 7); a.lease = "L"; a.target = .ref(runner.refs.ref(for: "ok", window: 7))
+    _ = try runner.act(a)
+    XCTAssertEqual(held.count, 1)
+    _ = try runner.setForegroundLease(fg())
+    var events: [JSON] = []
+    runner.onLateFocus = { events.append($0) }
+    mac.front = 200   // what comes forward under the foreground lease is on purpose
+    held[0]()
+    XCTAssertTrue(events.isEmpty)
+  }
+
+  // MARK: his input around the approval
+
+  func testApprovalClearsThePauseFromInputBeforeIt() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    // An earlier foreground lease saw his input a second ago.
+    try leases.set(fg("old"))
+    _ = leases.noteUserInput(window: nil, now: t.addingTimeInterval(-1), kind: "key")
+    _ = leases.clear("old")
+    // Without his say-so, a new lease is still paused by it.
+    _ = try runner.setForegroundLease(fg(), prompt: false)
+    XCTAssertEqual(refusal { try self.foregroundClick() }?.code, .userActive)
+    release()
+    // He allows it: the lease works at once.
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(mac.prompts.count, 1)
+    XCTAssertEqual(try foregroundClick()["method_used"] as? String, "foreground")
+  }
+
+  func testHisHandLeavingThePromptDoesNotPauseTheLeaseButLaterInputDoes() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    marcusIsHere()
+    _ = try runner.setForegroundLease(fg())
+    _ = leases.noteUserInput(window: nil, now: t.addingTimeInterval(1), kind: "move")
+    t += 1.5
+    XCTAssertEqual(try foregroundClick()["method_used"] as? String, "foreground", "inside the grace after his answer")
+    _ = leases.noteUserInput(window: nil, now: t.addingTimeInterval(1), kind: "key")   // 2.5 s after the answer
+    t += 1.5
+    XCTAssertEqual(refusal { try self.foregroundClick() }?.code, .userActive, "he took the Mac back")
+  }
+
+  // MARK: when it is over
+
+  func testAnApprovedLeaseAnnouncesItsEndOnce() throws {
+    marcusIsHere()
+    _ = try runner.setForegroundLease(fg(), reason: "export the model")
+    release()
+    XCTAssertEqual(mac.doneNotes.count, 1)
+    XCTAssertEqual(mac.doneNotes[0].agent, "Clara")
+    XCTAssertEqual(mac.doneNotes[0].reason, "export the model")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") }, "it never took focus, so there is none to give back")
+    runner.foregroundEnded(fg())
+    XCTAssertEqual(mac.doneNotes.count, 1)
+  }
+
+  func testAnUnaskedLeaseThatNeverTookTheForegroundEndsSilently() throws {
+    _ = try runner.setForegroundLease(fg())
+    release()
+    XCTAssertTrue(mac.doneNotes.isEmpty)
+  }
+
+  func testALeaseThatTookTheForegroundGivesFocusBackThenSaysSo() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    _ = try runner.setForegroundLease(fg())   // Marcus away: no prompt
+    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true)
+    XCTAssertEqual(mac.front, 200)
+    mac.log = []
+    release()
+    XCTAssertEqual(mac.front, 100, "Marcus's app is in front again")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") || $0.hasPrefix("done-note") }, ["activate 100", "done-note Clara"])
+  }
+
+  func testAnExpiredLeaseEndsTheSameWay() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    _ = try runner.setForegroundLease(fg(seconds: 30))
+    _ = try foregroundClick()
+    t += 31
+    let gone = leases.expire(now: t)
+    XCTAssertEqual(gone.map(\.id), ["F"])
+    gone.forEach(runner.foregroundEnded)
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(mac.doneNotes.count, 1)
+  }
+
+  func testFocusGoesBackToWhereMarcusWasBeforeTheFirstForegroundAct() throws {
+    mac.windows[9] = WindowInfo(id: 9, pid: 300, bundle: "com.example.second", app: "Second", frame: CGRect(x: 800, y: 100, width: 400, height: 300))
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundClick()                       // Target over Marcus's app
+    var a = ActRequest(op: .click, window: 9); a.lease = "F"; a.target = .point(CGPoint(x: 10, y: 10)); a.method = .foreground
+    mac.keyWindow = 9
+    _ = try runner.act(a)                           // Second over Target
+    XCTAssertEqual(mac.front, 300)
+    release()
+    XCTAssertEqual(mac.front, 100, "not Target, which the agent itself brought forward")
+  }
+
+  func testFocusIsLeftAloneWhenMarcusMovedOnHimself() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundClick()
+    mac.front = 300   // he switched to another app
+    mac.log = []
+    release()
+    XCTAssertEqual(mac.front, 300)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
+    XCTAssertEqual(mac.doneNotes.count, 1, "he is still told the agent is done")
+  }
+
+  func testFocusIsLeftAloneWhenMarcusClickedIntoTheAgentsApp() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundClick()
+    leases.noteSwitchInput(now: t.addingTimeInterval(1), click: true)
+    leases.placeSwitchInput(at: t.addingTimeInterval(1), pid: 200)
+    mac.log = []
+    release()
+    XCTAssertEqual(mac.front, 200, "he chose to stay in it")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
+  }
+
+  func testAForegroundActThatWasAlreadyInFrontTakesNothingToGiveBack() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    mac.front = 200
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, false)
+    release()
+    XCTAssertTrue(mac.doneNotes.isEmpty)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
+  }
+
+  // MARK: the wire
+
+  func testPromptForegroundAndSystemChromeAreBooleansOrRefused() throws {
+    XCTAssertTrue(try Request(["op": "lease_set"]).flag("prompt_foreground", default: true))
+    XCTAssertFalse(try Request(["prompt_foreground": false]).flag("prompt_foreground", default: true))
+    XCTAssertThrowsError(try Request(["prompt_foreground": "no"]).flag("prompt_foreground", default: true)) {
+      XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest)
+    }
+    XCTAssertThrowsError(try Request(["prompt_foreground": 0]).flag("prompt_foreground", default: true), "a number never stands in for a boolean")
+    XCTAssertEqual(ErrorCode.userDenied.rawValue, "user_denied")
+  }
+}

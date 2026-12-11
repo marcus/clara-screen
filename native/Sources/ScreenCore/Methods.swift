@@ -30,6 +30,8 @@ public struct ActRequest {
   public var method: InputMethod = .auto
   public var generation: Int?
   public var settle: Double = 0.2
+  /// Whether the target may be system chrome (the Dock, the menu bar). False keeps the act to app windows.
+  public var systemChrome = true
 
   public static let maxText = 10_000
   static let focusNeedsTarget = "focus needs target, or method foreground to bring the window forward"
@@ -79,6 +81,7 @@ public struct ActRequest {
     if let u = r.string("unit") { guard let v = ScrollUnit(rawValue: u) else { throw ScreenError(.badRequest, "unit is line or pixel") }; a.unit = v }
     if let m = r.string("method") { guard let v = InputMethod(rawValue: m) else { throw ScreenError(.badRequest, "method is auto, ax, event or foreground") }; a.method = v }
     a.generation = r.int("generation")
+    a.systemChrome = try r.systemChrome()
     if let s = r.double("settle_ms") {
       guard s >= 0 else { throw ScreenError(.badRequest, "settle_ms is 0 or more") }
       a.settle = min(2, s / 1000)

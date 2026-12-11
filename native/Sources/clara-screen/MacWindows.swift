@@ -67,6 +67,13 @@ enum Windows {
                                              bundle: r.layer == 0 ? "" : bundle(r.pid), owner: r.app, displays: displays)
   }
 
+  /// System chrome an agent may see and drive (Stacking.isSystemChrome): the Dock and its flyouts, the menu bar,
+  /// status items, Notification Center, Spotlight. Never the helper's own overlay.
+  static func isSystemChrome(_ r: Raw, displays: [CGRect]) -> Bool {
+    r.pid != selfPid && r.layer > 0 && Stacking.isSystemChrome(layer: r.layer, onscreen: r.onscreen, alpha: r.alpha, frame: r.frame,
+                                                              bundle: bundle(r.pid), owner: r.app, title: r.title, displays: displays)
+  }
+
   static func raw(_ options: CGWindowListOption, _ relativeTo: CGWindowID = kCGNullWindowID) -> [Raw] {
     let list = CGWindowListCopyWindowInfo(options, relativeTo) as? [[String: Any]] ?? []
     return list.compactMap { w in
@@ -79,13 +86,20 @@ enum Windows {
     }
   }
 
-  static func info(_ id: UInt32) -> WindowInfo? {
-    // Only app windows (ordinary ones, floating panels, modal dialogs and Open and Save panels): not the Dock, menu bar
-    // or Notification Center, and never the helper's own overlay. optionIncludingWindow omits minimized windows on
-    // macOS, so fall back to optionAll to find them (for restore).
+  /// A window by number: an app window (ordinary ones, floating panels, modal dialogs and Open and Save panels) or,
+  /// unless `systemChrome` is false, system chrome (the Dock, the menu bar, Notification Center), marked as such.
+  /// Never the helper's own overlay.
+  static func info(_ id: UInt32, systemChrome: Bool = true) -> WindowInfo? {
+    // optionIncludingWindow omits minimized windows on macOS, so fall back to optionAll to find them (for restore).
     let match = raw([.optionIncludingWindow], id).first(where: { $0.id == id })
       ?? raw([.optionAll, .excludeDesktopElements]).first(where: { $0.id == id })
-    guard let r = match, isAppWindow(r, displays: displayFrames()) else { return nil }
+    guard let r = match else { return nil }
+    let displays = displayFrames()
+    guard isAppWindow(r, displays: displays) else {
+      guard systemChrome, isSystemChrome(r, displays: displays) else { return nil }
+      return WindowInfo(id: r.id, pid: r.pid, bundle: bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
+                        onscreen: true, minimized: false, systemChrome: true)
+    }
     let minimized = !r.onscreen && AX.isMinimized(pid: r.pid, window: r.id)
     if isZombie(r, minimized: minimized) { return nil }
     return WindowInfo(id: r.id, pid: r.pid, bundle: bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
@@ -185,8 +199,10 @@ enum Windows {
     }?.pid
   }
 
-  /// Apps and their windows for screen_windows. Hidden apps are left out entirely.
-  static func list(displays: DisplayMap, leased: (UInt32) -> String?) -> [JSON] {
+  /// Apps and their windows for screen_windows, and with `systemChrome` the system's own (the Dock, the menu bar,
+  /// status items), each marked `system_chrome`. Hidden apps are left out entirely. System chrome never counts toward
+  /// which window is in front.
+  static func list(displays: DisplayMap, systemChrome: Bool = true, leased: (UInt32) -> String?) -> [JSON] {
     let frames = displayFrames()
     let onscreen = raw([.optionOnScreenOnly, .excludeDesktopElements])
     let order = Dictionary(onscreen.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -194,7 +210,10 @@ enum Windows {
     let frontWindow = Stacking.frontWindow(shown.map { Stacking.Listed(id: $0.id, pid: $0.pid, frame: $0.frame, panel: bundle($0.pid) == Stacking.openSavePanelBundle) },
                                            frontPid: Focus.focusedPid(topWindowPid: shown.first { $0.layer == 0 }?.pid))
     var out: [(Int, JSON)] = []
-    for r in raw([.optionAll, .excludeDesktopElements]) where r.frame.width >= 40 && r.frame.height >= 40 && isAppWindow(r, displays: frames) {
+    for r in raw([.optionAll, .excludeDesktopElements]) {
+      let chrome = !isAppWindow(r, displays: frames)
+      if chrome { guard systemChrome, isSystemChrome(r, displays: frames) else { continue } }
+      else if r.frame.width < 40 || r.frame.height < 40 { continue }
       let b = bundle(r.pid)
       if hiddenApps.contains(b) { continue }
       let app = NSRunningApplication(processIdentifier: r.pid)
@@ -205,6 +224,7 @@ enum Windows {
       var j: JSON = ["window": Int(r.id), "pid": Int(r.pid), "bundle": b, "app": r.app, "title": r.title, "frame": rectJSON(r.frame),
                      "display": Int(displays.display(for: r.frame)?.id ?? 0), "front": r.id == frontWindow,
                      "minimized": minimized, "onscreen": r.onscreen]
+      if chrome { j["system_chrome"] = true }
       if let l = leased(r.id) { j["held_by"] = l }
       out.append((order[r.id] ?? Int.max, j))
     }

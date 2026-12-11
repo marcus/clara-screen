@@ -12,11 +12,25 @@ public struct WindowInfo: Equatable {
   public var frame: CGRect      // global points
   public var onscreen: Bool
   public var minimized: Bool
+  /// System chrome (the Dock, the menu bar, a status item) rather than an app's own window: always over the app
+  /// windows, never activated or raised, and its elements belong to no accessibility window.
+  public var systemChrome: Bool
   public init(id: UInt32, pid: Int32, bundle: String, app: String, title: String = "", frame: CGRect,
-              onscreen: Bool = true, minimized: Bool = false) {
+              onscreen: Bool = true, minimized: Bool = false, systemChrome: Bool = false) {
     self.id = id; self.pid = pid; self.bundle = bundle; self.app = app; self.title = title; self.frame = frame
-    self.onscreen = onscreen; self.minimized = minimized
+    self.onscreen = onscreen; self.minimized = minimized; self.systemChrome = systemChrome
   }
+}
+
+/// Marcus's answer to an agent asking for the foreground while he is at the Mac.
+public enum ForegroundDecision: Equatable {
+  /// This lease only.
+  case allowOnce
+  /// This lease, and the same agent's requests for this many seconds, without asking again.
+  case allowTimed(TimeInterval)
+  case deny
+  /// He did not answer in time.
+  case timeout
 }
 
 /// Whether a window or the session can be acted in, as the macOS adapter reads it.
@@ -125,6 +139,12 @@ public protocol Platform: AnyObject {
   /// The process that owns the keyboard focus (the system-wide focused element's), which for an Open or Save panel is
   /// AppKit's service rather than the app in front; nil when it cannot be read.
   func keyboardFocusPid() -> Int32?
+
+  /// Asks Marcus whether `agent` may take the foreground, without taking focus from what he is doing, and waits up
+  /// to `timeout` seconds on the caller's thread for his answer.
+  func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision
+  /// Tells Marcus the agent is done in the foreground and focus is his again. Returns at once.
+  func notifyForegroundDone(agent: Agent, reason: String?)
 }
 
 public extension Platform {
@@ -136,6 +156,9 @@ public extension Platform {
   func elementWindowID(_ e: Element) -> UInt32? { nil }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
+  /// With nobody to ask (a test, a platform with no screen of its own), the request stands.
+  func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision { .allowOnce }
+  func notifyForegroundDone(agent: Agent, reason: String?) {}
 }
 
 /// What one act has sent so far. `left` turns true just before the first accessibility write or event, so a failure
@@ -171,6 +194,26 @@ public final class Runner<P: Platform> {
   private var watchSeq = 0
   private var foregroundActs = 0                 // while one runs, the target is in front on purpose
 
+  // MARK: foreground handoff
+
+  /// False never asks Marcus before granting the foreground: CLARA_SCREEN_NO_PROMPT=1, for unattended runs and VM
+  /// evals, where nobody is there to answer.
+  public var promptsForForeground = ProcessInfo.processInfo.environment["CLARA_SCREEN_NO_PROMPT"] != "1"
+  /// How long the prompt waits for Marcus before the request fails as user_active.
+  public var foregroundPromptTimeout: TimeInterval = 60
+  /// After Marcus allows the foreground, his input for this long (the click itself, the pointer moving off the
+  /// prompt) does not pause the lease.
+  public var foregroundApprovalGrace: TimeInterval = 2
+  /// How a foreground lease was granted, for the lease_set reply.
+  public enum ForegroundGrant: String {
+    case renewed, noPrompt = "no_prompt", idle, timedGrant = "timed_grant", allowOnce = "allow_once", allowTimed = "allow_timed"
+  }
+  /// One held foreground lease: whether Marcus approved it at the prompt, and what it brought forward over which app.
+  private struct ForegroundHold { let agent: Agent; var reason: String?; var approved: Bool; var took = false; var back: Int32?; var brought: Int32?; var tookAt: Date? }
+  private let foregroundLock = NSLock()
+  private let promptLock = NSLock()              // one prompt on screen at a time
+  private var foregroundGrants: [String: Date] = [:]      // agent id -> when its "Allow 60s" runs out
+  private var foregroundHolds: [String: ForegroundHold] = [:]   // by lease id
   public init(platform: P, leases: LeaseTable, refs: RefTable<P.Element>) {
     self.platform = platform; self.leases = leases; self.refs = refs
   }
@@ -196,6 +239,9 @@ public final class Runner<P: Platform> {
     if a.op == .keys { for k in a.keys { try Keys.refuseBlocked(k) } }
     if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
     guard var w = platform.window(a.window) else { throw ScreenError(.noWindow, "window \(a.window) is gone") }
+    if w.systemChrome, !a.systemChrome {
+      throw ScreenError(.noWindow, "window \(a.window) is system chrome (\(w.app)), and system_chrome is false")
+    }
     if w.minimized { throw ScreenError(.minimized, "window \(a.window) is minimized; restore it first") }
     if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     let foreground = a.method == .foreground
@@ -231,7 +277,9 @@ public final class Runner<P: Platform> {
     if let info = elementInfo, info.role == "AXMenuItem", let combo = info.shortcut?.combo {
       try Keys.refuseBlocked(combo)
     }
-    if a.confirm, !AXTree.textRoles.contains(elementInfo?.role ?? "") { throw ScreenError(.badRequest, "confirm needs a text field") }
+    if a.confirm, !AXTree.confirmRoles.contains(elementInfo?.role ?? "") {
+      throw ScreenError(.badRequest, "confirm needs a text field, combo box or stepper")
+    }
     let globalPoint = try point(a.target, element: elementInfo, window: w)
     var plan = try Methods.choose(a, actions: elementInfo?.actions ?? [])
 
@@ -260,6 +308,10 @@ public final class Runner<P: Platform> {
     }
     var restored = false
     var sent = false   // input may have reached the app, so it may come forward later
+    // A foreground act that brought its app forward is remembered on the agent's foreground lease, so focus goes
+    // back to Marcus's app when the lease ends.
+    let frontBefore = foreground ? platform.focusedPid() : nil
+    defer { if foreground, focusReport.took { noteForegroundTook(agent: lease.agent.id, brought: w.pid, over: frontBefore) } }
     defer {
       if !restored { restoreFocus() }
       if sent, let focusBefore, !(focusReport.took && !focusReport.restored) { watchFocus(w, before: focusBefore, start: start, lease: lease) }
@@ -435,8 +487,9 @@ public final class Runner<P: Platform> {
       let allCands = platform.pickCandidates(pid: w.pid, at: p)
       // Refuse a password field in this window, in its sheets, or whose window could not be read.
       try refuseSecure(allCands.filter { $0.window == nil || $0.window == w.id }.map(\.info))
-      // Only elements this window (or its sheets) owns are pressed by AX pick.
-      let cands = allCands.filter { $0.window == w.id }
+      // Only elements this window (or its sheets) owns are pressed by AX pick. System chrome's elements (a Dock item,
+      // a status item) sit in no accessibility window, so there the ones under the point are the chrome's own.
+      let cands = allCands.filter { $0.window == w.id || (w.systemChrome && $0.window == nil) }
       var handled = false
       var webMenu = false
       if let (i, how) = AXTree.pick(cands.map { ($0.info, $0.selectable, $0.focusable) }, right: a.button == .right, showMenu: a.method == .ax) {
@@ -496,7 +549,8 @@ public final class Runner<P: Platform> {
         break
       }
       focusReport.took = try bringForward(w, keyboard: a.op == .keys || a.op == .type, d)
-      if let p = globalPoint, let top = platform.topWindow(at: p), top.pid != w.pid {
+      // System chrome is over every app window already, whichever app window is under the point.
+      if !w.systemChrome, let p = globalPoint, let top = platform.topWindow(at: p), top.pid != w.pid {
         if let b = blockersBefore.first(where: { $0.window.id == top.id }) {
           throw ScreenError(.failed, "\(b.phrase) is in front of the target and takes its input; act in window \(b.window.id) instead",
                             retryable: true, extra: ["blocked_by": b.json])
@@ -531,7 +585,7 @@ public final class Runner<P: Platform> {
 
     if a.confirm, let element, let info = elementInfo {
       try checkCancelled(start, a, foreground)
-      if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameText(platform.value(element) ?? "", a.text ?? "")) {
+      if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
         throw ScreenError(.failed, "the field did not accept the text; nothing was submitted")
       }
       // AXConfirm targets this exact field, even in a non-key window. Only a definite refusal can fall back to Return.
@@ -544,7 +598,12 @@ public final class Runner<P: Platform> {
             throw ScreenError(.failed, "could not make the window key; nothing was submitted")
           }
         } else {
-          try checkKeyWindow(w)
+          // Return would go to the app's key window, which is not this one. The refusal says what it is: the value
+          // is written and nothing was submitted, so it needs the foreground, not a generic failure. Writing the same
+          // value again is harmless, so a set_value is safe to send again; typed text would be typed twice.
+          do { try checkKeyWindow(w) } catch let e as ScreenError where e.code == .needsForeground {
+            throw ScreenError(.needsForeground, "nothing was submitted: \(e.detail)", retryable: a.op == .setValue ? true : e.retryable, extra: e.extra)
+          }
         }
         guard platform.setFocused(element), platform.state(element)?.focused == true else {
           throw ScreenError(.failed, "the field refused focus for Return; nothing was submitted")
@@ -611,6 +670,8 @@ public final class Runner<P: Platform> {
   /// in front when nothing of another process covers it, and for keyboard input only when its process also owns the
   /// keyboard focus (another app can hold it on another display while the panel sits uncovered).
   private func isFront(_ w: WindowInfo, keyboard: Bool) -> Bool {
+    // System chrome is never activated or raised: it is over the app windows as it stands.
+    if w.systemChrome { return true }
     guard platform.overlapping(w, behind: false).isEmpty else { return false }
     if w.bundle == Stacking.openSavePanelBundle { return !keyboard || platform.keyboardFocusPid() == w.pid }
     return platform.focusedPid() == w.pid && (platform.focusedWindow(pid: w.pid) == w.id || platform.ownsFocusedWindow(w))
@@ -664,6 +725,101 @@ public final class Runner<P: Platform> {
       throw ScreenError(.failed, "window \(k) of \(w.app) stayed the key window after raising window \(w.id); nothing was sent", retryable: true)
     }
     return before != w.pid
+  }
+
+  // MARK: foreground handoff
+
+  /// Grants the foreground lease `l`, asking Marcus first when he is at the Mac. He is asked only when all of these
+  /// hold: the caller did not turn the prompt off (`prompt`), the helper was not started with
+  /// CLARA_SCREEN_NO_PROMPT=1, he used the Mac within LeaseTable.userRecent, and the agent has no "Allow 60s" still
+  /// running. Otherwise the lease is granted at once, so unattended runs never wait on anyone. Renewing a lease
+  /// already held never asks again. Deny refuses with user_denied; no answer refuses with user_active, which can be
+  /// sent again.
+  @discardableResult
+  public func setForegroundLease(_ l: Lease, prompt: Bool = true, reason: String? = nil) throws -> (displaced: [Lease], grant: ForegroundGrant) {
+    precondition(l.foreground, "setForegroundLease takes the foreground lease")
+    let why = reason.map { AXTree.clean($0.trimmingCharacters(in: .whitespacesAndNewlines), 120) }.flatMap { $0.isEmpty ? nil : $0 }
+    // Refusals that need no answer from Marcus come first, so he is never asked about a request that cannot stand.
+    guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
+    let held = leases.foregroundLease
+    if let held, held.id != l.id { throw ScreenError(.notLeased, "foreground lease held by \(held.agent.name)") }
+    let grant = try foregroundGrant(l.agent, renewing: held != nil, prompt: prompt, reason: why)
+    if grant == .allowOnce || grant == .allowTimed { leases.forgiveForegroundInput(now: now(), grace: foregroundApprovalGrace) }
+    let displaced = try leases.set(l)
+    foregroundLock.withLock {
+      let approved = grant == .allowOnce || grant == .allowTimed
+      if var h = foregroundHolds[l.id], grant == .renewed {
+        if let why { h.reason = why }
+        foregroundHolds[l.id] = h
+      } else {
+        foregroundHolds[l.id] = ForegroundHold(agent: l.agent, reason: why, approved: approved)
+      }
+    }
+    // What comes forward under the foreground lease is on purpose (screen_open with foreground: true launches under it).
+    endWatches()
+    return (displaced, grant)
+  }
+
+  private func foregroundGrant(_ agent: Agent, renewing: Bool, prompt: Bool, reason: String?) throws -> ForegroundGrant {
+    if renewing { return .renewed }
+    if !prompt || !promptsForForeground { return .noPrompt }
+    if hasForegroundGrant(agent.id) { return .timedGrant }
+    if !leases.userRecentlyActive(now: now()) { return .idle }
+    promptLock.lock(); defer { promptLock.unlock() }
+    // Waiting behind another prompt may have taken a while: he may have allowed this agent, left, or stopped it all.
+    guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
+    if hasForegroundGrant(agent.id) { return .timedGrant }
+    switch platform.requestForegroundApproval(agent: agent, reason: reason, timeout: foregroundPromptTimeout) {
+    case .allowOnce: return .allowOnce
+    case .allowTimed(let seconds):
+      let until = now().addingTimeInterval(seconds)
+      foregroundLock.withLock { foregroundGrants[agent.id] = until }
+      return .allowTimed
+    case .deny: throw ScreenError(.userDenied, "Marcus declined foreground control", retryable: false)
+    case .timeout: throw ScreenError(.userActive, "foreground request timed out waiting for Marcus", retryable: true)
+    }
+  }
+
+  /// Whether the agent's "Allow 60s" is still running. Grants that ran out are dropped on the way.
+  public func hasForegroundGrant(_ agentID: String) -> Bool {
+    let t = now()
+    return foregroundLock.withLock {
+      foregroundGrants = foregroundGrants.filter { $0.value > t }
+      return foregroundGrants[agentID] != nil
+    }
+  }
+
+  /// Marcus stopped the agent: its "Allow 60s" ends with it.
+  public func revokeForegroundGrant(agent id: String) { foregroundLock.withLock { foregroundGrants[id] = nil } }
+
+  /// The stop key: every timed grant ends and nothing is announced, since the stopped banner says it all.
+  public func foregroundStopped() { foregroundLock.withLock { foregroundGrants = [:]; foregroundHolds = [:] } }
+
+  /// A foreground act by `agent` brought `brought` forward over `over`. The first app it came over is kept: that is
+  /// where Marcus was.
+  private func noteForegroundTook(agent: String, brought: Int32, over: Int32?) {
+    let t = now()
+    foregroundLock.withLock {
+      for (id, var h) in foregroundHolds where h.agent.id == agent {
+        if !h.took { h.back = over; h.tookAt = t }
+        h.took = true; h.brought = brought
+        foregroundHolds[id] = h
+      }
+    }
+  }
+
+  /// A foreground lease ended (released, expired or stopped by its pill). When it took the foreground, Marcus's app
+  /// comes back in front, unless he has moved on himself: another app is in front by now, or he clicked into the
+  /// agent's. Then he is told it is done, when it took the foreground or he approved it at the prompt.
+  public func foregroundEnded(_ l: Lease) {
+    guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return }
+    guard h.took || h.approved else { return }
+    if h.took, let back = h.back, let brought = h.brought, back != brought, !platform.isLocked(), platform.focusedPid() == brought,
+       leases.switchInput(since: h.tookAt ?? .distantPast, front: back, target: brought) != .intoTarget {
+      _ = platform.activate(pid: back)
+      platform.pause(0.15)
+    }
+    platform.notifyForegroundDone(agent: h.agent, reason: h.reason)
   }
 
   // MARK: late focus
@@ -770,7 +926,8 @@ public final class Runner<P: Platform> {
     }
     // A closed window's orphaned elements can still answer with their old role and label: an element that says it
     // is in another window is not this ref. Follows vercel-labs/agent-desktop (Apache-2.0), tree/resolve/retained_window.rs.
-    if let wid = platform.elementWindowID(entry.element), wid != w.id {
+    // System chrome's elements sit in no accessibility window of their own, so the check has nothing to say there.
+    if !w.systemChrome, let wid = platform.elementWindowID(entry.element), wid != w.id {
       refs.drop(r, window: w.id)
       throw ScreenError(.staleRef, "\(r) is no longer in window \(w.id); read it again")
     }
@@ -869,6 +1026,13 @@ public final class Runner<P: Platform> {
   static func sameText(_ a: String, _ b: String) -> Bool { normalizeLineEnds(a) == normalizeLineEnds(b) }
   static func normalizeLineEnds(_ s: String) -> String {
     s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+  }
+  /// A value read back compared with what was written. A stepper holds a number, so "5" written and "5.0" read are
+  /// the same value there; everything else compares as text.
+  static func sameValue(_ a: String, _ b: String, role: String) -> Bool {
+    if sameText(a, b) { return true }
+    guard role == "AXIncrementor", let x = Double(a.trimmingCharacters(in: .whitespaces)), let y = Double(b.trimmingCharacters(in: .whitespaces)) else { return false }
+    return x == y
   }
 
   /// Waits up to half a second for a field to read `text`.

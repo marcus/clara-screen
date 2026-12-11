@@ -27,8 +27,8 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     self.window = window
   }
 
-  static func checkWindow(_ id: UInt32) throws -> WindowInfo {
-    guard let w = Windows.info(id) else { throw ScreenError(.noWindow, "window \(id) is gone") }
+  static func checkWindow(_ id: UInt32, systemChrome: Bool = true) throws -> WindowInfo {
+    guard let w = Windows.info(id, systemChrome: systemChrome) else { throw ScreenError(.noWindow, "window \(id) is gone") }
     guard !hiddenApps.contains(w.bundle) else { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     guard !w.minimized else { throw ScreenError(.minimized, "window \(id) is minimized") }
     return w
@@ -265,7 +265,7 @@ final class WindowStreams {
   func start(_ r: Request, leases: LeaseTable) throws -> JSON {
     let config = try r.streamConfig()
     try checkAccess(leases)
-    let w = try WindowStream.checkWindow(config.windowID)
+    let w = try WindowStream.checkWindow(config.windowID, systemChrome: try r.systemChrome())
     let stream = WindowStream(config: config, window: w)
     let id = try lock.withLock {
       try checkAccess(leases)

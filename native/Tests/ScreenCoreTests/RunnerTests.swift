@@ -163,6 +163,16 @@ final class FakeMac: Platform {
   /// The process owning keyboard focus; the front app unless a test says otherwise (an Open panel's service).
   var keyboardPid: Int32?
   func keyboardFocusPid() -> Int32? { keyboardPid ?? front }
+  /// Marcus's answer at the foreground prompt, and every prompt and completion note shown.
+  var foregroundAnswer: ForegroundDecision = .allowOnce
+  var prompts: [(agent: String, reason: String?, timeout: TimeInterval)] = []
+  var onPrompt: (() -> Void)?
+  func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision {
+    prompts.append((agent.name, reason, timeout)); log.append("prompt \(agent.name)"); onPrompt?()
+    return foregroundAnswer
+  }
+  var doneNotes: [(agent: String, reason: String?)] = []
+  func notifyForegroundDone(agent: Agent, reason: String?) { doneNotes.append((agent.name, reason)); log.append("done-note \(agent.name)") }
 }
 
 final class RunnerTests: XCTestCase {
@@ -631,6 +641,164 @@ final class RunnerTests: XCTestCase {
     mac.raiseTakesKey = false
     XCTAssertEqual(code { try self.act(.setValue, self.ref("field")) { $0.text = "/Users/marcus/.gemini"; $0.method = .foreground; $0.confirm = true } }, .failed)
     XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  // MARK: acting on system chrome (the Dock and its flyouts)
+
+  /// The Dock as the helper lists it: a chrome window whose items hang off the application, in no AX window.
+  func dock() throws {
+    mac.windows[20] = WindowInfo(id: 20, pid: 91, bundle: "com.apple.dock", app: "Dock", title: "Dock",
+                                 frame: CGRect(x: 300, y: 900, width: 900, height: 82), systemChrome: true)
+    mac.nodes["safari"] = NodeInfo(role: "AXDockItem", subrole: "AXApplicationDockItem", label: "Safari", actions: ["AXPress", "AXShowMenu"],
+                                   frame: CGRect(x: 340, y: 910, width: 60, height: 60))
+    try leases.set(Lease(id: "D", agent: Agent(name: "clara", colour: "#0a0"), window: 20, expires: t0.addingTimeInterval(60)))
+  }
+  func dockAct(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: 20); a.lease = "D"; a.target = target; edit(&a)
+    return try runner.act(a)
+  }
+  func dockRef(_ e: String) -> Target {
+    runner.refs.observe(20, size: mac.windows[20]!.frame.size)
+    return .ref(runner.refs.ref(for: e, window: 20))
+  }
+
+  func testADockItemIsPressedByRefThroughAccessibility() throws {
+    try dock()
+    // Asked which window it is in, a Dock item names another of the Dock's windows: that says nothing about the ref.
+    mac.elementWindows["safari"] = 21
+    let r = try dockAct(.click, dockRef("safari"))
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertTrue(mac.log.contains("perform safari AXPress"))
+    XCTAssertEqual((r["acted"] as? JSON)?["label"] as? String, "Safari")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 100, "Marcus's app stays in front")
+    // The same answer in an app window still means the ref is stale.
+    mac.elementWindows["ok"] = 8
+    XCTAssertEqual(code { try self.act(.click, self.ref("ok")) }, .staleRef)
+  }
+
+  func testAPointInTheDockPressesTheItemUnderIt() throws {
+    try dock()
+    mac.candidates = [(element: "safari", info: mac.nodes["safari"]!, selectable: false, focusable: false, window: nil)]
+    let r = try dockAct(.click, .point(CGPoint(x: 70, y: 40)))
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["picked"] as? String, "dockItem \"Safari\"")
+    XCTAssertTrue(mac.log.contains("perform safari AXPress"))
+    XCTAssertTrue(mac.posted.isEmpty)
+    // In an app window an element that cannot say its window is never pressed by point: the click goes as an event.
+    mac.log = []
+    mac.candidates = [(element: "ok", info: mac.nodes["ok"]!, selectable: false, focusable: false, window: nil)]
+    XCTAssertEqual(try act(.click, .point(CGPoint(x: 60, y: 60)))["method_used"] as? String, "event")
+    XCTAssertFalse(mac.log.contains("perform ok AXPress"))
+  }
+
+  func testAForegroundClickInTheDockNeverTriesToActivateOrRaiseIt() throws {
+    try dock()
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    // An app window lies under the Dock at that point; the Dock is over it all the same.
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 0, y: 0, width: 1512, height: 982))
+    let r = try dockAct(.click, .point(CGPoint(x: 70, y: 40))) { $0.method = .foreground }
+    XCTAssertEqual(r["method_used"] as? String, "foreground")
+    XCTAssertEqual(r["took_focus"] as? Bool, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") })
+    XCTAssertTrue(mac.log.contains("fg-event"))
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testSystemChromeOffRefusesAChromeWindowAndLeavesAppWindowsAlone() throws {
+    try dock()
+    let e: ScreenError? = { do { _ = try self.dockAct(.click, self.dockRef("safari")) { $0.systemChrome = false }; return nil } catch { return error as? ScreenError } }()
+    XCTAssertEqual(e?.code, .noWindow)
+    XCTAssertEqual(e?.retryable, true, "nothing was sent")
+    XCTAssertFalse(mac.log.contains("perform safari AXPress"))
+    XCTAssertEqual(try act(.click, ref("ok")) { $0.systemChrome = false }["method_used"] as? String, "ax")
+  }
+
+  func testAHiddenAppsChromeStaysHidden() throws {
+    try dock()
+    mac.windows[30] = WindowInfo(id: 30, pid: 95, bundle: "com.1password.1password", app: "1Password", frame: CGRect(x: 1200, y: 0, width: 28, height: 24), systemChrome: true)
+    try leases.set(Lease(id: "P", agent: Agent(name: "clara", colour: "#0a0"), window: 30, expires: t0.addingTimeInterval(60)))
+    XCTAssertEqual(code { var a = ActRequest(op: .click, window: 30); a.lease = "P"; a.target = .point(CGPoint(x: 5, y: 5)); return try self.runner.act(a) }, .hiddenApp)
+  }
+
+  // MARK: confirm on steppers and combo boxes
+
+  func testConfirmSubmitsASteppersAndAComboBoxesValue() throws {
+    mac.nodes["stepper"] = NodeInfo(role: "AXIncrementor", value: "1", actions: ["AXIncrement", "AXDecrement", "AXConfirm"], frame: CGRect(x: 150, y: 240, width: 20, height: 24))
+    mac.nodes["combo"] = NodeInfo(role: "AXComboBox", value: "", actions: ["AXConfirm"], frame: CGRect(x: 150, y: 280, width: 200, height: 24))
+    let r = try act(.setValue, ref("stepper")) { $0.text = "5"; $0.confirm = true }
+    XCTAssertEqual(r["confirmed"] as? String, "ax_confirm")
+    XCTAssertEqual(mac.values["stepper"], "5")
+    XCTAssertTrue(mac.log.contains("perform stepper AXConfirm"))
+    let c = try act(.setValue, ref("combo")) { $0.text = "Helvetica"; $0.confirm = true }
+    XCTAssertEqual(c["confirmed"] as? String, "ax_confirm")
+    XCTAssertTrue(mac.posted.isEmpty, "both went through accessibility alone")
+    // Anything that holds no committed value is still refused, before anything is written.
+    mac.log = []
+    XCTAssertEqual(code { try self.act(.setValue, self.ref("ok")) { $0.text = "5"; $0.confirm = true } }, .badRequest)
+    mac.nodes["slider"] = NodeInfo(role: "AXSlider", value: "0.5", frame: CGRect(x: 150, y: 320, width: 200, height: 24))
+    XCTAssertEqual(code { try self.act(.setValue, self.ref("slider")) { $0.text = "1"; $0.confirm = true } }, .badRequest)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("set ") })
+  }
+
+  func testAStepperThatReadsItsNumberBackDifferentlyStillConfirms() throws {
+    mac.nodes["stepper"] = NodeInfo(role: "AXIncrementor", value: "1", actions: ["AXConfirm"], frame: CGRect(x: 150, y: 240, width: 20, height: 24))
+    mac.ignoreSetValue = true
+    mac.values["stepper"] = "5.0"   // what the app shows for the 5 it was given
+    XCTAssertEqual(try act(.setValue, ref("stepper")) { $0.text = "5"; $0.confirm = true }["confirmed"] as? String, "ax_confirm")
+    mac.values["stepper"] = "4"
+    XCTAssertEqual(code { try self.act(.setValue, self.ref("stepper")) { $0.text = "5"; $0.confirm = true } }, .failed, "another number was not accepted")
+    XCTAssertTrue(Runner<FakeMac>.sameValue("5", "5.0", role: "AXIncrementor"))
+    XCTAssertFalse(Runner<FakeMac>.sameValue("5", "5.0", role: "AXTextField"), "text is compared as text")
+  }
+
+  func testConfirmWithoutAXConfirmInANonKeyWindowNeedsTheForeground() throws {
+    func refusal(_ f: () throws -> Any) -> ScreenError? { do { _ = try f(); return nil } catch { return error as? ScreenError } }
+    mac.nodes["stepper"] = NodeInfo(role: "AXIncrementor", value: "1", actions: ["AXIncrement"], frame: CGRect(x: 150, y: 240, width: 20, height: 24))
+    mac.keyWindow = 8   // a sibling window has the keyboard, so Return would go there
+    // No AXConfirm at all: refused before anything is written, so the same call can be sent again.
+    let before = refusal { try self.act(.setValue, self.ref("stepper")) { $0.text = "5"; $0.confirm = true } }
+    XCTAssertEqual(before?.code, .needsForeground)
+    XCTAssertEqual(before?.retryable, true)
+    XCTAssertNil(mac.values["stepper"], "nothing was written")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // AXConfirm offered but certainly refused: the value is written, Return cannot go to this window, and the
+    // refusal is needs_foreground (never a generic failure), safe to send again since the same value is rewritten.
+    mac.nodes["stepper"]!.actions = ["AXConfirm"]
+    mac.performResults["AXConfirm"] = .unsupported("refused")
+    let after = refusal { try self.act(.setValue, self.ref("stepper")) { $0.text = "5"; $0.confirm = true } }
+    XCTAssertEqual(after?.code, .needsForeground)
+    XCTAssertEqual(after?.retryable, true)
+    XCTAssertTrue(after?.detail.hasPrefix("nothing was submitted") == true)
+    XCTAssertEqual(mac.values["stepper"], "5")
+    XCTAssertTrue(mac.posted.isEmpty, "Return never went to the sibling window")
+    // A sibling dialog holding the keyboard is still named.
+    let dialog = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
+    mac.blockerList = [Blocker(window: dialog, modal: true)]
+    let blocked = refusal { try self.act(.setValue, self.ref("stepper")) { $0.text = "6"; $0.confirm = true } }
+    XCTAssertEqual(blocked?.code, .needsForeground)
+    XCTAssertEqual((blocked?.extra["blocked_by"] as? JSON)?["window"] as? Int, 8)
+    // In the foreground the same call goes through with Return.
+    mac.blockerList = []
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.states["stepper"] = AXState(focused: true)
+    let r = try act(.setValue, ref("stepper")) { $0.text = "5"; $0.confirm = true; $0.method = .foreground }
+    XCTAssertEqual(r["confirmed"] as? String, "return")
+  }
+
+  func testTypedTextRefusedAtConfirmIsNotOfferedForResending() throws {
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    mac.performResults["AXConfirm"] = .unsupported("refused")
+    var keys = 0
+    // The key window moves to a sibling once the text is typed, so only the confirmation is refused.
+    mac.onPost = { [unowned self] _ in keys += 1; if keys == 4 { self.mac.keyWindow = 8 } }
+    do {
+      _ = try act(.type, ref("field")) { $0.text = "hi"; $0.confirm = true }
+      XCTFail("confirm should be refused")
+    } catch let e as ScreenError {
+      XCTAssertEqual(e.code, .needsForeground)
+      XCTAssertEqual(e.retryable, false, "the text went in: sending it again would type it twice")
+    }
   }
 
   func testForegroundSkipsRedundantActivationWhenAlreadyFrontmost() throws {

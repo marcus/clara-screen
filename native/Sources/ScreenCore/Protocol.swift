@@ -10,6 +10,8 @@ public enum ErrorCode: String, Sendable {
   case notLeased = "not_leased", staleRef = "stale_ref", staleGeneration = "stale_generation", minimized
   case locked, stopped, userActive = "user_active", needsForeground = "needs_foreground", hiddenApp = "hidden_app"
   case noGrant = "no_grant", timeout
+  /// Marcus turned a request down himself (the foreground prompt's Deny): asking again will not help.
+  case userDenied = "user_denied"
   case badRequest = "bad_request", noWindow = "no_window", failed
 }
 
@@ -61,6 +63,13 @@ public struct Request {
     return UInt32(d)
   }
   public func strings(_ k: String) -> [String]? { raw[k] as? [String] }
+  /// An optional boolean: `fallback` when absent, a refusal when it is anything but true or false.
+  public func flag(_ k: String, default fallback: Bool) throws -> Bool {
+    guard raw[k] != nil else { return fallback }
+    return try require(bool(k), "boolean \(k)")
+  }
+  /// `system_chrome`: whether the Dock, the menu bar and other system chrome count as windows. On unless turned off.
+  public func systemChrome() throws -> Bool { try flag("system_chrome", default: true) }
   public func require<T>(_ v: T?, _ k: String) throws -> T {
     guard let v else { throw ScreenError(.badRequest, "missing \(k)") }
     return v

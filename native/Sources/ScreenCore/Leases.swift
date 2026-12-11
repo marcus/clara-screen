@@ -31,12 +31,16 @@ public struct Lease: Equatable {
 
 public final class LeaseTable {
   public static let userQuiet: TimeInterval = 5
+  /// How long after Marcus's last input he counts as at the Mac, for asking before an agent takes the foreground.
+  public static let userRecent: TimeInterval = 15
 
   private let lock = NSLock()
   private var leases: [String: Lease] = [:]
   private var lastUserInput: [UInt32: Date] = [:]
   private var lastUserClick: [UInt32: Date] = [:]
   private var lastForegroundInput: Date?
+  private var lastUserActivity: Date?
+  private var foregroundGraceUntil: Date?
   private struct SwitchInput { let at: Date; let click: Bool; var placed: Bool; var pid: Int32? }
   private var switchInputs: [SwitchInput] = []
   private var _armed = true
@@ -134,14 +138,33 @@ public final class LeaseTable {
   /// the window is leased, or a foreground lease is held, which pauses on any input at all.
   public func noteUserInput(window: UInt32?, now: Date, kind: String = "") -> Bool {
     lock.withLock {
+      lastUserActivity = max(lastUserActivity ?? now, now)
       var affected = false
       if let window, leases.values.contains(where: { $0.window == window }) {
         lastUserInput[window] = now; affected = true
         if kind == "click" { lastUserClick[window] = now }
       }
-      if leases.values.contains(where: \.foreground) { lastForegroundInput = now; affected = true }
+      if leases.values.contains(where: \.foreground) {
+        // Just after Marcus allowed the foreground, his hand leaving the mouse is not him taking the Mac back.
+        if let g = foregroundGraceUntil, now < g { return affected }
+        lastForegroundInput = now; affected = true
+      }
       return affected
     }
+  }
+
+  /// Marcus did something at the Mac (any input, leased or not), for telling whether he is there to be asked.
+  public func noteUserActivity(now: Date) { lock.withLock { lastUserActivity = max(lastUserActivity ?? now, now) } }
+
+  /// Whether Marcus used the Mac within `within` seconds: he is there, so a foreground request asks him first.
+  public func userRecentlyActive(now: Date, within: TimeInterval = LeaseTable.userRecent) -> Bool {
+    lock.withLock { lastUserActivity.map { now.timeIntervalSince($0) < within } ?? false }
+  }
+
+  /// Marcus allowed the foreground himself: input of his from before no longer pauses it, and input for `grace`
+  /// seconds after (the click on Allow, the pointer moving away) does not count as him taking the Mac back.
+  public func forgiveForegroundInput(now: Date, grace: TimeInterval) {
+    lock.withLock { lastForegroundInput = nil; foregroundGraceUntil = now.addingTimeInterval(grace) }
   }
 
   /// Marcus did something that can bring an app forward (a click, a shortcut, a trackpad gesture), anywhere, leased

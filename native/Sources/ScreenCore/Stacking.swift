@@ -30,6 +30,28 @@ public enum Stacking {
     return true
   }
 
+  /// The highest layer system chrome is listed at: pop-up menus (kCGPopUpMenuWindowLevel), which Dock stacks, Dock
+  /// menus and status item menus use. Above it sit drag images, the screen saver and the pointer.
+  public static let maxChromeLayer = 101
+  /// The smallest side of a system chrome window worth listing: a status item is about 24 points tall.
+  public static let minChromeSide: CGFloat = 16
+
+  /// Whether a window-server window is system chrome an agent may see and drive: the Dock (layer 20) and its stacks,
+  /// flyouts and menus (up to 101), the menu bar and status items (24 and 25), Notification Center, Control Centre,
+  /// Spotlight and the like. Never an app's own window (`isAppWindow`), an invisible or degenerate one, anything
+  /// below the app layers (wallpaper, desktop icons, widgets), or a title-less surface covering a whole display (a
+  /// compositor backstop or a transparent catch-all, such as Notification Center's). Windows of a known system
+  /// process count at any layer above 0; anyone else's only from above the app layers up to pop-up menus.
+  public static func isSystemChrome(layer: Int, onscreen: Bool, alpha: Double, frame: CGRect, bundle: String, owner: String,
+                                    title: String, displays: [CGRect]) -> Bool {
+    guard layer > 0, onscreen, alpha > 0, frame.width >= minChromeSide, frame.height >= minChromeSide else { return false }
+    if isAppWindow(layer: layer, onscreen: onscreen, alpha: alpha, frame: frame, bundle: bundle, owner: owner, displays: displays) { return false }
+    if title.isEmpty, displays.contains(where: { frame.contains($0) }) { return false }
+    if systemBundles.contains(bundle) { return true }
+    if layer > maxChromeLayer { return false }
+    return layer > maxAppLayer || systemOwners.contains(owner)
+  }
+
   /// The app in front. The accessibility focus and the workspace's front app can each be wrong: the system-wide AX
   /// read fails for some apps (Safari web apps return kAXErrorCannotComplete), and the workspace's answer can lag.
   /// The window server's front window settles a disagreement: whichever claim owns it wins. Otherwise accessibility,
@@ -39,18 +61,23 @@ public enum Stacking {
     return ax ?? workspace
   }
 
-  /// One app window as the window server lists it, front to back. `panel`: an Open or Save panel, whose process is
-  /// AppKit's service rather than the app that asked for it.
+  /// One window as the window server lists it, front to back. `panel`: an Open or Save panel, whose process is
+  /// AppKit's service rather than the app that asked for it. `chrome`: system chrome (the Dock, the menu bar), which
+  /// sits over every app window without being any app's front window or covering one.
   public struct Listed: Equatable {
-    public var id: UInt32, pid: Int32, frame: CGRect, panel: Bool
-    public init(id: UInt32, pid: Int32, frame: CGRect, panel: Bool = false) { self.id = id; self.pid = pid; self.frame = frame; self.panel = panel }
+    public var id: UInt32, pid: Int32, frame: CGRect, panel: Bool, chrome: Bool
+    public init(id: UInt32, pid: Int32, frame: CGRect, panel: Bool = false, chrome: Bool = false) {
+      self.id = id; self.pid = pid; self.frame = frame; self.panel = panel; self.chrome = chrome
+    }
   }
 
   /// The window in front: the front app's topmost on-screen window, unless another app's window sits over it. An Open
   /// or Save panel's pid is AppKit's service, never the front app's, so a panel is in front when it is the topmost
   /// window and sits over the front app's topmost window (the app it serves); an uncovered panel elsewhere, say on
-  /// another display while an unrelated app is active, is not. `windows` are on-screen app windows, front to back.
-  public static func frontWindow(_ windows: [Listed], frontPid: Int32?) -> UInt32? {
+  /// another display while an unrelated app is active, is not. `windows` are on-screen windows, front to back; system
+  /// chrome among them is ignored, so the Dock or menu bar never covers a window or stands in as the front one.
+  public static func frontWindow(_ all: [Listed], frontPid: Int32?) -> UInt32? {
+    let windows = all.filter { !$0.chrome }
     guard let frontPid, let i = windows.firstIndex(where: { $0.pid == frontPid }) else { return nil }
     if let first = windows.first, first.panel, first.frame.intersects(windows[i].frame) { return first.id }
     let w = windows[i]
@@ -85,7 +112,8 @@ public struct Blocker: Equatable {
   /// after clicking Open…) was not there before, so it is never blamed.
   public static func pick(before: [Blocker], after: [Blocker], target: WindowInfo, effect: Effect?, input: Input) -> Blocker? {
     let earlier = Set(before.map(\.window.id))
-    let stayed = after.filter { earlier.contains($0.window.id) }
+    // System chrome is over everything and takes no app's input: it is never what blocked one.
+    let stayed = after.filter { earlier.contains($0.window.id) && !$0.window.systemChrome }
     if let m = stayed.first(where: \.modal) { return m }
     guard effect != .changed else { return nil }
     switch input {
@@ -98,8 +126,9 @@ public struct Blocker: Equatable {
   }
 
   /// The blocker that holds keyboard focus away from the target: a modal window, or the key window itself.
-  public static func holdingKeys(_ blockers: [Blocker], keyWindow: UInt32?) -> Blocker? {
-    blockers.first(where: \.modal) ?? blockers.first { $0.window.id == keyWindow }
+  public static func holdingKeys(_ all: [Blocker], keyWindow: UInt32?) -> Blocker? {
+    let blockers = all.filter { !$0.window.systemChrome }
+    return blockers.first(where: \.modal) ?? blockers.first { $0.window.id == keyWindow }
   }
 
   /// A short phrase for a reply's detail: `window 57729 "New version" (Bambu Studio)`.

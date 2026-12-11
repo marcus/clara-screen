@@ -53,10 +53,10 @@ enum Capture {
   }
 
   /// Captures a target from a request: {window}, {display}, {desktop: true} or {region, display}.
-  static func shot(_ target: JSON, edge: Int, displays: DisplayMap) throws -> Shot {
+  static func shot(_ target: JSON, edge: Int, displays: DisplayMap, systemChrome: Bool = true) throws -> Shot {
     let content = try content()
     if let wid = (target["window"] as? NSNumber)?.uint32Value {
-      guard let info = Windows.info(wid) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
+      guard let info = Windows.info(wid, systemChrome: systemChrome) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
       if hiddenApps.contains(info.bundle) { throw ScreenError(.hiddenApp, "\(info.app) is hidden from agents") }
       if info.minimized { throw ScreenError(.minimized, "window \(wid) is minimized; restore it to look at it") }
       guard let w = content.windows.first(where: { $0.windowID == wid }) else { throw ScreenError(.noWindow, "window \(wid) is not capturable") }

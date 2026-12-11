@@ -50,6 +50,12 @@ final class InputTap {
   /// The app a noted click landed in, once the window lookup is done.
   var onSwitchPlaced: (_ at: Date, _ pid: pid_t?) -> Void = { _, _ in }
   var onUser: (_ window: UInt32?, _ pid: pid_t?, _ kind: String) -> Void = { _, _, _ in }
+  /// Any input of Marcus's at all, leased or not, at most twice a second: he is at the Mac.
+  var onActivity: (_ at: Date) -> Void = { _ in }
+  /// Whether a point is on the helper's own foreground prompt: a click on Allow or Deny is his answer, not him using
+  /// the window under it.
+  var onOwnControls: (_ at: CGPoint) -> Bool = { _ in false }
+  private var lastActivity = Date.distantPast
   var running: Bool { port != nil }
 
   func start() -> Bool {
@@ -81,6 +87,9 @@ final class InputTap {
     if type == .keyDown, Keys.isStopKey(keyCode: e.getIntegerValueField(.keyboardEventKeycode), flags: e.flags) {
       onStopKey(); return
     }
+    let seen = Date()
+    if seen.timeIntervalSince(lastActivity) > 0.5 { lastActivity = seen; onActivity(seen) }
+    if type != .keyDown, onOwnControls(e.location) { return }
     if TapClassifier.couldSwitchApps(type, flags: e.flags) {
       let now = Date()
       onSwitchInput(now, type != .keyDown)

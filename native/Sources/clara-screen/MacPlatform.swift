@@ -23,6 +23,10 @@ final class MacPlatform: Platform {
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }
   func blockers(_ w: WindowInfo) -> [Blocker] { Windows.blockers(w) }
   func keyboardFocusPid() -> Int32? { Focus.keyboardPid() }
+  func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision {
+    overlay.requestForegroundApproval(agent: agent, reason: reason, timeout: timeout)
+  }
+  func notifyForegroundDone(agent: Agent, reason: String?) { overlay.notifyForegroundDone(agent: agent, reason: reason) }
   func isLocked() -> Bool { Session.shared.locked }
   func isHidden(bundle: String) -> Bool { hiddenApps.contains(bundle) }
 
@@ -309,6 +313,7 @@ final class MacPlatform: Platform {
   }
   func activate(pid: Int32) -> Bool { Focus.activate(pid) }
   func raise(window w: WindowInfo) -> Bool {
+    if w.systemChrome { return false }
     guard let el = AX.window(pid: w.pid, id: w.id) else { return false }
     AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue)
     return AXUIElementPerformAction(el, kAXRaiseAction as CFString) == .success

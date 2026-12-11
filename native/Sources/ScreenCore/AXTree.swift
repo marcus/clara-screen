@@ -61,6 +61,9 @@ public enum AXTree {
   static let windowButtons: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
   static let chromeRoles: Set<String> = ["AXToolbar", "AXMenuBar", "AXSplitter", "AXGrowArea"]
   public static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"]
+  /// What `confirm` can submit: a text field, a combo box, or a stepper (AXIncrementor), which commits its value on
+  /// AXConfirm or Return like the field it sits beside.
+  public static let confirmRoles: Set<String> = textRoles.union(["AXIncrementor"])
 
   /// Short action names: AXPress becomes press; an app's own named actions keep their name.
   public static func shortAction(_ a: String) -> String {

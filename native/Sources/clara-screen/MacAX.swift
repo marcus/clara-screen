@@ -504,6 +504,25 @@ enum AX {
     return nil
   }
 
+  /// The element an accessibility read of `w` starts from. An app window's is its AX window. System chrome has none
+  /// (the Dock's items hang straight off its application element, as do an open Dock menu and a status item's), so
+  /// there it is the application's child that lies most within the window's frame, else the application itself; the
+  /// read is clipped to the window's frame either way. Nil for a process with no accessibility tree (the window
+  /// server, which owns the menu bar's own window).
+  static func root(window w: WindowInfo) -> AXUIElement? {
+    if let direct = window(pid: w.pid, id: w.id) { return direct }
+    guard w.systemChrome else { return nil }
+    let a = app(w.pid)
+    guard attr(a, kAXRoleAttribute) != nil else { return nil }
+    func overlap(_ e: AXUIElement) -> CGFloat {
+      guard let f = frame(e) else { return 0 }
+      let i = f.intersection(w.frame)
+      return i.isNull ? 0 : i.width * i.height
+    }
+    let best = children(a).prefix(64).map { ($0, overlap($0)) }.filter { $0.1 > 0 }.max { $0.1 < $1.1 }
+    return best?.0 ?? a
+  }
+
   static func isMinimized(pid: pid_t, window: UInt32) -> Bool {
     guard let w = AX.window(pid: pid, id: window) else { return false }
     return (attr(w, kAXMinimizedAttribute) as? Bool) ?? false

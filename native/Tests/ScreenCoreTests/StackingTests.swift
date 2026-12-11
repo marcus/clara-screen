@@ -30,6 +30,90 @@ final class StackingTests: XCTestCase {
     XCTAssertFalse(app(3, display), "a window over a whole display is an overlay, not a dialog")
   }
 
+  // MARK: system chrome: listed by default, never an app window
+
+  func chrome(_ layer: Int, _ frame: CGRect, bundle: String = "", owner: String = "", title: String = "", onscreen: Bool = true, alpha: Double = 1) -> Bool {
+    Stacking.isSystemChrome(layer: layer, onscreen: onscreen, alpha: alpha, frame: frame, bundle: bundle, owner: owner, title: title, displays: [display])
+  }
+  let dockStrip = CGRect(x: 300, y: 900, width: 900, height: 82)
+
+  func testTheDockMenuBarAndTheirFlyoutsAreSystemChrome() {
+    XCTAssertTrue(chrome(20, dockStrip, bundle: "com.apple.dock", owner: "Dock", title: "Dock"))
+    XCTAssertTrue(chrome(20, display, bundle: "com.apple.dock", owner: "Dock", title: "Dock"), "the Dock's window spans the display on some systems, and is named")
+    XCTAssertTrue(chrome(101, CGRect(x: 700, y: 500, width: 260, height: 380), bundle: "com.apple.dock", owner: "Dock"), "a Dock stack, flyout or menu")
+    XCTAssertTrue(chrome(24, CGRect(x: 0, y: 0, width: 1512, height: 30), owner: "Window Server", title: "Menubar"))
+    XCTAssertTrue(chrome(25, CGRect(x: 1300, y: 0, width: 30, height: 24), bundle: "com.apple.controlcenter", owner: "Control Centre"), "a status item, 24 points tall")
+    XCTAssertTrue(chrome(25, CGRect(x: 1200, y: 0, width: 28, height: 24), bundle: "com.example.menubarapp", owner: "Bartender"), "another app's status item")
+    XCTAssertTrue(chrome(101, CGRect(x: 1100, y: 30, width: 320, height: 400), bundle: "com.apple.controlcenter", owner: "Control Centre"))
+    XCTAssertTrue(chrome(23, CGRect(x: 1150, y: 40, width: 350, height: 600), bundle: "com.apple.notificationcenterui", owner: "Notification Centre"))
+    XCTAssertTrue(chrome(23, CGRect(x: 400, y: 200, width: 700, height: 60), bundle: "com.apple.Spotlight", owner: "Spotlight"))
+    XCTAssertTrue(chrome(3, CGRect(x: 400, y: 200, width: 700, height: 400), bundle: "com.apple.Spotlight", owner: "Spotlight"), "chrome drawn at an app layer")
+    XCTAssertTrue(chrome(2000, CGRect(x: 400, y: 200, width: 700, height: 400), bundle: "com.apple.dock", owner: "Dock"), "a known system process at any layer")
+  }
+
+  func testInvisibleDegenerateDesktopAndOverlaySurfacesAreNot() {
+    let dock = { (f: CGRect, on: Bool, a: Double) in self.chrome(20, f, bundle: "com.apple.dock", owner: "Dock", title: "Dock", onscreen: on, alpha: a) }
+    XCTAssertFalse(dock(dockStrip, false, 1), "not on screen")
+    XCTAssertFalse(dock(dockStrip, true, 0), "transparent")
+    XCTAssertFalse(dock(CGRect(x: 0, y: 0, width: 15, height: 200), true, 1), "narrower than 16")
+    XCTAssertFalse(dock(CGRect(x: 0, y: 0, width: 200, height: 15), true, 1), "shorter than 16")
+    XCTAssertTrue(dock(CGRect(x: 0, y: 0, width: 16, height: 16), true, 1))
+    XCTAssertFalse(chrome(-2147483624, display, bundle: "com.apple.WindowManager", owner: "WindowManager", title: "Wallpaper"), "the wallpaper")
+    XCTAssertFalse(chrome(-2147483626, display, owner: "Window Server", title: "Display 1 Backstop"))
+    XCTAssertFalse(chrome(-2147483603, display, bundle: "com.apple.finder", owner: "Finder"), "the desktop's icons")
+    XCTAssertFalse(chrome(-2147483601, CGRect(x: 185, y: 38, width: 180, height: 180), bundle: "com.apple.notificationcenterui", owner: "Notification Center", title: "Forecast"), "a desktop widget")
+    XCTAssertFalse(chrome(20, display, bundle: "com.apple.dock", owner: "Dock"), "a title-less surface over a whole display: the desktop picture")
+    XCTAssertFalse(chrome(23, display, bundle: "com.apple.notificationcenterui", owner: "Notification Centre"), "Notification Center's transparent catch-all")
+    XCTAssertFalse(chrome(1000, CGRect(x: 0, y: 0, width: 400, height: 300), bundle: "com.example.overlay", owner: "Overlay"), "another app's overlay above the menus")
+    XCTAssertFalse(chrome(2147483630, CGRect(x: 0, y: 0, width: 32, height: 32), owner: "Window Server", title: "Cursor"))
+    XCTAssertFalse(chrome(3, CGRect(x: 10, y: 10, width: 30, height: 30), bundle: "com.example.app", owner: "App"), "an app's own tiny floating panel is not the system's")
+  }
+
+  func testAnAppWindowIsNeverSystemChromeAndChromeIsNeverAnAppWindow() {
+    let f = CGRect(x: 100, y: 100, width: 480, height: 200)
+    for layer in [0, 3, 8] { XCTAssertFalse(chrome(layer, f, bundle: "com.bambulab.bambu-studio", owner: "Bambu Studio", title: "Untitled")) }
+    XCTAssertFalse(chrome(8, f, bundle: Stacking.openSavePanelBundle, owner: "Open and Save Panel Service"))
+    // With system_chrome off, the filter is the app-only one, which lets none of these through.
+    XCTAssertFalse(app(20, dockStrip, bundle: "com.apple.dock", owner: "Dock"))
+    XCTAssertFalse(app(24, CGRect(x: 0, y: 0, width: 1512, height: 30), bundle: "", owner: "Window Server"))
+    XCTAssertFalse(app(3, CGRect(x: 400, y: 200, width: 700, height: 400), bundle: "com.apple.Spotlight", owner: "Spotlight"))
+    XCTAssertFalse(app(101, CGRect(x: 700, y: 500, width: 260, height: 380), bundle: "com.apple.dock", owner: "Dock"))
+  }
+
+  func testSystemChromeNeverCoversOrBecomesTheFrontWindow() {
+    let menuBar = Stacking.Listed(id: 1, pid: 90, frame: CGRect(x: 0, y: 0, width: 1512, height: 30), chrome: true)
+    let dock = Stacking.Listed(id: 2, pid: 91, frame: display, chrome: true)   // spans the display, over every window
+    let untitled = Stacking.Listed(id: 57693, pid: 18016, frame: CGRect(x: 0, y: 0, width: 1512, height: 982))
+    let behind = Stacking.Listed(id: 30975, pid: 71863, frame: CGRect(x: 100, y: 100, width: 800, height: 600))
+    XCTAssertEqual(Stacking.frontWindow([menuBar, dock, untitled, behind], frontPid: 18016), 57693, "the Dock and menu bar over it do not cover it")
+    XCTAssertEqual(Stacking.frontWindow([untitled, behind], frontPid: 18016), 57693, "the same answer as without them")
+    XCTAssertNil(Stacking.frontWindow([menuBar, dock, untitled, behind], frontPid: 91), "the Dock is nobody's front window")
+    XCTAssertNil(Stacking.frontWindow([dock, untitled, behind], frontPid: 71863), "a covered window stays covered, by the app window")
+    // An Open panel still wins over its app, with chrome listed above it.
+    let panel = Stacking.Listed(id: 60001, pid: 4242, frame: CGRect(x: 300, y: 200, width: 800, height: 500), panel: true)
+    XCTAssertEqual(Stacking.frontWindow([dock, panel, untitled], frontPid: 18016), 60001)
+  }
+
+  func testSystemChromeIsNeverNamedAsWhatBlockedAnInput() {
+    let target = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    let dock = Blocker(window: WindowInfo(id: 2, pid: 91, bundle: "com.apple.dock", app: "Dock", title: "Dock", frame: display, systemChrome: true), modal: true)
+    let dialog = Blocker(window: WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Save?", frame: CGRect(x: 200, y: 200, width: 300, height: 120)), modal: true)
+    XCTAssertNil(Blocker.pick(before: [dock], after: [dock], target: target, effect: .noEffect, input: .pointer(CGPoint(x: 150, y: 150))))
+    XCTAssertNil(Blocker.pick(before: [dock], after: [dock], target: target, effect: .noEffect, input: .keyboard(keyWindow: 2, keyboardPid: 91)))
+    XCTAssertEqual(Blocker.pick(before: [dock, dialog], after: [dock, dialog], target: target, effect: .noEffect, input: .pointer(nil)), dialog)
+    XCTAssertNil(Blocker.holdingKeys([dock], keyWindow: 2))
+    XCTAssertEqual(Blocker.holdingKeys([dock, dialog], keyWindow: 8), dialog)
+  }
+
+  func testSystemChromeIsOnUnlessTurnedOff() throws {
+    XCTAssertTrue(try Request(["op": "windows"]).systemChrome())
+    XCTAssertFalse(try Request(["op": "windows", "system_chrome": false]).systemChrome())
+    XCTAssertThrowsError(try Request(["system_chrome": "yes"]).systemChrome()) { XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest) }
+    XCTAssertTrue(try ActRequest.parse(Request(["act": "click", "window": 5, "target": ["ref": "e1"]])).systemChrome)
+    XCTAssertFalse(try ActRequest.parse(Request(["act": "click", "window": 5, "target": ["ref": "e1"], "system_chrome": false])).systemChrome)
+    XCTAssertFalse(WindowInfo(id: 1, pid: 1, bundle: "", app: "", frame: .zero).systemChrome, "a window is an app's unless said otherwise")
+  }
+
   // MARK: 4: the front window
 
   func testTheWindowServerSettlesWhichAppIsInFront() {
