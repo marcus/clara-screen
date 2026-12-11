@@ -685,6 +685,8 @@ interface ScriptedOptions {
   play?: Partial<VlaServerConfig['play']>
   /** The chunk comes after the acknowledgement of the observation this many frames after the one that asked. */
   lagObs?: number
+  advanceClock?: boolean
+  manual?: boolean
   /** The chunk comes this long after the acknowledgement, on a real timer. */
   delayMs?: number
 }
@@ -695,7 +697,7 @@ interface ScriptedOptions {
  * test moves it, so every frame has its whole rest and nothing depends on how fast the machine is.
  */
 function scriptedModel(options: ScriptedOptions) {
-  const model = { t: 0, obs: [] as VlaObs[], reading: 0, opened: 0, closed: 0, sent: [] as VlaMessage[], requests: () => model.obs.filter(o => o.request).map(o => o.frame_id) }
+  const model = { t: 0, deliver: undefined as (() => void) | undefined, obs: [] as VlaObs[], reading: 0, opened: 0, closed: 0, sent: [] as VlaMessage[], requests: () => model.obs.filter(o => o.request).map(o => o.frame_id) }
   const connect: VlaConnector = async () => {
     model.opened += 1
     const inbox: Uint8Array[] = []
@@ -718,7 +720,8 @@ function scriptedModel(options: ScriptedOptions) {
           if (m.request) {
             const a = options.answer(m, calls++)
             const message: VlaActions = { type: 'actions', session_id: m.session_id, rows: a.rows, first_frame_id: m.frame_id + (a.offset ?? 1), read_frame_id: m.frame_id, inference_ms: 40, ...(a.status ? { step_status: a.status } : {}) }
-            if (options.delayMs) setTimeout(() => push(message), options.delayMs)
+            if (options.manual) model.deliver = () => push(message)
+            else if (options.delayMs) setTimeout(() => push(message), options.delayMs)
             else owed.push({ at: m.frame_id + (options.lagObs ?? 0), message })
           }
           while (owed.length && owed[0]!.at <= m.frame_id) push(owed.shift()!.message)
@@ -734,7 +737,15 @@ function scriptedModel(options: ScriptedOptions) {
     }
   }
   // A reply that has to be waited for longer than this fails the run, so a loop that reads when nothing is owed shows.
-  const vla = new VlaBackend({ endpoints: ['ws://scripted/ws'], connect, recvTimeoutMs: 300, now: () => model.t, sleep: async () => {} })
+  const vla = new VlaBackend({
+    endpoints: ['ws://scripted/ws'], connect, recvTimeoutMs: 300, now: () => model.t,
+    sleep: async ms => {
+      // Allow the independent reader to drain both the ack and the chunk between ticks.
+      if (options.delayMs) await new Promise(r => setTimeout(r, ms))
+      else await new Promise<void>(resolve => setImmediate(resolve))
+      if (options.advanceClock || options.delayMs) model.t += ms
+    },
+  })
   return { model, vla }
 }
 
@@ -934,4 +945,89 @@ test('a pipelined run holds at maxInFlightAcks unacknowledged frames and stops w
     // At 1000 Hz the loop would run away; with two frames allowed in flight it sits at the ack lag instead.
     assert.ok(result.frames <= 2 + Math.ceil(result.elapsedMs / 40) * 2, `${result.frames} frames in ${result.elapsedMs} ms`)
   } finally { await mock.close() }
+})
+
+test('timings use the observation clock for RTT correlation and count misses without dropping rows', async () => {
+  const { model, vla } = scriptedModel({ hz: 100, advanceClock: true, lagObs: 1, answer: () => CLICK('') })
+  class Timed extends FakeSurface {
+    async captureJpeg() {
+      model.t += [1, 3, 12, 4][this.frames] ?? 1
+      return super.captureJpeg()
+    }
+    async applyMouse(...args: Parameters<FakeSurface['applyMouse']>) {
+      model.t += [2, 3, 5][this.points.length]!
+      return super.applyMouse(...args)
+    }
+  }
+  const surface = new Timed()
+  const result = await vla.run(surface, 'Click', { trace: true, warmup: false })
+  assert.deepEqual(result.telemetry, {
+    observationsSent: 4, distinctSourceFrames: 0, reusedFrames: 0, untrackedFrames: 4, deadlineMisses: 2,
+    pointerStepMs: { p50: 3, p95: 5 }, streamFrameMs: { p50: 3, p95: 12 },
+    ackRttMs: { p50: 0, p95: 0 }, actionRttMs: { p50: 12, p95: 12 },
+  })
+  assert.deepEqual(result.trace?.map(t => [t.sentMs, t.actionRttMs, t.deadlineMissed]), [
+    [1, 12, false], [13, undefined, false], [34, undefined, true], [41, undefined, true],
+  ])
+  assert.deepEqual(model.obs.map(m => m.t), [0, 0.01, 0.02, 0.03])
+  assert.deepEqual(surface.events, ['down 200,300', 'up 200,300'])
+})
+
+test('a chunk arriving inside an overdue capture starts at the next playable tick, including the first down', async () => {
+  const { model, vla } = scriptedModel({
+    manual: true, hz: 30, advanceClock: true,
+    answer: () => ({ rows: [[0.25, 0.5, 1, 0, 0], [0.75, 0.5, 1, 0, 0], move(0.9)] }),
+  })
+  class Slow extends FakeSurface {
+    async captureJpeg() {
+      model.t += 75
+      if (this.frames === 1) {
+        model.deliver!()
+        await new Promise<void>(resolve => setImmediate(resolve))
+      }
+      return super.captureJpeg()
+    }
+  }
+  const surface = new Slow()
+  const result = await vla.run(surface, 'Drag', { timeoutMs: 600, warmup: false })
+  assert.equal(result.telemetry.deadlineMisses, 4)
+  assert.deepEqual(surface.events, ['down 200,300', 'move 600,300', 'up 600,300'])
+  assert.deepEqual([result.frames, result.calls, model.reading], [4, 1, 0])
+  assert.equal('trace' in result, false)
+})
+
+test('no progress requires sustained evidence across inferences, and excludes slow approaches and queued presses', async () => {
+  const run = (answer: ScriptedOptions['answer']) => scriptedModel({ hz: 30, advanceClock: true, answer }).vla
+  for (const size of [0, 0.01]) {
+    const idle = run((_obs, i) => ({ rows: [move(0.5 + (i % 2) * size)] }))
+    const result = await idle.run(new FakeSurface(), 'Click', { timeoutMs: 5500 })
+    assert.deepEqual([result.ok, result.reason, result.outcome], [false, 'no_progress', 'no_progress'])
+    assert.ok(result.calls >= 10 && result.elapsedMs >= 2200 && result.elapsedMs < 3000)
+    assert.equal(result.partialDelivery, undefined)
+  }
+  const short = run(() => ({ rows: [move(0.5)] }))
+  const tuned = await short.run(new FakeSurface(), 'Click', { timeoutMs: 1500, noProgress: { windowMs: 300, minCalls: 6 } })
+  assert.deepEqual([tuned.reason, tuned.calls], ['no_progress', 6])
+  assert.equal((await short.run(new FakeSurface(), 'Click', { timeoutMs: 3500, noProgress: false })).outcome, 'timeout')
+  const slow = run((_obs, i) => i < 24 ? { rows: [move(0.5 + i * 0.0002)] } : CLICK(''))
+  assert.equal((await slow.run(new FakeSurface(), 'Click')).outcome, 'released:left')
+  const queued = run((_obs, i) => i < 17 ? { rows: [move(0.25)] } : CLICK(''))
+  assert.equal((await queued.run(new FakeSurface(), 'Click')).outcome, 'released:left')
+  const waiting = run(() => ({ rows: [move(0.5)] }))
+  assert.equal((await waiting.run(new FakeSurface(), 'Wait', { endRule: 'status', timeoutMs: 3000 })).outcome, 'timeout')
+})
+
+test('an interrupted drag keeps the original refusal, identifies the last delivered move and releases', async () => {
+  const { vla } = scriptedModel({ hz: 30, advanceClock: true, answer: () => DRAG('') })
+  const surface = new FakeSurface()
+  surface.failCapture = { at: 4, error: new ScreenRefusal('user_active', 'Person took over', { retryable: true, detail: { window: 4 } }) }
+  await assert.rejects(vla.run(surface, 'Drag', { warmup: false }), (e: ScreenRefusal) => {
+    assert.deepEqual([e.code, e.retryable], ['user_active', false])
+    assert.deepEqual(e.detail, {
+      window: 4, partialDelivery: true, dragStart: { x: 80, y: 60 }, dragEnd: { x: 320, y: 240 }, displacement: { dx: 240, dy: 180 },
+    })
+    return true
+  })
+  assert.deepEqual(surface.events, ['down 80,60', 'move 320,240', 'up 320,240'])
+  assert.equal(vla.status().endpoints[0]!.circuit, 'closed')
 })

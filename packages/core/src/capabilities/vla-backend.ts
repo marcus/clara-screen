@@ -20,6 +20,7 @@
  */
 import { decode, encode } from '@msgpack/msgpack'
 import { ScreenRefusal } from '../types.ts'
+import type { Point } from '../types.ts'
 import { clamp } from './types.ts'
 import type { ActEffect, ActResult, BackendHealth, CapabilityBackend, MouseButton, SurfaceTarget, VlaSurface } from './types.ts'
 
@@ -270,7 +271,7 @@ export const connectVlaWebSocket: VlaConnector = (url, timeoutMs) => new Promise
         waiter = { resolve: res, reject: rej, timer: setTimeout(() => { waiter = undefined; rej(new VlaClosed(`no message within ${ms} ms`)) }, ms) }
       }),
       close: () => new Promise<void>(done => {
-        closed ??= new VlaClosed('closed here')
+        end(new VlaClosed('closed here'))
         if (socket.readyState === WebSocket.CLOSED) { done(); return }
         const timer = setTimeout(done, 500)
         socket.addEventListener('close', () => { clearTimeout(timer); done() })
@@ -327,12 +328,141 @@ export interface VlaRunOptions {
    * it, `false` never does.
    */
   warmup?: boolean
+  /** Include per-observation timing and pointer state, without images. */
+  trace?: boolean
+  /** Minimum time and number of inference chunks spent stuck before handing back. False disables. */
+  noProgress?: false | { windowMs?: number; minCalls?: number }
 }
 
-export interface VlaRunResult {
+interface FrameTrace {
+  frameId: number
+  sentMs: number
+  request: boolean
+  sourceSeq?: number
+  frameAgeMs?: number
+  pointer: Point & { left: boolean; right: boolean }
+  streamFrameMs: number
+  pointerStepMs?: number
+  ackRttMs?: number
+  actionRttMs?: number
+  deadlineMissed: boolean
+}
+
+function latency(samples: number[]) {
+  const sorted = samples.toSorted((a, b) => a - b)
+  const rank = (p: number): number | null => sorted.length ? Math.round(sorted[Math.ceil(sorted.length * p) - 1]! * 1000) / 1000 : null
+  return { p50: rank(0.5), p95: rank(0.95) }
+}
+
+class RunTiming {
+  private sources = new Set<number>()
+  private reused = 0
+  private acks = new Map<number, number>()
+  private requests = new Map<number, number>()
+  private ack: number[] = []
+  private action: number[] = []
+  pointer: number[] = []
+  stream: number[] = []
+  misses = 0
+  trace?: FrameTrace[]
+  constructor(trace?: boolean) { if (trace === true) this.trace = [] }
+  get inFlight() { return this.acks.size }
+
+  sent(id: number, at: number, request: boolean, seq?: number) {
+    this.acks.set(id, at)
+    if (request) this.requests.set(id, at)
+    if (seq === undefined) return
+    if (this.sources.has(seq)) this.reused++
+    this.sources.add(seq)
+  }
+
+  received(m: VlaActions | VlaObsAck, now: number) {
+    const ack = m.type === 'obs_ack'
+    const id = ack ? m.frame_id : m.read_frame_id
+    const pending = ack ? this.acks : this.requests
+    const at = pending.get(id)
+    if (at === undefined) return
+    pending.delete(id)
+    const rtt = now - at
+    const entry = this.trace?.[id]
+    if (entry) entry[ack ? 'ackRttMs' : 'actionRttMs'] = rtt
+    if (ack) this.ack.push(rtt)
+    else this.action.push(rtt)
+  }
+
+  summary(observationsSent: number) {
+    return {
+      observationsSent, distinctSourceFrames: this.sources.size, reusedFrames: this.reused,
+      untrackedFrames: observationsSent - this.sources.size - this.reused, deadlineMisses: this.misses,
+      pointerStepMs: latency(this.pointer), streamFrameMs: latency(this.stream),
+      ackRttMs: latency(this.ack), actionRttMs: latency(this.action),
+    }
+  }
+}
+
+/** Only hand back after repeated model decisions in a stationary or reversing cluster. Measure in
+ * stream pixels so magnification gives a small real approach more room. Never cut a queued press. */
+class ProgressWindow {
+  private samples: (Point & { at: number; call: number })[] = []
+  private windowMs: number
+  private minCalls: number
+  constructor(options: Exclude<VlaRunOptions['noProgress'], false>) {
+    this.windowMs = options?.windowMs ?? 2200
+    this.minCalls = options?.minCalls ?? 10
+    if (!Number.isFinite(this.windowMs) || this.windowMs <= 0 || !Number.isSafeInteger(this.minCalls) || this.minCalls < 2) {
+      throw new ScreenRefusal('bad_request', 'noProgress requires positive windowMs and integer minCalls >= 2')
+    }
+  }
+
+  stuck(point: Point, at: number, call: number): boolean {
+    const path = this.samples
+    path.push({ x: point.x, y: point.y, at, call })
+    while (path.length > 1 && path[1]!.at <= at - this.windowMs && call - path[1]!.call + 1 >= this.minCalls) path.shift()
+    const first = path[0]!
+    if (at - first.at < this.windowMs || call - first.call + 1 < this.minCalls) return false
+    // Reject sustained drift even when each individual step is tiny. Compare the two halves to
+    // avoid mistaking a long approach followed by a single return to its start for a loop.
+    const half = Math.floor(path.length / 2)
+    for (const axis of ['x', 'y'] as const) {
+      let min = Infinity, max = -Infinity, early = 0, late = 0, travel = 0
+      for (const [i, sample] of path.entries()) {
+        const v = sample[axis]
+        min = Math.min(min, v); max = Math.max(max, v)
+        if (i < half) early += v
+        else if (i >= path.length - half) late += v
+        if (i) travel += Math.abs(v - path[i - 1]![axis])
+      }
+      const span = max - min
+      if (span > 32 || Math.abs(early - late) / half > Math.max(1, span * 0.2) || (span > 0.5 && travel < 3 * span)) return false
+    }
+    return true
+  }
+}
+
+interface PartialDrag {
+  partialDelivery: true
+  dragStart: Point
+  dragEnd: Point
+  displacement: { dx: number; dy: number }
+}
+
+class InterruptedDrag extends Error {
+  delivery: PartialDrag
+  constructor(cause: unknown, delivery: PartialDrag) {
+    super(errorText(cause), { cause })
+    this.delivery = delivery
+  }
+}
+
+export interface VlaRunResult extends Partial<PartialDrag> {
+  telemetry: ReturnType<RunTiming['summary']>
+  trace?: FrameTrace[]
+  reason?: 'no_progress'
+  /** Final pointer in window points for helper surfaces. end remains in stream pixels. */
+  endWindow?: Point
   ok: boolean
   instruction: string
-  /** `released:left`, `released:right`, `status:complete`, `status:impossible` or `timeout`. */
+  /** `released:left`, `released:right`, `status:complete`, `status:impossible`, `no_progress` or `timeout`. */
   outcome: string
   elapsedMs: number
   queuedMs: number
@@ -615,13 +745,18 @@ export class VlaBackend implements CapabilityBackend {
         }
         started = true
         return await body({ endpoint: e, transport, config, capture, queuedMs, warmed: warm, ...(warmupMs !== undefined ? { warmupMs } : {}) })
-      } catch (error) {
+      } catch (failure) {
+        const delivery = failure instanceof InterruptedDrag ? failure.delivery : undefined
+        const error = failure instanceof InterruptedDrag ? failure.cause : failure
         // The window or page failed, not the server: the endpoint stays in service for the next caller.
-        if (error instanceof SurfaceFailure) {
-          if (error.thrown instanceof ScreenRefusal) throw error.thrown
-          throw new ScreenRefusal('unavailable', `the surface the pointer model was driving failed: ${error.message}`, { retryable: true, detail: { reason: 'surface_failed', endpoint: e.url } })
+        const refusal = error instanceof SurfaceFailure ? error.thrown : error
+        if (refusal instanceof ScreenRefusal) {
+          if (!delivery) throw refusal
+          throw new ScreenRefusal(refusal.code, refusal.message, { retryable: false, detail: { ...refusal.detail, ...delivery } })
         }
-        if (error instanceof ScreenRefusal) throw error
+        if (error instanceof SurfaceFailure) {
+          throw new ScreenRefusal('unavailable', `the surface the pointer model was driving failed: ${error.message}`, { retryable: !delivery, detail: { reason: 'surface_failed', endpoint: e.url, ...delivery } })
+        }
         // Occupied is a passing state (a client that is just leaving), so it gets a moment before it counts.
         if (!started && error instanceof VlaClosed && error.code === VLA_CLOSE_REFUSED && busyTries++ < (this.options.busyRetries ?? 2)) {
           try { await transport?.close() } catch { /* already closed */ }
@@ -632,7 +767,7 @@ export class VlaBackend implements CapabilityBackend {
         this.trip(e, error)
         // Nothing touched the surface yet, so another endpoint can take the instruction from the start.
         if (!started && this.endpoints.some(x => x !== e && !this.isOpen(x))) continue
-        throw unavailable(`the pointer model at ${e.url} failed: ${errorText(error)}`, { endpoint: e.url, reason: started ? 'failed_mid_run' : 'unreachable' })
+        throw unavailable(`the pointer model at ${e.url} failed: ${errorText(error)}`, { endpoint: e.url, reason: started ? 'failed_mid_run' : 'unreachable', ...delivery }, !delivery)
       } finally {
         if (cut) { try { surface.setCaptureRect?.(undefined) } catch { /* the surface is gone */ } }
         try { await transport?.close() } catch { /* already closed */ }
@@ -662,6 +797,10 @@ export class VlaBackend implements CapabilityBackend {
     const scrollGain = config.play.scroll_gain || 1
     const deadzone = config.play.cursor_deadzone || 0
     const player = new VlaStepPlayer(config.image_schedule.request_stride, buttonAt)
+    const timing = new RunTiming(options.trace)
+    let progress = endRule === 'release' && options.noProgress !== false ? new ProgressWindow(options.noProgress) : undefined
+    // Keep health timestamps on wall time. The control loop needs a monotonic clock.
+    const now = this.options.now ?? (() => performance.now())
     transport.send(encodeVla({ type: 'session_begin', session_id: sid }))
     while ((await this.next(transport, recvMs)).type !== 'session_ready') { /* drain */ }
     transport.send(encodeVla({ type: 'instruction', session_id: sid, text: instruction, frame_id: 0 }))
@@ -679,22 +818,57 @@ export class VlaBackend implements CapabilityBackend {
       seenAct = act = last
       if (last.tookFocus !== undefined) tookFocus = tookFocus || last.tookFocus
     }
-    /** A chunk is placed at the frame about to be played, whenever it lands. Anything else is passed over. */
-    const ingest = (m: VlaMessage) => {
-      if (m.type !== 'actions' || m.session_id !== sid) return
-      calls += 1; inferenceMs += m.inference_ms
-      player.accept(frames, m)
-      if (m.step_status === 'complete' || m.step_status === 'impossible') status = m.step_status
+    const point = () => surface.windowPoint?.(surface.mouse.x, surface.mouse.y) ?? { x: surface.mouse.x, y: surface.mouse.y }
+    let down: Point | undefined, partial: PartialDrag | undefined, moved = false
+    const noteDrag = (pressed: boolean) => {
+      if (!down && pressed) { down = point(); moved = false }
+      if (!down) return
+      const end = point()
+      const displacement = { dx: end.x - down.x, dy: end.y - down.y }
+      moved ||= displacement.dx !== 0 || displacement.dy !== 0
+      if (moved && (!surface.bufferedMouse || !pressed)) {
+        partial = { partialDelivery: true, dragStart: down, dragEnd: end, displacement }
+      }
+      if (!pressed) down = undefined
     }
-    let inFlightAcks = 0
-    const handle = (m: VlaMessage) => { if (m.type === 'obs_ack') inFlightAcks = Math.max(0, inFlightAcks - 1); else ingest(m) }
-    // The model giving up ends either rule; saying it is done only ends the one that waits for that.
+
     const ended = () => status === 'impossible' || (status !== undefined && endRule === 'status')
-    const t0 = this.now()
-    try {
-      while (this.now() - t0 < timeoutMs) {
-        const stepStart = this.now()
+    const t0 = now(), stopAt = t0 + timeoutMs
+    let deadline = t0 + stepMs
+    let nextPlayable = 0, finishing = false
+    let wake: (() => void) | undefined
+    let receiveError: Error | undefined
+    // A single reader owns the connection through session_ended. While the writer is in a
+    // pointer or frame RPC, the current tick has already picked a row, even if it picked none.
+    const receive = async () => {
+      for (;;) {
+        const m = decodeVla(await transport.recv(recvMs))
+        if (!('session_id' in m) || m.session_id !== sid) continue
+        if (m.type === 'session_ended') {
+          if (!finishing) throw new VlaClosed('server ended the active session')
+          return
+        }
+        if (m.type !== 'obs_ack' && m.type !== 'actions') continue
+        timing.received(m, now())
+        if (m.type === 'actions' && !finishing) {
+          calls += 1; inferenceMs += m.inference_ms
+          player.accept(nextPlayable, m)
+          if (m.rows.some(r => r[2] >= buttonAt || r[3] >= buttonAt || Math.abs(r[4]) >= scrollAt)) progress = undefined
+          if (m.step_status === 'complete' || m.step_status === 'impossible') status = m.step_status
+        }
+        if (timing.inFlight < maxInFlightAcks || ended()) wake?.()
+      }
+    }
+    const pump = receive().catch(error => {
+      receiveError = error instanceof Error ? error : new Error(String(error))
+      wake?.()
+    })
+    const playRows = async () => {
+      while (now() < stopAt && !ended()) {
+        if (receiveError) throw receiveError
+        nextPlayable = frames + 1
         const row = player.row(frames)
+        let pointerStepMs: number | undefined
         if (row) {
           const scroll = Math.abs(row[4]) >= scrollAt ? row[4] : 0
           scrollAcc += scroll * scrollGain
@@ -702,62 +876,103 @@ export class VlaBackend implements CapabilityBackend {
           scrollAcc -= ticks
           if (Math.abs(scroll) > Math.abs(unreportedScroll)) unreportedScroll = scroll
           const left = row[2] >= buttonAt, right = row[3] >= buttonAt
-          // A button comes up where the pointer was last sent, so a release row that wanders does not move the click.
+          // Release at the last held point, even if the release row wanders.
           const releasing = (surface.mouse.left && !left) || (surface.mouse.right && !right)
           if (!held || !releasing) {
             const dx = held ? row[0] - held[0] : 0, dy = held ? row[1] - held[1] : 0
             if (!held || deadzone === 0 || dx * dx + dy * dy >= deadzone * deadzone) held = [row[0], row[1]]
           }
-          // Rows are fractions of the frame the model saw; the surface takes whole-surface pixels.
-          const x = capture.x + held[0] * capture.w, y = capture.y + held[1] * capture.h
+          // Model fractions -> negotiated capture -> magnified stream. The surface converts
+          // stream pixels to window points, exactly once, for both cursor and pointer.
+          const x = clamp(capture.x + clamp(held[0] * capture.w, 0, capture.w - 1), 0, surface.width - 1)
+          const y = clamp(capture.y + clamp(held[1] * capture.h, 0, capture.h - 1), 0, surface.height - 1)
+          const before = now()
           const released: ReadonlySet<MouseButton> = await onSurface(() => surface.applyMouse(x, y, left, right, ticks))
+          pointerStepMs = now() - before
+          timing.pointer.push(pointerStepMs)
           noteAct()
+          noteDrag(left || right)
           if (endRule === 'release' && released.size) { outcome = `released:${[...released].sort()[0]}`; break }
+          if (progress?.stuck(surface.mouse, now(), calls) && !player.awaitingStep) { outcome = 'no_progress'; break }
+          if (receiveError || ended() || now() >= stopAt) break
         }
+        const before = now()
         const jpeg = await onSurface(() => surface.captureJpeg())
+        const streamFrameMs = now() - before
+        if (receiveError || ended() || now() >= stopAt) break
         const mouse = surface.mouse
         const request = player.requestDue(frames)
-        transport.send(encodeVla({
+        const bytes = encodeVla({
           type: 'obs', session_id: sid, frame: jpeg,
-          // The pointer as the model sees it: a fraction of the captured rect, held at its edge when it is outside.
           state: [clamp((mouse.x - capture.x) / capture.w, 0, 1), clamp((mouse.y - capture.y) / capture.h, 0, 1), mouse.left ? 1 : 0, mouse.right ? 1 : 0, unreportedScroll],
           frame_id: frames, t: frames / config.control_hz, request,
-        }))
+        })
+        const sent = now()
+        transport.send(bytes)
+        timing.stream.push(streamFrameMs)
+        timing.sent(frames, sent, request, surface.lastFrame?.sourceSeq)
+        timing.trace?.push({
+          frameId: frames, sentMs: sent - t0, request, ...surface.lastFrame,
+          pointer: { ...point(), left: mouse.left, right: mouse.right }, pointerStepMs, streamFrameMs, deadlineMissed: false,
+        })
         if (request) player.requested(frames)
         unreportedScroll = 0
         frames += 1
-        inFlightAcks += 1
-        // Acknowledgements are pipelined: up to `maxInFlightAcks` frames may be unacknowledged, so the loop holds the
-        // model's frame clock instead of one capture plus one round trip per frame. A chunk that lands is taken in.
-        while (inFlightAcks >= maxInFlightAcks && !ended()) handle(await this.next(transport, recvMs))
-        if (ended()) break
-        // The chunk itself comes when inference is done, usually inside this frame's rest or the next one's. While an
-        // acknowledgement or a chunk is owed the rest is spent listening; with nothing owed nothing is read.
-        let rest = stepMs - (this.now() - stepStart)
-        while (rest > 0 && (inFlightAcks > 0 || player.awaitingStep)) {
-          let data: Uint8Array
-          // Nothing came in the time left. A connection that closed says so at the next frame.
-          try { data = await transport.recv(rest) } catch { rest = 0; break }
-          handle(decodeVla(data))
-          rest = stepMs - (this.now() - stepStart)
+        if (timing.inFlight >= maxInFlightAcks) {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, Math.max(0, stopAt - now()))
+            wake = () => { clearTimeout(timer); resolve() }
+          })
+          wake = undefined
         }
-        if (ended()) break
+        if (receiveError || ended()) break
+        // Skip expired wall-clock slots, never protocol rows. Yield even on an overrun so
+        // socket callbacks get a turn with a fast in-memory surface.
+        const finished = now()
+        if (finished > deadline) {
+          timing.misses++
+          if (timing.trace) timing.trace[frames - 1]!.deadlineMissed = true
+          deadline += Math.floor((finished - deadline) / stepMs) * stepMs
+        }
+        const rest = Math.min(stopAt, deadline) - finished
+        deadline += stepMs
         if (rest > 0) await this.sleep(rest)
+        else await new Promise<void>(resolve => setImmediate(resolve))
       }
       if (ended()) outcome = `status:${status}`
-    } finally {
-      // Never leave a button held on the surface, whatever ended the loop.
-      if (surface.mouse.left || surface.mouse.right) await surface.applyMouse(surface.mouse.x, surface.mouse.y, false, false, 0).catch(() => {})
-      noteAct()
     }
-    // Nothing is being read here, so the reply to this cannot be taken by a reader left over from the loop.
-    // Late `obs_ack`s and chunks are drained by the wait for `session_ended` below.
-    transport.send(encodeVla({ type: 'session_end', session_id: sid }))
-    while ((await this.next(transport, recvMs)).type !== 'session_ended') { /* drain */ }
+
+    try {
+      let playError: unknown
+      try { await playRows() } catch (error) { playError = error }
+      finishing = true
+      // A buffered press is still reversible. Committing it here would create new input on timeout.
+      if (surface.mouse.left || surface.mouse.right) {
+        try {
+          if (surface.cancelMouse) await surface.cancelMouse()
+          else await surface.applyMouse(surface.mouse.x, surface.mouse.y, false, false, 0)
+        } catch (error) {
+          // Preserve the original refusal (e.g. takeover) if the release also fails.
+          playError ??= new SurfaceFailure(error)
+        }
+      }
+      noteAct()
+      if (playError) throw playError
+      if (receiveError) throw receiveError
+      transport.send(encodeVla({ type: 'session_end', session_id: sid }))
+      await pump
+      if (receiveError) throw receiveError
+    } catch (error) {
+      if (partial) throw new InterruptedDrag(error, partial)
+      throw error
+    }
+    const ok = outcome.startsWith('released') || outcome === 'status:complete'
     const done: ActResult | undefined = act
     return {
-      ok: outcome.startsWith('released') || outcome === 'status:complete',
-      instruction, outcome, elapsedMs: this.now() - t0, queuedMs: link.queuedMs, frames, calls,
+      ok, telemetry: timing.summary(frames), ...(timing.trace ? { trace: timing.trace } : {}),
+      ...(outcome === 'no_progress' ? { reason: 'no_progress' as const } : {}),
+      ...(!ok && partial ? partial : {}), ...(surface.windowPoint ? { endWindow: point() } : {}),
+      instruction, outcome, elapsedMs: Math.round(now() - t0), queuedMs: link.queuedMs, frames, calls,
       ...(calls ? { inferenceMsAvg: Math.round(inferenceMs / calls * 10) / 10 } : {}),
       end: { x: Math.round(surface.mouse.x * 10) / 10, y: Math.round(surface.mouse.y * 10) / 10 },
       endpoint: e.url, ...(e.model ? { model: e.model } : {}),

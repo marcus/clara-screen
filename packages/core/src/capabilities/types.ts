@@ -188,6 +188,14 @@ export interface VlaSurface {
   readonly width: number
   readonly height: number
   readonly mouse: Readonly<MouseState>
+  /** Source capture behind the last JPEG. Absent for surfaces without source identity. */
+  readonly lastFrame?: { sourceSeq?: number; frameAgeMs?: number }
+  /** Map surface pixels (including any model crop offset) to window-local points. */
+  windowPoint?(x: number, y: number): Point
+  /** A buffered surface can discard a held gesture before any delivery. */
+  readonly bufferedMouse?: boolean
+  /** Release live input or discard a buffered gesture without committing it. */
+  cancelMouse?(): Promise<void>
   /**
    * What the surface's most recent input did, on a surface that can tell (a helper window reports the act's effect
    * and whether it took the foreground). A new object for every act, so a reader can tell a new act from an old one.

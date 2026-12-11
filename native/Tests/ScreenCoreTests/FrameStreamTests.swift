@@ -160,4 +160,38 @@ final class FrameStreamTests: XCTestCase {
     XCTAssertEqual(over.intersection(CGRect(x: 0, y: 0, width: 30, height: 30)), CGRect(x: 0, y: 20, width: 10, height: 10),
                    "the frame's bottom-right 10x10 lands in the crop's top-left")
   }
+
+  func testMagnifiedRegionPrecedesPixelCropAndUsesLocalCursor() throws {
+    let window = CGRect(x: -3100, y: 70, width: 3008, height: 1662)
+    let content = CGRect(x: -3120, y: 40, width: 3040, height: 1700)
+    guard case .crop(let rect) = Shot.windowFit(content: content, window: window, scale: 1) else {
+      return XCTFail("window should sit inside content")
+    }
+    let request = Request(["roi": ["x": 2667, "y": 415, "width": 320, "height": 160]])
+    let roi = try XCTUnwrap(StreamRegion(request, window: window.size))
+    XCTAssertEqual(roi.sourceRect(windowOriginInContent: rect.origin), CGRect(x: 2687, y: 445, width: 320, height: 160))
+    let size = roi.outputSize(edge: 1280)
+    XCTAssertEqual(size.width, 1280)
+    XCTAssertEqual(size.height, 640)
+    let pixels = CGSize(width: size.width, height: size.height)
+    XCTAssertEqual(roi.cursor(CGPoint(x: 2827, y: 495), pixels: pixels), CGPoint(x: 640, y: 320))
+    XCTAssertEqual(roi.cursor(CGPoint(x: 2827, y: 515), pixels: pixels), CGPoint(x: 640, y: 400))
+    XCTAssertNil(roi.cursor(CGPoint(x: 2666, y: 495), pixels: pixels))
+  }
+
+  func testRegionClipsToWindowAndRejectsEmptyOrMalformedRequests() throws {
+    let window = CGSize(width: 400, height: 300)
+    XCTAssertNil(try StreamRegion(Request([:]), window: window))
+    let clipped = try XCTUnwrap(StreamRegion(Request(["roi": ["x": -10, "y": 100.5, "width": 90, "height": 300]]), window: window))
+    XCTAssertEqual(clipped.local, CGRect(x: 0, y: 100.5, width: 80, height: 199.5))
+    XCTAssertEqual(clipped.outputSize(edge: 1280).height, 1280)
+    let bad: [Any] = [NSNull(), [:], ["x": true, "y": 0, "width": 10, "height": 10],
+                      ["x": 400, "y": 0, "width": 10, "height": 10], ["x": 20, "y": 0, "width": -10, "height": 10],
+                      ["x": 0, "y": 0, "width": 1, "height": Double.infinity]]
+    for roi in bad {
+      XCTAssertThrowsError(try StreamRegion(Request(["roi": roi]), window: window)) {
+        XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest)
+      }
+    }
+  }
 }
