@@ -126,6 +126,34 @@ public enum Shot {
   public static func scale(points: CGSize, output: (width: Int, height: Int)) -> Double {
     points.width > 0 ? Double(output.width) / Double(points.width) : 1
   }
+
+  /// Edge sizing when only a crop `rect` of a window is wanted: resolve `requested` against the crop's own shape,
+  /// then ask the window capture for enough resolution (capped at native `scale`) that the cropped pixels hit that size.
+  public static func windowEdgeForCrop(cropSize: CGSize, windowSize: CGSize, scale: CGFloat, requested: Int?) -> (edge: Int, clamped: Bool, windowEdge: Int) {
+    let r = resolveEdge(requested: requested, points: cropSize, scale: scale)
+    let out = outputSize(points: cropSize, scale: scale, edge: r.edge)
+    let needed = cropSize.width > 0 ? min(scale, CGFloat(out.width) / cropSize.width) : scale
+    let windowEdge = max(minEdge, Int((max(windowSize.width, windowSize.height) * needed).rounded()))
+    return (r.edge, r.clamped, windowEdge)
+  }
+
+  /// Maps a requested window-local crop `rect` onto an already-captured image covering global `captured` of global `window`.
+  /// Returns nil when the crop falls outside the window or captured region.
+  public static func cropPlan(rect: CGRect, window: CGRect, captured: CGRect, imageSize: (width: Int, height: Int)) -> (local: CGRect, global: CGRect, pixels: CGRect)? {
+    guard imageSize.width > 0, imageSize.height > 0, captured.width > 0, captured.height > 0 else { return nil }
+    let localReq = rect.intersection(CGRect(origin: .zero, size: window.size))
+    guard !localReq.isNull, localReq.width >= 1, localReq.height >= 1 else { return nil }
+    let globalReq = CGRect(x: window.minX + localReq.minX, y: window.minY + localReq.minY, width: localReq.width, height: localReq.height)
+    let global = globalReq.intersection(captured)
+    guard !global.isNull, global.width >= 1, global.height >= 1 else { return nil }
+    let local = CGRect(x: global.minX - window.minX, y: global.minY - window.minY, width: global.width, height: global.height)
+    let sx = CGFloat(imageSize.width) / captured.width, sy = CGFloat(imageSize.height) / captured.height
+    let px = CGRect(x: (global.minX - captured.minX) * sx, y: (global.minY - captured.minY) * sy,
+                    width: global.width * sx, height: global.height * sy)
+      .integral.intersection(CGRect(x: 0, y: 0, width: imageSize.width, height: imageSize.height))
+    guard !px.isNull, px.width >= 1, px.height >= 1 else { return nil }
+    return (local, global, px)
+  }
 }
 
 public enum WindowSpace {

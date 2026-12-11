@@ -161,6 +161,10 @@ export interface ActResult {
   effect?: ActEffect
   /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
   focusRestored?: boolean
+  /** System-chrome windows opened by this act (e.g. Control Center popping open from a Menubar click). */
+  chromeOpened?: number[]
+  /** System-chrome windows closed by this act. */
+  chromeClosed?: number[]
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
   acted?: { role?: string; label?: string }

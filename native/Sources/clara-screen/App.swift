@@ -118,9 +118,18 @@ final class Helper {
     let target = try r.require(r.object("target"), "target")
     // Sized against the target once its shape is known (Shot.resolveEdge): a thin strip may exceed the usual cap.
     let edge = r.int("edge")
+    let rect: CGRect?
+    if r.raw["rect"] != nil {
+      guard let parsed = parseRect(r.raw["rect"]), parsed.width > 0, parsed.height > 0 else {
+        throw ScreenError(.badRequest, "rect must be {x, y, width, height} with positive width and height")
+      }
+      rect = parsed
+    } else {
+      rect = nil
+    }
     let quality = min(1, max(0.3, r.double("quality") ?? 0.75))
     let t0 = Date()
-    let shot = try Capture.shot(target, edge: edge, displays: Displays.current(), systemChrome: try r.systemChrome())
+    let shot = try Capture.shot(target, edge: edge, rect: rect, displays: Displays.current(), systemChrome: try r.systemChrome())
     let out = r.string("out") ?? Capture.shotsDir + "/\(UUID().uuidString).jpg"
     // Only JPEGs under the home folder: never overwrite arbitrary files, and never write to an external volume,
     // which can raise a removable-volume prompt on Marcus's screen.
@@ -157,6 +166,7 @@ final class Helper {
     }
     if let d = shot.display { reply["display"] = Int(d) }
     if let fit = shot.fit { reply["fit"] = fit }
+    if let cropped = shot.rect { reply["rect"] = rectJSON(cropped) }
     // Whether the requested edge was cut down (or raised) to the one used, so a caller never mistakes a capped
     // shot for the size it asked for.
     reply["edge"] = shot.edge; reply["clamped"] = shot.clamped

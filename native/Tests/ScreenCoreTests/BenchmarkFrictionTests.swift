@@ -272,4 +272,23 @@ final class ShotEdgeTests: XCTestCase {
     XCTAssertLessThanOrEqual(wall.w * wall.h, Shot.smallArea + wall.w)
     XCTAssertEqual(Shot.resolveEdge(requested: 2000, points: .zero, scale: 2).edge, 2000)
   }
+
+  func testCropPlanAndWindowEdgeForCrop() {
+    // Right corner of a 3008x30 menu bar at 2x gets full Retina detail when cropped.
+    let e = Shot.windowEdgeForCrop(cropSize: CGSize(width: 608, height: 30), windowSize: menubar, scale: 2, requested: nil)
+    XCTAssertEqual(e.edge, 1280); XCTAssertFalse(e.clamped); XCTAssertEqual(e.windowEdge, 6016)
+    let win = CGRect(x: 0, y: 0, width: 3008, height: 30)
+    let plan = Shot.cropPlan(rect: CGRect(x: 2400, y: 0, width: 608, height: 30), window: win, captured: win, imageSize: (6016, 60))
+    XCTAssertEqual(plan?.local, CGRect(x: 2400, y: 0, width: 608, height: 30))
+    XCTAssertEqual(plan?.global, CGRect(x: 2400, y: 0, width: 608, height: 30))
+    XCTAssertEqual(plan?.pixels, CGRect(x: 4800, y: 0, width: 1216, height: 60))
+
+    // A crop partially past the window edge clamps to the window; one completely outside returns nil.
+    let offsetWin = CGRect(x: 100, y: 50, width: 800, height: 600)
+    let clipped = Shot.cropPlan(rect: CGRect(x: 700, y: 500, width: 300, height: 200), window: offsetWin, captured: offsetWin, imageSize: (1600, 1200))
+    XCTAssertEqual(clipped?.local, CGRect(x: 700, y: 500, width: 100, height: 100))
+    XCTAssertEqual(clipped?.global, CGRect(x: 800, y: 550, width: 100, height: 100))
+    XCTAssertEqual(clipped?.pixels, CGRect(x: 1400, y: 1000, width: 200, height: 200))
+    XCTAssertNil(Shot.cropPlan(rect: CGRect(x: 900, y: 0, width: 50, height: 50), window: offsetWin, captured: offsetWin, imageSize: (1600, 1200)))
+  }
 }

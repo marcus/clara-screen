@@ -168,6 +168,12 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   await assert.rejects(off.request(), refusal('unavailable'))
   assert.equal(off.state().connected, false)
   assert.equal(refusalFromHelper({ error: 'locked', detail: 'the screen is locked or asleep' }).code, 'locked')
+  const noWin = refusalFromHelper({ error: 'no_window', detail: 'no ax', window: 42, frame: { x: 10, y: 20, width: 300, height: 200 }, app: 'Audacity', title: 'Export', fallback: 'look', system_chrome: false })
+  assert.deepEqual([noWin.code, noWin.detail?.window, noWin.detail?.frame, noWin.detail?.app, noWin.detail?.title, noWin.detail?.fallback, noWin.detail?.systemChrome],
+    ['no_window', 42, { x: 10, y: 20, width: 300, height: 200 }, 'Audacity', 'Export', 'look', false])
+  const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })
+  assert.deepEqual([badKey.code, badKey.detail?.reason, badKey.detail?.index, badKey.detail?.count, badKey.detail?.sent, badKey.detail?.grammar],
+    ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
 })
 
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {
@@ -175,7 +181,7 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
     if (op === 'windows') return { windows: [{ window: 11, pid: 90, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 1, y: 2, width: 800, height: 600 }, display: 1, front: true, minimized: false, onscreen: true, held_by: 'agent-1' }, { window: 12, bundle: '', app: 'Helper', title: '', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: false }] }
     if (op === 'capture') return { path: '/tmp/x.jpg', size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 1, y: 2, width: 800, height: 600 }, window: 11, generation: 4, bytes: 9 }
     if (op === 'ax_tree') return { text: 'e1 AXButton "Save"\n', refs: 1, generation: 4, truncated: false, window: 11, unique_ref: 'e1' }
-    if (op === 'act') return { method_used: 'ax', generation: 5, took_focus: false, acted: { role: 'button', label: 'Save' }, blocked_by: { window: 3, title: 'Replace?', app: 'Mail' } }
+    if (op === 'act') return { method_used: 'ax', generation: 5, took_focus: false, effect: 'changed', chrome_opened: [61477], acted: { role: 'button', label: 'Save' }, blocked_by: { window: 3, title: 'Replace?', app: 'Mail' } }
     return {}
   })
   const client = new HelperClient(port)
@@ -193,7 +199,7 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
   assert.deepEqual(port.of('ax_tree')[0], { window: 11, role: 'button', exact_name: 'Save', max_bytes: 4096, hidden_bundles: ['com.1password.1password'] })
 
   const acted = await client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settleMs: 50 })
-  assert.deepEqual([acted.methodUsed, acted.generation, acted.tookFocus, acted.acted, acted.blockedBy], ['ax', 5, false, { role: 'button', label: 'Save' }, { window: 3, title: 'Replace?', app: 'Mail' }])
+  assert.deepEqual([acted.methodUsed, acted.generation, acted.tookFocus, acted.effect, acted.chromeOpened, acted.acted, acted.blockedBy], ['ax', 5, false, 'changed', [61477], { role: 'button', label: 'Save' }, { window: 3, title: 'Replace?', app: 'Mail' }])
   assert.deepEqual(port.of('act')[0], { act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settle_ms: 50, hidden_bundles: ['com.1password.1password'] })
 
   await client.leaseSet({ lease: 'L1', agent: { id: 'a1', name: 'Agent One', colour: '#f80' }, window: 11, expires: 99 })

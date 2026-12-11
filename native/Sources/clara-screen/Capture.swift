@@ -48,8 +48,10 @@ enum Capture {
     var image: CGImage; var frame: CGRect; var scale: Double; var display: UInt32?; var window: UInt32?
     /// How a window shot was fitted when its content was wider than the window: "crop" or "display_region".
     var fit: String?
-    /// The window's global frame when the shot covers only part of it (fit "display_region"), so pixels map back.
+    /// The window's global frame when the shot covers only part of it (fit "display_region" or a requested crop), so pixels map back.
     var windowFrame: CGRect?
+    /// The cropped part of the window in window points when `rect` was honoured.
+    var rect: CGRect?
     /// The longest side the shot was sized to, and whether the requested edge was cut down (or raised) to it.
     var edge = 0
     var clamped = false
@@ -57,14 +59,36 @@ enum Capture {
 
   /// Captures a target from a request: {window}, {display}, {desktop: true} or {region, display}.
   /// `edge` nil is the default size (Shot.resolveEdge); an explicit one is honoured up to its cap and says when it was not.
-  static func shot(_ target: JSON, edge requested: Int?, displays: DisplayMap, systemChrome: Bool = true) throws -> Shot {
-    var edge = ScreenCore.Shot.defaultEdge, clamped = false
+  /// `rect`, when set on a window capture, cuts out that region in window points from its top left.
+  static func shot(_ target: JSON, edge requested: Int?, rect: CGRect? = nil, displays: DisplayMap, systemChrome: Bool = true) throws -> Shot {
+    var edge = ScreenCore.Shot.defaultEdge, reportedEdge = ScreenCore.Shot.defaultEdge, clamped = false
     func resolve(_ points: CGSize, _ scale: CGFloat) {
+      if let rect, target["window"] != nil {
+        let local = rect.intersection(CGRect(origin: .zero, size: points))
+        if !local.isNull, local.width >= 1, local.height >= 1 {
+          let r = ScreenCore.Shot.windowEdgeForCrop(cropSize: local.size, windowSize: points, scale: scale, requested: requested)
+          reportedEdge = r.edge; clamped = r.clamped; edge = r.windowEdge
+          return
+        }
+      }
       let r = ScreenCore.Shot.resolveEdge(requested: requested, points: points, scale: scale)
-      edge = r.edge; clamped = r.clamped
+      reportedEdge = r.edge; edge = r.edge; clamped = r.clamped
     }
     var shot = try sized(target, displays: displays, systemChrome: systemChrome, resolve: resolve) { edge }
-    shot.edge = edge; shot.clamped = clamped
+    if let rect, let wid = shot.window {
+      let fullWindow = shot.windowFrame ?? shot.frame
+      guard let plan = ScreenCore.Shot.cropPlan(rect: rect, window: fullWindow, captured: shot.frame,
+                                                imageSize: (shot.image.width, shot.image.height)),
+            let cropped = shot.image.cropping(to: plan.pixels) else {
+        throw ScreenError(.badRequest, "crop rect is outside window \(wid)")
+      }
+      shot.image = cropped
+      shot.frame = plan.global
+      shot.windowFrame = fullWindow
+      shot.rect = plan.local
+      shot.scale = ScreenCore.Shot.scale(points: plan.global.size, output: (cropped.width, cropped.height))
+    }
+    shot.edge = reportedEdge; shot.clamped = clamped
     return shot
   }
 

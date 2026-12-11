@@ -74,6 +74,16 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.reason === 'string' ? { reason: message.reason } : {}),
       ...(typeof message.typed_chars === 'number' ? { typedChars: message.typed_chars } : {}),
       ...(blockedBy ? { blockedBy } : {}),
+      ...(typeof message.window === 'number' ? { window: message.window } : {}),
+      ...(message.frame && typeof message.frame === 'object' ? { frame: frameOf(message.frame) } : {}),
+      ...(typeof message.app === 'string' ? { app: message.app } : {}),
+      ...(typeof message.title === 'string' ? { title: message.title } : {}),
+      ...(typeof message.fallback === 'string' ? { fallback: message.fallback } : {}),
+      ...(typeof message.system_chrome === 'boolean' ? { systemChrome: message.system_chrome } : {}),
+      ...(typeof message.index === 'number' ? { index: message.index } : {}),
+      ...(typeof message.count === 'number' ? { count: message.count } : {}),
+      ...(typeof message.sent === 'number' ? { sent: message.sent } : {}),
+      ...(typeof message.grammar === 'string' ? { grammar: message.grammar } : {}),
     },
   })
 }
@@ -370,12 +380,17 @@ export class HelperClient {
     const { settleMs, ...rest } = request
     const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs)
     const blockedBy = blockedByOf(reply.blocked_by)
+    const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
+    const chromeOpened = nums(reply.chrome_opened)
+    const chromeClosed = nums(reply.chrome_closed)
     return {
       methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
       ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),
       ...(typeof reply.focus_restored === 'boolean' ? { focusRestored: reply.focus_restored } : {}),
+      ...(chromeOpened ? { chromeOpened } : {}),
+      ...(chromeClosed ? { chromeClosed } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
       raw: reply,
