@@ -45,7 +45,7 @@ if [ -z "$bundles" ] && [ "$test_app" = 0 ] && [ "$migrate" = 0 ]; then
     fi
   done
   if [ -d "$app" ]; then
-    existing_info=$(codesign -dv "$app" 2>&1 || true)
+    existing_info=$(codesign -dvv "$app" 2>&1 || true)
     existing_id=$(printf '%s\n' "$existing_info" | sed -n 's/^Identifier=//p' | head -n 1)
     existing_auth=$(printf '%s\n' "$existing_info" | sed -n 's/^Authority=//p' | head -n 1)
     if [ -n "$existing_id" ] && [ "$existing_id" != "$label" ]; then
@@ -114,7 +114,7 @@ stage="$HOME/Applications/.Clara Screen.app.staging"
 mkdir -p -m 700 "$support"
 bundle "$stage" clara-screen "$label" "Clara Screen" true
 if [ "$migrate" = 0 ] && [ -n "$existing_auth" ]; then
-  stage_auth=$(codesign -dv "$stage" 2>&1 | sed -n 's/^Authority=//p' | head -n 1 || true)
+  stage_auth=$(codesign -dvv "$stage" 2>&1 | sed -n 's/^Authority=//p' | head -n 1 || true)
   if [ "$stage_auth" != "$existing_auth" ]; then
     rm -rf "$stage"
     echo "install: $app is signed with \"$existing_auth\", not \"${stage_auth:-ad-hoc}\"; export CLARA_SCREEN_SIGN_ID=\"$existing_auth\" or pass --migrate" >&2

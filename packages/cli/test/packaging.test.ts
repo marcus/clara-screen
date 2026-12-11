@@ -145,9 +145,9 @@ test('native/install refuses to overwrite a mismatched bundle ID or LaunchAgent 
   assert.match(agentMismatch.stderr, /CLARA_SCREEN_BUNDLE_ID=org\.example\.other-screen/)
   assert.doesNotMatch(agentMismatch.stderr, /unexpected-swift-build/)
 
-  // 3. Existing Developer ID authority refuses ad-hoc signing without --migrate.
+  // 3. Existing Developer ID authority refuses ad-hoc signing without --migrate (requires -dvv for Authority=).
   unlinkSync(join(agents, 'org.example.other-screen.plist'))
-  writeFileSync(join(fakeBin, 'codesign'), '#!/bin/sh\nprintf "Identifier=com.opentangle.clara-screen\\nAuthority=Developer ID Application: Example Team (EX12345678)\\n" >&2\n', { mode: 0o755 })
+  writeFileSync(join(fakeBin, 'codesign'), '#!/bin/sh\nprintf "Identifier=com.opentangle.clara-screen\\n" >&2\n[ "$1" = "-dvv" ] && printf "Authority=Developer ID Application: Example Team (EX12345678)\\n" >&2\n', { mode: 0o755 })
   const authMismatch = spawnSync(installer, ['--no-restart'], { env: guardEnv, encoding: 'utf8' })
   assert.equal(authMismatch.status, 1)
   assert.match(authMismatch.stderr, /CLARA_SCREEN_SIGN_ID="Developer ID Application: Example Team \(EX12345678\)"/)
