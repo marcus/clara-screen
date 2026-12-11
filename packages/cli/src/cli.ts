@@ -19,11 +19,17 @@ Commands
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
+  quit --app "TextEdit" [--timeout-ms n]
+                                        ask an app to quit and wait for it to go. quit: false with timedOut means it
+                                        is still there, usually asking about unsaved changes: windows is what it shows
   look --window N [--out file.jpg] [--annotate] [--edge 1920] [--crop x,y,w,h] [--quality 0.8]
                                         --edge is the longest side in pixels; the reply's edge says when it was
                                         clamped. --crop is part of the window in window points; the reply's crop
                                         says whether it was applied. The shot id works in later commands too
-  ax --window N [--query text] [--role r] [--menubar] [--ref e12]
+  ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n]
+                                        --exact-name with --role finds the one element with exactly that name;
+                                        --skeleton lists only the containers; --fresh reads past the helper's cache;
+                                        --max-bytes is the budget for the text (512 to 65536)
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
@@ -36,7 +42,7 @@ Commands
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
-  batch --steps '[{"tool":"desktop_act","args":{...}}, ...]' [--continue-on-error]
+  batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         a step with "requireEffect": true stops the batch as no_effect when its act
                                         changed nothing (click a cell, then type); "changed" also stops on unknown
@@ -155,6 +161,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
     }
     case 'vla': return { name: 'desktop_vla', args: defined({ window, instruction: text(flags, 'instruction'), endRule: text(flags, 'end-rule'), timeoutMs: number(flags, 'timeout-ms'), foreground: flags.foreground, warmup: flags.warmup }) }
     case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, activate: flags.activate, timeoutMs: number(flags, 'timeout-ms') }) }
+    case 'quit': return { name: 'desktop_quit', args: defined({ app: text(flags, 'app') ?? sub, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'batch': {
       const given = text(flags, 'steps')
       if (!given) throw new UsageError('batch needs --steps, a JSON list of {tool, args} or @file.json')

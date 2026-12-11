@@ -306,6 +306,67 @@ test('open starts an app in the background, waits for its window, and only comes
   headless.session.close()
 })
 
+test('quit asks an app to stop from the command line and over MCP, and the help says how', async () => {
+  assert.deepEqual(toolCall(['quit'], { app: 'TextEdit' }), { name: 'desktop_quit', args: { app: 'TextEdit' } })
+  assert.deepEqual(toolCall(['quit', 'TextEdit'], { 'timeout-ms': '800' }), { name: 'desktop_quit', args: { app: 'TextEdit', timeoutMs: 800 } })
+  assert.deepEqual(toolCall(['quit', 'Preview'], { app: 'TextEdit' }).args, { app: 'TextEdit' }, 'the flag wins over the positional')
+  const tool = TOOLS.find(t => t.name === 'desktop_quit')!
+  assert.deepEqual((tool.inputSchema as { required: string[] }).required, ['app'])
+
+  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
+  const IDS: Record<string, string> = { textedit: 'com.apple.TextEdit', notes: 'com.apple.Notes', '1password': 'com.1password.1password' }
+  const doc = { window: 51, bundle: 'com.apple.TextEdit', app: 'TextEdit', title: 'Untitled', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }
+  const sheet = { window: 52, bundle: 'com.apple.appkit.xpc.openAndSavePanelService', app: 'TextEdit', title: 'Save', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true }
+  const helper = new MemoryHelper()
+  helper.extraWindows = [doc]
+  const app = { running: true, quits: [] as string[], saves: false }
+  const launcher = {
+    bundleOf: async (name: string) => IDS[name.toLowerCase()],
+    launch: async () => {},
+    isRunning: async () => app.running,
+    quit: async (bundle: string) => { app.quits.push(bundle); setTimeout(() => { if (app.saves) helper.extraWindows = [doc, sheet]; else { app.running = false; helper.extraWindows = [] } }, 40) },
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', launcher })
+  const done = await callTool(rt, 'desktop_quit', { app: 'TextEdit' }) as { app: string; bundle: string; quit: boolean; running?: boolean; windows: unknown[]; timedOut?: boolean; waitedMs: number }
+  assert.deepEqual([done.app, done.bundle, done.quit, done.running, done.windows, done.timedOut], ['TextEdit', 'com.apple.TextEdit', true, false, [], undefined])
+  assert.deepEqual([app.quits, toolFailed('desktop_quit', done)], [['com.apple.TextEdit'], false])
+  // Already stopped: nothing more is asked of it.
+  const again = await callTool(rt, 'desktop_quit', { app: 'TextEdit' }) as { quit: boolean; running?: boolean }
+  assert.deepEqual([again.quit, again.running, app.quits.length], [true, false, 1])
+  // Unsaved changes: it is still there with its sheet, which the next tool can act on.
+  Object.assign(app, { running: true, saves: true })
+  helper.extraWindows = [doc]
+  const held = await callTool(rt, 'desktop_quit', { app: 'TextEdit', timeoutMs: 300 }) as { quit: boolean; running?: boolean; timedOut?: boolean; windows: { window: number }[] }
+  assert.deepEqual([held.quit, held.running, held.timedOut, held.windows.map(w => w.window)], [false, true, true, [51, 52]])
+  // Policy and bad arguments, as for open.
+  await assert.rejects(callTool(rt, 'desktop_quit', { app: 'Notes' }), refusedAs('look_only'))
+  await assert.rejects(callTool(rt, 'desktop_quit', { app: '1Password' }), refusedAs('hidden_app'))
+  await assert.rejects(callTool(rt, 'desktop_quit', { app: 'Nope' }), (e: unknown) => refusedAs('unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'no_such_app')
+  for (const bad of [{}, { app: '' }, { app: '   ' }, { app: '-e quit' }]) await assert.rejects(callTool(rt, 'desktop_quit', bad), refusedAs('bad_request'), JSON.stringify(bad))
+  assert.equal(app.quits.length, 2)
+  rt.session.close()
+  // Over MCP it is one more tool in the same table.
+  const server = new McpServer(await createRuntime({ helper, policyPath: POLICY, caller: 'tester', launcher }))
+  const listed = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } }
+  assert.ok(listed.result.tools.some(t => t.name === 'desktop_quit'))
+
+  // The command line: a missing app is refused as JSON, and the help names the command and the flags that were undocumented.
+  const offline = await run('quit', '--compact', ...OFF)
+  assert.equal(offline.code, 1)
+  assert.equal(JSON.parse(offline.out).error.code, 'bad_request')
+  const help = (await run('help')).out
+  for (const words of ['quit --app "TextEdit" [--timeout-ms n]', '--exact-name', '--skeleton', '--fresh', '--max-bytes']) assert.ok(help.includes(words), words)
+  // The batch example is a real batch: it parses, and each act step names its act.
+  const example = /batch --steps '(\[.*\])' \[--continue-on-error\]/.exec(help)
+  assert.ok(example, 'the help shows a batch')
+  const parsed = toolCall(['batch'], { steps: example[1]! })
+  const steps = parsed.args.steps as { tool: string; args: Record<string, unknown>; requireEffect?: boolean }[]
+  assert.deepEqual(steps.map(s => [s.tool, s.args.act, s.args.window]), [['desktop_act', 'click', 123], ['desktop_act', 'type', 123]])
+  assert.equal(steps[0]!.requireEffect, true)
+  const ran = await callTool((await runtime()).rt, 'desktop_batch', { steps: steps.map(s => ({ ...s, args: { ...s.args, window: 11 } })) }) as { ok: boolean; completed: number }
+  assert.deepEqual([ran.ok, ran.completed], [true, 2], 'and its steps are ones the tools accept')
+})
+
 /** A helper whose windows, captures and act replies a test sets. */
 class ScriptedHelper extends MemoryHelper {
   capture: Record<string, unknown> = {}

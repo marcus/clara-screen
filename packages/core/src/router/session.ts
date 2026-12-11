@@ -4,7 +4,7 @@
  * first. Input holds a per-window lease, so two callers on two windows never wait for each other, and two callers
  * on one window take turns; only the real pointer (the foreground lease) is shared by everyone.
  *
- * Porcelain is `intent()`. Plumbing is `windows`, `look`, `ax`, `act`, `vla`, `cdp` and `health`.
+ * Porcelain is `intent()`, `open()` and `quit()`. Plumbing is `windows`, `look`, `ax`, `act`, `vla`, `cdp` and `health`.
  */
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
-import { HelperVlaSurface } from '../capabilities/helper-port.ts'
+import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry, HealthReport } from '../capabilities/registry.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -65,7 +65,7 @@ export interface SessionOptions {
   openSettleMs?: number
   /** Where page screenshots go. Helper shots go where the helper puts them. */
   shotDir?: string
-  /** How `open` finds and starts apps. Default: Launch Services on this Mac (`osascript` for the id, `/usr/bin/open`). */
+  /** How `open` and `quit` find, start and stop apps. Default: Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
   launcher?: AppLauncher
   now?(): number
 }
@@ -115,11 +115,30 @@ export interface OpenResult {
   /** True when the first window listed (a splash screen) was gone or joined by another after the settle wait; `windows` is what was there after it. */
   settled?: boolean
 }
+export interface QuitRequest {
+  /** The app's name as Launch Services knows it (`TextEdit`), or a path to its bundle. */
+  app: string
+  /** How long to wait for it to stop and its windows to go. */
+  timeoutMs?: number
+}
+export interface QuitResult {
+  app: string; bundle: string
+  /** Whether the app is gone. False when it is still there at the deadline, usually behind a sheet asking about unsaved changes. */
+  quit: boolean
+  /** Whether its process is still running. Missing when the launcher cannot say, and `quit` goes by its windows alone. */
+  running?: boolean
+  /** The windows it still shows, a save sheet among them: what to act on when `quit` is false. */
+  windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
+}
 export interface AppLauncher {
   /** The bundle id of an app, by name or by the path of its bundle, without starting it. Undefined: no such app. */
   bundleOf(app: string): Promise<string | undefined>
   /** Starts it, or brings it forward when it runs already and `activate` is set. */
   launch(app: string, options: { activate: boolean }): Promise<void>
+  /** Asks the app with this bundle id to quit, without waiting for it: it may stop to ask about unsaved changes. */
+  quit?(bundle: string): Promise<void>
+  /** Whether the app with this bundle id is running. Asking does not start it. */
+  isRunning?(bundle: string): Promise<boolean>
 }
 export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
 
@@ -130,6 +149,11 @@ export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport;
  */
 export const SENSITIVE_BUNDLES: readonly string[] = ['com.apple.SecurityAgent', 'com.apple.LocalAuthentication.UIAgent']
 const OPEN_SETTLE_MS = 350
+const OPEN_TIMEOUT_MS = 8_000
+const QUIT_TIMEOUT_MS = 3_000
+const APP_POLL_MS = 150
+/** AppKit's out-of-process Open and Save panels: windows of this service, shown under the name of the app that asked. */
+const PANEL_SERVICE_BUNDLE = 'com.apple.appkit.xpc.openandsavepanelservice'
 const HELPER_LEASE_MS = 60_000
 const WINDOW_CACHE_MS = 1_500
 
@@ -153,7 +177,21 @@ export const macLauncher: AppLauncher = {
     const r = await run('/usr/bin/open', [...(options.activate ? [] : ['-g']), '-a', app])
     if (!r.ok) throw new ScreenRefusal('unavailable', `could not open ${app}: ${r.stderr}`, { detail: { reason: 'launch_failed' } })
   },
+  async quit(bundle) {
+    // Not waiting for the app's answer: one that stops to ask about unsaved changes would hold this until it timed out.
+    const r = await run('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'ignoring application responses', '-e', 'tell application id (item 1 of argv) to quit', '-e', 'end ignoring', '-e', 'end run', bundle])
+    if (!r.ok) throw new ScreenRefusal('unavailable', `could not quit ${bundle}: ${r.stderr}`, { detail: { reason: 'quit_failed' } })
+  },
+  async isRunning(bundle) {
+    const r = await run('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'return application id (item 1 of argv) is running', '-e', 'end run', bundle])
+    return r.stdout.trim() === 'true'
+  },
 }
+const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
+/** `Numbers` from `Numbers`, `Numbers.app` or `/Applications/Numbers.app`: the name an app's windows are listed under. */
+const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\//, '').replace(/\.app$/i, '')
+/** An op the helper on the other end does not have: an older helper, which is asked the way it does understand. */
+const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
 
 export class DesktopSession {
@@ -273,9 +311,41 @@ export class DesktopSession {
     if (!Number.isInteger(window)) throw new ScreenRefusal('bad_request', 'window must be a window number')
     const cached = this.windowCache.get(window)
     if (cached && this.now() - cached.at < WINDOW_CACHE_MS) return cached.info
+    const one = await this.helperWindow(window)
+    if (one) return one
     const info = (await this.listWindows()).find(w => w.window === window)
     if (!info) throw new ScreenRefusal('no_window', `there is no window ${window}`)
     return info
+  }
+
+  /**
+   * One window from the helper, without listing them all: a command that names its window starts with nothing
+   * cached, and the whole list costs seconds. Undefined when this is not the helper's to answer (a page's window,
+   * no helper) or the helper does not have the op, and the list is read instead. A refusal that is about the window
+   * or the desktop (`no_window`, `hidden_app`, `locked`) is the answer, and is thrown as it is.
+   */
+  private async helperWindow(window: number): Promise<WindowInfo | undefined> {
+    const helper = this.registry.helper
+    if (!helper || window < 0) return undefined
+    let reply
+    try { reply = await helper.request('window_info', { window }) } catch (error) { if (isUnknownOp(error)) return undefined; throw error }
+    if (!isObject(reply.window)) return undefined
+    const info = windowFromHelper(reply.window)
+    this.windowCache.set(info.window, { info, at: this.now() })
+    return info
+  }
+
+  /**
+   * The windows an app shows: its own that are not minimized, and the Open and Save panels macOS runs for it in
+   * another process, which are listed under the panel service's bundle id and the app's name.
+   */
+  private async appWindows(bundle: string, app: string): Promise<WindowInfo[]> {
+    const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase()
+    return (await this.listWindows()).filter(w => {
+      if (w.minimized) return false
+      const owner = w.bundle?.toLowerCase()
+      return owner === key || (owner === PANEL_SERVICE_BUNDLE && w.app?.toLowerCase() === name)
+    })
   }
 
   /** Whether macOS's own windows are listed and driven: the helper's setting when there is one, else the option or the policy. */
@@ -310,22 +380,20 @@ export class DesktopSession {
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
     await this.authorize(caller, actionClass, { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
     const started = this.now()
-    const key = bundle.toLowerCase()
-    const matching = async (): Promise<WindowInfo[]> => (await this.listWindows()).filter(w => !w.minimized && w.bundle?.toLowerCase() === key)
-    const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
+    const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app)
     // Only an app with no window yet can be showing a splash screen next.
     const fresh = !(await matching()).length
     try { await launcher.launch(app, { activate }) } catch (error) {
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
       throw error
     }
-    const deadline = Date.now() + Math.max(0, request.timeoutMs ?? 5_000)
+    const deadline = Date.now() + Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS)
     const settleMs = fresh ? Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS) : 0
     let windows = await matching()
     let first: number[] | undefined
     for (;;) {
       while (!windows.length && Date.now() < deadline) {
-        await sleep(Math.min(200, Math.max(1, deadline - Date.now())))
+        await sleep(Math.min(APP_POLL_MS, Math.max(1, deadline - Date.now())))
         windows = await matching()
       }
       if (!windows.length || !settleMs || first) break
@@ -341,6 +409,55 @@ export class DesktopSession {
     return {
       app, bundle, activated: activate, ...(front !== undefined ? { front } : {}), windows, waitedMs: this.now() - started,
       ...(windows.length ? {} : { timedOut: true }), ...(changed ? { settled: true } : {}),
+    }
+  }
+
+  /**
+   * Asks an app to quit and waits for it to stop and its windows to go. A background act on that app, decided by
+   * policy exactly as `open` is: a hidden or look-only app is refused, and one marked `prompt` is asked about.
+   *
+   * The app is asked, never killed. One that stops to ask about unsaved changes is still there at the deadline:
+   * `quit` is false, `timedOut` is set, and `windows` holds what it shows (the sheet, or the Save panel macOS runs
+   * for it) so the caller can answer it. An app that was not running is `quit: true` at once.
+   */
+  async quit(caller: Caller, request: QuitRequest): Promise<QuitResult> {
+    const app = typeof request.app === 'string' ? request.app.trim() : ''
+    if (!app || app.startsWith('-')) throw new ScreenRefusal('bad_request', 'quit needs an app name such as "TextEdit"')
+    if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be quit on the ${this.registry.surface} surface from here`)
+    const launcher = this.options.launcher ?? macLauncher
+    await this.authorize(caller, 'observe.metadata')
+    const bundle = await launcher.bundleOf(app)
+    if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
+    const actionClass: ActionClass = 'act.background'
+    await this.authorize(caller, actionClass, { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `quit ${app}`)
+    const started = this.now()
+    // Without a launcher that can say whether the process runs, the app is there for as long as it shows a window.
+    const read = async (): Promise<{ running?: boolean; windows: WindowInfo[] }> => {
+      const running = await launcher.isRunning?.(bundle)
+      return { ...(running !== undefined ? { running } : {}), windows: await this.appWindows(bundle, app) }
+    }
+    const there = (state: { running?: boolean; windows: WindowInfo[] }): boolean => state.running === true || state.windows.length > 0
+    const before = launcher.isRunning ? { running: await launcher.isRunning(bundle), windows: [] } : await read()
+    if (!there(before)) {
+      this.record('screen.quit', caller, { actionClass, bundle, effect: 'ok', detail: { app, running: false, already: true } })
+      return { app, bundle, quit: true, running: false, windows: [], waitedMs: this.now() - started }
+    }
+    if (!launcher.quit) throw new ScreenRefusal('unavailable', 'this launcher cannot quit apps', { detail: { reason: 'no_quit' } })
+    try { await launcher.quit(bundle) } catch (error) {
+      this.record('screen.quit', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app } })
+      throw error
+    }
+    const deadline = Date.now() + Math.max(0, request.timeoutMs ?? QUIT_TIMEOUT_MS)
+    let state = await read()
+    while (there(state) && Date.now() < deadline) {
+      await sleep(Math.min(APP_POLL_MS, Math.max(1, deadline - Date.now())))
+      state = await read()
+    }
+    const still = there(state)
+    this.record('screen.quit', caller, { actionClass, bundle, effect: still ? 'failed' : 'ok', ...(still ? { reason: 'the app was still there at the deadline' } : {}), detail: { app, ...(state.running !== undefined ? { running: state.running } : {}), windows: state.windows.map(w => w.window) } })
+    return {
+      app, bundle, quit: !still, ...(state.running !== undefined ? { running: state.running } : {}), windows: state.windows, waitedMs: this.now() - started,
+      ...(still ? { timedOut: true } : {}),
     }
   }
 

@@ -1230,3 +1230,187 @@ test('system chrome is listed and driven unless the policy or the host switches 
   // It is a preference, not a permission: no profile changes it.
   for (const defaultProfile of ['readonly', 'supervised', 'concurrent', 'unattended']) assert.equal(sessionFor({ config: { defaultProfile } }).session.systemChrome, true, defaultProfile)
 })
+
+test('a window named in a call is asked for by itself, cached, and listed only when the helper cannot say', async () => {
+  // A helper with the op: one window_info, no list, and the answer serves the calls that follow.
+  const fast = sessionFor({ config: { bundles: { 'com.apple.Notes': 'look' } } })
+  const known = fast.desktop.request.bind(fast.desktop)
+  let refuse: ScreenRefusal | undefined
+  fast.desktop.request = async (op, fields = {}) => {
+    if (op !== 'window_info') return known(op, fields)
+    fast.desktop.calls.push({ op, fields })
+    if (refuse) throw refuse
+    const found = fast.desktop.windows.find(w => w.window === fields.window)
+    if (!found) throw new ScreenRefusal('no_window', `there is no window ${fields.window}`)
+    return { window: found }
+  }
+  const tree = await fast.session.ax(alice, { window: MAIL })
+  assert.equal(tree.window, MAIL)
+  assert.deepEqual([fast.desktop.of('window_info').map(f => f.window), fast.desktop.of('windows').length], [[MAIL], 0])
+  await fast.session.look(alice, { window: MAIL })
+  await fast.session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' } })
+  assert.deepEqual([fast.desktop.of('window_info').length, fast.desktop.of('windows').length], [1, 0], 'the cached answer served the next calls')
+  // What it learned is what policy goes by: a look-only app is still look-only.
+  await assert.rejects(fast.session.act(alice, { window: NOTES, act: 'press', target: { ref: 'e3' } }), refusal('look_only'))
+  // The window changing drops it, and it is asked for again.
+  fast.desktop.emit({ event: 'window_changed', window: MAIL })
+  await fast.session.ax(alice, { window: MAIL })
+  assert.equal(fast.desktop.of('window_info').filter(f => f.window === MAIL).length, 2)
+  // A real refusal is the answer: thrown as it is, with no list read after it.
+  await assert.rejects(fast.session.ax(alice, { window: 999 }), refusal('no_window'))
+  for (const code of ['hidden_app', 'locked', 'no_grant', 'unavailable'] as const) {
+    refuse = new ScreenRefusal(code, `refused as ${code}`)
+    await assert.rejects(fast.session.ax(alice, { window: SETTINGS }), refusal(code))
+  }
+  // A bad request that is not about the op is a refusal too.
+  refuse = new ScreenRefusal('bad_request', 'window must be a number')
+  await assert.rejects(fast.session.ax(alice, { window: SETTINGS }), refusal('bad_request'))
+  assert.equal(fast.desktop.of('windows').length, 0, 'no refusal cost a second round trip')
+  // A hidden app's window never reaches a tree read, whichever way its window was found.
+  refuse = undefined
+  await assert.rejects(fast.session.ax(alice, { window: VAULT }), refusal('hidden_app'))
+  assert.equal(fast.desktop.of('ax_tree').some(f => f.window === VAULT), false)
+
+  // An older helper refuses the op by name: the list is read instead, and caches every window as before.
+  const old = sessionFor()
+  const before = old.desktop.request.bind(old.desktop)
+  old.desktop.request = async (op, fields = {}) => {
+    if (op !== 'window_info') return before(op, fields)
+    old.desktop.calls.push({ op, fields })
+    throw new ScreenRefusal('bad_request', 'unknown op "window_info"')
+  }
+  assert.equal((await old.session.ax(alice, { window: MAIL })).window, MAIL)
+  assert.deepEqual([old.desktop.of('window_info').length, old.desktop.of('windows').length], [1, 1])
+  await old.session.ax(alice, { window: SETTINGS })
+  assert.deepEqual([old.desktop.of('window_info').length, old.desktop.of('windows').length], [1, 1], 'the list cached the other windows too')
+  await assert.rejects(old.session.ax(alice, { window: 999 }), refusal('no_window'))
+
+  // A helper that answers the op with nothing (a test fake) is treated the same way.
+  const blank = sessionFor()
+  assert.equal((await blank.session.ax(alice, { window: MAIL })).window, MAIL)
+  assert.deepEqual([blank.desktop.of('window_info').length, blank.desktop.of('windows').length], [1, 1])
+
+  // A page's window is not the helper's to answer for.
+  const { cdp } = fakePage()
+  const paged = sessionFor()
+  const pageWindow = paged.registry.attachCdp(cdp)
+  await paged.session.ax(alice, { window: pageWindow })
+  assert.equal(paged.desktop.of('window_info').length, 0)
+  await assert.rejects(paged.session.ax(alice, { window: 1.5 }), refusal('bad_request'))
+})
+
+const PANEL = 'com.apple.appkit.xpc.openAndSavePanelService'
+
+test('open counts the Open panel macOS runs for a document app as that app\'s window', async () => {
+  const frame = { x: 0, y: 0, width: 600, height: 400 }
+  const ids: Record<string, string> = { TextEdit: 'com.apple.TextEdit', Numbers: 'com.apple.iWork.Numbers', '/Applications/Numbers.app': 'com.apple.iWork.Numbers', '/System/Applications/TextEdit.app/': 'com.apple.TextEdit' }
+  const scripted = (shown: Record<string, unknown>[]) => {
+    const made = sessionFor({ openSettleMs: 0, launcher: { bundleOf: async app => ids[app], launch: async () => { setTimeout(() => made.desktop.windows.push(...shown), 30) } } })
+    return made
+  }
+  // A cold TextEdit shows no window of its own, only the panel, under the panel service's bundle id.
+  const textedit = await scripted([{ window: 80, pid: 9, bundle: PANEL, app: 'TextEdit', title: 'Open', frame, onscreen: true }]).session.open(alice, { app: 'TextEdit' })
+  assert.deepEqual([textedit.bundle, textedit.timedOut, textedit.windows.map(w => [w.window, w.bundle, w.app])], ['com.apple.TextEdit', undefined, [[80, PANEL, 'TextEdit']]])
+  // By path, in any letter case, and beside the app's own window.
+  const numbers = await scripted([{ window: 81, pid: 9, bundle: PANEL.toLowerCase(), app: 'numbers', title: 'Open', frame, onscreen: true }, { window: 82, pid: 8, bundle: 'com.apple.iWork.Numbers', app: 'Numbers', title: 'Untitled', frame, onscreen: true }]).session.open(alice, { app: '/Applications/Numbers.app' })
+  assert.deepEqual(numbers.windows.map(w => w.window), [81, 82])
+  const slashed = await scripted([{ window: 83, pid: 9, bundle: PANEL, app: 'TextEdit', title: 'Open', frame, onscreen: true }]).session.open(alice, { app: '/System/Applications/TextEdit.app/' })
+  assert.deepEqual(slashed.windows.map(w => w.window), [83])
+  // Another app's panel, a minimized one, and a panel with no app named are not it.
+  const others = await scripted([
+    { window: 84, pid: 9, bundle: PANEL, app: 'Numbers', title: 'Open', frame, onscreen: true },
+    { window: 85, pid: 9, bundle: PANEL, app: 'TextEdit', title: 'Open', frame, minimized: true },
+    { window: 86, pid: 9, bundle: PANEL, title: 'Open', frame, onscreen: true },
+    { window: 87, pid: 7, bundle: 'com.example.other', app: 'TextEdit', title: 'Impostor', frame, onscreen: true },
+  ]).session.open(alice, { app: 'TextEdit', timeoutMs: 200 })
+  assert.deepEqual([others.windows, others.timedOut], [[], true])
+})
+
+test('quit asks an app to stop, waits for it to go, and says what is left when it does not', async () => {
+  const frame = { x: 0, y: 0, width: 600, height: 400 }
+  const ids: Record<string, string> = { TextEdit: 'com.apple.TextEdit', Notes: 'com.apple.Notes', '1Password': 'com.1password.1password', Mail: 'com.apple.Mail' }
+  const doc = { window: 90, pid: 9, bundle: 'com.apple.TextEdit', app: 'TextEdit', title: 'Untitled', frame, onscreen: true }
+  const sheet = { window: 91, pid: 10, bundle: PANEL, app: 'TextEdit', title: 'Save', frame, onscreen: true }
+  /** An app that is running with `shown`, and does `onQuit` a moment after it is asked. */
+  const scripted = (shown: Record<string, unknown>[], onQuit: (app: { running: boolean; desktop: Desktop }) => void, options: Partial<SessionOptions> & { config?: PolicyConfig; probe?: boolean } = {}) => {
+    const { probe = true, ...rest } = options
+    const app = { running: true, quits: [] as string[], asked: 0, desktop: undefined as unknown as Desktop }
+    const made = sessionFor({
+      ...rest,
+      launcher: {
+        bundleOf: async name => ids[name], launch: async () => {},
+        quit: async bundle => { app.quits.push(bundle); setTimeout(() => onQuit(app), 40) },
+        ...(probe ? { isRunning: async () => { app.asked += 1; return app.running } } : {}),
+      },
+    })
+    app.desktop = made.desktop
+    made.desktop.windows.push(...shown)
+    return { ...made, app }
+  }
+  const gone = (app: { running: boolean; desktop: Desktop }): void => { app.running = false; app.desktop.windows = app.desktop.windows.filter(w => w.window !== 90 && w.window !== 91) }
+
+  // It goes: asked by bundle id, polled until the process and its windows are gone.
+  const clean = scripted([doc], gone)
+  const done = await clean.session.quit(alice, { app: ' TextEdit ' })
+  assert.deepEqual([done.app, done.bundle, done.quit, done.running, done.windows, done.timedOut], ['TextEdit', 'com.apple.TextEdit', true, false, [], undefined])
+  assert.deepEqual(clean.app.quits, ['com.apple.TextEdit'])
+  assert.ok(done.waitedMs >= 0 && clean.app.asked >= 2)
+  const entry = clean.audit.find(e => e.event === 'screen.quit')!
+  assert.deepEqual([entry.actionClass, entry.bundle, entry.effect], ['act.background', 'com.apple.TextEdit', 'ok'])
+
+  // The process ending is not enough while a window of it is still listed.
+  const lingering = scripted([doc], app => { app.running = false; setTimeout(() => gone(app), 200) })
+  const late = await lingering.session.quit(alice, { app: 'TextEdit' })
+  assert.deepEqual([late.quit, late.windows], [true, []])
+  assert.ok(lingering.desktop.of('windows').length >= 2)
+
+  // It was not running: nothing is asked of it, and no window list is read to find that out.
+  const stopped = scripted([], gone)
+  stopped.app.running = false
+  const already = await stopped.session.quit(alice, { app: 'TextEdit' })
+  assert.deepEqual([already.quit, already.running, already.windows, already.timedOut, stopped.app.quits, stopped.desktop.of('windows').length], [true, false, [], undefined, [], 0])
+  assert.equal(stopped.audit.find(e => e.event === 'screen.quit')!.effect, 'ok')
+
+  // It stops to ask about unsaved changes: still there at the deadline, with the sheet to answer.
+  const unsaved = scripted([doc], app => { app.desktop.windows.push(sheet) })
+  const held = await unsaved.session.quit(alice, { app: 'TextEdit', timeoutMs: 400 })
+  assert.deepEqual([held.quit, held.running, held.timedOut, held.windows.map(w => [w.window, w.bundle])], [false, true, true, [[90, 'com.apple.TextEdit'], [91, PANEL]]])
+  assert.ok(held.waitedMs >= 0)
+  const failed = unsaved.audit.find(e => e.event === 'screen.quit')!
+  assert.deepEqual([failed.effect, failed.detail?.windows], ['failed', [90, 91]])
+  // A deadline of nothing still asks, and reports what it sees.
+  const instant = await scripted([doc], () => {}).session.quit(alice, { app: 'TextEdit', timeoutMs: 0 })
+  assert.deepEqual([instant.quit, instant.timedOut], [false, true])
+
+  // A launcher that cannot say whether the process runs goes by the windows alone.
+  const blind = scripted([doc], gone, { probe: false })
+  const byWindows = await blind.session.quit(alice, { app: 'TextEdit' })
+  assert.deepEqual([byWindows.quit, 'running' in byWindows, byWindows.windows], [true, false, []])
+  const blindHeld = await scripted([doc], () => {}, { probe: false }).session.quit(alice, { app: 'TextEdit', timeoutMs: 200 })
+  assert.deepEqual([blindHeld.quit, 'running' in blindHeld, blindHeld.timedOut, blindHeld.windows.map(w => w.window)], [false, false, true, [90]])
+  const blindGone = scripted([], gone, { probe: false })
+  assert.deepEqual([(await blindGone.session.quit(alice, { app: 'TextEdit' })).quit, blindGone.app.quits], [true, []])
+
+  // Policy decides as it does for open: hidden and look-only apps are refused before anything is asked of them.
+  const guarded = scripted([], gone, { config: { bundles: { 'com.apple.Notes': 'look' } } })
+  await assert.rejects(guarded.session.quit(alice, { app: '1Password' }), refusal('hidden_app'))
+  await assert.rejects(guarded.session.quit(alice, { app: 'Notes' }), refusal('look_only'))
+  const asked: ApprovalRequest[] = []
+  const prompting = scripted([], gone, { config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async r => { asked.push(r); return { approved: false } } } })
+  await assert.rejects(prompting.session.quit(alice, { app: 'Mail' }))
+  assert.match(asked[0]?.targetDescription ?? '', /quit Mail/)
+  const readonly = scripted([doc], gone, { config: { defaultProfile: 'readonly' } })
+  await assert.rejects(readonly.session.quit(alice, { app: 'TextEdit' }), refusal('policy_denied'))
+  assert.deepEqual([guarded.app.quits, guarded.app.asked, prompting.app.quits, readonly.app.quits], [[], 0, [], []])
+
+  // Bad names never reach a command line; an unknown app and a launcher that cannot quit are unavailable.
+  for (const bad of ['', '   ', '-e quit']) await assert.rejects(guarded.session.quit(alice, { app: bad }), refusal('bad_request'))
+  await assert.rejects(guarded.session.quit(alice, { app: 'Ghost' }), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'no_such_app')
+  const mute = sessionFor({ launcher: { bundleOf: async name => ids[name], launch: async () => {} } })
+  mute.desktop.windows.push(doc)
+  await assert.rejects(mute.session.quit(alice, { app: 'TextEdit' }), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'no_quit')
+  // A launcher that fails says so, and the failure is on the audit trail.
+  const broken = sessionFor({ launcher: { bundleOf: async name => ids[name], launch: async () => {}, isRunning: async () => true, quit: async () => { throw new ScreenRefusal('unavailable', 'could not quit: not permitted') } } })
+  await assert.rejects(broken.session.quit(alice, { app: 'TextEdit' }), /not permitted/)
+  assert.equal(broken.audit.find(e => e.event === 'screen.quit')!.effect, 'refused')
+})
