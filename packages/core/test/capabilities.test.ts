@@ -96,7 +96,7 @@ test('the socket port says hello, answers out of order by id, and turns refusals
   const seen: any[] = []
   const helper = await socketHelper(async message => {
     seen.push(message)
-    if (message.op === 'hello') return { ok: true, helper_version: '1.0.0', protocol: 1, grants: { ax: true, screen: false }, locked: false }
+    if (message.op === 'hello') return { ok: true, helper_version: '1.0.0', build_version: '170f84a', protocol: 1, grants: { ax: true, screen: false }, locked: false }
     if (message.op === 'slow') { await new Promise(r => setTimeout(r, 40)); return { ok: true, which: 'slow' } }
     if (message.op === 'fast') return { ok: true, which: 'fast' }
     if (message.op === 'act') return { ok: false, error: 'needs_foreground', detail: 'the window is covered', retryable: true, blocked_by: { window: 7, title: 'Save', app: 'Mail' } }
@@ -113,6 +113,8 @@ test('the socket port says hello, answers out of order by id, and turns refusals
     assert.equal(fast.which, 'fast')
     assert.deepEqual(seen[0], { version: 1, id: 1, op: 'hello' })
     assert.equal(port.state().hello?.helper_version, '1.0.0')
+    assert.equal(port.state().buildVersion, '170f84a')
+    assert.equal((await new HelperClient(port).hello()).buildVersion, '170f84a')
 
     await assert.rejects(port.request('act', { act: 'drag' }), (e: unknown) => {
       const r = e as ScreenRefusal
@@ -1122,4 +1124,37 @@ test('without pointer_step, in the background or with no lease, the buffered cli
   const off = await HelperVlaSurface.open(new HelperClient(capable), { window: 11, lease: 'W1', foregroundLease: 'L1', method: 'foreground', livePointer: false })
   await off.applyMouse(10, 10, true, false, 0)
   assert.equal(capable.of('pointer_step').length, 0)
+})
+
+test('a stream maps ROI pixels to window points on either display, using the confirmed clipped region', async () => {
+  const requested = { x: 240, y: 100, width: 800, height: 240 }
+  const roi = { ...requested, width: 640 }
+  for (const origin of [{ x: -2050, y: 75 }, { x: 423, y: -200 }]) {
+    const port = new MemoryHelper(op => {
+      if (op === 'stream_start') return { stream: 'S', frame: { ...origin, width: 880, height: 600 }, roi, width: 1280, height: 480 }
+      if (op === 'stream_frame') return { seq: 78, source_seq: 21, frame_age_ms: 51.3, jpeg_base64: 'AQ==' }
+      return {}
+    })
+    const surface = await HelperVlaSurface.open(new HelperClient(port), {
+      window: 11, method: 'foreground', foregroundLease: 'fg', livePointer: true, roi: requested,
+    })
+    assert.deepEqual(port.of('stream_start')[0]!.roi, requested)
+    for (const [x, y, px, py] of [[0, 0, 240, 100], [640.5, 100.5, 560.25, 150.25], [-4, 500, 240, 339.5], [1280, -5, 879.5, 100]]) {
+      await surface.applyMouse(x, y, false, false, 0)
+      await surface.captureJpeg()
+      assert.deepEqual(port.of('stream_frame').at(-1)!.cursor, { x: px, y: py })
+      const step = port.of('pointer_step').at(-1)!
+      assert.deepEqual([step.x, step.y], [px, py])
+      assert.deepEqual(surface.lastFrame, { sourceSeq: 21, frameAgeMs: 51.3 })
+    }
+    await surface.close()
+  }
+})
+
+test('a helper that ignores roi is stopped before the whole window can be sent', async () => {
+  const port = streamingHelper(() => ({}))
+  await assert.rejects(HelperVlaSurface.open(new HelperClient(port), {
+    window: 11, roi: { x: 100, y: 100, width: 100, height: 100 },
+  }), (e: unknown) => (e as ScreenRefusal).detail?.reason === 'roi_unsupported')
+  assert.deepEqual(port.calls.map(c => c.op), ['stream_start', 'stream_stop'])
 })

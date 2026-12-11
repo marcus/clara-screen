@@ -25,6 +25,8 @@ export type HelperReply = Record<string, any>
 export interface HelperEvent { event: string; [key: string]: unknown }
 export interface HelperHello {
   helper_version?: string
+  build_version?: string
+  buildVersion?: string
   protocol?: number
   grants?: { ax: boolean; screen: boolean }
   armed?: boolean
@@ -33,7 +35,11 @@ export interface HelperHello {
   capabilities?: Record<string, unknown>
   [key: string]: unknown
 }
-export interface HelperState { connected: boolean; socket: string; hello?: HelperHello; error?: string }
+export interface HelperState { connected: boolean; socket: string; hello?: HelperHello; buildVersion?: string; error?: string }
+
+function helperHello(raw: HelperHello): HelperHello {
+  return typeof raw.build_version === 'string' ? { ...raw, buildVersion: raw.build_version } : raw
+}
 
 export interface HelperPort {
   request(op: string, fields?: Record<string, unknown>, timeoutMs?: number): Promise<HelperReply>
@@ -118,7 +124,7 @@ export class SocketHelperPort implements HelperPort {
   }
 
   state(): HelperState {
-    return { connected: this.ready, socket: this.path, ...(this.hello ? { hello: this.hello } : {}), ...(this.error ? { error: this.error } : {}) }
+    return { connected: this.ready, socket: this.path, ...(this.hello ? { hello: this.hello } : {}), ...(this.hello?.buildVersion ? { buildVersion: this.hello.buildVersion } : {}), ...(this.error ? { error: this.error } : {}) }
   }
   onEvent(listener: (e: HelperEvent) => void): () => void { this.events.add(listener); return () => { this.events.delete(listener) } }
 
@@ -171,7 +177,7 @@ export class SocketHelperPort implements HelperPort {
         this.send('hello', { version: HELPER_PROTOCOL_VERSION }, this.connectTimeoutMs).then(hello => {
           clearTimeout(giveUp)
           this.ready = true
-          this.hello = hello as HelperHello
+          this.hello = helperHello(hello)
           this.error = undefined
           this.connecting = undefined
           // A one-shot CLI must be able to exit with the connection idle.
@@ -275,7 +281,7 @@ export interface LeaseSetOptions {
   /** Why the foreground is wanted, for the person reading the prompt: `drag in PhotoCraft`. */
   reason?: string
 }
-export interface StreamStartOptions { window: number; fps?: number; edge?: number; quality?: number; idleMs?: number }
+export interface StreamStartOptions { window: number; fps?: number; edge?: number; quality?: number; idleMs?: number; roi?: Frame }
 export interface PointerStepOptions {
   window: number
   /** The foreground lease's id: the helper keys a live pointer by it, and releases it when that lease ends. */
@@ -287,7 +293,7 @@ export interface PointerStepOptions {
   scrollDy?: number
 }
 export interface PointerStepReply { tookFocus?: boolean; effect?: ActEffect; raw: HelperReply }
-export interface StreamInfo { stream: string; window: number; frame: Frame; width: number; height: number; fps: number }
+export interface StreamInfo { stream: string; window: number; frame: Frame; width: number; height: number; fps: number; roi?: Frame }
 export interface StreamFrameOptions {
   afterSeq?: number
   timeoutMs?: number
@@ -295,7 +301,7 @@ export interface StreamFrameOptions {
   /** A rect of the frame in its own pixels, top left origin. The cursor is drawn first, then the frame is cut to it. */
   crop?: CaptureRect
 }
-export interface StreamFrame { stream: string; seq: number; tsMs: number; width: number; height: number; jpeg: Uint8Array }
+export interface StreamFrame { stream: string; seq: number; sourceSeq?: number; frameAgeMs?: number; tsMs: number; width: number; height: number; jpeg: Uint8Array }
 
 const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
 const frameOf = (raw: any): Frame => ({ x: Number(raw?.x ?? 0), y: Number(raw?.y ?? 0), width: Number(raw?.width ?? raw?.w ?? 0), height: Number(raw?.height ?? raw?.h ?? 0) })
@@ -341,9 +347,9 @@ export class HelperClient {
   /** The hello the connection was opened with, refreshed by pushed grant and lock events. */
   async hello(): Promise<HelperHello> {
     const state = this.port.state()
-    if (state.connected && state.hello) return state.hello
-    if (this.port.connect && await this.port.connect()) { const hello = this.port.state().hello; if (hello) return hello }
-    return await this.port.request('hello', { version: HELPER_PROTOCOL_VERSION }, 5_000) as HelperHello
+    if (state.connected && state.hello) return helperHello(state.hello)
+    if (this.port.connect && await this.port.connect()) { const hello = this.port.state().hello; if (hello) return helperHello(hello) }
+    return helperHello(await this.port.request('hello', { version: HELPER_PROTOCOL_VERSION }, 5_000))
   }
 
   async windows(options: { app?: string; ownerBundle?: string; onScreenOnly?: boolean } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
@@ -426,13 +432,24 @@ export class HelperClient {
   }
 
   async streamStart(options: StreamStartOptions): Promise<StreamInfo> {
-    const reply = await this.request('stream_start', defined({ window: options.window, fps: options.fps, edge: options.edge, quality: options.quality, idle_ms: options.idleMs }))
-    return { stream: String(reply.stream), window: Number(reply.window ?? options.window), frame: frameOf(reply.frame), width: Number(reply.width), height: Number(reply.height), fps: Number(reply.fps ?? options.fps ?? 10) }
+    const reply = await this.request('stream_start', defined({ window: options.window, fps: options.fps, edge: options.edge, quality: options.quality, idle_ms: options.idleMs, roi: options.roi }))
+    const roi = reply.roi ? frameOf(reply.roi) : undefined
+    // Older helpers silently ignore unknown fields. Never send a whole window or act on the wrong pixels.
+    if (options.roi !== undefined && (!roi || ![roi.x, roi.y, roi.width, roi.height].every(Number.isFinite) || roi.width < 1 || roi.height < 1)) {
+      await this.streamStop(String(reply.stream)).catch(() => {})
+      throw new ScreenRefusal('unavailable', 'the helper did not confirm a stream ROI', { detail: { reason: 'roi_unsupported' } })
+    }
+    return { stream: String(reply.stream), window: Number(reply.window ?? options.window), frame: frameOf(reply.frame), width: Number(reply.width), height: Number(reply.height), fps: Number(reply.fps ?? options.fps ?? 10), ...(roi ? { roi } : {}) }
   }
   async streamFrame(stream: string, options: StreamFrameOptions = {}): Promise<StreamFrame> {
     const timeoutMs = options.timeoutMs ?? 1_000
     const reply = await this.request('stream_frame', defined({ stream, after_seq: options.afterSeq, timeout_ms: timeoutMs, cursor: options.cursor, crop: options.crop }), timeoutMs + 5_000)
-    return { stream, seq: Number(reply.seq ?? 0), tsMs: Number(reply.ts_ms ?? 0), width: Number(reply.width), height: Number(reply.height), jpeg: Buffer.from(String(reply.jpeg_base64 ?? ''), 'base64') }
+    // On older helpers seq already identified the SCStream frame, independent of cursor compositing.
+    const sourceSeq = reply.source_seq ?? reply.seq
+    return {
+      ...(Number.isSafeInteger(sourceSeq) && sourceSeq > 0 ? { sourceSeq } : {}),
+      ...(Number.isFinite(reply.frame_age_ms) ? { frameAgeMs: reply.frame_age_ms } : {}),
+      stream, seq: Number(reply.seq ?? 0), tsMs: Number(reply.ts_ms ?? 0), width: Number(reply.width), height: Number(reply.height), jpeg: Buffer.from(String(reply.jpeg_base64 ?? ''), 'base64') }
   }
   /**
    * One step of a live pointer on the real desktop: moves to the point (window points), brings the buttons to the
@@ -471,6 +488,8 @@ export interface HelperVlaSurfaceOptions {
   fps?: number
   edge?: number
   quality?: number
+  /** Region to magnify, in window points relative to the window's top left. */
+  roi?: Frame
   /** A press and release further apart than this, in frame pixels, is a drag. */
   dragThresholdPx?: number
   scrollLinesPerTick?: number
@@ -491,6 +510,9 @@ export interface HelperVlaSurfaceOptions {
 export class HelperVlaSurface implements VlaSurface {
   private state: MouseState
   private lastSeq = 0
+  private source?: { sourceSeq?: number; frameAgeMs?: number }
+  get lastFrame() { return this.source }
+  get bufferedMouse(): boolean { return !this.live }
   /** Input went to the window since the last frame, so a repaint may be on its way. */
   private acted = false
   private down?: { x: number; y: number; path: { x: number; y: number }[] }
@@ -508,7 +530,7 @@ export class HelperVlaSurface implements VlaSurface {
   }
 
   static async open(helper: HelperClient, options: HelperVlaSurfaceOptions): Promise<HelperVlaSurface> {
-    const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge: options.edge ?? 1280, quality: options.quality ?? 0.5 })
+    const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge: options.edge ?? 1280, quality: options.quality ?? 0.5, roi: options.roi })
     const live = (options.livePointer ?? helper.port.state().hello?.capabilities?.pointer_step === true) && options.method === 'foreground' && Boolean(options.foregroundLease)
     return new HelperVlaSurface(helper, info, options, live)
   }
@@ -525,9 +547,13 @@ export class HelperVlaSurface implements VlaSurface {
   setCaptureRect(rect: CaptureRect | undefined): void { this.captureRect = rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : undefined }
 
   /** Frame pixels to the window's own points. */
-  private local(x: number, y: number): { x: number; y: number } {
-    const round = (n: number) => Math.round(n * 100) / 100
-    return { x: round(x * this.info.frame.width / this.info.width), y: round(y * this.info.frame.height / this.info.height) }
+  windowPoint(x: number, y: number): { x: number; y: number } {
+    // The frame origin is global. Only an ROI contributes a local translation.
+    const { roi, frame, width, height } = this.info
+    return {
+      x: (roi?.x ?? 0) + clamp(x, 0, width - 1) * (roi ?? frame).width / width,
+      y: (roi?.y ?? 0) + clamp(y, 0, height - 1) * (roi ?? frame).height / height,
+    }
   }
 
   /**
@@ -536,7 +562,7 @@ export class HelperVlaSurface implements VlaSurface {
    * to `repaintWaitMs` for the window to show the result, then takes the newest frame as it is.
    */
   async captureJpeg(): Promise<Uint8Array> {
-    const cursor = this.local(this.state.x, this.state.y)
+    const cursor = this.windowPoint(this.state.x, this.state.y)
     const crop = this.captureRect ? { crop: this.captureRect } : {}
     let frame: StreamFrame | undefined
     // A live pointer repaints the window as it moves: the newest frame is the right one, and waiting would cap the rate.
@@ -547,6 +573,7 @@ export class HelperVlaSurface implements VlaSurface {
     frame ??= await this.helper.streamFrame(this.info.stream, { afterSeq: 0, timeoutMs: 1_000, cursor, ...crop })
     this.acted = false
     this.lastSeq = frame.seq
+    this.source = { sourceSeq: frame.sourceSeq, frameAgeMs: frame.frameAgeMs }
     return frame.jpeg
   }
 
@@ -562,7 +589,7 @@ export class HelperVlaSurface implements VlaSurface {
     const s = this.state
     s.x = clamp(x, 0, this.info.width - 1); s.y = clamp(y, 0, this.info.height - 1)
     const releasedLeft = !left && s.left, releasedRight = !right && s.right
-    const point = this.local(s.x, s.y)
+    const point = this.windowPoint(s.x, s.y)
     s.left = left; s.right = right
     const reply = await this.helper.pointerStep({
       window: this.options.window, lease: this.options.foregroundLease!, x: point.x, y: point.y, left, right,
@@ -601,19 +628,25 @@ export class HelperVlaSurface implements VlaSurface {
         if (method === 'event') throw new ScreenRefusal('needs_foreground', 'pointer model produced a drag, which requires foreground on macOS; retry with foreground: true', { retryable: true })
         // A few points of the path the model took, so a drag around an obstacle keeps its shape.
         const step = Math.max(1, Math.ceil(from.path.length / 8))
-        const path = [...from.path.filter((_, i) => i % step === step - 1).slice(0, -1), { x: s.x, y: s.y }].map(p => ({ point: this.local(p.x, p.y) }))
-        await this.input({ ...base, act: 'drag', target: { point: this.local(from.x, from.y) }, path })
-      } else await this.input({ ...base, act: 'click', target: { point: this.local(from.x, from.y) } })
+        const path = [...from.path.filter((_, i) => i % step === step - 1).slice(0, -1), { x: s.x, y: s.y }].map(p => ({ point: this.windowPoint(p.x, p.y) }))
+        await this.input({ ...base, act: 'drag', target: { point: this.windowPoint(from.x, from.y) }, path })
+      } else await this.input({ ...base, act: 'click', target: { point: this.windowPoint(from.x, from.y) } })
       released.add('left')
     }
     if (right && !s.right) s.right = true
     else if (!right && s.right) {
       s.right = false
-      await this.input({ ...base, act: 'click', button: 'right', target: { point: this.local(s.x, s.y) } })
+      await this.input({ ...base, act: 'click', button: 'right', target: { point: this.windowPoint(s.x, s.y) } })
       released.add('right')
     }
-    if (scrollTicks !== 0) await this.input({ ...base, act: 'scroll', target: { point: this.local(s.x, s.y) }, dy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3), unit: 'line' })
+    if (scrollTicks !== 0) await this.input({ ...base, act: 'scroll', target: { point: this.windowPoint(s.x, s.y) }, dy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3), unit: 'line' })
     return released
+  }
+
+  async cancelMouse(): Promise<void> {
+    if (this.live) await this.helper.pointerRelease(this.options.foregroundLease!)
+    this.down = undefined
+    this.state.left = this.state.right = false
   }
 
   async close(): Promise<void> {
