@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Clara Screen</title>
-  <meta name="description" content="Clara Screen gives AI agents native control of your Mac's apps in the background, without stealing your focus.">
+  <title>Clara Screen · Background automation for macOS</title>
+  <meta name="description" content="Give agents background access to Mac apps with a local helper, command line and MCP server.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#F6F7F9" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#121418" media="(prefers-color-scheme: dark)">
@@ -16,7 +16,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Clara Screen">
   <meta property="og:title" content="Clara Screen">
-  <meta property="og:description" content="Background desktop control for AI agents on macOS, without stealing your focus.">
+  <meta property="og:description" content="Background automation for macOS with a local helper, CLI and MCP server.">
   <meta property="og:url" content="https://labs.opentangle.com/clara-screen/">
   <meta property="og:image" content="https://labs.opentangle.com/clara-screen/og.png">
   <meta property="og:image:width" content="1200">
@@ -25,7 +25,7 @@
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Clara Screen">
-  <meta name="twitter:description" content="Background desktop control for AI agents on macOS, without stealing your focus.">
+  <meta name="twitter:description" content="Background automation for macOS with a local helper, CLI and MCP server.">
   <meta name="twitter:image" content="https://labs.opentangle.com/clara-screen/og.png">
   <link rel="image_src" href="./og.png">
 
@@ -326,33 +326,35 @@
       transition-duration: 90ms;
     }
 
-    .cta:focus-visible {
+    a {
+      color: inherit;
+      text-underline-offset: 0.22em;
+    }
+
+    a:focus-visible {
       outline: 3px solid var(--focus);
-      outline-offset: 3px;
+      outline-offset: 4px;
     }
 
-    .cta-soon {
-      color: var(--amber);
-      font-size: 0.8125rem;
-      font-weight: 600;
-      letter-spacing: 0.01em;
-      white-space: nowrap;
+    .cta {
+      text-decoration: none;
     }
 
-    .cta-note {
-      margin: 0;
-      min-height: 1.45em;
-      font-size: 0.875rem;
-      line-height: 1.45;
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0 20px;
       color: var(--text-secondary);
-      opacity: 0;
-      transform: translateY(-4px);
-      transition: opacity 260ms ease, transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+      font-size: 0.9375rem;
     }
 
-    .cta-note.is-visible {
-      opacity: 1;
-      transform: translateY(0);
+    nav a {
+      padding: 10px 0;
+    }
+
+    nav a:hover {
+      color: var(--text-primary);
     }
 
     footer {
@@ -415,7 +417,7 @@
       main, .action-pop {
         animation: none;
       }
-      .logo, .cta, .cta::after, .cta-note {
+      .logo, .cta, .cta::after {
         transition: none;
       }
     }
@@ -425,37 +427,38 @@
   <div class="page">
     <main>
       <div class="brand">
-        <button id="logo-btn" class="logo-btn" type="button" aria-label="Clara Screen app icon">
+        <button id="logo-btn" class="logo-btn" type="button" aria-label="Show an example action">
           <img class="logo" src="./logo.png" width="128" height="128" alt="Clara Screen app icon: a white cursor beside a glowing amber glass cursor">
         </button>
         <h1>Clara Screen</h1>
       </div>
 
       <p class="about">
-        Clara Screen gives AI agents native control of your Mac's apps in the background, without stealing your focus. When a step truly needs the foreground, it asks with a clean on-screen handoff.
+        Let an agent work in one Mac window while you type in another. Clara Screen can read controls, click buttons and fill fields without moving your pointer.
       </p>
 
       <ul class="highlights">
-        <li>Background AX and window events</li>
-        <li>Your cursor stays yours</li>
-        <li>Local helper, MCP and CLI</li>
+        <li>Per-window control</li>
+        <li>Permission profiles</li>
+        <li>CLI and MCP</li>
       </ul>
 
       <div class="cta-block">
-        <button id="cta" class="cta" type="button" aria-describedby="cta-note">
-          <span>Download for macOS</span>
-          <span class="cta-soon">Coming soon</span>
-        </button>
-        <p id="cta-note" class="cta-note" role="status" aria-live="polite"></p>
+        <a class="cta" href="https://github.com/marcus/clara-screen/releases">View macOS releases</a>
+        <nav aria-label="Project links">
+          <a href="https://github.com/marcus/clara-screen">GitHub</a>
+          <a href="https://github.com/marcus/clara-screen/blob/main/docs/getting-started.md">Get started</a>
+          <a href="https://github.com/marcus/clara-screen/blob/main/docs/mcp.md">MCP setup</a>
+        </nav>
       </div>
     </main>
 
     <footer>
       <span>macOS 14+</span>
       <span class="dot" aria-hidden="true">&middot;</span>
-      <span>Open source coming soon</span>
+      <a href="https://github.com/marcus/clara-screen/blob/main/LICENSE">MIT license</a>
       <span class="dot" aria-hidden="true">&middot;</span>
-      <span>Marcus Vorwaller</span>
+      <a href="https://github.com/marcus/clara-screen/blob/main/docs/security-and-policy.md">Security and permissions</a>
     </footer>
   </div>
 
@@ -501,16 +504,6 @@
         });
       }
 
-      /* Download is not live yet: say so inline instead of linking anywhere */
-      var cta = document.getElementById("cta");
-      var note = document.getElementById("cta-note");
-
-      if (cta && note) {
-        cta.addEventListener("click", function () {
-          note.textContent = "Coming soon. Open-source release in progress.";
-          note.classList.add("is-visible");
-        });
-      }
     })();
   </script>
 </body>

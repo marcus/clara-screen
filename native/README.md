@@ -1,49 +1,41 @@
----
-type: guide
-title: Clara Screen helper
-description: The signed Swift helper that holds Screen Recording and Accessibility for clara-ui's screen control, how to install it, and how to check it.
-tags: [clara-ui, macos, screen-control]
-status: active
----
+# Clara Screen for macOS
 
-# Clara Screen
+Clara Screen.app holds the macOS grants. It captures windows with ScreenCaptureKit, reads Accessibility (AX) trees, routes input and draws the agent overlay. The [TypeScript session](../docs/architecture.md) supplies caller policy and manages leases.
 
-`Clara Screen.app` is screen control's helper ([plan](../../docs/plans/active/screen-control.md)). It holds macOS's Screen Recording and Accessibility grants, captures windows and displays, reads accessibility trees, sends input to windows in the background, and draws each agent's cursor. Rules live in clara-ui's core, which talks to the helper over a unix socket. The wire contract is the plan's [socket protocol](../../docs/plans/active/screen-control.md#socket-protocol).
+For normal use, follow [Getting started](../docs/getting-started.md). These commands are for a source checkout.
 
-## Install and check
+## Build and test
 
 ```sh
-make screen-install                       # build, sign, (re)start under launchd, run doctor
-native/clara-screen/install --no-restart  # build and sign only
-"$HOME/Applications/Clara Screen.app/Contents/MacOS/clara-screen" doctor [--json]
+swift test --package-path native
+swift build -c release --package-path native
 ```
 
-- The bundle is `~/Applications/Clara Screen.app`, signed with the Developer ID under identifier `com.marcus.clara-screen`. Because the identity stays the same, both grants survive rebuilds. A different identifier or an ad-hoc signature looks like a new app to macOS and loses them.
-- LaunchAgent `com.marcus.clara-screen` (`~/Library/LaunchAgents/`) runs `clara-screen serve` in Marcus's GUI session with `KeepAlive`. `serve` refuses to start outside launchd, or when another copy already answers.
-- The socket (`screen.sock`, 0600), the log (`helper.log`) and any images the helper writes on its own (`shots/`, swept after an hour) are in `~/Library/Application Support/Clara Screen/`. They live on the internal disk because launchd refuses log paths on `/Volumes/Swift`.
-- `doctor` checks the signature, the job, the socket, both grants, the event tap, the private symbols that background input needs, and the screen-capture approval. It restarts the helper once if Screen Recording reads as missing, since a new grant only reaches a restarted process. It also keeps the replayd approval (`ScreenCaptureApprovals.plist`) dated far ahead, so macOS 27's "requesting to bypass the system private window picker" alert does not come back. Exit status 0 means every check passed. `--no-restart` and `--no-fix` make it read-only.
+[ScreenCore](Sources/ScreenCore/) contains geometry, input plans, refs, leases and focus handling. [clara-screen](Sources/clara-screen/) binds them to AppKit, AX, CGEvent and ScreenCaptureKit. [clara-screen-test](Sources/clara-screen-test/) is the instrumented app used for [opt-in proofs](proof/README.md).
 
-## Talk to it
+## Development install
+
+Use your own signing identity in `CLARA_SCREEN_SIGN_ID`. The public app uses `com.opentangle.clara-screen`. The development installer’s `CLARA_SCREEN_BUNDLE_ID` override requires a build that reads its identifier from the bundle. Older checkouts hardcode the helper label.
+
+| From the repository root | Effect |
+| --- | --- |
+| `make install` | Builds, signs and replaces `~/Applications/Clara Screen.app`, writes a KeepAlive job under `~/Library/LaunchAgents/`, starts or restarts the helper and runs diagnostics |
+| `native/install --no-restart` | Writes the app and job without restarting the process |
+| `native/install --bundles DIR` | Stages the helper and test app in a dedicated output directory, replacing existing bundles there |
+| `native/install --test-app` | Replaces only the local test app |
+
+Development builds of `doctor` can restart the helper and write the screen capture picker preference. The default development install runs that command. To inspect an existing development install without either change, use both flags below. A failed signature check on older builds can reflect a hardcoded signing team. Inspect the individual grant and socket checks.
 
 ```sh
-S="$HOME/Applications/Clara Screen.app/Contents/MacOS/clara-screen"
-$S call '{"op":"hello"}'
-$S call '{"op":"windows"}'
-$S call '{"op":"capture","target":{"window":123},"out":"/tmp/w.jpg"}'
-$S call '{"op":"ax_tree","window":123}'
-$S events                                  # pushed events, one JSON line each
+helper="$HOME/Applications/Clara Screen.app/Contents/MacOS/clara-screen"
+"$helper" doctor --json --no-restart --no-fix
+"$helper" call '{"op":"hello"}'
 ```
 
-Input needs a lease that core sets with `lease_set`. The helper refuses input to any window that core has not leased.
+## Protocol and storage
 
-## Layout
+The native executable’s `call` accepts one JSON request. The Node CLI’s `call` takes a tool name and `--args`. Use the latter for policy-controlled automation. The raw socket is a privileged local interface.
 
-- `Sources/ScreenCore/`: pure logic, unit tested. It holds the protocol, geometry and shot scale, leases with Marcus's-input pauses, element refs, accessibility tree text, key plans, method choice, and the act runner behind a `Platform` adapter.
-- `Sources/clara-screen/`: the macOS side. `MacPlatform` (events, AX writes, focus), `Capture` (ScreenCaptureKit), `Overlay` (cursors, outlines, the stop banner), `Watch` (lock state and the event tap), `Server` (socket), `App` (op handlers and watchers), `Doctor`.
-- `Tests/ScreenCoreTests/`: a fake Mac drives the runner. The tests cover coordinate mapping across two displays, leases, stop, user yield, focus restore (in the reply and in the 2 s watch after it), the effect check, refusals and method choice. `make check` runs them as `make screen-test`, and no screen is touched.
+The helper listens on `~/Library/Application Support/Clara Screen/screen.sock` (mode 0600). Requests, replies and pushed events are newline-delimited JSON. See the [server](Sources/clara-screen/Server.swift), [dispatcher](Sources/clara-screen/App.swift) and [client adapter](../packages/core/src/capabilities/helper-port.ts). The development job writes `helper.log` beside the socket. Treat logs and the `shots/` directory as private.
 
-Parts of the background-input technique, the point-click element choice, the detached accessibility actions and the cursor curve follow [Peekaboo](https://github.com/openclaw/Peekaboo) (MIT, Copyright (c) 2025 Peter Steinberger). Comments mark the borrowed parts. The MIT notice applies to them.
-
-## Proofs on aerie
-
-Background checks against the phase 0 test app (`~/Applications/Clara Screen Test.app`, opened with `open -g`) leave Marcus's pointer and front app alone. Phase 5 adds the proper test app, the tart VM proof and `make proof-screen`.
+Parts of the background input, AX element selection, detached AX actions and cursor motion follow [Peekaboo](https://github.com/openclaw/Peekaboo). See the [MIT notice](../LICENSE).

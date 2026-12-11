@@ -1,58 +1,59 @@
-# clara-screen Architecture
+# Architecture
 
-## 1. Separation of Concerns
+Clara Screen separates **how to reach a control** from **whether a caller can use it**. The CLI and MCP server both enter through [the same tool table](../packages/cli/src/mcp.ts).
 
-`clara-screen` is organized into three strictly layered components:
+```text
+CLI commands       stdio MCP
+      |                |
+      +--- callTool ---+      TypeScript host
+               |                     |
+               +--- DesktopSession --+
+                    |    |     |
+        PolicyEngine  Leases   IntentRouter
+                                    |
+                            CapabilityRegistry
+                          /         |          \
+             Swift helper       CDP page     VLA client
+              Unix socket       WebSocket    WebSocket
+```
 
-### Layer 1: Capability Engine
-Knows how to observe and act on desktop surfaces; contains no policy decisions (only physical safety invariants in the native macOS helper: stop key `ctrl+opt+cmd+.`, visible agent overlay cursors, user-input event tap, and TCC hidden-bundle exclusion in ScreenCaptureKit).
+## Follow a click
 
-- **Observation backends**:
-  - `ax`: macOS Accessibility tree (`Clara Screen.app`), cached per window generation, with skeleton and query filtering.
-  - `pixels`: ScreenCaptureKit one-shot capture (`SCScreenshotManager`) and on-demand per-window `SCStream` frame streaming for real-time VLA control.
-  - `dom`: Chrome DevTools Protocol (`CDP`) observation for Chromium/Electron targets.
-- **Actuation backends**:
-  - `ax`: Background AX actions (`AXPress`, `AXSetValue`, `AXShowMenu`, menu bar, named actions).
-  - `window_event`: Window-targeted `CGEventPostToPid` / SkyLight events (background clicks, right-clicks, scroll, keys; macOS does not support background drags).
-  - `dom_event`: CDP mouse, wheel, keyboard, and drag events (works completely in the background, including drags and sliders).
-  - `vla_pointer`: Optional model-agnostic `vla_protocol` WebSocket client (e.g. `Dexter-1 0.8B` on `eagle:8765`), health-checked with circuit-breaker fallback.
-  - `foreground_event`: Exclusive foreground lease HID events as a last resort.
+1. The [CLI](../packages/cli/src/cli.ts) maps `intent click --window 123 --target Next` to `desktop_intent`. The MCP equivalent takes `{"verb":"click","window":123,"target":"Next"}`.
+2. [DesktopSession](../packages/core/src/router/session.ts) resolves the window and coordinates [policy](security-and-policy.md), leases, observation and input. The [router](../packages/core/src/router/router.ts) considers each applicable route. The session gates attempts so a fallback can require a different permission.
+3. The [registry](../packages/core/src/capabilities/registry.ts) supplies the available backends. The [native helper](../native/README.md) can press an AX element or post window-targeted events. A browser page attached over CDP can receive events directly. An optional [pointer model](vla-dexter.md) can choose actions from frames.
+4. The caller gets a result with attempted and skipped routes, the backend used on success and any error or blocker. Delivery alone cannot prove a business outcome. Check that the next page appeared before continuing.
 
-### Layer 2: Policy & Guardrails Middleware
-Evaluates every request before Layer 1 executes it.
+## Automatic routes
 
-- **Action risk classes**:
-  - `observe.metadata` (window list, display bounds)
-  - `observe.ax` (accessibility tree text)
-  - `observe.pixels` (screenshots, video frames)
-  - `act.background` (AX actions, window-targeted events, CDP)
-  - `act.foreground` (window focus/raise, real pointer control, global shortcuts)
-  - `act.sensitive` (password/secure fields, payment and authentication sheets, and any act marked sensitive)
-- **Built-in risk profiles**:
-  - `readonly`: observe only (`hidden` apps still excluded).
-  - `supervised`: background actions allowed; foreground and sensitive actions require approval via `ApprovalHandler`.
-  - `concurrent`: background actions allowed; foreground allowed only when user is idle; sensitive actions require approval.
-  - `unattended`: all non-blocked actions allowed (for dedicated hosts or Tart eval VMs).
-- **Flexible overrides**: Per-bundle rules (`drive | look | hidden | prompt`), per-caller/model profile binding, and seamless migration from legacy `screen-control.json` (`{ apps: Record<string, AppAccess> }`).
+The [route table](../packages/core/src/router/types.ts) orders candidates. Inapplicable routes are skipped. A terminal refusal such as `hidden_app`, `stopped` or `user_denied` ends the intent.
 
-### Layer 3: Agent Interface (Porcelain + Plumbing)
-- **Porcelain (`IntentRouter`)**: High-level verbs (`click`, `drag`, `set_field`, `menu`, `scroll_until`) that pick the best available and permitted backend automatically:
-  - `click`: `ax -> cdp -> vla (if healthy) -> window_event -> foreground`
-  - `drag`: `cdp -> vla+cdp -> vla+foreground -> foreground` (skips broken macOS background `CGEvent` drags)
-  - `set_field`: `ax/cdp focus + text`
-  - `menu`: `ax menu -> vla nested menu -> foreground`
-  - `scroll_until`: deterministic `ax/cdp/event` incremental scroll with text/AX check (does not rely solely on VLA stopping)
-- **Plumbing**: Direct low-level tools (`windows`, `look`, `ax`, `act`, `vla`, `cdp`, `lease`) and explicit `strategy` overrides for recovery and eval ablations.
+| Verb | Candidate order |
+| --- | --- |
+| `click` | AX → CDP → VLA → window event → foreground |
+| `drag` | CDP → VLA over CDP → VLA in foreground → foreground |
+| `set_field` | AX → CDP → window event → foreground |
+| `menu` | AX → VLA → foreground |
+| `scroll_until` | AX → CDP → window event → foreground |
 
-## 2. Optionality of Dexter-1 VLA
+Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an intent. Native background event drags are unreliable, so automatic drags skip that route. A page attached without a native window uses a negative window number. Keep DevTools endpoints private.
 
-The VLA backend is optional by contract:
-- If no `vlaEndpoint` is configured, or if the endpoint fails a fast health probe / WebSocket connect, `CapabilityRegistry` marks `vla_pointer` unavailable for a backoff window (circuit breaker) and the router seamlessly executes via `ax`, `cdp`, `window_event`, or `foreground`.
-- Explicit `strategy: 'vla'` calls fail cleanly with a structured `vla_unavailable` error so callers and eval harnesses can distinguish missing infrastructure from model failure.
+## Interfaces
 
-## 3. Design Philosophy: Trust-First, Visible Guardrails, Multi-Agent Concurrency
+| Task | CLI | MCP | Shared implementation |
+| --- | --- | --- | --- |
+| Discover and observe | `windows`, `ax`, `look` | `desktop_windows`, `desktop_ax`, `desktop_look` | Session observations |
+| Open and quit apps | `open`, `quit` | `desktop_open`, `desktop_quit` | Session and app launcher |
+| Route an intent | `intent` | `desktop_intent` | Session and intent router |
+| Choose a primitive | `act`, `cdp`, `vla` | `desktop_act`, `desktop_cdp`, `desktop_vla` | Session input methods |
+| Inspect or hold leases | `lease` | `desktop_lease` | Session and lease table |
+| Check readiness and rules | `health`, `policy` | `desktop_health`, `desktop_policy` | Registry and policy engine |
+| Run a sequence | `batch` | `desktop_batch` | Shared tool dispatcher |
 
-- **Trust-first personal defaults (`concurrent`):** Rather than locking everything down by default like enterprise software, the default profile allows background observation and actuation freely, allows foreground when the user is idle, and relies on fast, visible guardrails (per-agent colored cursors, window outlines, audit trail, instant user-yield, and hardware stop key). Users running weaker models or shared machines can switch to `supervised` or `readonly` in one config line. Password managers and payment sheets stay excluded from screenshots by default purely to prevent accidental secret leakage into third-party API logs, and remain user-overridable.
-- **No opinionated refusals in Layer 1:** Layer 1 exposes everything macOS and app protocols legitimately permit (including installers, System Settings, and ordinary dialogs); Layer 2 policy decides `allow`, `prompt`, or `deny`.
-- **First-class blocker detection & unlocked surfaces:** When macOS blocks input (locked screen, TCC consent sheet, SecurityAgent auth modal, or a verification gate), Layer 1 surfaces structured blocker state immediately instead of hanging silently, and supports pluggable unlocked surfaces (`local-macos`, `headless-cdp`, `tart-vm`, `eagle-wayland`).
-- **Parallel multi-agent work:** Independent agents hold independent per-window leases (`Leases`), separate colored overlay cursors, concurrent `SCStream`s, and parallel CDP targets. Because `dexter-server` currently enforces a single WebSocket occupant, `VlaBackend` serializes/multiplexes concurrent agent instructions cleanly across one or more pooled VLA endpoints.
+Run `node packages/cli/src/cli.ts tools` for the current schemas. The app handles macOS permission setup and visible handoff. Native socket operations are a lower-level interface for trusted hosts. They do not run the TypeScript policy engine.
+
+## State and verification
+
+AX refs belong to a window’s tree. Query again after UI changes. A `point:x,y` target uses window points from the top left. A `shot:id:x,y` target uses pixels of the recorded image, including its crop and scale. The session keeps a shot index so later CLI calls can resolve those coordinates.
+
+Low-level acts can report `changed`, `no_effect` or `unknown`. In a batch, set `requireEffect` to `"changed"` on a prerequisite act to stop before typing into an unverified selection. Inspect focus restoration separately. The [eval suite](../evals/README.md) uses independent verifiers for task state and focus changes.

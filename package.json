@@ -25,8 +25,12 @@
     "node": ">=26"
   },
   "files": [
-    "dist",
-    "docs",
+    "dist/core/src/**/*.js",
+    "dist/core/src/**/*.d.ts",
+    "dist/cli/src/*.js",
+    "dist/cli/src/*.d.ts",
+    "docs/*.md",
+    "!docs/oss-readiness.md",
     "SECURITY.md",
     "THIRD_PARTY_NOTICES.md"
   ],
