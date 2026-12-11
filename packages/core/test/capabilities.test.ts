@@ -1033,3 +1033,87 @@ test('ranking is the same every time, and a menu-bar read is left in tree order'
   assert.deepEqual((await ax.findAll(11, { name: 'View' })).map(n => n.ref), ['m9', 'm1'], 'in a window, the open menu is on top')
   assert.equal((await ax.find(11, { name: 'View' }))?.ref, 'm9')
 })
+
+// Round 4: live foreground pointer
+
+const liveHelper = (capabilities: Record<string, unknown>) => {
+  let seq = 0
+  const port = new MemoryHelper((op, fields) => {
+    if (op === 'stream_start') return { stream: 'S1', window: fields.window, frame: { x: 0, y: 0, width: 640, height: 400 }, width: 1280, height: 800, fps: 30 }
+    if (op === 'stream_frame') return { stream: 'S1', seq: ++seq, ts_ms: seq, width: 1280, height: 800, jpeg_base64: Buffer.from([seq]).toString('base64') }
+    if (op === 'pointer_step') return { took_focus: fields.left === true && seq > 0, ...(fields.left === false ? { effect: 'changed' } : {}) }
+    if (op === 'act') return { method_used: fields.method }
+    return {}
+  })
+  port.hello = { ...port.hello, capabilities }
+  return port
+}
+
+test('a foreground surface on a helper with pointer_step streams every step, and a release is the act', async () => {
+  const port = liveHelper({ pointer_step: true })
+  const surface = await HelperVlaSurface.open(new HelperClient(port), { window: 11, lease: 'L1', method: 'foreground' })
+  assert.equal(port.of('stream_start')[0]!.quality, 0.5, 'frames are JPEG quality 50, like Dexter\'s own')
+  assert.deepEqual([...await surface.applyMouse(200, 100, false, false, 0)], [])
+  assert.deepEqual([...await surface.applyMouse(200, 100, true, false, 0)], [])
+  await surface.captureJpeg()
+  assert.deepEqual([...await surface.applyMouse(400, 300, true, false, 0)], [])
+  assert.deepEqual(port.of('pointer_step').map(f => [f.x, f.y, f.left, f.right, f.window, f.lease]), [[100, 50, false, false, 11, 'L1'], [100, 50, true, false, 11, 'L1'], [200, 150, true, false, 11, 'L1']])
+  assert.equal(port.of('act').length, 0, 'nothing is buffered into a click or a drag')
+  assert.deepEqual(surface.mouse, { x: 400, y: 300, left: true, right: false })
+  assert.deepEqual([...await surface.applyMouse(400, 300, false, false, 0)], ['left'])
+  assert.deepEqual([surface.lastAct?.methodUsed, surface.lastAct?.effect, surface.tookFocus, surface.lastAct?.tookFocus], ['foreground', 'changed', true, true])
+  // A right button and a scroll go through the same step.
+  await surface.applyMouse(400, 300, false, true, 2)
+  assert.deepEqual([...await surface.applyMouse(400, 300, false, false, 0)], ['right'])
+  const scrolled = port.of('pointer_step').find(f => f.scroll_dy !== undefined)!
+  assert.deepEqual([scrolled.scroll_dy, scrolled.right], [-6, true])
+
+  // Frames are the newest one: the 250 ms wait for a repaint is not spent on every step of a drag.
+  const reads = port.of('stream_frame')
+  assert.deepEqual(reads.map(r => r.after_seq), [0], 'no after_seq: a live pointer does not wait on a repaint')
+  // The pointer is lifted before the stream stops.
+  await surface.close()
+  const ops = port.calls.map(c => c.op)
+  assert.equal(port.of('pointer_release')[0]!.lease, 'L1')
+  assert.ok(ops.indexOf('pointer_release') < ops.indexOf('stream_stop'))
+})
+
+test('a live surface lifts the pointer on close even when no button was released, and a failing release cannot stop the stream ending', async () => {
+  const port = liveHelper({ pointer_step: true })
+  const failing = new MemoryHelper((op, fields) => { if (op === 'pointer_release') throw new ScreenRefusal('unavailable', 'gone'); return port.hello && (op === 'stream_start' ? { stream: 'S1', window: fields.window, frame: { x: 0, y: 0, width: 640, height: 400 }, width: 1280, height: 800, fps: 30 } : {}) })
+  failing.hello = port.hello
+  const surface = await HelperVlaSurface.open(new HelperClient(failing), { window: 11, lease: 'L9', method: 'foreground' })
+  await surface.close()
+  assert.deepEqual(failing.calls.map(c => c.op).filter(o => o.startsWith('pointer') || o === 'stream_stop'), ['pointer_release', 'stream_stop'])
+})
+
+test('without pointer_step, in the background or with no lease, the buffered click and the needs_foreground drag refusal stay', async () => {
+  const old = liveHelper({ skylight_post: true })
+  const fg = await HelperVlaSurface.open(new HelperClient(old), { window: 11, lease: 'L1', method: 'foreground' })
+  await fg.captureJpeg()
+  await fg.applyMouse(10, 10, true, false, 0)
+  assert.equal(old.of('pointer_step').length, 0)
+  await fg.applyMouse(10, 10, false, false, 0)
+  assert.equal(old.of('act')[0]!.act, 'click')
+  await fg.captureJpeg()
+  assert.equal(old.of('stream_frame')[1]!.after_seq, 1, 'the repaint wait after an act is kept')
+  await fg.close()
+  assert.equal(old.of('pointer_release').length, 0, 'nothing live to lift')
+
+  const capable = liveHelper({ pointer_step: true })
+  const bg = await HelperVlaSurface.open(new HelperClient(capable), { window: 11, lease: 'L1', method: 'event' })
+  await bg.applyMouse(100, 100, true, false, 0)
+  await assert.rejects(bg.applyMouse(800, 600, false, false, 0), (e: unknown) => e instanceof ScreenRefusal && e.code === 'needs_foreground')
+  assert.equal(capable.of('pointer_step').length, 0, 'a background surface never takes the real pointer')
+  const noLease = await HelperVlaSurface.open(new HelperClient(capable), { window: 11, method: 'foreground' })
+  await noLease.applyMouse(10, 10, true, false, 0)
+  assert.equal(capable.of('pointer_step').length, 0)
+
+  // The option decides when the hello does not say, and can switch it off.
+  const forced = await HelperVlaSurface.open(new HelperClient(old), { window: 11, lease: 'L1', method: 'foreground', livePointer: true })
+  await forced.applyMouse(10, 10, true, false, 0)
+  assert.equal(old.of('pointer_step').length, 1)
+  const off = await HelperVlaSurface.open(new HelperClient(capable), { window: 11, lease: 'L1', method: 'foreground', livePointer: false })
+  await off.applyMouse(10, 10, true, false, 0)
+  assert.equal(capable.of('pointer_step').length, 0)
+})

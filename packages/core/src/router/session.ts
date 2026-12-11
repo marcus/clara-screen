@@ -112,6 +112,8 @@ export interface OpenResult {
   /** Whether one of the app's windows is the frontmost one now, from the window list. True with `activated: false` means the app or macOS brought it forward by itself. Missing when the list does not say. */
   front?: boolean
   windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
+  /** Set with `timedOut` when the launcher can say: whether the app's process runs. True with no window means it started cold and shows none yet (Numbers wants `activate`). */
+  running?: boolean
   /** True when the first window listed (a splash screen) was gone or joined by another after the settle wait; `windows` is what was there after it. */
   settled?: boolean
 }
@@ -208,6 +210,8 @@ export class DesktopSession {
   private watchingSince?: number
   private unsubscribe?: () => void
   private sensitive: Set<string>
+  /** Callers inside `withForegroundHold`: how deep, and whether the hold took the foreground lease and so gives it back. */
+  private foregroundHolds = new Map<string, { depth: number; owned: boolean }>()
 
   constructor(options: SessionOptions) {
     this.options = options
@@ -292,13 +296,13 @@ export class DesktopSession {
 
   // Windows
 
-  private async listWindows(): Promise<WindowInfo[]> {
+  private async listWindows(options?: { app?: string }): Promise<WindowInfo[]> {
     const helper = this.registry.helper
     const pages = await this.registry.virtualWindows()
     let real: WindowInfo[] = []
     if (helper) {
       // A host with pages still lists them when the helper is away.
-      try { real = await helper.windows() } catch (error) { if (!pages.length) throw error }
+      try { real = await helper.windows(options) } catch (error) { if (!pages.length) throw error }
     }
     const all = [...real, ...pages]
     const at = this.now()
@@ -353,10 +357,13 @@ export class DesktopSession {
   get systemChrome(): boolean { return this.registry.helper?.systemChrome ?? this.options.systemChrome ?? this.policy.systemChrome }
 
   /** Every window the caller may know about. Apps policy hides are left out, and macOS's own windows when `systemChrome` is off. */
-  async windows(caller: Caller): Promise<WindowInfo[]> {
+  async windows(caller: Caller, options: { app?: string } = {}): Promise<WindowInfo[]> {
     await this.authorize(caller, 'observe.metadata')
     const chrome = this.systemChrome
-    return (await this.listWindows()).filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true))
+    const app = options.app?.trim().toLowerCase()
+    // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
+    const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v?.toLowerCase().includes(app))
+    return (await this.listWindows(options.app?.trim() ? { app: options.app.trim() } : undefined)).filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w))
   }
 
   /**
@@ -404,12 +411,13 @@ export class DesktopSession {
       await sleep(settleMs)
       windows = await matching()
     }
+    const running = windows.length || !launcher.isRunning ? undefined : await launcher.isRunning(bundle).catch(() => undefined)
     const changed = first !== undefined && (first.length !== windows.length || windows.some(w => !first.includes(w.window)))
     const front = windows.some(w => typeof w.front === 'boolean') ? windows.some(w => w.front === true) : undefined
     this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...(front !== undefined ? { front } : {}) } })
     return {
       app, bundle, activated: activate, ...(front !== undefined ? { front } : {}), windows, waitedMs: this.now() - started,
-      ...(windows.length ? {} : { timedOut: true }), ...(changed ? { settled: true } : {}),
+      ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}), ...(changed ? { settled: true } : {}),
     }
   }
 
@@ -501,6 +509,15 @@ export class DesktopSession {
    */
   private async enterForeground(caller: Caller, reason: string, entered?: (lease: Lease) => void): Promise<() => void> {
     const held = this.leases.holds('foreground', caller.id)
+    const hold = this.foregroundHolds.get(caller.id)
+    if (hold) {
+      // Inside a hold the first foreground step takes the lease and every later one keeps it, so focus is not handed
+      // back (and a context menu dismissed) between steps. The outermost hold gives it back.
+      const lease = await this.lease(caller, 'foreground', undefined, reason)
+      if (!held) hold.owned = true
+      entered?.(lease)
+      return () => {}
+    }
     const leave = (): void => { if (!held && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id) }
     try {
       // Taken first, on its own line: `entered?.(await ...)` evaluates nothing when there is no `entered`, which is
@@ -509,6 +526,24 @@ export class DesktopSession {
       entered?.(lease)
     } catch (error) { leave(); throw error }
     return leave
+  }
+
+  /**
+   * Runs `fn` with the caller's foreground lease kept across every step in it that asks for the foreground. Nothing
+   * is taken when no step does. The first one takes the lease; the outermost hold gives it back once, whether `fn`
+   * returned or threw. Holds nest.
+   */
+  async withForegroundHold<T>(caller: Caller, fn: () => Promise<T>): Promise<T> {
+    const hold = this.foregroundHolds.get(caller.id) ?? { depth: 0, owned: false }
+    this.foregroundHolds.set(caller.id, hold)
+    hold.depth += 1
+    try { return await fn() } finally {
+      hold.depth -= 1
+      if (hold.depth === 0) {
+        this.foregroundHolds.delete(caller.id)
+        if (hold.owned && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id)
+      }
+    }
   }
 
   /** What the OS has put in the way right now, if anything. Never throws. */

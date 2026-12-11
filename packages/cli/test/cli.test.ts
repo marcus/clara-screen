@@ -902,3 +902,46 @@ test('a person refusing the foreground and a blocker on the desktop reach the to
   assert.deepEqual([ok.ok, ok.blocker.kind, toolFailed('desktop_intent', ok)], [true, 'tcc_modal', false])
   rt.session.close()
 })
+
+// Round 4
+
+test('windows --app is a tool argument, a command line flag and in the help', async () => {
+  assert.deepEqual(toolCall(['windows'], {}), { name: 'desktop_windows', args: {} })
+  assert.deepEqual(toolCall(['windows'], { app: 'Numbers' }), { name: 'desktop_windows', args: { app: 'Numbers' } })
+  assert.match((await run('help')).out, /windows \[--app/)
+  const schema = TOOLS.find(t => t.name === 'desktop_windows')!.inputSchema as { properties: Record<string, { type: string }> }
+  assert.equal(schema.properties.app?.type, 'string')
+
+  const { helper, rt } = await runtime()
+  const only = await callTool(rt, 'desktop_windows', { app: 'notes' }) as { windows: { window: number }[] }
+  assert.deepEqual(only.windows.map(w => w.window), [12], 'the helper here ignores app, like an older one, and the list is still filtered')
+  assert.equal(helper.of('windows').at(-1)!.app, 'notes')
+  assert.equal(((await callTool(rt, 'desktop_windows', {})) as { windows: unknown[] }).windows.length, 2)
+  assert.equal(((await callTool(rt, 'desktop_windows', { app: '  ' })) as { windows: unknown[] }).windows.length, 2, 'a blank filter is no filter')
+})
+
+test('desktop_batch holds the foreground across its steps: one lease taken by the first foreground step and given back once at the end', async () => {
+  const { helper, rt } = await runtime()
+  const fgLeases = () => helper.of('lease_set').filter(f => f.foreground === true).length
+  const clears = () => helper.of('lease_clear').length
+  const click = (method: string) => ({ tool: 'desktop_act', args: { act: 'click', window: 11, target: 'point:5,5', method } })
+
+  const before = fgLeases()
+  const none = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_windows' }, { tool: 'desktop_ax', args: { window: 11 } }] }) as { ok: boolean }
+  assert.equal(none.ok, true)
+  assert.equal(fgLeases(), before, 'a batch with no foreground step never takes the foreground')
+
+  const batch = await callTool(rt, 'desktop_batch', { steps: [click('foreground'), { tool: 'desktop_ax', args: { window: 11 } }, click('foreground'), click('foreground')] }) as { ok: boolean; completed: number }
+  assert.deepEqual([batch.ok, batch.completed], [true, 4])
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(fgLeases() - before, 1, 'one foreground lease for three foreground steps')
+  assert.equal(rt.session.leases.holds('foreground', rt.caller.id), false, 'given back at the end')
+  const fgActs = helper.of('act').filter(f => f.method === 'foreground').length
+  assert.equal(fgActs, 3)
+  assert.ok(clears() >= 1)
+
+  // A step that fails stops the batch and still gives the foreground back.
+  const failing = await callTool(rt, 'desktop_batch', { steps: [click('foreground'), { tool: 'desktop_act', args: { act: 'click', window: 999, target: 'point:1,1' } }] }) as { ok: boolean }
+  assert.equal(failing.ok, false)
+  assert.equal(rt.session.leases.holds('foreground', rt.caller.id), false)
+})

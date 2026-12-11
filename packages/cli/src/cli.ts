@@ -15,7 +15,7 @@ Usage: clara-screen [options] <command> [arguments]
 Commands
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
-  windows                               list windows
+  windows [--app Numbers]               list windows; --app keeps one app's (part of its name or bundle id)
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
@@ -122,7 +122,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
   const window = text(flags, 'window') === 'foreground' ? undefined : number(flags, 'window')
   switch (command) {
     case 'health': return { name: 'desktop_health', args: defined({ force: flags.force }) }
-    case 'windows': return { name: 'desktop_windows', args: {} }
+    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app') }) }
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined

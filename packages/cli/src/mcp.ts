@@ -130,7 +130,7 @@ export const TOOLS: readonly ToolDef[] = [
       },
     },
   },
-  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' } } } },
   {
     name: 'desktop_look',
     description: 'Screenshot a window. Returns a shot id and the image path; shot pixels can be used as targets, in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied.',
@@ -248,21 +248,25 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   })
   const results: BatchStepResult[] = []
   let failedAt: number | undefined
-  for (const [i, call] of calls.entries()) {
-    const t0 = Date.now()
-    let entry: BatchStepResult
-    try {
-      const result = await callTool(runtime, call.tool, call.args)
-      entry = { tool: call.tool, ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
-      const missed = entry.ok && call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
-      // The step ran, so its result stays; the error says why the batch does not go on from here.
-      if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
-    } catch (error) {
-      entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
+  // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
+  // focus does not go back to the previous app (and close a context menu) between steps. Given back once at the end.
+  await runtime.session.withForegroundHold(runtime.caller, async () => {
+    for (const [i, call] of calls.entries()) {
+      const t0 = Date.now()
+      let entry: BatchStepResult
+      try {
+        const result = await callTool(runtime, call.tool, call.args)
+        entry = { tool: call.tool, ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
+        const missed = entry.ok && call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
+        // The step ran, so its result stays; the error says why the batch does not go on from here.
+        if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
+      } catch (error) {
+        entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
+      }
+      results.push(entry)
+      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
     }
-    results.push(entry)
-    if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
-  }
+  })
   return {
     ok: failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
@@ -387,7 +391,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const intent = { ...picked, window: windowOf(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
-    case 'desktop_windows': return { windows: await session.windows(caller) }
+    case 'desktop_windows': return { windows: await session.windows(caller, typeof args.app === 'string' && args.app.trim() ? { app: args.app } : {}) }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined

@@ -25,6 +25,8 @@ interface MockOptions {
   strict?: boolean
   /** Like dexter-server: the acknowledgement goes at once and the chunk this long after it, on a real timer. */
   chunkAfterMs?: number
+  /** The acknowledgement of each frame goes this long after it, without holding up the frames behind it. */
+  ackLagMs?: number
 }
 interface Mock {
   /** Sizes warmed so far. They outlive a connection, as they do in the real server. */
@@ -106,7 +108,8 @@ async function mockVlaServer(options: MockOptions = {}): Promise<Mock> {
           send({ type: 'keepalive' })
           send({ type: 'actions', session_id: m.session_id, rows, first_frame_id: m.frame_id + 1, read_frame_id: m.frame_id, inference_ms: 12.5, ...(current.status && !left.length ? { step_status: current.status } : current.status && current.rows.length <= 1 ? { step_status: current.status } : {}) })
         }
-        send({ type: 'obs_ack', session_id: m.session_id, frame_id: m.frame_id })
+        if (options.ackLagMs) setTimeout(() => { if (!socket.destroyed) send({ type: 'obs_ack', session_id: m.session_id, frame_id: m.frame_id }) }, options.ackLagMs)
+        else send({ type: 'obs_ack', session_id: m.session_id, frame_id: m.frame_id })
       }
     }
     let buffer = Buffer.alloc(0), parts: Buffer[] = []
@@ -895,5 +898,39 @@ test('over a real WebSocket, a chunk slower than a frame (45 ms at 30 Hz) is tak
     // The connection is still in step: a second instruction on a fresh session works.
     const second = await vla.run(new FakeSurface(), 'Click "Save"')
     assert.equal(second.outcome, 'released:left')
+  } finally { await mock.close() }
+})
+
+test('acknowledgements are pipelined: a 50 ms ack lag does not cap the 30 Hz frame rate, and maxInFlightAcks 1 is the old send-and-wait', async () => {
+  const hold: Script = () => ({ rows: [[0.5, 0.5, 0, 0, 0]] })
+  const mock = await mockVlaServer({ controlHz: 30, ackLagMs: 50, script: hold })
+  try {
+    const frames = async (maxInFlightAcks: number) => {
+      const vla = new VlaBackend({ endpoints: [mock.url], connect: connectVlaWebSocket, recvTimeoutMs: 2_000, maxInFlightAcks })
+      const result = await vla.run(new FakeSurface(), 'Wait', { timeoutMs: 600 })
+      assert.equal(result.outcome, 'timeout')
+      return result
+    }
+    const piped = await frames(4)
+    const serial = await frames(1)
+    // 600 ms at 30 Hz is 18 frames; one frame per 50 ms ack is about 11.
+    assert.ok(piped.frames >= 14, `pipelined ran ${piped.frames} frames in 600 ms`)
+    assert.ok(serial.frames <= 12, `unpipelined ran ${serial.frames} frames`)
+    assert.ok(piped.frames > serial.frames)
+    // The session ended cleanly with acks still owed, and the server is free for the next client.
+    assert.ok(mock.received.some(m => m.type === 'session_end'))
+    const after = await new VlaBackend({ endpoints: [mock.url], connect: connectVlaWebSocket, recvTimeoutMs: 2_000 }).run(new FakeSurface(), 'Wait', { timeoutMs: 100 })
+    assert.equal(after.outcome, 'timeout')
+  } finally { await mock.close() }
+})
+
+test('a pipelined run holds at maxInFlightAcks unacknowledged frames and stops waiting once the model says it is done', async () => {
+  const mock = await mockVlaServer({ controlHz: 1000, ackLagMs: 40, script: () => ({ rows: [[0.5, 0.5, 0, 0, 0]], status: 'complete' }) })
+  try {
+    const vla = new VlaBackend({ endpoints: [mock.url], connect: connectVlaWebSocket, recvTimeoutMs: 2_000, maxInFlightAcks: 2 })
+    const result = await vla.run(new FakeSurface(), 'Wait', { endRule: 'status', timeoutMs: 2_000 })
+    assert.equal(result.outcome, 'status:complete')
+    // At 1000 Hz the loop would run away; with two frames allowed in flight it sits at the ack lag instead.
+    assert.ok(result.frames <= 2 + Math.ceil(result.elapsedMs / 40) * 2, `${result.frames} frames in ${result.elapsedMs} ms`)
   } finally { await mock.close() }
 })
