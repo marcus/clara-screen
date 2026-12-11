@@ -32,6 +32,7 @@ public struct ActRequest {
   public var settle: Double = 0.2
 
   public static let maxText = 10_000
+  static let focusNeedsTarget = "focus needs target, or method foreground to bring the window forward"
   public init(op: ActOp, window: UInt32) { self.op = op; self.window = window }
 
   public static func parse(_ r: Request) throws -> ActRequest {
@@ -89,7 +90,8 @@ public struct ActRequest {
   func validate() throws {
     func need(_ ok: Bool, _ msg: String) throws { if !ok { throw ScreenError(.badRequest, msg) } }
     switch op {
-    case .press, .focus: try need(target != nil, "\(op.rawValue) needs target")
+    case .press: try need(target != nil, "press needs target")
+    case .focus: try need(target != nil || method == .foreground, Self.focusNeedsTarget)
     case .action: try need(target != nil && action != nil, "action needs target {ref} and name")
     case .setValue: try need(target != nil && text != nil, "set_value needs target and text")
     case .click, .scroll: try need(target != nil, "\(op.rawValue) needs target")
@@ -118,7 +120,13 @@ public enum Methods {
     switch a.op {
     case .action: return .axAction
     case .setValue: return .axSetValue
-    case .focus: return .axFocus
+    case .focus:
+      // Without a target it brings the whole window forward, which only the foreground method may do.
+      if a.target == nil {
+        guard a.method == .foreground else { throw ScreenError(.badRequest, ActRequest.focusNeedsTarget) }
+        return .foreground
+      }
+      return .axFocus
     case .press, .click:
       if a.method == .foreground { return .foreground }
       let plainLeft = a.button == .left && a.count == 1 && a.mods.isEmpty

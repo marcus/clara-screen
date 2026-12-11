@@ -163,7 +163,9 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     }
   }
 
-  func jpeg(_ frame: Frame, cursor: CGPoint?) throws -> String {
+  /// The frame as a JPEG with its encoded size. The cursor is drawn on the whole frame first; `crop` (top-left pixels)
+  /// then cuts it to exactly crop.width x crop.height, black where the crop runs past the frame.
+  func jpeg(_ frame: Frame, cursor: CGPoint?, crop: CGRect? = nil) throws -> (base64: String, width: Int, height: Int) {
     var image = frame.image
     if let cursor {
       let pixels = CGSize(width: image.width, height: image.height)
@@ -189,13 +191,27 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
       guard let marked = ctx.makeImage() else { throw ScreenError(.failed, "cannot composite cursor") }
       image = marked
     }
+    if let crop {
+      let w = Int(crop.width), h = Int(crop.height)
+      guard w >= 1, h >= 1,
+            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+        throw ScreenError(.failed, "cannot crop frame")
+      }
+      ctx.setFillColor(gray: 0, alpha: 1)
+      ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+      ctx.interpolationQuality = .none
+      ctx.draw(image, in: FrameCrop.drawRect(image: CGSize(width: image.width, height: image.height), crop: crop))
+      guard let cut = ctx.makeImage() else { throw ScreenError(.failed, "cannot crop frame") }
+      image = cut
+    }
     let data = NSMutableData()
     guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
       throw ScreenError(.failed, "cannot create JPEG encoder")
     }
     CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: config.jpegQuality] as CFDictionary)
     guard CGImageDestinationFinalize(dest) else { throw ScreenError(.failed, "cannot encode frame") }
-    return data.base64EncodedString()
+    return (data.base64EncodedString(), image.width, image.height)
   }
 }
 
@@ -287,11 +303,11 @@ final class WindowStreams {
     do {
       try stream.checkGeometry()
       let frame = try stream.frame(after: options.after, timeout: options.timeout)
-      let jpeg = try stream.jpeg(frame, cursor: options.cursor)
+      let jpeg = try stream.jpeg(frame, cursor: options.cursor, crop: options.crop)
       try stream.checkGeometry()
       try stream.checkActive()
-      return ["stream": id, "seq": frame.seq, "ts_ms": frame.timestampMS, "width": frame.image.width,
-              "height": frame.image.height, "jpeg_base64": jpeg]
+      return ["stream": id, "seq": frame.seq, "ts_ms": frame.timestampMS, "width": jpeg.width,
+              "height": jpeg.height, "jpeg_base64": jpeg.base64]
     } catch let error as ScreenError where error.code != .timeout {
       stream.stop(error)
       throw error

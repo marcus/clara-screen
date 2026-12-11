@@ -125,4 +125,39 @@ final class FrameStreamTests: XCTestCase {
     XCTAssertEqual(RequestGate.lane("stream_stop"), .priority)
     XCTAssertEqual(RequestGate.lane("stream_frame"), .worker)
   }
+
+  func testFrameWireCrop() throws {
+    XCTAssertNil(try Request([:]).streamFrameOptions().crop)
+    let o = try Request(["crop": ["x": 15, "y": 0, "w": 1250, "h": 753]]).streamFrameOptions()
+    XCTAssertEqual(o.crop, CGRect(x: 15, y: 0, width: 1250, height: 753))
+    let bad: [Any] = [["x": -1, "y": 0, "w": 10, "h": 10], ["x": 0, "y": -1, "w": 10, "h": 10], ["x": 0, "y": 0, "w": 0, "h": 10],
+                      ["x": 0, "y": 0, "w": 10, "h": 0], ["x": 0.5, "y": 0, "w": 10, "h": 10], ["x": 0, "y": 0, "w": 10.5, "h": 10],
+                      ["x": 0, "y": 0, "w": 10], ["x": 0, "y": 0, "w": true, "h": 10], ["x": "0", "y": 0, "w": 10, "h": 10],
+                      ["x": 0, "y": 0, "w": FrameCrop.maxSide + 1, "h": 10], ["x": 0, "y": 0, "width": 10, "height": 10],
+                      [0, 0, 10, 10], "full", NSNull()]
+    for crop in bad {
+      XCTAssertThrowsError(try Request(["crop": crop]).streamFrameOptions(), "\(crop)") {
+        XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest)
+      }
+    }
+  }
+
+  func testCropGeometryMapsATopLeftCropIntoABottomLeftContext() {
+    let image = CGSize(width: 1280, height: 1090)
+    // The whole frame draws in place.
+    XCTAssertEqual(FrameCrop.drawRect(image: image, crop: CGRect(x: 0, y: 0, width: 1280, height: 1090)), CGRect(x: 0, y: 0, width: 1280, height: 1090))
+    // The top 1011 rows: the image's top edge sits on the context's top edge (y 1011), its bottom 79 rows below 0.
+    let top = FrameCrop.drawRect(image: image, crop: CGRect(x: 0, y: 0, width: 1280, height: 1011))
+    XCTAssertEqual(top, CGRect(x: 0, y: -79, width: 1280, height: 1090)); XCTAssertEqual(top.maxY, 1011)
+    // Rows 79 and down: the image's bottom edge sits on the context's bottom edge.
+    XCTAssertEqual(FrameCrop.drawRect(image: image, crop: CGRect(x: 0, y: 79, width: 1280, height: 1011)).minY, 0)
+    // A crop from x 15 shifts the image left by 15.
+    XCTAssertEqual(FrameCrop.drawRect(image: CGSize(width: 1280, height: 753), crop: CGRect(x: 15, y: 0, width: 1250, height: 753)),
+                   CGRect(x: -15, y: 0, width: 1280, height: 753))
+    // A crop past the frame keeps its own size: the image covers only part of the context.
+    let over = FrameCrop.drawRect(image: CGSize(width: 100, height: 50), crop: CGRect(x: 90, y: 40, width: 30, height: 30))
+    XCTAssertEqual(over, CGRect(x: -90, y: 20, width: 100, height: 50))
+    XCTAssertEqual(over.intersection(CGRect(x: 0, y: 0, width: 30, height: 30)), CGRect(x: 0, y: 20, width: 10, height: 10),
+                   "the frame's bottom-right 10x10 lands in the crop's top-left")
+  }
 }

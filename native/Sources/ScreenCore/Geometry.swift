@@ -99,6 +99,48 @@ public enum WindowSpace {
   public static func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
 }
 
+/// Where the agent's cursor starts and ends for one action, so it reads as one hand that stays where it last was
+/// rather than flying in afresh for every call. Pure: the overlay supplies what it remembers.
+public enum CursorPath {
+  /// A hidden cursor's position is remembered this long.
+  public static let memory: TimeInterval = 30
+  /// The cursor stays up this long after its last lease ends, so one-shot calls in a row do not blink it.
+  public static let linger: TimeInterval = 1.5
+  /// A parked cursor this close to the window still belongs to it.
+  public static let nearWindow: CGFloat = 40
+  /// A cursor with no remembered position appears this far up and left of its first target.
+  public static let entryOffset = CGPoint(x: -22, y: -16)
+
+  public struct Move: Equatable {
+    public var from: CGPoint, to: CGPoint
+    public var duration: Double   // 0: placed, no glide
+    public init(from: CGPoint, to: CGPoint, duration: Double) { self.from = from; self.to = to; self.duration = duration }
+  }
+
+  /// Whether the last position still counts: the cursor is showing, or was active under `memory` seconds ago.
+  public static func remembered(last: CGPoint?, age: TimeInterval?, visible: Bool) -> CGPoint? {
+    guard let last else { return nil }
+    if visible { return last }
+    guard let age, age >= 0, age < memory else { return nil }
+    return last
+  }
+
+  /// `target` nil is an action with no point (typing, keys): the cursor stays parked where it was when that is in or
+  /// near the window, else sits at the window's middle; it never travels. With a target it glides from where it was,
+  /// and a cursor with no remembered position appears next to the target.
+  public static func plan(target: CGPoint?, window: CGRect, last: CGPoint?, age: TimeInterval?, visible: Bool) -> Move {
+    let known = remembered(last: last, age: age, visible: visible)
+    guard let target else {
+      if let known, window.insetBy(dx: -nearWindow, dy: -nearWindow).contains(known) { return Move(from: known, to: known, duration: 0) }
+      let c = WindowSpace.center(window)
+      return Move(from: c, to: c, duration: 0)
+    }
+    if let known { return Move(from: known, to: target, duration: known == target ? 0 : Glide.duration(from: known, to: target)) }
+    let from = CGPoint(x: target.x + entryOffset.x, y: target.y + entryOffset.y)
+    return Move(from: from, to: target, duration: Glide.duration(from: from, to: target))
+  }
+}
+
 /// The agent cursor's glide: a quadratic Bézier with a perpendicular bend so it reads as a hand moving, not a teleport.
 /// The curve follows Peekaboo's AgentCursorView (MIT, Peter Steinberger).
 public enum Glide {

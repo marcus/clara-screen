@@ -381,7 +381,7 @@ final class Helper {
   func stopAgent(_ id: String) {
     let gone = leases.clear(agent: id)
     dropped(gone)
-    overlay.hide(agent: id)
+    overlay.hide(agent: id, linger: false)
     server.broadcast(["event": "agent_stop", "agent": id, "leases": gone.map(\.id)])
   }
 
