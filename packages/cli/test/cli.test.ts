@@ -369,10 +369,12 @@ test('quit asks an app to stop from the command line and over MCP, and the help 
 
 /** A helper whose windows, captures and act replies a test sets. */
 class ScriptedHelper extends MemoryHelper {
+  tree?: (fields: Record<string, any>) => HelperReply
   capture: Record<string, unknown> = {}
   act: (fields: Record<string, any>) => HelperReply = f => ({ method_used: f.method ?? 'auto' })
   override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
     const reply = await super.request(op, op === 'act' ? { ...fields, method: undefined } : fields)
+    if (op === 'ax_tree' && this.tree) return this.tree(fields)
     if (op === 'capture') return { ...reply, ...this.capture }
     if (op === 'act') return this.act(fields as Record<string, any>)
     return reply
@@ -495,8 +497,10 @@ test('an act reports its effect at the top level, and a batch step that requires
   type Batch = { ok: boolean; completed: number; failedAt?: number; stopped?: boolean; results: { ok: boolean; result?: any; error?: { code: string; message: string; retryable?: boolean; detail?: any } }[] }
   const typed = (): number => helper.of('act').filter(a => a.act === 'type').length
 
-  // Without the flag the batch goes on, as it always did: the result still says no_effect.
-  const blind = await callTool(rt, 'desktop_batch', { steps: [cell, type] }) as Batch
+  // Guard the dependency by default. A caller that knows the cell is already selected can opt out.
+  const automatic = await callTool(rt, 'desktop_batch', { steps: [cell, type] }) as Batch
+  assert.deepEqual([automatic.ok, automatic.failedAt, automatic.stopped, typed()], [false, 0, true, 0])
+  const blind = await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: false }, type] }) as Batch
   assert.deepEqual([blind.ok, blind.completed, blind.results[0]!.result.effect, typed()], [true, 2, 'no_effect', 1])
 
   // With it, the text is never typed into the wrong cell.
@@ -944,4 +948,43 @@ test('desktop_batch holds the foreground across its steps: one lease taken by th
   const failing = await callTool(rt, 'desktop_batch', { steps: [click('foreground'), { tool: 'desktop_act', args: { act: 'click', window: 999, target: 'point:1,1' } }] }) as { ok: boolean }
   assert.equal(failing.ok, false)
   assert.equal(rt.session.leases.holds('foreground', rt.caller.id), false)
+})
+
+test('batch guards the next keyboard input in that window through reads, reports unknowns and stops on intercepted acts', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const call = async (...steps: object[]) => (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps } } }))!.result as { isError: boolean; structuredContent: any }
+  const doubleClick = { tool: 'desktop_act', args: { window: '11', act: 'click', count: 2, target: 'point:24,50' } }
+  const read = { tool: 'desktop_ax', args: { window: 11 } }
+  const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['ctrl+a'] } }
+  const type = { tool: 'desktop_act', args: { window: 11, act: 'type', text: '2.5' } }
+  helper.act = f => ({ effect: f.act === 'click' || f.act === 'press' ? 'no_effect' : 'unknown' })
+  for (const click of [doubleClick, { tool: 'desktop_intent', args: { window: 11, intent: 'click', target: 'Save' } }]) {
+    const response = await call(click, read, keys, type)
+    assert.deepEqual([response.isError, response.structuredContent.failedAt, response.structuredContent.results.length], [true, 0, 1])
+  }
+  assert.deepEqual(helper.of('act').map(a => a.act), ['click', 'press'])
+  assert.deepEqual((await call(doubleClick, read)).structuredContent.unverified, [0])
+  helper.act = () => ({ effect: 'unknown' })
+  const uncertain = await call(doubleClick, read, keys, type)
+  assert.deepEqual([uncertain.isError, uncertain.structuredContent.unverified], [false, [0, 2, 3]])
+  helper.act = () => ({ effect: 'changed', blocked_by: { window: 42 } })
+  const intercepted = await call(doubleClick, keys)
+  assert.deepEqual([intercepted.isError, intercepted.structuredContent.results[0].error.detail.blockedBy, intercepted.structuredContent.results.length], [true, { window: 42 }, 1])
+  rt.session.close()
+})
+
+test('batch accepts the CLI menu path and refuses ambiguous intent names before acting', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const menu = { tool: 'desktop_intent', args: { window: 11, verb: 'menu', path: 'File > Delete', strategy: 'ax' } }
+  await assert.rejects(callTool(rt, 'desktop_batch', { steps: [menu, { ...menu, args: { ...menu.args, intent: 'click' } }] }), /conflicting verb/)
+  assert.equal(helper.of('act').length, 0)
+  helper.tree = () => ({ text: 'e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Delete"', refs: 2 })
+  const result = await callTool(rt, 'desktop_batch', { steps: [menu] }) as { ok: boolean }
+  assert.equal(result.ok, true)
+  assert.deepEqual(helper.of('act').map(f => f.target.ref), ['e1', 'e2'])
+  const help = (await run('help')).out
+  for (const term of ['desktop_intent', 'desktop_ax', 'native drag needs --method foreground', 'Drink\\tPrice', 'unverified']) assert.ok(help.includes(term), term)
+  rt.session.close()
 })

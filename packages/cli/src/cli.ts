@@ -36,7 +36,8 @@ Commands
   act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
-         drag also takes --from P for --target, as intent drag does; --method foreground takes the foreground itself
+         native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
+         for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
@@ -44,8 +45,11 @@ Commands
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
-                                        a step with "requireEffect": true stops the batch as no_effect when its act
-                                        changed nothing (click a cell, then type); "changed" also stops on unknown
+                                        click or press before keys/type in that window stops on no_effect by default
+                                        requireEffect false opts out, true rejects no_effect, "changed" rejects unknown too
+                                        ok covers delivery and checks. unverified lists steps without observed changes
+                                        tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
+                                        use desktop_intent with verb and e.g. path "File>Export"
   lease list|hold|release [--window N|foreground]
   tools                                 the tool table shared with the MCP server
   call <tool> [--args '{...}']          run any tool with JSON arguments

@@ -120,7 +120,7 @@ export const TOOLS: readonly ToolDef[] = [
       properties: {
         verb: { type: 'string', enum: [...INTENT_VERBS] }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
         text: { type: 'string', description: 'set_field: the text to put in the field.' },
-        path: { type: 'array', items: { type: 'string' }, description: 'menu: item names from the menu bar down, such as ["File", "Export", "PNG"].' },
+        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Menu items from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG".' },
         targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
         container: TARGET,
         strategy: { type: 'string', enum: [...STRATEGIES] },
@@ -143,7 +143,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act, delivered exactly as asked. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. A refusal names a blocker on the desktop in error.detail.blocker.',
+    description: 'One low-level act. Native drag needs method foreground. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. A refusal names a blocker on the desktop in error.detail.blocker.',
     inputSchema: {
       type: 'object', required: ['act', 'window'],
       properties: {
@@ -171,11 +171,11 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: 'Run several tool calls in order on one connection and one window lease: no start-up cost per step, and the agent cursor stays put between them. For typing into cells, filling a form, or any run of steps planned ahead. Stops at the first step that fails unless continueOnError is set. A step with requireEffect: true fails as no_effect when its act was delivered and changed nothing (a background click that selected no cell), so the steps after it do not type into the wrong place; requireEffect: "changed" also fails it when the effect is unknown. Returns ok, completed, failedAt and a result or error per step.',
+    description: 'Run planned steps in order on one connection. Holds the foreground across steps that request it. A click or press followed by keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
-        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name, such as desktop_act.' }, args: { type: 'object' }, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
+        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, desktop_ax or desktop_look to verify.' }, args: { type: 'object' }, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
         continueOnError: { type: 'boolean' },
       },
     },
@@ -223,6 +223,8 @@ export interface BatchResult {
   failedAt?: number
   /** True when steps after the failure were not run. */
   stopped?: boolean
+  /** Delivered acts and intents with no observed change, including unknown effects. */
+  unverified?: number[]
   results: BatchStepResult[]
 }
 
@@ -234,8 +236,8 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   const steps = args.steps
   if (!Array.isArray(steps) || !steps.length) throw bad('steps is a list of {tool, args}, at least one')
   if (steps.length > MAX_BATCH_STEPS) throw bad(`a batch takes at most ${MAX_BATCH_STEPS} steps`)
-  // The whole list is checked before the first step runs: a typo in step 9 must not leave steps 1 to 8 done.
-  const calls = steps.map((step, i) => {
+  // Validate the envelope before running. Targets and refs are resolved on the desktop left by the previous step.
+  const calls = steps.map((step, i): { tool: string; args: Args; requireEffect: boolean | 'changed' | undefined } => {
     const s = step as { tool?: unknown; args?: unknown; requireEffect?: unknown; expectChanged?: unknown } | null
     if (!s || typeof s !== 'object' || typeof s.tool !== 'string') throw bad(`steps[${i}] needs a tool name`)
     if (s.tool === 'desktop_batch') throw bad(`steps[${i}]: a batch cannot hold a batch`)
@@ -244,8 +246,25 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     const wanted = s.requireEffect ?? s.expectChanged
     if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is true or "changed"`)
     if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
-    return { tool: s.tool, args: (s.args ?? {}) as Args, ...(wanted ? { requireEffect: wanted as true | 'changed' } : {}) }
+    let input = (s.args ?? {}) as Args
+    // Agents also spell the verb as "intent" in batch JSON. Reject conflicting names before any input.
+    if (s.tool === 'desktop_intent' && input.intent !== undefined) {
+      if (input.verb !== undefined && input.verb !== input.intent) throw bad(`steps[${i}]: conflicting verb and intent`)
+      input = { ...input, verb: input.intent }
+    }
+    return { tool: s.tool, args: input, requireEffect: wanted }
   })
+  // A read or a step in another window does not remove the dependency. The next input in this window decides.
+  const keyboardNext = new Set<number>()
+  for (const call of calls.toReversed()) {
+    if (call.tool !== 'desktop_act' && call.tool !== 'desktop_intent') continue
+    const window = Number(call.args.window)
+    const action = call.tool === 'desktop_act' ? call.args.act : call.args.verb
+    if (keyboardNext.has(window) && (action === 'click' || action === 'press')) call.requireEffect ??= true
+    if (action === 'type' || action === 'keys') keyboardNext.add(window)
+    else keyboardNext.delete(window)
+  }
+  const unverified: number[] = []
   const results: BatchStepResult[] = []
   let failedAt: number | undefined
   // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
@@ -257,9 +276,14 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       try {
         const result = await callTool(runtime, call.tool, call.args)
         entry = { tool: call.tool, ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
-        const missed = entry.ok && call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
-        // The step ran, so its result stays; the error says why the batch does not go on from here.
-        if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
+        if (entry.ok && (call.tool === 'desktop_act' || call.tool === 'desktop_intent')) {
+          const intercepted = call.tool === 'desktop_act' && isObject(result) && result.blockedBy
+          const missed = intercepted
+            ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
+          if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
+          else if (effectOf(result) !== 'changed') unverified.push(i)
+        }
       } catch (error) {
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
@@ -269,6 +293,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   })
   return {
     ok: failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
+    ...(unverified.length ? { unverified } : {}),
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
   }
 }
@@ -286,7 +311,7 @@ function effectMissed(step: number, result: unknown, required: true | 'changed')
   const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
   const message = effect === 'no_effect'
-    ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing, so the batch stopped before the steps that depend on it; look again, or retry it with method foreground`
+    ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with method foreground. Set requireEffect false for an already selected target.`
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
   return new ScreenRefusal('no_effect', message, { retryable: true, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
@@ -388,6 +413,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
       const picked = pick(args, ['verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
+      if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split('>').map(part => part.trim())
       const intent = { ...picked, window: windowOf(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
