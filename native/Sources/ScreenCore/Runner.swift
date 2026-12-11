@@ -189,6 +189,7 @@ public extension Platform {
 /// can say whether the same call is safe to send again from what was delivered, never from its error code.
 final class Delivery {
   var left = false
+  var combosSent = 0
   var typed = 0   // characters whose key went down
 }
 
@@ -247,10 +248,18 @@ public final class Runner<P: Platform> {
   }
 
   /// Runs one action. A failure carries `retryable` (nothing left the helper, so the same call is safe to send again)
-  /// and, once typing began, `typed_chars`.
+  /// and progress counts for partial text or key sequences.
   public func act(_ a: ActRequest) throws -> JSON {
     let d = Delivery()
     do { return try run(a, d) } catch var e as ScreenError {
+      // Even a final confirm can lose focus after typing. A foreground retry would replay the prefix.
+      if e.code == .needsForeground && (d.typed > 0 || d.combosSent > 0) {
+        var extra = e.extra
+        extra["reason"] = "focus_changed"
+        e = ScreenError(.failed, "keyboard focus left window \(a.window) during input, so the remaining keys were not sent",
+                        retryable: false, extra: extra)
+      }
+      if d.combosSent > 0 { e.extra["combos_sent"] = d.combosSent }
       if e.retryable == nil { e.retryable = !d.left }
       if d.typed > 0, e.extra["typed_chars"] == nil { e.extra["typed_chars"] = d.typed }
       throw e
@@ -977,7 +986,8 @@ public final class Runner<P: Platform> {
       if needsRefresh { session.checkedAt = stamp }
       var tookFocus = false
       let pressingNow = (left && !session.leftDown) || (right && !session.rightDown)
-      if session.broughtWindowId != id || (needsRefresh && !session.leftDown && !session.rightDown && !isFront(w, keyboard: false)) {
+      let shouldBringForward = session.broughtWindowId != id || (needsRefresh && !session.leftDown && !session.rightDown && !isFront(w, keyboard: false))
+      if shouldBringForward {
         pointerSessions[lease.id] = session   // from here a failure still leaves the session to release
         tookFocus = try bringForward(w, keyboard: false, Delivery(), agent: lease.agent.id, since: stamp)
         session.broughtWindowId = id
@@ -987,7 +997,7 @@ public final class Runner<P: Platform> {
         throw ScreenError(.failed, "\(top.app) is in front of that point; nothing was pressed", retryable: true)
       }
       // Raising an app or refreshing its geometry can take long enough for a stop, lock or takeover.
-      if needsRefresh {
+      if needsRefresh || shouldBringForward {
         _ = try leases.check(lease: lease.id, window: id, foreground: true, now: now())
         if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
       }
@@ -1498,11 +1508,13 @@ public final class Runner<P: Platform> {
         // A background app drops Cmd key events posted to it, so a Cmd combo its menu bar lists is pressed there.
         d.left = true   // a menu press or key events: either way input leaves now
         if !foreground, a.method == .auto, combo.mods.contains(.cmd), let item = platform.triggerMenuShortcut(pid: w.pid, combo: combo) {
+          d.combosSent += 1
           menuItems.append(item)
           continue
         }
         menuItems.append(nil)
         for k in Keys.events(combo) { platform.post(.key(k), pid: w.pid, window: w, foreground: foreground); platform.pause(0.001) }
+        d.combosSent += 1
       }
     case .action, .setValue, .focus:
       throw ScreenError(.badRequest, "\(a.op.rawValue) is accessibility only")

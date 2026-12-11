@@ -72,6 +72,7 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
     detail: {
       helper: true, helperCode,
       ...(typeof message.reason === 'string' ? { reason: message.reason } : {}),
+      ...(typeof message.combos_sent === 'number' ? { combosSent: message.combos_sent } : {}),
       ...(typeof message.typed_chars === 'number' ? { typedChars: message.typed_chars } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(typeof message.window === 'number' ? { window: message.window } : {}),

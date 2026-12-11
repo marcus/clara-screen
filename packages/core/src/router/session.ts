@@ -216,7 +216,7 @@ export class DesktopSession {
   private audit?: AuditSink
   private options: SessionOptions
   private unsubscribeLeases: () => void
-  private clearing = new Map<LeaseKey, Promise<boolean | undefined>>()
+  private clearing = new Map<LeaseKey, { lease: Lease; result: Promise<boolean | undefined> }>()
   private announced = new Map<string, number>()
   private windowCache = new Map<number, { info: WindowInfo; at: number }>()
   private lastUserInput?: number
@@ -263,7 +263,7 @@ export class DesktopSession {
     this.unsubscribe?.()
     this.leases.endAll('released')
     this.unsubscribeLeases()
-    await Promise.all(this.clearing.values())
+    await Promise.all(Array.from(this.clearing.values(), clear => clear.result))
   }
 
   /** True while a person is working, false once they have been idle for `userIdleMs`, undefined when it is not yet known. */
@@ -413,8 +413,11 @@ export class DesktopSession {
     const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app)
     // Only an app with no window yet can be showing a splash screen next.
     const fresh = !(await matching()).length
-    const leave = activate ? await this.enterForeground(caller, `open ${app}`) : undefined
-    try { await launcher.launch(app, { activate }) } catch (error) {
+    let leave: LeaveForeground | undefined
+    try {
+      if (activate) leave = await this.enterForeground(caller, `open ${app}`)
+      await launcher.launch(app, { activate })
+    } catch (error) {
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
       throw error
     } finally { await leave?.() }
@@ -506,8 +509,9 @@ export class DesktopSession {
     return lease
   }
   release(caller: Caller, window: LeaseKey): Promise<boolean | undefined> {
-    this.leases.release(window, caller.id)
-    return this.clearing.get(window) ?? Promise.resolve(undefined)
+    const released = this.leases.release(window, caller.id)
+    const clear = this.clearing.get(window)
+    return clear?.lease === released ? clear.result : Promise.resolve(undefined)
   }
   /** Gives back everything a caller holds: its session ended. */
   end(caller: Caller): void { this.leases.endCaller(caller.id) }
@@ -520,7 +524,7 @@ export class DesktopSession {
     if (!helper || (typeof lease.key === 'number' && lease.key < 0)) return
     // Do not race the preceding holder's handback, which can still be restoring focus.
     const pending = this.clearing.get(lease.key)
-    if (pending) await pending
+    if (pending) await pending.result
     if (this.leases.get(lease.key) !== lease) throw new ScreenRefusal('not_held', 'the lease ended before the helper could grant it')
     const now = this.now()
     if ((this.announced.get(lease.id) ?? 0) > now + HELPER_LEASE_MS / 3) return
@@ -538,8 +542,8 @@ export class DesktopSession {
   private forgetHelperLease(lease: Lease): void {
     if (!this.announced.delete(lease.id) || !this.registry.helper) return
     const pending = this.registry.helper.leaseClear(lease.id).catch(() => undefined)
-    this.clearing.set(lease.key, pending)
-    void pending.then(() => { if (this.clearing.get(lease.key) === pending) this.clearing.delete(lease.key) })
+    this.clearing.set(lease.key, { lease, result: pending })
+    void pending.then(() => { if (this.clearing.get(lease.key)?.result === pending) this.clearing.delete(lease.key) })
   }
 
   /**
@@ -638,7 +642,10 @@ export class DesktopSession {
   /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
   async ax(caller: Caller, options: AxOptions): Promise<AxResult> {
     const { waitMs, ...query } = options
-    if (waitMs === undefined) return this.readAx(caller, query)
+    if (waitMs === undefined) {
+      await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
+      return this.readAx(query)
+    }
     if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30_000) throw new ScreenRefusal('bad_request', 'waitMs must be an integer from 0 to 30000')
     const filters = [query.query, query.exactName, query.role].filter(v => v !== undefined)
     if (!filters.length || filters.some(v => typeof v !== 'string' || !v.trim()) || query.skeleton) {
@@ -648,11 +655,19 @@ export class DesktopSession {
     if (outline && (query.exactName || query.role || query.ref || query.menubar)) {
       throw new ScreenRefusal('bad_request', 'waiting for a CDP outline supports query only')
     }
+    const authorized = await this.windowInfo(query.window)
+    await this.authorize(caller, 'observe.ax', authorized)
     const start = performance.now()
     const elapsed = () => Math.round(performance.now() - start)
     let reads = 0
     for (;;) {
-      const result = await this.readAx(caller, { ...query, fresh: true })
+      if (reads) {
+        const current = await this.windowInfo(query.window)
+        if (current.bundle !== authorized.bundle || current.pid !== authorized.pid || current.systemChrome !== authorized.systemChrome) {
+          throw new ScreenRefusal('no_window', 'The target window changed during the AX wait.')
+        }
+      }
+      const result = await this.readAx({ ...query, fresh: true })
       reads++
       // Open surface headers, truncation notices and omitted rows can all produce text with no matches.
       const matched = outline ? result.text.trim() !== '' : result.refs > 0
@@ -665,9 +680,7 @@ export class DesktopSession {
     }
   }
 
-  private async readAx(caller: Caller, options: AxTreeOptions): Promise<AxResult> {
-    const info = await this.windowInfo(options.window)
-    await this.authorize(caller, 'observe.ax', info)
+  private async readAx(options: AxTreeOptions): Promise<AxResult> {
     const page = this.registry.cdpFor(options.window)
     if (page && (options.window < 0 || !this.registry.ax)) {
       const text = String(await page.evaluate(DOM_OUTLINE) ?? '')

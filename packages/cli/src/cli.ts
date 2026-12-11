@@ -33,8 +33,8 @@ Commands
   ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n] [--wait-ms n]
                                         --exact-name with --role finds the one element with exactly that name;
                                         --skeleton lists only the containers; --fresh reads past the helper's cache;
-                                        --wait-ms 5000 polls fresh reads for a query, role or exact name and fails on timeout
-                                        the budget limits new reads. CDP pages support --query for waits
+                                        --wait-ms 5000 polls fresh reads for a query, role or exact name.
+                                        The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
                                         --max-bytes is the budget for the text (512 to 65536)
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
@@ -51,7 +51,7 @@ Commands
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
-                                        click or press before keys/type in that window stops on no_effect by default
+                                        click or press before untargeted keys/type in that window stops on no_effect by default
                                         requireEffect false opts out, true rejects no_effect, "changed" rejects unknown too
                                         ok covers delivery and checks. unverified lists steps without observed changes
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}

@@ -116,9 +116,10 @@ export const TOOLS: readonly ToolDef[] = [
     name: 'desktop_intent',
     description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. strategy pins one route family; strategy vla with no pointer model reachable fails as vla_unavailable.`,
     inputSchema: {
-      type: 'object', required: ['verb', 'window'],
+      type: 'object', required: ['window'],
       properties: {
-        verb: { type: 'string', enum: [...INTENT_VERBS] }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
+        verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
+        intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
         text: { type: 'string', description: 'set_field: the text to put in the field.' },
         path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Menu items from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG".' },
         targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
@@ -171,7 +172,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: 'Run planned steps in order on one connection. Holds the foreground across steps that request it. When available, focusRestored reports the final handback. A click or press followed by keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
+    description: 'Run planned steps in order on one connection. Holds the foreground across steps that request it. When available, focusRestored reports the final handback. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
@@ -230,6 +231,12 @@ export interface BatchResult {
   results: BatchStepResult[]
 }
 
+function intentArgs(input: Args, prefix = ''): Args {
+  if (input.intent === undefined) return input
+  if (input.verb !== undefined && input.verb !== input.intent) throw bad(prefix + 'conflicting verb and intent')
+  return { ...input, verb: input.intent }
+}
+
 /**
  * Tool calls in order on one runtime. The session keeps the caller's window lease from one step to the next, so the
  * helper sees one continuous holder. A step fails by throwing a refusal or by a result its own tool counts as failed.
@@ -248,13 +255,9 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     const wanted = s.requireEffect ?? s.expectChanged
     if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is false, true or "changed"`)
     if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
-    let input = (s.args ?? {}) as Args
-    // Agents also spell the verb as "intent" in batch JSON. Reject conflicting names before any input.
-    if (s.tool === 'desktop_intent' && input.intent !== undefined) {
-      if (input.verb !== undefined && input.verb !== input.intent) throw bad(`steps[${i}]: conflicting verb and intent`)
-      input = { ...input, verb: input.intent }
-    }
-    return { tool: s.tool, args: input, requireEffect: wanted }
+    const input = (s.args ?? {}) as Args
+    // Reject conflicting names before any input.
+    return { tool: s.tool, args: s.tool === 'desktop_intent' ? intentArgs(input, `steps[${i}]: `) : input, requireEffect: wanted }
   })
   // A read or a step in another window does not remove the dependency. The next input in this window decides.
   const keyboardNext = new Set<number>()
@@ -263,7 +266,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     const window = Number(call.args.window)
     const action = call.tool === 'desktop_act' ? call.args.act : call.args.verb
     if (keyboardNext.has(window) && (action === 'click' || action === 'press')) call.requireEffect ??= true
-    if (action === 'type' || action === 'keys') keyboardNext.add(window)
+    if ((action === 'type' || action === 'keys') && call.args.target === undefined) keyboardNext.add(window)
     else keyboardNext.delete(window)
   }
   const unverified: number[] = []
@@ -350,7 +353,7 @@ const pointOf = (value: unknown, what: string): { x: number; y: number } => {
 export function actTargetOf(value: unknown, what = 'target'): Record<string, unknown> {
   const wrong = (): ScreenRefusal => bad(`${what} is {ref}, {point: {x, y}} or {shot, x, y}, or a string: "ref:e12", "point:120,40", "shot:<id>:x,y"`)
   if (what === 'target' && (typeof value === 'string' && value.startsWith('name:') || isObject(value) && 'exactName' in value)) {
-    const named = typeof value === 'string' ? { exactName: value.slice(5) } : value
+    const named = typeof value === 'string' ? { exactName: value.slice(5).trim() } : value
     if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role')) throw wrong()
     return named
   }
@@ -418,6 +421,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
   const caller = runtime.caller
   switch (name) {
     case 'desktop_intent': {
+      args = intentArgs(args)
       if (!INTENT_VERBS.includes(args.verb as Intent['verb'])) throw bad(`verb is one of ${INTENT_VERBS.join(', ')}`)
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
       const picked = pick(args, ['verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])

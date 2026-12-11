@@ -870,7 +870,8 @@ final class RunnerTests: XCTestCase {
       _ = try act(.type, ref("field")) { $0.text = "hi"; $0.confirm = true }
       XCTFail("confirm should be refused")
     } catch let e as ScreenError {
-      XCTAssertEqual(e.code, .needsForeground)
+      XCTAssertEqual(e.code, .failed)
+      XCTAssertEqual(e.extra["reason"] as? String, "focus_changed")
       XCTAssertEqual(e.retryable, false, "the text went in: sending it again would type it twice")
     }
   }
@@ -1407,7 +1408,8 @@ final class SafetyTests: XCTestCase {
   func testTabSeparatedTextUsesRealKeysAndStopsWhenAnotherWindowTakesTheKeyboard() throws {
     mac.onPost = { [unowned self] e in if case let .key(k) = e, k.down, k.keyCode == 36 { mac.keyWindow = 8 } }
     let e = error { try self.act(.type, nil) { $0.text = "A\tB\r\nC" } }
-    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed")
     XCTAssertEqual(e?.extra["typed_chars"] as? Int, 4)
     XCTAssertEqual(e?.retryable, false)
     XCTAssertEqual(mac.posted.compactMap { event -> UInt16? in
@@ -1435,7 +1437,11 @@ final class SafetyTests: XCTestCase {
     XCTAssertEqual(mac.posted.count, 2)
     mac.focusedSecure = { false }
     mac.onPost = { [unowned self] _ in mac.keyWindow = 8 }
-    XCTAssertEqual(error { try self.act(.keys, nil) { $0.keys = keys } }?.code, .needsForeground)
+    let lost = error { try self.act(.keys, nil) { $0.keys = keys } }
+    XCTAssertEqual(lost?.code, .failed)
+    XCTAssertEqual(lost?.extra["reason"] as? String, "focus_changed")
+    XCTAssertEqual(lost?.extra["combos_sent"] as? Int, 1)
+    XCTAssertEqual(lost?.retryable, false)
     XCTAssertEqual(mac.posted.count, 4)
   }
 

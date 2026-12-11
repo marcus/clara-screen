@@ -1557,13 +1557,13 @@ test('open says whether the app is running when no window appeared by the deadli
   assert.deepEqual([shown.timedOut, 'running' in shown], [undefined, false], 'with a window, running is not asked')
 })
 
-test('set_field stops before typing after a missed or intercepted point click, without repeating the click in front', async () => {
+test('set_field types once at an unchanged caret but stops on an intercepted point click', async () => {
   for (const reply of [{ effect: 'no_effect' }, { blocked_by: { window: 77 }, effect: 'changed' }]) {
     const { router, desktop } = setup()
     desktop.onAct = () => ({ method_used: 'event', ...reply })
     const result = await router.setField(MAIL, { point: { x: 10, y: 20 } }, 'Hello')
-    assert.deepEqual([result.ok, result.error?.code], [false, reply.blocked_by ? 'blocked' : 'no_effect'])
-    assert.deepEqual(desktop.acts(), ['click:event'])
+    assert.deepEqual([result.ok, result.error?.code], reply.blocked_by ? [false, 'blocked'] : [true, undefined])
+    assert.deepEqual(desktop.acts(), reply.blocked_by ? ['click:event'] : ['click:event', 'type:event'])
   }
 })
 
@@ -1591,9 +1591,30 @@ test('waits and exact-name acts require AX permission even when driving the wind
   assert.equal(desktop.of('ax_tree').length + desktop.of('act').length, 0)
 })
 
+test('one AX wait authorizes and audits once across fresh reads', async () => {
+  const { session, desktop, audit } = sessionFor()
+  desktop.tree = () => desktop.of('ax_tree').length === 1 ? 'Loading' : TREE
+  const result = await session.ax(alice, { window: MAIL, query: 'Save', waitMs: 5000 })
+  assert.equal(result.reads, 2)
+  assert.equal(audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax').length, 1)
+})
+
+test('releasing a grant still waiting on the previous caller never returns their handback', async () => {
+  const { session, desktop } = sessionFor()
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => op === 'lease_clear' ? { focus_restored: true } : request(op, fields)
+  await session.lease(alice, 'foreground')
+  const waiting = session.lease(bob, 'foreground')
+  const first = session.release(alice, 'foreground')
+  const second = session.release(bob, 'foreground')
+  await assert.rejects(waiting, refusal('not_held'))
+  assert.equal(await first, true)
+  assert.equal(await second, undefined)
+})
+
 test('an activating launch needs a foreground grant and gives it back even if launching fails', async () => {
   const launched: boolean[] = []
-  const { session, desktop } = sessionFor({ launcher: {
+  const { session, desktop, audit } = sessionFor({ launcher: {
     bundleOf: async () => 'com.apple.Mail',
     launch: async (_, options) => {
       launched.push(options.activate)
@@ -1604,6 +1625,8 @@ test('an activating launch needs a foreground grant and gives it back even if la
   await session.open(alice, { app: 'Mail' })
   assert.equal(foregroundLeases(desktop), 0)
   await assert.rejects(session.open(alice, { app: 'Mail', activate: true }), refusal('user_denied'))
+  const denied = audit.filter(e => e.event === 'screen.open' && e.effect === 'refused')
+  assert.deepEqual(denied.map(e => [e.actionClass, e.bundle]), [['act.foreground', 'com.apple.Mail']])
   assert.deepEqual(launched, [false])
   assert.equal(session.leases.get('foreground'), undefined)
   assert.equal(desktop.of('lease_set').at(-1)?.reason, 'open Mail')

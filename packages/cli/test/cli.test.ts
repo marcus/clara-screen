@@ -661,7 +661,9 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
     for (const key of tool.inputSchema.required ?? []) assert.ok(key in tool.inputSchema.properties, `${tool.name}.${key}`)
   }
   const intent = tools[0]!
-  assert.deepEqual(intent.inputSchema.required, ['verb', 'window'])
+  assert.deepEqual(intent.inputSchema.required, ['window'])
+  assert.deepEqual((intent.inputSchema.properties.intent as { enum: string[] }).enum, (intent.inputSchema.properties.verb as { enum: string[] }).enum)
+  await assert.rejects(callTool(rt, 'desktop_intent', { window: 11 }), /verb is one of/)
   assert.deepEqual((intent.inputSchema.properties.verb as { enum: string[] }).enum, ['click', 'drag', 'set_field', 'menu', 'scroll_until'])
   assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'event', 'foreground'])
   assert.match(intent.description, /click: ax > cdp > vla > window_event > foreground/)
@@ -854,7 +856,7 @@ test('desktop_intent takes string and object targets alike, in target, from, to 
   assert.deepEqual(await click({ shotPoint: { shot: look.shot, x: 800, y: 600 } }), { ok: true, code: undefined, target: { point: { x: 400, y: 300 } } })
   // A plain string is still a name, found in the tree.
   assert.deepEqual(await click('Save'), { ok: true, code: undefined, target: { ref: 'e3' } })
-  assert.deepEqual(await click('name:Save'), { ok: true, code: undefined, target: { ref: 'e3' } })
+  assert.deepEqual(await click('name:  Save  '), { ok: true, code: undefined, target: { ref: 'e3' } })
 
   const drag = await callTool(rt, 'desktop_intent', { verb: 'drag', window: 11, from: 'point:10,20', to: { shot: look.shot, x: 600, y: 80 } }) as { ok: boolean; backendUsed: string }
   assert.deepEqual([drag.ok, drag.backendUsed], [true, 'foreground'])
@@ -965,6 +967,14 @@ test('batch guards the next keyboard input in that window through reads, reports
   }
   assert.deepEqual(helper.of('act').map(a => a.act), ['click', 'press'])
   assert.deepEqual((await call(doubleClick, read)).structuredContent.unverified, [0])
+  for (const target of ['ref:e3', { ref: 'e3' }]) {
+    const targeted = await call(doubleClick, read, { ...type, args: { ...type.args, target } })
+    assert.equal(targeted.isError, false)
+    assert.equal(helper.of('act').at(-1)?.target.ref, 'e3')
+  }
+  const alias = await callTool(rt, 'desktop_intent', { window: 11, intent: 'click', target: 'Save' }) as { ok: boolean }
+  assert.equal(alias.ok, true)
+  await assert.rejects(callTool(rt, 'desktop_intent', { window: 11, intent: 'click', verb: 'menu' }), /conflicting verb/)
   helper.act = () => ({ effect: 'unknown' })
   const uncertain = await call(doubleClick, read, keys, type)
   assert.deepEqual([uncertain.isError, uncertain.structuredContent.unverified], [false, [0, 2, 3]])
@@ -1027,7 +1037,8 @@ test('AX waits ignore stale hits and surface headers, return fresh matches, and 
 test('an exact-name act uses a fresh unique ref and generation, never asks for foreground on ambiguity', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
-  const named = toolCall(['act', 'press'], { window: '11', target: 'name:Go Back' })
+  const named = toolCall(['act', 'press'], { window: '11', target: 'name:  Go Back  ' })
+  assert.deepEqual(named.args.target, { exactName: 'Go Back' })
   const match = { refs: 1, unique_ref: 'e31', generation: 7, cached: false }
   helper.tree = () => match
   await callTool(rt, named.name, named.args)

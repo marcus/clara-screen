@@ -194,6 +194,7 @@ export class IntentRouter {
       // A different route cannot safely replay partial text or overrule a keyboard safety check.
       const terminal = TERMINAL.has(thrown.code) || thrown.code === 'user_active' || thrown.code === 'not_leased'
         || thrown.detail?.reason === 'secure_field' || thrown.detail?.reason === 'focus_changed'
+        || (typeof thrown.detail?.combosSent === 'number' && thrown.detail.combosSent > 0)
         || (typeof thrown.detail?.typedChars === 'number' && thrown.detail.typedChars > 0)
       return { ok: false, code: thrown.code, message: thrown.message, ...(terminal ? { terminal: true } : {}), ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), ...(thrown.detail ? { detail: thrown.detail } : {}) }
     }
@@ -405,9 +406,7 @@ export class IntentRouter {
         if ('point' in target) {
           const click = await backend!.click(window, target, ctx.lease ? { lease: ctx.lease } : {})
           if (click.blockedBy) return this.acted(click)
-          if (click.effect === 'no_effect') return fail('no_effect', 'The field click produced no visible change. Check the caret before typing.', {
-            terminal: true, detail: { methodUsed: click.methodUsed, effect: click.effect, typedChars: 0 },
-          })
+          // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
         }
         return this.acted(await backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }))
       },

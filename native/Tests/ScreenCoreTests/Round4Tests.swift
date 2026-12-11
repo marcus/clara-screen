@@ -65,6 +65,15 @@ final class Round4Tests: XCTestCase {
     XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }.count, 1)
   }
 
+  func testRetryOfFailedRaiseChecksLockEvenWithCachedGeometry() {
+    mac.activateWorks = false
+    XCTAssertEqual(code { try step(5, 5) }, .failed)
+    mac.activateWorks = true
+    mac.onPause = { [unowned self] in mac.locked = true }
+    XCTAssertEqual(code { try step(6, 6) }, .locked)
+    XCTAssertTrue(mice.isEmpty)
+  }
+
   func testStepRefreshesGeometryOnPressAndIntervalNotEveryMotionFrame() throws {
     _ = try step(10, 10)
     // Remove the window within the refresh interval: a pure motion step reuses the cached geometry without hitting WindowServer.
