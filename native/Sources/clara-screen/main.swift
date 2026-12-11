@@ -28,13 +28,27 @@ switch args.first {
 case "setup":
   SetupDiagnostics.request(headless: flags.contains("--json"))
 
+case "launch-at-login":
+  do {
+    switch args.dropFirst().first {
+    case "on": try SetupDiagnostics.setLogin(true)
+    case "off": try SetupDiagnostics.setLogin(false)
+    case "status", nil: break
+    default: throw ScreenError(.badRequest, "Use launch-at-login on, off or status.")
+    }
+    emit(["ok": true, "launchAtLogin": SetupDiagnostics.loginStatus.rawValue])
+  } catch {
+    emit(["ok": false, "error": (error as? ScreenError)?.detail ?? error.localizedDescription])
+    exit(1)
+  }
+
 case "preflight":
   emit(["ax": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess()])
 
-case "serve", nil, "--resume-setup":
+case "serve", nil, "--resume-setup", "--show-setup":
   let background = args.first == "serve"
   if !background && Bundle.main.bundleURL.pathExtension != "app" {
-    print("usage: clara-screen setup [--json] | serve | doctor | call | events | version")
+    print("usage: clara-screen setup [--json] | launch-at-login [status|on|off] | serve | doctor | call | events | version")
     exit(0)
   }
   if background && !managedByLaunchd && !flags.contains("--force") {
@@ -48,7 +62,12 @@ case "serve", nil, "--resume-setup":
     }
   }
   if (try? Client.call(["op": "hello"], timeout: 2)) != nil {
-    if !background { SetupDiagnostics.request(headless: false) }
+    if !background {
+      if isatty(STDIN_FILENO) == 0 && isatty(STDOUT_FILENO) == 0 {
+        MainActor.assumeIsolated { SetupDiagnostics.showConflict() }
+      }
+      SetupDiagnostics.request(headless: false)
+    }
     log("another helper already answers on \(socketPath); exiting")
     exit(0)
   }
@@ -66,7 +85,10 @@ case "serve", nil, "--resume-setup":
     src.resume()
     signalSources.append(src)
   }
-  let setup = MainActor.assumeIsolated { SetupController(watch: helper.grantWatch, showAtLaunch: !background) }
+  let setup = MainActor.assumeIsolated {
+    SetupController(watch: helper.grantWatch, checkAtLaunch: !background,
+                    explicitSetup: args.first == "--resume-setup" || args.first == "--show-setup")
+  }
   app.delegate = setup
   withExtendedLifetime((helper, signalSources, setup)) { app.run() }
 
@@ -108,6 +130,6 @@ case "version":
   print("clara-screen \(reportedVersion) (protocol \(protocolVersion))")
 
 default:
-  print("usage: clara-screen setup [--json] | serve | doctor [--json] [--no-restart] [--no-fix] | call '<json>' | events | version")
+  print("usage: clara-screen setup [--json] | launch-at-login [status|on|off] | serve | doctor [--json] [--no-restart] [--no-fix] | call '<json>' | events | version")
   exit(args.isEmpty ? 0 : 64)
 }

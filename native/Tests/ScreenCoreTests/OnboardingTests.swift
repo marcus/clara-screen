@@ -33,7 +33,7 @@ final class OnboardingTests: XCTestCase {
     XCTAssertEqual(state.screenRecording, .unknown)
     XCTAssertEqual(state.accessibility, .unknown)
     state.update(running: (false, true), fresh: (true, true))
-    XCTAssertEqual(state.accessibility, .restartNeeded)
+    XCTAssertEqual(state.accessibility, .granted)
     XCTAssertEqual(state.screenRecording, .granted)
     XCTAssertEqual(state.launchAgent, .inactive)
   }
@@ -59,13 +59,29 @@ final class OnboardingTests: XCTestCase {
     for client in ["Claude Code", "Codex", "CLI"] {
       XCTAssertTrue(try XCTUnwrap(snippets[client]).contains("'\\''quoted'\\''"))
     }
+    XCTAssertTrue(try XCTUnwrap(snippets["Claude Code"]).hasSuffix(" mcp --profile readonly --caller claude-code"))
+    XCTAssertTrue(try XCTUnwrap(snippets["Codex"]).hasSuffix(" mcp --profile readonly --caller codex"))
     let cursor = try JSONSerialization.jsonObject(with: Data(XCTUnwrap(snippets["Cursor"]).utf8)) as? JSON
     let servers = cursor?["mcpServers"] as? JSON
     let generic = try JSONSerialization.jsonObject(with: Data(XCTUnwrap(snippets["Generic MCP"]).utf8)) as? JSON
-    for server in [generic, servers?["clara-screen"] as? JSON] {
+    for (server, caller) in [(generic, "mcp-client"), (servers?["clara-screen"] as? JSON, "cursor")] {
       XCTAssertEqual(server?["command"] as? String, path)
-      XCTAssertEqual(server?["args"] as? [String], ["mcp"])
+      XCTAssertEqual(server?["args"] as? [String], ["mcp", "--profile", "readonly", "--caller", caller])
     }
+  }
+
+  func testEphemeralAppLocationsNeverOfferLinksOrReadyStatus() {
+    for path in ["/Volumes/Clara Screen/Clara Screen.app", "/private/var/folders/test/AppTranslocation/UUID/d/Clara Screen.app"] {
+      var state = OnboardingState(command: "launcher", bundled: true, bundlePath: path)
+      state.update(running: (true, true), fresh: (true, true))
+      state.cli = .ready
+      state.mcp = .ready
+      state.helperConnected = true
+      XCTAssertTrue(state.needsMove)
+      XCTAssertFalse(state.ready)
+      XCTAssertTrue(state.snippets.isEmpty)
+    }
+    XCTAssertFalse(OnboardingState(command: "launcher", bundled: true, bundlePath: "/Applications/Clara Screen.app").needsMove)
   }
 
   func testGuidePaneAndPlacementAcrossScreens() {

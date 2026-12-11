@@ -10,7 +10,8 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   @Published private(set) var testing = false
   @Published private(set) var message: String?
   private let watch: GrantWatch
-  private let showAtLaunch: Bool
+  private let checkAtLaunch: Bool
+  private let explicitSetup: Bool
   private var item: NSStatusItem?
   private var window: NSWindow?
   private var guide: NSPanel?
@@ -19,9 +20,10 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   private var lastSample = Date.distantPast
   private let resumeKey = "ReopenSetupAfterRestart"
 
-  init(watch: GrantWatch, showAtLaunch: Bool) {
+  init(watch: GrantWatch, checkAtLaunch: Bool, explicitSetup: Bool) {
     self.watch = watch
-    self.showAtLaunch = showAtLaunch
+    self.checkAtLaunch = checkAtLaunch
+    self.explicitSetup = explicitSetup
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -36,9 +38,12 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
     status.menu = menu
     item = status
-    if showAtLaunch || UserDefaults.standard.bool(forKey: resumeKey) {
+    if explicitSetup || UserDefaults.standard.bool(forKey: resumeKey) {
       UserDefaults.standard.removeObject(forKey: resumeKey)
       show()
+    } else if checkAtLaunch {
+      if state.needsMove { show() }
+      else { refresh(test: true, openIfNeeded: true) }
     }
   }
 
@@ -47,9 +52,31 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     return false
   }
 
+  private func installMenus() {
+    let menu = NSMenu()
+    func submenu(_ title: String) -> NSMenu {
+      let child = NSMenu(title: title)
+      menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = child
+      return child
+    }
+    let app = submenu("Clara Screen")
+    if !managedByLaunchd {
+      app.addItem(withTitle: "Quit Clara Screen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+    let edit = submenu("Edit")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let windows = submenu("Window")
+    windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    windows.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    NSApp.mainMenu = menu
+    NSApp.windowsMenu = windows
+  }
+
   @objc func show() {
     guide?.close()
     if window == nil {
+      installMenus()
       let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(controller: self)))
       w.title = "Clara Screen Setup"
       w.styleMask = [.titled, .closable, .miniaturizable]
@@ -60,7 +87,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
     window?.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
-    if timer == nil {
+    if timer == nil && !state.needsMove {
       timer = Timer.scheduledTimer(timeInterval: 0.3, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
       refresh(test: true)
     }
@@ -83,7 +110,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
   }
 
-  func refresh(test: Bool = false) {
+  func refresh(test: Bool = false, openIfNeeded: Bool = false) {
     guard !testing else { return }
     if sampling {
       if test { testing = true }
@@ -96,15 +123,24 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       var next = previous
       SetupDiagnostics.sample(running, into: &next, remember: true)
       if test { SetupDiagnostics.checkConnection(into: &next) }
+      else { next.launchAtLogin = SetupDiagnostics.loginStatus }
       DispatchQueue.main.async { [next] in
         self.sampling = false
         self.lastSample = Date()
         if self.state != next { self.state = next }
+        if openIfNeeded && !next.ready && self.window == nil { self.show() }
         let pending = self.testing && !test
         self.testing = false
         if pending { self.refresh(test: true) }
       }
     }
+  }
+
+  func setLogin(_ enabled: Bool) {
+    message = nil
+    do { try SetupDiagnostics.setLogin(enabled) }
+    catch { message = (error as? ScreenError)?.detail ?? error.localizedDescription }
+    state.launchAtLogin = SetupDiagnostics.loginStatus
   }
 
   func relaunch() {
@@ -122,6 +158,12 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   func openSettings(_ permission: SetupPermission) {
     guide?.close()
     message = nil
+    // Register this copy in the privacy list only in response to the person's click.
+    switch permission {
+    case .screenRecording: _ = CGRequestScreenCaptureAccess()
+    case .accessibility:
+      _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+    }
     guard NSWorkspace.shared.open(permission.settingsURL) else {
       message = "Open System Settings and choose Privacy & Security, then \(permission.title)."
       return
@@ -144,11 +186,17 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   /// Adapted from Hex's permission_guide.m. Match the frontmost PID so the
   /// guide also follows localized Settings windows without needing AX first.
   private func followSettings(_ panel: NSPanel) {
-    guard let front = NSWorkspace.shared.frontmostApplication,
-          front.bundleIdentifier == "com.apple.systempreferences",
-          let primary = NSScreen.screens.first,
+    guard let front = NSWorkspace.shared.frontmostApplication, let id = front.bundleIdentifier else { return }
+    // Keep the guide in place while Finder reveals the app or macOS authenticates the user.
+    if ["com.apple.finder", "com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.CoreAuthUI", "com.apple.authorizationhost"].contains(id) {
+      if !panel.isVisible { panel.orderFrontRegardless() }
+      return
+    }
+    guard id == "com.apple.systempreferences" else { panel.orderOut(nil); return }
+    guard let primary = NSScreen.screens.first,
           let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [JSON]
-    else { panel.orderOut(nil); return }
+    else { return }
     let frames = windows.compactMap { window -> CGRect? in
       guard window[kCGWindowOwnerPID as String] as? pid_t == front.processIdentifier,
             window[kCGWindowLayer as String] as? Int == 0,
@@ -157,10 +205,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       else { return nil }
       return CGRect(x: frame.minX, y: primary.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
     }
-    guard let settings = frames.max(by: { $0.width * $0.height < $1.width * $1.height }) else {
-      panel.orderOut(nil)
-      return
-    }
+    guard let settings = frames.max(by: { $0.width * $0.height < $1.width * $1.height }) else { return }
     func area(_ screen: NSScreen) -> CGFloat {
       let overlap = settings.intersection(screen.frame)
       return overlap.width * overlap.height

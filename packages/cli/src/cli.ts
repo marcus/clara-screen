@@ -17,6 +17,7 @@ Usage: clara-screen [options] <command> [arguments]
 
 Commands
   setup [--json]                        open macOS setup, or check permissions and the bundled CLI/MCP without opening a window
+  launch-at-login [status|on|off]       check or change the installed menu app’s login setting
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
   windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
@@ -208,23 +209,29 @@ async function vlaCheck(urls: string[]): Promise<{ report: unknown; available: b
   }
 }
 
-export async function main(argv: readonly string[], out: (line: string) => void = line => process.stdout.write(line + '\n'), err: (line: string) => void = line => process.stderr.write(line + '\n')): Promise<number> {
+export async function main(argv: readonly string[], out: (line: string) => void = line => process.stdout.write(line + '\n'), err: (line: string) => void = line => process.stderr.write(line + '\n'),
+                           locations = { system: '/Applications', user: join(homedir(), 'Applications') }): Promise<number> {
   let parsed: Parsed
   try { parsed = parse(argv) } catch (error) { err(`clara-screen: ${(error as Error).message}`); return 2 }
   const { positional, flags } = parsed
   const print = (value: unknown): void => out(flags.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2))
   const command = positional[0]
   if (flags.help || !command || command === 'help') { (command || flags.help ? out : err)(USAGE); return command || flags.help ? 0 : 2 }
-  if (command === 'setup') {
+  if (command === 'setup' || command === 'launch-at-login') {
     const executable = 'Clara Screen.app/Contents/MacOS/clara-screen'
-    const native = [join(homedir(), 'Applications', executable), join('/Applications', executable)].find(existsSync)
+    const native = [locations.system, locations.user].map(dir => join(dir, executable)).find(existsSync)
     if (!native) {
       print({ ok: false, ready: false, error: 'Install Clara Screen.app in Applications first.' })
       return 1
     }
-    const result = spawnSync(native, flags.json ? ['setup', '--json'] : ['setup'], { encoding: 'utf8', timeout: 25000 })
-    if (result.stdout) out(result.stdout.trimEnd())
-    else print({ ok: false, error: result.error?.message ?? (result.stderr || 'Setup failed') })
+    const args = command === 'launch-at-login' ? positional : flags.json ? ['setup', '--json'] : ['setup']
+    const result = spawnSync(native, args, { encoding: 'utf8', timeout: 25000 })
+    if (result.stdout) {
+      try { print(JSON.parse(result.stdout)) } catch {
+        print({ ok: false, error: 'Invalid JSON from the installed app.' })
+        return 1
+      }
+    } else print({ ok: false, error: result.error?.message ?? (result.stderr || 'Setup failed') })
     return result.status ?? 1
   }
   if (command === 'version') { out(VERSION); return 0 }

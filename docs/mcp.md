@@ -2,7 +2,7 @@
 
 Clara Screen runs as a **local stdio server**. Your client starts the process and exchanges newline-delimited JSON-RPC over standard input and output. There is no web listener to expose.
 
-[Install the app](getting-started.md) and open it. The examples use the bundled launcher in `/Applications`. The app’s **Connect an agent** screen can also generate settings for its actual location. Add `--profile readonly` to start with observation only. Review [caller bindings](security-and-policy.md) before allowing access to private windows.
+[Install the app](getting-started.md) and open it. The examples use the bundled launcher in `/Applications`. The **Agent / MCP Setup** tab generates settings for its actual location with `--profile readonly` and an explicit caller. The generic snippet uses `--caller mcp-client`. Review [caller bindings](security-and-policy.md) before allowing access to private windows.
 
 ## Claude Code
 

@@ -4,8 +4,13 @@ set -euo pipefail
 self=$(/bin/realpath "$0")
 contents=${self%/Resources/bin/clara-screen}
 case "${1:-}" in
-  setup|doctor) exec "$contents/MacOS/clara-screen" "$@" ;;
+  setup|doctor|launch-at-login) exec "$contents/MacOS/clara-screen" "$@" ;;
   install-cli)
+    case "$contents" in
+      /Volumes/*|*/AppTranslocation/*)
+        echo '{"ok":false,"error":"Move Clara Screen.app to /Applications first."}'
+        exit 1 ;;
+    esac
     dir="$HOME/.local/bin"
     target="$dir/clara-screen"
     mkdir -p "$dir"

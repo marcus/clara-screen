@@ -20,7 +20,19 @@ struct SetupView: View {
   }
 
   var body: some View {
-    VStack(spacing: 22) {
+    if state.needsMove {
+      VStack(alignment: .leading, spacing: 16) {
+        Text(OnboardingState.moveMessage).font(.title2.bold())
+        Text("Quit this copy, drag the app to Applications in Finder, then open it there to set up permissions and the CLI.")
+        Button("Quit Clara Screen") { NSApp.terminate(nil) }.keyboardShortcut(.defaultAction)
+      }.padding(28).frame(width: 460)
+    } else {
+      setup
+    }
+  }
+
+  private var setup: some View {
+    VStack(spacing: 18) {
       Picker("Setup", selection: $agents) {
         Text("Permissions").tag(false)
         Text("Agent / MCP Setup").tag(true)
@@ -29,7 +41,18 @@ struct SetupView: View {
       Spacer(minLength: 0)
       if let message = controller.message { Text(message).foregroundStyle(.secondary) }
       HStack {
-        Text("Clara Screen stays in your menu bar.").font(.callout).foregroundStyle(.secondary)
+        switch state.launchAtLogin {
+        case .managed:
+          Text("Launch at Login is managed by a LaunchAgent.").font(.callout)
+        case .unavailable:
+          Text("Clara Screen stays in your menu bar.").font(.callout).foregroundStyle(.secondary)
+        default:
+          Toggle("Launch at Login", isOn: Binding(
+            get: { state.launchAtLogin == .enabled || state.launchAtLogin == .requiresApproval },
+            set: controller.setLogin
+          )).toggleStyle(.switch)
+          if state.launchAtLogin == .requiresApproval { Text("Allow in System Settings › Login Items.").font(.callout) }
+        }
         Spacer()
         if agents {
           Button("Done") { NSApp.keyWindow?.performClose(nil) }.keyboardShortcut(.defaultAction)
@@ -38,7 +61,7 @@ struct SetupView: View {
         }
       }
     }
-    .padding(28).frame(width: 580, height: 510)
+    .padding(28).frame(width: 600, height: 560)
   }
 
   private var permissions: some View {
@@ -68,7 +91,7 @@ struct SetupView: View {
       }
       Divider()
       Text(state.automation).font(.callout).foregroundStyle(.secondary)
-      if state.screenRecording == .restartNeeded || state.accessibility == .restartNeeded {
+      if state.screenRecording == .restartNeeded {
         Text("macOS granted access. Relaunching applies it and ends active sessions.").font(.callout)
       } else if state.screenRecording == .unknown || state.accessibility == .unknown {
         Text("Checking permissions…").font(.callout)

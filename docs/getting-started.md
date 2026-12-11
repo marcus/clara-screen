@@ -6,23 +6,23 @@ Start with one disposable window. A blank document lets you check access without
 
 On macOS 14 or later, choose a signed and notarized app archive from [GitHub Releases](https://github.com/marcus/clara-screen/releases). Open the **.dmg** and drag Clara Screen.app to Applications, or expand the **.zip** and move the app there. GitHub’s automatic source archives contain code. If the app assets are missing, use the source instructions below.
 
-Open Clara Screen from Applications. The public bundle identifier is `com.opentangle.clara-screen`. Run one copy at a time. A development helper running at login can already own the socket.
+Open Clara Screen from Applications. The [macOS release guide](../packaging/macos/RELEASE.md) explains how to verify your download. The public bundle identifier is `com.opentangle.clara-screen`. Run one copy at a time. A development helper running at login can already own the socket.
 
 ## Grant access
 
-Open **System Settings → Privacy & Security**. Select the copy of Clara Screen you intend to use.
+In Setup, choose **Open Settings** to register this copy in **System Settings → Privacy & Security**. Turn on Clara Screen for each permission you need.
 
 | Setting | When to grant it |
 | --- | --- |
 | [Accessibility](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac) | To read controls, send input and listen for the stop shortcut |
 | Screen & System Audio Recording (Screen Recording on some versions) | To capture windows or send frames to an optional pointer model |
-| Automation | Only if macOS asks for a specific app-to-app operation you intend, such as quitting an app |
+| Automation | Only when macOS prompts the host running the CLI or MCP client for an operation you intend, such as quitting an app |
 
-Reopen the helper if macOS asks or a new recording grant has not taken effect. A different signing identity or app location may require another grant. You can revoke grants in the same settings.
+Choose **Relaunch to Apply** when it appears after granting Screen Recording. Relaunching ends active sessions. Accessibility updates without a restart. A different signing identity or app location may require another grant. You can revoke grants in the same settings.
 
 ## Connect the CLI
 
-In the released app, open **Connect an agent** and use **Test Connection**. The app includes the CLI and its runtime. These examples assume you installed the app in `/Applications`. In Terminal, run
+In the released app, open **Agent / MCP Setup** and use **Test Connection**. The app includes the CLI and its runtime. These examples assume you installed the app in `/Applications`. In Terminal, run
 
 ```sh
 cli="/Applications/Clara Screen.app/Contents/Resources/bin/clara-screen"
@@ -31,6 +31,16 @@ cli="/Applications/Clara Screen.app/Contents/Resources/bin/clara-screen"
 ```
 
 The first command that uses the CLI should report `profile.name` as `readonly`. If it differs, check `source`, caller bindings and [policy configuration](security-and-policy.md) before attaching a client. Tool discovery works without the helper.
+
+To use `clara-screen` by name, copy the **Install CLI** command from Setup or run the following. The installer creates a link under `~/.local/bin` and preserves existing files. Add that directory to your shell profile for future terminals.
+
+```sh
+"$cli" install-cli
+export PATH="$HOME/.local/bin:$PATH"
+clara-screen setup --json
+```
+
+The check prints permissions, connection status and client snippets. It exits with 0 when ready or 1 otherwise. Once ready, the app starts in the menu bar. Open **Clara Screen Setup** there or run `clara-screen setup`. For automatic startup, enable **Launch at Login** in Setup or run `clara-screen launch-at-login on`. Use `off` to disable it or `status` to check. A development LaunchAgent manages its own startup.
 
 Open a blank document in TextEdit. Check the local backends and ask for just that app.
 

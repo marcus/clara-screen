@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { main } from '../src/cli.ts'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
@@ -16,7 +17,7 @@ const read = (path: string) => readFileSync(path, 'utf8')
 test('release shell syntax, public identifiers and license attribution', () => {
   for (const file of [release, launcher, join(root, 'scripts/package-cli.sh')]) {
     execFileSync('/bin/bash', ['-n', file])
-    assert.doesNotMatch(read(file), /com\.marcus\.|\/Users\/|native\/install|launchctl/)
+    assert.doesNotMatch(read(file), /com\.(?!opentangle\.)[\w-]+\.clara-screen|\/Users\/|native\/install|launchctl/)
   }
   const notices = read(join(root, 'THIRD_PARTY_NOTICES.md'))
   assert.match(notices, /anomalyco\/hex/)
@@ -52,17 +53,36 @@ test('macOS manifests preserve the accessory app and isolate JIT to Node', { ski
   assert.equal(info.CFBundleExecutable, 'clara-screen')
   assert.equal(info.LSUIElement, true)
   assert.equal(info.LSMinimumSystemVersion, '14.0')
-  assert.deepEqual(plist('node.entitlements.plist'), { 'com.apple.security.cs.allow-jit': true })
+  assert.deepEqual(plist('node.entitlements.plist'), { 'com.apple.security.cs.allow-jit': true, 'com.apple.security.cs.allow-unsigned-executable-memory': true })
 })
 
-test('source CLI forwards setup --json to the installed helper without opening an app', t => {
+test('source CLI prefers the system app, honors compact JSON and falls back to the user app', async t => {
   const home = mkdtempSync(join(tmpdir(), 'screen-setup-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
-  const helper = join(home, 'Applications/Clara Screen.app/Contents/MacOS')
-  mkdirSync(helper, { recursive: true })
-  writeFileSync(join(helper, 'clara-screen'), '#!/bin/sh\n[ "$*" = "setup --json" ] || exit 2\necho \'{"ready":true}\'\n', { mode: 0o755 })
-  const result = execFileSync(process.execPath, [join(root, 'packages/cli/src/cli.ts'), 'setup', '--json'], { env: { ...env, HOME: home }, encoding: 'utf8' })
-  assert.deepEqual(JSON.parse(result), { ready: true })
+  const locations = { system: join(home, 'system'), user: join(home, 'user') }
+  for (const location of ['user', 'system'] as const) {
+    const helper = join(locations[location], 'Clara Screen.app/Contents/MacOS')
+    mkdirSync(helper, { recursive: true })
+    writeFileSync(join(helper, 'clara-screen'), `#!/bin/sh\nprintf '{\\n  "source": "${location}", "args": "%s"\\n}\\n' "$*"\n`, { mode: 0o755 })
+    const output: string[] = []
+    for (const args of [['setup', '--json'], ['launch-at-login', 'status']]) {
+      assert.equal(await main([...args, '--compact'], line => output.push(line), assert.fail, locations), 0)
+      assert.equal(output.pop(), JSON.stringify({ source: location, args: args.join(' ') }))
+    }
+  }
+})
+
+test('install-cli refuses translocated copies before creating a link', { skip: process.platform !== 'darwin' }, t => {
+  const home = mkdtempSync(join(tmpdir(), 'screen-translocated-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const bin = join(home, 'AppTranslocation/test/d/Clara Screen.app/Contents/Resources/bin')
+  mkdirSync(bin, { recursive: true })
+  const executable = join(bin, 'clara-screen')
+  copyFileSync(launcher, executable)
+  const result = spawnSync(executable, ['install-cli'], { env: { HOME: home }, encoding: 'utf8' })
+  assert.equal(result.status, 1)
+  assert.match(JSON.parse(result.stdout).error, /Move Clara Screen.app to .*Applications first/)
+  assert.throws(() => realpathSync(join(home, '.local')), { code: 'ENOENT' })
 })
 
 test('bundled launcher resolves paths with spaces, forwards args and preserves an existing tool', { skip: process.platform !== 'darwin' }, t => {

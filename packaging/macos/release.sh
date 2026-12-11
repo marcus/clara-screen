@@ -13,7 +13,7 @@ build=${BUILD_NUMBER:-$(git rev-list --count HEAD)}
 arch=${ARCH:-arm64}
 bundle_id=${CLARA_SCREEN_BUNDLE_ID:-com.opentangle.clara-screen}
 identity=${APPLE_SIGNING_IDENTITY:--}
-dist=${DIST_DIR:-"$root/dist"}
+dist=${DIST_DIR:-"$root/release-artifacts"}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "expected VERSION=X.Y.Z"
 [[ "$build" =~ ^[1-9][0-9]*$ ]] || fail "expected a positive BUILD_NUMBER"
 [[ "$bundle_id" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || fail "invalid CLARA_SCREEN_BUNDLE_ID"
@@ -82,8 +82,14 @@ codesign --verify --deep --strict "$app"
 
 notarize() {
   local submission=$1 target=$2
-  xcrun notarytool submit "$submission" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait --output-format plist > "$work/notary.plist"
-  [[ "$(plutil -extract status raw "$work/notary.plist")" == Accepted ]] || fail "notarization failed, check notarytool history"
+  local report="$work/notary.plist" saved id
+  if ! xcrun notarytool submit "$submission" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait --output-format plist > "$report" ||
+     [[ "$(plutil -extract status raw "$report")" != Accepted ]]; then
+    saved=$(mktemp "$dist/$stem-notary.XXXXXX")
+    cat "$report" > "$saved"
+    id=$(plutil -extract id raw "$report" 2>/dev/null || echo unavailable)
+    fail "notarization failed for $(basename "$submission"), submission ID $id. See $saved"
+  fi
   xcrun stapler staple "$target"
   xcrun stapler validate "$target"
 }

@@ -3,7 +3,7 @@
 ## Hex
 
 Clara Screen adapts the permission rows, System Settings guide, fresh-process
-Screen Recording check, macOS packaging sequence and cask template from
+Screen Recording check and macOS packaging sequence from
 [Hex](https://github.com/anomalyco/hex). The following license applies to
 those contributions.
 

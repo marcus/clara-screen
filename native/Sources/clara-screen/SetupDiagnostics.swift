@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import ScreenCore
 
 let managedByLaunchd = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == label
@@ -7,7 +8,44 @@ enum SetupDiagnostics {
   static let bundle = Bundle.main.bundleURL
   static let launcher = bundle.appendingPathComponent("Contents/Resources/bin/clara-screen").path
   static let bundled = FileManager.default.isExecutableFile(atPath: launcher)
-  static var initial: OnboardingState { OnboardingState(command: bundled ? launcher : "clara-screen", bundled: bundled) }
+  static let initial = OnboardingState(command: bundled ? launcher : "clara-screen", bundled: bundled, bundlePath: bundle.resolvingSymlinksInPath().path)
+
+  static var agentStatus: AgentStatus {
+    managedByLaunchd ? .running : (FileManager.default.fileExists(atPath: agentPlist) ? .inactive : .notInstalled)
+  }
+
+  static var loginStatus: LoginStatus {
+    guard agentStatus == .notInstalled else { return .managed }
+    guard bundled, !initial.needsMove else { return .unavailable }
+    switch SMAppService.mainApp.status {
+    case .enabled: return .enabled
+    case .requiresApproval: return .requiresApproval
+    case .notRegistered: return .disabled
+    default: return .unavailable
+    }
+  }
+
+  static func setLogin(_ enabled: Bool) throws {
+    switch loginStatus {
+    case .managed: throw ScreenError(.failed, "A LaunchAgent manages this app. Check its settings instead.")
+    case .unavailable: throw ScreenError(.failed, initial.needsMove ? OnboardingState.moveMessage : "Launch at Login requires the installed app.")
+    case .enabled, .requiresApproval:
+      if !enabled { try SMAppService.mainApp.unregister() }
+    case .disabled:
+      if enabled { try SMAppService.mainApp.register() }
+    }
+  }
+
+  @MainActor static func showConflict() -> Never {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let alert = NSAlert()
+    alert.messageText = "Another copy of Clara Screen is running"
+    alert.informativeText = "Use its menu bar icon to open Setup, or quit it before opening this copy. If a LaunchAgent starts it at login, stop that job first."
+    app.activate(ignoringOtherApps: true)
+    alert.runModal()
+    exit(1)
+  }
 
   /// Run in the helper, so macOS attributes the child to the app, not the terminal.
   /// CoreGraphics can cache the first answer until the process exits.
@@ -28,17 +66,17 @@ enum SetupDiagnostics {
 
   /// Only probe the bundled launcher. Never execute a PATH lookup from the trusted app.
   static func checkConnection(into state: inout OnboardingState) {
-    state.launchAgent = managedByLaunchd ? .running :
-      (FileManager.default.fileExists(atPath: agentPlist) ? .inactive : .notInstalled)
+    state.launchAgent = agentStatus
+    state.launchAtLogin = loginStatus
     let hello = try? Client.call(["op": "hello"], timeout: 2)
     state.helperConnected = hello?["pid"] as? Int == Int(getpid()) && hello?["protocol"] as? Int == protocolVersion
-    guard bundled else { return }
+    guard bundled, !state.needsMove else { return }
     let tools = probe(launcher, ["tools"])?["tools"] as? [JSON]
     state.cli = tools?.contains(where: { $0["name"] as? String == "desktop_health" }) == true ? .ready : .unavailable
     let request: JSON = ["jsonrpc": "2.0", "id": 1, "method": "initialize",
                          "params": ["protocolVersion": "2025-06-18", "capabilities": JSON(),
                                     "clientInfo": ["name": "setup", "version": reportedVersion]]]
-    let response = probe(launcher, ["mcp"], input: Wire.encode(request))?["result"] as? JSON
+    let response = probe(launcher, ["mcp", "--profile", "readonly", "--caller", "setup"], input: Wire.encode(request))?["result"] as? JSON
     let server = response?["serverInfo"] as? JSON
     state.mcp = server?["name"] as? String == "clara-screen" ? .ready : .unavailable
   }
@@ -49,10 +87,15 @@ enum SetupDiagnostics {
     checkConnection(into: &state)
     var json = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as? JSON) ?? [:]
     json["ready"] = state.ready
+    if state.needsMove { json["message"] = OnboardingState.moveMessage }
     return json
   }
 
   static func request(headless: Bool) -> Never {
+    if initial.needsMove {
+      emit(["ok": false, "ready": false, "needsMove": true, "error": OnboardingState.moveMessage])
+      exit(1)
+    }
     if let hello = try? Client.call(["op": "hello"], timeout: 2) {
       if bundle.pathExtension == "app", hello["bundle"] as? String != label {
         emit(["ok": false, "error": "Another Clara Screen installation owns the socket. Quit it before changing permissions."])
@@ -75,7 +118,7 @@ enum SetupDiagnostics {
   static func openApp(after pid: pid_t? = nil) -> Bool {
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = pid.map { ["-n", bundle.path, "--args", "--resume-setup", String($0)] } ?? [bundle.path]
+    open.arguments = pid.map { ["-n", bundle.path, "--args", "--resume-setup", String($0)] } ?? [bundle.path, "--args", "--show-setup"]
     do { try open.run() } catch { return false }
     // A replacement waits for this instance to exit before binding the socket.
     if pid != nil { return true }

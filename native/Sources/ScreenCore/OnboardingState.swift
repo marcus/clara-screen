@@ -19,6 +19,10 @@ public enum AgentStatus: String, Codable, Sendable {
   case running, inactive, notInstalled
 }
 
+public enum LoginStatus: String, Codable, Sendable {
+  case enabled, disabled, requiresApproval, managed, unavailable
+}
+
 public enum ConnectionStatus: String, Codable, Sendable {
   case unchecked, unavailable, ready
 }
@@ -28,15 +32,20 @@ public enum ConnectionStatus: String, Codable, Sendable {
 public struct OnboardingState: Encodable, Equatable, Sendable {
   public private(set) var accessibility: PermissionStatus = .unknown
   public private(set) var screenRecording: PermissionStatus = .unknown
-  public let automation = "Optional. Allow individual apps in Privacy & Security › Automation only if prompted."
+  public let automation = "Automation is optional. macOS asks the app running the CLI or MCP client for access to individual apps."
+  public let needsMove: Bool
+  public static let moveMessage = "Move Clara Screen.app to /Applications first."
+  public var launchAtLogin: LoginStatus = .unavailable
   public var launchAgent: AgentStatus
   public var helperConnected = false
   public var cli: ConnectionStatus = .unchecked
   public var mcp: ConnectionStatus = .unchecked
   public let snippets: [String: String]
 
-  public init(command: String, launchAgent: AgentStatus = .notInstalled, bundled: Bool = false) {
+  public init(command: String, launchAgent: AgentStatus = .notInstalled, bundled: Bool = false, bundlePath: String = "") {
     self.launchAgent = launchAgent
+    needsMove = bundlePath.hasPrefix("/Volumes/") || bundlePath.contains("/AppTranslocation/")
+    guard !needsMove else { snippets = [:]; return }
     var commands = Self.commands(command)
     if bundled { commands["Install CLI"] = Self.shellQuote(command) + " install-cli" }
     snippets = commands
@@ -53,12 +62,13 @@ public struct OnboardingState: Encodable, Equatable, Sendable {
       if !checked { return current || previous ? .stale : .missing }
       return current ? .granted : .restartNeeded
     }
-    accessibility = status(running.ax, fresh?.ax, previouslyGranted.ax || accessibility == .granted || accessibility == .stale)
+    // Accessibility updates live. Only Screen Recording caches a denial until restart.
+    accessibility = fresh?.ax == true ? .granted : status(running.ax, fresh?.ax, previouslyGranted.ax || accessibility == .granted || accessibility == .stale)
     screenRecording = status(running.screen, fresh?.screen, previouslyGranted.screen || screenRecording == .granted || screenRecording == .stale)
   }
 
   public var ready: Bool {
-    helperConnected && cli == .ready && mcp == .ready && accessibility == .granted && screenRecording == .granted
+    !needsMove && helperConnected && cli == .ready && mcp == .ready && accessibility == .granted && screenRecording == .granted
   }
 
   private static func shellQuote(_ command: String) -> String {
@@ -67,17 +77,18 @@ public struct OnboardingState: Encodable, Equatable, Sendable {
 
   private static func commands(_ command: String) -> [String: String] {
     let shell = shellQuote(command)
-    let server: [String: Any] = ["command": command, "args": ["mcp"]]
+    func args(_ caller: String) -> [String] { ["mcp", "--profile", "readonly", "--caller", caller] }
+    func server(_ caller: String) -> [String: Any] { ["command": command, "args": args(caller)] }
     func json(_ obj: [String: Any]) -> String {
       // Only strings, arrays and dictionaries constructed here.
       String(decoding: try! JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
     }
     return [
       "CLI": "\(shell) health",
-      "Claude Code": "claude mcp add --transport stdio clara-screen -- \(shell) mcp",
-      "Codex": "codex mcp add clara-screen -- \(shell) mcp",
-      "Cursor": json(["mcpServers": ["clara-screen": server]]),
-      "Generic MCP": json(server),
+      "Claude Code": "claude mcp add --transport stdio clara-screen -- \(shell) \(args("claude-code").joined(separator: " "))",
+      "Codex": "codex mcp add clara-screen -- \(shell) \(args("codex").joined(separator: " "))",
+      "Cursor": json(["mcpServers": ["clara-screen": server("cursor")]]),
+      "Generic MCP": json(server("mcp-client")),
     ]
   }
 }

@@ -9,7 +9,7 @@ Use the **CLI**, connect an agent over **stdio MCP**, or embed the **TypeScript 
 ## First run
 
 1. On macOS 14 or newer, look for the signed and notarized **.dmg** or **.zip** on [GitHub Releases](https://github.com/marcus/clara-screen/releases). Move Clara Screen.app to Applications and open it. If there are no release assets yet, [build from source](docs/getting-started.md#build-from-source).
-2. In System Settings → Privacy & Security, grant **Accessibility** for reading and driving controls and **Screen & System Audio Recording** for captures. Reopen the app after changing grants.
+2. In Setup, choose **Open Settings** for each permission. Grant **Accessibility** for controls and **Screen & System Audio Recording** for captures. Choose **Relaunch to Apply** if it appears. Once ready, Clara Screen starts in the menu bar.
 3. Open a blank TextEdit document. Use the bundled CLI in Terminal. If you built from source, use the [source CLI](docs/getting-started.md#build-from-source) instead.
 
 ```sh
@@ -25,7 +25,9 @@ Use the returned window number in place of `123` to inspect that window.
 "$cli" --profile readonly ax --window 123
 ```
 
-For MCP, the server command is `"$cli" mcp --profile readonly`. See [Claude Code, Codex, Cursor and generic clients](docs/mcp.md) for copyable settings.
+To add the command to your shell, run `"$cli" install-cli` and add `~/.local/bin` to your PATH. Use `clara-screen setup` to reopen Setup or `clara-screen setup --json` to check readiness without opening a window. See the [macOS release guide](packaging/macos/RELEASE.md) for verification and Launch at Login.
+
+For MCP, the server command is `"$cli" mcp --profile readonly --caller mcp-client`. See [Claude Code, Codex, Cursor and generic clients](docs/mcp.md) for copyable settings.
 
 **Check the effective profile first.** The default `concurrent` allows background input. Caller bindings take precedence over the default you select, and even read-only tools can return private content. Press **Control + Option + Command + Period** to stop helper input when its event tap is active.
 
