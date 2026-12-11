@@ -1,0 +1,85 @@
+# Getting started
+
+Start with one disposable window. A blank document lets you check access without sharing your work with a client.
+
+## Install the Mac app
+
+On macOS 14 or later, choose a signed and notarized app archive from [GitHub Releases](https://github.com/marcus/clara-screen/releases). Open the **.dmg** and drag Clara Screen.app to Applications, or expand the **.zip** and move the app there. GitHub’s automatic source archives contain code. If the app assets are missing, use the source instructions below.
+
+Open Clara Screen from Applications. The public bundle identifier is `com.opentangle.clara-screen`. Run one copy at a time. A development helper running at login can already own the socket.
+
+## Grant access
+
+Open **System Settings → Privacy & Security**. Select the copy of Clara Screen you intend to use.
+
+| Setting | When to grant it |
+| --- | --- |
+| [Accessibility](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac) | To read controls, send input and listen for the stop shortcut |
+| Screen & System Audio Recording (Screen Recording on some versions) | To capture windows or send frames to an optional pointer model |
+| Automation | Only if macOS asks for a specific app-to-app operation you intend, such as quitting an app |
+
+Reopen the helper if macOS asks or a new recording grant has not taken effect. A different signing identity or app location may require another grant. You can revoke grants in the same settings.
+
+## Connect the CLI
+
+In the released app, open **Connect an agent** and use **Test Connection**. The app includes the CLI and its runtime. These examples assume you installed the app in `/Applications`. In Terminal, run
+
+```sh
+cli="/Applications/Clara Screen.app/Contents/Resources/bin/clara-screen"
+"$cli" --socket off --profile readonly policy show
+"$cli" tools
+```
+
+The first command that uses the CLI should report `profile.name` as `readonly`. If it differs, check `source`, caller bindings and [policy configuration](security-and-policy.md) before attaching a client. Tool discovery works without the helper.
+
+Open a blank document in TextEdit. Check the local backends and ask for just that app.
+
+```sh
+"$cli" --profile readonly health
+"$cli" --profile readonly windows --app TextEdit
+```
+
+Replace `123` with a number from `windows[].window`. The first command below returns text with element refs. The second writes a screenshot and returns its path and shot ID.
+
+```sh
+"$cli" --profile readonly ax --window 123 --skeleton
+"$cli" --profile readonly look --window 123 --edge 960
+```
+
+To connect an agent, follow the [MCP guide](mcp.md). Keep its profile read-only until you have reviewed the app rules.
+
+## Build from source
+
+Use Node.js 26, npm and a recent Xcode toolchain with the macOS SDK and Swift 5.10 or later.
+
+```sh
+git clone https://github.com/marcus/clara-screen.git
+cd clara-screen
+npm ci
+make check
+swift build -c release --package-path native
+```
+
+This builds the executable without installing a helper. For a local app, select your own code signing identity from `security find-identity -v -p codesigning`. The development installer replaces the app in `~/Applications`, writes a per-user LaunchAgent and starts the helper. Review [what it changes](../native/README.md) first. Use a development account and avoid running a second installed copy.
+
+```sh
+export CLARA_SCREEN_SIGN_ID='Your signing identity'
+make install
+```
+
+## Troubleshooting
+
+- **Helper unavailable.** Confirm the app is open in the logged-in GUI session. Check for a custom `CLARA_SCREEN_SOCKET` or a competing helper.
+- **No windows or no controls.** Check grants, unminimize the window and run `policy show`. Inspect a different app to distinguish missing AX support from a connection problem.
+- **Input refused.** Check for a hidden or look-only app, a lease held by another client, recent user input or a stopped helper. Respect a refusal. Let a person resolve any system prompt.
+- **Stop input.** Press **Control + Option + Command + Period** with the helper’s event tap active. Disconnect the client before re-arming the helper. See [Security](../SECURITY.md) for revoking access.
+
+For a source build, substitute the executable TypeScript entry point for the bundled launcher. With Node.js 26 on your PATH, run
+
+```sh
+cli="$PWD/packages/cli/src/cli.ts"
+"$cli" --profile readonly policy show
+"$cli" --profile readonly health
+```
+
+Continue with the [window examples](#connect-the-cli) using this value of `cli`.

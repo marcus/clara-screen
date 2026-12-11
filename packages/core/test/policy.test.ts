@@ -210,9 +210,9 @@ test('authorize passes allow and deny through without asking', async () => {
 
 test('authorize asks the handler on prompt and allows when approved', async () => {
   const asked: ApprovalRequest[] = []
-  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { id: () => 'ap-1', approvals: { requestApproval: async r => { asked.push(r); return { approved: true, by: 'marcus' } } } })
+  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { id: () => 'ap-1', approvals: { requestApproval: async r => { asked.push(r); return { approved: true, by: 'reviewer' } } } })
   const d = await engine.authorize(request)
-  assert.deepEqual(d, { effect: 'allow', reason: 'approved by marcus', profile: 'supervised', matchedRule: 'profile:supervised:act.foreground', requireApproval: true })
+  assert.deepEqual(d, { effect: 'allow', reason: 'approved by reviewer', profile: 'supervised', matchedRule: 'profile:supervised:act.foreground', requireApproval: true })
   assert.deepEqual(asked, [{ id: 'ap-1', caller: agent, actionClass: 'act.foreground', bundle: MAIL, targetDescription: 'click "Send" in Mail', reason: 'the default profile (supervised) needs approval for act.foreground', profile: 'supervised' }])
 })
 
@@ -244,12 +244,12 @@ test('authorize ids default to a counter', async () => {
 
 test('authorize records every outcome, and a broken sink cannot break a decision', async () => {
   const entries: AuditEntry[] = []
-  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { now: () => 42, audit: { record: e => { entries.push(e) } }, approvals: { requestApproval: async () => ({ approved: true, by: 'marcus' }) } })
+  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { now: () => 42, audit: { record: e => { entries.push(e) } }, approvals: { requestApproval: async () => ({ approved: true, by: 'reviewer' }) } })
   await engine.authorize(request)
   await engine.authorize({ caller: agent, actionClass: 'observe.ax', bundle: 'com.apple.Passwords' })
   assert.deepEqual(entries[0], {
-    at: 42, event: 'policy.decision', caller: agent, actionClass: 'act.foreground', effect: 'allow', reason: 'approved by marcus', bundle: MAIL,
-    detail: { profile: 'supervised', matchedRule: 'profile:supervised:act.foreground', requireApproval: true, targetDescription: 'click "Send" in Mail', approval: { approved: true, by: 'marcus' } },
+    at: 42, event: 'policy.decision', caller: agent, actionClass: 'act.foreground', effect: 'allow', reason: 'approved by reviewer', bundle: MAIL,
+    detail: { profile: 'supervised', matchedRule: 'profile:supervised:act.foreground', requireApproval: true, targetDescription: 'click "Send" in Mail', approval: { approved: true, by: 'reviewer' } },
   })
   assert.deepEqual([entries[1]!.effect, entries[1]!.detail?.code], ['deny', 'hidden_app'])
   for (const record of [() => { throw new Error('disk full') }, async () => { throw new Error('disk full') }]) {
@@ -298,7 +298,7 @@ test('serialize fills in defaults for a sparse config', () => {
   assert.deepEqual(JSON.parse(serializePolicyConfig({})), { version: 1, defaultProfile: 'concurrent', systemChrome: true, bundles: {}, callers: {}, trustTiers: {}, profiles: {} })
 })
 
-test('a legacy clara-ui screen-control.json migrates its app rules', () => {
+test('a legacy screen-control.json migrates its app rules', () => {
   const legacy = { apps: { 'com.apple.Safari': 'look', 'com.apple.Passwords': 'drive', 'com.example.Bank': 'hidden' } }
   const { config, warnings, migrated } = parsePolicyConfig(JSON.stringify(legacy))
   assert.equal(migrated, true)
@@ -311,7 +311,7 @@ test('a legacy clara-ui screen-control.json migrates its app rules', () => {
   assert.deepEqual([engine.access('com.apple.Safari'), engine.access('com.apple.Passwords'), engine.access('com.example.Bank'), engine.access('com.apple.Passbook')], ['look', 'drive', 'hidden', 'hidden'])
 })
 
-test('legacy junk is dropped the way clara-ui dropped it, and bundles win over apps', () => {
+test('invalid legacy entries are dropped, and bundles win over apps', () => {
   assert.deepEqual(parsePolicyConfig({ apps: { 'not a bundle': 'look', 'com.example.A': 'look' } }).config.bundles, { 'com.example.A': 'look' })
   assert.deepEqual(parsePolicyConfig({ apps: 'nope' }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
   const both = parsePolicyConfig({ version: 1, apps: { 'com.example.A': 'look' }, bundles: { 'com.example.A': 'drive' } })

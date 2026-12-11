@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # clara-screen against Vercel's agent-desktop on the same Mac tasks, in a macOS guest VM, so nothing appears on
-# Marcus's screen. Same pattern as native/proof/vm/run: clone the SIP-off golden tart image, boot it headless,
+# the host display. Same pattern as native/proof/vm/run: clone the SIP-off golden tart image, boot it headless,
 # install and grant the tools without a human, run, collect, delete the clone.
 #
 #   evals/runner/run-tart-eval.sh [out-dir]      clone, boot, set up, run both drivers, write report.html, tear down
@@ -17,17 +17,19 @@
 #
 # Needs tart and the golden image (native/proof/README.md says how it is made), Node 26, and npm for agent-desktop.
 set -euo pipefail
+umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 vmdir="$repo/native/proof/vm"
-export TART_HOME="${TART_HOME:-/Volumes/Swift/scratch/clara-ui/screen-vm/tart}"
+export TART_HOME="${TART_HOME:-$HOME/.tart}"
 golden="${CLARA_SCREEN_VM_GOLDEN:-golden}"
-scratch="${CLARA_SCREEN_EVAL_SCRATCH:-/Volumes/Swift/scratch/clara-screen/eval-vm}"
-out="${1:-/Volumes/Swift/proofs/clara-screen/$(date +%F)-eval-vm}"
+scratch="${CLARA_SCREEN_EVAL_SCRATCH:-$HOME/Library/Caches/clara-screen/eval-vm}"
+out="${1:-$HOME/Library/Caches/clara-screen/proofs/$(date +%F)-eval-vm}"
 vm="eval-$(date +%H%M%S)"
 mkdir -p "$out" "$scratch"
 
-tart list --quiet | grep -x "$golden" >/dev/null || { echo "eval-vm: no golden image \"$golden\" under $TART_HOME (see $repo/native/proof/README.md)" >&2; exit 1; }
+tart list -q | grep -Fx -- "$golden" >/dev/null || { echo "eval-vm: no golden image \"$golden\" under $TART_HOME (see $repo/native/proof/README.md)" >&2; exit 1; }
+runlog=""
 tpid=""
 ip=""
 ssh_() { SSH_ASKPASS="$vmdir/askpass.sh" SSH_ASKPASS_REQUIRE=force ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -39,6 +41,7 @@ collect() {   # the guest's evidence, on any exit, before the clone is deleted
   ssh_ 'ls -laR "$HOME/clara-eval"' > "$out/guest-clara-eval.txt" 2>/dev/null || true
 }
 cleanup() {
+  [ -z "${runlog:-}" ] || rm -f "$runlog"
   collect
   if [ "${KEEP:-0}" = 1 ]; then echo "eval-vm: left $vm running (tart pid ${tpid:-none}); TART_HOME=$TART_HOME tart stop $vm && tart delete $vm"; return; fi
   tart stop "$vm" >/dev/null 2>&1 || { [ -n "$tpid" ] && kill "$tpid" 2>/dev/null; } || true
@@ -47,25 +50,27 @@ cleanup() {
 }
 trap cleanup EXIT   # before the clone, so an interrupt never leaves one behind
 tart clone "$golden" "$vm"
-runlog="$out/tart-run.log"
-tart run --no-graphics --vnc-experimental "$vm" > "$runlog" 2>&1 &
+runlog=$(mktemp "$scratch/tart-run.XXXXXX")
+tart run --no-graphics "$vm" > "$runlog" 2>&1 &
 tpid=$!
 
 for _ in $(seq 1 60); do ip=$(tart ip "$vm" 2>/dev/null || true); [ -n "$ip" ] && break; sleep 2; done
-[ -n "$ip" ] || { echo "eval-vm: no IP" >&2; cat "$runlog" >&2; exit 1; }
+[ -n "$ip" ] || { echo "eval-vm: no IP" >&2; exit 1; }
 for _ in $(seq 1 40); do ssh_ true 2>/dev/null && break; sleep 3; done
 # Wait for the console login: the helper's LaunchAgent and every app under test need the GUI session.
 for _ in $(seq 1 40); do ssh_ 'who | grep -q console' && break; sleep 3; done
 
 # --- clara-screen: the helper and the test app, granted and running under the LaunchAgent -----------------------
 "$repo/native/install" --bundles "$scratch/bundles" >&2
+CLARA_SCREEN_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$scratch/bundles/Clara Screen.app/Contents/Info.plist")
+export CLARA_SCREEN_BUNDLE_ID
 tar -C "$scratch/bundles" -cf - "Clara Screen.app" "Clara Screen Test.app" | ssh_ 'mkdir -p ~/Applications && tar -C ~/Applications -xf -'
 ssh_ 'mkdir -p ~/proof' && tar -C "$vmdir" -cf - grant.sh seed-approval.sh | ssh_ 'tar -C ~/proof -xf -'
 ssh_ 'sh ~/proof/grant.sh ~/Applications/"Clara Screen.app" && sh ~/proof/seed-approval.sh ~/Applications/"Clara Screen.app" && kill $(pgrep -x replayd) 2>/dev/null; true'
 ssh_ 'sh -s' <<'GUEST'
 set -e
-label=com.marcus.clara-screen
 app="$HOME/Applications/Clara Screen.app"
+label=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist")
 support="$HOME/Library/Application Support/Clara Screen"
 mkdir -p -m 700 "$support" "$HOME/Library/LaunchAgents"
 cat > "$HOME/Library/LaunchAgents/$label.plist" <<PL

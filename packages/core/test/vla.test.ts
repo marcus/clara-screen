@@ -650,7 +650,7 @@ test('a surface that fails mid-run does not trip the endpoint breaker', async ()
 
     // The helper refuses the input: the caller gets that refusal as it is, not a pointer model failure.
     const input = new FakeSurface()
-    input.failMouse = new ScreenRefusal('user_active', 'Marcus is using the Mac', { retryable: true })
+    input.failMouse = new ScreenRefusal('user_active', 'The user is using the Mac', { retryable: true })
     await assert.rejects(vla.run(input, 'Drag the card'), refusal('user_active'))
     assert.deepEqual(closed(), ['closed', 0, 0])
 

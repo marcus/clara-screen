@@ -1,5 +1,5 @@
 // swift-tools-version: 5.10
-// Clara Screen: the signed helper that holds Screen Recording and Accessibility for clara-ui's screen control.
+// Clara Screen: the signed helper that holds Screen Recording and Accessibility for local screen control.
 // ScreenCore is pure logic behind adapters and is unit tested; clara-screen binds it to AppKit, AX, CGEvent and ScreenCaptureKit.
 import PackageDescription
 

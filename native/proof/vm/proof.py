@@ -1,9 +1,9 @@
-"""Screen-control proof inside the tart guest. Drives the guest's helper over ssh, plays Marcus through the guest's
-VNC (the hardware input path, so the helper's event tap sees it as his), and judges by the test app's own log.
+"""Screen-control proof inside the tart guest. Drives the guest's helper over ssh, simulates a user through the guest's
+VNC (the hardware input path, so the helper's event tap sees it as physical input), and judges by the test app's own log.
 
-  proof.py --ip IP --vnc vnc://:pw@127.0.0.1:port --out DIR
+  proof.py --ip IP --out DIR (guest VNC URL on stdin)
 
-Sections: background input, Marcus elsewhere, user yield, hidden apps, the foreground lease and its border, the stop
+Sections: background input, the user elsewhere, user yield, hidden apps, the foreground lease and its border, the stop
 key, lease expiry. Writes DIR/verdict.json, DIR/checks.txt, VNC frames and the logs."""
 import argparse, io, json, os, shlex, subprocess, sys, time
 from urllib.parse import urlparse
@@ -13,13 +13,12 @@ from vncdotool import api
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--ip", required=True)
-ap.add_argument("--vnc", required=True)
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 HERE = os.path.dirname(os.path.abspath(__file__))
 S = '~/Applications/"Clara Screen.app"/Contents/MacOS/clara-screen'
-TEST = "com.marcus.clara-screen-test"
+TEST = os.environ["CLARA_SCREEN_BUNDLE_ID"] + "-test"
 AGENT = {"id": "proof", "name": "Proof", "colour": "#00e5ff"}
 CYAN = (0, 229, 255)
 results = []
@@ -69,15 +68,15 @@ def since(t):
   return [e for e in testlog() if e["t"] >= t]
 
 
-# The VNC client: Marcus's hands. Framebuffer pixels are guest points times the display scale.
-u = urlparse(a.vnc)
+# The VNC client: the user's hands. Framebuffer pixels are guest points times the display scale.
+u = urlparse(sys.stdin.readline().strip())
 # Only the guest's own VNC (tart's Virtualization server on a high localhost port), never this Mac's Screen Sharing.
 if u.hostname not in ("127.0.0.1", "localhost") or not u.port or u.port == 5900:
-  sys.exit(f"proof: {a.vnc} is not a tart guest's VNC URL")
+  sys.exit("proof: expected a local guest VNC URL")
 
 
 class Hands:
-  """Marcus's mouse and keys, each gesture on a fresh connection. A long-lived vncdotool client sometimes gets a
+  """The user's mouse and keys, each gesture on a fresh connection. A long-lived vncdotool client sometimes gets a
   1280 x 720 framebuffer on a fresh guest, so points meant for 2048 x 1536 clamp to the bottom edge and click the Dock."""
   def gesture(self, f):
     c = api.connect(f"{u.hostname}::{u.port}", password=u.password)
@@ -279,10 +278,10 @@ time.sleep(2.8)
 ev4 = since(t4)
 late = [e for e in events() if e.get("event") == "took_focus" and e.get("window") == W]
 check("the late activation happened after the reply", r.get("ok") and r.get("took_focus") is False and any(e["kind"] == "front_later_activated" for e in ev4), {"reply": r, "events": ev4[-4:]})
-check("the helper put Marcus's front app back", front() == f0, {"front": front(), "was": f0})
+check("the helper put the user's front app back", front() == f0, {"front": front(), "was": f0})
 check("and pushed took_focus (late, restored) for the agent's lease",
       len(late) == 1 and late[0].get("late") is True and late[0].get("restored") is True and late[0].get("lease") == "proof", late)
-# Marcus clicks in his own front app (Calculator) meanwhile: that cannot bring another app forward, so focus goes back.
+# The user clicks in the front app (Calculator) meanwhile: that cannot bring another app forward, so focus goes back.
 t5 = time.time()
 r = act(W, "press", target={"ref": later})
 if calc:
@@ -290,40 +289,40 @@ if calc:
   vnc.click(int((cf["x"] + 60) * scale), int((cf["y"] + 200) * scale))
 time.sleep(2.8)
 late2 = [e for e in events() if e.get("event") == "took_focus" and e.get("window") == W]
-check("a click of Marcus's inside his own front app does not stop the restore",
+check("a user click inside the front app does not stop the restore",
       r.get("ok") and front() == f0 and len(late2) == 2 and late2[-1].get("restored") is True, {"front": front(), "events": late2})
-# A Command shortcut of his meanwhile could have switched apps: the grab is left in front, and the agent still hears.
+# A Command shortcut meanwhile could have switched apps: the grab is left in front, and the agent still hears.
 r = act(W, "press", target={"ref": later})
 time.sleep(0.3)
 vnc.keyPress("alt-c")   # this VNC server sends Alt as Command (flags 0x100000); Copy in Calculator
 time.sleep(2.5)
 late3 = [e for e in events() if e.get("event") == "took_focus" and e.get("window") == W]
-check("with Marcus's shortcut in between, the late activation is left in front and reported as such",
+check("with the user's shortcut in between, the late activation is left in front and reported as such",
       r.get("ok") and front() == TEST and len(late3) == 3 and late3[-1].get("restored") is False and late3[-1].get("user_input") is True,
       {"front": front(), "events": late3})
 ssh("open -a Calculator", check=False)
 time.sleep(1)
 
-# --- 2. Marcus works elsewhere; then in the held window -------------------------------------------------------------
-check("Calculator is there for Marcus to click", calc is not None)
+# --- 2. the user works elsewhere; then in the held window -------------------------------------------------------------
+check("Calculator is there for the user to click", calc is not None)
 if calc:
   cf = calc["frame"]
   vnc.click(int((cf["x"] + 60) * scale), int((cf["y"] + 200) * scale))
   time.sleep(0.4)
   t1 = time.time()
   r = act(W, "press", target={"ref": alpha})
-  check("Marcus clicking another app does not pause the agent", r.get("ok") and any(e["kind"] == "alpha" for e in since(t1)), r)
-# Marcus clicks into the held window (on the scroll view): the agent yields.
+  check("Clicking another app does not pause the agent", r.get("ok") and any(e["kind"] == "alpha" for e in since(t1)), r)
+# The user clicks into the held window (on the scroll view): the agent yields.
 vnc.click(int((fr["x"] + 150) * scale), int((fr["y"] + 298) * scale))
 time.sleep(0.3)
 r = act(W, "press", target={"ref": alpha})
-check("Marcus clicking the held window pauses the agent (user_active)", r.get("error") == "user_active", r)
+check("Clicking the held window pauses the agent (user_active)", r.get("error") == "user_active", r)
 check("core hears about it (user_input event for the window)",
       any(e.get("event") == "user_input" and e.get("window") == W for e in events()), events()[-3:])
 time.sleep(5.5)
 t2 = time.time()
 r = act(W, "press", target={"ref": alpha})
-check("after 5 s without his input the agent resumes", r.get("ok") and any(e["kind"] == "alpha" for e in since(t2)), r)
+check("after 5 s without user input the agent resumes", r.get("ok") and any(e["kind"] == "alpha" for e in since(t2)), r)
 
 # --- 3. hidden apps -----------------------------------------------------------------------------------------------
 time.sleep(2.5)   # let the last action's focus watch end: an app coming forward within 2 s of it reads as a grab
@@ -365,7 +364,7 @@ check("a foreground click reaches the first-mouse canvas, with the app in front"
 vnc.moves((int(20 * scale), int(20 * scale)), (int(40 * scale), int(30 * scale)))
 time.sleep(0.3)
 r = act(W, "click", target={"point": {"x": 470, "y": 263}}, method="foreground")
-check("any move of Marcus's pauses foreground input (user_active)", r.get("error") == "user_active", r)
+check("any user movement pauses foreground input (user_active)", r.get("error") == "user_active", r)
 call(op="lease_clear", lease="proof-fg")
 time.sleep(0.6)
 img = frame("foreground-cleared")

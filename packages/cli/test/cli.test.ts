@@ -872,14 +872,14 @@ test('desktop_intent takes string and object targets alike, in target, from, to 
 
 test('policy show names the systemChrome preference, and a policy file switches it off for every helper request', async () => {
   assert.equal((await run(...OFF, 'policy', 'show')).json.systemChrome, true)
-  const quiet = join(scratch, 'no-chrome.json')
-  writeFileSync(quiet, JSON.stringify({ version: 1, systemChrome: false }))
-  assert.equal((await run('--socket', 'off', '--policy', quiet, 'policy', 'show')).json.systemChrome, false)
+  const chromeDisabledPath = join(scratch, 'no-chrome.json')
+  writeFileSync(chromeDisabledPath, JSON.stringify({ version: 1, systemChrome: false }))
+  assert.equal((await run('--socket', 'off', '--policy', chromeDisabledPath, 'policy', 'show')).json.systemChrome, false)
 
   const on = await runtime()
   await callTool(on.rt, 'desktop_windows')
   assert.equal(on.helper.calls.some(c => 'system_chrome' in c.fields), false)
-  const off = await runtime({ policyPath: quiet })
+  const off = await runtime({ policyPath: chromeDisabledPath })
   await callTool(off.rt, 'desktop_windows')
   await callTool(off.rt, 'desktop_ax', { window: 11 })
   assert.deepEqual(off.helper.calls.filter(c => c.op !== 'hello').map(c => c.fields.system_chrome), [false, false])

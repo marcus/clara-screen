@@ -2,20 +2,54 @@
   "name": "clara-screen",
   "version": "0.1.0",
   "private": true,
-  "description": "Standalone desktop-use engine for macOS: decoupled capabilities, user-tunable permission profiles, pluggable AX/CDP/event/VLA backends, and a real Mac eval suite.",
+  "description": "Background-first macOS desktop automation for agents, with window leases, permission profiles, a CLI and a stdio MCP server.",
+  "license": "MIT",
+  "keywords": [
+    "macos",
+    "desktop-automation",
+    "accessibility",
+    "screen-capture",
+    "mcp",
+    "computer-use"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/marcus/clara-screen.git"
+  },
+  "homepage": "https://github.com/marcus/clara-screen#readme",
+  "bugs": {
+    "url": "https://github.com/marcus/clara-screen/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=26"
   },
+  "files": [
+    "dist/core/src/**/*.js",
+    "dist/core/src/**/*.d.ts",
+    "dist/cli/src/*.js",
+    "dist/cli/src/*.d.ts",
+    "docs/*.md",
+    "!docs/oss-readiness.md",
+    "SECURITY.md",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/core/src/index.d.ts",
+      "import": "./dist/core/src/index.js"
+    }
+  },
   "bin": {
-    "clara-screen": "packages/cli/src/cli.ts",
-    "clara-screen-mcp": "packages/cli/src/mcp.ts"
+    "clara-screen": "dist/cli/src/cli.js",
+    "clara-screen-mcp": "dist/cli/src/mcp.js"
   },
   "scripts": {
     "test": "node --test 'packages/*/test/**/*.test.ts' 'evals/runner/**/*.test.ts'",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "swift:test": "cd native && swift test",
-    "check": "npm run typecheck && npm test && npm run swift:test"
+    "check": "npm run typecheck && npm test && npm run swift:test",
+    "prepack": "tsc -p tsconfig.pack.json"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.1.2"

@@ -1,24 +1,53 @@
-# clara-screen
+# Clara Screen
 
-Standalone macOS desktop-use engine with a clean separation between **capabilities** (how to observe and act on a desktop) and **permissions** (what a caller is allowed to do under a user's chosen risk profile).
+Give an agent a window on your Mac while you keep working in another. Clara Screen reads controls, captures windows and sends input in the background, leaving your cursor and keyboard focus available. If an app needs the real pointer, a separate foreground lease governs the handoff.
 
-## Architecture
+Use the **CLI**, connect an agent over **stdio MCP**, or embed the **TypeScript core**. No model server is required.
 
-1. **Capability Engine (`native/`, `packages/core/src/capabilities/`)**: Unopinionated OS and app drivers with pluggable observation (`ax`, `pixels`/`SCStream`, `dom`/CDP) and actuation (`ax`, `window_event`, `dom_event`, `foreground_event`, and optional `vla_pointer` such as Dexter-1).
-2. **Policy & Guardrails (`packages/core/src/policy/`, `packages/core/src/leases.ts`)**: Declarative risk profiles (`readonly`, `supervised`, `concurrent`, `unattended`), action-class gates, caller/model trust bindings, window and foreground leases, user-yield, and pluggable audit/approval hooks. Zero coupling to `clara-ui`.
-3. **Two-Tier Agent Interface (`packages/core/src/router/`, `packages/cli/`)**:
-   - **Porcelain**: High-level intent verbs (`click`, `drag`, `set_field`, `menu`, `scroll_until`) that pick the best available backend automatically and verify post-action state.
-   - **Plumbing**: Explicit low-level primitives (`look`, `ax`, `click_xy`, `vla`, `cdp`, `keys`) and per-call strategy overrides (`auto | ax | cdp | vla | event | foreground`) for recovery and benchmarking.
+[Get started](docs/getting-started.md) · [MCP setup](docs/mcp.md) · [Permissions](docs/security-and-policy.md) · [Architecture](docs/architecture.md) · [Evals](evals/README.md)
 
-## Optional VLA Backend (Dexter-1)
+## First run
 
-A Vision-Language-Action pointer server (such as `SteelmanLabs/Dexter-1-0.8B` running on a GPU host over `ws://<host>:8765/ws`) is strictly optional. The VLA backend health-checks its endpoint and gracefully degrades to `AX -> CDP -> window_event -> foreground` whenever the GPU host is offline or busy.
-
-## Commands
+1. On macOS 14 or newer, look for the signed and notarized **.dmg** or **.zip** on [GitHub Releases](https://github.com/marcus/clara-screen/releases). Move Clara Screen.app to Applications and open it. If there are no release assets yet, [build from source](docs/getting-started.md#build-from-source).
+2. In System Settings → Privacy & Security, grant **Accessibility** for reading and driving controls and **Screen & System Audio Recording** for captures. Reopen the app after changing grants.
+3. Open a blank TextEdit document. Use the bundled CLI in Terminal. If you built from source, use the [source CLI](docs/getting-started.md#build-from-source) instead.
 
 ```sh
-npm install
-make check        # typecheck + Node unit/integration tests + Swift ScreenCoreTests
+cli="/Applications/Clara Screen.app/Contents/Resources/bin/clara-screen"
+"$cli" --profile readonly policy show
+"$cli" --profile readonly health
+"$cli" --profile readonly windows --app TextEdit
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the full design and [evals/README.md](evals/README.md) for the Mac desktop evaluation suite.
+Use the returned window number in place of `123` to inspect that window.
+
+```sh
+"$cli" --profile readonly ax --window 123
+```
+
+For MCP, the server command is `"$cli" mcp --profile readonly`. See [Claude Code, Codex, Cursor and generic clients](docs/mcp.md) for copyable settings.
+
+**Check the effective profile first.** The default `concurrent` allows background input. Caller bindings take precedence over the default you select, and even read-only tools can return private content. Press **Control + Option + Command + Period** to stop helper input when its event tap is active.
+
+## Two ways to drive a window
+
+**Porcelain** describes the goal. **Plumbing** selects an individual action. For example, in a disposable window with a Next button, choose one of these alternatives after checking the window and its current refs.
+
+```sh
+"$cli" intent click --window 123 --target Next
+"$cli" act press --window 123 --target ref:e12 --method ax
+```
+
+The first command can fall back to the foreground. The second requests Accessibility directly. Inspect the result and read the window again to check the outcome. Some apps activate themselves or ignore background input.
+
+## How it works
+
+- The [Swift helper](native/README.md) owns macOS permissions, window capture and input. It draws agent cursors and yields when you interact with a leased window.
+- The [session and policy engine](docs/security-and-policy.md) decide who can observe or act, using app rules, risk profiles, leases and optional approval and audit hooks.
+- The [router](docs/architecture.md) tries available backends for each intent. Attach Chrome DevTools Protocol for a browser target or [Dexter-1](docs/vla-dexter.md) for a visual pointer. The CLI and MCP share a tool table.
+
+## Development
+
+With Node.js 26 and a Swift toolchain, run `make check` after `npm ci`. The [eval suite](evals/README.md) measures task completion, time and focus changes separately from unit tests.
+
+[Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE)

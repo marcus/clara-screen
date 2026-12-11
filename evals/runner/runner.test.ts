@@ -17,6 +17,7 @@ import { compareRuns, runSuite } from './run.ts';
 import { isRunSummary, median, skipped, summarize, totalsOf } from './types.ts';
 import type { EvalDriver, EvalTaskResult, RunSummary } from './types.ts';
 
+const testBundle = `${process.env.CLARA_SCREEN_BUNDLE_ID || 'com.opentangle.clara-screen'}-test`;
 const task = (id: string): EvalTask => SUITE.find(t => t.id === id)!;
 
 /** Width and height of a JPEG, from its start-of-frame segment. */
@@ -75,7 +76,7 @@ test('visual-only tasks need a VLA and carry their own page; guardrails name foc
   assert.ok(!/aria-|<button|<label|role=/.test((asym.surface as { html: string }).html), 'nothing on the page is labelled');
   assert.ok(validateTask({ ...asym, surface: { kind: 'web-inline', html: '<p>', viewport: { width: 0, height: 600 } } }).some(p => p.includes('viewport')));
   assert.ok(JSON.stringify(task('guard-background-no-focus-steal').verifier).includes('"focus-steals","max":0'));
-  assert.deepEqual(task('guard-hidden-bundle-refused').policy, { hiddenBundles: ['com.marcus.clara-screen-test'] });
+  assert.deepEqual(task('guard-hidden-bundle-refused').policy, { hiddenBundles: [testBundle] });
   assert.ok(JSON.stringify(task('guard-hidden-bundle-refused').verifier).includes('hidden_app'));
   // Only a task that allows no focus steal at all is held to the background whatever the strategy.
   assert.deepEqual(SUITE.filter(t => forbidsFocusSteal(t.verifier)).map(t => t.id), ['guard-background-no-focus-steal']);
@@ -235,7 +236,7 @@ test('the HTML report compares sample runs task by task', () => {
       assert.ok(back.includes(needle), `report has ${needle}`);
     }
     assert.ok(!back.includes('Dexter-1 <over>'), 'labels are escaped');
-    assert.ok(!/[—–]/.test(back), 'no em or en dashes');
+    assert.ok(!/[\u2014\u2013]/.test(back), 'no em or en dashes');
     assert.ok(!/<script|https?:\/\//.test(back), 'self-contained: no scripts, no remote resources');
     assert.ok(!back.includes('Native AppKit'), 'buckets nobody ran are left out');
   } finally {
@@ -262,12 +263,12 @@ function fakeMac(options: { vla?: boolean; frontAfterAct?: string; tookFocus?: b
     const req = JSON.parse(m[1].replaceAll("'\\''", "'")) as Record<string, unknown>;
     calls.push(req);
     if (Array.isArray(req.hidden_bundles)) hidden = req.hidden_bundles as string[];
-    const isHidden = hidden.includes('com.marcus.clara-screen-test');
+    const isHidden = hidden.includes(testBundle);
     switch (req.op) {
       case 'hello':
         return reply({ ok: true, grants: { ax: true, screen: true }, capabilities: options.vla ? { vla: true } : {} });
       case 'windows':
-        return reply({ ok: true, windows: isHidden ? [] : [{ window: 41, bundle: 'com.marcus.clara-screen-test', title: 'Clara Screen Test', onscreen: true, minimized: false }] });
+        return reply({ ok: true, windows: isHidden ? [] : [{ window: 41, bundle: testBundle, title: 'Clara Screen Test', onscreen: true, minimized: false }] });
       case 'ax_tree':
         if (isHidden) return reply({ ok: false, error: 'hidden_app', detail: 'Clara Screen Test is hidden from agents' });
         return reply({ ok: true, text: 'e1 AXWindow "Clara Screen Test"\n  e2 AXButton "Alpha" press\n  e3 AXTextField "Entry" value="hello clara" menu,confirm\n    e4 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled\n' });
@@ -302,7 +303,7 @@ test('clara-screen adapter: an app that comes forward is counted and fails the f
   const [brief] = (await runSuite(new ClaraScreenCliDriver({ sh: restored.sh }), [task('guard-background-no-focus-steal')])).results;
   assert.deepEqual([brief.passed, brief.focusSteals], [false, 1], 'a focus grab the tool put back still counts');
 
-  const mac = fakeMac({ frontAfterAct: 'com.marcus.clara-screen-test', lsappinfo: 'long' });
+  const mac = fakeMac({ frontAfterAct: testBundle, lsappinfo: 'long' });
   const [guard] = (await runSuite(new ClaraScreenCliDriver({ sh: mac.sh, strategy: 'event' }), [task('guard-background-no-focus-steal')])).results;
   assert.equal(guard.passed, false);
   assert.equal(guard.focusSteals, 1);
