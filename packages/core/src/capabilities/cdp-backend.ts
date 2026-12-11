@@ -334,4 +334,10 @@ export class CdpVlaSurface implements VlaSurface {
     if (scrollTicks !== 0) await this.cdp.wheel(cx, cy, 0, -scrollTicks * 40)
     return released
   }
+
+  /** Takes the drawn pointer out of the page, so later screenshots and reads do not show it. */
+  async close(): Promise<void> {
+    if (!this.drawCursor) return
+    try { await this.cdp.evaluate(`document.getElementById('__clara_screen_cursor')?.remove()`) } catch { /* the page is gone */ }
+  }
 }

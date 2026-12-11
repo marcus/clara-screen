@@ -6,13 +6,13 @@
 node evals/runner/run.ts --list                                  # the tasks, as JSON
 node evals/runner/run.ts --driver cdp-dom --bucket web-widgets --playground <playground.html> --out cdp-dom.json
 node evals/runner/run.ts --driver dexter-cdp --dexter-url ws://<host>:8765/ws --playground <playground.html> --out dexter.json
-node evals/runner/run.ts --driver clara-screen --strategy auto --out clara-screen.json
-node evals/runner/run.ts --driver agent-desktop --out agent-desktop.json
+node evals/runner/run.ts --driver clara-screen --strategy auto --ssh admin@<guest> --out clara-screen.json
+node evals/runner/run.ts --driver agent-desktop --ssh admin@<guest> --out agent-desktop.json
 node evals/runner/run.ts --compare cdp-dom.json dexter.json --out report.html
 evals/runner/run-tart-eval.sh                                    # clara-screen and agent-desktop in a Tart guest
 ```
 
-A run prints one line of JSON (its totals) on stdout and progress on stderr. `--out` gets the full `RunSummary`; without it the summary itself is printed. The exit code is 0 for any completed run, 2 for a usage error, and 1 with `--strict` when an attempted task failed. `--task <id>` (repeatable) narrows a run, `--help` lists every option.
+A run prints one line of JSON (its totals) on stdout and progress on stderr. `--out` gets the full `RunSummary`; without it the summary itself is printed. The exit code is 0 for any completed run, 2 for a usage error, and 1 with `--strict` when an attempted task failed. `--task <id>` (repeatable) narrows a run, `--help` lists every option. The Mac drivers (`clara-screen`, `agent-desktop`) refuse to run on this Mac without `--ssh` unless given `--local-ok`: task setup quits apps and writes defaults, and the clara-screen driver resets the running helper's hidden-app list.
 
 ## Tasks
 

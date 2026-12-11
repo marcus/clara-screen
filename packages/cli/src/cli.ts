@@ -5,7 +5,7 @@
  * says why), 2 the command line itself was wrong.
  */
 import { BACKEND_IDS, ScreenRefusal, VlaBackend } from '../../core/src/index.ts'
-import { TOOLS, VERSION, callTool, createRuntime, runtimeOptionsFromArgv, serveStdio } from './mcp.ts'
+import { TOOLS, VERSION, callTool, createRuntime, runtimeOptionsFromArgv, serveStdio, toolFailed } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -192,7 +192,7 @@ export async function main(argv: readonly string[], out: (line: string) => void 
     try {
       const result = await callTool(runtime, call.name, call.args)
       print(result)
-      return call.name === 'desktop_intent' && (result as { ok?: boolean }).ok === false ? 1 : 0
+      return toolFailed(call.name, result) ? 1 : 0
     } finally { runtime.session.close() }
   } catch (error) {
     if (error instanceof UsageError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }

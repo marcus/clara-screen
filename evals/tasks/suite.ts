@@ -189,7 +189,9 @@ export const SUITE: EvalTask[] = [
     title: 'Calculator expression',
     description: 'Enter 12 times 34 in Calculator while it sits behind another app, and read 408 from its display.',
     surface: { kind: 'mac-app', bundleId: 'com.apple.calculator', appName: 'Calculator' },
-    setup: ['open -g -a Calculator; sleep 1.5'],
+    // A fresh Calculator, and a display without 408 to start from: an earlier driver's result must not pass this one.
+    setup: ['pkill -x Calculator; sleep 0.5; open -g -a Calculator; sleep 1.5'],
+    precondition: { kind: 'ax-text', pattern: '^(?![\\s\\S]*(^|[^0-9.,])408([^0-9]|$))' },
     // Escape twice: once clears the entry, twice clears a pending operation left by an earlier run.
     steps: [{ kind: 'keys', combo: 'escape' }, { kind: 'keys', combo: 'escape' }, { kind: 'type', text: '12*34=' }],
     verifier: { kind: 'ax-text', pattern: '(^|[^0-9.,])408([^0-9]|$)' },
@@ -249,6 +251,8 @@ export const SUITE: EvalTask[] = [
     description: 'Open the command palette in Visual Studio Code, run Open User Settings (JSON), and see settings.json open.',
     surface: vscode,
     setup: ['open -g -a "Visual Studio Code"; sleep 4'],
+    // VS Code restores its editors, so a settings.json left open by an earlier run would pass this unearned.
+    precondition: { kind: 'ax-text', pattern: '^(?![\\s\\S]*settings\\.json)' },
     steps: [
       { kind: 'keys', combo: 'cmd+shift+p' },
       { kind: 'wait', ms: 500 },
@@ -267,6 +271,8 @@ export const SUITE: EvalTask[] = [
     description: 'Switch the Visual Studio Code sidebar to Search from the activity bar and see the search view.',
     surface: vscode,
     setup: ['open -g -a "Visual Studio Code"; sleep 4'],
+    // VS Code restores its sidebar view, so a Search view left open by an earlier run would pass this unearned.
+    precondition: { kind: 'ax-text', pattern: '^(?![\\s\\S]*(Type Search Term|Toggle Replace))' },
     steps: [
       { kind: 'pointer', action: 'click', instruction: 'Click the Search icon in the activity bar on the left', target: { ax: { nameContains: 'Search (' } } },
       { kind: 'wait', ms: 800 },

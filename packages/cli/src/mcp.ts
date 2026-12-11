@@ -161,6 +161,13 @@ export const TOOLS: readonly ToolDef[] = [
 ]
 
 type Args = Record<string, unknown>
+
+/** Whether a tool's result reports a failure it did not throw: an intent that did not succeed, or a pointer model run that did not finish. */
+export function toolFailed(name: string, result: unknown): boolean {
+  if (name === 'desktop_intent') return (result as { ok?: boolean }).ok === false
+  if (name === 'desktop_vla') return ((result as { results?: { ok?: boolean }[] }).results ?? []).some(r => r.ok === false)
+  return false
+}
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message)
 const windowOf = (args: Args): number => {
   const w = typeof args.window === 'string' && /^-?\d+$/.test(args.window) ? Number(args.window) : args.window
@@ -266,8 +273,7 @@ export class McpServer {
           if (name === 'desktop_look' && args.image !== false) {
             try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
           }
-          const failed = name === 'desktop_intent' && (result as { ok?: boolean }).ok === false
-          return reply({ content, structuredContent: result, isError: failed })
+          return reply({ content, structuredContent: result, isError: toolFailed(name, result) })
         } catch (error) {
           const body = error instanceof ScreenRefusal ? { error: error.toJSON() } : { error: { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
           return reply({ content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body, isError: true })

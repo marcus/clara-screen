@@ -107,6 +107,7 @@ const USAGE = `usage:
       [--chrome <path>]           Chrome binary (or CHROME_BIN)
       [--strategy <${STRATEGIES.join('|')}>]  clara-screen only
       [--ssh admin@<ip>] [--askpass <script>]   run Mac drivers in a guest
+      [--local-ok]                run Mac drivers on this Mac: setup quits apps, and clara-screen resets the helper's hidden apps
       [--clara-bin <path>] [--agent-desktop-bin <path>]
       [--usd-per-mtok <n>] [--gpu-usd-per-hour <n>] [--target <name>] [--strict]
   node evals/runner/run.ts --compare <run.json>... --out <report.html> [--title <text>]
@@ -130,6 +131,7 @@ async function main(): Promise<void> {
       chrome: { type: 'string' },
       strategy: { type: 'string', default: 'auto' },
       ssh: { type: 'string' },
+      'local-ok': { type: 'boolean', default: false },
       askpass: { type: 'string' },
       'clara-bin': { type: 'string' },
       'agent-desktop-bin': { type: 'string' },
@@ -174,6 +176,11 @@ async function main(): Promise<void> {
     if (!(n >= 0)) fail(`--${flag} is a number, 0 or more`);
     return n;
   };
+  // Mac task setup quits apps (unsaved work goes with them) and writes defaults, and the clara-screen driver resets the
+  // running helper's hidden-app list. That belongs in a guest, so this Mac takes it only when asked.
+  if ((name === 'clara-screen' || name === 'agent-desktop') && !values.ssh && !values['local-ok']) {
+    fail(`--driver ${name} changes the desktop it runs on; pass --ssh admin@<guest> (see run-tart-eval.sh), or --local-ok to run on this Mac anyway`);
+  }
   const mac = { ssh: values.ssh, askpass: values.askpass, usdPerMTok: number('usd-per-mtok') };
   const driver: EvalDriver =
     name === 'cdp-dom'

@@ -237,8 +237,8 @@ test('a window stream is a VlaSurface: frames carry the cursor, a press and rele
   assert.deepEqual(surface.mouse, { x: 640, y: 400, left: false, right: false })
   await surface.captureJpeg()
   await surface.captureJpeg()
-  // The cursor goes in window points (half the frame pixels here), and each read asks for a newer frame.
-  assert.deepEqual(port.of('stream_frame').map(f => [f.after_seq, f.cursor]), [[0, { x: 320, y: 200 }], [1, { x: 320, y: 200 }]])
+  // The cursor goes in window points (half the frame pixels here), and with no input sent each read takes the newest frame.
+  assert.deepEqual(port.of('stream_frame').map(f => [f.after_seq, f.cursor]), [[0, { x: 320, y: 200 }], [0, { x: 320, y: 200 }]])
 
   assert.deepEqual([...await surface.applyMouse(200, 100, false, false, 0)], [])
   assert.deepEqual([...await surface.applyMouse(200, 100, true, false, 0)], [])
@@ -264,6 +264,43 @@ test('a window stream is a VlaSurface: frames carry the cursor, a press and rele
   await fg.applyMouse(10, 10, true, false, 0)
   await fg.applyMouse(10, 10, false, false, 0)
   assert.equal(port.of('act').at(-1)!.method, 'foreground')
+})
+
+test('a pointer moving over a window that never repaints gets its frame at once; after input the read waits briefly for a repaint', async () => {
+  // Like the helper: a frame is answered only when its seq is past after_seq, else a timeout once timeout_ms has gone by.
+  let latest = 1
+  const waited: number[] = []
+  const port = new MemoryHelper(async (op, fields) => {
+    if (op === 'stream_start') return { stream: 'S1', window: fields.window, frame: { x: 0, y: 0, width: 640, height: 400 }, width: 1280, height: 800, fps: 15 }
+    if (op === 'stream_frame') {
+      if (latest > fields.after_seq) return { stream: 'S1', seq: latest, ts_ms: latest, width: 1280, height: 800, jpeg_base64: Buffer.from([latest]).toString('base64') }
+      waited.push(fields.timeout_ms)
+      throw new ScreenRefusal('timeout', 'no newer window frame', { retryable: true })
+    }
+    if (op === 'act') return { method_used: fields.method }
+    return {}
+  })
+  const surface = await HelperVlaSurface.open(new HelperClient(port), { window: 11, repaintWaitMs: 40 })
+  await surface.captureJpeg()
+  for (const x of [100, 200, 300]) {
+    await surface.applyMouse(x, 100, false, false, 0)
+    assert.deepEqual([...await surface.captureJpeg()], [1], 'the still window\'s frame, with no wait')
+  }
+  assert.deepEqual(port.of('stream_frame').at(-1)!.cursor, { x: 150, y: 50 })
+  assert.deepEqual(waited, [], 'pointer moves alone never wait for a repaint')
+
+  // A click the window does not repaint for: one short wait, then the newest frame.
+  await surface.applyMouse(300, 100, true, false, 0)
+  await surface.applyMouse(300, 100, false, false, 0)
+  assert.deepEqual([...await surface.captureJpeg()], [1])
+  assert.deepEqual(waited, [40])
+  // A click the window does repaint for: the newer frame.
+  await surface.applyMouse(300, 100, true, false, 0)
+  await surface.applyMouse(300, 100, false, false, 0)
+  latest = 2
+  assert.deepEqual([...await surface.captureJpeg()], [2])
+  assert.deepEqual(port.of('stream_frame').at(-1)!.after_seq, 1)
+  assert.deepEqual(waited, [40])
 })
 
 // AX
@@ -505,6 +542,9 @@ test('a page is a VlaSurface: the cursor is drawn before each frame and pointer 
   // Out of bounds is clamped to the frame.
   await surface.applyMouse(-50, 99999, false, false, 0)
   assert.deepEqual([surface.mouse.x, surface.mouse.y], [0, 999])
+  socket.sent = []
+  await surface.close()
+  assert.match(socket.sent.at(-1)!.params.expression, /__clara_screen_cursor'\)\?\.remove\(\)/, 'closing takes the drawn pointer out of the page')
 
   const plain = new CdpVlaSurface(cdp, { width: 800, height: 600 }, { drawCursor: false })
   socket.sent = []

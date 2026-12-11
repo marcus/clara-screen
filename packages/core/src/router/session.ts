@@ -385,13 +385,18 @@ export class DesktopSession {
     const lease = await this.lease(caller, request.window)
     const leave = foreground ? await this.enterForeground(caller) : undefined
     const page = this.registry.cdpFor(request.window)
-    const surface: VlaSurface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), { window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event' })
+    let surface: VlaSurface | undefined
     try {
+      // Opened inside the try: a stream the helper refuses must still give the foreground back.
+      surface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), { window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event' })
       const results = await vla.runSequence(surface, instructions, { ...(request.endRule ? { endRule: request.endRule } : {}), ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}), ...(request.warmup ? { warmup: true } : {}) })
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
-    } finally { await surface.close?.(); leave?.() }
+    } finally {
+      try { await surface?.close?.() } catch { /* the stream ends on its own when idle */ }
+      leave?.()
+    }
   }
 
   // Porcelain

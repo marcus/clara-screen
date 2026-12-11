@@ -768,6 +768,12 @@ test('the pointer model plumbing refuses as vla_unavailable when there is none, 
   assert.equal(desktop.acts().at(-1), 'click:foreground')
   assert.equal(session.leases.get('foreground'), undefined)
   await assert.rejects(session.vla(alice, { window: MAIL }), refusal('bad_request'))
+  // A stream the helper refuses still gives the real pointer back.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { if (op === 'stream_start') throw new ScreenRefusal('no_grant', 'screen recording is not granted'); return request(op, fields) }
+  await assert.rejects(session.vla(alice, { window: MAIL, instruction: 'Click "Save"', foreground: true }), refusal('no_grant'))
+  assert.equal(session.leases.get('foreground'), undefined)
+  desktop.request = request
   assert.deepEqual(audit.filter(e => e.event === 'screen.vla').map(e => [e.effect, e.actionClass]), [['ok', 'act.background'], ['ok', 'act.foreground']])
 })
 

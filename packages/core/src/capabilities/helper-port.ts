@@ -368,6 +368,8 @@ export interface HelperVlaSurfaceOptions {
   /** A press and release further apart than this, in frame pixels, is a drag. */
   dragThresholdPx?: number
   scrollLinesPerTick?: number
+  /** After input, how long a frame read waits for the window to repaint before it takes the newest frame as it is. */
+  repaintWaitMs?: number
 }
 
 /**
@@ -378,6 +380,8 @@ export interface HelperVlaSurfaceOptions {
 export class HelperVlaSurface implements VlaSurface {
   private state: MouseState
   private lastSeq = 0
+  /** Input went to the window since the last frame, so a repaint may be on its way. */
+  private acted = false
   private down?: { x: number; y: number; path: { x: number; y: number }[] }
   private info: StreamInfo
   private helper: HelperClient
@@ -403,10 +407,27 @@ export class HelperVlaSurface implements VlaSurface {
     return { x: round(x * this.info.frame.width / this.info.width), y: round(y * this.info.frame.height / this.info.height) }
   }
 
+  /**
+   * The newest frame with the pointer drawn where it is now. A window only produces frames when it repaints, so a
+   * pointer moving over a still window must not wait for a newer one. After a click, drag or scroll the read waits up
+   * to `repaintWaitMs` for the window to show the result, then takes the newest frame as it is.
+   */
   async captureJpeg(): Promise<Uint8Array> {
-    const frame = await this.helper.streamFrame(this.info.stream, { afterSeq: this.lastSeq, timeoutMs: 1_000, cursor: this.local(this.state.x, this.state.y) })
+    const cursor = this.local(this.state.x, this.state.y)
+    let frame: StreamFrame | undefined
+    if (this.acted && this.lastSeq > 0) {
+      try { frame = await this.helper.streamFrame(this.info.stream, { afterSeq: this.lastSeq, timeoutMs: this.options.repaintWaitMs ?? 250, cursor }) }
+      catch (error) { if (!(error instanceof ScreenRefusal && error.code === 'timeout')) throw error }
+    }
+    frame ??= await this.helper.streamFrame(this.info.stream, { afterSeq: 0, timeoutMs: 1_000, cursor })
+    this.acted = false
     this.lastSeq = frame.seq
     return frame.jpeg
+  }
+
+  private async input(request: ActRequest): Promise<void> {
+    this.acted = true
+    await this.helper.act(request)
   }
 
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
@@ -426,17 +447,17 @@ export class HelperVlaSurface implements VlaSurface {
         // A few points of the path the model took, so a drag around an obstacle keeps its shape.
         const step = Math.max(1, Math.ceil(from.path.length / 8))
         const path = [...from.path.filter((_, i) => i % step === step - 1).slice(0, -1), { x: s.x, y: s.y }].map(p => ({ point: this.local(p.x, p.y) }))
-        await this.helper.act({ ...base, act: 'drag', target: { point: this.local(from.x, from.y) }, path })
-      } else await this.helper.act({ ...base, act: 'click', target: { point: this.local(from.x, from.y) } })
+        await this.input({ ...base, act: 'drag', target: { point: this.local(from.x, from.y) }, path })
+      } else await this.input({ ...base, act: 'click', target: { point: this.local(from.x, from.y) } })
       released.add('left')
     }
     if (right && !s.right) s.right = true
     else if (!right && s.right) {
       s.right = false
-      await this.helper.act({ ...base, act: 'click', button: 'right', target: { point: this.local(s.x, s.y) } })
+      await this.input({ ...base, act: 'click', button: 'right', target: { point: this.local(s.x, s.y) } })
       released.add('right')
     }
-    if (scrollTicks !== 0) await this.helper.act({ ...base, act: 'scroll', target: { point: this.local(s.x, s.y) }, dy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3), unit: 'line' })
+    if (scrollTicks !== 0) await this.input({ ...base, act: 'scroll', target: { point: this.local(s.x, s.y) }, dy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3), unit: 'line' })
     return released
   }
 

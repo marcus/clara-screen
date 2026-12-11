@@ -123,12 +123,13 @@ runs=()
 run_driver() {   # run_driver <result file> <run.ts arguments...>
   local file="$out/$1"; shift
   node "$here/run.ts" --ssh "admin@$ip" --askpass "$vmdir/askpass.sh" --target "tart guest ($golden)" --out "$file" "$@" || true
-  [ -s "$file" ] && runs+=("$file")
+  # An if, not `&&`: under set -e a driver that wrote nothing must not end the script.
+  if [ -s "$file" ]; then runs+=("$file"); fi
 }
 for strategy in ${EVAL_STRATEGIES:-auto}; do
   run_driver "clara-screen-$strategy.json" --driver clara-screen --strategy "$strategy"
 done
-[ -n "$agent_bin" ] && run_driver "agent-desktop.json" --driver agent-desktop --agent-desktop-bin "$agent_bin"
+if [ -n "$agent_bin" ]; then run_driver "agent-desktop.json" --driver agent-desktop --agent-desktop-bin "$agent_bin"; fi
 # shellcheck disable=SC2206
 extra=(${EVAL_EXTRA_RUNS:-})
 [ "${#runs[@]}" -gt 0 ] || { echo "eval-vm: no driver produced a result file" >&2; exit 1; }

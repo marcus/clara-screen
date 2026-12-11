@@ -13,7 +13,7 @@ import { rmSync } from 'node:fs'
 import { ScreenRefusal, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { main, toolCall } from '../src/cli.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, runtimeOptionsFromArgv } from '../src/mcp.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, runtimeOptionsFromArgv, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -286,6 +286,14 @@ test('initialize negotiates a version and names the server; notifications get no
   assert.equal(server.initialized, true)
   assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } }), undefined)
   assert.deepEqual(await server.handle({ jsonrpc: '2.0', id: 'p', method: 'ping' }), { jsonrpc: '2.0', id: 'p', result: {} })
+})
+
+test('a pointer model run that did not finish is a failure on both surfaces, like an intent that did not succeed', () => {
+  assert.equal(toolFailed('desktop_vla', { results: [{ ok: true }, { ok: false, outcome: 'timeout' }] }), true)
+  assert.equal(toolFailed('desktop_vla', { results: [{ ok: true }] }), false)
+  assert.equal(toolFailed('desktop_intent', { ok: false }), true)
+  assert.equal(toolFailed('desktop_intent', { ok: true }), false)
+  assert.equal(toolFailed('desktop_windows', { windows: [] }), false)
 })
 
 test('tools/list offers porcelain and plumbing with schemas', async () => {
