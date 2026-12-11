@@ -303,6 +303,59 @@ public final class Runner<P: Platform> {
     appLocks.withLock { if let l = busy[pid] { return l }; let l = NSLock(); busy[pid] = l; return l }
   }
 
+  /// Serialize with acts in this app. Each write requires the same window lease and owner.
+  public func windowFrame(_ r: Request, displays: DisplayMap, write: (WindowInfo, FrameWrite) throws -> Void) throws -> JSON {
+    let id = try r.require(r.windowID("window"), "window")
+    guard let initial = platform.window(id) else { throw ScreenError(.noWindow, "window \(id) is gone") }
+    let l = lock(for: initial.pid); l.lock(); defer { l.unlock() }
+    func current() throws -> WindowInfo {
+      guard !platform.isLocked() else { throw ScreenError(.locked, "the screen is locked or asleep") }
+      guard let w = platform.window(id), w.pid == initial.pid, w.bundle == initial.bundle, !w.systemChrome,
+            r.raw["pid"] == nil || r.int("pid") == Int(w.pid),
+            r.raw["bundle"] == nil || r.string("bundle") == w.bundle else {
+        throw ScreenError(.noWindow, "window \(id) is gone, changed owner or is system chrome")
+      }
+      if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
+      if w.minimized { throw ScreenError(.minimized, "window \(id) is minimized") }
+      return w
+    }
+    func checkLease() throws {
+      let lease = try leases.check(lease: r.string("lease"), window: id, foreground: false, now: now())
+      guard !lease.foreground else { throw ScreenError(.notLeased, "window_frame needs the window lease") }
+    }
+    try checkLease()
+    let w = try current(), before = w.frame
+    let target = try r.requestedFrame(from: before, displays: displays)
+    refs.observe(id, size: before.size)
+    let start = now(), front = platform.focusedPid()
+    defer {
+      if let front, front != w.pid, platform.focusedPid() == w.pid, !leases.userClickedSince(start, window: id) {
+        _ = platform.activate(pid: front)
+      }
+    }
+    // Resize first so the old size cannot force the requested origin off the destination display.
+    if target.size != before.size {
+      try checkLease()
+      try write(w, .size(target.size))
+    }
+    if target.origin != before.origin {
+      let live = try current()
+      try checkLease()
+      try write(live, .position(target.origin))
+    }
+    // AX success alone says nothing about an app's minimum size, snapping or a swallowed write.
+    var after = try current().frame
+    for _ in 0..<10 where after != target {
+      platform.pause(0.04)
+      after = try current().frame
+    }
+    let moved = before.origin != after.origin, resized = before.size != after.size
+    return ["window": Int(id), "before": rectJSON(before), "after": rectJSON(after),
+            "moved": moved, "resized": resized, "matched": after == target, "requested": rectJSON(target),
+            "effect": (moved || resized ? Effect.changed : .noEffect).rawValue,
+            "generation": refs.observe(id, size: after.size).generation]
+  }
+
   /// Runs one action. A failure carries `retryable` (nothing left the helper, so the same call is safe to send again)
   /// and progress counts for partial text or key sequences.
   public func act(_ a: ActRequest) throws -> JSON {

@@ -184,6 +184,14 @@ export interface LookResult {
   /** Set when a crop was asked for. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
   crop?: { requested: Frame; applied: boolean; rect?: Frame }
 }
+export interface WindowFrameRequest extends Partial<Frame> {
+  window: number
+  display?: 'main' | 'secondary' | number
+}
+export interface WindowFrameResult {
+  window: number; ok: boolean; before: Frame; after: Frame; requested: Frame
+  moved: boolean; resized: boolean; effect: 'changed' | 'no_effect'
+}
 export interface AxOptions extends AxTreeOptions {
   /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
   waitMs?: number
@@ -482,6 +490,42 @@ export class DesktopSession {
     const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}) })
     return windows.filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
+  }
+
+  /** Move or resize a native window in global points, without raising it. Readback decides success. */
+  async windowFrame(caller: Caller, request: WindowFrameRequest): Promise<WindowFrameResult> {
+    const { window, x, y, width, height, display } = request
+    const id = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n > 0 && n <= 0xffffffff
+    const point = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 0x7fffffff
+    const dimension = (n: unknown) => point(n) && Number(n) > 0
+    if (!id(window) || [x, y, width, height, display].every(v => v === undefined)
+      || [x, y].some(v => v !== undefined && !point(v)) || [width, height].some(v => v !== undefined && !dimension(v))
+      || (display !== undefined && display !== 'main' && display !== 'secondary' && !id(display))) {
+      throw new ScreenRefusal('bad_request', 'Supply a native window and at least one global coordinate, positive dimension or display (main, secondary or numeric id).')
+    }
+    const info = await this.windowInfo(window)
+    const actionClass = this.actClass(info, false)
+    await this.authorize(caller, actionClass, info, 'Move or resize window ' + window)
+    const lease = await this.lease(caller, window)
+    try {
+      const reply = await this.requireHelper().request('window_frame', {
+        window, x, y, width, height, display, lease: lease.id, pid: info.pid, bundle: info.bundle,
+      })
+      const frame = (v: unknown): v is Frame => isObject(v) && point(v.x) && point(v.y) && dimension(v.width) && dimension(v.height)
+      const { before, after, requested, matched, moved, resized, effect } = reply
+      if (reply.window !== window || !frame(before) || !frame(after) || !frame(requested) || typeof matched !== 'boolean'
+          || typeof moved !== 'boolean' || typeof resized !== 'boolean' || !['changed', 'no_effect'].includes(effect)) {
+        throw new ScreenRefusal('unavailable', 'Missing window frame readback. Inspect the window before retrying.', { retryable: false })
+      }
+      this.leases.touch(window)
+      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, matched, moved, resized } })
+      return { window, ok: matched, before, after, requested, moved, resized, effect }
+    } catch (error) {
+      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window } })
+      throw error
+    } finally {
+      this.windowCache.delete(window)
+    }
   }
 
   /**

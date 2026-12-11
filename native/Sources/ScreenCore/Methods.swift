@@ -197,3 +197,38 @@ public enum Effect: String {
     return Double(n) / Double(a.count / 3) > fraction
   }
 }
+
+/// Window frames use display points throughout, including displays above or left of the main display.
+public enum FrameWrite: Equatable {
+  case position(CGPoint), size(CGSize)
+}
+
+extension Request {
+  func requestedFrame(from before: CGRect, displays: DisplayMap) throws -> CGRect {
+    let fields = ["x", "y", "width", "height", "display"]
+    guard fields.contains(where: { raw[$0] != nil }) else {
+      throw ScreenError(.badRequest, "window_frame needs x, y, width, height or display")
+    }
+    for k in fields.dropLast() where raw[k] != nil {
+      guard let n = double(k), abs(n) <= Double(Int32.max), (k == "x" || k == "y" || n > 0) else {
+        throw ScreenError(.badRequest, "\(k) must be in display points, with positive dimensions")
+      }
+    }
+    var frame = CGRect(x: double("x") ?? before.minX, y: double("y") ?? before.minY,
+                       width: double("width") ?? before.width, height: double("height") ?? before.height)
+    guard raw["display"] != nil else { return frame }
+    let display: Display?
+    switch string("display") {
+    case "main": display = displays.main
+    case "secondary": display = displays.displays.first { !$0.main }
+    default: display = windowID("display").flatMap(displays.display(id:))
+    }
+    guard let bounds = display?.frame else { throw ScreenError(.badRequest, "display must be main, secondary or an active numeric display id") }
+    // A move alone must not resize a window. Keep the title bar accessible even if it is larger than the display.
+    let x = double("x") ?? (bounds.midX - frame.width / 2).rounded()
+    let y = double("y") ?? (bounds.midY - frame.height / 2).rounded()
+    frame.origin = CGPoint(x: max(bounds.minX, min(x, bounds.maxX - frame.width)),
+                           y: max(bounds.minY, min(y, bounds.maxY - frame.height)))
+    return frame
+  }
+}

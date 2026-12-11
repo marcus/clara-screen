@@ -3,7 +3,7 @@
  * clara-screen as a stdio MCP server: JSON-RPC 2.0, one message per line, no SDK. The same tool table backs the
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
- * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_look, desktop_ax,
+ * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_ax,
  * desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
@@ -167,6 +167,19 @@ export const TOOLS: readonly ToolDef[] = [
   },
   { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
   {
+    name: 'desktop_window',
+    description: 'Move or resize a native app window in the background. Give at least one coordinate, dimension or display. Global points start at the main display’s top left. Returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame.',
+    inputSchema: { type: 'object', required: ['window'], properties: {
+      window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' },
+      x: { type: 'number', description: 'Global left edge, negative on displays to the left.' },
+      y: { type: 'number', description: 'Global top edge, increasing downwards.' },
+      width: { type: 'number', exclusiveMinimum: 0, description: 'New width in points. Omit to keep current width.' },
+      height: { type: 'number', exclusiveMinimum: 0, description: 'New height in points. Omit to keep current height.' },
+      display: { anyOf: [{ type: 'string', enum: ['main', 'secondary'] }, { type: 'integer', minimum: 1 }],
+        description: 'Main display, first secondary display or numeric display id. Centers omitted coordinates and clamps the origin to fit. Oversized windows align to the top or left.' },
+    } },
+  },
+  {
     name: 'desktop_look',
     description: 'Screenshot a window. Returns a shot id and the image path; shot pixels can be used as targets, in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied.',
     inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h".', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
@@ -241,7 +254,7 @@ type Args = Record<string, unknown>
 
 /** Whether a tool's result reports a failure it did not throw: an intent that did not succeed, or a pointer model run that did not finish. */
 export function toolFailed(name: string, result: unknown): boolean {
-  if (name === 'desktop_intent' || name === 'desktop_act') return (result as { ok?: boolean }).ok === false
+  if (name === 'desktop_intent' || name === 'desktop_act' || name === 'desktop_window') return (result as { ok?: boolean }).ok === false
   if (name === 'desktop_vla') return ((result as { results?: { ok?: boolean }[] }).results ?? []).some(r => r.ok === false)
   if (name === 'desktop_batch') return (result as { ok?: boolean }).ok === false
   return false
@@ -315,7 +328,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       input.expect = expectations[0]
     }
     if (isOpened(input.window)) {
-      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
+      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
         throw bad(`steps[${i}]: $new needs a prior act or intent with a window number`)
       }
       if (s.waitMs !== undefined && input.waitMs !== undefined && s.waitMs !== input.waitMs) throw bad('conflicting window waits')
@@ -542,6 +555,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
+    case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
     case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')

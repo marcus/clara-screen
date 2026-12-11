@@ -1306,3 +1306,46 @@ test('MCP discovers, validates and runs both Dexter tools with ROI and trace ind
   assert.deepEqual(helper.of('stream_start').map(f => f.roi), [roi, roi, roi, roi])
   await rt.session.close()
 })
+
+test('window CLI and MCP use a background window lease and surface adjusted readback', async () => {
+  const { helper, rt } = await runtime()
+  const original = helper.request.bind(helper)
+  const before = { x: 5, y: 50, width: 700, height: 360 }
+  const requested = { ...before, x: -3004, width: 500 }
+  let after = requested
+  helper.request = async (op, f) => {
+    const reply = await original(op, f)
+    return op === 'window_frame' ? { window: 11, before, requested, after, moved: true, resized: true, matched: after === requested, effect: 'changed' } : reply
+  }
+  const call = toolCall(['window', '11'], { x: '-3004', width: '500', display: '42' })
+  assert.deepEqual(call, { name: 'desktop_window', args: { window: 11, x: -3004, width: 500, display: 42 } })
+  assert.equal(toolCall(['window', '11'], { display: 'secondary' }).args.display, 'secondary')
+  assert.match((await run('help')).out, /window <id>.*--display/)
+  assert.ok(TOOLS.find(t => t.name === call.name)?.inputSchema.properties.display)
+  const server = new McpServer(rt)
+  for (const adjusted of [false, true]) {
+    if (adjusted) after = { ...requested, width: 550 }
+    const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: call.name, arguments: call.args } })
+    const { isError, structuredContent } = reply!.result as any
+    assert.equal(isError, adjusted)
+    assert.deepEqual(structuredContent, { window: 11, ok: !adjusted, before, after, requested, moved: true, resized: true, effect: 'changed' })
+  }
+  assert.equal(helper.of('windows').length, 2, 'the frame cache was invalidated')
+  const [lease] = helper.of('lease_set')
+  assert.equal(helper.of('lease_set').length, 1)
+  assert.equal(lease!.window, 11)
+  assert.equal(helper.of('window_frame')[0]!.lease, lease!.lease)
+  assert.equal(helper.of('act').length, 0)
+  await rt.session.close()
+})
+
+test('window policy refusals do not claim a lease', async () => {
+  const { helper, rt } = await runtime()
+  for (const args of [{}, { x: false }, { height: 0 }, { display: 'nearby' }, { display: -1 }, { window: -1, x: 5 }]) {
+    await assert.rejects(callTool(rt, 'desktop_window', { window: 11, ...args }), refusedAs('bad_request'))
+  }
+  await assert.rejects(callTool(rt, 'desktop_window', { window: 12, y: 10 }), refusedAs('look_only'))
+  assert.deepEqual(helper.of('lease_set'), [])
+  assert.deepEqual(helper.of('window_frame'), [])
+  await rt.session.close()
+})

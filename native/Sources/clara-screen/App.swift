@@ -118,6 +118,23 @@ final class Helper {
       if let l = leases.clear(id), let restored = dropped([l]) { return ["focus_restored": restored] }
       return [:]
     case "cursor": return try cursor(r)
+    case "window_frame":
+      guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted") }
+      let id = try r.require(r.windowID("window"), "window")
+      defer { invalidate(id) }
+      return try runner.windowFrame(r, displays: Displays.current(offMain: true)) { w, change in
+        guard let el = AX.window(pid: w.pid, id: w.id) else {
+          throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(id)", extra: Self.pixelFallback(w))
+        }
+        let attr: String, value: AXValue?
+        switch change {
+        case .position(var point): attr = kAXPositionAttribute; value = AXValueCreate(.cgPoint, &point)
+        case .size(var size): attr = kAXSizeAttribute; value = AXValueCreate(.cgSize, &size)
+        }
+        guard let value else { throw ScreenError(.failed, "cannot encode \(attr)") }
+        let result = AXUIElementSetAttributeValue(el, attr as CFString, value)
+        guard result == .success else { throw ScreenError(.failed, "\(w.app) refused \(attr) (AXError \(result.rawValue))", retryable: false) }
+      }
     case "window_manage": return try windowManage(r)
     case "stop": stop(reason: "request"); return ["armed": false]
     case "arm": arm(); return ["armed": true]
@@ -134,7 +151,7 @@ final class Helper {
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
-                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "pointer_step": true, "foreground_restore": true]]
+                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "pointer_step": true, "foreground_restore": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a

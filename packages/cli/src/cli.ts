@@ -21,6 +21,9 @@ Commands
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
   windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
+  window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
+                                        move or resize in the background with global points (negative x allowed)
+                                        --display centers omitted axes and clamps placement to that display
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
@@ -163,6 +166,13 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
   const expect = condition === undefined ? undefined : json(condition, 'expect')
   switch (command) {
     case 'health': return { name: 'desktop_health', args: defined({ force: flags.force }) }
+    case 'window': {
+      if (!sub || !/^\d+$/.test(sub)) throw new UsageError('window needs a native window number')
+      const display = text(flags, 'display')
+      return { name: 'desktop_window', args: defined({ window: Number(sub), x: number(flags, 'x'), y: number(flags, 'y'),
+        width: number(flags, 'width'), height: number(flags, 'height'),
+        display: display === 'main' || display === 'secondary' ? display : number(flags, 'display') }) }
+    }
     case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'] }) }
     case 'policy': {
       const action = sub ?? 'show'
