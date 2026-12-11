@@ -9,7 +9,9 @@ import {
   AxBackend, CapabilityRegistry, CdpBackend, CdpVlaSurface, EventBackend, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, VlaBackend,
   blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, listCdpTargets, matchAxNodes, parseAxText, refusalFromHelper,
 } from '../src/capabilities/index.ts'
-import type { HelperEvent, HelperPort, HelperReply, HelperState, WebSocketLike } from '../src/capabilities/index.ts'
+import type { HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
+import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
+import { IntentRouter } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
 
@@ -242,7 +244,9 @@ test('a window stream is a VlaSurface: frames carry the cursor, a press and rele
     return {}
   })
   const surface = await HelperVlaSurface.open(new HelperClient(port), { window: 11, lease: 'L1', method: 'event' })
+  assert.equal(port.of('stream_start')[0]!.fps, 30, 'frames come at the rate a pointer model runs at')
   assert.deepEqual([surface.width, surface.height], [1280, 800])
+  assert.deepEqual([surface.lastAct, surface.tookFocus], [undefined, false])
   assert.deepEqual(surface.mouse, { x: 640, y: 400, left: false, right: false })
   await surface.captureJpeg()
   await surface.captureJpeg()
@@ -254,14 +258,18 @@ test('a window stream is a VlaSurface: frames carry the cursor, a press and rele
   assert.equal(port.of('act').length, 0, 'nothing is sent while the button is only down')
   assert.deepEqual([...await surface.applyMouse(202, 101, false, false, 0)], ['left'])
   assert.deepEqual(port.of('act')[0], { act: 'click', window: 11, method: 'event', lease: 'L1', target: { point: { x: 100, y: 50 } } })
+  assert.equal(surface.lastAct?.methodUsed, 'event')
 
+  // A drag posted to a background window is dropped by macOS, so it is refused instead of sent and reported as done.
   await surface.applyMouse(100, 100, true, false, 0)
   await surface.applyMouse(400, 300, true, false, 0)
-  assert.deepEqual([...await surface.applyMouse(800, 600, false, false, 0)], ['left'])
-  const drag = port.of('act')[1]!
-  assert.equal(drag.act, 'drag')
-  assert.deepEqual(drag.target, { point: { x: 50, y: 50 } })
-  assert.deepEqual(drag.path.at(-1), { point: { x: 400, y: 300 } })
+  await assert.rejects(surface.applyMouse(800, 600, false, false, 0), (e: unknown) => refusal('needs_foreground')(e) && (e as ScreenRefusal).retryable === true && /foreground: true/.test((e as Error).message))
+  assert.equal(port.of('act').length, 1, 'no drag went to the helper')
+  assert.equal(surface.mouse.left, false, 'and the button is not left held')
+  // The refused press is forgotten: the next press and release is a click of its own.
+  await surface.applyMouse(300, 200, true, false, 0)
+  assert.deepEqual([...await surface.applyMouse(300, 200, false, false, 0)], ['left'])
+  assert.deepEqual(port.of('act')[1]!.target, { point: { x: 150, y: 100 } })
 
   await surface.applyMouse(800, 600, false, true, 0)
   assert.deepEqual([...await surface.applyMouse(800, 600, false, false, 2)], ['right'])
@@ -269,10 +277,135 @@ test('a window stream is a VlaSurface: frames carry the cursor, a press and rele
   await surface.close()
   assert.equal(port.of('stream_stop').length, 1)
 
-  const fg = await HelperVlaSurface.open(new HelperClient(port), { window: 11, method: 'foreground' })
+  // With the real pointer the same gesture is a drag along the path the model took.
+  const fg = await HelperVlaSurface.open(new HelperClient(port), { window: 11, method: 'foreground', fps: 12 })
+  assert.equal(port.of('stream_start')[1]!.fps, 12, 'a rate asked for by name is kept')
   await fg.applyMouse(10, 10, true, false, 0)
   await fg.applyMouse(10, 10, false, false, 0)
-  assert.equal(port.of('act').at(-1)!.method, 'foreground')
+  assert.deepEqual([port.of('act').at(-1)!.act, port.of('act').at(-1)!.method], ['click', 'foreground'])
+  await fg.applyMouse(100, 100, true, false, 0)
+  await fg.applyMouse(400, 300, true, false, 0)
+  assert.deepEqual([...await fg.applyMouse(800, 600, false, false, 0)], ['left'])
+  const drag = port.of('act').at(-1)!
+  assert.deepEqual([drag.act, drag.method], ['drag', 'foreground'])
+  assert.deepEqual(drag.target, { point: { x: 50, y: 50 } })
+  assert.deepEqual(drag.path.at(-1), { point: { x: 400, y: 300 } })
+})
+
+/** A pointer model in memory: it answers every request with the rows that are left, as soon as it is asked. */
+function pointerModel(rows: VlaRow[] = [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]]) {
+  const model = { instructions: [] as string[] }
+  const connect: VlaConnector = async () => {
+    const inbox: Uint8Array[] = []
+    let waiter: ((data: Uint8Array) => void) | undefined
+    const push = (m: VlaMessage) => { const bytes = encodeVla(m); if (waiter) { const w = waiter; waiter = undefined; w(bytes) } else inbox.push(bytes) }
+    return {
+      send(data) {
+        const m = decodeVla(data)
+        if (m.type === 'config') push({ type: 'server_config', protocol_version: 106, control_hz: 1000, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [] })
+        else if (m.type === 'view') push({ type: 'view_set', capture: m.wanted })
+        else if (m.type === 'warmup') push({ type: 'warmup_done' })
+        else if (m.type === 'session_begin') push({ type: 'session_ready', session_id: m.session_id })
+        else if (m.type === 'session_end') push({ type: 'session_ended', session_id: m.session_id })
+        else if (m.type === 'instruction') model.instructions.push(m.text)
+        else if (m.type === 'obs') {
+          push({ type: 'obs_ack', session_id: m.session_id, frame_id: m.frame_id })
+          if (m.request) push({ type: 'actions', session_id: m.session_id, rows: m.frame_id < rows.length ? rows.slice(m.frame_id) : [[m.state[0], m.state[1], 0, 0, 0]], first_frame_id: m.frame_id + 1, read_frame_id: m.frame_id, inference_ms: 5 })
+        }
+      },
+      recv: ms => new Promise<Uint8Array>((resolve, reject) => {
+        const ready = inbox.shift()
+        if (ready) { resolve(ready); return }
+        const timer = setTimeout(() => { waiter = undefined; reject(new Error(`no message within ${ms} ms`)) }, ms)
+        waiter = data => { clearTimeout(timer); resolve(data) }
+      }),
+      close() {},
+    }
+  }
+  return { model, vla: new VlaBackend({ endpoints: ['ws://pointer/ws'], connect, healthTimeoutMs: 200, recvTimeoutMs: 500 }) }
+}
+
+/** A helper with one window to stream and act on. `onAct` decides each act's reply. */
+function streamingHelper(onAct: (fields: Record<string, any>, n: number) => HelperReply) {
+  let seq = 0, acts = 0
+  return new MemoryHelper((op, fields) => {
+    if (op === 'windows') return { windows: [{ window: 11, pid: 1, bundle: 'org.blender', app: 'Blender', title: 'Scene', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }] }
+    if (op === 'stream_start') return { stream: 'S1', window: fields.window, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600, fps: fields.fps }
+    if (op === 'stream_frame') return { stream: 'S1', seq: ++seq, ts_ms: seq, width: 800, height: 600, jpeg_base64: '/9j/2Q==' }
+    if (op === 'act') return onAct(fields, acts++)
+    return {}
+  })
+}
+
+test('a pointer model result carries what the helper said its act did: the effect, and whether the foreground was taken and given back', async () => {
+  const { vla } = pointerModel()
+  // In the background: delivered, and the app took no notice.
+  const unmoved = streamingHelper(f => ({ method_used: f.method, effect: 'no_effect', took_focus: false }))
+  const background = await HelperVlaSurface.open(new HelperClient(unmoved), { window: 11, method: 'event', repaintWaitMs: 1 })
+  const ignored = await vla.run(background, 'Click the "Render" button')
+  assert.deepEqual([ignored.ok, ignored.outcome, ignored.effect, ignored.tookFocus, 'focusRestored' in ignored], [true, 'released:left', 'no_effect', false, false])
+  assert.deepEqual(unmoved.of('act').map(a => [a.act, a.method, a.target]), [['click', 'event', { point: { x: 400, y: 300 } }]])
+  assert.equal(background.tookFocus, false)
+
+  // In the foreground: the click changed something, and the window that was in front is in front again.
+  const front = streamingHelper(f => ({ method_used: f.method, effect: 'changed', took_focus: true, focus_restored: true }))
+  const foreground = await HelperVlaSurface.open(new HelperClient(front), { window: 11, method: 'foreground', repaintWaitMs: 1 })
+  const taken = await vla.runSequence(foreground, ['Click "File"', 'Click "Print"'])
+  assert.deepEqual(taken.map(r => [r.effect, r.tookFocus, r.focusRestored]), [['changed', true, true], ['changed', true, true]])
+  assert.deepEqual([foreground.tookFocus, foreground.lastAct?.effect], [true, 'changed'])
+
+  // Any act that took the foreground counts, not only the last; and an instruction that sent nothing reports nothing,
+  // even on a surface whose earlier instruction did.
+  const mixed = streamingHelper((f, n) => n === 0 ? { method_used: f.method, effect: 'changed', took_focus: true, focus_restored: false } : { method_used: f.method, effect: 'unknown', took_focus: false })
+  const scrolled = pointerModel([[0.5, 0.5, 0, 0, -1], [0.5, 0.5, 0, 0, -1], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]])
+  const two = await scrolled.vla.run(await HelperVlaSurface.open(new HelperClient(mixed), { window: 11, method: 'foreground', repaintWaitMs: 1 }), 'Scroll down and click "Next"')
+  assert.deepEqual(mixed.of('act').map(a => a.act), ['scroll', 'scroll', 'click'])
+  assert.deepEqual([two.effect, two.tookFocus, 'focusRestored' in two], ['unknown', true, false])
+  const still = pointerModel([[0.5, 0.5, 0, 0, 0]])
+  const idle = await still.vla.runSequence(foreground, ['Look at the page'], { timeoutMs: 15 })
+  assert.deepEqual([idle[0]!.outcome, 'effect' in idle[0]!, 'tookFocus' in idle[0]!], ['timeout', false, false])
+})
+
+test('a pointer model that drags in a background window is refused as needs_foreground, and the endpoint stays in service', async () => {
+  const { vla } = pointerModel([[0.1, 0.1, 0, 0, 0], [0.1, 0.1, 1, 0, 0], [0.5, 0.5, 1, 0, 0], [0.8, 0.8, 1, 0, 0], [0.8, 0.8, 0, 0, 0]])
+  const helper = streamingHelper(f => ({ method_used: f.method }))
+  const background = await HelperVlaSurface.open(new HelperClient(helper), { window: 11, method: 'event' })
+  await assert.rejects(vla.run(background, 'Drag the cube to the shelf'), (e: unknown) => refusal('needs_foreground')(e) && (e as ScreenRefusal).retryable === true)
+  assert.equal(helper.of('act').length, 0, 'nothing was posted to the window')
+  assert.equal(background.mouse.left, false)
+  assert.deepEqual([vla.status().endpoints[0]!.circuit, vla.status().endpoints[0]!.failures], ['closed', 0], 'the surface refused, not the server')
+  // The same instruction with the real pointer is a drag from where the model pressed to where it let go.
+  const foreground = await HelperVlaSurface.open(new HelperClient(helper), { window: 11, method: 'foreground' })
+  assert.equal((await vla.run(foreground, 'Drag the cube to the shelf')).outcome, 'released:left')
+  assert.deepEqual(helper.of('act').map(a => [a.act, a.method, a.target, a.path.at(-1)]), [['drag', 'foreground', { point: { x: 80, y: 60 } }, { point: { x: 640, y: 480 } }]])
+})
+
+test('the router takes a pointer model click that changed nothing as a failure, so the next route runs', async () => {
+  // The app ignores every background event and answers the real pointer.
+  const deaf = streamingHelper(f => f.method === 'foreground' ? { method_used: 'foreground', effect: 'changed', took_focus: true, focus_restored: true } : { method_used: f.method, effect: 'no_effect' })
+  const { model, vla } = pointerModel()
+  const router = new IntentRouter(new CapabilityRegistry({ helper: deaf, vla }))
+  const pinned = await router.click(11, { point: { x: 40, y: 30 }, description: 'the Render button' }, { strategy: 'vla' })
+  assert.deepEqual([pinned.ok, pinned.error?.code, pinned.triedBackends], [false, 'no_effect', ['vla']])
+  assert.match(pinned.error!.message, /changed nothing/)
+  assert.deepEqual([pinned.error!.detail?.effect, (pinned.error!.detail?.vla as { effect: string }[])[0]!.effect], ['no_effect', 'no_effect'])
+  assert.deepEqual(model.instructions, ['Click the Render button'])
+
+  // Left to choose, the router goes on past it, here to plain events.
+  const routed = await router.click(11, { point: { x: 40, y: 30 }, description: 'the Render button' })
+  assert.deepEqual(routed.attempts.map(a => [a.backend, a.code ?? 'ok']).slice(0, 2), [['vla', 'no_effect'], ['window_event', 'ok']])
+  assert.equal(routed.ok, true)
+
+  // A drag the model did with the real pointer: the result says what it did and that the foreground was taken.
+  const dragging = pointerModel([[0.1, 0.1, 0, 0, 0], [0.1, 0.1, 1, 0, 0], [0.8, 0.8, 1, 0, 0], [0.8, 0.8, 0, 0, 0]])
+  const front = new IntentRouter(new CapabilityRegistry({ helper: deaf, vla: dragging.vla }))
+  const drag = await front.drag(11, 'the cube', 'the shelf')
+  assert.deepEqual([drag.ok, drag.backendUsed, drag.detail?.effect, drag.detail?.tookFocus], [true, 'vla+foreground', 'changed', true])
+  // And one that changed nothing there either is not a success: the plain foreground drag is tried after it.
+  const dead = streamingHelper(f => ({ method_used: f.method, effect: 'no_effect', took_focus: true, focus_restored: true }))
+  const last = await new IntentRouter(new CapabilityRegistry({ helper: dead, vla: dragging.vla })).drag(11, 'the cube', 'the shelf')
+  assert.deepEqual(last.attempts.map(a => [a.backend, a.code ?? 'ok']), [['vla+foreground', 'no_effect'], ['foreground', 'not_found']])
+  assert.deepEqual(last.triedBackends, ['vla+foreground', 'foreground'])
 })
 
 test('a window stream cut to a capture rect crops its frames and nothing else: the cursor and every act keep whole-frame places', async () => {

@@ -189,6 +189,11 @@ export interface VlaSurface {
   readonly height: number
   readonly mouse: Readonly<MouseState>
   /**
+   * What the surface's most recent input did, on a surface that can tell (a helper window reports the act's effect
+   * and whether it took the foreground). A new object for every act, so a reader can tell a new act from an old one.
+   */
+  readonly lastAct?: ActResult
+  /**
    * Cuts every later frame to this rect of the surface (frame pixels, top left origin), so a JPEG is exactly
    * `w` x `h`. A pointer model may ask for less than the whole surface. Only frames change: `mouse` and `applyMouse`
    * stay in whole-surface pixels, and VlaBackend alone converts between the two. `undefined` is the whole surface.
