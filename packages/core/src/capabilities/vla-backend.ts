@@ -946,6 +946,11 @@ export class VlaBackend implements CapabilityBackend {
       let playError: unknown
       try { await playRows() } catch (error) { playError = error }
       finishing = true
+      // A live down was delivered even if the first move lost its reply. The start
+      // is the last confirmed point in that case. Replaying could drag twice.
+      if (down && !surface.bufferedMouse && !partial) {
+        partial = { partialDelivery: true, dragStart: down, dragEnd: down, displacement: { dx: 0, dy: 0 } }
+      }
       // A buffered press is still reversible. Committing it here would create new input on timeout.
       if (surface.mouse.left || surface.mouse.right) {
         try {

@@ -4,8 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CapabilityRegistry, CdpBackend, VlaBackend, decodeVla, encodeVla } from '../src/capabilities/index.ts'
-import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow } from '../src/capabilities/index.ts'
+import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
+import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
+import { pointerModel } from './pointer-model.ts'
 import { Leases } from '../src/leases.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
@@ -69,7 +70,7 @@ class Desktop implements HelperPort {
         return { text: lines.join('\n'), refs: lines.length, truncated: false, window: f.window, generation: 1 }
       }
       case 'capture': return { path: `/tmp/shot-${f.target.window}.jpg`, size: { width: 1600, height: 1200 }, scale: 2, frame: this.windows.find(w => w.window === f.target.window)!.frame, window: f.target.window, generation: 1 }
-      case 'stream_start': return { stream: `S${f.window}`, window: f.window, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600, fps: 15 }
+      case 'stream_start': return { roi: f.roi, stream: `S${f.window}`, window: f.window, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600, fps: 15 }
       case 'stream_frame': return { stream: f.stream, seq: ++this.seq, ts_ms: this.seq, width: 800, height: 600, jpeg_base64: '/9j/2Q==' }
       case 'lease_set': return this.onLease(f)
       case 'act': {
@@ -102,52 +103,6 @@ class Desktop implements HelperPort {
       throw new ScreenRefusal(f.method === 'event' ? 'needs_foreground' : 'unavailable', `${f.act} by ${f.method} had no effect`, { retryable: f.method === 'event' })
     }
   }
-}
-
-/** A pointer model server in memory: one client at a time, scripted rows per instruction. */
-function pointerModel(options: { rows?: (text: string) => VlaRow[]; status?: 'complete' | 'impossible'; down?: boolean; delayMs?: number } = {}) {
-  const model = { connections: 0, attempts: 0, warmups: 0, instructions: [] as string[], occupied: 0, maxOccupancy: 0, down: options.down ?? false }
-  const connect: VlaConnector = async () => {
-    model.attempts += 1
-    if (model.down) throw new Error('ECONNREFUSED')
-    model.connections += 1
-    model.occupied += 1
-    model.maxOccupancy = Math.max(model.maxOccupancy, model.occupied)
-    const inbox: Uint8Array[] = []
-    let waiter: ((data: Uint8Array) => void) | undefined
-    let open = true
-    let rows: VlaRow[] = []
-    const push = (m: VlaMessage) => { const bytes = encodeVla(m); if (waiter) { const w = waiter; waiter = undefined; w(bytes) } else inbox.push(bytes) }
-    return {
-      send(data) {
-        const m = decodeVla(data)
-        if (m.type === 'config') push({ type: 'server_config', protocol_version: 106, control_hz: 1000, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [], model: 'memory-pointer' })
-        else if (m.type === 'view') push({ type: 'view_set', capture: m.wanted })
-        else if (m.type === 'warmup') { model.warmups += 1; push({ type: 'warmup_done' }) }
-        else if (m.type === 'session_begin') push({ type: 'session_ready', session_id: m.session_id })
-        else if (m.type === 'session_end') push({ type: 'session_ended', session_id: m.session_id })
-        else if (m.type === 'instruction') { model.instructions.push(m.text); rows = options.rows?.(m.text) ?? [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]] }
-        else if (m.type === 'obs') {
-          const answer = () => {
-            if (m.request) {
-              const left = rows.slice(m.frame_id)
-              push({ type: 'actions', session_id: m.session_id, rows: left.length ? left : [[m.state[0], m.state[1], 0, 0, 0]], first_frame_id: m.frame_id + 1, read_frame_id: m.frame_id, inference_ms: 5, ...(options.status ? { step_status: options.status } : {}) })
-            }
-            push({ type: 'obs_ack', session_id: m.session_id, frame_id: m.frame_id })
-          }
-          if (options.delayMs) setTimeout(answer, options.delayMs); else answer()
-        }
-      },
-      recv: ms => new Promise<Uint8Array>((resolve, reject) => {
-        const ready = inbox.shift()
-        if (ready) { resolve(ready); return }
-        const timer = setTimeout(() => { waiter = undefined; reject(new Error(`no message within ${ms} ms`)) }, ms)
-        waiter = data => { clearTimeout(timer); resolve(data) }
-      }),
-      close() { if (open) { open = false; model.occupied -= 1 } },
-    }
-  }
-  return { model, vla: new VlaBackend({ endpoints: ['ws://pointer/ws'], connect, healthTimeoutMs: 200, cooldownMs: 30_000 }) }
 }
 
 /** A page whose answers are scripted. Methods are replaced on a real CdpBackend, so the router sees the real type. */
@@ -240,11 +195,14 @@ test('click with Dexter healthy falls back ax > cdp > vla, and past it to events
   const stuck = pointerModel({ rows: () => [[0.5, 0.5, 0, 0, 0]] })
   const b = setup({ vla: stuck.vla })
   b.desktop.only('foreground')
-  const viaForeground = await b.router.click(MAIL, { point: { x: 40, y: 30 }, description: 'the red dot' }, { timeoutMs: 30 })
+  const viaForeground = await b.router.click(MAIL, { point: { x: 40, y: 30 }, description: 'the red dot' }, { timeoutMs: 30, trace: true })
   assert.equal(viaForeground.ok, true)
   assert.equal(viaForeground.backendUsed, 'foreground')
   assert.deepEqual(viaForeground.triedBackends, ['vla', 'window_event', 'foreground'])
   assert.deepEqual(viaForeground.attempts.map(a => a.code ?? 'ok'), ['timeout', 'needs_foreground', 'ok'])
+  const timedOut = viaForeground.attempts[0].vla![0]
+  assert.equal(timedOut.outcome, 'timeout')
+  assert.equal(timedOut.trace?.length, timedOut.telemetry.observationsSent)
   assert.deepEqual(viaForeground.skipped.map(s => s.backend), ['ax', 'cdp'], 'a bare point is nothing accessibility can aim at, and no page is attached')
   assert.deepEqual(b.desktop.acts(), ['click:event', 'click:foreground'])
   assert.deepEqual(stuck.model.instructions, ['Click the red dot'])
@@ -1879,4 +1837,88 @@ test('owner-linked panels require a fresh generation and cannot change identity 
   await session.release(alice, MAIL)
   await assert.rejects(resolve(0), refusal('not_held'))
   await session.close()
+})
+
+test('CDP ROI fails before any model probe, page input or fallback, including attached native windows', async () => {
+  const roi = { x: 2, y: 3, width: 80, height: 60 }
+  const { model, vla } = pointerModel()
+  const page = fakePage()
+  const { session, registry, desktop } = sessionFor({ page: page.cdp, vla })
+  const virtual = registry.attachCdp(page.cdp)
+  for (const window of [MAIL, virtual]) {
+    await assert.rejects(session.vla(alice, { window, instruction: 'Click Save', roi }), (error: ScreenRefusal) =>
+      error.code === 'bad_request' && /ROI.*CDP/.test(error.message))
+    for (const strategy of ['auto', 'cdp', 'vla'] as const) {
+      const result = await session.intent(alice, { window, strategy, verb: 'click', target: 'Save', roi })
+      assert.equal(result.error?.code, 'bad_request')
+      assert.match(result.error!.message, /ROI.*CDP/)
+      assert.deepEqual(result.triedBackends, [])
+    }
+  }
+  assert.deepEqual([model.attempts, page.log, desktop.acts(), desktop.of('stream_start')], [0, [], [], []])
+  await session.close()
+})
+
+test('interrupted live drags stop automatic routing, release first and report real focus handback', async () => {
+  const roi = { x: 120, y: 50, width: 400, height: 200 }
+  const { connect } = pointerModel({ rows: () => [[0.25, 0.75, 1, 0, 0], [0.75, 0.25, 1, 0, 0], [0.75, 0.25, 0, 0, 0]] })
+  for (const interruption of ['timeout', 'release', 'firstMove']) {
+    const thrown = interruption !== 'timeout'
+    const firstMove = interruption === 'firstMove'
+    let now = 0
+    const vla = new VlaBackend({ endpoints: ['ws://test/ws'], connect, now: () => now,
+      sleep: async ms => { now += ms; await new Promise<void>(resolve => setImmediate(resolve)) } })
+    const { desktop, session } = sessionFor({ vla })
+    desktop.hello.capabilities = { pointer_step: true, foreground_restore: true }
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      if (op === 'pointer_step') {
+        if ((firstMove && fields?.x === 420) || (interruption === 'release' && !fields?.left)) {
+          throw new ScreenRefusal('timeout', 'Lost pointer reply', { retryable: true })
+        }
+        return { took_focus: true }
+      }
+      if (op === 'lease_clear') return { focus_restored: !thrown }
+      return reply
+    }
+    const opts = { window: MAIL, roi, trace: true, timeoutMs: thrown ? 100 : 3 }
+    const result = await session.intent(alice, { ...opts, verb: 'drag', from: { point: { x: 220, y: 200 } }, to: { point: { x: 420, y: 100 } }, hint: 'Drag card' })
+    assert.deepEqual([result.ok, result.triedBackends, result.error?.code, result.error?.retryable], [false, ['vla+foreground'], 'timeout', false])
+    const detail = result.error!.detail!
+    assert.deepEqual([detail.partialDelivery, detail.dragStart, detail.dragEnd, detail.displacement],
+      [true, { x: 220, y: 200 }, firstMove ? { x: 220, y: 200 } : { x: 420, y: 100 }, firstMove ? { dx: 0, dy: 0 } : { dx: 200, dy: -100 }])
+    assert.equal(detail.focusRestored, !thrown)
+    if (!thrown) {
+      const run = detail.vla![0]
+      assert.deepEqual([run.focusRestored, run.telemetry.observationsSent, run.trace?.length], [true, 3, 3])
+    }
+    assert.deepEqual(desktop.of('stream_start').map(o => o.roi), [roi])
+    assert.deepEqual(desktop.acts(), [])
+    const ops = desktop.calls.map(c => c.op)
+    assert.ok(ops.indexOf('pointer_release') > ops.lastIndexOf('pointer_step'))
+    assert.ok(ops.lastIndexOf('pointer_release') < ops.indexOf('stream_stop'))
+    assert.ok(ops.indexOf('stream_stop') < ops.indexOf('lease_clear'))
+    assert.equal(session.leases.get('foreground'), undefined)
+    const direct = session.vla(alice, { ...opts, foreground: true, instruction: 'Drag card' })
+    if (thrown) await assert.rejects(direct, (e: ScreenRefusal) => e.detail?.partialDelivery === true && e.detail.focusRestored === false)
+    else {
+      const [run] = await direct
+      assert.deepEqual([run.partialDelivery, run.focusRestored, run.trace?.length], [true, true, 3])
+    }
+    await session.close()
+  }
+})
+
+test('a pinned model returns no_progress with telemetry when both custom thresholds are met', async () => {
+  const { connect } = pointerModel({ rows: () => [[0.5, 0.5, 0, 0, 0]] })
+  let now = 0
+  const vla = new VlaBackend({ endpoints: ['ws://test/ws'], connect, now: () => now,
+    sleep: async ms => { now += ms; await new Promise<void>(resolve => setImmediate(resolve)) } })
+  const { router } = setup({ vla })
+  const result = await router.click(MAIL, 'Save', { strategy: 'vla', timeoutMs: 50, noProgress: { windowMs: 4, minCalls: 2 } })
+  assert.equal(result.error?.detail?.reason, 'no_progress')
+  const run = result.error!.detail!.vla![0]
+  assert.ok(run.telemetry.observationsSent >= 4)
+  assert.equal(run.trace, undefined)
 })

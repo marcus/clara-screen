@@ -124,9 +124,10 @@ export class AxBackend implements CapabilityBackend {
     const base = { id: this.id, surface: this.surface, checkedAt: Date.now() }
     try {
       const hello = await this.helper.hello()
-      if (hello.locked) return { ...base, available: false, reason: 'locked' }
-      if (hello.grants && !hello.grants.ax) return { ...base, available: false, reason: 'no_grant', detail: { grant: 'accessibility' } }
-      return { ...base, available: true, detail: { helperVersion: hello.helper_version } }
+      const detail = { helperVersion: hello.helper_version, buildVersion: hello.buildVersion }
+      if (hello.locked) return { ...base, available: false, reason: 'locked', detail }
+      if (hello.grants && !hello.grants.ax) return { ...base, available: false, reason: 'no_grant', detail: { ...detail, grant: 'accessibility' } }
+      return { ...base, available: true, detail }
     } catch (error) {
       return { ...base, available: false, reason: error instanceof ScreenRefusal ? error.message : String(error) }
     }

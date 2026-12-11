@@ -1,6 +1,7 @@
 /** Layer 3 vocabulary: intents (porcelain), the routes they take through the backends, and what comes back. */
 import type { BlockerInfo, MouseButton } from '../capabilities/types.ts'
-import type { Point, ScreenErrorCode, ShotPoint } from '../types.ts'
+import type { VlaRunOptions, VlaRunResult } from '../capabilities/vla-backend.ts'
+import type { Frame, Point, ScreenErrorCode, ShotPoint } from '../types.ts'
 
 /** `auto` picks the route; the others pin it to one family, for recovery and for benchmarking. */
 export type Strategy = 'auto' | 'ax' | 'cdp' | 'vla' | 'event' | 'foreground'
@@ -39,7 +40,12 @@ export interface TargetSpec {
 /** A bare string is a name. */
 export type TargetInput = string | TargetSpec
 
-interface IntentBase {
+export interface VlaControls extends Pick<VlaRunOptions, 'trace' | 'noProgress'> {
+  /** Magnify this rectangle in window-local points for the pointer model. */
+  roi?: Frame
+}
+
+interface IntentBase extends VlaControls {
   window: number
   strategy?: Strategy
   /** The instruction a pointer model gets, instead of one built from the target. */
@@ -64,8 +70,17 @@ export interface ScrollUntilIntent extends IntentBase {
 export type Intent = ClickIntent | DragIntent | SetFieldIntent | MenuIntent | ScrollUntilIntent
 
 export type RouteErrorCode = ScreenErrorCode | 'not_found' | 'no_route' | 'blocked' | 'failed'
-export interface RouteError { code: RouteErrorCode; message: string; retryable?: boolean; detail?: Record<string, unknown> }
-export interface RouteAttempt { backend: RouteStep; ok: boolean; ms: number; code?: RouteErrorCode; message?: string }
+type RouteDetail = Record<string, unknown> & Partial<Pick<VlaRunResult, 'partialDelivery' | 'dragStart' | 'dragEnd' | 'displacement'>> & {
+  /** Per-instruction telemetry and optional observation traces, in execution order. */
+  vla?: VlaRunResult[]
+  reason?: string
+}
+export interface RouteError { code: RouteErrorCode; message: string; retryable?: boolean; detail?: RouteDetail }
+export interface RouteAttempt {
+  backend: RouteStep; ok: boolean; ms: number; code?: RouteErrorCode; message?: string
+  /** Model runs from a failed route when another attempt owns the final receipt. */
+  vla?: VlaRunResult[]
+}
 export interface RouteSkip { backend: RouteStep; reason: string }
 
 export interface IntentResult {
@@ -86,7 +101,7 @@ export interface IntentResult {
   blocker?: BlockerInfo
   /** Why it failed: the last attempt's refusal, or why there was nothing to attempt. */
   error?: RouteError
-  detail?: Record<string, unknown>
+  detail?: RouteDetail
 }
 
 /** What a host wraps around each attempt. DesktopSession supplies policy and leases here. */

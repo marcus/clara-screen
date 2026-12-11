@@ -24,6 +24,8 @@ import type {
   ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec,
 } from './types.ts'
 
+export const CDP_ROI_ERROR = 'ROI is unsupported on CDP pages. Use a native helper window or omit roi.'
+
 export interface RouterOptions {
   now?(): number
   sleep?(ms: number): Promise<void>
@@ -169,6 +171,8 @@ export class IntentRouter {
         if (!skipError || skip.code === 'vla_unavailable') skipError = { code: skip.code ?? 'unavailable', message: skip.reason }
         continue
       }
+      // Keep each trace once, even when another backend takes over the result.
+      if (error?.detail?.vla) attempts.at(-1)!.vla = error.detail.vla
       const t0 = this.now()
       let outcome: Outcome
       let attempted = false
@@ -181,6 +185,8 @@ export class IntentRouter {
         outcome = this.fromThrown(thrown)
         blocker ??= blockerFromError(thrown, this.registry.surface)
       }
+      // Both a returned timeout and a thrown refusal can carry an interrupted drag.
+      if (!outcome.ok && outcome.detail?.partialDelivery === true) outcome = { ...outcome, terminal: true, retryable: false }
       try {
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
@@ -216,6 +222,7 @@ export class IntentRouter {
 
   private invalid(intent: Intent): string | undefined {
     if (!Number.isInteger(intent.window)) return 'window must be a window number'
+    if (intent.roi && (intent.strategy === 'cdp' || this.registry.cdpFor(intent.window))) return CDP_ROI_ERROR
     const empty = (t: TargetInput | undefined) => { const s = t === undefined ? {} : spec(t); return !(s.ref || s.name || s.text || s.role || s.selector || s.point || s.description) }
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
     if (intent.verb === 'drag' && (empty(intent.from) || empty(intent.to)) && !intent.hint) return 'drag needs from and to, or a hint for a pointer model'
@@ -286,28 +293,42 @@ export class IntentRouter {
 
   private async vlaRun(surface: VlaSurface, instructions: string[], intent: Intent, endRule: 'release' | 'status' = 'release'): Promise<{ results: VlaRunResult[]; done: boolean }> {
     try {
-      const results = await this.registry.vla!.runSequence(surface, instructions, { endRule, timeoutMs: intent.timeoutMs ?? this.options.vlaTimeoutMs ?? 8_000 })
+      const results = await this.registry.vla!.runSequence(surface, instructions, {
+        endRule, timeoutMs: intent.timeoutMs ?? this.options.vlaTimeoutMs ?? 8_000, trace: intent.trace, noProgress: intent.noProgress,
+      })
       return { results, done: results.length === instructions.length && results.every(r => r.ok) }
-    } finally { await surface.close?.() }
+    } finally {
+      // A close error must never replace a partial delivery receipt and allow replay.
+      try { await surface.close?.() } catch { /* best effort, as in DesktopSession.vla */ }
+    }
   }
 
   private vlaOutcome(run: { results: VlaRunResult[]; done: boolean }): Outcome {
     const last = run.results.at(-1)
     // What the surface said the model's last act did, where it can tell (a helper window).
     const focus = run.results.some(r => r.tookFocus !== undefined) ? { tookFocus: run.results.some(r => r.tookFocus) } : {}
-    const told = { ...(last?.effect ? { effect: last.effect } : {}), ...focus }
-    // Delivered, and the app took no notice (some ignore background events): not a success, so the next route gets its turn.
-    if (run.done && last?.effect === 'no_effect') return fail('no_effect', `the pointer model finished "${last.instruction}" and it changed nothing`, { detail: { vla: run.results, ...told } })
+    const detail = { vla: run.results, ...(last?.effect ? { effect: last.effect } : {}), ...focus, ...(last?.reason ? { reason: last.reason } : {}) }
+    const partial = run.results.find(r => r.partialDelivery)
+    if (partial) {
+      const { partialDelivery, dragStart, dragEnd, displacement } = partial
+      return fail(partial.outcome === 'timeout' ? 'timeout' : 'failed', `Drag interrupted (${partial.outcome}). Inspect the window before sending more input.`,
+        { detail: { ...detail, partialDelivery, dragStart, dragEnd, displacement } })
+    }
+    // Delivered, and the app took no notice (some ignore background events): the next route gets its turn.
+    if (run.done && last?.effect === 'no_effect') return fail('no_effect', `the pointer model finished "${last.instruction}" and it changed nothing`, { detail })
     return run.done
-      ? ok({ vla: run.results, ...told })
-      : fail(last?.outcome === 'timeout' ? 'timeout' : 'failed', `the pointer model did not finish "${last?.instruction ?? ''}" (${last?.outcome ?? 'no result'})`, { detail: { vla: run.results, ...told } })
+      ? ok(detail)
+      : fail(last?.outcome === 'timeout' ? 'timeout' : 'failed', `the pointer model did not finish "${last?.instruction ?? ''}" (${last?.outcome ?? 'no result'})`, { detail })
   }
 
-  /** `foregroundLease` drives a live pointer: the helper keys it by the foreground lease, never the window's. */
-  private surfaceFor(window: number, mode: 'cdp' | 'event' | 'foreground', lease?: string, foregroundLease?: string): Promise<VlaSurface> {
-    const cdp = this.registry.cdpFor(window)
-    if (mode === 'cdp') return CdpVlaSurface.open(cdp!)
-    return HelperVlaSurface.open(this.registry.helper!, { window, method: mode, ...(lease ? { lease } : {}), ...(mode === 'foreground' && foregroundLease ? { foregroundLease } : {}) })
+  /** A live pointer is keyed by the foreground lease, never the window's. */
+  private surfaceFor(intent: Intent, mode: 'cdp' | 'event' | 'foreground', ctx: RouteContext): Promise<VlaSurface> {
+    const { window, roi } = intent
+    if (mode === 'cdp') {
+      if (roi) throw new ScreenRefusal('bad_request', CDP_ROI_ERROR)
+      return CdpVlaSurface.open(this.registry.cdpFor(window)!)
+    }
+    return HelperVlaSurface.open(this.registry.helper!, { window, roi, method: mode, lease: ctx.lease, foregroundLease: ctx.foregroundLease })
   }
 
   private routes(intent: Intent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
@@ -386,7 +407,7 @@ export class IntentRouter {
         skip: async () => await this.vlaSkip()
           ?? (instruction ? undefined : { reason: 'a pointer model needs words for the target, or a hint', code: 'bad_request' as const })
           ?? (r.cdpFor(window) || this.helperWindow(window) ? undefined : { reason: `nothing can show window ${window} to a pointer model` }),
-        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(window, r.cdpFor(window) ? 'cdp' : 'event', ctx.lease), [instruction!], intent)),
+        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(intent, r.cdpFor(window) ? 'cdp' : 'event', ctx), [instruction!], intent)),
       },
       window_event: eventRoute('window_event', r.windowEvent),
       foreground: eventRoute('foreground', r.foreground),
@@ -416,12 +437,12 @@ export class IntentRouter {
       'vla+cdp': {
         step: 'vla+cdp',
         skip: async () => await this.vlaSkip() ?? this.noCdp(window) ?? needWords(),
-        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(window, 'cdp'), [instruction!], intent)),
+        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(intent, 'cdp', ctx), [instruction!], intent)),
       },
       'vla+foreground': {
         step: 'vla+foreground',
         skip: async () => await this.vlaSkip() ?? this.noHelper(window, r.foreground, 'foreground') ?? needWords(),
-        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(window, 'foreground', ctx.lease, ctx.foregroundLease), [instruction!], intent)),
+        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(intent, 'foreground', ctx), [instruction!], intent)),
       },
       foreground: {
         step: 'foreground',
@@ -498,7 +519,7 @@ export class IntentRouter {
           ?? (r.cdpFor(window) ? undefined : explicit && this.helperWindow(window) ? undefined : { reason: 'a pointer model sees the window, not the menu bar above it; only page menus go this way' }),
         run: async () => {
           const instructions = path.map((item, i) => i === 0 ? (intent.hint ?? `Click "${item}" in the menu bar`) : `Click "${item}" in the menu`)
-          return this.vlaOutcome(await this.vlaRun(await this.surfaceFor(window, r.cdpFor(window) ? 'cdp' : 'event', ctx.lease), instructions, intent))
+          return this.vlaOutcome(await this.vlaRun(await this.surfaceFor(intent, r.cdpFor(window) ? 'cdp' : 'event', ctx), instructions, intent))
         },
       },
       foreground: {
@@ -612,7 +633,8 @@ export class IntentRouter {
         skip: async () => await this.vlaSkip() ?? (r.cdpFor(window) || (this.helperWindow(window) && r.ax) ? undefined : { reason: `nothing can show window ${window} to a pointer model and check the result` }),
         run: async () => {
           const cdp = r.cdpFor(window)
-          const run = await this.vlaRun(await this.surfaceFor(window, cdp ? 'cdp' : 'event', ctx.lease), [intent.hint ?? `Scroll ${intent.direction ?? 'down'} until "${targetText}" is visible`], intent, 'status')
+          const run = await this.vlaRun(await this.surfaceFor(intent, cdp ? 'cdp' : 'event', ctx), [intent.hint ?? `Scroll ${intent.direction ?? 'down'} until "${targetText}" is visible`], intent, 'status')
+          if (run.results.some(r => r.partialDelivery)) return this.vlaOutcome(run)
           const seen = cdp ? (await cdpLoop(cdp, false)).ok : await visibleInAx()
           return seen ? ok({ found: true, vla: run.results }) : fail('not_found', `the pointer model stopped (${run.results.at(-1)?.outcome ?? 'no result'}) and "${targetText}" is not visible`, { detail: { vla: run.results } })
         },

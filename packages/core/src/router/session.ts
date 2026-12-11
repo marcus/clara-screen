@@ -26,9 +26,9 @@ import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
-import { IntentRouter, clickEvidence, describeIntent } from './router.ts'
+import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent } from './router.ts'
 import type { CheckedRoute } from './router.ts'
-import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec } from './types.ts'
+import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
 export interface SessionOptions {
   registry: CapabilityRegistry
@@ -192,7 +192,7 @@ export interface AxResult {
   window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
 }
-export interface VlaRequest { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
+export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
 export interface OpenRequest {
   /** The app's name as Launch Services knows it (`Numbers`), or a path to its bundle. */
   app: string
@@ -1116,8 +1116,10 @@ export class DesktopSession {
   async vla(caller: Caller, request: VlaRequest): Promise<VlaRunResult[]> {
     const instructions = request.instructions ?? (request.instruction ? [request.instruction] : [])
     if (!instructions.length) throw new ScreenRefusal('bad_request', 'vla needs an instruction')
-    const info = await this.windowInfo(request.window)
     const foreground = request.foreground === true
+    const page = this.registry.cdpFor(request.window)
+    if (request.roi && page && (!foreground || request.window < 0)) throw new ScreenRefusal('bad_request', CDP_ROI_ERROR)
+    const info = await this.windowInfo(request.window)
     const actionClass = this.actClass(info, foreground)
     await this.authorize(caller, 'observe.pixels', info)
     await this.authorize(caller, actionClass, info, `pointer model: ${instructions[0]}`)
@@ -1128,20 +1130,27 @@ export class DesktopSession {
     const lease = await this.lease(caller, request.window)
     let foregroundLease: string | undefined
     const leave = foreground ? await this.enterForeground(caller, `pointer model in ${info.app ?? info.title ?? `window ${request.window}`}`, held => { foregroundLease = held.id }) : undefined
-    const page = this.registry.cdpFor(request.window)
     let surface: VlaSurface | undefined
+    let interrupted: Record<string, unknown> | undefined
     let results: VlaRunResult[] = []
     try {
       // Opened inside the try: a stream the helper refuses must still give the foreground back.
-      surface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), { window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event', ...(foregroundLease ? { foregroundLease } : {}) })
-      results = await vla.runSequence(surface, instructions, { ...(request.endRule ? { endRule: request.endRule } : {}), ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}), ...(typeof request.warmup === 'boolean' ? { warmup: request.warmup } : {}) })
+      surface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), {
+        window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event', foregroundLease, roi: request.roi,
+      })
+      const { endRule, timeoutMs, warmup, trace, noProgress } = request
+      results = await vla.runSequence(surface, instructions, { endRule, timeoutMs, warmup, trace, noProgress })
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
+    } catch (error) {
+      if (error instanceof ScreenRefusal && error.detail?.partialDelivery === true) interrupted = error.detail
+      throw error
     } finally {
       try { await surface?.close?.() } catch { /* the stream ends on its own when idle */ }
       const restored = await leave?.()
       if (foreground) noteVlaHandback(results, restored)
+      if (interrupted && restored !== undefined) interrupted.focusRestored = restored
     }
   }
 
