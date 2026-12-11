@@ -590,11 +590,14 @@ export class HelperVlaSurface implements VlaSurface {
     s.x = clamp(x, 0, this.info.width - 1); s.y = clamp(y, 0, this.info.height - 1)
     const releasedLeft = !left && s.left, releasedRight = !right && s.right
     const point = this.windowPoint(s.x, s.y)
-    s.left = left; s.right = right
+    // Until the reply, either side of a transition may be held. Cleanup must release
+    // even if the helper loses the acknowledgement of a down or rejects an up.
+    s.left ||= left; s.right ||= right
     const reply = await this.helper.pointerStep({
       window: this.options.window, lease: this.options.foregroundLease!, x: point.x, y: point.y, left, right,
       ...(scrollTicks !== 0 ? { scrollDy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3) } : {}),
     })
+    s.left = left; s.right = right
     const newlyFocused = reply.tookFocus === true && !this.focusTaken
     if (reply.tookFocus) this.focusTaken = true
     if (releasedLeft) released.add('left')
