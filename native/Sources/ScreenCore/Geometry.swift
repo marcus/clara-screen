@@ -61,6 +61,43 @@ public enum Shot {
   /// Below this many pixels on its short side a default-sized strip is no longer legible.
   public static let legibleShortSide = 24
 
+  /// Where a capture may be written, or nil when it may not: `out` made standard first (so `..` and doubled slashes
+  /// are judged as the path they name), an absolute .jpg or .jpeg under the home folder or a temporary folder (/tmp,
+  /// /private/tmp, `temp`), in a directory that really is there once symlinks are followed. Never an external
+  /// volume, which can raise a removable-volume prompt on Marcus's screen, and never anywhere else, so no arbitrary
+  /// file is overwritten. `real` follows symlinks (Shot.realPath).
+  public static func outPath(_ out: String, home: String, temp: String, real: (String) -> String = Shot.realPath) -> String? {
+    guard out.hasPrefix("/") else { return nil }
+    let std = (out as NSString).standardizingPath
+    guard [".jpg", ".jpeg"].contains(where: { std.lowercased().hasSuffix($0) }) else { return nil }
+    func under(_ path: String, _ root: String) -> Bool {
+      let root = root.count > 1 && root.hasSuffix("/") ? String(root.dropLast()) : root
+      return !root.isEmpty && path.hasPrefix(root + "/")
+    }
+    // standardizingPath drops /private from a path that exists without it, so both spellings are named.
+    let named = [home, "/tmp", "/private/tmp", temp, (temp as NSString).standardizingPath]
+    guard named.contains(where: { under(std, $0) }) else { return nil }
+    let dir = real((std as NSString).deletingLastPathComponent) + "/"
+    guard !dir.hasPrefix("/Volumes/"), [real(home), "/private/tmp", "/private/var/folders"].contains(where: { under(dir, $0) }) else { return nil }
+    return std
+  }
+
+  /// `path` with symlinks followed (realpath), through its deepest folder that exists: a capture's folder may not
+  /// be made yet, and what is not there holds no symlink.
+  public static func realPath(_ path: String) -> String {
+    var head = path, tail: [String] = []
+    while true {
+      if let r = realpath(head, nil) {
+        defer { free(r) }
+        return tail.reversed().reduce(String(cString: r)) { ($0 as NSString).appendingPathComponent($1) }
+      }
+      let parent = (head as NSString).deletingLastPathComponent
+      if parent == head || parent.isEmpty { return path }
+      tail.append((head as NSString).lastPathComponent)
+      head = parent
+    }
+  }
+
   /// The edge an explicit request gets with nothing known of the source: between `minEdge` and `maxEdge`.
   public static func clampEdge(_ e: Int?) -> Int { min(maxEdge, max(minEdge, e ?? defaultEdge)) }
 
@@ -222,9 +259,10 @@ public enum Glide {
     return CGPoint(x: u * u * a.x + 2 * u * t * c.x + t * t * b.x, y: u * u * a.y + 2 * u * t * c.y + t * t * b.y)
   }
   public static func easeInOut(_ t: CGFloat) -> CGFloat { t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2 }
-  /// Longer moves take longer, between 0.12 s and 0.35 s.
+  /// Longer moves take longer, between 0.05 s and 0.12 s: enough to see where the cursor went, without a third of
+  /// a second spent before every click.
   public static func duration(from a: CGPoint, to b: CGPoint) -> Double {
     let len = Double(((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).squareRoot())
-    return min(0.35, max(0.12, 0.12 + len / 4000))
+    return min(0.12, max(0.05, 0.05 + len / 12000))
   }
 }

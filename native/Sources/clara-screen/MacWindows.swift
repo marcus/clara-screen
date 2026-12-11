@@ -60,16 +60,80 @@ enum Windows {
     return ids.prefix(Int(n)).map { CGDisplayBounds($0) }
   }
 
+  /// What one call reads about processes, kept for that call only: each pid's app and bundle are looked up once, and
+  /// each app's accessibility windows are read once however many of its windows are off screen. It lives for
+  /// milliseconds, so a reused pid cannot be given the old app's bundle.
+  final class Reads {
+    private var apps: [pid_t: NSRunningApplication?] = [:]
+    private var bundles: [pid_t: String] = [:]
+    private var axWindows: [pid_t: AXWindows] = [:]
+    private(set) lazy var activeSpace = Spaces.activeSpaceID()
+    private(set) lazy var axTrusted = AXIsProcessTrusted()
+
+    func app(_ pid: pid_t) -> NSRunningApplication? {
+      if let known = apps[pid] { return known }
+      let a = NSRunningApplication(processIdentifier: pid)
+      apps[pid] = a
+      return a
+    }
+    func bundle(_ pid: pid_t) -> String {
+      if let known = bundles[pid] { return known }
+      let b = app(pid)?.bundleIdentifier ?? ""
+      bundles[pid] = b
+      return b
+    }
+    func ax(_ pid: pid_t) -> AXWindows {
+      if let known = axWindows[pid] { return known }
+      let w = axTrusted ? AXWindows(pid: pid) : AXWindows()
+      axWindows[pid] = w
+      return w
+    }
+  }
+
+  /// One app's accessibility windows by window number, from a single read of its window list (with its main and
+  /// focused windows, which AXWindows can leave out in full screen). Every read here gets `timeout` rather than the
+  /// usual 2 s, so a sluggish app costs a listing a quarter of a second once, not seconds per window. `answered` is
+  /// false when the app did not answer in time: nothing is known of its windows then, and none is called closed.
+  struct AXWindows {
+    static let timeout: Float = 0.25
+    let answered: Bool
+    private let byID: [UInt32: AXUIElement]
+
+    init() { answered = false; byID = [:] }
+    init(pid: pid_t) {
+      let app = AXUIElementCreateApplication(pid)
+      AXUIElementSetMessagingTimeout(app, Self.timeout)
+      var v: AnyObject?
+      guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v) == .success else { answered = false; byID = [:]; return }
+      var map: [UInt32: AXUIElement] = [:]
+      for w in v as? [AXUIElement] ?? [] { if let id = AX.windowID(w), map[id] == nil { map[id] = w } }
+      for a in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+        var w: AnyObject?
+        if AXUIElementCopyAttributeValue(app, a as CFString, &w) == .success, let el = AX.element(w), let id = AX.windowID(el), map[id] == nil { map[id] = el }
+      }
+      answered = true; byID = map
+    }
+
+    func has(_ id: UInt32) -> Bool { byID[id] != nil }
+    func isMinimized(_ id: UInt32) -> Bool {
+      guard let w = byID[id] else { return false }
+      // The timeout is per element: one set on the application does not carry to its windows.
+      AXUIElementSetMessagingTimeout(w, Self.timeout)
+      var v: AnyObject?
+      return AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &v) == .success && (v as? Bool) == true
+    }
+  }
+
   /// An app's own window: any ordinary (layer 0) window, or a visible floating panel, modal dialog or Open and Save
   /// panel up to the modal-panel layer. Never the helper's own overlay.
-  static func isAppWindow(_ r: Raw, displays: [CGRect]) -> Bool {
+  static func isAppWindow(_ r: Raw, displays: [CGRect], bundle: (pid_t) -> String = Windows.bundle) -> Bool {
     r.pid != selfPid && Stacking.isAppWindow(layer: r.layer, onscreen: r.onscreen, alpha: r.alpha, frame: r.frame,
                                              bundle: r.layer == 0 ? "" : bundle(r.pid), owner: r.app, displays: displays)
   }
 
   /// System chrome an agent may see and drive (Stacking.isSystemChrome): the Dock and its flyouts, the menu bar,
   /// status items, Notification Center, Spotlight. Never the helper's own overlay.
-  static func isSystemChrome(_ r: Raw, displays: [CGRect]) -> Bool {
+  static func isSystemChrome(_ r: Raw, displays: [CGRect], bundle: (pid_t) -> String = Windows.bundle) -> Bool {
     r.pid != selfPid && r.layer > 0 && Stacking.isSystemChrome(layer: r.layer, onscreen: r.onscreen, alpha: r.alpha, frame: r.frame,
                                                               bundle: bundle(r.pid), owner: r.app, title: r.title, displays: displays)
   }
@@ -94,21 +158,42 @@ enum Windows {
     let match = raw([.optionIncludingWindow], id).first(where: { $0.id == id })
       ?? raw([.optionAll, .excludeDesktopElements]).first(where: { $0.id == id })
     guard let r = match else { return nil }
-    let displays = displayFrames()
-    guard isAppWindow(r, displays: displays) else {
-      guard systemChrome, isSystemChrome(r, displays: displays) else { return nil }
-      return WindowInfo(id: r.id, pid: r.pid, bundle: bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
+    let displays = displayFrames(), reads = Reads()
+    guard isAppWindow(r, displays: displays, bundle: reads.bundle) else {
+      guard systemChrome, isSystemChrome(r, displays: displays, bundle: reads.bundle) else { return nil }
+      return WindowInfo(id: r.id, pid: r.pid, bundle: reads.bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
                         onscreen: r.onscreen, minimized: false, systemChrome: true)
     }
-    let minimized = !r.onscreen && AX.isMinimized(pid: r.pid, window: r.id)
-    if isZombie(r, minimized: minimized) { return nil }
-    return WindowInfo(id: r.id, pid: r.pid, bundle: bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
+    // An on-screen window is neither minimized nor a zombie, so it costs no accessibility read at all. An off-screen
+    // one is found once (through sheets too, unlike a listing), and both answers come from that element.
+    var minimized = false
+    if !r.onscreen {
+      let ax = reads.axTrusted ? AX.window(pid: r.pid, id: r.id) : nil
+      minimized = ax.map { (AX.attr($0, kAXMinimizedAttribute) as? Bool) ?? false } ?? false
+      if isZombie(r, minimized: minimized, activeSpace: reads.activeSpace, hasAXWindow: { ax != nil }) { return nil }
+    }
+    return WindowInfo(id: r.id, pid: r.pid, bundle: reads.bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
                       onscreen: r.onscreen, minimized: minimized)
+  }
+
+  /// Whether window `id` is the one in front, from on-screen windows alone: the same answer a listing gives it,
+  /// with no accessibility read of any window.
+  static func isFront(_ id: UInt32) -> Bool {
+    let reads = Reads()
+    return frontWindow(raw([.optionOnScreenOnly, .excludeDesktopElements]), displays: displayFrames(), bundle: reads.bundle) == id
+  }
+
+  /// The window in front among on-screen windows (front to back), as Stacking.frontWindow has it. System chrome is
+  /// never among `shown`, so it never counts.
+  static func frontWindow(_ onscreen: [Raw], displays: [CGRect], bundle: (pid_t) -> String) -> UInt32? {
+    let shown = onscreen.filter { $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40 && isAppWindow($0, displays: displays, bundle: bundle) }
+    return Stacking.frontWindow(shown.map { Stacking.Listed(id: $0.id, pid: $0.pid, frame: $0.frame, panel: bundle($0.pid) == Stacking.openSavePanelBundle) },
+                                frontPid: Focus.focusedPid(topWindowPid: shown.first { $0.layer == 0 }?.pid))
   }
 
   /// Which windows sit on a Space other than the active one, so off-Space windows are never mistaken for closed
   /// zombies. Follows vercel-labs/agent-desktop (Apache-2.0), system/window/window_spaces.rs.
-  private enum Spaces {
+  enum Spaces {
     typealias MainConnectionFn = @convention(c) () -> Int32
     typealias ActiveSpaceFn = @convention(c) (Int32) -> UInt64
     typealias SpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
@@ -118,12 +203,17 @@ enum Windows {
     private static let spacesForWindows: SpacesForWindowsFn? = handle.flatMap { dlsym($0, "CGSCopySpacesForWindows") }.map { unsafeBitCast($0, to: SpacesForWindowsFn.self) }
     static var available: Bool { mainConn != nil && activeSpace != nil && spacesForWindows != nil }
 
-    static func isOnAnotherSpace(_ id: UInt32) -> Bool {
-      guard let mainConn, let activeSpace, let spacesForWindows else { return false }
-      let conn = mainConn()
-      let active = activeSpace(conn)
+    /// The Space in front, or nil when Space membership cannot be read. Asked once per listing.
+    static func activeSpaceID() -> UInt64? {
+      guard available, let mainConn, let activeSpace else { return nil }
+      return activeSpace(mainConn())
+    }
+
+    /// Whether the window is only on Spaces other than `active`. False when either cannot be read.
+    static func isOnAnotherSpace(_ id: UInt32, active: UInt64?) -> Bool {
+      guard let active, let mainConn, let spacesForWindows else { return false }
       let arr = [NSNumber(value: id)] as CFArray
-      guard let raw = spacesForWindows(conn, 0x7, arr)?.takeRetainedValue() as? [NSNumber] else { return false }
+      guard let raw = spacesForWindows(mainConn(), 0x7, arr)?.takeRetainedValue() as? [NSNumber] else { return false }
       let spaces = raw.map(\.uint64Value)
       return !spaces.isEmpty && !spaces.contains(active)
     }
@@ -132,15 +222,16 @@ enum Windows {
   /// A closed browser window can linger in the window server's list, off screen. A window on another Space is still
   /// open (AXWindows often omits off-Space windows), so it is never dropped as a zombie. When Space membership cannot
   /// be read, only Chromium/Electron windows (where the lingering bug occurs) undergo the zombie check.
-  static func isZombie(_ r: Raw, minimized: Bool) -> Bool {
+  /// `activeSpace` and `hasAXWindow` are the caller's, so a listing reads the Space once and each app's windows once.
+  static func isZombie(_ r: Raw, minimized: Bool, activeSpace: UInt64?, hasAXWindow: () -> Bool) -> Bool {
     guard !r.onscreen, !minimized else { return false }
     if Spaces.available {
-      if Spaces.isOnAnotherSpace(r.id) { return false }
+      if Spaces.isOnAnotherSpace(r.id, active: activeSpace) { return false }
     } else {
       let k = AX.kind(pid: r.pid)
       guard k == .chromium || k == .electron else { return false }
     }
-    return Liveness.zombie(onscreen: r.onscreen, minimized: minimized, axTrusted: AXIsProcessTrusted()) { AX.window(pid: r.pid, id: r.id) != nil }
+    return Liveness.zombie(onscreen: r.onscreen, minimized: minimized, axTrusted: AXIsProcessTrusted(), hasAXWindow: hasAXWindow)
   }
 
   /// The topmost app window under a global point (a modal dialog or Open panel included), on screen, ignoring the
@@ -211,33 +302,30 @@ enum Windows {
   /// status items), each marked `system_chrome`. Hidden apps are left out entirely. System chrome never counts toward
   /// which window is in front.
   static func list(displays: DisplayMap, systemChrome: Bool = true, leased: (UInt32) -> String?) -> [JSON] {
-    let frames = displayFrames()
+    let frames = displayFrames(), reads = Reads()
     let onscreen = raw([.optionOnScreenOnly, .excludeDesktopElements])
     let order = Dictionary(onscreen.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
-    let shown = onscreen.filter { $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40 && isAppWindow($0, displays: frames) }
-    let frontWindow = Stacking.frontWindow(shown.map { Stacking.Listed(id: $0.id, pid: $0.pid, frame: $0.frame, panel: bundle($0.pid) == Stacking.openSavePanelBundle) },
-                                           frontPid: Focus.focusedPid(topWindowPid: shown.first { $0.layer == 0 }?.pid))
+    let front = frontWindow(onscreen, displays: frames, bundle: reads.bundle)
     var out: [(Int, JSON)] = []
     for r in raw([.optionAll, .excludeDesktopElements]) {
-      let chrome = !isAppWindow(r, displays: frames)
-      if chrome { guard systemChrome, isSystemChrome(r, displays: frames) else { continue } }
+      let chrome = !isAppWindow(r, displays: frames, bundle: reads.bundle)
+      if chrome { guard systemChrome, isSystemChrome(r, displays: frames, bundle: reads.bundle) else { continue } }
       else if r.frame.width < 40 || r.frame.height < 40 { continue }
-      let b = bundle(r.pid)
+      let b = reads.bundle(r.pid)
       if hiddenApps.contains(b) { continue }
       var minimized = false
-      if !chrome {
-        let app = NSRunningApplication(processIdentifier: r.pid)
-        if !r.onscreen, app?.activationPolicy != .regular { continue }
-        minimized = !r.onscreen && AX.isMinimized(pid: r.pid, window: r.id)
-        if !r.onscreen && !minimized && r.title.isEmpty { continue }   // offscreen helper windows, other Spaces' unnamed panels
-        if isZombie(r, minimized: minimized) { continue }
+      if !chrome, !r.onscreen {
+        if reads.app(r.pid)?.activationPolicy != .regular { continue }
+        // Only an off-screen window of a regular app needs accessibility, and its app is asked once for them all.
+        let ax = reads.ax(r.pid)
+        minimized = ax.isMinimized(r.id)
+        if !minimized && r.title.isEmpty { continue }   // offscreen helper windows, other Spaces' unnamed panels
+        // An app that did not answer says nothing about its windows: they stay listed rather than vanish as zombies.
+        if ax.answered, isZombie(r, minimized: minimized, activeSpace: reads.activeSpace, hasAXWindow: { ax.has(r.id) }) { continue }
       }
-      var j: JSON = ["window": Int(r.id), "pid": Int(r.pid), "bundle": b, "app": r.app, "title": r.title, "frame": rectJSON(r.frame),
-                     "display": Int(displays.display(for: r.frame)?.id ?? 0), "front": r.id == frontWindow,
-                     "minimized": minimized, "onscreen": r.onscreen]
-      if chrome { j["system_chrome"] = true }
-      if let l = leased(r.id) { j["held_by"] = l }
-      out.append((order[r.id] ?? Int.max, j))
+      let w = WindowInfo(id: r.id, pid: r.pid, bundle: b, app: r.app, title: r.title, frame: r.frame,
+                         onscreen: r.onscreen, minimized: minimized, systemChrome: chrome)
+      out.append((order[r.id] ?? Int.max, w.listing(display: displays.display(for: r.frame)?.id, front: r.id == front, heldBy: leased(r.id))))
     }
     return out.sorted { $0.0 < $1.0 }.map(\.1)
   }

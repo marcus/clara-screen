@@ -1,0 +1,463 @@
+// Round 2: one window's listing, the shorter glide, colour effect probes, what a click by point changed beyond its
+// pixels (a context menu, a menu, keyboard focus), sheet refs, exact names without a role, skeletons of compact
+// panels, and where a capture may be written.
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+final class WindowListingTests: XCTestCase {
+  let w = WindowInfo(id: 42, pid: 200, bundle: "com.example.target", app: "Target", title: "Notes",
+                     frame: CGRect(x: 10, y: 20, width: 600, height: 400))
+
+  func testOneWindowHasTheShapeOfAnEntryInWindows() {
+    let j = w.listing(display: 3, front: true, heldBy: nil)
+    XCTAssertEqual(Set(j.keys), ["window", "pid", "bundle", "app", "title", "frame", "display", "front", "minimized", "onscreen"])
+    XCTAssertEqual(j["window"] as? Int, 42); XCTAssertEqual(j["pid"] as? Int, 200)
+    XCTAssertEqual(j["bundle"] as? String, "com.example.target"); XCTAssertEqual(j["app"] as? String, "Target")
+    XCTAssertEqual(j["title"] as? String, "Notes"); XCTAssertEqual(j["display"] as? Int, 3)
+    XCTAssertEqual(j["front"] as? Bool, true); XCTAssertEqual(j["minimized"] as? Bool, false); XCTAssertEqual(j["onscreen"] as? Bool, true)
+    XCTAssertEqual((j["frame"] as? JSON)?["width"] as? Double, 600)
+  }
+
+  func testSystemChromeAndTheHolderAreNamedOnlyWhenTheyApply() {
+    var chrome = w; chrome.systemChrome = true; chrome.onscreen = false; chrome.minimized = true
+    let j = chrome.listing(display: nil, front: false, heldBy: "clara")
+    XCTAssertEqual(j["system_chrome"] as? Bool, true); XCTAssertEqual(j["held_by"] as? String, "clara")
+    XCTAssertEqual(j["display"] as? Int, 0, "no display is 0, as windows lists it")
+    XCTAssertEqual(j["onscreen"] as? Bool, false); XCTAssertEqual(j["minimized"] as? Bool, true)
+    XCTAssertNil(w.listing(display: 1, front: false, heldBy: nil)["system_chrome"])
+  }
+
+  /// window_info's `front` is Stacking.frontWindow over on-screen windows alone, as a listing's is.
+  func testFrontComesFromOnScreenWindowsAlone() {
+    let other = Stacking.Listed(id: 9, pid: 300, frame: CGRect(x: 0, y: 0, width: 800, height: 600), panel: false)
+    let mine = Stacking.Listed(id: w.id, pid: w.pid, frame: w.frame, panel: false)
+    func front(_ onscreen: [Stacking.Listed], pid: Int32?) -> Bool {
+      w.listing(display: 1, front: Stacking.frontWindow(onscreen, frontPid: pid) == w.id, heldBy: nil)["front"] as? Bool ?? false
+    }
+    XCTAssertTrue(front([mine, other], pid: 200))
+    XCTAssertFalse(front([other, mine], pid: 200), "another app's window covers it")
+    XCTAssertFalse(front([mine, other], pid: 300), "its app is not the one in front")
+    XCTAssertFalse(front([other], pid: 200), "an off-screen window is never in front")
+  }
+}
+
+final class GlideDurationTests: XCTestCase {
+  func testAGlideTakesBetweenFiftyAndAHundredAndTwentyMilliseconds() {
+    let o = CGPoint.zero
+    XCTAssertEqual(Glide.duration(from: o, to: o), 0.05, accuracy: 1e-9)
+    XCTAssertEqual(Glide.duration(from: o, to: CGPoint(x: 600, y: 0)), 0.1, accuracy: 1e-9)
+    XCTAssertEqual(Glide.duration(from: o, to: CGPoint(x: 5000, y: 3000)), 0.12, accuracy: 1e-9, "the longest move is capped")
+    var last = 0.0
+    for x in stride(from: 0, through: 4000, by: 100) {
+      let d = Glide.duration(from: o, to: CGPoint(x: x, y: x / 2))
+      XCTAssertTrue((0.05...0.12).contains(d)); XCTAssertGreaterThanOrEqual(d, last, "a longer move never takes less")
+      last = d
+    }
+  }
+}
+
+final class EffectRGBTests: XCTestCase {
+  /// `side` x `side` pixels of one colour, with the first `n` pixels another.
+  func pixels(_ base: (UInt8, UInt8, UInt8), _ n: Int = 0, _ other: (UInt8, UInt8, UInt8) = (0, 0, 0), side: Int = Effect.rgbRegionSide) -> [UInt8] {
+    (0..<(side * side)).flatMap { i -> [UInt8] in let c = i < n ? other : base; return [c.0, c.1, c.2] }
+  }
+
+  func testAHueChangeOfEqualBrightnessIsSeenInColourAndMissedInGray() {
+    // An outline that turns a mid gray into a blue of the same brightness: 0.299 r + 0.587 g + 0.114 b is unchanged.
+    let gray: (UInt8, UInt8, UInt8) = (128, 128, 128), blue: (UInt8, UInt8, UInt8) = (88, 128, 233)
+    let before = pixels(gray), after = pixels(gray, 12, blue)
+    XCTAssertEqual(Effect.differsRGB(before, after), true)
+    func luma(_ p: [UInt8]) -> [UInt8] {
+      stride(from: 0, to: p.count, by: 3).map { UInt8((0.299 * Double(p[$0]) + 0.587 * Double(p[$0 + 1]) + 0.114 * Double(p[$0 + 2])).rounded()) }
+    }
+    XCTAssertEqual(Effect.differs(luma(before), luma(after)), false, "the same change in grayscale is no change at all")
+  }
+
+  func testAPixelMovesWhenAnyChannelDoesByMoreThanDelta() {
+    let base = pixels((100, 100, 100))
+    XCTAssertEqual(Effect.differsRGB(base, pixels((100, 100, 100), 40, (100, 116, 100))), false, "16 is not more than 16")
+    XCTAssertEqual(Effect.differsRGB(base, pixels((100, 100, 100), 40, (100, 100, 117))), true)
+    XCTAssertEqual(Effect.differsRGB(base, pixels((100, 100, 100), 40, (100, 100, 117)), delta: 30), false)
+    // 0.2 % of 2304 pixels is 4.6: four moved pixels are noise, five are a change.
+    XCTAssertEqual(Effect.differsRGB(base, pixels((100, 100, 100), 4, (0, 0, 0))), false)
+    XCTAssertEqual(Effect.differsRGB(base, pixels((100, 100, 100), 5, (0, 0, 0))), true)
+    XCTAssertEqual(Effect.differsRGB(base, base), false)
+  }
+
+  func testMismatchedOrBrokenBuffersGiveNoAnswer() {
+    XCTAssertNil(Effect.differsRGB([], []))
+    XCTAssertNil(Effect.differsRGB([1, 2, 3], [1, 2, 3, 4, 5, 6]))
+    XCTAssertNil(Effect.differsRGB([1, 2, 3, 4], [1, 2, 3, 4]), "not whole pixels")
+    XCTAssertEqual(Effect.rgbRegionBytes, 48 * 48 * 3)
+    // The grayscale comparison stands as it was.
+    XCTAssertEqual(Effect.differs([10, 10, 10, 10], [10, 10, 10, 40]), true)
+    XCTAssertEqual(Effect.differs([10, 10, 10, 10], [10, 10, 10, 30]), false)
+  }
+}
+
+final class PointClickEffectTests: XCTestCase {
+  var mac: FakeMac!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+  let still = [UInt8](repeating: 50, count: 400)
+  let at = Target.point(CGPoint(x: 10, y: 10))
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
+    let leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(60)))
+  }
+  func act(_ target: Target, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: .click, window: 7); a.lease = "L"; a.target = target; edit(&a)
+    return try runner.act(a)
+  }
+  func onUp(_ f: @escaping () -> Void) { mac.onPost = { e in if case .mouse(.up, _, _, _, _, _) = e { f() } } }
+
+  func testARightClickWhoseContextMenuOpensChangedSomething() throws {
+    // The window's own pixels are the same: the context menu is a window of its own above the app layer.
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.chrome.insert(4242) }
+    let r = try act(at) { $0.button = .right }
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["chrome_opened"] as? [Int], [4242])
+    // The next click, anywhere, closes it.
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.chrome.remove(4242) }
+    let closed = try act(at)
+    XCTAssertEqual(closed["effect"] as? String, "changed")
+    XCTAssertEqual(closed["chrome_closed"] as? [Int], [4242])
+  }
+
+  func testAContextMenuThatAnimatesInIsWaitedForOnlyAfterARightClick() throws {
+    mac.probes = [still, still]
+    onUp { [unowned self] in
+      // It shows on the third look after the settle: the read after it, then two polls.
+      let from = mac.chromeReads
+      mac.onPause = { if self.mac.chromeReads - from == 2 { self.mac.chrome.insert(4242) } }
+    }
+    XCTAssertEqual(try act(at) { $0.button = .right }["effect"] as? String, "changed")
+
+    // A right click that opens nothing looks four more times and no more, then keeps its verdict.
+    mac.chrome = []; mac.onPost = nil; mac.onPause = nil; mac.probes = [still, still]; mac.chromeReads = 0
+    let nothing = try act(at) { $0.button = .right }
+    XCTAssertEqual(nothing["effect"] as? String, "no_effect")
+    XCTAssertEqual(mac.chromeReads, 6, "before, after, and four polls")
+    XCTAssertNil(nothing["chrome_opened"])
+
+    // A left click never waits: one read before and one after.
+    mac.probes = [still, still]; mac.chromeReads = 0
+    XCTAssertEqual(try act(at)["effect"] as? String, "no_effect")
+    XCTAssertEqual(mac.chromeReads, 2)
+
+    // A click that already changed its pixels does not wait either.
+    var changed = still; for i in 0..<50 { changed[i] = 250 }
+    mac.probes = [still, changed]; mac.chromeReads = 0
+    XCTAssertEqual(try act(at) { $0.button = .right }["effect"] as? String, "changed")
+    XCTAssertEqual(mac.chromeReads, 2)
+  }
+
+  func testAMenuThatOpenedIsAChangeAndOneAlreadyOpenIsNot() throws {
+    mac.nodes["menu"] = NodeInfo(role: "AXMenu")
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.openMenuElement = "menu" }
+    XCTAssertEqual(try act(at) { $0.button = .right }["effect"] as? String, "changed")
+    // It was open before this click and still is: the click did not open it.
+    mac.probes = [still, still]; mac.onPost = nil
+    XCTAssertEqual(try act(at) { $0.button = .right }["effect"] as? String, "no_effect")
+  }
+
+  func testKeyboardFocusMovingToAnotherElementIsAChange() throws {
+    mac.focused = "cell-a1"
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.focused = "cell-d2" }
+    XCTAssertEqual(try act(at)["effect"] as? String, "changed")
+    // Focus that stays where it was says nothing.
+    mac.probes = [still, still]; mac.onPost = nil
+    XCTAssertEqual(try act(at)["effect"] as? String, "no_effect")
+  }
+
+  func testFocusAppearingCountsOnlyAgainstADefiniteNoEffect() throws {
+    mac.focused = nil
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.focused = "field" }
+    XCTAssertEqual(try act(at)["effect"] as? String, "changed", "the pixels said nothing happened; focus says otherwise")
+    // With no capture to compare, a read that failed before and worked after proves nothing.
+    mac.focused = nil; mac.probes = []
+    XCTAssertEqual(try act(at)["effect"] as? String, "unknown")
+    // Two different elements are a change whatever the pixels said.
+    mac.focused = "a"; onUp { [unowned self] in mac.focused = "b" }
+    XCTAssertEqual(try act(at)["effect"] as? String, "changed")
+  }
+
+  func testAClickByRefReadsNeitherChromeNorMenuNorFocus() throws {
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    mac.focused = "a"
+    mac.onPress = { [unowned self] _ in mac.chrome.insert(777); mac.focused = "b"; mac.openMenuElement = "menu" }
+    let r = try act(.ref(runner.refs.ref(for: "ok", window: 7)))
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "unknown", "an accessibility press reports its own success")
+    XCTAssertNil(r["chrome_opened"]); XCTAssertEqual(mac.chromeReads, 0)
+    XCTAssertFalse(mac.log.contains("open-menu?"))
+  }
+
+  func testAColourRegionIsComparedAsColourAndAGrayOneAsGray() throws {
+    // Twelve pixels move 20 levels in one channel: under the grayscale delta of 24, over the colour one of 16.
+    let before = [UInt8](repeating: 100, count: Effect.rgbRegionBytes)
+    var after = before; for p in 0..<12 { after[p * 3 + 2] = 120 }
+    mac.probes = [before, after]
+    XCTAssertEqual(try act(at)["effect"] as? String, "changed", "a thin outline's hue shows in the RGB region")
+    // The same bytes one short of an RGB region are grayscale to the runner, as a test fake's buffers are.
+    mac.probes = [Array(before.dropLast()), Array(after.dropLast())]
+    XCTAssertEqual(try act(at)["effect"] as? String, "no_effect")
+  }
+}
+
+final class SheetRefTests: XCTestCase {
+  var mac: FakeMac!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+
+  override func setUp() {
+    mac = FakeMac()
+    // Window 7 with a sheet attached; the sheet has a window number of its own, 55.
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.windows[55] = WindowInfo(id: 55, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 200, y: 120, width: 400, height: 200))
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 800, y: 100, width: 300, height: 300))
+    mac.nodes["done"] = NodeInfo(role: "AXButton", label: "Done", actions: ["AXPress"], frame: CGRect(x: 300, y: 250, width: 60, height: 30))
+    mac.elementWindowSets["done"] = [55, 7]
+    let leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    for (id, w) in [("A", UInt32(7)), ("B", 55), ("C", 8)] {
+      try! leases.set(Lease(id: id, agent: Agent(name: "clara", colour: "#0a0"), window: w, expires: t0.addingTimeInterval(60)))
+    }
+  }
+  func press(_ e: String, window: UInt32, lease: String) throws -> JSON {
+    runner.refs.observe(window, size: mac.windows[window]!.frame.size)
+    var a = ActRequest(op: .click, window: window); a.lease = lease
+    a.target = .ref(runner.refs.ref(for: e, window: window))
+    return try runner.act(a)
+  }
+  func code(_ f: () throws -> Any) -> ErrorCode? { do { _ = try f(); return nil } catch { return (error as? ScreenError)?.code } }
+
+  func testASheetsRefIsLiveOnTheSheetsOwnWindowAndOnItsParent() throws {
+    XCTAssertEqual(try press("done", window: 55, lease: "B")["method_used"] as? String, "ax", "read on the sheet's own window")
+    XCTAssertEqual(try press("done", window: 7, lease: "A")["method_used"] as? String, "ax", "read on the window it is attached to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform done AXPress" }.count, 2)
+  }
+
+  func testAnElementOfAnUnrelatedWindowIsStillStale() throws {
+    XCTAssertEqual(code { try self.press("done", window: 8, lease: "C") }, .staleRef)
+    XCTAssertFalse(mac.log.contains("perform done AXPress"))
+    // An element that cannot say which window it is in is not refused.
+    mac.elementWindowSets["done"] = []
+    XCTAssertNoThrow(try press("done", window: 8, lease: "C"))
+  }
+
+  /// A platform that only knows one window per element still answers with it.
+  func testTheDefaultIsTheElementsOneWindow() {
+    final class One: PlatformStub { override func elementWindowID(_ e: String) -> UInt32? { e == "known" ? 7 : nil } }
+    XCTAssertEqual(One().elementWindowIDs("known"), [7])
+    XCTAssertEqual(One().elementWindowIDs("unknown"), [])
+    XCTAssertNil(One().focusedElement(pid: 1), "focus is unknown unless the platform reads it")
+  }
+}
+
+/// The least a Platform must have, for checking the protocol's own defaults.
+class PlatformStub: Platform {
+  typealias Element = String
+  func window(_ id: UInt32) -> WindowInfo? { nil }
+  func topWindow(at global: CGPoint) -> WindowInfo? { nil }
+  func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { [] }
+  func isLocked() -> Bool { false }
+  func isHidden(bundle: String) -> Bool { false }
+  func info(_ e: String) -> NodeInfo? { nil }
+  func perform(_ e: String, action: String, timeout: TimeInterval) -> AXOutcome { .ok }
+  func setValue(_ e: String, _ s: String) -> AXOutcome { .ok }
+  func insertText(_ e: String, _ s: String) -> AXOutcome { .ok }
+  func setAttribute(_ e: String, _ name: String, _ v: AXAttrValue) -> AXOutcome { .ok }
+  func setFocused(_ e: String) -> Bool { true }
+  func setSelected(_ e: String) -> Bool { true }
+  func value(_ e: String) -> String? { nil }
+  func state(_ e: String) -> AXState? { nil }
+  func parent(_ e: String) -> String? { nil }
+  func children(_ e: String) -> [String] { [] }
+  func selectChild(_ child: String, in parent: String) -> AXOutcome { .ok }
+  func openMenu(window: WindowInfo) -> String? { nil }
+  func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { [] }
+  func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {}
+  func focusedPid() -> Int32? { nil }
+  func focusedWindow(pid: Int32) -> UInt32? { nil }
+  func activate(pid: Int32) -> Bool { false }
+  func raise(window: WindowInfo) -> Bool { false }
+  func pointer() -> CGPoint { .zero }
+  func warp(_ p: CGPoint) {}
+  func effectProbe(window: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? { nil }
+  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) {}
+  func pause(_ seconds: Double) {}
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? { nil }
+  func pasteText(_ text: String, pid: Int32) -> String? { nil }
+  func elementWindowID(_ e: String) -> UInt32? { nil }
+}
+
+final class ExactNameTests: XCTestCase {
+  let box = CGRect(x: 0, y: 0, width: 400, height: 300)
+  func src() -> FakeAX {
+    FakeAX(nodes: [
+      "win": (NodeInfo(role: "AXWindow", frame: box), ["save", "saveBox", "cancel", "dup", "dupTab"]),
+      "save": (NodeInfo(role: "AXButton", label: "Save", actions: ["AXPress"], frame: box), []),
+      "saveBox": (NodeInfo(role: "AXCheckBox", label: "Don’t Save", actions: ["AXPress"], frame: box), []),
+      "cancel": (NodeInfo(role: "AXButton", label: "Cancel", actions: ["AXPress"], frame: box), []),
+      "dup": (NodeInfo(role: "AXButton", label: "Share", actions: ["AXPress"], frame: box), []),
+      "dupTab": (NodeInfo(role: "AXRadioButton", label: "Share", actions: ["AXPress"], frame: box), []),
+    ])
+  }
+  func search(_ name: String, role: String? = nil) -> AXTree.Result {
+    AXTree.render(root: "win", source: src(), clip: box, maxBytes: 8192, maxDepth: 40, options: AXTree.Options(role: role, exactName: name)) { $0 }
+  }
+
+  func testANameAloneFindsItsElementInAnyRole() {
+    XCTAssertEqual(search("Save").uniqueRef, "save", "the whole label, so \"Don’t Save\" is not it")
+    XCTAssertEqual(search("Cancel", role: "").uniqueRef, "cancel", "an empty role is no role")
+    XCTAssertEqual(search("Don't Save").uniqueRef, "saveBox", "punctuation is folded, and a checkbox is found without naming its role")
+    XCTAssertEqual(search("save").refs, 0, "case still counts")
+  }
+
+  func testTheSameNameInTwoRolesIsAmbiguousUntilARoleNarrowsIt() {
+    let both = search("Share")
+    XCTAssertEqual(both.refs, 2); XCTAssertNil(both.uniqueRef)
+    XCTAssertEqual(search("Share", role: "button").uniqueRef, "dup")
+    XCTAssertEqual(search("Share", role: "AXRadioButton").uniqueRef, "dupTab")
+    XCTAssertEqual(search("Share", role: "checkbox").refs, 0, "a role that is given still filters")
+  }
+
+  func testMatchesNeedsANameAndHonoursARoleOnlyWhenGiven() {
+    let save = NodeInfo(role: "AXButton", label: "Save")
+    XCTAssertTrue(AXTree.Options(exactName: "Save").matches(save))
+    XCTAssertTrue(AXTree.Options(role: "button", exactName: "Save").matches(save))
+    XCTAssertFalse(AXTree.Options(role: "checkbox", exactName: "Save").matches(save))
+    XCTAssertFalse(AXTree.Options(exactName: "").matches(save))
+    XCTAssertFalse(AXTree.Options(exactName: "Sav").matches(save))
+  }
+}
+
+final class CompactSkeletonTests: XCTestCase {
+  let box = CGRect(x: 0, y: 0, width: 320, height: 400)
+  /// A panel like Control Center: controls straight under the root, no containers.
+  func panel(_ n: Int) -> FakeAX {
+    var nodes: [String: (NodeInfo, [String])] = ["win": (NodeInfo(role: "AXWindow", label: "Control Center", frame: box), (0..<n).map { "c\($0)" })]
+    for i in 0..<n {
+      nodes["c\(i)"] = (NodeInfo(role: "AXCheckBox", label: i == 0 ? "Wi-Fi" : "Control \(i)", actions: ["AXPress"],
+                                 frame: CGRect(x: 10, y: CGFloat(i % 20) * 18, width: 100, height: 16)), [])
+    }
+    return FakeAX(nodes: nodes)
+  }
+  func render(_ src: FakeAX, skeleton: Bool = true, max: Int = 16_384) -> AXTree.Result {
+    AXTree.render(root: "win", source: src, clip: box, maxBytes: max, maxDepth: 40, options: AXTree.Options(skeleton: skeleton)) { $0 }
+  }
+
+  func testASkeletonOfACompactPanelListsItsControls() {
+    let res = render(panel(6))
+    XCTAssertEqual(res.refs, 6, "each control, with a ref to act on")
+    XCTAssertTrue(res.text.contains("\"Wi-Fi\""), res.text)
+    XCTAssertEqual(res.text, render(panel(6), skeleton: false).text, "exactly the ordinary read")
+    XCTAssertFalse(res.text.contains("win "), "the root's count line is not given a ref first")
+    // The byte limit holds for the fallback as for any read.
+    let tight = render(panel(60), max: 600)
+    XCTAssertLessThanOrEqual(tight.text.utf8.count, 600 + 120); XCTAssertTrue(tight.truncated)
+  }
+
+  func testEightyElementsIsCompactAndEightyOneIsNot() {
+    XCTAssertEqual(render(panel(AXTree.compactSkeleton)).refs, 80)
+    let big = render(panel(AXTree.compactSkeleton + 1))
+    XCTAssertEqual(big.refs, 1, "only the root line, with its count")
+    XCTAssertTrue(big.text.contains("81"), big.text)
+  }
+
+  func testAWindowWithContainersOrNothingInItKeepsItsSkeleton() {
+    var src = panel(3)
+    src.nodes["win"]!.1.append("bar")
+    src.nodes["bar"] = (NodeInfo(role: "AXToolbar", frame: CGRect(x: 0, y: 0, width: 320, height: 40)), ["b"])
+    src.nodes["b"] = (NodeInfo(role: "AXButton", label: "Back", actions: ["AXPress"], frame: CGRect(x: 4, y: 4, width: 30, height: 30)), [])
+    let res = render(src)
+    XCTAssertEqual(res.refs, 2, "the root and its toolbar")
+    XCTAssertFalse(res.text.contains("\"Wi-Fi\""))
+    // Nothing to list: the root line stays, so the reply still says the window is empty.
+    XCTAssertEqual(render(panel(0)).refs, 1)
+  }
+}
+
+final class CaptureOutPathTests: XCTestCase {
+  let home = "/Users/marcus", temp = "/var/folders/ab/xyz/T/"
+  /// Symlinks as macOS has them: /tmp and /var are links into /private.
+  func real(_ p: String) -> String {
+    for (link, to) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] where p == link || p.hasPrefix(link + "/") {
+      return to + p.dropFirst(link.count)
+    }
+    return p
+  }
+  func out(_ p: String, real: ((String) -> String)? = nil) -> String? {
+    Shot.outPath(p, home: home, temp: temp, real: real ?? self.real)
+  }
+
+  func testHomeAndTheTemporaryFoldersAreAllowed() {
+    XCTAssertEqual(out("/Users/marcus/shots/a.jpg"), "/Users/marcus/shots/a.jpg")
+    XCTAssertEqual(out("/Users/marcus/a.JPEG"), "/Users/marcus/a.JPEG")
+    XCTAssertEqual(out("/tmp/a.jpg"), "/tmp/a.jpg")
+    XCTAssertEqual(out("/tmp/run-1/a.jpg"), "/tmp/run-1/a.jpg")
+    XCTAssertEqual(out("/var/folders/ab/xyz/T/clara/a.jpg"), "/var/folders/ab/xyz/T/clara/a.jpg")
+    // /private/tmp names the same folder; standardizingPath may spell it /tmp.
+    XCTAssertTrue(["/tmp/a.jpg", "/private/tmp/a.jpg"].contains(out("/private/tmp/a.jpg") ?? ""))
+  }
+
+  func testThePathIsMadeStandardBeforeItIsJudged() {
+    XCTAssertEqual(out("/Users/marcus/shots/../a.jpg"), "/Users/marcus/a.jpg", "written where the path really names")
+    XCTAssertEqual(out("/tmp//x/./a.jpg"), "/tmp/x/a.jpg")
+    XCTAssertNil(out("/Users/marcus/../other/a.jpg"), "dots cannot climb out of the home folder")
+    XCTAssertNil(out("/tmp/../etc/a.jpg"))
+    XCTAssertNil(out("/Users/marcus/../../Volumes/Disk/a.jpg"))
+  }
+
+  func testAnythingElseIsRefused() {
+    XCTAssertNil(out("shots/a.jpg"), "not absolute")
+    XCTAssertNil(out("/Users/marcus/a.png"), "not a JPEG")
+    XCTAssertNil(out("/etc/a.jpg")); XCTAssertNil(out("/Users/marcus2/a.jpg"), "a folder that only starts like home")
+    XCTAssertNil(out("/Volumes/Swift/a.jpg")); XCTAssertNil(out("/var/tmp/a.jpg"))
+    XCTAssertNil(out("/tmpx/a.jpg"))
+  }
+
+  func testAFolderThatLeadsElsewhereThroughASymlinkIsRefused() {
+    // ~/ext and /tmp/ext are links to an external volume; ~/sys one to /etc.
+    func linked(_ p: String) -> String {
+      for (link, to) in [("/Users/marcus/ext", "/Volumes/Disk/shots"), ("/tmp/ext", "/Volumes/Disk/tmp"), ("/Users/marcus/sys", "/etc")]
+      where p == link || p.hasPrefix(link + "/") { return to + p.dropFirst(link.count) }
+      return real(p)
+    }
+    XCTAssertNil(out("/Users/marcus/ext/a.jpg", real: linked), "never an external volume")
+    XCTAssertNil(out("/tmp/ext/a.jpg", real: linked))
+    XCTAssertNil(out("/Users/marcus/sys/a.jpg", real: linked))
+    XCTAssertEqual(out("/Users/marcus/ok/a.jpg", real: linked), "/Users/marcus/ok/a.jpg")
+  }
+
+  func testRealPathFollowsLinksThroughTheDeepestFolderThatExists() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("clara-screen-out-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir.appendingPathComponent("target"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createSymbolicLink(atPath: dir.path + "/link", withDestinationPath: dir.path + "/target")
+    let base = Shot.realPath(dir.path)
+    XCTAssertTrue(base.hasPrefix("/private/var/folders/") || base.hasPrefix("/private/tmp/"), base)
+    XCTAssertEqual(Shot.realPath(dir.path + "/link"), base + "/target")
+    XCTAssertEqual(Shot.realPath(dir.path + "/link/not/made/yet"), base + "/target/not/made/yet")
+    // The real temporary folder passes with the real resolver.
+    let p = dir.path + "/link/a.jpg"
+    XCTAssertEqual(Shot.outPath(p, home: NSHomeDirectory(), temp: NSTemporaryDirectory()), (p as NSString).standardizingPath)
+  }
+}

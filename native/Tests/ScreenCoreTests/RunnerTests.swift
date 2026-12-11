@@ -28,7 +28,8 @@ final class FakeMac: Platform {
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { behind ? behindIt : inFront }
   func isLocked() -> Bool { locked }
   var chrome: Set<UInt32> = []               // on-screen windows above the app layer
-  func chromeWindows() -> Set<UInt32> { chrome }
+  var chromeReads = 0
+  func chromeWindows() -> Set<UInt32> { chromeReads += 1; return chrome }
   func isHidden(bundle: String) -> Bool { hidden.contains(bundle) }
   func info(_ e: String) -> NodeInfo? { nodes[e] }
   var liveReadOverride: [String: ElementRead] = [:]
@@ -159,6 +160,12 @@ final class FakeMac: Platform {
   /// The window each element says it is in; absent means it cannot say.
   var elementWindows: [String: UInt32] = [:]
   func elementWindowID(_ e: String) -> UInt32? { elementWindows[e] }
+  /// A sheet's element answers to two windows: its own and the one it is attached to.
+  var elementWindowSets: [String: Set<UInt32>] = [:]
+  func elementWindowIDs(_ e: String) -> Set<UInt32> { elementWindowSets[e] ?? elementWindows[e].map { [$0] } ?? [] }
+  /// The app's focused element; nil when it cannot be read.
+  var focused: String?
+  func focusedElement(pid: Int32) -> String? { focused }
   /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
   var blockerList: [Blocker] = []
   func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); return blockerList }
@@ -537,7 +544,8 @@ final class RunnerTests: XCTestCase {
     let r = try act(.click, .point(CGPoint(x: 10, y: 10))) { $0.method = .foreground }
     XCTAssertEqual(r["method_used"] as? String, "foreground")
     XCTAssertEqual(Array(mac.log.drop { !$0.hasPrefix("activate") }.prefix(2)), ["activate 200", "raise 7"])
-    XCTAssertTrue(mac.log.contains("fg-event")); XCTAssertEqual(mac.log.last, "warp")
+    // The pointer goes back once the events are sent; only the effect check's reads follow.
+    XCTAssertEqual(mac.log.drop { $0 != "fg-event" }.first { $0 != "fg-event" }, "warp")
     XCTAssertEqual(mac.pointerAt, CGPoint(x: 1, y: 1))
   }
 
@@ -737,10 +745,10 @@ final class RunnerTests: XCTestCase {
     let r = try menuBarClick()
     XCTAssertNotEqual(r["effect"] as? String, "changed")
     XCTAssertNil(r["chrome_opened"]); XCTAssertNil(r["chrome_closed"])
-    // An app window's click never reads system chrome: a panel opening by chance says nothing about it.
-    mac.probes = [[1, 2, 3], [1, 2, 3]]
-    mac.onPost = { [unowned self] _ in mac.chrome.insert(777) }
-    let app = try act(.click, .point(CGPoint(x: 60, y: 60)))
+    // A click by ref in an app window never reads system chrome: a panel opening by chance says nothing about it.
+    // (A click by point does: Round2Tests, a context menu is a window above the app layer.)
+    mac.onPress = { [unowned self] _ in mac.chrome.insert(777) }
+    let app = try act(.click, ref("ok"))
     XCTAssertNil(app["chrome_opened"])
     XCTAssertNotEqual(app["effect"] as? String, "changed")
   }

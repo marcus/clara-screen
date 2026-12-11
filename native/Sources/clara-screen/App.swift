@@ -81,6 +81,7 @@ final class Helper {
       if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
       let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome()) { [leases] w in leases.lease(forWindow: w)?.agent.id }
       return ["windows": list]
+    case "window_info": return try windowInfo(r)
     case "capture": return try capture(r)
     case "stream_start": return try streams.start(r, leases: leases)
     case "stream_frame": return try streams.frame(r, leases: leases)
@@ -110,7 +111,20 @@ final class Helper {
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
             "displays": Displays.current().displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
-                             "ax_window_id": AX.available, "event_tap": onMain { self.tap.running }]]
+                             "ax_window_id": AX.available, "event_tap": onMain { self.tap.running }, "window_info": true]]
+  }
+
+  /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
+  /// lease, an act) needs no walk of every app. `front` comes from on-screen windows alone.
+  func windowInfo(_ r: Request) throws -> JSON {
+    if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
+    let wid = try r.require(r.windowID("window"), "window")
+    guard let w = Windows.info(wid, systemChrome: try r.systemChrome()) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
+    if hiddenApps.contains(w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
+    // Only an on-screen app window can be the one in front.
+    let front = w.onscreen && !w.systemChrome && Windows.isFront(wid)
+    return ["window": w.listing(display: Displays.current().display(for: w.frame)?.id, front: front,
+                                heldBy: leases.lease(forWindow: wid)?.agent.id)]
   }
 
   func capture(_ r: Request) throws -> JSON {
@@ -130,14 +144,10 @@ final class Helper {
     let quality = min(1, max(0.3, r.double("quality") ?? 0.75))
     let t0 = Date()
     let shot = try Capture.shot(target, edge: edge, rect: rect, displays: Displays.current(), systemChrome: try r.systemChrome())
-    let out = r.string("out") ?? Capture.shotsDir + "/\(UUID().uuidString).jpg"
-    // Only JPEGs under the home folder: never overwrite arbitrary files, and never write to an external volume,
-    // which can raise a removable-volume prompt on Marcus's screen.
-    let std = (out as NSString).standardizingPath
-    let realDir = URL(fileURLWithPath: std).deletingLastPathComponent().resolvingSymlinksInPath().path
-    guard out.hasPrefix("/"), std == out, std.hasPrefix(NSHomeDirectory() + "/"), realDir.hasPrefix(NSHomeDirectory()),
-          !realDir.hasPrefix("/Volumes/"), [".jpg", ".jpeg"].contains(where: { std.lowercased().hasSuffix($0) }) else {
-      throw ScreenError(.badRequest, "out must be an absolute .jpg path under \(NSHomeDirectory())")
+    // Only JPEGs under the home folder or a temporary one, at the path `out` names once made standard (Shot.outPath).
+    guard let out = ScreenCore.Shot.outPath(r.string("out") ?? Capture.shotsDir + "/\(UUID().uuidString).jpg",
+                                            home: NSHomeDirectory(), temp: NSTemporaryDirectory()) else {
+      throw ScreenError(.badRequest, "out must be an absolute .jpg path under \(NSHomeDirectory()), /tmp or the temporary folder, and not on an external volume")
     }
     var image = shot.image
     var ax: AXTree.Result?
@@ -186,7 +196,10 @@ final class Helper {
     guard let w = Windows.info(wid, systemChrome: try r.systemChrome()) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
     if hiddenApps.contains(w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     if w.minimized { throw ScreenError(.minimized, "window \(wid) is minimized") }
-    let menubar = r.bool("menubar") ?? false
+    // The menu bar's own window has no app menus behind it: asked for a menu bar, it gives its status items, as a
+    // plain read of it does.
+    let wantsMenubar = r.bool("menubar") ?? false
+    let menubar = wantsMenubar && !StatusBar.isMenuBar(w, displays: Windows.displayFrames())
     let maxBytes = axBytes(r)
     let inline = r.bool("inline") == true
     let maxDepth = min(80, max(1, r.int("max_depth") ?? 40))
@@ -194,8 +207,8 @@ final class Helper {
     let ref = nonEmpty("ref"), query = nonEmpty("query"), role = nonEmpty("role")
     let exactName = nonEmpty("exact_name")
     let skeleton = r.bool("skeleton") ?? false
-    if r.raw["exact_name"] != nil, exactName == nil || role == nil || ref != nil || query != nil || menubar {
-      throw ScreenError(.badRequest, "exact_name needs a name and role for a whole-window read")
+    if r.raw["exact_name"] != nil, exactName == nil || ref != nil || query != nil || wantsMenubar {
+      throw ScreenError(.badRequest, "exact_name needs a name, with or without role, for a whole-window read: not with ref, query or menubar")
     }
     let gen = refs.observe(wid, size: w.frame.size).generation
     // Filtered and scoped reads are cached apart from full ones. The window number leads, for invalidate.

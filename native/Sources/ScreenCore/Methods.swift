@@ -170,9 +170,13 @@ public enum Methods {
   }
 }
 
-/// Before-and-after comparison of small grayscale captures, for point clicks a view may have swallowed.
+/// Before-and-after comparison of small captures, for point clicks a view may have swallowed.
 public enum Effect: String {
   case changed, noEffect = "no_effect", unknown
+
+  /// The side, in pixels, of the colour capture around a clicked point, and its length as RGB bytes.
+  public static let rgbRegionSide = 48
+  public static let rgbRegionBytes = rgbRegionSide * rgbRegionSide * 3
 
   /// Changed when more than `fraction` of pixels moved by more than `delta` levels. Sizes must match.
   public static func differs(_ a: [UInt8], _ b: [UInt8], delta: Int = 24, fraction: Double = 0.002) -> Bool? {
@@ -180,5 +184,16 @@ public enum Effect: String {
     var n = 0
     for i in a.indices where abs(Int(a[i]) - Int(b[i])) > delta { n += 1 }
     return Double(n) / Double(a.count) > fraction
+  }
+
+  /// The same for RGB bytes, three to a pixel: a pixel moved when any channel did by more than `delta`. A thin
+  /// coloured outline (a selected cell's 1 pt border) changes hue far more than brightness, which grayscale averages
+  /// away. Sizes must match and hold whole pixels.
+  public static func differsRGB(_ a: [UInt8], _ b: [UInt8], delta: Int = 16, fraction: Double = 0.002) -> Bool? {
+    guard !a.isEmpty, a.count == b.count, a.count % 3 == 0 else { return nil }
+    var n = 0
+    for i in stride(from: 0, to: a.count, by: 3)
+    where max(abs(Int(a[i]) - Int(b[i])), abs(Int(a[i + 1]) - Int(b[i + 1])), abs(Int(a[i + 2]) - Int(b[i + 2]))) > delta { n += 1 }
+    return Double(n) / Double(a.count / 3) > fraction
   }
 }

@@ -141,6 +141,7 @@ public enum AXTree {
     public var query: String?
     /// A role with or without its AX prefix ("button", "AXButton"); a subrole matches too.
     public var role: String?
+    /// An element's whole label (punctuation folded), in any role unless `role` is set too.
     public var exactName: String?
     /// List the root itself (a ref-scoped read).
     public var includeRoot = false
@@ -152,7 +153,8 @@ public enum AXTree {
     /// The window's frame in global points. With it, actionable elements and containers end their line with their
     /// window-local bounds, `@x,y w×h`.
     public var windowFrame: CGRect?
-    /// List only the major containers, each with how many elements and actionable elements lie under it.
+    /// List only the major containers, each with how many elements and actionable elements lie under it. A compact
+    /// panel with no containers (at most `compactSkeleton` elements) is listed as an ordinary read instead.
     public var skeleton = false
     /// Flat query and role results end with their nearest labelled container, `in Toolbar` or `in Dialog "Save"`.
     public var breadcrumbs = false
@@ -180,9 +182,11 @@ public enum AXTree {
     func expired() -> Bool { deadline.map { now() >= $0 } ?? false }
     func matches(_ info: NodeInfo) -> Bool {
       if let exactName {
-        guard let role, !role.isEmpty, !exactName.isEmpty else { return false }
-        return AXTree.normalRole(info.role) == AXTree.normalRole(role)
-          && (AXTree.displayLabel(info) == exactName || AXTree.foldPunctuation(AXTree.displayLabel(info)) == AXTree.foldPunctuation(exactName))
+        // The name must be the element's whole label; a role, when given, narrows it, and without one any role matches.
+        guard !exactName.isEmpty else { return false }
+        if let role, !role.isEmpty, AXTree.normalRole(info.role) != AXTree.normalRole(role) { return false }
+        let label = AXTree.displayLabel(info)
+        return label == exactName || AXTree.foldPunctuation(label) == AXTree.foldPunctuation(exactName)
       }
       return AXTree.matches(info, query: query, role: role)
     }
@@ -326,6 +330,8 @@ public enum AXTree {
   public static let surfaceRoles: Set<String> = ["AXSheet", "AXDialog", "AXPopover", "AXMenu"]
   public static func isSurface(_ i: NodeInfo) -> Bool { surfaceRoles.contains(i.role) || dialogSubroles.contains(i.subrole) }
 
+  /// The most elements a window with no containers may hold for its skeleton to be listed as an ordinary read.
+  public static let compactSkeleton = 80
   /// The containers a skeleton lists.
   public static let skeletonRoles: Set<String> = [
     "AXWindow", "AXSheet", "AXDialog", "AXPopover", "AXToolbar", "AXSplitGroup", "AXScrollArea", "AXTable", "AXOutline",
@@ -420,9 +426,9 @@ public enum AXTree {
       }
       if !lines.isEmpty { head = "open surfaces:\n" + lines }
     }
-    if options.skeleton {
-      var res = renderSkeleton(root: root, source: source, clip: clip, maxBytes: max(0, maxBytes - head.utf8.count),
-                               options: options, ref: ref)
+    // A skeleton with nothing but its root line falls through to the ordinary read below.
+    if options.skeleton, var res = renderSkeleton(root: root, source: source, clip: clip, maxBytes: max(0, maxBytes - head.utf8.count),
+                                                  options: options, ref: ref) {
       res.text = head + res.text
       res.surfaces = surfaceList
       return res
@@ -627,8 +633,10 @@ public enum AXTree {
   /// The skeleton: the root and each major container under it, indented by nesting, with how many elements an
   /// ordinary read would list beneath it and how many of those can be acted on. Containers with nothing beneath them
   /// are left out. The whole tree is walked (within the node limit, raw depth and deadline) but only containers get refs.
+  /// Nil for a compact panel: no container under the root and at most `compactSkeleton` elements (Control Center),
+  /// where a count alone gives nothing to act on and the ordinary read fits. No ref is given out then.
   static func renderSkeleton<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, options: Options,
-                                          ref: (S.Element, NodeInfo) -> String) -> Result {
+                                          ref: (S.Element, NodeInfo) -> String) -> Result? {
     typealias Entry = SkeletonEntry<S.Element>
     var entries: [Entry] = []
     var visited = 1
@@ -697,6 +705,7 @@ public enum AXTree {
     entries[0].total = t; entries[0].actionable = a
     var out = "", refs = 0, marks: [(ref: String, frame: CGRect)] = [], left = 0, truncated = flags.stopped
     let listedEntries = entries.enumerated().filter { $0.offset == 0 || $0.element.total > 0 }.map(\.element)
+    if listedEntries.count == 1, !flags.stopped, (1...compactSkeleton).contains(t) { return nil }
     for en in listedEntries {
       if left > 0 { left += 1; continue }
       let r = ref(en.element, en.info)

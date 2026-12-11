@@ -50,7 +50,7 @@ final class GeometryTests: XCTestCase {
     XCTAssertEqual(Glide.point(from: a, to: b, t: 1), b)
     let mid = Glide.point(from: a, to: b, t: 0.5)
     XCTAssertNotEqual(mid, CGPoint(x: 150, y: 200), "the path bends")
-    XCTAssertLessThanOrEqual(Glide.duration(from: a, to: b), 0.35)
+    XCTAssertLessThanOrEqual(Glide.duration(from: a, to: b), 0.12)
   }
 }
 

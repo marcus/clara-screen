@@ -105,27 +105,49 @@ final class MacPlatform: Platform {
     return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
   }
 
-  /// The element's window through any sheet, or nil inside a menu or popover, whose own windows are not the target's.
-  func elementWindowID(_ e: El) -> UInt32? {
+  /// Where an element sits: the sheet, dialog or window above it, inside a menu or popover (whose own windows are
+  /// not the target's), or under nothing that says.
+  private enum Surface { case element(AXUIElement), floating, unknown }
+  private func surface(of e: El) -> Surface {
     var cur: AXUIElement? = e.e
-    var surface: AXUIElement?
     for _ in 0..<32 {
       guard let el = cur else { break }
       let role = AX.attr(el, kAXRoleAttribute) as? String ?? ""
       let subrole = AX.attr(el, kAXSubroleAttribute) as? String ?? ""
-      if role == kAXMenuRole || role == kAXMenuItemRole || role == kAXMenuBarRole || role == "AXPopover" { return nil }
-      if role == kAXSheetRole || subrole == "AXSheet" || role == kAXWindowRole {
-        surface = el
-        break
-      }
+      if role == kAXMenuRole || role == kAXMenuItemRole || role == kAXMenuBarRole || role == "AXPopover" { return .floating }
+      if role == kAXSheetRole || subrole == "AXSheet" || subrole == "AXDialog" || role == kAXWindowRole { return .element(el) }
       if role == kAXApplicationRole { break }
       guard let p = AX.attr(el, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
       cur = (p as! AXUIElement)
     }
-    if let surface { return AX.owningWindowID(surface) }
-    if let win = AX.element(AX.attr(e.e, kAXWindowAttribute)) { return AX.owningWindowID(win) }
-    return AX.owningWindowID(e.e)
+    return .unknown
   }
+
+  /// The element's window through any sheet, or nil inside a menu or popover, whose own windows are not the target's.
+  func elementWindowID(_ e: El) -> UInt32? {
+    switch surface(of: e) {
+    case .floating: return nil
+    case .element(let s): return AX.owningWindowID(s)
+    case .unknown:
+      if let win = AX.element(AX.attr(e.e, kAXWindowAttribute)) { return AX.owningWindowID(win) }
+      return AX.owningWindowID(e.e)
+    }
+  }
+
+  /// Both numbers a sheet's element answers to: the sheet's own window (it has one, and a read of it gives refs
+  /// against that number) and the window it is attached to. An ordinary window's element has the one.
+  func elementWindowIDs(_ e: El) -> Set<UInt32> {
+    let found: [UInt32?]
+    switch surface(of: e) {
+    case .floating: found = []
+    case .element(let s): found = [AX.windowID(s), AX.owningWindowID(s)]
+    case .unknown:
+      let win = AX.element(AX.attr(e.e, kAXWindowAttribute))
+      found = [win.flatMap(AX.windowID), win.flatMap(AX.owningWindowID), AX.windowID(e.e), win == nil ? AX.owningWindowID(e.e) : nil]
+    }
+    return Set(found.compactMap { $0 })
+  }
+  func focusedElement(pid: Int32) -> El? { AX.focusedElement(pid: pid).map(El.init) }
 
   func setFocused(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success }
   func setSelected(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success }

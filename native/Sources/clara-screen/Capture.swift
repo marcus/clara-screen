@@ -228,17 +228,41 @@ enum Capture {
     return ctx.makeImage()
   }
 
-  /// A small grayscale view of the window and of the area around a point, for the before-and-after click check.
+  /// A small grayscale view of the window, and a colour one of the area around a point, for the before-and-after
+  /// click check. The capture is 960 on its long side so a 1 pt outline (a selected cell's) is not averaged away
+  /// before the area is cut out, and the area keeps its colour (Effect.differsRGB) because such an outline changes
+  /// hue more than brightness.
   static func probe(window w: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? {
     guard let content = try? content(), let scw = content.windows.first(where: { $0.windowID == w.id }) else { return nil }
-    let out = ScreenCore.Shot.outputSize(points: w.frame.size, scale: 1, edge: 480)
+    let out = ScreenCore.Shot.outputSize(points: w.frame.size, scale: 1, edge: probeEdge)
     guard let img = try? image(SCContentFilter(desktopIndependentWindow: scw), width: out.width, height: out.height) else { return nil }
     let s = CGFloat(out.width) / w.frame.width
     let thumb = gray(img, crop: nil, size: (96, max(1, Int(96 * CGFloat(out.height) / CGFloat(out.width)))))
-    let r = CGRect(x: (local.x - 48) * s, y: (local.y - 48) * s, width: 96 * s, height: 96 * s)
+    let half = probeBox / 2
+    let r = CGRect(x: (local.x - half) * s, y: (local.y - half) * s, width: probeBox * s, height: probeBox * s)
       .intersection(CGRect(x: 0, y: 0, width: out.width, height: out.height))
-    let region = r.isNull ? [] : gray(img, crop: r, size: (32, 32))
+    let region = r.isNull ? [] : rgb(img, crop: r, side: Effect.rgbRegionSide)
     return (thumb, region)
+  }
+  static let probeEdge = 960
+  /// The side, in window points, of the area compared around a clicked point.
+  static let probeBox: CGFloat = 110
+
+  /// `crop` of the image as `side` x `side` RGB bytes, three to a pixel.
+  static func rgb(_ img: CGImage, crop: CGRect, side: Int) -> [UInt8] {
+    guard let src = img.cropping(to: crop.integral) else { return [] }
+    var rgbx = [UInt8](repeating: 0, count: side * side * 4)
+    let drawn: Bool = rgbx.withUnsafeMutableBytes { p in
+      guard let ctx = CGContext(data: p.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+      ctx.interpolationQuality = .medium
+      ctx.draw(src, in: CGRect(x: 0, y: 0, width: side, height: side))
+      return true
+    }
+    guard drawn else { return [] }
+    var out = [UInt8](); out.reserveCapacity(side * side * 3)
+    for i in stride(from: 0, to: rgbx.count, by: 4) { out.append(contentsOf: rgbx[i..<(i + 3)]) }
+    return out
   }
 
   static func gray(_ img: CGImage, crop: CGRect?, size: (Int, Int)) -> [UInt8] {

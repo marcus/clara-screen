@@ -20,6 +20,16 @@ public struct WindowInfo: Equatable {
     self.id = id; self.pid = pid; self.bundle = bundle; self.app = app; self.title = title; self.frame = frame
     self.onscreen = onscreen; self.minimized = minimized; self.systemChrome = systemChrome
   }
+
+  /// The window as `windows` lists it and `window_info` returns it, so the two never differ in shape. `display` is
+  /// the display holding most of it, `front` whether it is the window in front, `heldBy` the agent leasing it.
+  public func listing(display: UInt32?, front: Bool, heldBy: String?) -> JSON {
+    var j: JSON = ["window": Int(id), "pid": Int(pid), "bundle": bundle, "app": app, "title": title, "frame": rectJSON(frame),
+                   "display": Int(display ?? 0), "front": front, "minimized": minimized, "onscreen": onscreen]
+    if systemChrome { j["system_chrome"] = true }
+    if let heldBy { j["held_by"] = heldBy }
+    return j
+  }
 }
 
 /// Marcus's answer to an agent asking for the foreground while he is at the Mac.
@@ -110,7 +120,8 @@ public protocol Platform: AnyObject {
   func pointer() -> CGPoint
   func warp(_ p: CGPoint)
 
-  /// A small grayscale capture of the window, and one of the area around a window-local point, for the effect check.
+  /// A small grayscale capture of the window, and a colour one (Effect.rgbRegionBytes of RGB) of the area around a
+  /// window-local point, for the effect check. A grayscale region is compared as one.
   func effectProbe(window: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])?
   /// Shows the agent's cursor for an action. `global` nil is an action with no point (typing, keys): the cursor stays
   /// where it is rather than travelling to the window's middle.
@@ -133,6 +144,11 @@ public protocol Platform: AnyObject {
   /// The window an element says it is in (through any sheet to its owner); nil when it cannot say, or sits in a menu
   /// or popover with a window of its own.
   func elementWindowID(_ e: Element) -> UInt32?
+  /// Every window number the element answers to: a sheet's own and the window it is attached to, so a ref read on
+  /// either is live on both. Empty when it cannot say.
+  func elementWindowIDs(_ e: Element) -> Set<UInt32>
+  /// The app's focused element, for telling whether a click by point moved the keyboard focus; nil when unknown.
+  func focusedElement(pid: Int32) -> Element?
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
@@ -157,6 +173,8 @@ public extension Platform {
   func isInsideWebArea(_ e: Element) -> Bool { false }
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome { .unsupported("no selection write") }
   func elementWindowID(_ e: Element) -> UInt32? { nil }
+  func elementWindowIDs(_ e: Element) -> Set<UInt32> { elementWindowID(e).map { [$0] } ?? [] }
+  func focusedElement(pid: Int32) -> Element? { nil }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
@@ -322,6 +340,7 @@ public final class Runner<P: Platform> {
     }
     let probePoint = (a.op == .click || a.op == .press) ? globalPoint.map { WindowSpace.toLocal($0, frame: w.frame) } : nil
     let isPointTarget: Bool = { if case .point = a.target { return true }; return false }()
+    let pointClick = isPointTarget && (a.op == .click || a.op == .press)
     // Only clicks by point sent as events get the before-and-after check: an accessibility press reports its own
     // success, and a ref's click is aimed at a known element.
     var before: (thumb: [UInt8], region: [UInt8])?
@@ -366,7 +385,11 @@ public final class Runner<P: Platform> {
     }
 
     // A click on system chrome shows in other windows, not its own: the menu bar looks the same with Control Center open.
-    let chromeBefore: Set<UInt32>? = w.systemChrome ? platform.chromeWindows() : nil
+    // A click by point in an app window can too: a context menu is a window of its own above the app layer, and
+    // neither it nor a move of keyboard focus need change a pixel near the point.
+    let chromeBefore: Set<UInt32>? = w.systemChrome || pointClick ? platform.chromeWindows() : nil
+    let menuBefore: Bool? = pointClick ? platform.openMenu(window: w) != nil : nil
+    let focusedBefore: P.Element? = pointClick ? platform.focusedElement(pid: w.pid) : nil
 
     sent = true
     // Safari accepts AXValue and AXConfirm outside an editing session without navigating. Focus the field before
@@ -645,38 +668,51 @@ public final class Runner<P: Platform> {
     if let acted { reply["acted"] = ["role": AXTree.shortRole(acted.role), "label": AXTree.displayLabel(acted)] }
     if let after = platform.window(w.id), after.title != w.title { reply["window_title"] = after.title }
 
-    if let axEffect { reply["effect"] = axEffect.rawValue }
+    var effect: Effect
+    if let axEffect { effect = axEffect }
     else if let element, let stateBefore {
-      reply["effect"] = Effect.ax(before: stateBefore, after: platform.state(element), targeted: targeted, focus: plan == .axFocus).rawValue
+      effect = Effect.ax(before: stateBefore, after: platform.state(element), targeted: targeted, focus: plan == .axFocus)
     } else if before != nil, platform.window(w.id) == nil {
       // The click closed its window (a popover's item, an alert's button): nothing is left to compare, and that is a change.
-      reply["effect"] = Effect.changed.rawValue
+      effect = .changed
     } else if let before, let lp = probePoint, let after = platform.effectProbe(window: w, around: lp) {
-      let t = Effect.differs(before.thumb, after.thumb), r = Effect.differs(before.region, after.region, fraction: 0.01)
-      if t == nil && r == nil { reply["effect"] = Effect.unknown.rawValue }
-      else { reply["effect"] = (t == true || r == true) ? Effect.changed.rawValue : Effect.noEffect.rawValue }
-    } else { reply["effect"] = Effect.unknown.rawValue }
+      let t = Effect.differs(before.thumb, after.thumb)
+      // The region is colour, so a thin selection outline shows; a grayscale one is compared as before.
+      let r = before.region.count == Effect.rgbRegionBytes
+        ? Effect.differsRGB(before.region, after.region) : Effect.differs(before.region, after.region, fraction: 0.01)
+      if t == nil && r == nil { effect = .unknown }
+      else { effect = (t == true || r == true) ? .changed : .noEffect }
+    } else { effect = .unknown }
     if let chromeBefore {
       var after = platform.chromeWindows()
       // A panel animates in or out (Control Center: about 0.2 s to open, 0.35 s to close): a few more looks before
-      // the action is called ineffective.
-      if after == chromeBefore, reply["effect"] as? String != Effect.changed.rawValue {
-        for _ in 0..<8 { platform.pause(0.05); after = platform.chromeWindows(); if after != chromeBefore { break } }
+      // the action is called ineffective. A context menu is quicker, and only a right click waits for one.
+      if after == chromeBefore, effect != .changed {
+        let (looks, gap) = w.systemChrome ? (8, 0.05) : (pointClick && a.button == .right ? (4, 0.03) : (0, 0))
+        for _ in 0..<looks { platform.pause(gap); after = platform.chromeWindows(); if after != chromeBefore { break } }
       }
       if let c = StatusBar.changes(before: chromeBefore, after: after) {
-        reply["effect"] = Effect.changed.rawValue
+        effect = .changed
         if !c.opened.isEmpty { reply["chrome_opened"] = c.opened.map(Int.init) }
         if !c.closed.isEmpty { reply["chrome_closed"] = c.closed.map(Int.init) }
       }
     }
+    // What pixels near the point miss: a menu that opened, or keyboard focus that moved to another element. Focus
+    // that appeared or went (one read nil) counts only against a definite no_effect, since a failed read looks the same.
+    if effect != .changed, menuBefore == false, platform.openMenu(window: w) != nil { effect = .changed }
+    if effect != .changed, pointClick {
+      let focusedAfter = platform.focusedElement(pid: w.pid)
+      if let focusedBefore, let focusedAfter { if focusedBefore != focusedAfter { effect = .changed } }
+      else if effect == .noEffect, (focusedBefore == nil) != (focusedAfter == nil) { effect = .changed }
+    }
+    reply["effect"] = effect.rawValue
     if !blockersBefore.isEmpty {
       // Where the input went: keys to the keyboard's owner; a pointer event to whatever is under its point. An
       // accessibility press reaches its element through any window in front, so only a modal one can block it.
       let input: Blocker.Input = (a.op == .keys || a.op == .type)
         ? .keyboard(keyWindow: platform.focusedWindow(pid: w.pid), keyboardPid: platform.keyboardFocusPid())
         : .pointer(methodUsed == "event" || methodUsed == "foreground" ? globalPoint : nil)
-      if let b = Blocker.pick(before: blockersBefore, after: platform.blockers(w), target: w,
-                              effect: (reply["effect"] as? String).flatMap(Effect.init), input: input) {
+      if let b = Blocker.pick(before: blockersBefore, after: platform.blockers(w), target: w, effect: effect, input: input) {
         reply["blocked_by"] = b.json
       }
     }
@@ -947,7 +983,9 @@ public final class Runner<P: Platform> {
     // A closed window's orphaned elements can still answer with their old role and label: an element that says it
     // is in another window is not this ref. Follows vercel-labs/agent-desktop (Apache-2.0), tree/resolve/retained_window.rs.
     // System chrome's elements sit in no accessibility window of their own, so the check has nothing to say there.
-    if !w.systemChrome, let wid = platform.elementWindowID(entry.element), wid != w.id {
+    // A sheet's element answers to the sheet's own window and to the window it is attached to: either is this ref's.
+    let wids = w.systemChrome ? [] : platform.elementWindowIDs(entry.element)
+    if !wids.isEmpty, !wids.contains(w.id) {
       refs.drop(r, window: w.id)
       throw ScreenError(.staleRef, "\(r) is no longer in window \(w.id); read it again")
     }
