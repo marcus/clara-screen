@@ -160,6 +160,9 @@ export interface ActResult {
 
 // Pixels for a pointer model
 
+/** A rect of a surface in frame pixels, top left origin. */
+export interface CaptureRect { x: number; y: number; w: number; h: number }
+
 export interface MouseState { x: number; y: number; left: boolean; right: boolean }
 
 /**
@@ -171,6 +174,12 @@ export interface VlaSurface {
   readonly width: number
   readonly height: number
   readonly mouse: Readonly<MouseState>
+  /**
+   * Cuts every later frame to this rect of the surface (frame pixels, top left origin), so a JPEG is exactly
+   * `w` x `h`. A pointer model may ask for less than the whole surface. Only frames change: `mouse` and `applyMouse`
+   * stay in whole-surface pixels, and VlaBackend alone converts between the two. `undefined` is the whole surface.
+   */
+  setCaptureRect?(rect: CaptureRect | undefined): void
   captureJpeg(): Promise<Uint8Array>
   applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>>
   close?(): Promise<void>

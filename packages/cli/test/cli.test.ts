@@ -45,11 +45,13 @@ function shell(file: string, args: string[]): Promise<{ code: number; stdout: st
 
 class MemoryHelper implements HelperPort {
   calls: { op: string; fields: Record<string, any> }[] = []
+  /** Windows that appear later, as an app that was just started would. */
+  extraWindows: Record<string, unknown>[] = []
   async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
     this.calls.push({ op, fields })
     const f = fields as Record<string, any>
     if (op === 'hello') return { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
-    if (op === 'windows') return { windows: [{ window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }, { window: 12, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }] }
+    if (op === 'windows') return { windows: [...this.extraWindows, { window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }, { window: 12, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }] }
     if (op === 'ax_tree') return { text: 'e1 AXWindow "Inbox"\n  e3 AXButton "Save" press', refs: 2, truncated: false, window: f.window, generation: 1 }
     if (op === 'capture') return { path: SHOT, size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 0, y: 0, width: 800, height: 600 }, window: f.target.window, generation: 1 }
     if (op === 'act') { if (f.method === 'event') throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: f.method ?? 'auto' } }
@@ -187,6 +189,118 @@ test('the tool table drives a desktop: windows, ax, look, intent, act and leases
     await assert.rejects(callTool(rt, name, args), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request', name)
   }
   rt.session.close()
+})
+
+test('batch runs tool calls in order on one session and one lease, and stops at the first failure unless told to go on', async () => {
+  assert.deepEqual(toolCall(['batch'], { steps: '[{"tool":"desktop_windows"},{"tool":"desktop_act","args":{"act":"type","window":11,"text":"12"}}]', 'continue-on-error': true }), {
+    name: 'desktop_batch',
+    args: { steps: [{ tool: 'desktop_windows' }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: '12' } }], continueOnError: true },
+  })
+  const file = join(scratch, 'steps.json')
+  writeFileSync(file, JSON.stringify([{ tool: 'desktop_health' }]))
+  assert.deepEqual(toolCall(['batch'], { steps: `@${file}` }).args, { steps: [{ tool: 'desktop_health' }] })
+  for (const flags of [{}, { steps: '{"tool":"desktop_windows"}' }, { steps: 'not json' }, { steps: `@${join(scratch, 'missing.json')}` }] as Record<string, string>[]) assert.throws(() => toolCall(['batch'], flags), /steps/)
+
+  // A spreadsheet row: three cells typed and confirmed, then read back. One lease is told to the helper, once.
+  const { helper, rt } = await runtime()
+  const cell = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text, confirm: true } })
+  const done = await callTool(rt, 'desktop_batch', { steps: [cell('Q1'), cell('1200'), cell('=B1*2'), { tool: 'desktop_ax', args: { window: 11, query: 'Save' } }] }) as { ok: boolean; completed: number; total: number; results: { tool: string; ok: boolean; ms: number; result?: any }[] }
+  assert.deepEqual([done.ok, done.completed, done.total, toolFailed('desktop_batch', done)], [true, 4, 4, false])
+  assert.deepEqual(done.results.map(r => [r.tool, r.ok, typeof r.ms]), [['desktop_act', true, 'number'], ['desktop_act', true, 'number'], ['desktop_act', true, 'number'], ['desktop_ax', true, 'number']])
+  assert.match(done.results[3]!.result.text, /Save/)
+  assert.deepEqual(helper.of('act').map(a => a.text), ['Q1', '1200', '=B1*2'])
+  assert.equal(new Set(helper.of('act').map(a => a.lease)).size, 1, 'every step used the same lease')
+  assert.equal(helper.of('lease_set').length, 1, 'which the helper was told about once, so its cursor never left the window')
+  assert.equal(helper.of('hello').length <= 1, true)
+
+  // The second step is refused (the fake helper has no background events): the third never runs.
+  helper.calls = []
+  const steps = [{ tool: 'desktop_act', args: { act: 'press', window: 11, target: { ref: 'e3' } } }, { tool: 'desktop_act', args: { act: 'click', window: 11, target: { ref: 'e3' }, method: 'event' } }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'after' } }]
+  const halted = await callTool(rt, 'desktop_batch', { steps }) as { ok: boolean; completed: number; failedAt: number; stopped: boolean; results: { ok: boolean; error?: { code: string; retryable?: boolean } }[] }
+  assert.deepEqual([halted.ok, halted.completed, halted.failedAt, halted.stopped, halted.results.length], [false, 1, 1, true, 2])
+  assert.deepEqual([halted.results[1]!.error!.code, halted.results[1]!.error!.retryable], ['needs_foreground', true])
+  assert.equal(toolFailed('desktop_batch', halted), true)
+  assert.deepEqual(helper.of('act').map(a => a.act), ['press', 'click'])
+  // Told to go on, it runs the rest and still reports the batch as failed, naming the first failure.
+  const through = await callTool(rt, 'desktop_batch', { steps: [...steps, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Nowhere', strategy: 'ax' } }], continueOnError: true }) as { ok: boolean; completed: number; failedAt: number; stopped?: boolean; results: { ok: boolean; result?: { ok: boolean } }[] }
+  assert.deepEqual([through.ok, through.completed, through.failedAt, through.stopped, through.results.map(r => r.ok)], [false, 2, 1, undefined, [true, false, true, false]])
+  assert.equal(through.results[3]!.result!.ok, false, 'an intent that did not succeed fails its step without throwing')
+
+  // The list is checked whole before anything runs.
+  helper.calls = []
+  for (const bad of [{}, { steps: [] }, { steps: 'x' }, { steps: [{ tool: 'desktop_act', args: { act: 'press', window: 11, target: { ref: 'e3' } } }, { tool: 'desktop_nope' }] }, { steps: [{ tool: 'desktop_batch', args: { steps: [] } }] }, { steps: [{ args: {} }] }, { steps: [{ tool: 'desktop_windows', args: [] }] }]) {
+    await assert.rejects(callTool(rt, 'desktop_batch', bad), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request', JSON.stringify(bad))
+  }
+  assert.equal(helper.of('act').length, 0, 'a typo in a later step leaves the earlier ones undone')
+  rt.session.close()
+
+  // From the command line: JSON out, exit 1 for a failed batch, 2 for a bad command line.
+  const offline = await run('batch', '--steps', '[{"tool":"desktop_policy"},{"tool":"desktop_windows"}]', '--compact', ...OFF)
+  assert.deepEqual([offline.code, offline.json.ok, offline.json.failedAt, offline.json.results[1].error.code], [1, false, 1, 'unavailable'])
+  assert.equal((await run('batch', ...OFF)).code, 2)
+  // Over MCP a failed batch is an error result with the per-step detail in it.
+  const { rt: rt2 } = await runtime()
+  const server = new McpServer(rt2)
+  const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps: [{ tool: 'desktop_act', args: { act: 'click', window: 11, target: { ref: 'e3' }, method: 'event' } }] } } })
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.failedAt], [true, 0])
+  rt2.session.close()
+})
+
+test('open starts an app in the background, waits for its window, and only comes forward when asked', async () => {
+  assert.deepEqual(toolCall(['open'], { app: 'Numbers' }), { name: 'desktop_open', args: { app: 'Numbers' } })
+  assert.deepEqual(toolCall(['open', 'Numbers'], { activate: true, 'timeout-ms': '800' }), { name: 'desktop_open', args: { app: 'Numbers', activate: true, timeoutMs: 800 } })
+
+  const launches: { app: string; activate: boolean }[] = []
+  const helper = new MemoryHelper()
+  const numbers = { window: 31, bundle: 'com.apple.iWork.Numbers', app: 'Numbers', title: 'Untitled', frame: { x: 0, y: 0, width: 900, height: 600 }, onscreen: true }
+  const IDS: Record<string, string> = { numbers: 'com.apple.iWork.Numbers', ghost: 'com.example.ghost', notes: 'com.apple.Notes', '1password': 'com.1password.1password', 'system settings': 'com.apple.systempreferences' }
+  const launcher = {
+    asked: [] as string[],
+    bundleOf: async (app: string) => { launcher.asked.push(app); return IDS[app.split('/').pop()!.replace(/\.app$/, '').toLowerCase()] },
+    // The window shows up a little after the launch returns, as a real one does.
+    launch: async (app: string, options: { activate: boolean }) => { launches.push({ app, ...options }); setTimeout(() => { if (/numbers/i.test(app)) helper.extraWindows = [numbers] }, 60) },
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', launcher })
+
+  const opened = await callTool(rt, 'desktop_open', { app: 'Numbers' }) as { app: string; bundle: string; activated: boolean; windows: { window: number; bundle: string }[]; timedOut?: boolean; waitedMs: number }
+  assert.deepEqual(launches, [{ app: 'Numbers', activate: false }], 'in the background unless asked otherwise')
+  assert.deepEqual([opened.app, opened.bundle, opened.activated, opened.timedOut, opened.windows.map(w => [w.window, w.bundle])], ['Numbers', 'com.apple.iWork.Numbers', false, undefined, [[31, 'com.apple.iWork.Numbers']]])
+  assert.ok(helper.of('windows').length >= 2, 'the window list was polled until the app showed up')
+  // The window it returns is ready for the next tool, in the same batch.
+  const chained = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_open', args: { app: '/Applications/Numbers.app', activate: true } }, { tool: 'desktop_act', args: { act: 'type', window: 31, text: 'Q1' } }] }) as { ok: boolean; results: { result: any }[] }
+  assert.equal(chained.ok, true)
+  assert.deepEqual(launches[1], { app: '/Applications/Numbers.app', activate: true })
+  assert.deepEqual(chained.results[0]!.result.windows.map((w: { window: number }) => w.window), [31], 'a bundle path names the same app')
+
+  // An app that never shows a window is not an error: the caller is told it timed out and decides.
+  const none = await callTool(rt, 'desktop_open', { app: 'Ghost', timeoutMs: 120 }) as { windows: unknown[]; timedOut?: boolean }
+  assert.deepEqual([none.windows, none.timedOut], [[], true])
+  assert.equal(launches.length, 3)
+
+  // Policy decides on the app's bundle id before it runs: look-only, hidden by default, and unknown apps start nothing.
+  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
+  await assert.rejects(callTool(rt, 'desktop_open', { app: 'Notes' }), refusedAs('look_only'))
+  await assert.rejects(callTool(rt, 'desktop_open', { app: '1Password' }), refusedAs('hidden_app'))
+  await assert.rejects(callTool(rt, 'desktop_open', { app: 'Nope' }), (e: unknown) => refusedAs('unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'no_such_app')
+  // System Settings is a sensitive app: opening it is the strictest class, which this profile asks about, and nobody is here to ask.
+  await assert.rejects(callTool(rt, 'desktop_open', { app: 'System Settings' }), refusedAs('approval_unavailable'))
+  for (const bad of [{}, { app: '' }, { app: '   ' }, { app: '-b com.apple.Terminal' }]) await assert.rejects(callTool(rt, 'desktop_open', bad), refusedAs('bad_request'), JSON.stringify(bad))
+  assert.equal(launches.length, 3, 'none of those started anything')
+  assert.equal(launcher.asked.includes('-b com.apple.Terminal'), false, 'an option-like name never reaches a command line')
+  rt.session.close()
+
+  // The readonly profile denies the launch, and a launch that fails is a refusal the caller can read.
+  const readonly = await createRuntime({ helper: new MemoryHelper(), policyPath: POLICY, caller: 'tester', profile: 'readonly', launcher })
+  await assert.rejects(callTool(readonly, 'desktop_open', { app: 'Numbers' }), refusedAs('policy_denied'))
+  assert.equal(launches.length, 3)
+  readonly.session.close()
+  const broken = await createRuntime({ helper: new MemoryHelper(), policyPath: POLICY, caller: 'tester', launcher: { bundleOf: launcher.bundleOf, launch: async app => { throw new ScreenRefusal('unavailable', `could not open ${app}: LSOpenURLsWithRole() failed`) } } })
+  await assert.rejects(callTool(broken, 'desktop_open', { app: 'Numbers' }), (e: unknown) => refusedAs('unavailable')(e) && /LSOpenURLsWithRole/.test((e as Error).message))
+  broken.session.close()
+  // A host with no desktop of its own has nothing to open an app on.
+  const headless = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: POLICY })
+  await assert.rejects(callTool(headless, 'desktop_open', { app: 'Numbers' }), refusedAs('unavailable'))
+  headless.session.close()
 })
 
 test('an audit file gets a line per decision', async () => {

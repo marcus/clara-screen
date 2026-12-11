@@ -40,7 +40,7 @@ class Desktop implements HelperPort {
     { window: NAMELESS, pid: 5, bundle: '', app: 'tool', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
   ]
   tree: string | ((window: number) => string) = TREE
-  menubar: string[] = ['m1 AXMenuBarItem "File"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
+  menubar: string[] | (() => string) = ['m1 AXMenuBarItem "File"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
   private menuReads = 0
   /** Decides each act: return a reply, or throw a refusal. */
   onAct: (fields: Record<string, any>) => HelperReply = fields => ({ method_used: fields.method ?? 'auto' })
@@ -60,7 +60,7 @@ class Desktop implements HelperPort {
       case 'hello': return this.hello
       case 'windows': if (this.hello.locked) throw new ScreenRefusal('locked', 'the screen is locked or asleep'); return { windows: this.windows }
       case 'ax_tree': {
-        const text = f.menubar ? this.menubar[Math.min(this.menuReads++, this.menubar.length - 1)]! : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
+        const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar[Math.min(this.menuReads++, this.menubar.length - 1)]!) : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
         return { text: lines.join('\n'), refs: lines.length, truncated: false, window: f.window, generation: 1 }
@@ -102,7 +102,7 @@ class Desktop implements HelperPort {
 
 /** A pointer model server in memory: one client at a time, scripted rows per instruction. */
 function pointerModel(options: { rows?: (text: string) => VlaRow[]; status?: 'complete' | 'impossible'; down?: boolean; delayMs?: number } = {}) {
-  const model = { connections: 0, attempts: 0, instructions: [] as string[], occupied: 0, maxOccupancy: 0, down: options.down ?? false }
+  const model = { connections: 0, attempts: 0, warmups: 0, instructions: [] as string[], occupied: 0, maxOccupancy: 0, down: options.down ?? false }
   const connect: VlaConnector = async () => {
     model.attempts += 1
     if (model.down) throw new Error('ECONNREFUSED')
@@ -119,6 +119,7 @@ function pointerModel(options: { rows?: (text: string) => VlaRow[]; status?: 'co
         const m = decodeVla(data)
         if (m.type === 'config') push({ type: 'server_config', protocol_version: 106, control_hz: 1000, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [], model: 'memory-pointer' })
         else if (m.type === 'view') push({ type: 'view_set', capture: m.wanted })
+        else if (m.type === 'warmup') { model.warmups += 1; push({ type: 'warmup_done' }) }
         else if (m.type === 'session_begin') push({ type: 'session_ready', session_id: m.session_id })
         else if (m.type === 'session_end') push({ type: 'session_ended', session_id: m.session_id })
         else if (m.type === 'instruction') { model.instructions.push(m.text); rows = options.rows?.(m.text) ?? [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]] }
@@ -174,7 +175,7 @@ function setup(options: { vla?: VlaBackend; page?: CdpBackend; window?: number }
   const desktop = new Desktop()
   const registry = new CapabilityRegistry({ helper: desktop, ...(options.vla ? { vla: options.vla } : {}) })
   if (options.page) registry.attachCdp(options.page, { window: options.window ?? MAIL })
-  return { desktop, registry, router: new IntentRouter(registry, { scrollSettleMs: 0 }) }
+  return { desktop, registry, router: new IntentRouter(registry, { scrollSettleMs: 0, focusSettleMs: 0 }) }
 }
 
 function sessionFor(options: Partial<SessionOptions> & { config?: PolicyConfig; vla?: VlaBackend; page?: CdpBackend } = {}) {
@@ -394,21 +395,27 @@ test('set_field sets the value through accessibility, else focuses and inserts i
   assert.equal((await c.router.setField(MAIL, 'Subject', 'x', { strategy: 'vla' })).error?.code, 'no_route')
 })
 
-test('menu walks the menu bar by accessibility, hands page menus to the model, and clicks in the foreground last', async () => {
+test('menu walks the menu bar by accessibility, hands page menus to the model, and brings the app forward last', async () => {
   const a = setup()
   const viaAx = await a.router.menu(MAIL, ['File', 'Export', 'PNG'])
   assert.deepEqual([viaAx.ok, viaAx.backendUsed, viaAx.triedBackends], [true, 'ax', ['ax']])
   assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.target.ref, x.method]), [['press', 'm1', 'ax'], ['press', 'm5', 'ax'], ['press', 'm8', 'ax']])
 
-  // Accessibility presses do nothing here. For a native window the model is passed over (it cannot see the menu bar).
+  // Accessibility presses do nothing until the app is in front. For a native window the model is passed over (it
+  // cannot see the menu bar), and the foreground route brings the window forward and walks the bar again.
   const healthy = pointerModel()
   const b = setup({ vla: healthy.vla })
-  b.desktop.only('foreground')
+  let forward = false
+  b.desktop.onAct = f => {
+    if (f.act === 'focus') { forward = true; return { method_used: 'foreground', took_focus: true } }
+    if (!forward) throw new ScreenRefusal('unavailable', `${f.act} by ${f.method} had no effect`)
+    return { method_used: f.method }
+  }
   const viaForeground = await b.router.menu(MAIL, ['File', 'Export', 'PNG'])
   assert.deepEqual([viaForeground.ok, viaForeground.backendUsed, viaForeground.triedBackends], [true, 'foreground', ['ax', 'foreground']])
   assert.match(viaForeground.skipped[0]!.reason, /menu bar/)
   assert.equal(healthy.model.instructions.length, 0)
-  assert.deepEqual(b.desktop.of('act').filter(x => x.method === 'foreground').map(x => x.target.ref), ['m1', 'm5', 'm8'])
+  assert.deepEqual(b.desktop.of('act').map(x => [x.act, x.method, x.target?.ref ?? null]), [['press', 'ax', 'm1'], ['focus', 'foreground', null], ['press', 'ax', 'm1'], ['press', 'ax', 'm5'], ['press', 'ax', 'm8']])
 
   // A page's own nested menu: one instruction per level over one connection.
   const page = fakePage()
@@ -426,6 +433,81 @@ test('menu walks the menu bar by accessibility, hands page menus to the model, a
   const missing = await d.router.menu(MAIL, ['File', 'Export'])
   assert.deepEqual([missing.ok, missing.triedBackends, missing.error?.code], [false, ['ax', 'foreground'], 'not_found'])
   assert.deepEqual(missing.skipped.map(s => s.backend), ['vla'])
+})
+
+test('a menu item disabled in the background is recovered by bringing the app forward and walking the menu bar again', async () => {
+  // Finder's Duplicate and New Folder, and Numbers' Insert > Chart: enabled only while the app is active. `flagged`
+  // is whether the tree already says so, or only the helper's refusal of the press does.
+  const scene = (flagged: boolean, enabledOnceActive = true) => {
+    const s = sessionFor({ vla: pointerModel().vla })
+    const d = s.desktop
+    // Notes is in front; Mail, the target, is behind it.
+    d.windows.find(w => w.window === NOTES)!.front = true
+    const state = { active: false, focusLeases: [] as (string | undefined)[] }
+    const enabled = () => state.active && enabledOnceActive
+    d.menubar = () => `m1 AXMenuBarItem "File"\n  m5 AXMenuItem "Duplicate" [cmd+d] press${flagged && !enabled() ? ' disabled' : ''}`
+    d.onAct = f => {
+      if (f.act === 'focus' && f.method === 'foreground') { state.active = f.window === MAIL; state.focusLeases.push(f.lease); return { method_used: 'foreground', took_focus: true } }
+      if (f.act === 'press' && f.target.ref === 'm5' && !enabled()) throw new ScreenRefusal('unavailable', 'm5 (MenuItem "Duplicate") is disabled; nothing was done', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'disabled' } })
+      return { method_used: f.method }
+    }
+    const acts = () => d.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
+    return { ...s, state, acts }
+  }
+
+  for (const flagged of [true, false]) {
+    const { desktop, session, state, acts } = scene(flagged)
+    const result = await session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'] })
+    assert.equal(result.error, undefined)
+    assert.deepEqual([result.ok, result.backendUsed, result.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+    // In the background the walk stops at the disabled item: unpressed when the tree says so, refused by the helper when not.
+    assert.deepEqual([result.attempts[0]!.ok, result.attempts[0]!.code], [false, flagged ? 'needs_foreground' : 'unavailable'])
+    assert.deepEqual(result.skipped.map(s => s.backend), ['vla'], 'a pointer model cannot see the menu bar of a native window')
+    assert.deepEqual(acts(), [
+      'press:ax:m1', ...(flagged ? [] : ['press:ax:m5']),
+      `focus:foreground:${MAIL}`, 'press:ax:m1', 'press:ax:m5', `focus:foreground:${NOTES}`,
+    ], 'forward, the same accessibility walk, then the app that was in front gets its place back')
+    assert.ok(desktop.of('act').every(a => a.act !== 'click' && a.target?.point === undefined), 'the menu bar is never clicked at a window point')
+    assert.deepEqual(result.detail, { methodUsed: 'ax', path: ['File', 'Duplicate'], focused: true, focusRestored: true })
+    assert.equal(state.active, false, 'Mail is behind Notes again')
+    // The real pointer was held for the attempt and given back. Putting Notes back is covered by that lease, not Mail's.
+    const foregroundLease = desktop.of('lease_set').find(l => l.foreground)!.lease
+    const windowLease = desktop.of('lease_set').find(l => l.window === MAIL)!.lease
+    assert.deepEqual(state.focusLeases, [windowLease, foregroundLease])
+    assert.equal(session.leases.get('foreground'), undefined)
+  }
+
+  // Pinned to accessibility it stays in the background and says what it needs.
+  const pinned = scene(true)
+  const refused = await pinned.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'], strategy: 'ax' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.error?.detail?.reason], [false, 'needs_foreground', 'disabled'])
+  assert.deepEqual(pinned.acts(), ['press:ax:m1'], 'nothing came forward')
+
+  // While the person is working the foreground is not ours to take: no focus is sent at all.
+  const busy = scene(true)
+  const waiting = sessionFor({ userActive: () => true })
+  waiting.desktop.windows = busy.desktop.windows
+  waiting.desktop.menubar = busy.desktop.menubar
+  waiting.desktop.onAct = busy.desktop.onAct
+  const denied = await waiting.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'] })
+  assert.deepEqual([denied.ok, denied.error?.code], [false, 'user_active'])
+  assert.ok(waiting.desktop.of('act').every(a => a.act !== 'focus'))
+
+  // An item that stays disabled in front as well (nothing is selected): the failure is reported, and focus still goes back.
+  const stuck = scene(true, false)
+  const still = await stuck.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'] })
+  assert.deepEqual([still.ok, still.error?.code, still.triedBackends], [false, 'needs_foreground', ['ax', 'foreground']])
+  assert.deepEqual(stuck.acts().slice(-2), ['press:ax:m1', `focus:foreground:${NOTES}`])
+  assert.equal(stuck.state.active, false)
+
+  // With the target's own app already in front there is nothing to put back.
+  const front = scene(true)
+  front.desktop.windows.find(w => w.window === NOTES)!.front = false
+  front.desktop.windows.find(w => w.window === MAIL)!.front = true
+  const same = await front.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'] })
+  assert.equal(same.ok, true)
+  assert.deepEqual(front.acts().filter(a => a.startsWith('focus')), [`focus:foreground:${MAIL}`])
+  assert.equal(same.detail?.focusRestored, undefined)
 })
 
 test('scroll_until scrolls a step, checks for the text itself, and stops at the end of the content', async () => {

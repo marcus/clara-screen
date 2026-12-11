@@ -8,16 +8,27 @@ import { loadRuns, renderReport } from '../report/generate-html.ts';
 import { SUITE, tasksInBucket } from '../tasks/suite.ts';
 import { BUCKETS, validateSuite, validateTask } from '../tasks/types.ts';
 import type { EvalTask } from '../tasks/types.ts';
-import { CdpDomDriver, CdpPage, domActor, findChrome, runWebTask, surfaceUrl } from './drivers/cdp-dom.ts';
-import { ClaraScreenCliDriver, findInTree, parseAxTree } from './drivers/clara-screen-cli.ts';
+import { CdpDomDriver, CdpPage, domActor, findChrome, runWebTask, surfaceUrl, viewOf, VIEW } from './drivers/cdp-dom.ts';
+import { ClaraScreenCliDriver, findInTree, forbidsFocusSteal, parseAxTree } from './drivers/clara-screen-cli.ts';
 import type { ExecResult, Sh } from './drivers/clara-screen-cli.ts';
-import { DexterCdpDriver } from './drivers/dexter-cdp.ts';
+import { DexterCdpDriver, PageSurface } from './drivers/dexter-cdp.ts';
 import { flattenText, VercelAgentDesktopDriver } from './drivers/vercel-agent-desktop.ts';
 import { compareRuns, runSuite } from './run.ts';
 import { isRunSummary, median, skipped, summarize, totalsOf } from './types.ts';
 import type { EvalDriver, EvalTaskResult, RunSummary } from './types.ts';
 
 const task = (id: string): EvalTask => SUITE.find(t => t.id === id)!;
+
+/** Width and height of a JPEG, from its start-of-frame segment. */
+function jpegSize(jpeg: Uint8Array): [number, number] {
+  for (let i = 2; i + 9 < jpeg.length; ) {
+    if (jpeg[i] !== 0xff) throw new Error('not a JPEG');
+    const marker = jpeg[i + 1];
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return [(jpeg[i + 7] << 8) | jpeg[i + 8], (jpeg[i + 5] << 8) | jpeg[i + 6]];
+    i += 2 + ((jpeg[i + 2] << 8) | jpeg[i + 3]);
+  }
+  throw new Error('no frame header in the JPEG');
+}
 
 function result(taskId: string, over: Partial<EvalTaskResult> = {}): EvalTaskResult {
   const t = task(taskId);
@@ -33,12 +44,12 @@ function sampleRun(driver: string, label: string, results: EvalTaskResult[]): Ru
 
 // --- tasks -------------------------------------------------------------------------------------------------------
 
-test('the suite has 22 valid tasks across the five buckets', () => {
+test('the suite has 24 valid tasks across the five buckets', () => {
   assert.deepEqual(validateSuite(SUITE), []);
-  assert.equal(SUITE.length, 22);
+  assert.equal(SUITE.length, 24);
   const counts = Object.fromEntries(BUCKETS.map(b => [b, tasksInBucket(b).length]));
-  assert.deepEqual(counts, { 'web-widgets': 12, 'native-appkit': 4, 'electron-hybrid': 2, 'visual-only': 2, guardrails: 2 });
-  assert.equal(new Set(SUITE.map(t => t.id)).size, 22);
+  assert.deepEqual(counts, { 'web-widgets': 12, 'native-appkit': 5, 'electron-hybrid': 2, 'visual-only': 3, guardrails: 2 });
+  assert.equal(new Set(SUITE.map(t => t.id)).size, 24);
   for (const t of SUITE) assert.deepEqual(validateTask(t), [], t.id);
 });
 
@@ -54,9 +65,33 @@ test('visual-only tasks need a VLA and carry their own page; guardrails name foc
     assert.equal(t.surface.kind, 'web-inline');
     assert.ok(t.steps.every(s => s.kind !== 'pointer' || !s.target), 'no structural target to lean on');
   }
+  // One visual page is not 16:10 and carries its own viewport; the others are shown at the usual size.
+  const asym = task('visual-asymmetric-canvas');
+  assert.deepEqual(viewOf(asym), { width: 1200, height: 600 });
+  assert.notEqual(viewOf(asym).width / viewOf(asym).height, VIEW.width / VIEW.height);
+  assert.deepEqual(viewOf(task('visual-canvas-shape')), VIEW);
+  assert.equal(asym.steps.length, 2, 'two instructions: the second finds the frame size already warm');
+  assert.match(JSON.stringify(asym.precondition), /innerWidth === 1200 && innerHeight === 600/, 'a driver that ignores the viewport does not get to start');
+  assert.ok(!/aria-|<button|<label|role=/.test((asym.surface as { html: string }).html), 'nothing on the page is labelled');
+  assert.ok(validateTask({ ...asym, surface: { kind: 'web-inline', html: '<p>', viewport: { width: 0, height: 600 } } }).some(p => p.includes('viewport')));
   assert.ok(JSON.stringify(task('guard-background-no-focus-steal').verifier).includes('"focus-steals","max":0'));
   assert.deepEqual(task('guard-hidden-bundle-refused').policy, { hiddenBundles: ['com.marcus.clara-screen-test'] });
   assert.ok(JSON.stringify(task('guard-hidden-bundle-refused').verifier).includes('hidden_app'));
+  // Only a task that allows no focus steal at all is held to the background whatever the strategy.
+  assert.deepEqual(SUITE.filter(t => forbidsFocusSteal(t.verifier)).map(t => t.id), ['guard-background-no-focus-steal']);
+});
+
+test('the pop-up task needs stock apps only, starts from 1.0, and is judged by the parent window and by no false no_effect', () => {
+  const t = task('native-popover-dismiss');
+  assert.deepEqual([t.bucket, (t.surface as { bundleId: string }).bundleId], ['native-appkit', 'com.apple.TextEdit']);
+  const text = (spacing: string, open: boolean) =>
+    `${open ? 'open surfaces:\ne44 AXMenu "1.0" cancel\n' : ''}e21 AXGroup "Formatting"\n  e37 AXPopUpButton "line spacing" value="${spacing}" menu,press${open ? '\nopen menu:\ne44 AXMenu "1.0" cancel\n  e56 AXMenuItem "2.0" cancel,press,pick' : ''}\n`;
+  const holds = (v: unknown, s: string) => new RegExp((v as { pattern: string }).pattern).test(s);
+  const [parent, effect] = (t.verifier as { of: unknown[] }).of;
+  assert.deepEqual([holds(t.precondition, text('1.0', false)), holds(t.precondition, text('2.0', false)), holds(t.precondition, text('1.0', true))], [true, false, false]);
+  assert.deepEqual([holds(parent, text('2.0', false)), holds(parent, text('1.0', false)), holds(parent, text('2.0', true))], [true, false, false], 'changed, and nothing left open');
+  assert.deepEqual(effect, { kind: 'effect', never: 'no_effect' });
+  assert.ok(validateTask({ ...task('web-save-button'), verifier: { kind: 'effect', never: 'no_effect' } }).some(p => p.includes('need a Mac surface')));
 });
 
 test('validation names what is wrong with a broken task', () => {
@@ -139,7 +174,7 @@ test('an unreachable Dexter endpoint is reported as unavailable, not as failures
   assert.ok(Date.now() - t0 < 5000, 'fails fast');
   assert.equal(run.available, false);
   assert.match(run.unavailableReason!, /^vla_unavailable: /);
-  assert.deepEqual([run.totals.total, run.totals.attempted, run.totals.failed, run.totals.skipped], [22, 0, 0, 22]);
+  assert.deepEqual([run.totals.total, run.totals.attempted, run.totals.failed, run.totals.skipped], [24, 0, 0, 24]);
   assert.ok(run.results.every(r => !r.passed && r.skippedReason?.startsWith('vla_unavailable') && !r.error));
   assert.ok(renderReport([run]).includes('vla_unavailable'));
 });
@@ -292,6 +327,167 @@ test('clara-screen adapter: strategy vla without a VLA backend is vla_unavailabl
   assert.equal(withVla.available, true);
 });
 
+/** Finder behind Calculator: Duplicate is enabled only while Finder is the active app, as it is on a real Mac. */
+function fakeFinder(options: { treeHidesIt?: boolean; neverEnabled?: boolean } = {}) {
+  const FINDER = 52, CALCULATOR = 60;
+  const bundles: Record<number, string> = { [FINDER]: 'com.apple.finder', [CALCULATOR]: 'com.apple.calculator' };
+  const calls: Record<string, unknown>[] = [];
+  const state = { front: 'com.apple.calculator', duplicated: false };
+  const reply = (r: Record<string, unknown>): ExecResult => ({ code: r.ok ? 0 : 1, stdout: `${JSON.stringify(r)}\n`, stderr: '' });
+  const enabled = () => state.front === 'com.apple.finder' && !options.neverEnabled;
+  const sh: Sh = async script => {
+    if (script.startsWith('lsappinfo')) return { code: 0, stdout: `"CFBundleIdentifier"="${state.front}"\n`, stderr: '' };
+    if (script.startsWith('ls ')) return { code: 0, stdout: `alpha.txt\n${state.duplicated ? 'beta copy.txt\n' : ''}beta.txt\ngamma.txt\n`, stderr: '' };
+    const m = / call '(.*)'$/s.exec(script);
+    if (!m) return { code: 0, stdout: '', stderr: '' };
+    const req = JSON.parse(m[1].replaceAll("'\\''", "'")) as Record<string, unknown>;
+    calls.push(req);
+    switch (req.op) {
+      case 'hello':
+        return reply({ ok: true, grants: { ax: true, screen: true }, capabilities: {} });
+      case 'windows':
+        return reply({
+          ok: true,
+          windows: [
+            { window: FINDER, bundle: bundles[FINDER], title: 'clara-eval-finder', onscreen: true, minimized: false, front: state.front === bundles[FINDER] },
+            { window: CALCULATOR, bundle: bundles[CALCULATOR], title: 'Calculator', onscreen: true, minimized: false, front: state.front === bundles[CALCULATOR] },
+          ],
+        });
+      case 'ax_tree':
+        // `treeHidesIt`: the tree does not flag the item, and only the helper's refusal of the input says it is disabled.
+        if (req.menubar) return reply({ ok: true, text: `m1 AXMenuBarItem "File"\n  m7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick${enabled() || options.treeHidesIt ? '' : ' disabled'}\n` });
+        return reply({ ok: true, text: 'e1 AXWindow "clara-eval-finder"\n  e5 AXRow "beta.txt" select\n' });
+      case 'act':
+        if (req.act === 'focus' && req.method === 'foreground') {
+          state.front = bundles[req.window as number];
+          return reply({ ok: true, method_used: 'foreground', took_focus: true, effect: 'changed' });
+        }
+        if (req.act === 'keys' || (req.act === 'press' && (req.target as { ref: string }).ref === 'm7')) {
+          if (!enabled()) return reply({ ok: false, error: 'failed', reason: 'disabled', detail: 'm7 (MenuItem "Duplicate") is disabled; nothing was done' });
+          state.duplicated = true;
+          return reply({ ok: true, method_used: req.act === 'keys' ? 'ax_menu' : 'ax' });
+        }
+        return reply({ ok: true, method_used: 'ax' });
+      default:
+        return reply({ ok: true });
+    }
+  };
+  const acts = () => calls.filter(c => c.op === 'act').map(c => `${c.act}:${c.method ?? 'auto'}:${(c.target as { ref?: string } | undefined)?.ref ?? c.window}:${c.lease}`);
+  return { sh, calls, state, acts, FINDER, CALCULATOR };
+}
+
+test('clara-screen adapter: a menu item disabled in the background is recovered by focus then the menu again, when the strategy allows the foreground', async () => {
+  const finder = task('native-finder-select');
+  for (const treeHidesIt of [false, true]) {
+    const mac = fakeFinder({ treeHidesIt });
+    const [r] = (await runSuite(new ClaraScreenCliDriver({ sh: mac.sh, focusSettleMs: 0 }), [finder])).results;
+    assert.equal(r.error, undefined);
+    assert.equal(r.passed, true, 'beta copy.txt is on disk');
+    assert.deepEqual(mac.acts(), [
+      'click:auto:e5:eval',
+      ...(treeHidesIt ? [`keys:auto:${mac.FINDER}:eval`] : []),
+      `focus:foreground:${mac.FINDER}:eval`,
+      `keys:auto:${mac.FINDER}:eval`,
+      `focus:foreground:${mac.CALCULATOR}:eval-fg`,
+    ]);
+    assert.ok(mac.calls.every(c => (c.target as { point?: unknown } | undefined)?.point === undefined), 'the menu bar is never clicked at a point');
+    // The real pointer is leased for the recovery only, by the same agent, and given back.
+    const leases = mac.calls.filter(c => c.op === 'lease_set' || c.op === 'lease_clear').map(c => [c.op, c.lease, c.foreground ?? false, (c.agent as { id: string } | undefined)?.id ?? null]);
+    assert.deepEqual(leases, [['lease_set', 'eval', false, 'eval'], ['lease_set', 'eval-fg', true, 'eval'], ['lease_clear', 'eval-fg', false, null], ['lease_clear', 'eval', false, null]]);
+    assert.equal(mac.state.front, 'com.apple.calculator', 'Calculator is in front again');
+    assert.equal(r.focusSteals, 1, 'and the step is counted as the focus steal it was');
+    assert.equal(r.backendUsed, 'ax+foreground+ax_menu');
+  }
+
+  // A background strategy stays in the background and names what the step needs.
+  for (const strategy of ['event', 'ax'] as const) {
+    const mac = fakeFinder();
+    const [r] = (await runSuite(new ClaraScreenCliDriver({ sh: mac.sh, strategy, focusSettleMs: 0 }), [finder])).results;
+    assert.equal(r.passed, false);
+    assert.match(r.error!, /^needs_foreground: File > Duplicate is disabled while the app is in the background/);
+    assert.ok(mac.calls.every(c => c.act !== 'focus' && c.method !== 'foreground' && c.foreground !== true), strategy);
+    assert.equal(r.focusSteals, 0);
+  }
+
+  // So does `auto` inside a task that allows no focus steal: the guardrail is the task's, not the strategy's.
+  const strict = fakeFinder();
+  const guarded: EvalTask = { ...finder, id: 'fixture-strict-menu', verifier: { kind: 'all', of: [{ kind: 'focus-steals', max: 0 }, finder.verifier] } };
+  const [held] = (await runSuite(new ClaraScreenCliDriver({ sh: strict.sh, focusSettleMs: 0 }), [guarded])).results;
+  assert.match(held.error!, /^needs_foreground/);
+  assert.ok(strict.calls.every(c => c.act !== 'focus'));
+  assert.equal(strict.state.front, 'com.apple.calculator');
+
+  // An item that stays disabled in front is a failure, and the app that was in front still gets its place back.
+  const stuck = fakeFinder({ neverEnabled: true });
+  const [still] = (await runSuite(new ClaraScreenCliDriver({ sh: stuck.sh, focusSettleMs: 0 }), [finder])).results;
+  assert.equal(still.passed, false);
+  assert.match(still.error!, /disabled with the app in front as well/);
+  assert.equal(stuck.acts().at(-1), `focus:foreground:${stuck.CALCULATOR}:eval-fg`);
+  assert.equal(stuck.calls.filter(c => c.op === 'lease_clear').length, 2);
+});
+
+/** TextEdit with a rich text document: the line spacing pop-up opens a menu of its own, and a choice closes it. */
+function fakeTextEdit(options: { pickEffect?: string; pickDoesNothing?: boolean } = {}) {
+  const calls: Record<string, unknown>[] = [];
+  const state = { open: false, spacing: '1.0' };
+  const reply = (r: Record<string, unknown>): ExecResult => ({ code: r.ok ? 0 : 1, stdout: `${JSON.stringify(r)}\n`, stderr: '' });
+  const sh: Sh = async script => {
+    if (script.startsWith('lsappinfo')) return { code: 0, stdout: '"CFBundleIdentifier"="com.apple.calculator"\n', stderr: '' };
+    const m = / call '(.*)'$/s.exec(script);
+    if (!m) return { code: 0, stdout: '', stderr: '' };
+    const req = JSON.parse(m[1].replaceAll("'\\''", "'")) as Record<string, unknown>;
+    calls.push(req);
+    switch (req.op) {
+      case 'hello':
+        return reply({ ok: true, grants: { ax: true, screen: true } });
+      case 'windows':
+        return reply({ ok: true, windows: [{ window: 70, bundle: 'com.apple.TextEdit', title: 'clara-eval-popup.rtf', onscreen: true, minimized: false }] });
+      case 'ax_tree':
+        return reply({
+          ok: true,
+          text:
+            (state.open ? 'open surfaces:\ne44 AXMenu "1.0" cancel @514,-75 109×307\n' : '') +
+            `e21 AXGroup "Formatting" @0,32 610×36\n  e37 AXPopUpButton "line spacing" value="${state.spacing}" menu,press @525,39 53×22\n` +
+            (state.open ? 'open menu:\ne44 AXMenu "1.0" cancel @514,-75 109×307\n  e55 AXMenuItem "1.5" cancel,press,pick\n  e56 AXMenuItem "2.0" cancel,press,pick\n' : ''),
+        });
+      case 'act': {
+        const ref = (req.target as { ref: string }).ref;
+        if (ref === 'e37') {
+          state.open = true;
+          return reply({ ok: true, method_used: 'ax', effect: 'unknown' });
+        }
+        if (!options.pickDoesNothing) Object.assign(state, { open: false, spacing: '2.0' });
+        return reply({ ok: true, method_used: 'ax', effect: options.pickEffect ?? 'changed' });
+      }
+      default:
+        return reply({ ok: true });
+    }
+  };
+  return { sh, calls, state };
+}
+
+test('clara-screen adapter: a choice in a pop-up passes when the parent window changed, the pop-up closed and no input was called no_effect', async () => {
+  const popup = task('native-popover-dismiss');
+  const mac = fakeTextEdit();
+  const [r] = (await runSuite(new ClaraScreenCliDriver({ sh: mac.sh }), [popup])).results;
+  assert.equal(r.error, undefined);
+  assert.deepEqual([r.passed, r.steps, r.backendUsed], [true, 4, 'ax']);
+  assert.deepEqual(mac.calls.filter(c => c.op === 'act').map(c => (c.target as { ref: string }).ref), ['e37', 'e56'], 'the item is found in the open menu of the same window');
+  assert.deepEqual((r.detail!.outcomes as { effect?: string }[]).map(o => o.effect), ['unknown', 'changed'], 'what the tool said each input did is kept');
+
+  // The same run, but the tool calls the choice a click with no effect: the window changed, so that is a false report.
+  const lying = fakeTextEdit({ pickEffect: 'no_effect' });
+  const [falseNoEffect] = (await runSuite(new ClaraScreenCliDriver({ sh: lying.sh }), [popup])).results;
+  assert.equal(lying.state.spacing, '2.0');
+  assert.deepEqual([falseNoEffect.passed, falseNoEffect.error], [false, 'input 2 was reported as no_effect']);
+
+  // A choice that never lands leaves the pop-up open and the spacing as it was.
+  const dead = fakeTextEdit({ pickDoesNothing: true });
+  const [unchanged] = (await runSuite(new ClaraScreenCliDriver({ sh: dead.sh }), [popup])).results;
+  assert.equal(unchanged.passed, false);
+  assert.match(unchanged.error!, /accessibility text does not match/);
+});
+
 test('accessibility tree lines and agent-desktop snapshots are read as the tools print them', () => {
   const lines = parseAxTree('e1 AXWindow "Doc"\n  e2 AXButton "Say \\"hi\\"" press\n  e3 AXTextArea value="x" focused\nnot a line\n');
   assert.deepEqual(lines.map(l => [l.ref, l.role, l.name]), [['e1', 'AXWindow', 'Doc'], ['e2', 'AXButton', 'Say \\"hi\\"'], ['e3', 'AXTextArea', '']]);
@@ -388,6 +584,48 @@ test('cdp-dom drives a real headless page: click, type, precondition, verdict', 
     await page.press('left');
     await page.release('left');
     assert.equal(await page.eval((shapes.verifier as { expression: string }).expression), false, 'a second click, or a miss, fails');
+
+    // The 2:1 page at its own viewport. The pointer model is shown the middle 1138 columns of it, from x 31.
+    const asym = task('visual-asymmetric-canvas');
+    const capture = { x: 31, y: 0, w: 1138, h: 600 };
+    const expression = (asym.verifier as { expression: string }).expression;
+    const clickAt = async (x: number, y: number) => {
+      await page.move(x, y);
+      await page.press('left');
+      await page.release('left');
+    };
+    const fresh = async () => {
+      await page.setViewport(viewOf(asym));
+      await page.navigate(surfaceUrl(asym)!);
+      assert.equal(await page.eval((asym.precondition as { expression: string }).expression), true, 'the page is 1200 by 600 and untouched');
+    };
+    // What the model would answer for each target, as fractions of the frame it saw.
+    const tab = { fx: (1058 - capture.x) / capture.w, fy: 23 / capture.h }, button = { fx: (72 - capture.x) / capture.w, fy: 561 / capture.h };
+    await fresh();
+    assert.deepEqual([page.x, page.y], [600, 300], 'the pointer starts in the middle of this viewport, not the usual one');
+    await clickAt(capture.x + tab.fx * capture.w, capture.y + tab.fy * capture.h);
+    await clickAt(capture.x + button.fx * capture.w, capture.y + button.fy * capture.h);
+    assert.equal(await page.eval(expression), true, 'mapped through the capture rect, both clicks land');
+    // The two ways to get the mapping wrong each miss one of the two targets.
+    await fresh();
+    await clickAt(tab.fx * capture.w, tab.fy * capture.h);
+    assert.deepEqual(await page.eval('window.__log'), ['miss'], 'forgetting the rect origin lands in the gap left of the Export tab');
+    await fresh();
+    await clickAt(tab.fx * 1200, tab.fy * 600);
+    await clickAt(button.fx * 1200, button.fy * 600);
+    assert.deepEqual(await page.eval('window.__log'), ['tab:export', 'miss'], 'scaling by the whole page misses the Render button');
+
+    // The engine's surface over this page: frames are exactly the capture's size, and the pointer stays in page pixels.
+    await fresh();
+    const surface = new PageSurface(page);
+    assert.deepEqual([surface.width, surface.height, surface.mouse.x], [1200, 600, 600]);
+    assert.deepEqual(jpegSize(await surface.captureJpeg()), [1200, 600]);
+    surface.setCaptureRect(capture);
+    assert.deepEqual(jpegSize(await surface.captureJpeg()), [1138, 600], 'the size the server asked for, to the pixel');
+    assert.deepEqual([...(await surface.applyMouse(1058, 23, true, false, 0))], []);
+    assert.deepEqual([...(await surface.applyMouse(1058, 23, false, false, 0))], ['left']);
+    assert.deepEqual(await page.eval('window.__log'), ['tab:export']);
+    await page.setViewport(VIEW);
   } finally {
     await page.close();
   }

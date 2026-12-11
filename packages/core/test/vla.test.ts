@@ -7,14 +7,27 @@ import type { Duplex } from 'node:stream'
 import { test } from 'node:test'
 import { decode, encode } from '@msgpack/msgpack'
 import { VLA_PROTOCOL_VERSION, VlaBackend, connectVlaWebSocket, decodeVla, encodeVla, validateVla } from '../src/capabilities/index.ts'
-import type { MouseButton, MouseState, VlaConnector, VlaMessage, VlaRow, VlaSurface } from '../src/capabilities/index.ts'
+import type { CaptureRect, MouseButton, MouseState, VlaConnector, VlaMessage, VlaRect, VlaRow, VlaSurface } from '../src/capabilities/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 
 // A stand-in for dexter-server: a real WebSocket endpoint that holds one client at a time and plays scripted rows.
 
 type Script = (instruction: string) => { rows: VlaRow[]; status?: 'complete' | 'impossible' }
-interface MockOptions { script?: Script; delayMs?: number; dieAfterObs?: number; controlHz?: number; refuseView?: string }
+interface MockOptions {
+  script?: Script; delayMs?: number; dieAfterObs?: number; controlHz?: number; refuseView?: string
+  /** The rect the server asks to see, given the one it was offered. Default: all of it. */
+  capture?: (wanted: VlaRect) => VlaRect
+  /**
+   * Like dexter-server: a warmup or obs frame whose size is not the capture's is rejected, and so is a session for a
+   * size that has not been warmed. A rejection drops the connection. Frame sizes are read from FakeSurface's bytes.
+   */
+  strict?: boolean
+}
 interface Mock {
+  /** Sizes warmed so far. They outlive a connection, as they do in the real server. */
+  warmed: Set<string>
+  warmups: number
+  rejections: string[]
   url: string
   connections: number
   refused: number
@@ -37,7 +50,7 @@ async function mockVlaServer(options: MockOptions = {}): Promise<Mock> {
   const script = options.script ?? CLICK
   const sockets = new Set<Duplex>()
   let occupied = 0
-  const mock: Mock = { url: '', connections: 0, refused: 0, maxOccupancy: 0, instructions: [], received: [], close: () => new Promise(r => { for (const s of sockets) s.destroy(); server.close(() => r()) }) }
+  const mock: Mock = { warmed: new Set(), warmups: 0, rejections: [], url: '', connections: 0, refused: 0, maxOccupancy: 0, instructions: [], received: [], close: () => new Promise(r => { for (const s of sockets) s.destroy(); server.close(() => r()) }) }
   const server: Server = createServer((_req, res) => { res.statusCode = 404; res.end() })
   server.on('upgrade', (req, socket) => {
     const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
@@ -55,12 +68,20 @@ async function mockVlaServer(options: MockOptions = {}): Promise<Mock> {
     const send = (message: VlaMessage) => socket.write(frame(2, encodeVla(message)))
     let current = { rows: [] as VlaRow[], status: undefined as 'complete' | 'impossible' | undefined }
     let obsCount = 0
+    let capture: VlaRect = { x: 0, y: 0, w: 1, h: 1 }
+    const reject = (why: string) => { mock.rejections.push(why); socket.destroy() }
+    const sizeOf = (jpeg: Uint8Array) => `${(jpeg[2]! << 8) | jpeg[3]!}x${(jpeg[4]! << 8) | jpeg[5]!}`
+    const want = () => `${capture.w}x${capture.h}`
     const onMessage = async (data: Uint8Array) => {
       const m = decodeVla(data)
       mock.received.push(m)
+      if (options.strict) {
+        if ((m.type === 'warmup' || (m.type === 'obs' && m.frame)) && sizeOf(m.frame!) !== want()) return reject(`${m.type} frame is ${sizeOf(m.frame!)}, not ${want()}`)
+        if (m.type === 'session_begin' && !mock.warmed.has(want())) return reject(`session_begin before a ${want()} warmup`)
+      }
       if (m.type === 'config') send({ type: 'server_config', protocol_version: VLA_PROTOCOL_VERSION, control_hz: options.controlHz ?? 1000, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [], model: 'mock-pointer' })
-      else if (m.type === 'view') send(options.refuseView ? { type: 'view_refused', reason: options.refuseView } : { type: 'view_set', capture: m.wanted })
-      else if (m.type === 'warmup') send({ type: 'warmup_done' })
+      else if (m.type === 'view') { capture = options.capture?.(m.wanted) ?? m.wanted; send(options.refuseView ? { type: 'view_refused', reason: options.refuseView } : { type: 'view_set', capture }) }
+      else if (m.type === 'warmup') { mock.warmups += 1; mock.warmed.add(want()); send({ type: 'warmup_done' }) }
       else if (m.type === 'session_begin') send({ type: 'session_ready', session_id: m.session_id })
       else if (m.type === 'session_end') send({ type: 'session_ended', session_id: m.session_id })
       else if (m.type === 'instruction') { mock.instructions.push(m.text); const s = script(m.text); current = { rows: s.rows, status: s.status } }
@@ -109,14 +130,30 @@ async function mockVlaServer(options: MockOptions = {}): Promise<Mock> {
 }
 
 class FakeSurface implements VlaSurface {
-  readonly width = 800
-  readonly height = 600
-  private state: MouseState = { x: 400, y: 300, left: false, right: false }
+  readonly width: number
+  readonly height: number
+  private state: MouseState
   events: string[] = []
   frames = 0
+  /** What the backend last asked frames to be cut to, and every value it was given. */
+  rect: CaptureRect | undefined
+  rects: (CaptureRect | undefined)[] = []
+  /** Throw this from the nth captureJpeg (1 is the first), or from every applyMouse. */
+  failCapture?: { at: number; error: Error }
+  failMouse?: Error
+  constructor(width = 800, height = 600) { this.width = width; this.height = height; this.state = { x: width / 2, y: height / 2, left: false, right: false } }
   get mouse(): Readonly<MouseState> { return this.state }
-  async captureJpeg(): Promise<Uint8Array> { this.frames += 1; return new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) }
+  place(x: number, y: number): this { this.state.x = x; this.state.y = y; return this }
+  setCaptureRect(rect: CaptureRect | undefined): void { this.rect = rect; this.rects.push(rect) }
+  /** Not a JPEG: a marker and the frame's size, which is all the strict mock server reads. */
+  async captureJpeg(): Promise<Uint8Array> {
+    this.frames += 1
+    if (this.failCapture && this.frames === this.failCapture.at) throw this.failCapture.error
+    const w = this.rect?.w ?? this.width, h = this.rect?.h ?? this.height
+    return new Uint8Array([0xff, 0xd8, w >> 8, w & 255, h >> 8, h & 255])
+  }
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
+    if (this.failMouse) throw this.failMouse
     const released = new Set<MouseButton>()
     this.state.x = x; this.state.y = y
     if (left && !this.state.left) { this.state.left = true; this.events.push(`down ${x},${y}`) }
@@ -279,7 +316,7 @@ test('a click instruction plays the model\'s rows on the surface and ends at the
     assert.deepEqual(surface.events, ['down 200,300', 'up 200,300'])
     assert.deepEqual(mock.instructions, ['Click the "Save" button'])
     const types = mock.received.map(m => m.type)
-    assert.deepEqual(types.slice(0, 4), ['config', 'view', 'session_begin', 'instruction'])
+    assert.deepEqual(types.slice(0, 5), ['config', 'view', 'warmup', 'session_begin', 'instruction'], 'a size the endpoint has not seen is warmed first')
     assert.equal(types.at(-1), 'session_end')
     const view = mock.received[1] as Extract<VlaMessage, { type: 'view' }>
     assert.deepEqual(view.wanted, { x: 0, y: 0, w: 800, h: 600 })
@@ -287,7 +324,8 @@ test('a click instruction plays the model\'s rows on the surface and ends at the
     assert.equal(obs[0]!.request, true)
     assert.deepEqual(obs[0]!.state, [0.5, 0.5, 0, 0, 0])
     assert.equal(obs[2]!.state[2], 1, 'the held button is reported back')
-    assert.equal(surface.frames, obs.length)
+    assert.equal(surface.frames, obs.length + 1, 'one frame per observation, and the warmup frame')
+    assert.deepEqual(surface.rects, [undefined], 'the server took the whole surface, so nothing is cut')
   } finally { await mock.close() }
 })
 
@@ -455,5 +493,166 @@ test('a refused view is reported without tripping the breaker', async () => {
     const vla = new VlaBackend({ endpoints: [mock.url] })
     await assert.rejects(vla.run(new FakeSurface(), 'Click "Save"'), (e: unknown) => refusal('vla_unavailable')(e) && /view too large/.test((e as Error).message))
     assert.equal(vla.status().endpoints[0]!.circuit, 'closed')
+  } finally { await mock.close() }
+})
+
+// The captured rect
+
+test('a capture smaller than the surface cuts the frames, and the pointer round-trips between the rect and the surface', async () => {
+  // What Dexter answered for a real 1280x753 window: a narrower frame from the same origin.
+  const narrow = await mockVlaServer({ strict: true, capture: () => ({ x: 0, y: 0, w: 1250, h: 753 }) })
+  // An offset rect, so a mistake in either direction shows in both axes.
+  const inset = await mockVlaServer({ strict: true, capture: () => ({ x: 10, y: 20, w: 780, h: 560 }) })
+  try {
+    const wide = new FakeSurface(1280, 753)
+    const first = await new VlaBackend({ endpoints: [narrow.url] }).run(wide, 'Click the "Slice plate" button')
+    assert.deepEqual([first.ok, first.outcome], [true, 'released:left'])
+    assert.deepEqual(narrow.rejections, [], 'every frame was the size the server asked for')
+    assert.deepEqual((narrow.received[1] as Extract<VlaMessage, { type: 'view' }>).wanted, { x: 0, y: 0, w: 1280, h: 753 })
+    assert.deepEqual(wide.rects, [{ x: 0, y: 0, w: 1250, h: 753 }, undefined], 'cut for the run, whole again after it')
+    // The row is a fraction of the 1250 pixels the model saw, not of the 1280 the window has.
+    assert.deepEqual(wide.events, ['down 312.5,376.5', 'up 312.5,376.5'])
+    const seen = narrow.received.filter(m => m.type === 'obs') as Extract<VlaMessage, { type: 'obs' }>[]
+    assert.deepEqual(seen[0]!.state.slice(0, 2), [640 / 1250, 0.5], 'the pointer is reported as a fraction of the rect')
+    assert.deepEqual(seen.at(-1)!.state.slice(0, 2), [0.25, 0.5], 'what the model sent comes back as what it sent')
+
+    const surface = new FakeSurface(800, 600)
+    const result = await new VlaBackend({ endpoints: [inset.url] }).run(surface, 'Click "Save"')
+    assert.equal(result.ok, true)
+    assert.deepEqual(inset.rejections, [])
+    assert.deepEqual(surface.events, ['down 205,300', 'up 205,300'], 'the rect origin is added back: 10 + 0.25 * 780, 20 + 0.5 * 560')
+    assert.deepEqual(result.end, { x: 205, y: 300 }, 'the result speaks whole-surface pixels')
+    const obs = inset.received.filter(m => m.type === 'obs') as Extract<VlaMessage, { type: 'obs' }>[]
+    assert.deepEqual(obs[0]!.state.slice(0, 2), [0.5, 0.5], '(400 - 10) / 780 and (300 - 20) / 560')
+    assert.deepEqual(obs.at(-1)!.state.slice(0, 2), [0.25, 0.5])
+
+    // A pointer resting outside the rect is reported at its edge, never as a fraction below 0 or above 1.
+    const outside = new FakeSurface(800, 600).place(799, 2)
+    await new VlaBackend({ endpoints: [inset.url] }).run(outside, 'Click "Save"')
+    const first2 = (inset.received.filter(m => m.type === 'obs') as Extract<VlaMessage, { type: 'obs' }>[]).find(o => o.state[0] === 1)
+    assert.deepEqual(first2?.state.slice(0, 2), [1, 0])
+  } finally { await narrow.close(); await inset.close() }
+})
+
+test('a surface that cannot cut its frames is refused for a smaller capture, and the breaker stays closed', async () => {
+  const mock = await mockVlaServer({ strict: true, capture: () => ({ x: 0, y: 0, w: 780, h: 560 }) })
+  try {
+    const vla = new VlaBackend({ endpoints: [mock.url] })
+    const whole: VlaSurface = { width: 800, height: 600, mouse: { x: 0, y: 0, left: false, right: false }, captureJpeg: async () => new Uint8Array(6), applyMouse: async () => new Set<MouseButton>() }
+    await assert.rejects(vla.run(whole, 'Click "Save"'), (e: unknown) => refusal('vla_unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'capture_unsupported')
+    assert.deepEqual([mock.rejections, mock.warmups], [[], 0], 'no wrong-sized frame was ever sent')
+    assert.equal(vla.status().endpoints[0]!.circuit, 'closed')
+  } finally { await mock.close() }
+})
+
+// Warmup
+
+test('a frame size is warmed once per endpoint: the first run sends a warmup frame of the captured size, later runs do not', async () => {
+  const mock = await mockVlaServer({ strict: true, capture: w => ({ x: 0, y: 0, w: w.w - 30, h: w.h }) })
+  try {
+    const vla = new VlaBackend({ endpoints: [mock.url] })
+    const warmupsSent = () => mock.received.filter(m => m.type === 'warmup').length
+    assert.equal((await vla.run(new FakeSurface(1280, 753), 'Click "Save"')).ok, true)
+    assert.equal(warmupsSent(), 1)
+    const warm = mock.received.find(m => m.type === 'warmup') as Extract<VlaMessage, { type: 'warmup' }>
+    assert.deepEqual([...warm.frame.slice(2)], [1250 >> 8, 1250 & 255, 753 >> 8, 753 & 255], 'captured after the rect was set, so it is the size the server asked for')
+    assert.ok(mock.received.findIndex(m => m.type === 'warmup') < mock.received.findIndex(m => m.type === 'session_begin'))
+
+    assert.equal((await vla.run(new FakeSurface(1280, 753), 'Click "Open"')).ok, true)
+    assert.equal(warmupsSent(), 1, 'the same size again needs no warmup')
+
+    // Another window, another size: warmed before its first session, or the server would refuse the session.
+    assert.equal((await vla.run(new FakeSurface(1280, 1090), 'Click "Print"')).ok, true)
+    assert.equal(warmupsSent(), 2)
+    assert.deepEqual([...mock.warmed].sort(), ['1250x1090', '1250x753'])
+
+    // Asked for by name it is always sent; refused by name it never is.
+    await vla.run(new FakeSurface(1280, 753), 'Click "Save"', { warmup: true })
+    assert.equal(warmupsSent(), 3)
+    await vla.run(new FakeSurface(1280, 753), 'Click "Save"', { warmup: false })
+    assert.equal(warmupsSent(), 3)
+    assert.deepEqual(mock.rejections, [])
+  } finally { await mock.close() }
+})
+
+test('a failed endpoint is taken as cold again, and warmup false on a cold size is the server\'s refusal to make', async () => {
+  const mock = await mockVlaServer({ strict: true })
+  try {
+    let now = 0
+    const vla = new VlaBackend({ endpoints: [mock.url], cooldownMs: 1_000, recvTimeoutMs: 500, now: () => now })
+    await assert.rejects(vla.run(new FakeSurface(), 'Click "Save"', { warmup: false }), refusal('vla_unavailable'))
+    assert.deepEqual(mock.rejections, ['session_begin before a 800x600 warmup'])
+    assert.equal(vla.status().endpoints[0]!.circuit, 'open', 'the server dropped us: that is its failure')
+
+    now += 1_001
+    assert.equal((await vla.run(new FakeSurface(), 'Click "Save"')).ok, true)
+    assert.equal(mock.warmups, 1)
+    // The server restarts and forgets what it was warmed for. The run that finds out fails, and the next one warms again.
+    mock.warmed.clear()
+    await assert.rejects(vla.run(new FakeSurface(), 'Click "Save"'), refusal('vla_unavailable'))
+    now += 1_001
+    assert.equal((await vla.run(new FakeSurface(), 'Click "Save"')).ok, true)
+    assert.equal(mock.warmups, 2)
+    // reset forgets it too.
+    vla.reset()
+    await vla.run(new FakeSurface(), 'Click "Save"')
+    assert.equal(mock.warmups, 3)
+  } finally { await mock.close() }
+})
+
+test('an endpoint can be warmed ahead of time, so the first instruction does not pay for it', async () => {
+  const mock = await mockVlaServer({ strict: true, capture: () => ({ x: 31, y: 0, w: 1138, h: 600 }) })
+  try {
+    const vla = new VlaBackend({ endpoints: [mock.url] })
+    const surface = new FakeSurface(1200, 600)
+    assert.deepEqual(await vla.warm(surface), { endpoint: mock.url, capture: { x: 31, y: 0, w: 1138, h: 600 }, warmed: true })
+    assert.deepEqual([mock.warmups, [...mock.warmed]], [1, ['1138x600']])
+    assert.equal(mock.received.some(m => m.type === 'session_begin'), false, 'no session is opened to warm')
+    assert.equal(surface.rect, undefined, 'the surface is whole again afterwards')
+    assert.equal((await vla.warm(surface)).warmed, false, 'already warm: nothing is sent')
+    assert.equal((await vla.run(surface, 'Click "Export"')).ok, true)
+    assert.equal(mock.warmups, 1)
+    assert.deepEqual(surface.events, ['down 315.5,300', 'up 315.5,300'], '31 + 0.25 * 1138')
+  } finally { await mock.close() }
+})
+
+// The surface is not the server
+
+test('a surface that fails mid-run does not trip the endpoint breaker', async () => {
+  const mock = await mockVlaServer({ script: DRAG })
+  try {
+    const vla = new VlaBackend({ endpoints: [mock.url], cooldownMs: 30_000 })
+    const closed = () => { const [e] = vla.status().endpoints; return [e!.circuit, e!.failures, e!.retryInMs] }
+
+    // The window stream breaks on the third frame (the warmup is the first): a plain error from the surface.
+    const frames = new FakeSurface()
+    frames.failCapture = { at: 3, error: new Error('the window stream ended') }
+    await assert.rejects(vla.run(frames, 'Drag the card'), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'surface_failed' && /window stream ended/.test((e as Error).message))
+    assert.deepEqual(closed(), ['closed', 0, 0])
+
+    // The helper refuses the input: the caller gets that refusal as it is, not a pointer model failure.
+    const input = new FakeSurface()
+    input.failMouse = new ScreenRefusal('user_active', 'Marcus is using the Mac', { retryable: true })
+    await assert.rejects(vla.run(input, 'Drag the card'), refusal('user_active'))
+    assert.deepEqual(closed(), ['closed', 0, 0])
+
+    // A warmup frame that cannot be captured is the surface's failure as well.
+    const cold = new VlaBackend({ endpoints: [mock.url], cooldownMs: 30_000 })
+    const blind = new FakeSurface()
+    blind.failCapture = { at: 1, error: new ScreenRefusal('no_grant', 'screen recording is not granted') }
+    await assert.rejects(cold.run(blind, 'Drag the card'), refusal('no_grant'))
+    assert.equal(cold.status().endpoints[0]!.circuit, 'closed')
+
+    // So the next caller is served at once, by the same endpoint, with no cooldown to sit out.
+    const next = await vla.run(new FakeSurface(), 'Drag the card')
+    assert.deepEqual([next.ok, next.endpoint], [true, mock.url])
+    assert.equal((await vla.health()).available, true)
+    // A server failure still trips it: only the surface is exempt.
+    const dying = await mockVlaServer({ script: DRAG, dieAfterObs: 2 })
+    try {
+      const other = new VlaBackend({ endpoints: [dying.url], recvTimeoutMs: 500 })
+      await assert.rejects(other.run(new FakeSurface(), 'Drag the card'), refusal('vla_unavailable'))
+      assert.equal(other.status().endpoints[0]!.circuit, 'open')
+    } finally { await dying.close() }
   } finally { await mock.close() }
 })

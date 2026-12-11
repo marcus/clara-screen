@@ -14,6 +14,14 @@ import { skipped } from '../types.ts';
 import type { Availability, EvalDriver, EvalTaskResult } from '../types.ts';
 
 export const VIEW = { width: 1280, height: 800 };
+export interface View {
+  width: number;
+  height: number;
+}
+/** The viewport a task's page is shown in: its own when it names one, 1280 by 800 otherwise. */
+export function viewOf(task: EvalTask): View {
+  return task.surface.kind === 'web-inline' && task.surface.viewport ? task.surface.viewport : VIEW;
+}
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 /** A deadline to race against: it never keeps the process alive once the race is won. */
 const deadline = (ms: number) => new Promise<void>(r => setTimeout(r, ms).unref());
@@ -50,6 +58,8 @@ export class CdpPage {
   private proc: ChildProcess;
   private ws: WebSocket;
   private profile: string;
+  /** The viewport in CSS pixels, at one device pixel each. */
+  view: View = { ...VIEW };
   /** Where the pointer is and which buttons are down, as the page last heard. */
   x = VIEW.width / 2;
   y = VIEW.height / 2;
@@ -152,14 +162,21 @@ export class CdpPage {
     });
   }
 
+  /** Resize the viewport. The pointer goes back to the middle at the next navigate. */
+  async setViewport(view: View): Promise<void> {
+    if (view.width === this.view.width && view.height === this.view.height) return;
+    await this.send('Emulation.setDeviceMetricsOverride', { width: view.width, height: view.height, deviceScaleFactor: 1, mobile: false });
+    this.view = { width: view.width, height: view.height };
+  }
+
   /** Load a URL from scratch and wait for its load event, so each task starts from the page's first state. */
   async navigate(url: string): Promise<void> {
     const loaded = new Promise<void>(ok => this.loadWaiters.push(ok));
     await this.send('Page.navigate', { url });
     await Promise.race([loaded, deadline(10000)]);
     this.leftDown = this.rightDown = false;
-    this.x = VIEW.width / 2;
-    this.y = VIEW.height / 2;
+    this.x = this.view.width / 2;
+    this.y = this.view.height / 2;
     await sleep(150);
   }
 
@@ -177,8 +194,8 @@ export class CdpPage {
   }
 
   async move(x: number, y: number): Promise<void> {
-    this.x = Math.max(0, Math.min(VIEW.width - 1, x));
-    this.y = Math.max(0, Math.min(VIEW.height - 1, y));
+    this.x = Math.max(0, Math.min(this.view.width - 1, x));
+    this.y = Math.max(0, Math.min(this.view.height - 1, y));
     // A move with a button held names that button: without it Chrome's own controls (a range thumb) do not drag.
     const button = this.leftDown ? 'left' : this.rightDown ? 'right' : 'none';
     await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: this.x, y: this.y, button, buttons: this.buttons() });
@@ -216,8 +233,13 @@ export class CdpPage {
     }
   }
 
-  async screenshotJpeg(quality = 85): Promise<Uint8Array> {
-    const r = (await this.send('Page.captureScreenshot', { format: 'jpeg', quality })) as { data: string };
+  /** `clip` cuts the image to a rect of the viewport, in CSS pixels. */
+  async screenshotJpeg(quality = 85, clip?: Rect): Promise<Uint8Array> {
+    const r = (await this.send('Page.captureScreenshot', {
+      format: 'jpeg',
+      quality,
+      ...(clip ? { clip: { x: clip.x, y: clip.y, width: clip.w, height: clip.h, scale: 1 } } : {}),
+    })) as { data: string };
     return Buffer.from(r.data, 'base64');
   }
 
@@ -349,6 +371,7 @@ export async function runWebTask(page: CdpPage, task: EvalTask, url: string, act
   };
   const stepDetail: unknown[] = [];
   try {
+    await page.setViewport(viewOf(task));
     await page.navigate(url);
     if (task.precondition && !(await checkWeb(page, task.precondition))) throw new Error('precondition failed: the page did not start in the expected state');
     for (const step of task.steps) {

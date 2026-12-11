@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, WindowInfo } from '../types.ts'
 import { clamp } from './types.ts'
-import type { ActRequest, ActResult, BlockedBy, MouseButton, MouseState, VlaSurface } from './types.ts'
+import type { ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -243,7 +243,13 @@ export interface AxTreeReply { text: string; refs: number; generation?: number; 
 export interface LeaseSetOptions { lease: string; agent: Pick<Caller, 'id' | 'name' | 'colour'>; window?: number; foreground?: boolean; expires?: number }
 export interface StreamStartOptions { window: number; fps?: number; edge?: number; quality?: number; idleMs?: number }
 export interface StreamInfo { stream: string; window: number; frame: Frame; width: number; height: number; fps: number }
-export interface StreamFrameOptions { afterSeq?: number; timeoutMs?: number; cursor?: { x: number; y: number } }
+export interface StreamFrameOptions {
+  afterSeq?: number
+  timeoutMs?: number
+  cursor?: { x: number; y: number }
+  /** A rect of the frame in its own pixels, top left origin. The cursor is drawn first, then the frame is cut to it. */
+  crop?: CaptureRect
+}
 export interface StreamFrame { stream: string; seq: number; tsMs: number; width: number; height: number; jpeg: Uint8Array }
 
 const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
@@ -349,7 +355,7 @@ export class HelperClient {
   }
   async streamFrame(stream: string, options: StreamFrameOptions = {}): Promise<StreamFrame> {
     const timeoutMs = options.timeoutMs ?? 1_000
-    const reply = await this.request('stream_frame', defined({ stream, after_seq: options.afterSeq, timeout_ms: timeoutMs, cursor: options.cursor }), timeoutMs + 5_000)
+    const reply = await this.request('stream_frame', defined({ stream, after_seq: options.afterSeq, timeout_ms: timeoutMs, cursor: options.cursor, crop: options.crop }), timeoutMs + 5_000)
     return { stream, seq: Number(reply.seq ?? 0), tsMs: Number(reply.ts_ms ?? 0), width: Number(reply.width), height: Number(reply.height), jpeg: Buffer.from(String(reply.jpeg_base64 ?? ''), 'base64') }
   }
   async streamStop(stream: string): Promise<void> { await this.request('stream_stop', { stream }) }
@@ -383,6 +389,7 @@ export class HelperVlaSurface implements VlaSurface {
   /** Input went to the window since the last frame, so a repaint may be on its way. */
   private acted = false
   private down?: { x: number; y: number; path: { x: number; y: number }[] }
+  private captureRect?: CaptureRect
   private info: StreamInfo
   private helper: HelperClient
   private options: HelperVlaSurfaceOptions
@@ -401,6 +408,9 @@ export class HelperVlaSurface implements VlaSurface {
   get height(): number { return this.info.height }
   get mouse(): Readonly<MouseState> { return this.state }
 
+  /** The helper cuts each frame to the rect after drawing the cursor, so the pointer keeps its whole-frame place. */
+  setCaptureRect(rect: CaptureRect | undefined): void { this.captureRect = rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : undefined }
+
   /** Frame pixels to the window's own points. */
   private local(x: number, y: number): { x: number; y: number } {
     const round = (n: number) => Math.round(n * 100) / 100
@@ -414,12 +424,13 @@ export class HelperVlaSurface implements VlaSurface {
    */
   async captureJpeg(): Promise<Uint8Array> {
     const cursor = this.local(this.state.x, this.state.y)
+    const crop = this.captureRect ? { crop: this.captureRect } : {}
     let frame: StreamFrame | undefined
     if (this.acted && this.lastSeq > 0) {
-      try { frame = await this.helper.streamFrame(this.info.stream, { afterSeq: this.lastSeq, timeoutMs: this.options.repaintWaitMs ?? 250, cursor }) }
+      try { frame = await this.helper.streamFrame(this.info.stream, { afterSeq: this.lastSeq, timeoutMs: this.options.repaintWaitMs ?? 250, cursor, ...crop }) }
       catch (error) { if (!(error instanceof ScreenRefusal && error.code === 'timeout')) throw error }
     }
-    frame ??= await this.helper.streamFrame(this.info.stream, { afterSeq: 0, timeoutMs: 1_000, cursor })
+    frame ??= await this.helper.streamFrame(this.info.stream, { afterSeq: 0, timeoutMs: 1_000, cursor, ...crop })
     this.acted = false
     this.lastSeq = frame.seq
     return frame.jpeg
