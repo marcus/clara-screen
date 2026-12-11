@@ -1,52 +1,32 @@
----
-type: guide
-title: Clara Screen proofs
-description: The test app, the tart VM proof and the opt-in proof on aerie's own display for screen control.
-tags: [clara-ui, macos, screen-control, proofs]
-status: active
----
+# Native proofs
 
-# Clara Screen proofs
+These opt-in checks drive real windows. For the ordinary test suite, use `make check` from the repository root.
 
-`make check` covers screen control with a fixture helper and a fake Mac, and touches no screen. These proofs run the real helper, with real grants and a real display. Both are opt-in.
+## Disposable macOS guest
 
-## Clara Screen Test
+Use an isolated Tart guest with no personal accounts. The harness expects a local image named `golden` in `TART_HOME` (default `~/.tart`), a logged-in `admin` GUI session, SSH and passwordless sudo in the guest. Set `CLARA_SCREEN_VM_GOLDEN` for another image name. The image is not distributed here.
 
-`Sources/clara-screen-test` is the target every proof drives: Alpha, Beta and Front only buttons, a Front later button that activates the app 1 s after its press (a late focus grab, as DeviceHub did), a text field (`Entry`), a slider (`Level`), a scroll view, and a magenta canvas with no accessibility that refuses first mouse. It starts behind every other window and writes each event it receives to the JSONL log named on its command line, with `active` (whether the app was in front). Proofs judge what arrived, not what was sent. The magenta canvas lets a proof find the window, or fail to find it, in a capture of the whole display.
+The guest must already support the test harness writing TCC records and capture approvals. It assumes SIP is off **in that guest only**. Never run the grant scripts on a personal Mac. The SSH transport skips host key verification, so use only a trusted, isolated network. Prefer a guest-specific SSH key. If necessary, set `CLARA_SCREEN_VM_PASSWORD_FILE` to a private file outside the checkout containing only the disposable guest password.
+
+The host needs Tart with VNC support, Python 3, a Swift toolchain and a [signing identity](../README.md). Run from the repository root.
 
 ```sh
-native/clara-screen/install --test-app          # ~/Applications/Clara Screen Test.app, Developer ID signed
-open -g -n -a "$HOME/Applications/Clara Screen Test.app" --args /tmp/testapp.jsonl
+native/proof/vm/run
 ```
 
-Window points, top-left of the frame including the title bar: Alpha (80, 64), Beta (210, 64), the scroll view (150, 298), the canvas (470, 263).
+The runner creates a Python environment for vncdotool and Pillow, clones the guest, stages signed bundles, starts the helper and compares guest input against the test app’s event log and VNC frames. It checks focus restoration, user input, hidden apps, lease expiry, foreground handoff and the stop key. It deletes the clone on exit unless you set `KEEP=1`.
 
-## The VM proof: `make proof-screen-vm`
+## Local background check
 
-Runs everything in a macOS guest under `tart`, so nothing appears on Marcus's screen. `vm/run` clones the golden image, boots it headless with the guest's own VNC, installs `Clara Screen.app` and the test app, writes the TCC rows for Screen Recording, Accessibility and PostEvent into the guest's system TCC.db, seeds the screen-capture approval, starts the helper under its LaunchAgent and runs `vm/proof.py`. The clone is deleted afterwards (`KEEP=1` leaves it running). About 4 minutes.
+With the helper installed and the desktop owner’s agreement, run
 
-`proof.py` drives the guest's helper over ssh and plays Marcus through the guest's VNC. Each of his gestures uses a fresh VNC connection: a long-lived client sometimes gets a 1280 × 720 framebuffer on a fresh guest, and points meant for 2048 × 1536 then click the Dock. Virtualization.framework delivers VNC input as hardware events, so the helper's tap sees them as his. It checks, against the test app's log and VNC frames of the real guest display:
+```sh
+native/install --test-app
+native/proof/background.sh
+```
 
-- background input: refusal without a lease, AX press, event click by point, typing, scroll, right click, the first-mouse canvas swallowing a background left click (`no_effect`), drags asking for the foreground, the test app never becoming active, pointer and front app untouched, the outline on the held window, and no overlay in the agent's own capture;
-- a late focus grab: the test app's Front later button activates it 1 s after a background press, past the reply; the helper puts Calculator back and pushes `took_focus` (`late`, `restored`) for the lease. A click of Marcus's inside Calculator meanwhile does not stop the restore; a Command shortcut does, and the report says `user_input`;
-- Marcus clicking another app does not pause the agent; clicking the held window does (`user_active`, a `user_input` event), and the agent resumes after 5 s;
-- hidden apps: pixels cut out of a display capture, left out of the window list, AX, capture and input refused;
-- the foreground lease: a border in the agent's colour on every display edge, not in the agent's capture, a foreground click reaching the canvas with the app in front, any pointer move of Marcus's pausing it, the border going with the lease;
-- the stop key (`ctrl+opt+cmd+.`, sent as `ctrl-alt-meta-.` because this VNC server sends Alt as Command and Meta as Option): every lease ends, input and new leases are refused, the helper reports itself disarmed, re-arm brings leases back;
-- lease expiry: a 2.5 s lease drives, then reads `not_leased`, and its outline goes.
+The script opens Clara Screen Test behind other windows, drives controls and a canvas, and checks the app’s own events, pointer position and focus. The agent cursor and outline are visible. The test app starts a new event log for each run.
 
-Output: `verdict.json`, `checks.txt`, VNC frames (`vnc-*.png`), the agent's captures (`capture-*.jpg`), the test app's log, the helper's events and log.
+## Evidence
 
-Needs `tart` (`brew install openai/tools/tart`) and the golden image in `TART_HOME` (default `/Volumes/Swift/scratch/clara-ui/screen-vm/tart`, kept with a `.keep`). vncdotool and Pillow go in a venv next to it on first run. Never run `python3` in the guest over ssh: the image has no developer tools, and the stub raises an install dialog.
-
-### Rebuilding the golden image
-
-1. `tart clone ghcr.io/cirruslabs/macos-golden-gate-vanilla:27.2 golden` (about 30 GB, 12 minutes).
-2. `tart run --recovery --no-graphics --vnc-experimental golden`, and over that VNC URL open Terminal from the Utilities menu and run `csrutil disable` with `vm/vnc.py` (`shot`, `click`, `type`, `key`), confirming its prompts (the admin password is `admin`). About 3 minutes. Shut it down.
-3. Nothing else: `vm/run` does the per-run grants, because they are keyed to each build's designated requirement.
-
-SIP must be off because the system TCC.db is otherwise read-only even to root. AppleScript that controls another app (Finder, System Events) raises an Automation prompt in the guest, so the proof sticks to `open`, `lsappinfo` and the helper.
-
-## On aerie's display: `make proof-screen`
-
-`background.sh` builds the test app, opens it behind Marcus's windows, and drives it through the installed helper with its own lease. It checks the same background-input list as the VM and that Marcus's pointer was never sent to a target and the test app never came forward. It touches no other app and needs no foreground. Run it only with Marcus's agreement, since the agent cursor and outline appear on his screen for a few seconds. Output goes to `/Volumes/Swift/proofs/clara-ui/<date>-screen-helper/` or the folder given.
+Both runners accept an output directory as the first argument. Defaults are dated directories under `~/Library/Caches/clara-screen/proofs/`. Read `verdict.json` first. Logs, frames and captures can contain private data. Keep them local and remove them when finished. The [eval suite](../../evals/README.md) uses the same guest setup for comparisons.

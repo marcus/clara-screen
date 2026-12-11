@@ -3,7 +3,7 @@
 import type { Bucket, EvalTask, Surface, VerifierSpec } from './types.ts';
 
 const playground: Surface = { kind: 'web-playground' };
-const TEST_BUNDLE = 'com.marcus.clara-screen-test';
+const TEST_BUNDLE = `${process.env.CLARA_SCREEN_BUNDLE_ID || 'com.opentangle.clara-screen'}-test`;
 const testApp: Surface = { kind: 'mac-app', bundleId: TEST_BUNDLE, appName: 'Clara Screen Test' };
 // The test app first and Calculator last, so Calculator is in front whatever the task before left behind.
 const openTestApp = [

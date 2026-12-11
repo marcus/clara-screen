@@ -922,8 +922,8 @@ test('a foreground lease carries why it is wanted and waits long enough for a pe
 })
 
 test('a person refusing the foreground is user_denied, not something to retry', () => {
-  const denied = refusalFromHelper({ ok: false, error: 'user_denied', detail: 'Marcus declined the foreground for drag in PhotoCraft', retryable: false })
-  assert.deepEqual([denied.code, denied.retryable, denied.message, denied.detail?.helperCode], ['user_denied', false, 'Marcus declined the foreground for drag in PhotoCraft', 'user_denied'])
+  const denied = refusalFromHelper({ ok: false, error: 'user_denied', detail: 'The user declined the foreground for drag in PhotoCraft', retryable: false })
+  assert.deepEqual([denied.code, denied.retryable, denied.message, denied.detail?.helperCode], ['user_denied', false, 'The user declined the foreground for drag in PhotoCraft', 'user_denied'])
 })
 
 // AX ranking
@@ -934,7 +934,7 @@ test('a control is ranked ahead of the structure around it, even when only the s
   // Spotify: the row is named exactly; the button inside it is what a click means.
   const spotify = [
     'e10 AXRow "Discover Weekly (2)" in Sidebar',
-    'e11 AXButton "Discover Weekly (2) Playlist • Marcus" press @8,200 240×56 in Sidebar',
+    'e11 AXButton "Discover Weekly (2) Playlist • Listener" press @8,200 240×56 in Sidebar',
     'e12 AXStaticText "Discover Weekly (2)" in Sidebar',
   ].join('\n')
   assert.deepEqual(refs(spotify, { name: 'Discover Weekly (2)' }), ['e11', 'e10', 'e12'], 'the button first, then the exact matches in tree order')

@@ -674,7 +674,7 @@ test('the default concurrent profile allows background work, and the foreground 
 test('the supervised profile asks before the foreground, and the answer decides', async () => {
   const asked: ApprovalRequest[] = []
   let approve = true
-  const { desktop, session } = sessionFor({ config: { defaultProfile: 'supervised' }, approvals: { requestApproval: async request => { asked.push(request); return { approved: approve, by: 'marcus' } } } })
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'supervised' }, approvals: { requestApproval: async request => { asked.push(request); return { approved: approve, by: 'reviewer' } } } })
   assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).backendUsed, 'ax')
   assert.equal(asked.length, 0, 'background work needs no approval')
 
@@ -1043,7 +1043,7 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
 
 const PROMPT = { window: 77, pid: 9, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }
 const denyForeground = (desktop: Desktop): void => {
-  desktop.onLease = f => { if (f.foreground) throw new ScreenRefusal('user_denied', 'Marcus declined the foreground', { retryable: false }); return {} }
+  desktop.onLease = f => { if (f.foreground) throw new ScreenRefusal('user_denied', 'The user declined the foreground', { retryable: false }); return {} }
 }
 
 test('a bad request is never escalated: the intent stops where it was refused', async () => {
@@ -1514,7 +1514,7 @@ test('a live pointer is keyed by the foreground lease in session.vla and in the 
 
 test('a foreground lease the helper refuses inside a hold is not kept on our side', async () => {
   const { desktop, session } = sessionFor()
-  desktop.onLease = f => { if (f.foreground) throw new ScreenRefusal('not_leased', 'Marcus said no'); return {} }
+  desktop.onLease = f => { if (f.foreground) throw new ScreenRefusal('not_leased', 'The user said no'); return {} }
   await session.withForegroundHold(alice, async () => {
     await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' }), refusal('not_leased'))
     assert.equal(session.leases.holds('foreground', alice.id), false, 'given back at once, not at the end of the hold')

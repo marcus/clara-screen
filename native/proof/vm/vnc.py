@@ -1,15 +1,15 @@
-"""Drive the tart guest's VNC framebuffer only. Usage: vnc.py URL cmd [args] [; cmd ...]
-cmds: shot FILE | key KEY | type TEXT | click X Y | dclick X Y | move X Y | wait SECS"""
+"""Drive the tart guest's VNC framebuffer only. Usage: vnc.py cmd [args] [; cmd ...]
+Read the guest VNC URL from stdin. Commands: shot FILE | key KEY | type TEXT | click X Y | dclick X Y | move X Y | wait SECS"""
 import sys, time
 from urllib.parse import urlparse
 from vncdotool import api
 
-u = urlparse(sys.argv[1])
+u = urlparse(sys.stdin.readline().strip())
 # Only a tart guest's VNC on a high localhost port, never this Mac's own Screen Sharing (5900).
 if u.hostname not in ("127.0.0.1", "localhost") or not u.port or u.port == 5900:
-  sys.exit(f"vnc.py: {sys.argv[1]} is not a tart guest's VNC URL")
+  sys.exit("vnc.py: expected a local guest VNC URL")
 c = api.connect(f"{u.hostname}::{u.port}", password=u.password)
-args = sys.argv[2:]
+args = sys.argv[1:]
 steps, cur = [], []
 for a in args:
     if a == ";":

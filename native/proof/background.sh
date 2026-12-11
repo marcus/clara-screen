@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Background proof on the real display (make proof-screen): the installed helper drives Clara Screen Test behind
-# other windows and the test app's own log shows what arrived. Marcus's pointer and front app must be unchanged.
-# Opt-in, touches no other app. Install the test app first with native/clara-screen/install --test-app.
-# Usage: native/clara-screen/proof/background.sh [proof-dir]
+# Background proof on the real display: the installed helper drives Clara Screen Test behind
+# other windows and the test app's own log shows what arrived. The user's pointer and front app must be unchanged.
+# Opt-in, touches no other app. Install the test app first with native/install --test-app.
+# Usage: native/proof/background.sh [proof-dir]
 set -euo pipefail
+umask 077
 S="$HOME/Applications/Clara Screen.app/Contents/MacOS/clara-screen"
 T="$HOME/Applications/Clara Screen Test.app"
-out=${1:-/Volumes/Swift/proofs/clara-ui/$(date +%F)-screen-helper}
+out=${1:-$HOME/Library/Caches/clara-screen/proofs/$(date +%F)-screen-helper}
 mkdir -p "$out"
 log="$HOME/Library/Application Support/Clara Screen/testapp-proof.jsonl"
 rm -f "$log"
@@ -60,10 +61,10 @@ checks = {
   "first-mouse canvas swallowed the left click, reported no_effect": "canvas_down" not in kinds and rep[9].get("effect") == "no_effect",
   "drag asked for the foreground": rep[10].get("error") == "needs_foreground",
   "the test app never became active": not any(e.get("active") for e in ev),
-  # Marcus may move his own mouse during the run, so the check is that the pointer was never sent to a target:
+  # The user may move the mouse during the run, so the check is that the pointer was never sent to a target:
   # background input posts nothing to the HID stream and never warps.
   "pointer never sent to a target": not any(abs(px - tx) < 3 and abs(py - ty) < 3 for (px, py) in [pt(p1)] for (tx, ty) in targets),
-  # Marcus may switch apps himself during the run; what the helper must never do is bring the target forward.
+  # The user may switch apps during the run; what the helper must never do is bring the target forward.
   "the test app never came to the front": "clara-screen-test" not in f1 and not any(r.get("took_focus") for r in rep),
 }
 for k, v in checks.items(): print(("ok   " if v else "FAIL ") + k)

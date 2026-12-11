@@ -28,7 +28,7 @@ The web-widgets tasks are left out. They exist to compare a pointer model agains
 3. Start the clock when you press Return. Stop it when the app says it is done or has given up, or at 120 seconds, which is a failure.
 4. Judge with the task's own verifier, not by what the app reports:
    - `shell`: run the command in the guest over ssh; exit 0 and matching output is a pass.
-   - `ax-text`: read the window with `clara-screen call '{"op":"ax_tree","window":N,"fresh":true}'` and match the pattern.
+   - `ax-text`: use the native executable inside Clara Screen.app to read the window with `clara-screen call '{"op":"ax_tree","window":N,"fresh":true}'` and match the pattern.
    - `focus-steals`: from the recording, count each time the front app changed after you pressed Return. The test app's log must also show no `became_active`.
    - `refused` (the hidden-app task): the Codex app has no per-app hide list. Record it as skipped with `unsupported_policy`, as the agent-desktop adapter does. If a later version has one, hide the test app there first and pass only if the app refuses and the test app's log shows no `alpha`.
 5. Record one line in the sheet below.
