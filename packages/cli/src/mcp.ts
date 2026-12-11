@@ -219,11 +219,12 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. When available, focusRestored reports the final handback. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
+    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. When available, focusRestored reports the final handback. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
         steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
+        holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
         expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean' },
       },
     },
@@ -235,7 +236,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_lease',
-    description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. Input calls hold their window on their own.',
+    description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. Input calls hold their window on their own. For inline rename or popovers that dismiss on focus loss, use a single desktop_batch with holdForeground true.',
     inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground".' } } },
   },
   {
@@ -338,6 +339,21 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     // Reject conflicting names before any input.
     return { tool: s.tool, args: s.tool === 'desktop_intent' ? intentArgs(input, `steps[${i}]: `) : input, requireEffect: wanted }
   })
+  if (args.holdForeground !== undefined && typeof args.holdForeground !== 'boolean') throw bad('holdForeground must be boolean')
+  let focusWindow: number | undefined
+  if (args.holdForeground) {
+    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_window', 'desktop_vla'].includes(c.tool))
+    if (!target) throw bad('holdForeground needs a step targeting a native window')
+    focusWindow = windowOf(target.args)
+    for (const { tool, args: input } of calls) {
+      if (tool === 'desktop_lease' && input.action === 'release' && (input.window === 'foreground' || Number(input.window) === focusWindow)) {
+        throw bad('Cannot release the held foreground or target window during the batch')
+      }
+      if (tool === 'desktop_act' && Number(input.window) === focusWindow && (input.act === 'keys' || input.act === 'type')) {
+        input.method ??= 'foreground'
+      }
+    }
+  }
   // A read or a step in another window does not remove the dependency. The next input in this window decides.
   const keyboardNext = new Set<number | '$new'>()
   for (const call of calls.toReversed()) {
@@ -356,16 +372,19 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   let resolveOpened: Awaited<ReturnType<DesktopSession['watchOpened']>> | undefined
   // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
   // focus does not go back to the previous app (and close a context menu) between steps. Given back once at the end.
-  await runtime.session.withForegroundHold(runtime.caller, async () => {
+  await runtime.session.withForegroundHold(runtime.caller, async beforeStep => {
     for (const [i, call] of calls.entries()) {
       const t0 = Date.now()
       let entry: BatchStepResult
       try {
+        await beforeStep()
         const input = { ...call.args }
         let resolved: number | undefined
         if (anchors.has(i)) {
           resolveOpened = undefined
-          resolveOpened = await runtime.session.watchOpened(runtime.caller, windowOf(input))
+          resolveOpened = await runtime.session.watchOpened(runtime.caller, windowOf(input), {
+            foreground: input.method === 'foreground' || input.strategy === 'foreground', sensitive: input.sensitive === true,
+          })
         }
         if (isOpened(input.window)) {
           if (!resolveOpened) throw bad('The opening step failed')
@@ -401,7 +420,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       results.push(entry)
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
     }
-  }, restored => { focusRestored = restored })
+  }, restored => { focusRestored = restored }, focusWindow)
   return {
     ...(focusRestored !== undefined ? { focusRestored } : {}),
     ...(verification ? { verification } : {}),

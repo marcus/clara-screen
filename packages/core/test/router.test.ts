@@ -1846,9 +1846,9 @@ test('CDP ROI fails before any model probe, page input or fallback, including at
   const { session, registry, desktop } = sessionFor({ page: page.cdp, vla })
   const virtual = registry.attachCdp(page.cdp)
   for (const window of [MAIL, virtual]) {
-    await assert.rejects(session.vla(alice, { window, instruction: 'Click Save', roi }), (error: ScreenRefusal) =>
+    for (const foreground of [false, true]) await assert.rejects(session.vla(alice, { window, instruction: 'Click Save', roi, foreground }), (error: ScreenRefusal) =>
       error.code === 'bad_request' && /ROI.*CDP/.test(error.message))
-    for (const strategy of ['auto', 'cdp', 'vla'] as const) {
+    for (const strategy of ['auto', 'cdp', 'vla', 'foreground'] as const) {
       const result = await session.intent(alice, { window, strategy, verb: 'click', target: 'Save', roi })
       assert.equal(result.error?.code, 'bad_request')
       assert.match(result.error!.message, /ROI.*CDP/)
@@ -1921,4 +1921,16 @@ test('a pinned model returns no_progress with telemetry when both custom thresho
   const run = result.error!.detail!.vla![0]
   assert.ok(run.telemetry.observationsSent >= 4)
   assert.equal(run.trace, undefined)
+})
+
+test('boolean AX expectations understand binary AX strings without coercing literal strings or mixed states', async () => {
+  const { session, desktop } = sessionFor()
+  for (const [value, expected, verified] of [['1', true, true], ['0', false, true], ['true', true, true], ['false', false, true],
+    ['0', true, false], ['2', false, false], ['1', 'true', false]] as const) {
+    desktop.tree = 'e8 AXCheckBox "Mode" value="' + value + '"'
+    const act = await session.act(alice, { window: MAIL, act: 'keys', keys: ['tab'],
+      expect: { ax: { exactName: 'Mode', value: expected }, waitMs: 0 } })
+    assert.equal(act.verification?.checks.value, verified ? 'verified' : 'failed')
+  }
+  await session.close()
 })

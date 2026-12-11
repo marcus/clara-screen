@@ -705,15 +705,32 @@ export class DesktopSession {
   }
 
   /**
-   * Runs `fn` with the caller's foreground lease kept across every step in it that asks for the foreground. Nothing
-   * is taken when no step does. The first one takes the lease; the outermost hold gives it back once, whether `fn`
-   * returned or threw. Holds nest. Only the hold that released a lease gets its handback receipt.
+   * Keep one foreground lease across steps. By default the first foreground step takes it.
+   * With focusWindow, authorize and focus before the first step, including a read. The outermost
+   * hold releases only a lease it acquired, including on failure.
    */
-  async withForegroundHold<T>(caller: Caller, fn: () => Promise<T>, onHandback?: (restored: boolean) => void): Promise<T> {
+  async withForegroundHold<T>(caller: Caller, fn: (beforeStep: () => Promise<void>) => Promise<T>,
+                              onHandback?: (restored: boolean) => void, focusWindow?: number): Promise<T> {
     const hold: ForegroundHold = this.foregroundHolds.get(caller.id) ?? { depth: 0 }
     this.foregroundHolds.set(caller.id, hold)
     hold.depth += 1
-    try { return await fn() } finally {
+    try {
+      if (focusWindow === undefined) return await fn(async () => {})
+      if (!Number.isInteger(focusWindow) || focusWindow <= 0) throw new ScreenRefusal('bad_request', 'holdForeground needs a native window')
+      await this.act(caller, { window: focusWindow, act: 'focus', method: 'foreground', targetDescription: 'Keep window ' + focusWindow + ' focused during a batch' })
+      const foreground = this.leases.get('foreground'), target = this.leases.get(focusWindow)
+      return await fn(async () => {
+        // Never resume an inline edit under a replacement lease after handback.
+        for (const lease of [foreground, target]) {
+          if (!lease || lease.caller.id !== caller.id || this.leases.get(lease.key) !== lease ||
+              (this.announced.get(lease.id) ?? 0) <= this.now()) {
+            throw new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
+          }
+          await this.announce(lease)
+          this.leases.touch(lease.key)
+        }
+      })
+    } finally {
       hold.depth -= 1
       if (hold.depth === 0) {
         this.foregroundHolds.delete(caller.id)
@@ -857,10 +874,11 @@ export class DesktopSession {
 
   /** Take the baseline just before the opening act. Reuse the same binding for later reads and input.
    * Listing never grants input permission. Recheck the live owner and geometry after taking the lease. */
-  async watchOpened(caller: Caller, window: number): Promise<(waitMs?: number) => Promise<WindowInfo>> {
+  async watchOpened(caller: Caller, window: number, options: { foreground?: boolean; sensitive?: boolean } = {}): Promise<(waitMs?: number) => Promise<WindowInfo>> {
     await this.authorize(caller, 'observe.metadata')
     const info = await this.windowInfo(window)
     if (window < 0 || !info.bundle || this.policy.access(info.bundle) === 'hidden') throw new ScreenRefusal('no_window', 'A new window needs a visible native owner.')
+    await this.authorize(caller, this.actClass(info, options.foreground === true, options.sensitive), info, 'Open a window from ' + window)
     // Do not include windows someone else opened while we waited for the parent.
     const openingLease = await this.lease(caller, window)
     const before = await this.snapshot(info)
@@ -941,7 +959,8 @@ export class DesktopSession {
       const element = full.raw.element
       if (full.raw.cached || full.raw.timed_out || full.generation !== tree.generation || full.window !== info.window) return undefined
       if (isObject(element) && element.ref === node.ref && !element.secure) {
-        value = typeof element.value === 'string' && element.value.length < 32768 ? element.value : undefined
+        value = typeof element.value === 'boolean' ? String(element.value)
+          : typeof element.value === 'string' && element.value.length < 32768 ? element.value : undefined
         if (typeof element.selected === 'boolean') selected = element.selected
         if (typeof element.focused === 'boolean') focused = element.focused
       } else if (needsValue) value = undefined
@@ -994,7 +1013,11 @@ export class DesktopSession {
             const hit = await this.observeAx(info, ax, ref)
             if (hit) Object.assign(evidence, { matches: hit.matches, ref: hit.ref })
             checks.exists = compare(hit && hit.matches > 0, ax.exists ?? true)
-            if (ax.value !== undefined) checks.value = compare(hit?.value, String(ax.value))
+            if (ax.value !== undefined) {
+              const value = hit?.value
+              const binary = value === '1' ? 'true' : value === '0' ? 'false' : value
+              checks.value = compare(typeof ax.value === 'boolean' ? binary : value, String(ax.value))
+            }
             if (ax.focused !== undefined) checks.focused = compare(hit?.focused, ax.focused)
             if (ax.selected !== undefined) checks.selected = compare(hit?.selected, ax.selected)
             if (ax.valueChanged !== undefined) {
@@ -1162,7 +1185,7 @@ export class DesktopSession {
     if (!instructions.length) throw new ScreenRefusal('bad_request', 'vla needs an instruction')
     const foreground = request.foreground === true
     const page = this.registry.cdpFor(request.window)
-    if (request.roi && page && (!foreground || request.window < 0)) throw new ScreenRefusal('bad_request', CDP_ROI_ERROR)
+    if (request.roi && page) throw new ScreenRefusal('bad_request', CDP_ROI_ERROR)
     const info = await this.windowInfo(request.window)
     const actionClass = this.actClass(info, foreground)
     await this.authorize(caller, 'observe.pixels', info)

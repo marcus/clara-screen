@@ -64,6 +64,7 @@ Commands
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
+                                        --hold-foreground focuses the first target before step one for inline edits
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         click or press before untargeted keys/type in that window stops on no_effect by default
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
@@ -73,7 +74,7 @@ Commands
                                         expect goes on a step or its args. Batch --expect checks the final act or intent
                                         window "$new" or "$opened" waits for one new same-owner window after an act or intent
                                         waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
-                                        --compact omits raw data from successful acts. Failures keep their evidence
+                                        --compact-steps omits raw data from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"
   lease list|hold|release [--window N|foreground]
   tools                                 the tool table shared with the MCP server
@@ -97,7 +98,7 @@ Options
   --compact               one-line JSON
 `
 
-const BOOLEAN = new Set(['json', 'force', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error'])
+const BOOLEAN = new Set(['json', 'force', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url'])
 
 class UsageError extends Error {}
@@ -220,7 +221,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       if (given.startsWith('@')) { try { source = readFileSync(given.slice(1), 'utf8') } catch (error) { throw new UsageError(`--steps: cannot read ${given.slice(1)} (${(error as Error).message})`) } }
       const steps = json(source, 'steps')
       if (!Array.isArray(steps)) throw new UsageError('--steps must be a JSON list')
-      return { name: 'desktop_batch', args: defined({ steps, expect, compact: flags.compact, continueOnError: flags['continue-on-error'] }) }
+      return { name: 'desktop_batch', args: defined({ steps, expect, compact: flags['compact-steps'], holdForeground: flags['hold-foreground'], continueOnError: flags['continue-on-error'] }) }
     }
     case 'cdp': { const params = text(flags, 'params'); return { name: 'desktop_cdp', args: defined({ window, method: text(flags, 'method'), params: params ? json(params, 'params') : undefined }) } }
     case 'lease': { const w = text(flags, 'window'); return { name: 'desktop_lease', args: defined({ action: sub ?? 'list', window: w === 'foreground' ? w : window }) } }

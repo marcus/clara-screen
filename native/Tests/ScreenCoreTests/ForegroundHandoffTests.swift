@@ -259,6 +259,22 @@ final class ForegroundHandoffTests: XCTestCase {
     XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") || $0.hasPrefix("done-note") }, ["activate 100", "done-note Clara"])
   }
 
+  func testFocusAndInlineKeysUseOneHandback() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    _ = try runner.setForegroundLease(fg())
+    for op: ActOp in [.focus, .keys, .type, .keys] {
+      var act = ActRequest(op: op, window: 7)
+      act.lease = "L"; act.method = .foreground
+      if op == .keys { act.keys = try Keys.parseSequence("return") }
+      if op == .type { act.text = "New name" }
+      XCTAssertNil(try runner.act(act)["focus_restored"])
+      XCTAssertEqual(mac.front, 200)
+    }
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }, ["activate 200", "activate 100"])
+    XCTAssertEqual(mac.doneNotes.count, 1)
+  }
+
   func testFailedRaiseReturnsTheAppItActivatedBeforeRefusingKeys() throws {
     _ = try runner.setForegroundLease(fg())
     mac.keyWindow = 8

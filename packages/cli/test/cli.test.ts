@@ -1349,3 +1349,63 @@ test('window policy refusals do not claim a lease', async () => {
   assert.deepEqual(helper.of('window_frame'), [])
   await rt.session.close()
 })
+
+test('holdForeground focuses before AX, keeps keys and type together and hands back once even on failure', async () => {
+  for (const fail of [false, true]) {
+    const { helper, rt } = await runtime()
+    const original = helper.request.bind(helper)
+    helper.request = async (op, fields) => {
+      const reply = await original(op, fields)
+      if (op === 'act' && fields?.act === 'type' && fail) throw new ScreenRefusal('user_active', 'interrupted')
+      return op === 'lease_clear' ? { focus_restored: true } : reply
+    }
+    const ax = { tool: 'desktop_ax', args: { window: 11 } }
+    const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['return'] } }
+    const type = { tool: 'desktop_act', args: { window: 11, act: 'type', text: 'Renamed' } }
+    const steps = [ax, keys, ax, type, keys]
+    const call = toolCall(['batch'], { 'hold-foreground': true, steps: JSON.stringify(steps) })
+    assert.equal(call.args.holdForeground, true)
+    const batch = await callTool(rt, call.name, call.args) as any
+    assert.deepEqual([batch.ok, batch.focusRestored, batch.results.length], [!fail, true, fail ? 4 : 5])
+    const sequence = helper.calls.filter(c => ['lease_set', 'act', 'lease_clear', 'ax_tree'].includes(c.op))
+    assert.deepEqual(sequence.map(c => c.fields.act ?? c.op),
+      ['lease_set', 'lease_set', 'focus', 'ax_tree', 'keys', 'ax_tree', 'type', ...fail ? [] : ['keys'], 'lease_clear'])
+    const [window, foreground] = helper.of('lease_set')
+    assert.equal(foreground!.foreground, true)
+    assert.ok(helper.of('act').every(f => f.method === 'foreground' && f.lease === window!.lease))
+    assert.deepEqual(helper.of('lease_clear').map(c => c.lease), [foreground!.lease])
+    assert.equal(rt.session.leases.get('foreground'), undefined)
+    await rt.session.close()
+  }
+})
+
+test('held batches and opening steps authorize the target before leasing', async () => {
+  const { helper, rt } = await runtime()
+  const batch = (steps: object[], holdForeground: unknown = true) => callTool(rt, 'desktop_batch', { holdForeground, steps })
+  const read = { tool: 'desktop_ax', args: { window: 12 } }
+  await assert.rejects(batch([read]), refusedAs('look_only'))
+  await assert.rejects(batch([read], 'true'), refusedAs('bad_request'))
+  await assert.rejects(batch([{ tool: 'desktop_windows' }]), refusedAs('bad_request'))
+  await assert.rejects(batch([read, { tool: 'desktop_lease', args: { action: 'release', window: 'foreground' } }]), refusedAs('bad_request'))
+  const result = await batch([{ tool: 'desktop_act', args: { window: 12, act: 'keys', keys: ['cmd+n'] } },
+    { tool: 'desktop_ax', args: { window: '$new' } }], false) as any
+  assert.equal(result.results[0].error.code, 'look_only')
+  assert.deepEqual(helper.of('lease_set'), [])
+  assert.deepEqual(helper.of('act'), [])
+  assert.equal(rt.session.leases.all().length, 0)
+  await rt.session.close()
+})
+
+test('compact is only JSON formatting and compact-steps independently drops successful act evidence', async () => {
+  const { rt } = await runtime()
+  const steps = JSON.stringify([{ tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['tab'] } }])
+  for (const compact of [true, false]) for (const drop of [true, false]) {
+    const call = toolCall(['batch'], { steps, compact, 'compact-steps': drop })
+    const batch = await callTool(rt, call.name, call.args) as any
+    assert.equal('raw' in batch.results[0].result, !drop)
+  }
+  const line = await run(...OFF, 'batch', '--compact', '--compact-steps', '--steps', '[{"tool":"desktop_policy"}]')
+  assert.equal(line.code, 0)
+  assert.equal(line.out.includes('\n'), false)
+  await rt.session.close()
+})
