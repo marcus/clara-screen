@@ -65,6 +65,22 @@ final class Round4Tests: XCTestCase {
     XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }.count, 1)
   }
 
+  func testStepRefreshesGeometryOnPressAndIntervalNotEveryMotionFrame() throws {
+    _ = try step(10, 10)
+    // Remove the window within the refresh interval: a pure motion step reuses the cached geometry without hitting WindowServer.
+    let saved = mac.windows.removeValue(forKey: 7)!
+    t = t.addingTimeInterval(0.03)
+    XCTAssertNoThrow(try step(20, 20))
+    // A button-down always refreshes immediately and catches the missing window.
+    XCTAssertEqual(code { try step(25, 25, left: true) }, .noWindow)
+    // Restore and start a fresh session; advancing past pointerRefreshInterval also refreshes on pure motion.
+    mac.windows[7] = saved
+    _ = try step(10, 10)
+    mac.windows.removeValue(forKey: 7)
+    t = t.addingTimeInterval(runner.pointerRefreshInterval + 0.01)
+    XCTAssertEqual(code { try step(15, 15) }, .noWindow)
+  }
+
   func testRightButtonPressesDragsAndReleases() throws {
     _ = try step(10, 10, right: true)
     XCTAssertEqual(kinds, ["move-left", "down-right"])

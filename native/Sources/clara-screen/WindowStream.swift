@@ -241,13 +241,34 @@ final class WindowStreams {
   private var failures: [(id: String, error: ScreenError)] = []
   private let lock = NSLock()
   private let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "clara-screen.stream-expiry"))
+  private let geoQueue = DispatchQueue(label: "clara-screen.stream-geo")
+  private var geoTick = 0
+  private var geoBusy = false
   private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
   init() {
     timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
     timer.setEventHandler { [weak self] in
       guard let self else { return }
-      lock.withLock { self.reap() }
+      let active: [WindowStream] = lock.withLock {
+        self.reap()
+        self.geoTick += 1
+        guard self.geoTick % 2 == 0, !self.geoBusy else { return [] }
+        let list = self.registry.values
+        if !list.isEmpty { self.geoBusy = true }
+        return list
+      }
+      if !active.isEmpty {
+        geoQueue.async { [weak self] in
+          defer { self?.lock.withLock { self?.geoBusy = false } }
+          for s in active {
+            if s.terminalError != nil { continue }
+            do { try s.checkGeometry() }
+            catch let e as ScreenError { s.stop(e) }
+            catch { s.stop(ScreenError(.failed, "\(error)")) }
+          }
+        }
+      }
     }
     timer.resume()
   }
@@ -320,10 +341,11 @@ final class WindowStreams {
     }
     defer { lock.withLock { registry.endAccess(id, now: now) } }
     do {
-      try stream.checkGeometry()
+      if stream.isHidden { throw ScreenError(.hiddenApp, "\(stream.window.app) is hidden from agents") }
+      try stream.checkActive()
       let frame = try stream.frame(after: options.after, timeout: options.timeout)
       let jpeg = try stream.jpeg(frame, cursor: options.cursor, crop: options.crop)
-      try stream.checkGeometry()
+      if stream.isHidden { throw ScreenError(.hiddenApp, "\(stream.window.app) is hidden from agents") }
       try stream.checkActive()
       return ["stream": id, "seq": frame.seq, "ts_ms": frame.timestampMS, "width": jpeg.width,
               "height": jpeg.height, "jpeg_base64": jpeg.base64]

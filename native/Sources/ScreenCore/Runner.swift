@@ -904,7 +904,11 @@ public final class Runner<P: Platform> {
     let pointerBefore: CGPoint
     var broughtWindowId: UInt32?
     let startedAt: Date
+    var checkedAt: Date
   }
+  /// How often a live pointer re-queries the window server between button-downs, so 30 Hz motion stays off the
+  /// window-server lock while an active SCStream is running. Button-downs and window changes always check immediately.
+  public var pointerRefreshInterval: TimeInterval = 0.5
   private let pointerLock = NSRecursiveLock()   // a step, a release and a lease ending never interleave
   private var pointerSessions: [String: PointerSession] = [:]   // by lease id
 
@@ -932,11 +936,27 @@ public final class Runner<P: Platform> {
   private func pointerStepChecked(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int, scrollUnit: ScrollUnit) throws -> JSON {
     guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
     if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
-    guard let w = platform.window(id) else { throw ScreenError(.noWindow, "window \(id) is gone") }
-    if w.minimized { throw ScreenError(.minimized, "window \(id) is minimized; restore it first") }
-    if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     let lease = try leases.check(lease: leaseID, window: id, foreground: true, now: now())
     guard lease.foreground else { throw ScreenError(.needsForeground, "pointer_step needs the foreground lease") }
+
+    // Peek at the active session without holding pointerLock across a window-server lookup, so stop_key never waits.
+    let stamp = now()
+    let existing: PointerSession? = pointerLock.withLock {
+      guard let s = pointerSessions[lease.id] else { return nil }
+      if s.window.id != id { releasePointer(forLease: lease.id, warp: true); return nil }
+      return s
+    }
+    let pressing = (left && !(existing?.leftDown ?? false)) || (right && !(existing?.rightDown ?? false))
+    let needsRefresh = existing == nil || pressing || stamp.timeIntervalSince(existing!.checkedAt) >= pointerRefreshInterval
+    let w: WindowInfo
+    if needsRefresh {
+      guard let fresh = platform.window(id) else { throw ScreenError(.noWindow, "window \(id) is gone") }
+      if fresh.minimized { throw ScreenError(.minimized, "window \(id) is minimized; restore it first") }
+      w = fresh
+    } else {
+      w = existing!.window
+    }
+    if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     let global = WindowSpace.toGlobal(CGPoint(x: x, y: y), frame: w.frame)
     guard inWindow(global, w) else { throw ScreenError(.badRequest, "(\(x), \(y)) is outside window \(id)", retryable: false) }
 
@@ -947,18 +967,19 @@ public final class Runner<P: Platform> {
         releasePointer(forLease: lease.id, warp: false)
         throw ScreenError(.userActive, "Marcus started using the Mac; the pointer was released", retryable: true)
       }
-      var session = s ?? PointerSession(window: w, lastGlobalPoint: global, pointerBefore: platform.pointer(), startedAt: now())
+      var session = s ?? PointerSession(window: w, lastGlobalPoint: global, pointerBefore: platform.pointer(), startedAt: stamp, checkedAt: stamp)
       session.window = w
+      if needsRefresh { session.checkedAt = stamp }
       var tookFocus = false
-      let pressing = (left && !session.leftDown) || (right && !session.rightDown)
-      if session.broughtWindowId != id || (!session.leftDown && !session.rightDown && !isFront(w, keyboard: false)) {
+      let pressingNow = (left && !session.leftDown) || (right && !session.rightDown)
+      if session.broughtWindowId != id || (needsRefresh && !session.leftDown && !session.rightDown && !isFront(w, keyboard: false)) {
         let frontBefore = platform.focusedPid()
         pointerSessions[lease.id] = session   // from here a failure still leaves the session to release
         tookFocus = try bringForward(w, keyboard: false, Delivery())
         session.broughtWindowId = id
         if tookFocus { noteForegroundTook(agent: lease.agent.id, brought: w.pid, over: frontBefore) }
       }
-      if pressing, !w.systemChrome, let top = platform.topWindow(at: global), top.pid != w.pid {
+      if pressingNow, !w.systemChrome, let top = platform.topWindow(at: global), top.pid != w.pid {
         pointerSessions[lease.id] = session
         throw ScreenError(.failed, "\(top.app) is in front of that point; nothing was pressed", retryable: true)
       }

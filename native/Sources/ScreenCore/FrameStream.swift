@@ -67,6 +67,8 @@ public struct FrameStreamRegistry<Value> {
     entries.compactMap { predicate($0.value.value) ? $0.key : nil }
   }
 
+  public var values: [Value] { entries.values.map(\.value) }
+
   private static func isExpired(_ entry: Entry, now: TimeInterval) -> Bool {
     entry.readers == 0 && now - entry.lastAccess >= entry.config.idleTimeoutSeconds
   }
