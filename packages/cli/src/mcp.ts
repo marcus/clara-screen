@@ -15,6 +15,8 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, ScreenRefusal,
   SocketHelperPort, VlaBackend, parsePolicyConfig,
 } from '../../core/src/index.ts'
+import { validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import type { Verification } from '../../core/src/router/session.ts'
 import type { ActionClass, AppLauncher, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.0'
@@ -111,6 +113,21 @@ const POINT_TARGET = {
   anyOf: [{ type: 'object' }, { type: 'string' }],
 }
 
+const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
+const BOOL = { type: 'boolean' }
+const EXPECT = {
+  type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }],
+  description: 'Verify all requested conditions before continuing. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000.',
+  properties: {
+    waitMs: WAIT,
+    ax: { type: 'object', additionalProperties: false, minProperties: 1, description: 'Give exactName or role, or use the named or ref target of the action.',
+      properties: { exactName: { type: 'string' }, role: { type: 'string' }, value: { type: ['string', 'number', 'boolean'] },
+        valueChanged: BOOL, focused: BOOL, selected: BOOL, exists: BOOL } },
+    window: { type: 'object', additionalProperties: false, minProperties: 1,
+      properties: { opened: BOOL, closed: BOOL, titleContains: { type: 'string' }, titleChanged: BOOL } },
+  },
+}
+
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
@@ -118,7 +135,7 @@ export const TOOLS: readonly ToolDef[] = [
     inputSchema: {
       type: 'object', required: ['window'],
       properties: {
-        verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
+        expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
         intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
         text: { type: 'string', description: 'set_field: the text to put in the field.' },
         path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Menu items from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG".' },
@@ -140,15 +157,15 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_ax',
     description: 'Read a window as text with element refs. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
-    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, ref: { type: 'string' }, menubar: { type: 'boolean' }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
+    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean' }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act. Native drag needs method foreground. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. A refusal names a blocker on the desktop in error.detail.blocker.',
+    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. A refusal names a blocker on the desktop in error.detail.blocker.',
     inputSchema: {
       type: 'object', required: ['act', 'window'],
       properties: {
-        act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
+        expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
         mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
@@ -162,7 +179,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled). activated is what was asked; front is whether the app is in front now, which an app can do by itself. An app that policy hides or makes look-only is refused before it starts.',
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled). unexpectedActivation flags a front window after a background request. An app that policy hides or makes look-only is refused before it starts.',
     inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
@@ -172,12 +189,12 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: 'Run planned steps in order on one connection. Holds the foreground across steps that request it. When available, focusRestored reports the final handback. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
+    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. When available, focusRestored reports the final handback. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
-        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, desktop_ax or desktop_look to verify.' }, args: { type: 'object' }, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
-        continueOnError: { type: 'boolean' },
+        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, desktop_ax or desktop_look to verify.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
+        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean' },
       },
     },
   },
@@ -207,14 +224,14 @@ type Args = Record<string, unknown>
 
 /** Whether a tool's result reports a failure it did not throw: an intent that did not succeed, or a pointer model run that did not finish. */
 export function toolFailed(name: string, result: unknown): boolean {
-  if (name === 'desktop_intent') return (result as { ok?: boolean }).ok === false
+  if (name === 'desktop_intent' || name === 'desktop_act') return (result as { ok?: boolean }).ok === false
   if (name === 'desktop_vla') return ((result as { results?: { ok?: boolean }[] }).results ?? []).some(r => r.ok === false)
   if (name === 'desktop_batch') return (result as { ok?: boolean }).ok === false
   return false
 }
 
 export const MAX_BATCH_STEPS = 200
-export interface BatchStepResult { tool: string; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> } }
+export interface BatchStepResult { tool: string; window?: number; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> } }
 export interface BatchResult {
   ok: boolean
   /** Steps that ran and succeeded. */
@@ -228,8 +245,22 @@ export interface BatchResult {
   unverified?: number[]
   /** The foreground lease ended and the helper checked the original app. */
   focusRestored?: boolean
+  verification?: Verification
   results: BatchStepResult[]
 }
+
+function axArgs(input: Args): Args {
+  const args = { ...input }
+  for (const [alias, name] of [['exact_name', 'exactName'], ['wait_ms', 'waitMs'], ['max_bytes', 'maxBytes']]) {
+    if (args[alias] === undefined) continue
+    if (args[name] !== undefined && args[name] !== args[alias]) throw bad(`conflicting ${alias} and ${name}`)
+    args[name] = args[alias]
+    delete args[alias]
+  }
+  return args
+}
+const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop_intent'
+const isOpened = (window: unknown) => window === '$new' || window === '$opened'
 
 function intentArgs(input: Args, prefix = ''): Args {
   if (input.intent === undefined) return input
@@ -246,8 +277,12 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   if (!Array.isArray(steps) || !steps.length) throw bad('steps is a list of {tool, args}, at least one')
   if (steps.length > MAX_BATCH_STEPS) throw bad(`a batch takes at most ${MAX_BATCH_STEPS} steps`)
   // Validate the envelope before running. Targets and refs are resolved on the desktop left by the previous step.
+  const lastAct = steps.findLastIndex(s => isMutation(s?.tool))
+  if (args.expect !== undefined && lastAct < 0) throw bad('A batch expect needs an act or intent')
+  const anchors = new Set<number>()
+  let anchor = -1
   const calls = steps.map((step, i): { tool: string; args: Args; requireEffect: boolean | 'changed' | undefined } => {
-    const s = step as { tool?: unknown; args?: unknown; requireEffect?: unknown; expectChanged?: unknown } | null
+    const s = step as { tool?: unknown; args?: unknown; waitMs?: unknown; expect?: unknown; requireEffect?: unknown; expectChanged?: unknown } | null
     if (!s || typeof s !== 'object' || typeof s.tool !== 'string') throw bad(`steps[${i}] needs a tool name`)
     if (s.tool === 'desktop_batch') throw bad(`steps[${i}]: a batch cannot hold a batch`)
     if (!TOOLS.some(t => t.name === s.tool)) throw bad(`steps[${i}]: unknown tool ${s.tool}`)
@@ -255,17 +290,31 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     const wanted = s.requireEffect ?? s.expectChanged
     if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is false, true or "changed"`)
     if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
-    const input = (s.args ?? {}) as Args
+    const input = s.tool === 'desktop_ax' ? axArgs((s.args ?? {}) as Args) : { ...((s.args ?? {}) as Args) }
+    const expectations = [input.expect, s.expect, i === lastAct ? args.expect : undefined].filter(v => v !== undefined)
+    if (expectations.length) {
+      if (!isMutation(s.tool) || expectations.length > 1) throw bad(`steps[${i}]: use one expect on an act or intent`)
+      validateExpectation(expectations[0])
+      input.expect = expectations[0]
+    }
+    if (isOpened(input.window)) {
+      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
+        throw bad(`steps[${i}]: $new needs a prior act or intent with a window number`)
+      }
+      if (s.waitMs !== undefined && input.waitMs !== undefined && s.waitMs !== input.waitMs) throw bad('conflicting window waits')
+      input.waitMs = waitBudget(s.waitMs === undefined ? input.waitMs : s.waitMs)
+      anchors.add(anchor)
+    } else if (isMutation(s.tool)) anchor = i
     // Reject conflicting names before any input.
     return { tool: s.tool, args: s.tool === 'desktop_intent' ? intentArgs(input, `steps[${i}]: `) : input, requireEffect: wanted }
   })
   // A read or a step in another window does not remove the dependency. The next input in this window decides.
-  const keyboardNext = new Set<number>()
+  const keyboardNext = new Set<number | '$new'>()
   for (const call of calls.toReversed()) {
     if (call.tool !== 'desktop_act' && call.tool !== 'desktop_intent') continue
-    const window = Number(call.args.window)
+    const window = isOpened(call.args.window) ? '$new' : Number(call.args.window)
     const action = call.tool === 'desktop_act' ? call.args.act : call.args.verb
-    if (keyboardNext.has(window) && (action === 'click' || action === 'press')) call.requireEffect ??= true
+    if (keyboardNext.has(window) && (action === 'click' || action === 'press') && !call.args.expect) call.requireEffect ??= true
     if ((action === 'type' || action === 'keys') && call.args.target === undefined) keyboardNext.add(window)
     else keyboardNext.delete(window)
   }
@@ -273,6 +322,8 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   const results: BatchStepResult[] = []
   let failedAt: number | undefined
   let focusRestored: boolean | undefined
+  let verification: Verification | undefined
+  let resolveOpened: Awaited<ReturnType<DesktopSession['watchOpened']>> | undefined
   // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
   // focus does not go back to the previous app (and close a context menu) between steps. Given back once at the end.
   await runtime.session.withForegroundHold(runtime.caller, async () => {
@@ -280,25 +331,50 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       const t0 = Date.now()
       let entry: BatchStepResult
       try {
-        const result = await callTool(runtime, call.tool, call.args)
-        entry = { tool: call.tool, ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
-        if (entry.ok && (call.tool === 'desktop_act' || call.tool === 'desktop_intent')) {
+        const input = { ...call.args }
+        let resolved: number | undefined
+        if (anchors.has(i)) {
+          resolveOpened = undefined
+          resolveOpened = await runtime.session.watchOpened(runtime.caller, windowOf(input))
+        }
+        if (isOpened(input.window)) {
+          if (!resolveOpened) throw bad('The opening step failed')
+          const child = await resolveOpened(waitBudget(input.waitMs))
+          input.window = resolved = child.window
+          if (call.tool === 'desktop_act') {
+            if (input.generation !== undefined && input.generation !== child.generation) throw new ScreenRefusal('stale_generation', 'Unexpected window generation')
+            input.generation = child.generation
+          }
+          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role)) delete input.waitMs
+          else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
+        }
+        const result = await callTool(runtime, call.tool, input)
+        entry = { tool: call.tool, ...(resolved !== undefined ? { window: resolved } : {}), ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
+        if (i === lastAct && args.expect !== undefined && isObject(result)) verification = result.verification as Verification
+        if (entry.ok && isMutation(call.tool)) {
+          const verified = isObject(result) && isObject(result.verification) && result.verification.outcome === 'verified'
           const intercepted = call.tool === 'desktop_act' && isObject(result) && result.blockedBy
           const missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
             : call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
-          else if (effectOf(result) !== 'changed') unverified.push(i)
+          else if (!verified && effectOf(result) !== 'changed') unverified.push(i)
+          if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
+            const { raw, ...receipt } = result
+            entry.result = receipt
+          }
         }
       } catch (error) {
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
+      if (!entry.ok && anchors.has(i)) resolveOpened = undefined
       results.push(entry)
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
     }
   }, restored => { focusRestored = restored })
   return {
     ...(focusRestored !== undefined ? { focusRestored } : {}),
+    ...(verification ? { verification } : {}),
     ok: failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
     ...(unverified.length ? { unverified } : {}),
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
@@ -314,6 +390,9 @@ export function effectOf(result: unknown): string | undefined {
 }
 function effectMissed(step: number, result: unknown, required: true | 'changed'): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
+  const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
+  if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
+    { retryable: false, detail: { step, effect, incidentalChange: true } })
   if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
   const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
@@ -419,12 +498,13 @@ const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(k
 export async function callTool(runtime: Runtime, name: string, args: Args = {}): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
+  if (isMutation(name) && args.expect !== undefined) validateExpectation(args.expect)
   switch (name) {
     case 'desktop_intent': {
       args = intentArgs(args)
       if (!INTENT_VERBS.includes(args.verb as Intent['verb'])) throw bad(`verb is one of ${INTENT_VERBS.join(', ')}`)
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
-      const picked = pick(args, ['verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
+      const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split('>').map(part => part.trim())
       const intent = { ...picked, window: windowOf(args) } as unknown as Intent
@@ -436,10 +516,10 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
     }
-    case 'desktop_ax': return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'maxBytes']) })
+    case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'maxBytes']) })
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
-      const picked = pick(args, ['act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
+      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
       for (const key of ['target', 'to']) if (picked[key] !== undefined) picked[key] = actTargetOf(picked[key], key)
       if (picked.path !== undefined) {
         if (!Array.isArray(picked.path)) throw bad('path is a list of targets')
@@ -448,7 +528,12 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
       return session.act(caller, request)
     }
-    case 'desktop_vla': return { results: await session.vla(caller, { window: windowOf(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) }) }
+    case 'desktop_vla': {
+      const results = await session.vla(caller, { window: windowOf(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
+      const focusRestored = results.find(r => r.tookFocus)?.focusRestored
+      return { results, ...(results.some(r => r.tookFocus !== undefined) ? { tookFocus: results.some(r => r.tookFocus) } : {}),
+        ...(focusRestored !== undefined ? { focusRestored } : {}) }
+    }
     case 'desktop_open': {
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')
       return session.open(caller, { app: args.app, ...(args.activate === true ? { activate: true } : {}), ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })

@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
@@ -25,8 +26,9 @@ import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
-import { IntentRouter, describeIntent } from './router.ts'
-import type { Intent, IntentResult, RouteContext, RouteStep, TargetInput, TargetSpec } from './types.ts'
+import { IntentRouter, clickEvidence, describeIntent } from './router.ts'
+import type { CheckedRoute } from './router.ts'
+import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec } from './types.ts'
 
 export interface SessionOptions {
   registry: CapabilityRegistry
@@ -70,6 +72,84 @@ export interface SessionOptions {
   now?(): number
 }
 
+export interface Expectation {
+  ax?: { exactName?: string; role?: string; value?: string | number | boolean; valueChanged?: boolean; selected?: boolean; focused?: boolean; exists?: boolean }
+  window?: { opened?: boolean; closed?: boolean; titleContains?: string; titleChanged?: boolean }
+  waitMs?: number
+}
+type Verdict = 'verified' | 'failed' | 'inconclusive'
+export interface Verification {
+  outcome: Verdict
+  reads: number
+  waitedMs: number
+  checks: Record<string, Verdict>
+  matches?: number
+  ref?: string
+  opened?: number[]
+  reason?: string
+}
+
+type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean }
+type OwnerSnapshot = { owner: WindowInfo; windows: WindowInfo[] }
+const sameOwner = (a: WindowInfo, b: WindowInfo) => a.pid === b.pid && a.bundle === b.bundle && !!a.systemChrome === !!b.systemChrome && a.panelFor === b.panelFor
+const openedSince = (before: OwnerSnapshot, after: WindowInfo[]) => {
+  const { owner, windows } = before
+  const known = new Set(windows.map(w => w.window))
+  return after.filter(w => !known.has(w.window) && !w.minimized && w.onScreen !== false && (
+    (owner.bundle && owner.bundle === w.bundle && owner.pid === w.pid && owner.panelFor === w.panelFor && (owner.pid !== undefined || owner.app === w.app))
+    || (w.bundle?.toLowerCase() === PANEL_SERVICE_BUNDLE && owner.app && w.panelFor === owner.app)
+  ))
+}
+
+export function waitBudget(value: unknown = 1000): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 30_000) throw new ScreenRefusal('bad_request', 'waitMs must be an integer from 0 to 30000')
+  return value
+}
+
+export function validateExpectation(value: unknown): asserts value is Expectation {
+  const invalid = (message: string): never => { throw new ScreenRefusal('bad_request', 'expect ' + message) }
+  if (!isObject(value) || Object.keys(value).some(k => !['ax', 'window', 'waitMs'].includes(k))
+      || (value.ax === undefined && value.window === undefined)) return invalid('needs ax or window and optional waitMs')
+  waitBudget(value.waitMs)
+  for (const [section, keys] of [['ax', ['exactName', 'role', 'value', 'valueChanged', 'selected', 'focused', 'exists']],
+    ['window', ['opened', 'closed', 'titleContains', 'titleChanged']]] as const) {
+    const obj = value[section]
+    if (obj === undefined) continue
+    if (!isObject(obj) || !Object.keys(obj).length) return invalid(section + ' must be a nonempty object')
+    for (const [key, field] of Object.entries(obj)) {
+      if (!(keys as readonly string[]).includes(key)) invalid('does not support ' + section + '.' + key)
+      if (['exactName', 'role', 'titleContains'].includes(key)) {
+        if (typeof field !== 'string' || !field.trim()) invalid(key + ' must be a nonempty string')
+      } else if (key === 'value') {
+        if (typeof field !== 'string' && typeof field !== 'boolean' && !Number.isFinite(field)) invalid('value must be text, a number or a boolean')
+      } else if (typeof field !== 'boolean') invalid(key + ' must be a boolean')
+    }
+    if (obj.exists === false && Object.keys(obj).some(k => !['exactName', 'role', 'exists'].includes(k))) invalid('cannot test the state of an absent element')
+  }
+}
+
+function compare<T>(actual: T | undefined, wanted: T): Verdict {
+  return actual === undefined ? 'inconclusive' : actual === wanted ? 'verified' : 'failed'
+}
+function changed<T>(before: T | undefined, after: T | undefined): boolean | undefined {
+  return before === undefined || after === undefined ? undefined : before !== after
+}
+
+/** The budget limits starting new reads. An in-flight helper operation has its own deadline. */
+async function poll<T>(ms: number, read: () => Promise<T>, done: (result: T) => boolean) {
+  const start = performance.now()
+  let reads = 0
+  let result: T
+  do {
+    result = await read()
+    reads++
+    const left = ms - (performance.now() - start)
+    if (done(result) || left <= 0) break
+    await sleep(Math.min(100, Math.max(5, left / 2)))
+  } while (performance.now() - start < ms)
+  return { result, reads, waitedMs: Math.round(performance.now() - start) }
+}
+
 export type PointInput = ActTarget | ShotPoint
 export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
   /** A named target must resolve to one live AX ref in a fresh, complete read. */
@@ -81,9 +161,14 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   /** Marks the act as one that needs the strictest class, whatever the app. */
   sensitive?: boolean
   targetDescription?: string
+  expect?: Expectation
 }
 export interface SessionActResult extends ActResult {
   matchedMenu?: string
+  incidentalChange?: true
+  verification?: Verification
+  ok?: boolean
+  error?: ReturnType<ScreenRefusal['toJSON']>
 }
 export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
@@ -658,7 +743,7 @@ export class DesktopSession {
       await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
       return this.readAx(query)
     }
-    if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30_000) throw new ScreenRefusal('bad_request', 'waitMs must be an integer from 0 to 30000')
+    waitBudget(waitMs)
     const filters = [query.query, query.exactName, query.role].filter(v => v !== undefined)
     if (!filters.length || filters.some(v => typeof v !== 'string' || !v.trim()) || query.skeleton) {
       throw new ScreenRefusal('bad_request', 'an AX wait needs a nonempty query, role or exactName without skeleton')
@@ -709,6 +794,182 @@ export class DesktopSession {
     }
   }
 
+  // Postconditions use fresh observations under the caller's policy. Never infer absence from a cached,
+  // incomplete or failed read, or from a helper failure hidden by a still-connected CDP page.
+  private async ownerWindows(info: WindowInfo): Promise<WindowInfo[]> {
+    if (info.window < 0) return this.registry.virtualWindows()
+    const reply = await this.requireHelper().request('windows', info.bundle ? { owner_bundle: info.bundle } : {})
+    if (!Array.isArray(reply.windows)) throw new ScreenRefusal('unavailable', 'Missing window list')
+    return reply.windows.map(windowFromHelper).filter((w: WindowInfo) =>
+      this.policy.access(w.bundle) !== 'hidden' && (this.systemChrome || !w.systemChrome))
+  }
+
+  private async snapshot(info: WindowInfo): Promise<OwnerSnapshot> {
+    const windows = await this.ownerWindows(info)
+    const owner = windows.find(w => w.window === info.window)
+    if (!owner || !sameOwner(owner, info)) throw new ScreenRefusal('no_window', 'The original window is gone or has changed owner.')
+    return { owner, windows }
+  }
+
+  /** Take the baseline just before the opening act. Reuse the same binding for later reads and input.
+   * Listing never grants input permission. Recheck the live owner and geometry after taking the lease. */
+  async watchOpened(caller: Caller, window: number): Promise<(waitMs?: number) => Promise<WindowInfo>> {
+    await this.authorize(caller, 'observe.metadata')
+    const info = await this.windowInfo(window)
+    if (window < 0 || !info.bundle || this.policy.access(info.bundle) === 'hidden') throw new ScreenRefusal('no_window', 'A new window needs a visible native owner.')
+    // Do not include windows someone else opened while we waited for the parent.
+    const openingLease = await this.lease(caller, window)
+    const before = await this.snapshot(info)
+    let bound: WindowInfo | undefined
+    const candidates = async () => {
+      if (this.leases.get(window) !== openingLease) throw new ScreenRefusal('not_held', 'The opening window lease ended.')
+      const { owner, windows } = await this.snapshot(info)
+      if (changed(before.owner.generation, owner.generation)) throw new ScreenRefusal('stale_generation', 'The opening window changed generation.')
+      return openedSince(before, windows)
+    }
+    const check = (expected: WindowInfo, actual: WindowInfo) => {
+      if (actual.window !== expected.window || !sameOwner(expected, actual)) throw new ScreenRefusal('no_window', 'The newly opened window changed owner or was replaced.')
+      if (changed(expected.generation, actual.generation) || expected.frame.width !== actual.frame.width || expected.frame.height !== actual.frame.height) {
+        throw new ScreenRefusal('stale_generation', 'The newly opened window changed generation or size.')
+      }
+      if ('heldBy' in actual && actual.heldBy && actual.heldBy !== caller.id) throw new ScreenRefusal('busy', 'Another caller holds the newly opened window.')
+    }
+    return async waitMs => {
+      const { result, waitedMs } = await poll(waitBudget(waitMs), candidates, list => list.length !== 0)
+      if (result.length !== 1) throw new ScreenRefusal(result.length ? 'stale_ref' : 'timeout',
+        result.length ? 'Several new windows match. Choose a window number.' : 'No new window appeared for the owner.',
+        { detail: { matches: result.length, windows: result.map(w => w.window), waitedMs } })
+      const child = result[0]!
+      check(bound ?? child, child)
+      const held = this.leases.holds(child.window, caller.id)
+      const lease = await this.lease(caller, child.window, 0)
+      try {
+        const again = await candidates()
+        if (again.length !== 1) throw new ScreenRefusal('stale_ref', 'The set of new windows changed during acquisition.', { detail: { matches: again.length } })
+        check(child, again[0]!)
+        const live = await this.helperWindow(child.window) ?? again[0]!
+        check(child, live)
+        // Current native listings give geometry, while a fresh AX read carries the generation.
+        let generation = live.generation ?? child.generation
+        if (generation === undefined && this.registry.ax) {
+          await this.authorize(caller, 'observe.ax', live)
+          const tree = await this.registry.ax.tree({ window: child.window, fresh: true, maxBytes: 512, maxDepth: 1 })
+          if (tree.raw.cached || tree.window !== child.window) throw new ScreenRefusal('stale_generation', 'No fresh generation for the new window.')
+          generation = tree.generation
+        }
+        if (!Number.isInteger(generation)) throw new ScreenRefusal('stale_generation', 'The new window has no verified generation.')
+        if (this.leases.get(child.window) !== lease || this.leases.get(window) !== openingLease) throw new ScreenRefusal('not_held', 'The new window lease ended.')
+        const resolved = { ...live, generation }
+        if (bound) check(bound, resolved)
+        bound = resolved
+        this.windowCache.set(child.window, { info: resolved, at: this.now() })
+        return resolved
+      } catch (error) {
+        if (!held && this.leases.get(child.window) === lease) await this.release(caller, child.window)
+        throw error
+      }
+    }
+  }
+
+  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string): Promise<AxObservation | undefined> {
+    const ax = this.registry.ax
+    if (!ax || info.window < 0) return undefined
+    const { exactName, role } = query
+    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536 })
+    if (tree.window !== info.window || tree.truncated || tree.raw.cached || tree.raw.timed_out) return undefined
+    const nodes = parseAxText(tree.text)
+    if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs || tree.raw.omitted > 0) return undefined
+    const unique = ref ?? tree.uniqueRef
+    const matches = nodes.filter(n => unique ? n.ref === unique :
+      (!role || normaliseRole(n.role) === normaliseRole(role)) && (!exactName || n.label === exactName))
+    // The native exact-name filter also matches folded punctuation and AX subroles.
+    if (!matches.length && (tree.refs || ref)) return undefined
+    if (matches.length !== 1) return { matches: matches.length }
+    const node = matches[0]!
+    const flags = node.rest.replace(/"(?:[^"\\]|\\.)*"/g, '').split(/\s+/)
+    let value = node.value
+    let focused = flags.includes('focused') || flags.includes('focused=true')
+    let selected = flags.includes('selected') || flags.includes('selected=true') ? true : flags.includes('selected=false') ? false : undefined
+    // The outline omits empty values and shortens long ones. Use the live ref when the text is lossy.
+    const needsValue = query.value !== undefined || query.valueChanged !== undefined
+    if ((needsValue && (value === undefined || /[…']/.test(value))) || (query.selected !== undefined && selected === undefined && value === undefined)) {
+      const full = ref ? tree : await ax.tree({ window: info.window, ref: node.ref, fresh: true, maxDepth: 1 })
+      const element = full.raw.element
+      if (full.raw.cached || full.raw.timed_out || full.generation !== tree.generation || full.window !== info.window) return undefined
+      if (isObject(element) && element.ref === node.ref && !element.secure) {
+        value = typeof element.value === 'string' && element.value.length < 32768 ? element.value : undefined
+        if (typeof element.selected === 'boolean') selected = element.selected
+        if (typeof element.focused === 'boolean') focused = element.focused
+      } else if (needsValue) value = undefined
+    }
+    // For binary controls AXValue is the selection state. Ordinary rows without AXSelected are unknown.
+    if (selected === undefined && ['radiobutton', 'checkbox', 'switch', 'tab'].includes(normaliseRole(node.role))) {
+      if (value === '1' || value === 'true') selected = true
+      if (value === '0' || value === 'false') selected = false
+    }
+    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected }
+  }
+
+  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown): Promise<() => Promise<Verification>> {
+    validateExpectation(expect)
+    const win = expect.window
+    let ax = expect.ax
+    let ref: string | undefined
+    if (ax && !ax.exactName && !ax.role) {
+      const spec = isObject(target) ? target : {}
+      const name = typeof target === 'string' ? target : spec.exactName ?? spec.name
+      if (typeof spec.ref === 'string' && spec.ref) ref = spec.ref
+      else if (typeof name === 'string' && name.trim()) ax = { ...ax, exactName: name, ...(typeof spec.role === 'string' ? { role: spec.role } : {}) }
+      else throw new ScreenRefusal('bad_request', 'expect.ax needs an exactName or role when the action has no named or ref target.')
+    }
+    if (ax) await this.authorize(caller, 'observe.ax', info)
+    if (win) await this.authorize(caller, 'observe.metadata', info)
+    const before = win ? await this.snapshot(info) : undefined
+    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref) : undefined
+    return async () => {
+      const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'>> => {
+        const checks: Verification['checks'] = {}
+        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened'> = {}
+        try {
+          if (!this.leases.holds(info.window, caller.id)) throw new ScreenRefusal('not_held', 'The target lease ended.')
+          if (win && before) {
+            const after = await this.ownerWindows(info)
+            const current = after.find(w => w.window === info.window)
+            if (current && !sameOwner(current, info)) throw new ScreenRefusal('no_window', 'Window ownership changed.')
+            if (win.opened !== undefined) {
+              evidence.opened = openedSince(before, after).map(w => w.window)
+              checks.opened = compare(evidence.opened.length > 0, win.opened)
+            }
+            if (win.closed !== undefined) checks.closed = compare(!current, win.closed)
+            if (win.titleContains !== undefined) checks.titleContains = compare(current?.title?.includes(win.titleContains), true)
+            if (win.titleChanged !== undefined) checks.titleChanged = compare(changed(before.owner.title, current?.title), win.titleChanged)
+          }
+          if (ax) {
+            const current = await this.helperWindow(info.window) ?? await this.windowInfo(info.window)
+            if (!sameOwner(current, info)) throw new ScreenRefusal('no_window', 'Window ownership changed.')
+            const hit = await this.observeAx(info, ax, ref)
+            if (hit) Object.assign(evidence, { matches: hit.matches, ref: hit.ref })
+            checks.exists = compare(hit && hit.matches > 0, ax.exists ?? true)
+            if (ax.value !== undefined) checks.value = compare(hit?.value, String(ax.value))
+            if (ax.focused !== undefined) checks.focused = compare(hit?.focused, ax.focused)
+            if (ax.selected !== undefined) checks.selected = compare(hit?.selected, ax.selected)
+            if (ax.valueChanged !== undefined) {
+              const same = prior && prior.ref && prior.ref === hit?.ref && prior.generation === hit.generation
+              checks.valueChanged = compare(same ? changed(prior.value, hit?.value) : undefined, ax.valueChanged)
+            }
+          }
+        } catch (error) {
+          return { outcome: 'inconclusive', checks, ...evidence, reason: error instanceof ScreenRefusal ? error.code : 'read_failed' }
+        }
+        const values = Object.values(checks)
+        const outcome = values.includes('failed') ? 'failed' : values.includes('inconclusive') ? 'inconclusive' : 'verified'
+        return { outcome, checks, ...evidence }
+      }
+      const { result, reads, waitedMs } = await poll(waitBudget(expect.waitMs), read, r => r.outcome === 'verified' || !!r.reason)
+      return { ...result, reads, waitedMs }
+    }
+  }
+
   // Plumbing: actuation
 
   private requireHelper() {
@@ -737,7 +998,7 @@ export class DesktopSession {
    */
   async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
     const info = await this.windowInfo(request.window)
-    const { sensitive, targetDescription, method, target, to, path, ...rest } = request
+    const { sensitive, targetDescription, method, target, to, path, expect, ...rest } = request
     const foreground = method === 'foreground'
     const actionClass = this.actClass(info, foreground, sensitive)
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
@@ -767,17 +1028,33 @@ export class DesktopSession {
         ...(to ? { to: this.target(to, info) } : {}),
         ...(path ? { path: path.map(p => this.target(p, info)) } : {}),
       }
+      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
       if (foreground) leave = await this.enterForeground(caller, describe)
       const page = this.registry.cdpFor(request.window)
-      result = method === 'cdp' || (page && request.window < 0)
-        ? await this.actOnPage(request.window, { ...rest, ...points })
-        : await this.requireHelper().act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
+      try {
+        result = method === 'cdp' || (page && request.window < 0)
+          ? await this.actOnPage(request.window, { ...rest, ...points })
+          : await this.requireHelper().act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
+      } catch (error) {
+        if (!verify || !(error instanceof ScreenRefusal) || !['timeout', 'unavailable'].includes(error.code)) throw error
+        // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
+        result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
+      }
+      if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
+        result = clickEvidence(result, request.button, info.systemChrome)
+      }
+      if (verify) {
+        result.verification = await verify()
+        result.ok = result.verification.outcome === 'verified' && !result.blockedBy && !result.error
+        if (!result.ok) result.error ??= new ScreenRefusal('no_effect', result.blockedBy ? 'Another window took the input.' :
+          `Postcondition ${result.verification.outcome}. Inspect the result before sending more input.`, { retryable: false }).toJSON()
+      }
       if (request.act === 'keys' && result.methodUsed === 'ax_menu') {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
         if (typeof menu === 'string') result.matchedMenu = menu
       }
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
       return result
     } catch (error) {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
@@ -789,7 +1066,7 @@ export class DesktopSession {
         if (restored !== undefined) {
           result.focusRestored = restored
           result.raw = { ...result.raw, focus_restored: restored }
-        } else {
+        } else if (result.methodUsed === 'foreground') {
           delete result.focusRestored
           const { focus_restored, ...raw } = result.raw
           result.raw = raw
@@ -874,7 +1151,7 @@ export class DesktopSession {
    * An intent verb, routed. Always resolves: a refusal (policy, a busy window, a missing backend) comes back as
    * `ok: false` with `error`, so a caller handles one shape.
    */
-  async intent(caller: Caller, intent: Intent): Promise<IntentResult> {
+  async intent(caller: Caller, intent: Intent & { expect?: Expectation }): Promise<IntentResult & { verification?: Verification }> {
     const started = this.now()
     const refused = (error: unknown): IntentResult => {
       const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('bad_request', error instanceof Error ? error.message : String(error))
@@ -883,6 +1160,7 @@ export class DesktopSession {
     let info: WindowInfo
     let lease: Lease
     let routed: Intent
+    let verify: (() => Promise<Verification>) | undefined
     try {
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.
@@ -891,6 +1169,7 @@ export class DesktopSession {
       if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
       routed = this.withPoints(intent, info)
       lease = await this.lease(caller, intent.window)
+      if (intent.expect !== undefined) verify = await this.prepareVerification(caller, info, intent.expect, 'target' in intent ? intent.target : undefined)
     } catch (error) {
       const result = refused(error)
       // A prompt only a person can clear is named even when nothing was attempted.
@@ -901,8 +1180,8 @@ export class DesktopSession {
     }
     const describe = describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     let restored: boolean | undefined
-    const ctx: RouteContext = {
-      lease: lease.id, frame: info.frame,
+    const ctx: CheckedRoute = {
+      verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       gate: async step => {
         const foreground = isForegroundStep(step)
         if (step.startsWith('vla')) await this.authorize(caller, 'observe.pixels', info)
@@ -918,7 +1197,7 @@ export class DesktopSession {
     const result = await this.router.run(routed, ctx)
     const last = result.attempts.at(-1)?.backend
     if (last && isForegroundStep(last)) {
-      const receipt = result.ok ? result : result.error
+      const receipt = result.backendUsed ? result : result.error
       if (receipt) {
         if (Array.isArray(receipt.detail?.vla)) noteVlaHandback(receipt.detail.vla, restored)
         if (restored !== undefined) receipt.detail = { ...receipt.detail, focusRestored: restored }

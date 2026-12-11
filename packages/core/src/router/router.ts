@@ -17,6 +17,7 @@ import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilit
 import type { VlaRunResult } from '../capabilities/vla-backend.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { Point } from '../types.ts'
+import type { Verification } from './session.ts'
 import { AUTO_ROUTES } from './types.ts'
 import type {
   ClickIntent, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
@@ -78,6 +79,25 @@ export function describeTarget(target: TargetInput): string | undefined {
   return role ? `the "${label}" ${role}` : `"${label}"`
 }
 
+/** A change elsewhere in the window cannot establish that a left click reached its target. */
+export function clickEvidence(result: ActResult, button?: string, systemChrome?: boolean): ActResult & { incidentalChange?: true } {
+  if (button === 'right' || systemChrome || result.effect !== 'changed') return result
+  if (result.raw.window_title === undefined && !result.chromeOpened && !result.chromeClosed) return result
+  return { ...result, effect: 'unknown', incidentalChange: true }
+}
+
+export type CheckedRoute = RouteContext & { verify?: () => Promise<Verification>; systemChrome?: boolean }
+
+/** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
+ * pre-delivery refusal makes another route safe while checking a mutation. */
+function possiblyDelivered(outcome: Outcome): boolean {
+  if (outcome.ok) return true
+  if (outcome.code === 'not_found') return !!outcome.detail
+  if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
+  if (outcome.detail?.helper && outcome.retryable === true) return false
+  return !TERMINAL.has(outcome.code)
+}
+
 export class IntentRouter {
   readonly registry: CapabilityRegistry
   private options: RouterOptions
@@ -114,12 +134,13 @@ export class IntentRouter {
     return pool.filter(s => steps.includes(s))
   }
 
-  async run(intent: Intent, ctx: RouteContext = {}): Promise<IntentResult> {
+  async run(intent: Intent, ctx: CheckedRoute = {}): Promise<IntentResult & { verification?: Verification }> {
     const started = this.now()
     const attempts: RouteAttempt[] = [], skipped: RouteSkip[] = []
     const strategy = intent.strategy ?? 'auto'
+    let verification: Verification | undefined
     const finish = (result: Partial<IntentResult> & { ok: boolean }): IntentResult => ({
-      verb: intent.verb, triedBackends: attempts.map(a => a.backend), attempts, skipped, elapsedMs: this.now() - started, ...result,
+      verb: intent.verb, triedBackends: attempts.map(a => a.backend), attempts, skipped, elapsedMs: this.now() - started, ...result, ...(verification ? { verification } : {}),
     })
 
     const bad = this.invalid(intent)
@@ -150,13 +171,28 @@ export class IntentRouter {
       }
       const t0 = this.now()
       let outcome: Outcome
+      let attempted = false
       let after: void | (() => void | Promise<void>) = undefined
       try {
         after = await ctx.gate?.(step, intent)
+        attempted = true
         outcome = await route.run()
       } catch (thrown) {
         outcome = this.fromThrown(thrown)
         blocker ??= blockerFromError(thrown, this.registry.surface)
+      }
+      try {
+        // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
+        // model, a dropped response or a negative effect probe may all have delivered input.
+        if (ctx.verify && attempted && possiblyDelivered(outcome)) {
+          verification = await ctx.verify()
+          if (!outcome.ok) outcome = { ...outcome, terminal: true, retryable: false }
+          else if (verification.outcome !== 'verified') {
+            attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
+            return finish({ ok: false, backendUsed: step, detail: outcome.detail,
+              error: { code: 'no_effect', retryable: false, message: `Postcondition ${verification.outcome}. Inspect the result before sending more input.` } })
+          }
+        }
       } finally {
         try { await after?.() } catch { /* a cleanup must not hide the outcome */ }
       }
@@ -306,8 +342,12 @@ export class IntentRouter {
 
   // click: ax -> cdp -> vla (only when healthy) -> window_event -> foreground
 
-  private clickRoutes(intent: ClickIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+  private clickRoutes(intent: ClickIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window } = intent, t = spec(intent.target), r = this.registry
+    const clicked = (result: ActResult, extra?: Record<string, unknown>) => {
+      const checked = clickEvidence(result, intent.button, ctx.systemChrome)
+      return this.acted(checked, { ...extra, ...(checked.incidentalChange ? { incidentalChange: true } : {}) })
+    }
     const instruction = intent.hint ?? (describeTarget(t) ? `${intent.button === 'right' ? 'Right-click' : (intent.count ?? 1) > 1 ? 'Double-click' : 'Click'} ${describeTarget(t)}` : undefined)
     const eventRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
@@ -315,7 +355,7 @@ export class IntentRouter {
       run: async () => {
         const target = await this.helperTarget(window, t)
         if (!target) return notFound(describeTarget(t) ?? 'the target')
-        return this.acted(await backend!.click(window, target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }))
+        return clicked(await backend!.click(window, target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }))
       },
     })
     return {
@@ -327,7 +367,7 @@ export class IntentRouter {
         run: async () => {
           const ref = await this.axRef(window, t)
           if (!ref) return notFound(describeTarget(t) ?? 'the element')
-          return this.acted(intent.button === 'right' ? await r.ax!.action(window, ref, 'menu', ctx.lease) : await r.ax!.press(window, ref, ctx.lease), { ref })
+          return clicked(intent.button === 'right' ? await r.ax!.action(window, ref, 'menu', ctx.lease) : await r.ax!.press(window, ref, ctx.lease), { ref })
         },
       },
       cdp: {

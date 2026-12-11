@@ -24,6 +24,7 @@ Commands
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
+                                        unexpectedActivation flags a front window after a background request
   quit --app "TextEdit" [--timeout-ms n]
                                         ask an app to quit and wait for it to go. quit: false with timedOut means it
                                         is still there, usually asking about unsaved changes: windows is what it shows
@@ -47,15 +48,25 @@ Commands
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
+  act and intent accept --expect '{"ax":{"exactName":"Subject","focused":true},"waitMs":1500}'
+         AX checks use exactName, role or the named/ref target plus value, valueChanged, selected, focused or exists.
+         Window checks take opened, closed, titleContains or titleChanged. All checks must verify.
+         verification.outcome is verified, failed or inconclusive. Inspect before repeating a mutation.
+         A single auto command shortcut reports matchedMenu or needs_foreground for a disabled item.
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         click or press before untargeted keys/type in that window stops on no_effect by default
-                                        requireEffect false opts out, true rejects no_effect, "changed" rejects unknown too
+                                        requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
+                                        "changed" rejects unknown too
                                         ok covers delivery and checks. unverified lists steps without observed changes
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
+                                        expect goes on a step or its args. Batch --expect checks the final act or intent
+                                        window "$new" or "$opened" waits for one new same-owner window after an act or intent
+                                        waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
+                                        --compact omits raw data from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"
   lease list|hold|release [--window N|foreground]
   tools                                 the tool table shared with the MCP server
@@ -132,6 +143,8 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
   const [command, sub] = positional
   // `foreground` names the one lease that is not a window.
   const window = text(flags, 'window') === 'foreground' ? undefined : number(flags, 'window')
+  const condition = text(flags, 'expect')
+  const expect = condition === undefined ? undefined : json(condition, 'expect')
   switch (command) {
     case 'health': return { name: 'desktop_health', args: defined({ force: flags.force }) }
     case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'] }) }
@@ -151,7 +164,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       return {
         name: 'desktop_intent',
         args: defined({
-          verb: sub.replace(/-/g, '_'), window, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
+          verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
           text: text(flags, 'text'), path: path?.startsWith('[') ? json(path, 'path') : path?.split('>').map(s => s.trim()).filter(Boolean),
           targetText: text(flags, 'target-text'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
           button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'),
@@ -164,7 +177,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         name: 'desktop_act',
         args: defined({
           // `--from` is what intent drag calls the start, so act takes it too.
-          act: sub.replace(/-/g, '_'), window, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
+          act: sub.replace(/-/g, '_'), window, expect, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
           text: text(flags, 'text'), keys: text(flags, 'keys')?.split(',').map(s => s.trim()).filter(Boolean), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
           unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
@@ -181,7 +194,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       if (given.startsWith('@')) { try { source = readFileSync(given.slice(1), 'utf8') } catch (error) { throw new UsageError(`--steps: cannot read ${given.slice(1)} (${(error as Error).message})`) } }
       const steps = json(source, 'steps')
       if (!Array.isArray(steps)) throw new UsageError('--steps must be a JSON list')
-      return { name: 'desktop_batch', args: defined({ steps, continueOnError: flags['continue-on-error'] }) }
+      return { name: 'desktop_batch', args: defined({ steps, expect, compact: flags.compact, continueOnError: flags['continue-on-error'] }) }
     }
     case 'cdp': { const params = text(flags, 'params'); return { name: 'desktop_cdp', args: defined({ window, method: text(flags, 'method'), params: params ? json(params, 'params') : undefined }) } }
     case 'lease': { const w = text(flags, 'window'); return { name: 'desktop_lease', args: defined({ action: sub ?? 'list', window: w === 'foreground' ? w : window }) } }

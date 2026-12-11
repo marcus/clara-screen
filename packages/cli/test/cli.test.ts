@@ -28,6 +28,7 @@ writeFileSync(SHOT, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
 process.env.CLARA_SCREEN_SHOTS_FILE = 'off'
 // Nothing here may reach a real screen: the helper is off for every process we start.
 const ENV = { ...process.env, CLARA_SCREEN_SOCKET: 'off', CLARA_SCREEN_SHOTS_FILE: 'off', CLARA_SCREEN_POLICY: POLICY, CLARA_SCREEN_VLA_URLS: '', CLARA_SCREEN_CDP_URL: '', CLARA_SCREEN_CALLER: '', CLARA_SCREEN_AUDIT: '' }
+const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
 const OFF = ['--socket', 'off', '--policy', POLICY]
 
 /** Runs the CLI in this process and collects what it printed. */
@@ -280,7 +281,6 @@ test('open starts an app in the background, waits for its window, and only comes
   assert.equal(launches.length, 3)
 
   // Policy decides on the app's bundle id before it runs: look-only, hidden by default, and unknown apps start nothing.
-  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
   await assert.rejects(callTool(rt, 'desktop_open', { app: 'Notes' }), refusedAs('look_only'))
   await assert.rejects(callTool(rt, 'desktop_open', { app: '1Password' }), refusedAs('hidden_app'))
   await assert.rejects(callTool(rt, 'desktop_open', { app: 'Nope' }), (e: unknown) => refusedAs('unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'no_such_app')
@@ -313,7 +313,6 @@ test('quit asks an app to stop from the command line and over MCP, and the help 
   const tool = TOOLS.find(t => t.name === 'desktop_quit')!
   assert.deepEqual((tool.inputSchema as { required: string[] }).required, ['app'])
 
-  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
   const IDS: Record<string, string> = { textedit: 'com.apple.TextEdit', notes: 'com.apple.Notes', '1password': 'com.1password.1password' }
   const doc = { window: 51, bundle: 'com.apple.TextEdit', app: 'TextEdit', title: 'Untitled', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }
   const sheet = { window: 52, bundle: 'com.apple.appkit.xpc.openAndSavePanelService', app: 'Open and Save Panel Service', panel_for: 'TextEdit', title: 'Save', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true }
@@ -418,7 +417,6 @@ test('a shot taken by one invocation resolves in the next through the shots file
   third.rt.session.close()
   second.rt.session.close()
 
-  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
   // The window's content changed since the shot: its pixels mean nothing now.
   const changed = await invocation(2)
   await assert.rejects(callTool(changed.rt, call.name, call.args), refusedAs('stale_shot'))
@@ -479,7 +477,6 @@ test('look takes --edge and --crop, and the reply says what the helper did with 
   await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: `shot:${cut.shot}:100,40` })
   assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 60, y: 40 } })
 
-  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
   for (const bad of [{ crop: [1, 2, 3, 4] }, { crop: { x: 0, y: 0, width: 0, height: 5 } }, { edge: 0 }, { edge: 'wide' }]) await assert.rejects(callTool(rt, 'desktop_look', { window: 11, ...bad }), refusedAs('bad_request'), JSON.stringify(bad))
   rt.session.close()
 })
@@ -530,7 +527,6 @@ test('an act reports its effect at the top level, and a batch step that requires
 
   // The flag is checked with the rest of the list, before anything runs.
   const before = helper.of('act').length
-  const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
   await assert.rejects(callTool(rt, 'desktop_batch', { steps: [type, { ...cell, requireEffect: 'yes' }] }), refusedAs('bad_request'))
   await assert.rejects(callTool(rt, 'desktop_batch', { steps: [type, { tool: 'desktop_windows', requireEffect: true }] }), refusedAs('bad_request'))
   assert.equal(helper.of('act').length, before)
@@ -1087,4 +1083,142 @@ test('batch reports its final handback and leaves an explicit replacement foregr
   assert.deepEqual([changed.ok, changed.focusRestored], [true, undefined])
   assert.equal(rt.session.leases.holds('foreground', rt.caller.id), true)
   await rt.session.close()
+})
+
+test('CLI and MCP deliver the same checked act, intent and batch with failures visible to callers', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const server = new McpServer(rt)
+  const expect = { ax: { exactName: 'Ready', exists: false }, waitMs: 0 }
+  const flags = { window: '11', target: 'ref:e3', expect: JSON.stringify(expect) }
+  const calls = [toolCall(['act', 'click'], flags), toolCall(['intent', 'click'], flags),
+    toolCall(['batch'], { steps: JSON.stringify([{ tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['tab'] } }]), compact: true, expect: flags.expect })]
+  for (const call of calls) {
+    assert.deepEqual(call.args.expect, expect)
+    assert.ok(TOOLS.find(t => t.name === call.name)?.inputSchema.properties.expect)
+    for (const exists of [false, true]) {
+      helper.tree = () => exists ? { text: 'e5 AXButton "Ready"', refs: 1 } : { refs: 0, text: '' }
+      const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: call.name, arguments: call.args } })
+      const { isError, structuredContent: result } = reply!.result as any
+      assert.deepEqual([isError, toolFailed(call.name, result), result.ok, result.verification.outcome], [exists, exists, !exists, exists ? 'failed' : 'verified'])
+    }
+  }
+  assert.equal(helper.of('act').length, 6)
+  assert.equal((await run('act', 'click', '--expect', '{', ...OFF)).code, 2)
+  assert.equal((await run('help')).out.includes('--expect'), true)
+  await rt.session.close()
+})
+
+test('batch checks validate before input and compact receipts retain focus, evidence and failed raw responses', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const action = { tool: 'desktop_act', args: { window: 11, act: 'click', method: 'foreground', target: 'point:3,4' } }
+  const expect = { ax: { exactName: 'Done', focused: true }, waitMs: 0 }
+  for (const invalid of [null, {}, { ax: {} }, { ax: { role: 'row', selected: 'true' } }, { window: { closed: true }, waitMs: 30001 },
+    { ax: { role: 'row', exists: false, focused: true } }, { ...expect, extraneous: true }]) {
+    await assert.rejects(callTool(rt, 'desktop_batch', { steps: [action, { ...action, expect: invalid }] }), refusedAs('bad_request'))
+  }
+  assert.equal(helper.of('act').length, 0)
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields) => op === 'lease_clear' ? { focus_restored: true } : request(op, fields)
+  helper.act = () => ({ method_used: 'foreground', effect: 'unknown', took_focus: true, focus_restored: false, diagnostic: 'raw' })
+  helper.tree = () => ({ text: 'e2 AXButton "Done" focused', refs: 1 })
+  const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [
+    { ...action, expect }, { ...action, args: { ...action.args, expect: { ax: { role: 'button', focused: false }, waitMs: 0 } } }, action,
+  ] }) as any
+  assert.deepEqual([batch.failedAt, batch.stopped, batch.unverified, batch.focusRestored], [1, true, undefined, true])
+  const [good, failed] = batch.results.map((e: any) => e.result)
+  assert.deepEqual([good.tookFocus, good.focusRestored, good.raw, good.verification.outcome], [true, undefined, undefined, 'verified'])
+  assert.deepEqual([failed.tookFocus, failed.raw.diagnostic, failed.verification.outcome], [true, 'raw', 'failed'])
+  assert.equal(helper.of('act').length, 2)
+  await rt.session.close()
+})
+
+test('incidental title or chrome changes cannot carry a click or double click through a guarded batch', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['tab'] } }
+  for (const tool of ['desktop_act', 'desktop_intent']) {
+    for (const [count, change] of [[1, { chrome_opened: [92] }], [2, { window_title: '* Budget' }]] as const) {
+      const args = { window: 11, target: 'point:10,20', count, ...(tool === 'desktop_act' ? { act: 'click' } : { verb: 'click', strategy: 'event' }) }
+      helper.act = () => ({ method_used: 'event', effect: 'changed', ...change })
+      for (const requireEffect of [undefined, true, 'changed']) {
+        const result = await callTool(rt, 'desktop_batch', { steps: [{ tool, args, requireEffect }, keys] }) as any
+        assert.deepEqual([result.failedAt, result.results.length, result.results[0].error.detail.incidentalChange], [0, 1, true])
+      }
+      const menu = await callTool(rt, tool, { ...args, button: 'right', count: 1 }) as any
+      assert.equal(menu.effect ?? menu.detail.effect, 'changed')
+    }
+  }
+  assert.equal(helper.of('act').some(f => f.act === 'keys'), false)
+  await rt.session.close()
+})
+
+test('batch AX snake case filters, waits and byte limits reach the helper and timeouts stop the batch', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const args = { window: 11, exact_name: 'Done', wait_ms: 0, max_bytes: 4096 }
+  helper.tree = () => ({ refs: 0, text: '' })
+  const steps = [{ tool: 'desktop_ax', args }, { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['tab'] } }]
+  const batch = await callTool(rt, 'desktop_batch', { steps }) as any
+  assert.deepEqual([batch.failedAt, batch.results[0].error.code, helper.of('act').length], [0, 'timeout', 0])
+  const read = helper.of('ax_tree')[0]
+  assert.deepEqual([read.exact_name, read.max_bytes, read.fresh], ['Done', 4096, true])
+  await assert.rejects(callTool(rt, 'desktop_ax', { ...args, exactName: 'Other' }), refusedAs('bad_request'))
+  await rt.session.close()
+})
+
+test('an opening act binds $new and $opened to one leased same-owner child through an AX read and a second input', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const child = { window: 22, bundle: 'com.apple.Mail', app: 'Mail', generation: 7 }
+  helper.extraWindows = [{ ...child, window: 21 }]
+  helper.act = f => {
+    if (f.window === 11) {
+      helper.extraWindows.push({ ...child, window: 23, pid: 9 }, { ...child, window: 24, bundle: 'other' })
+      setTimeout(() => helper.extraWindows.push(child), 10)
+    }
+    return { effect: 'changed' }
+  }
+  helper.tree = () => ({ text: 'e4 AXButton "Choose"', refs: 1, generation: 7 })
+  const steps = [
+    { tool: 'desktop_act', args: { window: 11, act: 'click', target: 'point:10,20' } },
+    { tool: 'desktop_ax', args: { window: '$new', wait_ms: 1500, exact_name: 'Choose' } },
+    { tool: 'desktop_act', args: { window: '$opened', act: 'press', target: 'ref:e4', waitMs: 0 } },
+  ]
+  const batch = await callTool(rt, 'desktop_batch', { steps }) as any
+  assert.deepEqual([batch.ok, batch.completed, batch.results[1].window, batch.results[2].window], [true, 3, 22, 22])
+  const act = helper.of('act').at(-1)!
+  assert.deepEqual([act.window, act.generation, act.lease], [22, 7, rt.session.leases.get(22)?.id])
+  assert.deepEqual(helper.of('lease_set').map(l => l.window), [11, 22])
+  await rt.session.close()
+})
+
+test('transient resolution refuses missing, ambiguous, busy, replaced or stale children without sending input', async () => {
+  for (const [scenario, code] of [['missing', 'timeout'], ['ambiguous', 'stale_ref'], ['held', 'busy'], ['generation', 'stale_generation'], ['owner', 'stale_ref']]) {
+    const helper = new ScriptedHelper()
+    const rt = await createRuntime({ helper, policyPath: POLICY })
+    const child = { window: 22, bundle: 'com.apple.Mail', app: 'Mail', generation: 3 }
+    helper.act = () => {
+      if (scenario !== 'missing') helper.extraWindows.push({ ...child, ...(scenario === 'held' ? { held_by: 'elsewhere' } : {}) })
+      if (scenario === 'ambiguous') helper.extraWindows.push({ ...child, window: 23 })
+      return { effect: 'changed' }
+    }
+    const request = helper.request.bind(helper)
+    helper.request = async (op, fields) => {
+      if (op === 'lease_set' && fields?.window === 22) {
+        if (scenario === 'generation') helper.extraWindows[0].generation = 4
+        if (scenario === 'owner') helper.extraWindows[0].pid = 8
+      }
+      return request(op, fields)
+    }
+    const open = { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3' } }
+    const hit = { tool: 'desktop_act', waitMs: 0, args: { window: '$new', act: 'keys', keys: ['return'] } }
+    await assert.rejects(callTool(rt, 'desktop_batch', { steps: [hit] }), refusedAs('bad_request'))
+    await assert.rejects(callTool(rt, 'desktop_batch', { steps: [open, { ...hit, waitMs: -1 }] }), refusedAs('bad_request'))
+    const batch = await callTool(rt, 'desktop_batch', { steps: [open, hit] }) as any
+    assert.deepEqual([batch.failedAt, batch.results[1].error.code, helper.of('act').length], [1, code, 1], scenario)
+    assert.equal(rt.session.leases.get(22), undefined)
+    await rt.session.close()
+  }
 })

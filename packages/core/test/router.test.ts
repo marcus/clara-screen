@@ -1764,3 +1764,119 @@ test('menu shortcut receipts keep the resolved path and background launch report
   assert.equal((await session.open(alice, { app: 'Mail' })).unexpectedActivation, undefined)
   await session.close()
 })
+
+test('postconditions poll fresh AX state across one mutation, including a value change on the same ref', async () => {
+  const { session, desktop } = sessionFor()
+  desktop.tree = () => desktop.of('ax_tree').length < 3
+    ? 'e5 AXTextField "Subject" value="Before"' : 'e5 AXTextField "Subject" value="After" focused'
+  const result = await session.act(alice, { window: MAIL, act: 'type', text: 'After',
+    expect: { ax: { exactName: 'Subject', role: 'textField', focused: true, value: 'After', valueChanged: true }, waitMs: 1500 } })
+  assert.deepEqual([result.ok, result.verification?.outcome, result.verification?.reads], [true, 'verified', 2])
+  assert.equal(desktop.of('act').length, 1)
+  assert.equal(desktop.of('act')[0].expect, undefined)
+  assert.ok(desktop.of('ax_tree').every(f => f.fresh && f.exact_name === 'Subject' && f.role === 'textField'))
+  desktop.tree = 'e8 AXRadioButton "Second" value="1"'
+  const selected = await session.intent(alice, { window: MAIL, verb: 'click', target: { ref: 'e8' },
+    expect: { ax: { exactName: 'Second', selected: true }, waitMs: 0 } })
+  assert.deepEqual([selected.ok, selected.verification?.outcome], [true, 'verified'])
+  desktop.tree = 'e8 AXRow "Second" value="selected focused"'
+  const unknown = await session.act(alice, { window: MAIL, act: 'keys', keys: ['tab'], expect: { ax: { role: 'row', selected: false }, waitMs: 0 } })
+  assert.deepEqual([unknown.ok, unknown.verification?.outcome, unknown.error?.retryable], [false, 'inconclusive', false])
+  await session.close()
+})
+
+test('window postconditions check same-owner openings, title transitions and closure using fresh lists', async () => {
+  const { session, desktop } = sessionFor()
+  desktop.onAct = () => {
+    desktop.windows[0].title = 'New title'
+    desktop.windows.push({ ...desktop.windows[0], window: 21 }, { ...desktop.windows[0], window: 22, pid: 99 })
+    return { method_used: 'event', window_title: 'New title', effect: 'changed' }
+  }
+  const opened = await session.intent(alice, { window: MAIL, verb: 'click', target: { point: { x: 3, y: 5 } },
+    expect: { window: { opened: true, closed: false, titleContains: 'New', titleChanged: true }, waitMs: 0 } })
+  assert.deepEqual([opened.ok, opened.verification?.opened, opened.verification?.outcome], [true, [21], 'verified'])
+  desktop.onAct = () => { desktop.windows.shift(); return { method_used: 'ax_menu' } }
+  const closed = await session.act(alice, { window: MAIL, act: 'keys', keys: ['cmd+w'], expect: { window: { closed: true }, waitMs: 0 } })
+  assert.deepEqual([closed.ok, closed.verification?.outcome], [true, 'verified'])
+  await session.close()
+})
+
+test('incomplete, stale and ambiguous AX samples are inconclusive, never a fallback or proof of disappearance', async () => {
+  for (const partial of [{ cached: true }, { timed_out: true }, { truncated: true }, { refs: 1, text: 'not a node' }]) {
+    const { session, desktop } = sessionFor()
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields) => {
+      const result = await request(op, fields)
+      return op === 'ax_tree' ? { ...result, refs: 0, text: '', ...partial } : result
+    }
+    const result = await session.intent(alice, { window: MAIL, verb: 'click', target: { ref: 'e3' },
+      expect: { ax: { exactName: 'Save', exists: false }, waitMs: 0 } })
+    assert.deepEqual([result.ok, result.verification?.outcome, result.error?.retryable, desktop.acts()], [false, 'inconclusive', false, ['press:ax']])
+    await session.close()
+  }
+  const { session, desktop } = sessionFor()
+  desktop.tree = 'e1 AXButton "Accept" focused\ne2 AXButton "Accept"'
+  const expect = { ax: { exactName: 'Accept', focused: true }, waitMs: 0 }
+  const result = await session.intent(alice, { window: MAIL, verb: 'click', target: { ref: 'e3' }, expect })
+  assert.deepEqual([result.verification?.outcome, result.verification?.matches, desktop.acts().length], ['inconclusive', 2, 1])
+  desktop.onAct = () => { throw new ScreenRefusal('timeout', 'lost response', { retryable: true }) }
+  const lost = await session.intent(alice, { window: MAIL, verb: 'click', target: { ref: 'e3' }, expect })
+  assert.deepEqual([lost.error?.code, lost.error?.retryable, lost.verification?.outcome, desktop.acts().length], ['timeout', false, 'inconclusive', 2])
+  const act = await session.act(alice, { window: MAIL, act: 'click', target: { ref: 'e3' }, expect })
+  assert.deepEqual([act.error?.code, act.error?.retryable, act.verification?.outcome, desktop.acts().length], ['timeout', false, 'inconclusive', 3])
+  await session.close()
+})
+
+test('a checked pointer model miss cannot automatically replay the click via window events', async () => {
+  const { session, desktop } = sessionFor({ vla: pointerModel().vla })
+  desktop.onAct = () => ({ method_used: 'event', effect: 'no_effect' })
+  const result = await session.intent(alice, { window: MAIL, verb: 'click', target: { point: { x: 10, y: 10 } }, hint: 'Click Save',
+    expect: { ax: { role: 'button', exactName: 'Save', focused: true }, waitMs: 0 } })
+  assert.deepEqual([result.ok, result.triedBackends, result.verification?.outcome, desktop.acts()], [false, ['vla'], 'failed', ['click:event']])
+  await session.close()
+})
+
+test('AX postconditions require observation permission before either mutation path', async () => {
+  const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'deny' as const }
+  const { desktop, session } = sessionFor({ config: { profiles: { blind: { name: 'blind', description: 'No AX', effects } }, defaultProfile: 'blind' } })
+  const expect = { ax: { exactName: 'Save' }, waitMs: 0 }
+  await assert.rejects(session.act(alice, { window: MAIL, act: 'keys', keys: ['tab'], expect }), refusal('policy_denied'))
+  const intent = await session.intent(alice, { window: MAIL, verb: 'click', target: 'Save', expect })
+  assert.equal(intent.error?.code, 'policy_denied')
+  assert.equal(desktop.of('act').length + desktop.of('ax_tree').length, 0)
+  await session.close()
+})
+
+test('postconditions can inspect the original ref, use full values and reject a changed generation', async () => {
+  const { session, desktop } = sessionFor()
+  const request = desktop.request.bind(desktop)
+  let generation = 1
+  desktop.request = async (op, fields) => {
+    const result = await request(op, fields)
+    if (op !== 'ax_tree') return result
+    assert.equal(fields?.ref, 'e5')
+    return { text: 'e5 AXTextField "Subject" focused', refs: 1, generation,
+      element: { ref: 'e5', value: desktop.acts().length ? 'sent' : '', focused: true } }
+  }
+  const act = () => session.act(alice, { window: MAIL, act: 'type', text: 'sent', target: { ref: 'e5' },
+    expect: { ax: { value: 'sent', valueChanged: true, focused: true }, waitMs: 0 } })
+  assert.equal((await act()).verification?.outcome, 'verified')
+  desktop.onAct = () => { generation++; return {} }
+  assert.equal((await act()).verification?.outcome, 'inconclusive')
+  await session.close()
+})
+
+test('owner-linked panels require a fresh generation and cannot change identity after the first read', async () => {
+  const { session, desktop } = sessionFor()
+  const resolve = await session.watchOpened(alice, MAIL)
+  const service = { bundle: 'com.apple.appkit.xpc.openandsavepanelservice', pid: 9, app: 'Service', frame: desktop.windows[0].frame }
+  desktop.windows.push({ ...service, window: 71, panel_for: 'Other' }, { ...service, window: 72, panel_for: 'Mail' })
+  const child = await resolve(0)
+  assert.deepEqual([child.window, child.generation, session.leases.holds(72, alice.id)], [72, 1, true])
+  assert.equal(desktop.of('ax_tree').at(-1)?.fresh, true)
+  desktop.windows.at(-1)!.window = 73
+  await assert.rejects(resolve(0), refusal('no_window'))
+  await session.release(alice, MAIL)
+  await assert.rejects(resolve(0), refusal('not_held'))
+  await session.close()
+})
