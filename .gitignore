@@ -1,11 +1,37 @@
-node_modules/
-native/.build/
-native/.swiftpm/
-evals/results/*.tmp
-evals/results/tmp/
+# Dependencies and build output (node_modules can be a worktree symlink)
+node_modules
+.build/
+.swiftpm/
+dist/
+coverage/
+*.tsbuildinfo
+*.tgz
+*.dmg
+*.zip
+*.app/
+*.xcresult/
+
+# Local state, credentials and signing material
 .DS_Store
-*.log
-
-
-# td
 .todos/
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+*.log
+__pycache__/
+
+# Disposable runs can contain desktop images and window contents
+/scratch/
+/tmp/
+/proofs/
+/evals/results/
+/native/proof/results/
+/shots/
+/audit.jsonl
+/report.html
