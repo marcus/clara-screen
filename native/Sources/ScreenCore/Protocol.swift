@@ -127,7 +127,7 @@ public enum Target: Equatable {
 /// queued behind them, and connections are capped.
 public final class RequestGate {
   public enum Lane: Equatable { case priority, worker }
-  public static let priorityOps: Set<String> = ["stop", "arm", "hello"]
+  public static let priorityOps: Set<String> = ["stop", "arm", "hello", "stream_stop"]
   public static func lane(_ op: String) -> Lane { priorityOps.contains(op) ? .priority : .worker }
 
   public let maxConnections: Int, maxWorkers: Int, maxWaiting: Int
@@ -166,5 +166,47 @@ public enum SocketFile {
   public static func remove(_ path: String, ifStill id: Identity?) -> Bool {
     guard let id, identity(path) == id else { return false }
     return unlink(path) == 0
+  }
+}
+
+// MARK: window frame streams
+
+extension Request {
+  private func streamNumber(_ key: String, default fallback: Double) throws -> Double {
+    guard raw[key] != nil else { return fallback }
+    return try require(double(key), "numeric \(key)")
+  }
+
+  private func streamInteger(_ key: String, default fallback: Int) throws -> Int {
+    guard raw[key] != nil else { return fallback }
+    guard let n = int(key), Double(n) == double(key) else { throw ScreenError(.badRequest, "\(key) must be an integer") }
+    return n
+  }
+
+  public func streamConfig() throws -> FrameStreamConfig {
+    try FrameStreamConfig(windowID: require(windowID("window"), "window"), fps: streamInteger("fps", default: 10),
+                          maxEdge: streamInteger("edge", default: 1280),
+                          idleTimeoutSeconds: streamNumber("idle_ms", default: 15000) / 1000,
+                          jpegQuality: streamNumber("quality", default: 0.85))
+  }
+
+  public func streamID() throws -> String {
+    guard let id = string("stream"), !id.isEmpty else { throw ScreenError(.badRequest, "stream ID is required") }
+    return id
+  }
+
+  /// after_seq is exclusive. A zero timeout polls without waiting.
+  public func streamFrameOptions() throws -> (after: Int, cursor: CGPoint?, timeout: TimeInterval) {
+    let after = try streamInteger("after_seq", default: 0)
+    guard after >= 0 else { throw ScreenError(.badRequest, "after_seq must be nonnegative") }
+    let timeout = try streamNumber("timeout_ms", default: 1000)
+    var point: CGPoint?
+    if raw["cursor"] != nil {
+      guard let obj = object("cursor"), let x = Request(obj).double("x"), let y = Request(obj).double("y") else {
+        throw ScreenError(.badRequest, "cursor needs finite window-local x and y")
+      }
+      point = CGPoint(x: x, y: y)
+    }
+    return (after, point, min(10000, max(0, timeout)) / 1000)
   }
 }
