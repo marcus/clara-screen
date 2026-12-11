@@ -1,0 +1,35 @@
+/** The built-in risk profiles and the apps hidden unless the user opens them. */
+import type { ActionClass, BundleAccess, Effect, RiskProfile } from './types.ts'
+
+export const ACTION_CLASSES: readonly ActionClass[] = ['observe.metadata', 'observe.ax', 'observe.pixels', 'act.background', 'act.foreground', 'act.sensitive']
+export const EFFECTS: readonly Effect[] = ['allow', 'prompt', 'deny']
+export const BUNDLE_ACCESS: readonly BundleAccess[] = ['drive', 'look', 'hidden', 'prompt']
+
+export const isActClass = (c: ActionClass): boolean => c.startsWith('act.')
+
+export type BuiltinProfileName = 'readonly' | 'supervised' | 'concurrent' | 'unattended'
+export const DEFAULT_PROFILE: BuiltinProfileName = 'supervised'
+
+const profile = (name: BuiltinProfileName, description: string, background: Effect, foreground: Effect, sensitive: Effect, idleOnlyForeground = false): RiskProfile => Object.freeze({
+  name, description,
+  effects: Object.freeze({ 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': background, 'act.foreground': foreground, 'act.sensitive': sensitive }),
+  ...(idleOnlyForeground ? { idleOnlyForeground } : {}),
+})
+
+export const BUILTIN_PROFILES: Readonly<Record<BuiltinProfileName, RiskProfile>> = Object.freeze({
+  readonly: profile('readonly', 'Observe only; every action is denied.', 'deny', 'deny', 'deny'),
+  supervised: profile('supervised', 'Background actions allowed; foreground and sensitive actions need approval.', 'allow', 'prompt', 'prompt'),
+  concurrent: profile('concurrent', 'Background actions allowed; foreground only while the user is idle; sensitive actions need approval.', 'allow', 'allow', 'prompt', true),
+  unattended: profile('unattended', 'Everything not blocked by an app rule is allowed. For dedicated hosts and eval VMs.', 'allow', 'allow', 'allow'),
+})
+
+/** Hidden unless the user says otherwise: a screenshot of one puts secrets into a model provider's logs. */
+export const HIDDEN_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
+  'com.1password.1password': '1Password',
+  'com.agilebits.onepassword7': '1Password 7',
+  'com.apple.keychainaccess': 'Keychain Access',
+  'com.apple.Passwords': 'Passwords',
+  'com.apple.PassKit.PaymentAuthorizationUIExtension': 'Apple Pay sheet',
+  'com.apple.AMSUIPaymentViewService': 'App Store payment sheet',
+  'com.apple.Passbook': 'Wallet',
+})

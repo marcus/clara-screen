@@ -1,0 +1,106 @@
+/**
+ * Core types shared by every layer. Nothing here knows about a host application: hosts plug in through the ports at
+ * the bottom (AuditSink, ApprovalHandler) and identify who is asking with a Caller.
+ */
+
+/** Codes a caller can act on. Hosts map them to their own transport (HTTP status, MCP error, exit code). */
+export type ScreenErrorCode =
+  // contention and staleness: look again or wait, then retry
+  | 'busy' | 'others_waiting' | 'not_held' | 'not_leased'
+  | 'stale_shot' | 'stale_ref' | 'stale_generation'
+  | 'needs_foreground' | 'user_active' | 'minimized' | 'timeout'
+  // stop key, lock screen
+  | 'stopped' | 'locked'
+  // policy
+  | 'hidden_app' | 'look_only' | 'policy_denied' | 'approval_denied' | 'approval_unavailable'
+  // lookups and input
+  | 'no_window' | 'no_shot' | 'bad_point' | 'bad_request' | 'bad_config'
+  // infrastructure
+  | 'unavailable' | 'no_grant' | 'vla_unavailable'
+
+export interface ScreenRefusalOptions { retryable?: boolean; detail?: Record<string, unknown> }
+
+/** A refusal: a code agents act on, a sentence for people, and details such as who holds a window. */
+export class ScreenRefusal extends Error {
+  readonly code: ScreenErrorCode
+  readonly retryable?: boolean
+  readonly detail?: Record<string, unknown>
+  constructor(code: ScreenErrorCode, message: string, options: ScreenRefusalOptions = {}) {
+    super(message)
+    this.name = 'ScreenRefusal'
+    this.code = code
+    if (options.retryable !== undefined) this.retryable = options.retryable
+    if (options.detail !== undefined) this.detail = options.detail
+  }
+  toJSON(): { code: ScreenErrorCode; message: string; retryable?: boolean; detail?: Record<string, unknown> } {
+    return {
+      code: this.code, message: this.message,
+      ...(this.retryable !== undefined ? { retryable: this.retryable } : {}),
+      ...(this.detail !== undefined ? { detail: this.detail } : {}),
+    }
+  }
+}
+
+/** A rectangle in global points, origin at the top left of the main display. */
+export interface Frame { x: number; y: number; width: number; height: number }
+export interface Size { width: number; height: number }
+export interface Point { x: number; y: number }
+/** A point in the pixels of a screenshot, named by the shot's id. */
+export interface ShotPoint { shot: string; x: number; y: number }
+
+export interface WindowInfo {
+  window: number
+  frame: Frame
+  pid?: number
+  /** Missing for apps without a bundle id, which policy treats as look-only. */
+  bundle?: string
+  app?: string
+  title?: string
+  display?: number
+  minimized?: boolean
+  onScreen?: boolean
+  /** Bumped by the capability layer when the window's content structure changes. */
+  generation?: number
+}
+
+export interface DisplayInfo { display: number; frame: Frame; scale: number; main?: boolean }
+
+/** Who is asking. `id` is the stable identity that leases and policy bindings key on. */
+export interface Caller {
+  id: string
+  name: string
+  /** Overlay cursor colour. */
+  colour?: string
+  /** Free-form tier a host assigns (for example a model family); policy can bind a profile to it. */
+  trustTier?: string
+  metadata?: Record<string, unknown>
+}
+
+/** One line of the audit trail. `event` is dotted, such as `policy.decision` or `lease.granted`. */
+export interface AuditEntry {
+  at: number
+  event: string
+  caller?: Caller
+  actionClass?: string
+  bundle?: string
+  effect?: string
+  reason?: string
+  detail?: Record<string, unknown>
+}
+
+export interface AuditSink { record(entry: AuditEntry): void | Promise<void> }
+
+export interface ApprovalRequest {
+  id: string
+  caller: Caller
+  actionClass: string
+  bundle?: string
+  targetDescription?: string
+  /** Why policy asked, in a sentence a person can read. */
+  reason: string
+  profile: string
+}
+
+export interface ApprovalResponse { approved: boolean; reason?: string; by?: string }
+
+export interface ApprovalHandler { requestApproval(request: ApprovalRequest): Promise<ApprovalResponse> }

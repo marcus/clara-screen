@@ -1,0 +1,150 @@
+/**
+ * Window leases and the one foreground lease. One caller per window; others queue in arrival order and wait up to
+ * their timeout. A lease ends when released or revoked, after a minute without input, after ten minutes unless
+ * renewed with nobody waiting, or when its caller ends. The foreground lease is capped at two minutes. The clock is
+ * injected and the host calls sweep() on a tick (once a second is enough).
+ */
+import { ScreenRefusal } from './types.ts'
+import type { Caller } from './types.ts'
+
+export type LeaseKey = number | 'foreground'
+export interface Lease { id: string; key: LeaseKey; caller: Caller; since: number; lastInput: number; renewed: number }
+export type EndReason = 'released' | 'revoked' | 'idle' | 'expired' | 'caller_ended' | 'stopped'
+
+export interface LeaseOptions {
+  now?(): number
+  id?(): string
+  onGrant?(lease: Lease): void
+  onEnd?(lease: Lease, reason: EndReason): void
+  idleMs?: number
+  maxMs?: number
+  foregroundMaxMs?: number
+}
+
+interface Waiter { caller: Caller; resolve(lease: Lease): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+
+export const LEASE_IDLE_MS = 60_000
+export const LEASE_MAX_MS = 10 * 60_000
+export const FOREGROUND_MAX_MS = 2 * 60_000
+
+export const leaseLabel = (key: LeaseKey): string => key === 'foreground' ? 'the foreground' : `window ${key}`
+
+export class Leases {
+  private held = new Map<LeaseKey, Lease>()
+  private queues = new Map<LeaseKey, Waiter[]>()
+  private options: LeaseOptions
+  private count = 0
+  constructor(options: LeaseOptions = {}) { this.options = options }
+
+  get(key: LeaseKey): Lease | undefined { return this.held.get(key) }
+  all(): Lease[] { return [...this.held.values()] }
+  heldBy(callerId: string): Lease[] { return this.all().filter(l => l.caller.id === callerId) }
+  holds(key: LeaseKey, callerId: string): boolean { return this.held.get(key)?.caller.id === callerId }
+  waiting(key: LeaseKey): Caller[] { return (this.queues.get(key) ?? []).map(w => w.caller) }
+
+  /** The caller's lease on `key`: granted now, after the ones ahead of it, or refused as `busy` at the timeout. */
+  acquire(key: LeaseKey, caller: Caller, timeoutMs = 0): Promise<Lease> {
+    const current = this.held.get(key)
+    if (current?.caller.id === caller.id) return Promise.resolve(current)
+    const queue = this.queues.get(key) ?? []
+    const queued = queue.findIndex(w => w.caller.id === caller.id)
+    if (queued >= 0) return Promise.reject(new ScreenRefusal('busy', `${leaseLabel(key)} is already being waited for by this caller`, { retryable: true, detail: { holder: current?.caller.name, position: queued + 1 } }))
+    if (!current && !queue.length) return Promise.resolve(this.grant(key, caller))
+    return new Promise<Lease>((resolve, reject) => {
+      const waiter: Waiter = {
+        caller, resolve, reject,
+        timer: setTimeout(() => {
+          const position = (this.queues.get(key) ?? []).indexOf(waiter) + 1
+          this.drop(key, waiter)
+          const by = this.held.get(key)?.caller
+          reject(new ScreenRefusal('busy', `${leaseLabel(key)} is held by ${by?.name ?? 'another caller'}; still queued at position ${position} after ${Math.round(timeoutMs / 1000)} s`, { retryable: true, detail: { holder: by?.name, holderId: by?.id, position } }))
+        }, Math.max(0, timeoutMs)),
+      }
+      queue.push(waiter)
+      this.queues.set(key, queue)
+    })
+  }
+
+  /** Input happened under this lease: the idle clock starts again. */
+  touch(key: LeaseKey): void { const lease = this.held.get(key); if (lease) lease.lastInput = this.now() }
+
+  /** Another full term, refused while anyone is waiting. */
+  renew(key: LeaseKey, callerId: string): Lease {
+    const lease = this.held.get(key)
+    if (!lease || lease.caller.id !== callerId) throw new ScreenRefusal('not_held', `this caller does not hold ${leaseLabel(key)}`)
+    const waiting = this.queues.get(key)?.length ?? 0
+    if (waiting) throw new ScreenRefusal('others_waiting', `${waiting} waiting for ${leaseLabel(key)}; release it when done instead`, { detail: { waiting } })
+    lease.renewed = this.now()
+    return lease
+  }
+
+  /** The holder gives a lease back. Refused as `not_held` for anyone else, so one caller cannot free another's window. */
+  release(key: LeaseKey, callerId: string): Lease {
+    if (!this.holds(key, callerId)) throw new ScreenRefusal('not_held', `this caller does not hold ${leaseLabel(key)}`)
+    return this.end(key, 'released')!
+  }
+
+  /** Ends whatever lease is on `key`, whoever holds it, and grants it to the next in line. */
+  end(key: LeaseKey, reason: EndReason): Lease | undefined {
+    const lease = this.held.get(key)
+    if (!lease) return undefined
+    this.held.delete(key)
+    this.options.onEnd?.(lease, reason)
+    this.next(key)
+    return lease
+  }
+
+  /** Ends what a caller holds and withdraws what it waits for: its session ended, or it was stopped. */
+  endCaller(callerId: string, reason: EndReason = 'caller_ended'): Lease[] {
+    for (const [key, queue] of this.queues) for (const w of [...queue]) if (w.caller.id === callerId) {
+      this.drop(key, w)
+      w.reject(reason === 'stopped' ? new ScreenRefusal('stopped', 'screen control was stopped for this caller') : new ScreenRefusal('busy', 'the caller ended while waiting'))
+    }
+    return this.heldBy(callerId).map(l => this.end(l.key, reason)).filter(l => l !== undefined)
+  }
+
+  /** Stop everything: every waiter is refused as `stopped` first, so no ended lease is handed on. */
+  endAll(reason: EndReason = 'stopped'): Lease[] {
+    for (const [key, queue] of this.queues) for (const w of [...queue]) { this.drop(key, w); w.reject(new ScreenRefusal('stopped', 'screen control was stopped')) }
+    return [...this.held.keys()].map(k => this.end(k, reason)).filter(l => l !== undefined)
+  }
+
+  /** Ends leases past their idle or total limit. */
+  sweep(): Lease[] {
+    const now = this.now(), ended: Lease[] = []
+    // Only leases held when the sweep began: one granted to a waiter during it is new and has its full term.
+    for (const lease of this.all()) {
+      if (this.held.get(lease.key) !== lease) continue
+      const max = lease.key === 'foreground' ? this.options.foregroundMaxMs ?? FOREGROUND_MAX_MS : this.options.maxMs ?? LEASE_MAX_MS
+      const reason: EndReason | undefined = now - lease.lastInput >= (this.options.idleMs ?? LEASE_IDLE_MS) ? 'idle' : now - lease.renewed >= max ? 'expired' : undefined
+      if (reason && this.end(lease.key, reason)) ended.push(lease)
+    }
+    return ended
+  }
+
+  private now(): number { return this.options.now?.() ?? Date.now() }
+
+  private grant(key: LeaseKey, caller: Caller): Lease {
+    const now = this.now()
+    const lease: Lease = { id: this.options.id?.() ?? `lease_${++this.count}`, key, caller: { ...caller }, since: now, lastInput: now, renewed: now }
+    this.held.set(key, lease)
+    this.options.onGrant?.(lease)
+    return lease
+  }
+
+  private next(key: LeaseKey): void {
+    const queue = this.queues.get(key)
+    const waiter = queue?.shift()
+    if (!queue?.length) this.queues.delete(key)
+    if (!waiter) return
+    clearTimeout(waiter.timer)
+    waiter.resolve(this.grant(key, waiter.caller))
+  }
+
+  private drop(key: LeaseKey, waiter: Waiter): void {
+    clearTimeout(waiter.timer)
+    const queue = (this.queues.get(key) ?? []).filter(w => w !== waiter)
+    if (queue.length) this.queues.set(key, queue)
+    else this.queues.delete(key)
+  }
+}
