@@ -181,7 +181,8 @@ public enum AXTree {
     func matches(_ info: NodeInfo) -> Bool {
       if let exactName {
         guard let role, !role.isEmpty, !exactName.isEmpty else { return false }
-        return AXTree.normalRole(info.role) == AXTree.normalRole(role) && AXTree.displayLabel(info) == exactName
+        return AXTree.normalRole(info.role) == AXTree.normalRole(role)
+          && (AXTree.displayLabel(info) == exactName || AXTree.foldPunctuation(AXTree.displayLabel(info)) == AXTree.foldPunctuation(exactName))
       }
       return AXTree.matches(info, query: query, role: role)
     }
@@ -214,18 +215,52 @@ public enum AXTree {
   /// never passed here; `secure` drops one anyway, so it can never become a label.
   /// Follows vercel-labs/agent-desktop (Apache-2.0), core/tree/accname.rs, with the description ahead of a static
   /// value so Calculator's display keeps its "Edit field" name and shows its number as the value.
-  public static func labelAndValue(role: String, subrole: String = "", labels: [String?], value: String?, titleElement: () -> String?) -> (label: String, value: String?) {
+  ///
+  /// A radio button is named by its own description ahead of its title element: SwiftUI gives every option of a
+  /// picker the group's caption as AXTitleUIElement (System Settings' "Click in the scroll bar to") and puts the
+  /// option's own name ("Jump to the next page") in AXDescription, so the title element would name them all alike.
+  /// A control still unnamed is named by the static text inside it (`childText`, read only then). Help still
+  /// names nothing: it describes what a control does, and an agent matching on it would press the wrong one.
+  public static func labelAndValue(role: String, subrole: String = "", labels: [String?], value: String?,
+                                   childText: () -> String? = { nil }, titleElement: () -> String?) -> (label: String, value: String?) {
     let value = NodeInfo.isSecure(role: role, subrole: subrole) ? nil : value
     func at(_ i: Int) -> String? { i < labels.count ? labels[i].flatMap { $0.isEmpty ? nil : $0 } : nil }
     var label = at(0) ?? ""
+    if label.isEmpty, role == "AXRadioButton", let d = at(1) { label = d }
     if label.isEmpty, let t = titleElement(), !t.isEmpty { label = t }
     if label.isEmpty, let d = at(1) { label = d }
     if label.isEmpty, valueNames(role), let v = value, !v.isEmpty { label = v }
     if label.isEmpty, let p = at(2) { label = p }
+    if label.isEmpty, childNamedRoles.contains(role), let c = childText(), !c.isEmpty { label = c }
     guard valueRoles.contains(role), let v = value else { return (label, nil) }
     if textRoles.contains(role) { return (label, v) }
     return (label, v.isEmpty || v == label ? nil : v)
   }
+
+  /// Controls a static text inside them can name, when nothing of their own does.
+  public static let childNamedRoles: Set<String> = ["AXRadioButton", "AXCheckBox", "AXButton", "AXMenuButton", "AXPopUpButton", "AXDisclosureTriangle"]
+
+  /// Text as typed on a keyboard, for comparing a query with what an app shows: curly quotes straight, the
+  /// non-breaking and typographic hyphens a plain "-", no-break and thin spaces a plain space. System Settings
+  /// writes "the spot that’s clicked" and the menu bar "Wi‑Fi" with U+2011, which no one types. Case is kept: an
+  /// exact name is still exact.
+  public static func foldPunctuation(_ s: String) -> String {
+    var out = String.UnicodeScalarView()
+    for u in s.unicodeScalars {
+      switch u.value {
+      case 0x2018, 0x2019, 0x201B, 0x2032: out.append("'")
+      case 0x201C, 0x201D, 0x201F, 0x2033: out.append("\"")
+      case 0x2010, 0x2011, 0x2012, 0x2013, 0x2212: out.append("-")
+      case 0x00A0, 0x2007, 0x2009, 0x202F: out.append(" ")
+      case 0x200E, 0x200F: continue
+      default: out.append(u)
+      }
+    }
+    return String(out)
+  }
+
+  /// `foldPunctuation`, lowercased: how a query is compared.
+  public static func fold(_ s: String) -> String { foldPunctuation(s).lowercased() }
 
   /// The name shown for an element: its label, or for an untitled window button what it does.
   public static func displayLabel(_ i: NodeInfo) -> String {
@@ -249,10 +284,10 @@ public enum AXTree {
       let want = normalRole(role)
       guard normalRole(i.role) == want || (!i.subrole.isEmpty && normalRole(i.subrole) == want) else { return false }
     }
-    if let q = query?.lowercased(), !q.isEmpty {
+    if let q = query.map(fold), !q.isEmpty {
       let acts = i.actions.filter { !ignoredActions.contains($0) }.map { shortAction($0) }
       let fields = [displayLabel(i), i.value ?? "", i.role, i.subrole, i.shortcut?.display ?? ""] + acts
-      guard fields.contains(where: { $0.lowercased().contains(q) }) else { return false }
+      guard fields.contains(where: { fold($0).contains(q) }) else { return false }
     }
     return true
   }

@@ -192,6 +192,14 @@ enum Windows {
     }
   }
 
+  /// On-screen windows above the app layer, whoever owns them: system chrome and its panels (Control Center, a
+  /// status menu, Notification Center), and pop-up menus. Never the helper's own overlay. One window-server read.
+  static func chromeWindows() -> Set<UInt32> {
+    Set(raw([.optionOnScreenOnly, .excludeDesktopElements]).filter {
+      $0.layer > 0 && $0.pid != selfPid && $0.alpha > 0 && $0.frame.width >= Stacking.minChromeSide && $0.frame.height >= Stacking.minChromeSide
+    }.map(\.id))
+  }
+
   /// The pid owning the frontmost ordinary on-screen window.
   static func topAppWindowPid() -> pid_t? {
     raw([.optionOnScreenOnly, .excludeDesktopElements]).first {

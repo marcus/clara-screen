@@ -52,9 +52,45 @@ public struct DisplayMap {
 }
 
 public enum Shot {
-  public static let defaultEdge = 1280, maxEdge = 1920, minEdge = 64
+  public static let defaultEdge = 1280, minEdge = 64
+  /// The longest side an explicit `edge` may ask for, whatever the source's shape.
+  public static let maxEdge = 3840
+  /// Outputs of at most this many pixels are never capped by `maxEdge`: a 3008 x 30 pt menu bar is 6016 x 60 pixels,
+  /// a fraction of one ordinary window shot, and squeezing it to fit an edge makes its text unreadable.
+  public static let smallArea = 1920 * 1200
+  /// Below this many pixels on its short side a default-sized strip is no longer legible.
+  public static let legibleShortSide = 24
 
+  /// The edge an explicit request gets with nothing known of the source: between `minEdge` and `maxEdge`.
   public static func clampEdge(_ e: Int?) -> Int { min(maxEdge, max(minEdge, e ?? defaultEdge)) }
+
+  /// The edge a capture of `points` at `scale` uses, and whether the request was cut down to it.
+  /// - No request: `defaultEdge`, except for a wide thin strip (a menu bar, a toolbar window) the default would
+  ///   squeeze under `legibleShortSide`: that one is shot at one pixel per point, when that is a small image.
+  /// - A request: itself up to `maxEdge`, and past it up to the source's own pixels while the output stays within
+  ///   `smallArea`. Never under `minEdge`.
+  /// `clamped` is true only when the output is smaller, or larger, than the request asked for: a request past the
+  /// source's own pixels is met in full by the source, so it is not clamped.
+  public static func resolveEdge(requested: Int?, points: CGSize, scale: CGFloat) -> (edge: Int, clamped: Bool) {
+    let pw = points.width * scale, ph = points.height * scale
+    let longest = max(pw, ph), shortest = min(pw, ph)
+    guard longest >= 1, shortest > 0 else { return (clampEdge(requested), false) }
+    let native = Int(longest.rounded())
+    // The longest edge whose output stays within smallArea: area scales with the square of the edge.
+    let areaEdge = Int((CGFloat(smallArea) * longest / shortest).squareRoot().rounded(.down))
+    guard let requested else {
+      let shortAtDefault = shortest * min(1, CGFloat(defaultEdge) / longest)
+      let onePerPoint = Int(max(points.width, points.height).rounded())
+      if shortAtDefault < CGFloat(legibleShortSide), onePerPoint > defaultEdge, onePerPoint <= min(native, areaEdge) {
+        return (onePerPoint, false)
+      }
+      return (defaultEdge, false)
+    }
+    let cap = max(maxEdge, min(native, areaEdge))
+    let edge = min(cap, max(minEdge, requested))
+    if requested < minEdge { return (edge, native > requested) }
+    return (edge, edge < requested && native > edge)
+  }
 
   /// Output size in pixels for a source of `points` captured at `scale`, so its long side is at most `edge`.
   /// Never upscales past the source's own pixels.
