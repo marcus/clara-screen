@@ -1,4 +1,5 @@
-// Clara Screen: the helper clara-ui's screen control talks to over a unix socket.
+// Clara Screen: the menu app and the helper on the local socket.
+//   clara-screen setup [--json]     open setup or run read-only diagnostics
 //   clara-screen serve              run the helper (launchd does this; refuses to start a second copy)
 //   clara-screen doctor [--json] [--no-restart] [--no-fix]
 //   clara-screen call '{"op":"hello"}'   one request, reply on stdout
@@ -6,6 +7,12 @@
 //   clara-screen version
 import AppKit
 import ScreenCore
+
+#if PUBLIC_RELEASE
+let reportedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? helperVersion
+#else
+let reportedVersion = helperVersion
+#endif
 
 signal(SIGPIPE, SIG_IGN)
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -18,12 +25,30 @@ func emit(_ obj: Any) {
 }
 
 switch args.first {
-case "serve":
-  if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != label && !flags.contains("--force") {
+case "setup":
+  SetupDiagnostics.request(headless: flags.contains("--json"))
+
+case "preflight":
+  emit(["ax": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess()])
+
+case "serve", nil, "--resume-setup":
+  let background = args.first == "serve"
+  if !background && Bundle.main.bundleURL.pathExtension != "app" {
+    print("usage: clara-screen setup [--json] | serve | doctor | call | events | version")
+    exit(0)
+  }
+  if background && !managedByLaunchd && !flags.contains("--force") {
     FileHandle.standardError.write(Data("clara-screen serve runs under launchd (\(label)); use doctor or call from a shell\n".utf8))
     exit(64)
   }
+  if args.first == "--resume-setup", let previous = args.last.flatMap(Int32.init), previous > 0 {
+    for _ in 0..<100 {
+      if kill(previous, 0) != 0 { break }
+      usleep(50_000)
+    }
+  }
   if (try? Client.call(["op": "hello"], timeout: 2)) != nil {
+    if !background { SetupDiagnostics.request(headless: false) }
     log("another helper already answers on \(socketPath); exiting")
     exit(0)
   }
@@ -41,13 +66,18 @@ case "serve":
     src.resume()
     signalSources.append(src)
   }
-  withExtendedLifetime((helper, signalSources)) { app.run() }
+  let setup = MainActor.assumeIsolated { SetupController(watch: helper.grantWatch, showAtLaunch: !background) }
+  app.delegate = setup
+  withExtendedLifetime((helper, signalSources, setup)) { app.run() }
 
 case "doctor":
+  #if PUBLIC_RELEASE
+  SetupDiagnostics.request(headless: true)
+  #else
   let r = Doctor.run(restart: !flags.contains("--no-restart"), fix: !flags.contains("--no-fix"))
   if flags.contains("--json") { emit(r) } else { Doctor.print(r) }
   exit(r["ok"] as? Bool == true ? 0 : 1)
-
+  #endif
 case "call":
   let text = args.dropFirst().first { !$0.hasPrefix("--") } ?? String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
   guard let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? JSON else {
@@ -75,9 +105,9 @@ case "events":
   }
 
 case "version":
-  print("clara-screen \(helperVersion) (protocol \(protocolVersion))")
+  print("clara-screen \(reportedVersion) (protocol \(protocolVersion))")
 
 default:
-  print("usage: clara-screen serve | doctor [--json] [--no-restart] [--no-fix] | call '<json>' | events | version")
+  print("usage: clara-screen setup [--json] | serve | doctor [--json] [--no-restart] [--no-fix] | call '<json>' | events | version")
   exit(args.isEmpty ? 0 : 64)
 }

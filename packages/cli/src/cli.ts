@@ -5,7 +5,10 @@
  * says why), 2 the command line itself was wrong.
  */
 import { BACKEND_IDS, ScreenRefusal, VlaBackend } from '../../core/src/index.ts'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { TOOLS, VERSION, actTargetOf, callTool, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
@@ -13,6 +16,7 @@ const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 Usage: clara-screen [options] <command> [arguments]
 
 Commands
+  setup [--json]                        open macOS setup, or check permissions and the bundled CLI/MCP without opening a window
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
   windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
@@ -74,7 +78,7 @@ Options
   --compact               one-line JSON
 `
 
-const BOOLEAN = new Set(['force', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'sensitive', 'activate', 'continue-on-error'])
+const BOOLEAN = new Set(['json', 'force', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'sensitive', 'activate', 'continue-on-error'])
 const REPEATED = new Set(['vla-url'])
 
 class UsageError extends Error {}
@@ -211,6 +215,18 @@ export async function main(argv: readonly string[], out: (line: string) => void 
   const print = (value: unknown): void => out(flags.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2))
   const command = positional[0]
   if (flags.help || !command || command === 'help') { (command || flags.help ? out : err)(USAGE); return command || flags.help ? 0 : 2 }
+  if (command === 'setup') {
+    const executable = 'Clara Screen.app/Contents/MacOS/clara-screen'
+    const native = [join(homedir(), 'Applications', executable), join('/Applications', executable)].find(existsSync)
+    if (!native) {
+      print({ ok: false, ready: false, error: 'Install Clara Screen.app in Applications first.' })
+      return 1
+    }
+    const result = spawnSync(native, flags.json ? ['setup', '--json'] : ['setup'], { encoding: 'utf8', timeout: 25000 })
+    if (result.stdout) out(result.stdout.trimEnd())
+    else print({ ok: false, error: result.error?.message ?? (result.stderr || 'Setup failed') })
+    return result.status ?? 1
+  }
   if (command === 'version') { out(VERSION); return 0 }
   if (command === 'tools') { print({ tools: TOOLS }); return 0 }
 
