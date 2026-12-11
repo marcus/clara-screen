@@ -147,8 +147,8 @@ public protocol Platform: AnyObject {
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
   /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists).
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String?
-  /// Read-only lookup after triggerMenuShortcut declined a single command. Includes disabled equivalents.
-  func unpressedMenuShortcut(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)?
+  /// Includes disabled equivalents. A miss can use window events directly.
+  func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)?
   /// Copies `text` to the pasteboard, presses Edit > Paste, and restores the prior pasteboard. Never called for secure fields.
   func pasteText(_ text: String, pid: Int32) -> String?
   /// Replaces a text field's whole value without a key window: selects all of it through AXSelectedTextRange, reads
@@ -179,7 +179,7 @@ public protocol Platform: AnyObject {
   func notifyForegroundDone(agent: Agent, reason: String?)
 }
 
-/// The press adapter skips disabled subtrees. For a miss only, read the equivalents including those subtrees.
+/// Include disabled subtrees in the inventory so their shortcuts never fall through to events.
 /// Keep the same modifier, Apple menu and blocked-command rules as the press path.
 final class ShortcutInventory<S: AXSource>: AXSource {
   let source: S
@@ -225,7 +225,7 @@ private struct ShortcutSource: AXSource {
 }
 
 public extension Platform {
-  func unpressedMenuShortcut(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
+  func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 2)
     var bar: CFTypeRef?
@@ -1635,15 +1635,19 @@ public final class Runner<P: Platform> {
         try checkCancelled(start, a, foreground)
         // A background app drops Cmd key events posted to it, so a Cmd combo its menu bar lists is pressed there.
         if !foreground, a.method == .auto, combo.mods.contains(.cmd) {
-          if let item = platform.triggerMenuShortcut(pid: w.pid, combo: combo) {
-            d.left = true
-            d.combosSent += 1
-            menuItems.append(item)
-            continue
-          }
-          if a.keys.count == 1, let hit = platform.unpressedMenuShortcut(pid: w.pid, combo: combo) {
+          if let hit = platform.menuEquivalent(pid: w.pid, combo: combo) {
+            // Lookup may take time. Check focus and cancellation again before pressing. The press
+            // adapter ignores disabled branches and can find another enabled copy of the command.
+            try checkCancelled(start, a, foreground)
+            try checkKeyWindow(w)
+            if let item = platform.triggerMenuShortcut(pid: w.pid, combo: combo) {
+              d.left = true
+              d.combosSent += 1
+              menuItems.append(item)
+              continue
+            }
             let reason = hit.disabled ? "is disabled" : "could not be pressed through accessibility"
-            throw ScreenError(.needsForeground, "Menu item \(hit.path) \(reason). Check the command before using foreground.",
+            throw ScreenError(d.combosSent == 0 ? .needsForeground : .failed, "Menu item \(hit.path) \(reason). Check the command before using foreground.",
                               extra: ["reason": hit.disabled ? "disabled" : "unpressed", "matched_menu": hit.path])
           }
           try checkCancelled(start, a, foreground)

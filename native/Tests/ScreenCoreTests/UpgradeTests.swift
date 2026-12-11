@@ -338,8 +338,33 @@ final class MenuRoutingTests: XCTestCase {
     XCTAssertEqual(mac.posted.count, 10)
   }
 
+  func testMultiComboStopsAtDisabledCommandWithoutReplayingPrefix() throws {
+    mac.unpressedMenu = FakeAX(nodes: [
+      "bar": (NodeInfo(role: "AXMenuBar"), ["undo"]),
+      "undo": (NodeInfo(role: "AXMenuItem", label: "Undo", enabled: false, shortcut: MenuShortcut(char: "Z")), []),
+    ])
+    XCTAssertThrowsError(try keys("cmd+z tab")) { error in
+      let e = error as? ScreenError
+      XCTAssertEqual(e?.code, .needsForeground)
+      XCTAssertEqual(e?.retryable, true)
+      XCTAssertEqual(e?.extra["reason"] as? String, "disabled")
+    }
+    XCTAssertThrowsError(try keys("cmd+a cmd+z tab")) { error in
+      let e = error as? ScreenError
+      XCTAssertEqual(e?.code, .failed)
+      XCTAssertEqual(e?.retryable, false)
+      XCTAssertEqual(e?.extra["reason"] as? String, "disabled")
+      XCTAssertEqual(e?.extra["matched_menu"] as? String, "Undo")
+      XCTAssertEqual(e?.extra["combos_sent"] as? Int, 1)
+    }
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.log.filter { $0 == "menu Edit > Select All" }.count, 1)
+  }
+
   func testUnlistedCmdComboFallsThroughToEvents() throws {
     let r = try keys("cmd+k")
+    XCTAssertEqual(mac.menuReads, 1)
+    XCTAssertEqual(mac.menuPresses, 0, "no second menu walk on a miss")
     XCTAssertEqual(r["method_used"] as? String, "event")
     XCTAssertNil(r["menu_item"])
     XCTAssertEqual(mac.posted.count, 4)
