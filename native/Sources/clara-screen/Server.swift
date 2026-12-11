@@ -8,12 +8,13 @@ let socketPath = supportDir + "/screen.sock"
 
 /// Writes go through a per-connection queue, so a client that stops reading (a paused `events | less`, a hung core)
 /// never blocks the main thread, the event tap or the watchers. Past 512 pending lines, or a write stuck for 5 s,
-/// the connection is dropped.
+/// the connection is dropped. Queued JPEG replies also have a 16 MiB budget per connection.
 final class Connection {
   let fd: Int32
   private let lock = NSLock()
   private var open = true
   private var pending = 0
+  private var pendingFrameBytes = 0
   private let queue: DispatchQueue
   init(fd: Int32) {
     self.fd = fd
@@ -24,15 +25,22 @@ final class Connection {
 
   func send(_ obj: JSON) {
     let data = Wire.encode(obj)
+    let frameBytes = obj["jpeg_base64"] == nil ? 0 : data.count
     let ok = lock.withLock { () -> Bool in
       guard open else { return false }
-      if pending >= 512 { return false }
+      if pending >= 512 || pendingFrameBytes + frameBytes > (16 << 20) { return false }
+      pendingFrameBytes += frameBytes
       pending += 1
       return true
     }
     guard ok else { if lock.withLock({ open }) { close() }; return }
     queue.async { [self] in
-      defer { lock.withLock { pending -= 1 } }
+      defer {
+        lock.withLock {
+          pending -= 1
+          pendingFrameBytes -= frameBytes
+        }
+      }
       guard lock.withLock({ open }) else { return }
       let failed = data.withUnsafeBytes { p -> Bool in
         var off = 0
@@ -67,7 +75,7 @@ final class Server {
     let q = OperationQueue(); q.name = "clara-screen.requests"; q.qualityOfService = .userInitiated
     return q
   }()
-  /// Stop, arm and hello: never behind a worker, so a wedged app cannot block Stop or status.
+  /// Stop, stream_stop, arm and hello: never behind a worker, so a wedged app cannot block Stop or status.
   private let priority = DispatchQueue(label: "clara-screen.priority", qos: .userInteractive, attributes: .concurrent)
   let handle: (Request, Connection) throws -> JSON
   /// The socket file this helper bound, removed on exit only while it is still that file.

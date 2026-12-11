@@ -4,6 +4,7 @@ import ScreenCore
 
 final class Helper {
   let leases = LeaseTable()
+  let streams = WindowStreams()
   let refs = RefTable<El>()
   let overlay = Overlay()
   let tap = InputTap()
@@ -24,10 +25,13 @@ final class Helper {
     if FileManager.default.fileExists(atPath: stoppedFlag) { _ = leases.stop(); overlay.stopped(true) }
     let fd = try Server.makeSocket(at: socketPath)
     server = Server { [unowned self] req, _ in try handle(req) }
-    server.serve(fd: fd)
     AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
-    Session.shared.onChange = { [unowned self] locked in server.broadcast(["event": locked ? "locked" : "unlocked"]) }
+    Session.shared.onChange = { [unowned self] locked in
+      if locked { streams.stopAll(ScreenError(.locked, "the screen is locked or asleep")) }
+      server.broadcast(["event": locked ? "locked" : "unlocked"])
+    }
     Session.shared.start()
+    server.serve(fd: fd)
     overlay.onStopAgent = { [unowned self] name in stopAgent(name) }
     overlay.onRearm = { [unowned self] in arm() }
     tap.foregroundHeld = { [unowned self] in leases.foregroundLease != nil }
@@ -68,7 +72,7 @@ final class Helper {
   // MARK: ops
 
   func handle(_ r: Request) throws -> JSON {
-    hiddenApps.update(r.strings("hidden_bundles"))
+    if let bundles = r.strings("hidden_bundles") { streams.updateHidden(bundles) }
     switch r.op {
     case "hello": return hello()
     case "windows":
@@ -76,6 +80,9 @@ final class Helper {
       let list = Windows.list(displays: Displays.current()) { [leases] w in leases.lease(forWindow: w)?.agent.id }
       return ["windows": list]
     case "capture": return try capture(r)
+    case "stream_start": return try streams.start(r, leases: leases)
+    case "stream_frame": return try streams.frame(r, leases: leases)
+    case "stream_stop": streams.stop(try r.streamID()); return ["stopped": true]
     case "ax_tree": return try axTree(r)
     case "act":
       let a = try ActRequest.parse(r)
@@ -357,6 +364,7 @@ final class Helper {
   func stop(reason: String) {
     FileManager.default.createFile(atPath: stoppedFlag, contents: Data(reason.utf8))
     let gone = leases.stop()
+    streams.stopAll(ScreenError(.stopped, "screen control is stopped"))
     overlay.stopped(true)
     trackLock.withLock { tracked = [:] }
     log("stopped (\(reason)); ended \(gone.count) leases")
