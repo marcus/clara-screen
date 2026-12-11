@@ -31,7 +31,7 @@ export interface RiskProfile {
   idleOnlyForeground?: boolean
 }
 
-/** Everything is optional: an empty config is the `supervised` profile with the built-in hidden apps. */
+/** Everything is optional: an empty config is the `concurrent` profile with the built-in hidden apps. */
 export interface PolicyConfig {
   defaultProfile?: string
   /** Bundle id to access. Overrides the built-in hidden defaults. */
@@ -42,6 +42,11 @@ export interface PolicyConfig {
   trustTiers?: Record<string, string>
   /** User-defined profiles by name. Built-in names cannot be redefined. */
   profiles?: Record<string, RiskProfile>
+  /**
+   * A preference, not a permission: whether macOS's own windows (menu bar extras, the Dock, Control Center) are
+   * listed and can be driven like any other. On unless set to `false`, under every profile.
+   */
+  systemChrome?: boolean
 }
 
 export interface PolicyRequest {

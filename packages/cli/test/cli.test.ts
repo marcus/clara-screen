@@ -514,3 +514,158 @@ test('the server speaks MCP over real stdio and exits when stdin closes', async 
   } finally { child.stdin.end() }
   assert.equal(await exited, 0, stderr)
 })
+
+// Targets in either spelling
+
+test('act drag takes --from like intent drag, and both commands read the same target spellings', () => {
+  const want = { act: 'drag', window: 11, target: { point: { x: 10, y: 20 } }, to: { point: { x: 300, y: 40 } }, method: 'foreground' }
+  assert.deepEqual(toolCall(['act', 'drag'], { window: '11', from: 'point:10,20', to: '300,40', method: 'foreground' }).args, want)
+  assert.deepEqual(toolCall(['act', 'drag'], { window: '11', target: '10,20', to: 'point:300,40', method: 'foreground' }).args, want)
+  assert.deepEqual(toolCall(['act', 'drag'], { window: '11', target: '10,20', from: 'e9', to: '300,40', method: 'foreground' }).args, want, '--target wins when both are given')
+  assert.deepEqual(toolCall(['act', 'drag'], { window: '11', from: 'ref:e3', to: '{"point":{"x":5,"y":6}}' }).args, { act: 'drag', window: 11, target: { ref: 'e3' }, to: { point: { x: 5, y: 6 } } })
+  assert.deepEqual(toolCall(['act', 'click'], { window: '11', target: 'shot:shot_ab12:400,300' }).args.target, { shot: 'shot_ab12', x: 400, y: 300 })
+  assert.deepEqual(toolCall(['act', 'click'], { window: '11', target: '{"shot":"shot_ab12","x":4,"y":3}' }).args.target, { shot: 'shot_ab12', x: 4, y: 3 })
+  assert.deepEqual(toolCall(['intent', 'click'], { window: '11', target: 'shot:shot_ab12:400,300' }).args.target, { shotPoint: { shot: 'shot_ab12', x: 400, y: 300 } })
+  assert.deepEqual(toolCall(['intent', 'drag'], { window: '11', from: 'point:1,2', to: '{"x":3,"y":4}' }).args, { verb: 'drag', window: 11, from: { point: { x: 1, y: 2 } }, to: { point: { x: 3, y: 4 } } })
+  // A target that cannot be read is a mistake in the command line.
+  const unreadable: Record<string, string>[] = [{ window: '11', target: 'point:abc' }, { window: '11', from: 'shot:nope' }, { window: '11', target: 'two words' }, { window: '11', target: '{"colour":"red"}' }]
+  for (const flags of unreadable) {
+    assert.throws(() => toolCall(['act', 'drag'], flags), /--(target|from)/)
+  }
+})
+
+test('the act --from flag and a bad target reach a person as usage, in the help and as exit 2', async () => {
+  const help = await run('help')
+  assert.match(help.out, /drag also takes --from P for --target/)
+  assert.match(help.out, /An act target P is ref:e12 \(or e12\), point:120,40 \(or 120,40\), shot:<id>:x,y, or JSON/)
+  const bad = await run(...OFF, 'act', 'click', '--window', '11', '--target', 'point:abc')
+  assert.deepEqual([bad.code, bad.out], [2, ''])
+  assert.match(bad.err, /--target: a point is \{x, y\} or "x,y"/)
+})
+
+test('desktop_act takes string and object targets alike, in target, to and path', async () => {
+  const { helper, rt } = await runtime()
+  const look = await callTool(rt, 'desktop_look', { window: 11 }) as { shot: string }
+  const sent = async (args: Record<string, unknown>) => { await callTool(rt, 'desktop_act', { window: 11, method: 'foreground', ...args }); const { target, to, path } = helper.of('act').at(-1)!; return { target, to, path } }
+
+  assert.deepEqual(await sent({ act: 'click', target: 'point:900,260' }), { target: { point: { x: 900, y: 260 } }, to: undefined, path: undefined })
+  assert.deepEqual((await sent({ act: 'click', target: '900,260.5' })).target, { point: { x: 900, y: 260.5 } })
+  assert.deepEqual((await sent({ act: 'click', target: { point: { x: 900, y: 260 } } })).target, { point: { x: 900, y: 260 } })
+  assert.deepEqual((await sent({ act: 'click', target: { point: '900,260' } })).target, { point: { x: 900, y: 260 } })
+  assert.deepEqual((await sent({ act: 'click', target: { x: 900, y: 260 } })).target, { point: { x: 900, y: 260 } })
+  assert.deepEqual((await sent({ act: 'press', target: 'ref:e12' })).target, { ref: 'e12' })
+  assert.deepEqual((await sent({ act: 'press', target: 'e12' })).target, { ref: 'e12' })
+  assert.deepEqual((await sent({ act: 'press', target: { ref: 'e12' } })).target, { ref: 'e12' })
+  // Shot pixels become window points: the shot is 1600 wide for an 800 point window.
+  assert.deepEqual((await sent({ act: 'click', target: `shot:${look.shot}:400,300` })).target, { point: { x: 200, y: 150 } })
+  assert.deepEqual((await sent({ act: 'click', target: { shot: look.shot, x: 400, y: 300 } })).target, { point: { x: 200, y: 150 } })
+  assert.deepEqual((await sent({ act: 'click', target: { shotPoint: { shot: look.shot, x: 400, y: 300 } } })).target, { point: { x: 200, y: 150 } })
+  // A drag: both ends and every waypoint, mixed.
+  assert.deepEqual(await sent({ act: 'drag', target: 'point:10,20', to: { point: { x: 300, y: 40 } }, path: ['point:50,30', { ref: 'e7' }, `shot:${look.shot}:200,100`, '300,40'] }), {
+    target: { point: { x: 10, y: 20 } }, to: { point: { x: 300, y: 40 } }, path: [{ point: { x: 50, y: 30 } }, { ref: 'e7' }, { point: { x: 100, y: 50 } }, { point: { x: 300, y: 40 } }],
+  })
+  assert.equal(helper.of('lease_set').some(l => l.foreground && l.reason === 'drag in Mail'), true, 'and the foreground was taken for it, with the reason')
+
+  // What cannot be read is a bad_request that says what a target is, never a TypeError.
+  const before = helper.of('act').length
+  for (const args of [{ target: 'point:abc' }, { target: 'shot:nope' }, { target: '' }, { target: 'two words' }, { target: 42 }, { target: [1, 2] }, { target: { colour: 'red' } }, { target: { shot: look.shot } }, { to: true }, { path: 'point:1,2' }, { path: [{ point: { x: 1, y: 2 } }, 7] }]) {
+    await assert.rejects(callTool(rt, 'desktop_act', { act: 'drag', window: 11, ...args }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && /target|to|path/.test(e.message), JSON.stringify(args))
+  }
+  assert.equal(helper.of('act').length, before)
+  rt.session.close()
+})
+
+test('a batch takes the string targets an agent writes: point:900,260 is a point, not a crash', async () => {
+  const { helper, rt } = await runtime()
+  const batch = await callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_act', args: { act: 'click', window: 11, target: 'point:900,260', method: 'foreground' } },
+    { tool: 'desktop_act', args: { act: 'drag', window: 11, target: 'point:900,260', to: 'point:400,260', method: 'foreground' } },
+    { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } },
+    { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'point:120,40' } },
+    { tool: 'desktop_act', args: { act: 'click', window: 11, target: 'point:oops' } },
+    { tool: 'desktop_act', args: { act: 'click', window: 11, target: 'point:1,1' } },
+  ] }) as { ok: boolean; completed: number; failedAt: number; stopped: boolean; results: { ok: boolean; error?: { code: string; message: string }; result?: { backendUsed?: string } }[] }
+  assert.deepEqual([batch.ok, batch.completed, batch.failedAt, batch.stopped], [false, 4, 4, true])
+  assert.deepEqual(batch.results.map(r => r.ok), [true, true, true, true, false])
+  assert.equal(batch.results[4]!.error!.code, 'bad_request')
+  assert.doesNotMatch(batch.results[4]!.error!.message, /in' operator/)
+  assert.equal(batch.results[3]!.result!.backendUsed, 'foreground', 'the intent took the string as a point too: nothing is named "point:120,40"')
+  assert.deepEqual(helper.of('act').map(a => [a.act, a.method, a.target, a.to]), [
+    ['click', 'foreground', { point: { x: 900, y: 260 } }, undefined],
+    ['drag', 'foreground', { point: { x: 900, y: 260 } }, { point: { x: 400, y: 260 } }],
+    ['press', undefined, { ref: 'e3' }, undefined],
+    ['click', 'event', { point: { x: 120, y: 40 } }, undefined],
+    ['click', 'foreground', { point: { x: 120, y: 40 } }, undefined],
+  ])
+  rt.session.close()
+})
+
+test('desktop_intent takes string and object targets alike, in target, from, to and container', async () => {
+  const { helper, rt } = await runtime()
+  const look = await callTool(rt, 'desktop_look', { window: 11 }) as { shot: string }
+  const click = async (target: unknown) => {
+    const result = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target, strategy: 'foreground' }) as { ok: boolean; error?: { code: string } }
+    return { ok: result.ok, code: result.error?.code, target: helper.of('act').at(-1)?.target }
+  }
+  assert.deepEqual(await click('point:120,40'), { ok: true, code: undefined, target: { point: { x: 120, y: 40 } } })
+  assert.deepEqual(await click({ point: { x: 120, y: 40 } }), { ok: true, code: undefined, target: { point: { x: 120, y: 40 } } })
+  assert.deepEqual(await click({ x: 121, y: 41 }), { ok: true, code: undefined, target: { point: { x: 121, y: 41 } } })
+  assert.deepEqual(await click('ref:e12'), { ok: true, code: undefined, target: { ref: 'e12' } })
+  assert.deepEqual(await click({ ref: 'e13' }), { ok: true, code: undefined, target: { ref: 'e13' } })
+  assert.deepEqual(await click(`shot:${look.shot}:400,300`), { ok: true, code: undefined, target: { point: { x: 200, y: 150 } } })
+  assert.deepEqual(await click({ shot: look.shot, x: 400, y: 300 }), { ok: true, code: undefined, target: { point: { x: 200, y: 150 } } })
+  assert.deepEqual(await click({ shotPoint: { shot: look.shot, x: 800, y: 600 } }), { ok: true, code: undefined, target: { point: { x: 400, y: 300 } } })
+  // A plain string is still a name, found in the tree.
+  assert.deepEqual(await click('Save'), { ok: true, code: undefined, target: { ref: 'e3' } })
+  assert.deepEqual(await click('name:Save'), { ok: true, code: undefined, target: { ref: 'e3' } })
+
+  const drag = await callTool(rt, 'desktop_intent', { verb: 'drag', window: 11, from: 'point:10,20', to: { shot: look.shot, x: 600, y: 80 } }) as { ok: boolean; backendUsed: string }
+  assert.deepEqual([drag.ok, drag.backendUsed], [true, 'foreground'])
+  assert.deepEqual([helper.of('act').at(-1)!.target, helper.of('act').at(-1)!.path], [{ point: { x: 10, y: 20 } }, [{ point: { x: 300, y: 40 } }]])
+  const scroll = await callTool(rt, 'desktop_intent', { verb: 'scroll_until', window: 11, container: 'point:400,300', targetText: 'Save', strategy: 'foreground' }) as { ok: boolean }
+  assert.equal(scroll.ok, true)
+
+  const acts = helper.of('act').length
+  for (const args of [{ target: 'point:abc' }, { target: 'shot:nope' }, { target: 42 }, { target: [1] }, { target: { point: 'abc' } }, { target: { shotPoint: { shot: look.shot } } }, { from: 'point:1,1', to: false }, { container: 'point:x,y' }]) {
+    await assert.rejects(callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', ...args }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request', JSON.stringify(args))
+  }
+  assert.equal(helper.of('act').length, acts)
+  rt.session.close()
+})
+
+test('policy show names the systemChrome preference, and a policy file switches it off for every helper request', async () => {
+  assert.equal((await run(...OFF, 'policy', 'show')).json.systemChrome, true)
+  const quiet = join(scratch, 'no-chrome.json')
+  writeFileSync(quiet, JSON.stringify({ version: 1, systemChrome: false }))
+  assert.equal((await run('--socket', 'off', '--policy', quiet, 'policy', 'show')).json.systemChrome, false)
+
+  const on = await runtime()
+  await callTool(on.rt, 'desktop_windows')
+  assert.equal(on.helper.calls.some(c => 'system_chrome' in c.fields), false)
+  const off = await runtime({ policyPath: quiet })
+  await callTool(off.rt, 'desktop_windows')
+  await callTool(off.rt, 'desktop_ax', { window: 11 })
+  assert.deepEqual(off.helper.calls.filter(c => c.op !== 'hello').map(c => c.fields.system_chrome), [false, false])
+  assert.equal((await callTool(off.rt, 'desktop_policy') as { systemChrome: boolean }).systemChrome, false)
+  on.rt.session.close(); off.rt.session.close()
+})
+
+test('a person refusing the foreground and a blocker on the desktop reach the tool result as they are', async () => {
+  const { helper, rt } = await runtime()
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields = {}) => {
+    if (op === 'lease_set' && fields.foreground) { helper.calls.push({ op, fields }); throw new ScreenRefusal('user_denied', 'declined at the prompt', { retryable: false }) }
+    return request(op, fields)
+  }
+  helper.extraWindows = [{ window: 77, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }]
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'point:5,5' }) as { ok: boolean; triedBackends: string[]; error: { code: string; retryable: boolean }; blocker: { kind: string } }
+  assert.deepEqual([intent.ok, intent.triedBackends, intent.error.code, intent.error.retryable, intent.blocker.kind], [false, ['window_event', 'foreground'], 'user_denied', false, 'tcc_modal'])
+  assert.equal(toolFailed('desktop_intent', intent), true)
+  await assert.rejects(callTool(rt, 'desktop_act', { act: 'click', window: 11, target: 'point:5,5', method: 'foreground' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'user_denied' && (e.detail?.blocker as { kind: string }).kind === 'tcc_modal')
+  assert.deepEqual(helper.of('lease_set').filter(l => l.foreground).map(l => l.reason), ['click in Mail', 'click in Mail'])
+  assert.equal(helper.of('act').some(a => a.method === 'foreground'), false)
+  // An intent that went through says so too.
+  const ok = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; blocker: { kind: string } }
+  assert.deepEqual([ok.ok, ok.blocker.kind, toolFailed('desktop_intent', ok)], [true, 'tcc_modal', false])
+  rt.session.close()
+})

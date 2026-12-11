@@ -732,3 +732,165 @@ test('the registry surfaces a blocker from the lock state, the window list, or a
   assert.deepEqual([(await headless.detectBlocker(window))?.kind, (await headless.detectBlocker(window))?.window], ['verification_gate', -1])
   assert.equal(await headless.detectBlocker(), undefined)
 })
+
+// System chrome, the foreground handoff, and a person saying no
+
+test('system chrome is on unless switched off, and only then does a request say so', async () => {
+  const port = new MemoryHelper(op => op === 'windows' ? { windows: [
+    { window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true },
+    { window: 3, bundle: 'com.apple.controlcenter', app: 'Control Center', title: 'Wi-Fi', frame: { x: 900, y: 0, width: 30, height: 24 }, onscreen: true, system_chrome: true },
+    { window: 4, bundle: 'com.apple.dock', app: 'Dock', title: '', frame: { x: 0, y: 900, width: 800, height: 60 }, onscreen: true, system_chrome: false },
+  ] } : { text: '' })
+  const client = new HelperClient(port)
+  assert.equal(client.systemChrome, true)
+  const windows = await client.windows()
+  assert.deepEqual(windows.map(w => w.systemChrome), [undefined, true, false], 'the helper says which windows are macOS itself')
+  await client.axTree({ window: 3 })
+  assert.equal(port.calls.some(c => 'system_chrome' in c.fields), false, 'the default is not sent')
+
+  client.systemChrome = false
+  client.hiddenBundles = ['com.1password.1password']
+  await client.windows()
+  await client.act({ act: 'press', window: 11, target: { ref: 'e1' } })
+  assert.deepEqual(port.of('windows').at(-1), { hidden_bundles: ['com.1password.1password'], system_chrome: false })
+  assert.equal(port.of('act').at(-1)!.system_chrome, false)
+
+  assert.equal(new HelperClient(port, { systemChrome: false }).systemChrome, false)
+  assert.equal(new HelperClient(port, { systemChrome: true }).systemChrome, true)
+  assert.equal(new HelperClient(port, {}).systemChrome, true)
+})
+
+test('a foreground lease carries why it is wanted and waits long enough for a person to answer', async () => {
+  const sent: { op: string; fields: Record<string, unknown>; timeoutMs: number | undefined }[] = []
+  const port: HelperPort = {
+    request: async (op, fields = {}, timeoutMs) => { sent.push({ op, fields, timeoutMs }); return {} },
+    state: () => ({ connected: true, socket: 'memory', hello: {} }),
+    onEvent: () => () => {},
+  }
+  const client = new HelperClient(port)
+  const agent = { id: 'a1', name: 'Agent One', colour: '#f80' }
+  await client.leaseSet({ lease: 'W', agent, window: 11, reason: 'not for a window prompt', promptForeground: true })
+  await client.leaseSet({ lease: 'F', agent, foreground: true, promptForeground: true, reason: ' drag in PhotoCraft ' })
+  await client.leaseSet({ lease: 'F', agent, foreground: true, promptForeground: false })
+  await client.leaseSet({ lease: 'F', agent, foreground: true })
+  assert.deepEqual(sent.map(s => [s.fields, s.timeoutMs]), [
+    // A window lease prompts nobody, and keeps the ordinary timeout.
+    [{ lease: 'W', agent, window: 11, reason: 'not for a window prompt' }, undefined],
+    [{ lease: 'F', agent, foreground: true, prompt_foreground: true, reason: 'drag in PhotoCraft' }, 65_000],
+    [{ lease: 'F', agent, foreground: true, prompt_foreground: false }, 65_000],
+    [{ lease: 'F', agent, foreground: true }, 65_000],
+  ])
+})
+
+test('a person refusing the foreground is user_denied, not something to retry', () => {
+  const denied = refusalFromHelper({ ok: false, error: 'user_denied', detail: 'Marcus declined the foreground for drag in PhotoCraft', retryable: false })
+  assert.deepEqual([denied.code, denied.retryable, denied.message, denied.detail?.helperCode], ['user_denied', false, 'Marcus declined the foreground for drag in PhotoCraft', 'user_denied'])
+})
+
+// AX ranking
+
+const refs = (text: string, query: { name?: string; text?: string; role?: string }, options: { surfaces?: boolean } = {}) => matchAxNodes(parseAxText(text), query, options).map(n => n.ref)
+
+test('a control is ranked ahead of the structure around it, even when only the structure matches exactly', () => {
+  // Spotify: the row is named exactly; the button inside it is what a click means.
+  const spotify = [
+    'e10 AXRow "Discover Weekly (2)" in Sidebar',
+    'e11 AXButton "Discover Weekly (2) Playlist • Marcus" press @8,200 240×56 in Sidebar',
+    'e12 AXStaticText "Discover Weekly (2)" in Sidebar',
+  ].join('\n')
+  assert.deepEqual(refs(spotify, { name: 'Discover Weekly (2)' }), ['e11', 'e10', 'e12'], 'the button first, then the exact matches in tree order')
+
+  // PhotoCraft: a window and a pop-up button share a name.
+  const brush = ['e1 AXWindow "Brush Preset picker"', '  e2 AXGroup "Brush Preset picker"', '  e7 AXPopUpButton "Brush Preset picker" press,menu'].join('\n')
+  assert.deepEqual(refs(brush, { name: 'Brush Preset picker' }), ['e7', 'e1', 'e2'])
+  assert.deepEqual(refs(brush, { name: 'brush preset' }), ['e7', 'e1', 'e2'], 'and the same when nothing is exact')
+
+  // Every listed control role outranks every listed container role.
+  const controls = ['button', 'popupbutton', 'checkbox', 'radiobutton', 'menuitem', 'link', 'textfield', 'textarea', 'searchfield', 'incrementor', 'slider', 'combobox', 'tab', 'switch', 'segmentedcontrol']
+  const containers = ['row', 'group', 'window', 'statictext', 'list', 'table', 'outline', 'scrollarea', 'webarea', 'sheet', 'dialog', 'toolbar', 'unknown']
+  for (const control of controls) for (const container of containers) {
+    const text = `e1 AX${container} "Volume"\ne2 AX${control} "Volume up"`
+    assert.deepEqual(refs(text, { name: 'Volume' }), ['e2', 'e1'], `${control} before ${container}`)
+  }
+  // Something that is neither (an image, a cell) sits between them.
+  assert.deepEqual(refs('e1 AXGroup "Cover"\ne2 AXImage "Cover"\ne3 AXButton "Cover"', { name: 'Cover' }), ['e3', 'e2', 'e1'])
+})
+
+test('within one kind an exact label still wins, and the words alone are left out when a control is exact', () => {
+  const text = ['e1 AXButton "Save As…" press', 'e2 AXButton "Save" press', 'e3 AXStaticText "Save"', 'e4 AXLink "Save the whales"'].join('\n')
+  assert.deepEqual(refs(text, { name: 'Save' }), ['e2', 'e3'], 'the exact button, then the exact text; no partial outranks an exact control')
+  assert.deepEqual(refs(text, { text: 'sav' }), ['e1', 'e2', 'e4', 'e3'], 'nothing exact: controls in tree order, then structure')
+  // A role pins the kind, so the old rule is all that is left.
+  assert.deepEqual(refs(text, { name: 'Save', role: 'AXStaticText' }), ['e3'])
+  assert.deepEqual(refs('e1 AXRow "Mix"\ne2 AXRow "Mix tape"', { name: 'Mix' }), ['e1'], 'two containers: exact only')
+  // A value matches as a label does.
+  assert.deepEqual(refs('e1 AXGroup "Zoom"\ne2 AXSlider "" value="Zoom"', { name: 'Zoom' }), ['e2', 'e1'])
+})
+
+test('what is open on top is ranked ahead of the window behind it', () => {
+  // ArtCraft Launcher: a query read is flat, and each line ends with where it is.
+  const flat = [
+    'e20 AXButton "Install" press @40,300 120×32 in Group "PhotoCraft"',
+    'e21 AXButton "Install" press @200,300 120×32 in Group "ArtCraft Studio"',
+    'e90 AXStaticText "Install PhotoCraft?" in Dialog "Install"',
+    'e91 AXButton "Install" press @420,380 90×28 in Dialog "Install"',
+    'e92 AXButton "Cancel" press @320,380 90×28 in Dialog "Install"',
+  ].join('\n')
+  assert.deepEqual(refs(flat, { name: 'Install' }), ['e91', 'e20', 'e21'], 'the dialog button, then the cards behind it')
+  assert.deepEqual(parseAxText(flat).map(n => n.surface), [undefined, undefined, 'dialog', 'dialog', 'dialog'])
+  // A control in the dialog that only contains the words still beats an exact one behind a modal.
+  assert.deepEqual(refs(flat.replace('e91 AXButton "Install"', 'e91 AXButton "Install now"'), { name: 'Install' }), ['e91', 'e20', 'e21'])
+  // Text in the dialog does not: a press on it does nothing.
+  assert.deepEqual(refs(flat.replace('e91 AXButton', 'e91 AXStaticText'), { name: 'Install' }), ['e20', 'e21', 'e91'])
+
+  // A whole read: the sheet is a subtree, and it is listed first under `open surfaces:`.
+  const nested = [
+    'open surfaces:',
+    'e50 AXSheet "" @100,60 400×200',
+    'e1 AXGroup "Library"',
+    '  e2 AXButton "Delete" press',
+    'e50 AXSheet ""',
+    '  e51 AXStaticText "Delete 3 items?"',
+    '  e52 AXButton "Delete" press',
+    '  e53 AXButton "Cancel" press',
+    'e60 AXButton "Delete" press',
+  ].join('\n')
+  assert.deepEqual(refs(nested, { name: 'Delete' }), ['e52', 'e2', 'e60'])
+  assert.deepEqual(parseAxText(nested).filter(n => n.surface).map(n => n.ref), ['e51', 'e52', 'e53'], 'the sheet ends where its indentation does')
+
+  // A dialog is an AXWindow: only the `open surfaces:` list says it is one.
+  const dialog = ['open surfaces:', 'e70 AXWindow "Export"', 'e1 AXButton "Export" press', 'e70 AXWindow "Export"', '  e71 AXButton "Export" press'].join('\n')
+  assert.deepEqual(refs(dialog, { name: 'Export' }), ['e71', 'e1', 'e70', 'e70'])
+
+  // An open menu is listed after the window, under its own line, and is on top of everything.
+  const menu = [
+    'e1 AXPopUpButton "2.0" press,menu',
+    'e5 AXButton "2.0" press in Popover',
+    'e6 AXButton "2.0" press in Sheet',
+    'open menu:',
+    'e44 AXMenu "1.0" cancel',
+    '  e56 AXMenuItem "2.0" cancel,press,pick',
+  ].join('\n')
+  assert.deepEqual(refs(menu, { name: '2.0' }), ['e56', 'e5', 'e6', 'e1'], 'menu, popover, sheet, window')
+  assert.deepEqual(parseAxText(menu).map(n => n.surface), [undefined, 'popover', 'sheet', 'menu', 'menu'])
+
+  // Words inside a label or a value are not a breadcrumb.
+  assert.deepEqual(parseAxText('e1 AXButton "Open in Menu" press\ne2 AXTextField "Where" value="look in Dialog"').map(n => n.surface), [undefined, undefined])
+})
+
+test('ranking is the same every time, and a menu-bar read is left in tree order', async () => {
+  const text = ['e3 AXButton "Go" press in Dialog', 'e1 AXButton "Go" press', 'e4 AXButton "Go" press in Dialog', 'e2 AXButton "Go" press'].join('\n')
+  const first = refs(text, { name: 'Go' })
+  assert.deepEqual(first, ['e3', 'e4', 'e1', 'e2'], 'ties keep the order of the tree')
+  for (let i = 0; i < 5; i++) assert.deepEqual(refs(text, { name: 'Go' }), first)
+  assert.deepEqual(refs(text, { role: 'button' }), ['e3', 'e4', 'e1', 'e2'], 'a role alone is ranked the same way')
+  assert.deepEqual(refs(text, { name: 'Go' }, { surfaces: false }), ['e3', 'e1', 'e4', 'e2'])
+
+  // In the menu bar every item is in a menu, so the bar's own item must not lose to one inside an open menu.
+  const bar = ['m1 AXMenuBarItem "View" press in MenuBar', 'm9 AXMenuItem "View" press in Menu "Window"', 'm2 AXMenuBarItem "View Options" press in MenuBar'].join('\n')
+  const port = new MemoryHelper(op => op === 'ax_tree' ? { text: bar, refs: 3, truncated: false, window: 11 } : {})
+  const ax = new AxBackend(new HelperClient(port))
+  assert.deepEqual((await ax.findAll(11, { name: 'View' }, { menubar: true })).map(n => n.ref), ['m1', 'm9'])
+  assert.deepEqual((await ax.findAll(11, { name: 'View' })).map(n => n.ref), ['m9', 'm1'], 'in a window, the open menu is on top')
+  assert.equal((await ax.find(11, { name: 'View' }))?.ref, 'm9')
+})

@@ -74,10 +74,14 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     return out
   }
 
+  // A preference with a permissive default: only a plain `false` switches it off.
+  const systemChrome = file.systemChrome !== false
+  if (file.systemChrome !== undefined && typeof file.systemChrome !== 'boolean') warnings.push(`systemChrome is true or false, not ${JSON.stringify(file.systemChrome)}; leaving it on`)
+
   return {
     config: {
       defaultProfile: file.defaultProfile === undefined ? DEFAULT_PROFILE : profileRef('defaultProfile', file.defaultProfile),
-      bundles, callers: bindings('caller', file.callers), trustTiers: bindings('trust tier', file.trustTiers), profiles,
+      bundles, callers: bindings('caller', file.callers), trustTiers: bindings('trust tier', file.trustTiers), profiles, systemChrome,
     },
     warnings, migrated,
   }
@@ -89,6 +93,7 @@ export function serializePolicyConfig(config: PolicyConfig): string {
   return JSON.stringify({
     version: POLICY_CONFIG_VERSION,
     defaultProfile: config.defaultProfile ?? DEFAULT_PROFILE,
+    systemChrome: config.systemChrome !== false,
     bundles: sorted(config.bundles),
     callers: sorted(config.callers),
     trustTiers: sorted(config.trustTiers),

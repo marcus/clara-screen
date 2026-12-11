@@ -8,7 +8,7 @@ import { CapabilityRegistry, CdpBackend, VlaBackend, decodeVla, encodeVla } from
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow } from '../src/capabilities/index.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
-import { AUTO_ROUTES, DesktopSession, IntentRouter, describeTarget } from '../src/router/index.ts'
+import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
@@ -44,6 +44,8 @@ class Desktop implements HelperPort {
   private menuReads = 0
   /** Decides each act: return a reply, or throw a refusal. */
   onAct: (fields: Record<string, any>) => HelperReply = fields => ({ method_used: fields.method ?? 'auto' })
+  /** Decides each lease the helper is told about: return a reply, or throw a refusal (a person saying no to the foreground). */
+  onLease: (fields: Record<string, any>) => HelperReply = () => ({})
   actDelayMs = 0
   running = new Map<number, number>()
   maxTogether = 0
@@ -68,6 +70,7 @@ class Desktop implements HelperPort {
       case 'capture': return { path: `/tmp/shot-${f.target.window}.jpg`, size: { width: 1600, height: 1200 }, scale: 2, frame: this.windows.find(w => w.window === f.target.window)!.frame, window: f.target.window, generation: 1 }
       case 'stream_start': return { stream: `S${f.window}`, window: f.window, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600, fps: 15 }
       case 'stream_frame': return { stream: f.stream, seq: ++this.seq, ts_ms: this.seq, width: 800, height: 600, jpeg_base64: '/9j/2Q==' }
+      case 'lease_set': return this.onLease(f)
       case 'act': {
         const fg = f.method === 'foreground'
         this.running.set(f.window, (this.running.get(f.window) ?? 0) + 1)
@@ -934,4 +937,196 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
     await assert.rejects(strict.cdp(bob, { window: page, method: 'Page.reload' }), refusal('look_only'))
     await assert.rejects(session.cdp(alice, { window: MAIL, method: 'Page.reload' }), refusal('no_window'))
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+// Refusals that end an intent, the foreground handoff, and blockers that are always named
+
+const PROMPT = { window: 77, pid: 9, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }
+const denyForeground = (desktop: Desktop): void => {
+  desktop.onLease = f => { if (f.foreground) throw new ScreenRefusal('user_denied', 'Marcus declined the foreground', { retryable: false }); return {} }
+}
+
+test('a bad request is never escalated: the intent stops where it was refused', async () => {
+  // The helper calls the request itself wrong. No other route is a better way to send a wrong request.
+  const a = setup({ vla: pointerModel().vla })
+  a.desktop.onAct = () => { throw new ScreenRefusal('bad_request', 'count is 1 to 3') }
+  const click = await a.router.click(MAIL, 'Save')
+  assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.message], [false, ['ax'], 'bad_request', 'count is 1 to 3'])
+  assert.deepEqual(a.desktop.acts(), ['press:ax'], 'no event and no real pointer after it')
+
+  // Through a session: nothing asks for the foreground on the strength of a bad request.
+  const b = sessionFor()
+  b.desktop.onAct = f => { if (f.method === 'event') throw new ScreenRefusal('bad_request', 'unknown modifier hyper'); throw new ScreenRefusal('unavailable', 'no effect') }
+  const field = await b.session.intent(alice, { verb: 'set_field', window: MAIL, target: 'Subject', text: 'Hi' })
+  assert.deepEqual([field.ok, field.triedBackends, field.error?.code], [false, ['ax', 'window_event'], 'bad_request'])
+  assert.equal(b.desktop.of('lease_set').some(l => l.foreground), false)
+  assert.equal(b.desktop.of('act').some(f => f.method === 'foreground'), false)
+
+  // A request the router itself finds wrong still touches nothing.
+  const none = await b.session.intent(alice, { verb: 'drag', window: MAIL, from: {}, to: {} })
+  assert.deepEqual([none.ok, none.triedBackends, none.error?.code], [false, [], 'bad_request'])
+})
+
+test('a person refusing the foreground ends the intent: nothing else is tried, and the lease is not kept', async () => {
+  // Click: the background routes fail, the foreground is asked for and refused.
+  const a = sessionFor()
+  a.desktop.only('foreground')
+  denyForeground(a.desktop)
+  const click = await a.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.retryable], [false, ['ax', 'window_event', 'foreground'], 'user_denied', false])
+  assert.equal(a.desktop.of('act').some(f => f.method === 'foreground'), false, 'the real pointer never moved')
+  assert.equal(a.session.leases.get('foreground'), undefined, 'a lease the helper refused is not held here either')
+  assert.equal(a.session.leases.holds(MAIL, alice.id), true)
+
+  // Drag with a pointer model: the first foreground route is refused, so the second is not attempted.
+  const b = sessionFor({ vla: pointerModel().vla })
+  denyForeground(b.desktop)
+  const drag = await b.session.intent(alice, { verb: 'drag', window: MAIL, from: 'Message 1', to: 'Save' })
+  assert.deepEqual([drag.ok, drag.triedBackends, drag.error?.code], [false, ['vla+foreground'], 'user_denied'])
+  assert.deepEqual(b.desktop.acts(), [])
+  assert.equal(b.desktop.of('lease_set').filter(l => l.foreground).length, 1, 'asked once')
+
+  // Menu: the item is disabled in the background, the foreground is refused, and that is the answer.
+  const c = sessionFor()
+  c.desktop.menubar = () => 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export" disabled'
+  denyForeground(c.desktop)
+  const menu = await c.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Export'] })
+  assert.deepEqual([menu.ok, menu.triedBackends, menu.attempts.map(x => x.code)], [false, ['ax', 'foreground'], ['needs_foreground', 'user_denied']])
+  assert.equal(c.desktop.of('act').some(f => f.act === 'focus'), false)
+
+  // The plumbing says the same, as a refusal.
+  await assert.rejects(c.session.act(alice, { act: 'drag', window: MAIL, target: { point: { x: 1, y: 1 } }, to: { point: { x: 9, y: 9 } }, method: 'foreground' }), refusal('user_denied'))
+  assert.equal(c.session.leases.get('foreground'), undefined)
+  assert.equal(c.desktop.of('act').some(f => f.act === 'drag'), false)
+})
+
+test('a foreground lease says why it is wanted, in words a person can read', async () => {
+  assert.equal(describeIntent({ verb: 'drag' }, 'PhotoCraft'), 'drag in PhotoCraft')
+  assert.equal(describeIntent({ verb: 'menu', path: ['File', 'Export'] }, 'Numbers'), 'menu File > Export in Numbers')
+  assert.equal(describeIntent({ verb: 'set_field' }, 'Safari'), 'set_field in Safari')
+  assert.equal(describeIntent({ verb: 'click' }), 'click')
+
+  const reasons = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).map(l => l.reason)
+  const { desktop, session } = sessionFor()
+  assert.equal((await session.intent(alice, { verb: 'drag', window: MAIL, from: { point: { x: 1, y: 1 } }, to: { point: { x: 9, y: 9 } } })).backendUsed, 'foreground')
+  assert.equal((await session.intent(alice, { verb: 'set_field', window: MAIL, target: 'Subject', text: 'Hi', strategy: 'foreground' })).ok, true)
+  assert.equal((await session.intent(alice, { verb: 'click', window: NOTES, target: { point: { x: 5, y: 5 } }, strategy: 'foreground' })).ok, true)
+  desktop.menubar = () => 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"'
+  assert.equal((await session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Export'], strategy: 'foreground' })).ok, true)
+  assert.deepEqual(reasons(desktop), ['drag in Mail', 'set_field in Mail', 'click in Notes', 'menu File > Export in Mail'])
+  assert.equal(desktop.of('lease_set').some(l => !l.foreground && l.reason !== undefined), false, 'a window lease prompts nobody')
+  assert.equal(desktop.of('lease_set').some(l => 'prompt_foreground' in l), false, 'whether to ask is the helper\'s call unless the host says')
+
+  // A host can say whether the person is asked.
+  for (const promptForeground of [true, false]) {
+    const host = sessionFor({ promptForeground })
+    await host.session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground', targetDescription: 'click the canvas in Mail' })
+    assert.deepEqual(host.desktop.of('lease_set').filter(l => l.foreground).map(l => [l.reason, l.prompt_foreground]), [['click the canvas in Mail', promptForeground]])
+  }
+})
+
+test('act by the foreground method takes the foreground itself, for the length of the act, and policy still decides', async () => {
+  const { desktop, session } = sessionFor()
+  const drag = await session.act(alice, { act: 'drag', window: MAIL, target: { point: { x: 10, y: 20 } }, to: { point: { x: 300, y: 40 } }, method: 'foreground' })
+  assert.equal(drag.methodUsed, 'foreground')
+  const leases = desktop.calls.filter(c => c.op === 'lease_set' || c.op === 'lease_clear' || c.op === 'act').map(c => c.op === 'act' ? `act:${c.fields.method}` : c.op === 'lease_clear' ? 'clear' : c.fields.foreground ? `foreground:${c.fields.reason}` : `window:${c.fields.window}`)
+  assert.deepEqual(leases, [`window:${MAIL}`, 'foreground:drag in Mail', 'act:foreground', 'clear'], 'held before the act, cleared after it')
+  assert.equal(session.leases.get('foreground'), undefined)
+  assert.equal(desktop.of('act')[0]!.lease, session.leases.get(MAIL)!.id, 'the act goes under the window lease; the foreground lease is the same caller\'s')
+
+  // A failed act gives it back too, and so does a target that cannot be read.
+  desktop.onAct = () => { throw new ScreenRefusal('unavailable', 'the drag had no effect') }
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { point: { x: 1, y: 1 } }, to: { point: { x: 2, y: 2 } }, method: 'foreground' }), refusal('unavailable'))
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: 'point:1,1' as never, method: 'foreground' }), refusal('bad_request'))
+  assert.equal(session.leases.get('foreground'), undefined)
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+
+  // A caller that already holds the foreground keeps it afterwards.
+  await session.lease(alice, 'foreground')
+  await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' })
+  assert.equal(session.leases.holds('foreground', alice.id), true)
+  session.release(alice, 'foreground')
+
+  // Any other method leaves the foreground alone.
+  const before = desktop.of('lease_set').filter(l => l.foreground).length
+  await session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, method: 'event' })
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.equal(desktop.of('lease_set').filter(l => l.foreground).length, before)
+
+  // Policy first: readonly denies it, supervised asks, and a person at work keeps their pointer under concurrent.
+  const readonly = sessionFor({ config: { defaultProfile: 'readonly' } })
+  await assert.rejects(readonly.session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' }), refusal('policy_denied'))
+  const supervised = sessionFor({ config: { defaultProfile: 'supervised' } })
+  await assert.rejects(supervised.session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' }), refusal('approval_unavailable'))
+  const busy = sessionFor({ userActive: () => true })
+  await assert.rejects(busy.session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' }), refusal('user_active'))
+  for (const s of [readonly, supervised, busy]) assert.deepEqual([s.desktop.of('lease_set').length, s.desktop.of('act').length, s.session.leases.all().length], [0, 0, 0])
+})
+
+test('a prompt only a person can clear is named on every intent result, and on a refused act', async () => {
+  // The press went through, and a consent prompt is up all the same.
+  const { desktop, session } = sessionFor()
+  const clear = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([clear.ok, clear.blocker], [true, undefined])
+  desktop.windows.push(PROMPT)
+  const ok = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([ok.ok, ok.backendUsed, ok.blocker?.kind, ok.blocker?.app, ok.blocker?.window, ok.blocker?.detectedBy], [true, 'ax', 'tcc_modal', 'UserNotificationCenter', 77, 'window_list'])
+
+  // No effect anywhere: the blocker is the first thing to read.
+  desktop.only()
+  const failed = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([failed.ok, failed.error?.code, failed.blocker?.kind], [false, 'unavailable', 'tcc_modal'])
+
+  // A refused act carries it in the refusal's detail.
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.deepEqual([error.code, (error.detail?.blocker as { kind: string }).kind, error.retryable], ['unavailable', 'tcc_modal', false])
+    return true
+  })
+  desktop.windows.pop()
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), (error: unknown) => error instanceof ScreenRefusal && error.detail?.blocker === undefined)
+
+  // An intent refused before any route: policy says no, and an auth sheet is up.
+  const strict = sessionFor({ config: { defaultProfile: 'readonly' } })
+  strict.desktop.windows.push({ ...PROMPT, window: 78, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent' })
+  const refused = await strict.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends, refused.blocker?.kind, refused.blocker?.window], [false, 'policy_denied', [], 'auth_sheet', 78])
+
+  // A bad request and a person's refusal say it too.
+  const denied = sessionFor()
+  denied.desktop.windows.push(PROMPT)
+  denyForeground(denied.desktop)
+  const drag = await denied.session.intent(alice, { verb: 'drag', window: MAIL, from: { point: { x: 1, y: 1 } }, to: { point: { x: 9, y: 9 } } })
+  assert.deepEqual([drag.error?.code, drag.blocker?.kind], ['user_denied', 'tcc_modal'])
+
+  // The lock screen, from the helper's hello.
+  const locked = sessionFor()
+  locked.desktop.hello = { ...locked.desktop.hello, locked: true }
+  const result = await locked.session.intent(alice, { verb: 'click', window: 999, target: 'Save' })
+  assert.deepEqual([result.ok, result.blocker?.kind, result.blocker?.detectedBy], [false, 'locked', 'helper.hello'])
+})
+
+test('system chrome is listed and driven unless the policy or the host switches it off', async () => {
+  const chrome = { window: 3, pid: 7, bundle: 'com.apple.controlcenter', app: 'Control Center', title: 'Wi-Fi', frame: { x: 900, y: 0, width: 30, height: 24 }, onscreen: true, system_chrome: true }
+  const on = sessionFor()
+  on.desktop.windows.push(chrome)
+  assert.equal(on.session.systemChrome, true)
+  const listed = await on.session.windows(alice)
+  assert.deepEqual(listed.filter(w => w.systemChrome).map(w => w.window), [3])
+  assert.equal((await on.session.act(alice, { act: 'press', window: 3, target: { ref: 'e3' } })).methodUsed, 'auto', 'driven like any other window')
+  assert.equal(on.desktop.calls.some(c => 'system_chrome' in c.fields), false)
+
+  // The policy file is where a person opts out; every request then says so, and such windows are left out.
+  const off = sessionFor({ config: { systemChrome: false } })
+  off.desktop.windows.push(chrome)
+  assert.equal(off.session.systemChrome, false)
+  assert.equal((await off.session.windows(alice)).some(w => w.window === 3), false)
+  await off.session.ax(alice, { window: MAIL })
+  assert.equal(off.desktop.calls.filter(c => c.op !== 'hello').every(c => c.fields.system_chrome === false), true)
+
+  // A host's own option wins over the policy, either way.
+  assert.equal(sessionFor({ config: { systemChrome: false }, systemChrome: true }).session.systemChrome, true)
+  assert.equal(sessionFor({ systemChrome: false }).session.systemChrome, false)
+  // It is a preference, not a permission: no profile changes it.
+  for (const defaultProfile of ['readonly', 'supervised', 'concurrent', 'unattended']) assert.equal(sessionFor({ config: { defaultProfile } }).session.systemChrome, true, defaultProfile)
 })

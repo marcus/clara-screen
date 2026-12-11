@@ -25,7 +25,7 @@ import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Point, ShotPoint, WindowInfo } from '../types.ts'
-import { IntentRouter } from './router.ts'
+import { IntentRouter, describeIntent } from './router.ts'
 import type { Intent, IntentResult, RouteContext, RouteStep, TargetInput, TargetSpec } from './types.ts'
 
 export interface SessionOptions {
@@ -43,6 +43,10 @@ export interface SessionOptions {
   userIdleMs?: number
   /** How long a call waits for a window another caller holds. */
   leaseTimeoutMs?: number
+  /** Whether macOS's own windows (menu bar extras, the Dock, Control Center) are listed and driven. Default: the policy's preference, which is on. */
+  systemChrome?: boolean
+  /** Whether the helper asks the person before it hands the foreground over. Unset leaves it to the helper. */
+  promptForeground?: boolean
   /** Apps where every act is `act.sensitive`. */
   sensitiveBundles?: readonly string[]
   /** Where page screenshots go. Helper shots go where the helper puts them. */
@@ -92,6 +96,7 @@ const WINDOW_CACHE_MS = 1_500
 const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
 
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 
 const run = (file: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => new Promise(resolve => {
   // No shell: an app name is one argument, whatever is in it.
@@ -144,6 +149,9 @@ export class DesktopSession {
     const helper = this.registry.helper
     if (helper) {
       helper.hiddenBundles = this.policy.hiddenBundles()
+      // A preference that is on by default: only an explicit `false`, here or in the policy file, switches it off.
+      if (options.systemChrome !== undefined) helper.systemChrome = options.systemChrome
+      else if (!this.policy.systemChrome) helper.systemChrome = false
       this.unsubscribe = helper.port.onEvent(event => {
         if (event.event === 'user_input') this.lastUserInput = this.now()
         if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
@@ -224,10 +232,14 @@ export class DesktopSession {
     return info
   }
 
-  /** Every window the caller may know about. Apps policy hides are left out. */
+  /** Whether macOS's own windows are listed and driven: the helper's setting when there is one, else the option or the policy. */
+  get systemChrome(): boolean { return this.registry.helper?.systemChrome ?? this.options.systemChrome ?? this.policy.systemChrome }
+
+  /** Every window the caller may know about. Apps policy hides are left out, and macOS's own windows when `systemChrome` is off. */
   async windows(caller: Caller): Promise<WindowInfo[]> {
     await this.authorize(caller, 'observe.metadata')
-    return (await this.listWindows()).filter(w => this.policy.access(w.bundle) !== 'hidden')
+    const chrome = this.systemChrome
+    return (await this.listWindows()).filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true))
   }
 
   /**
@@ -266,9 +278,9 @@ export class DesktopSession {
   // Leases
 
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
-  async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000): Promise<Lease> {
+  async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000, reason?: string): Promise<Lease> {
     const lease = await this.leases.acquire(window, caller, timeoutMs)
-    await this.announce(lease)
+    await this.announce(lease, reason)
     return lease
   }
   release(caller: Caller, window: LeaseKey): void { this.leases.release(window, caller.id) }
@@ -278,13 +290,15 @@ export class DesktopSession {
   sweep(): void { this.leases.sweep(); this.shots.prune(this.now()) }
 
   /** The helper checks input against its own lease table, so it is told about ours. */
-  private async announce(lease: Lease): Promise<void> {
+  private async announce(lease: Lease, reason?: string): Promise<void> {
     const helper = this.registry.helper
     if (!helper || (typeof lease.key === 'number' && lease.key < 0)) return
     const now = this.now()
     if ((this.announced.get(lease.id) ?? 0) > now + HELPER_LEASE_MS / 3) return
     const expires = now + HELPER_LEASE_MS
-    await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? { foreground: true } : { window: lease.key }) })
+    // The foreground is the person's: the helper may ask them first, and shows them why it is wanted.
+    const foreground = { foreground: true, ...(reason ? { reason } : {}), ...(this.options.promptForeground !== undefined ? { promptForeground: this.options.promptForeground } : {}) }
+    await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? foreground : { window: lease.key }) })
     this.announced.set(lease.id, expires)
   }
 
@@ -293,11 +307,34 @@ export class DesktopSession {
     this.registry.helper?.leaseClear(lease.id).catch(() => {})
   }
 
-  /** The foreground lease for one attempt. The returned function gives it back unless the caller already held it. */
-  private async enterForeground(caller: Caller, entered?: (lease: Lease) => void): Promise<() => void> {
+  /**
+   * The foreground lease for one attempt, with the reason a person is shown. The returned function gives it back
+   * unless the caller already held it. A lease the helper refuses (the person said no, another agent has it) is
+   * not kept on our side either.
+   */
+  private async enterForeground(caller: Caller, reason: string, entered?: (lease: Lease) => void): Promise<() => void> {
     const held = this.leases.holds('foreground', caller.id)
-    entered?.(await this.lease(caller, 'foreground'))
-    return () => { if (!held && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id) }
+    const leave = (): void => { if (!held && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id) }
+    try {
+      // Taken first, on its own line: `entered?.(await ...)` evaluates nothing when there is no `entered`, which is
+      // how a direct act by the foreground method once went to the helper with no foreground lease (`not_leased`).
+      const lease = await this.lease(caller, 'foreground', undefined, reason)
+      entered?.(lease)
+    } catch (error) { leave(); throw error }
+    return leave
+  }
+
+  /** What the OS has put in the way right now, if anything. Never throws. */
+  private async blockerNow(window?: number): Promise<BlockerInfo | undefined> {
+    try { return await this.registry.detectBlocker(window) } catch { return undefined }
+  }
+
+  /** A refusal with the blocker on the desktop named in its detail, so a failed act says what a person must clear. */
+  private async withBlocker(error: unknown, window: number): Promise<unknown> {
+    if (!(error instanceof ScreenRefusal) || error.detail?.blocker) return error
+    const blocker = await this.blockerNow(window)
+    if (!blocker) return error
+    return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, blocker } })
   }
 
   // Plumbing: observation
@@ -361,26 +398,33 @@ export class DesktopSession {
 
   /** A shot pixel as a point in the window; refs and window points pass through. */
   private target(input: PointInput, info: WindowInfo): ActTarget {
+    if (!isObject(input) || !('ref' in input || 'point' in input || 'shot' in input)) throw new ScreenRefusal('bad_request', 'a target is {ref}, {point: {x, y}} or {shot, x, y}')
     if (!isShotPoint(input)) return input
     return { point: windowPoint(this.shots.get(input.shot), input, info, 0, info.generation) }
   }
 
   private spec(input: TargetInput, info: WindowInfo): TargetInput {
-    if (typeof input === 'string' || !input.shotPoint) return input
+    if (typeof input !== 'object' || input === null || !input.shotPoint) return input
     const { shotPoint, ...rest } = input
     return { ...rest, point: windowPoint(this.shots.get(shotPoint.shot), shotPoint, info, 0, info.generation) } satisfies TargetSpec
   }
 
-  /** One low-level act, delivered the way the request says. Holds the window for the caller. */
+  /**
+   * One low-level act, delivered the way the request says. Holds the window for the caller. `method: foreground`
+   * takes the foreground lease for the length of the act (policy permitting) and gives it back afterwards, so a
+   * caller never has to hold it first. A refusal names the blocker on the desktop, when there is one, in its detail.
+   */
   async act(caller: Caller, request: SessionActRequest): Promise<ActResult> {
     const info = await this.windowInfo(request.window)
     const { sensitive, targetDescription, method, target, to, path, ...rest } = request
     const foreground = method === 'foreground'
     const actionClass = this.actClass(info, foreground, sensitive)
-    await this.authorize(caller, actionClass, info, targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`)
+    const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
+    await this.authorize(caller, actionClass, info, describe)
     const lease = await this.lease(caller, request.window)
-    const leave = foreground ? await this.enterForeground(caller) : undefined
+    let leave: (() => void) | undefined
     try {
+      if (foreground) leave = await this.enterForeground(caller, describe)
       const points = {
         ...(target ? { target: this.target(target, info) } : {}),
         ...(to ? { to: this.target(to, info) } : {}),
@@ -395,7 +439,7 @@ export class DesktopSession {
       return result
     } catch (error) {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
-      throw error
+      throw await this.withBlocker(error, request.window)
     } finally { leave?.() }
   }
 
@@ -450,7 +494,7 @@ export class DesktopSession {
     const health = await vla.health()
     if (!health.available) throw new ScreenRefusal('vla_unavailable', `the pointer model is not reachable (${health.reason ?? 'unknown'})`, { retryable: true, detail: { reason: health.reason, ...health.detail } })
     const lease = await this.lease(caller, request.window)
-    const leave = foreground ? await this.enterForeground(caller) : undefined
+    const leave = foreground ? await this.enterForeground(caller, `pointer model in ${info.app ?? info.title ?? `window ${request.window}`}`) : undefined
     const page = this.registry.cdpFor(request.window)
     let surface: VlaSurface | undefined
     try {
@@ -491,10 +535,13 @@ export class DesktopSession {
       lease = await this.lease(caller, intent.window)
     } catch (error) {
       const result = refused(error)
+      // A prompt only a person can clear is named even when nothing was attempted.
+      const blocker = await this.blockerNow(Number.isInteger(intent.window) ? intent.window : undefined)
+      if (blocker) result.blocker = blocker
       this.record('intent.result', caller, { effect: 'refused', reason: result.error?.message, detail: { verb: intent.verb, window: intent.window, code: result.error?.code } })
       return result
     }
-    const describe = `${intent.verb} in ${info.app ?? info.title ?? `window ${intent.window}`}`
+    const describe = describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     const ctx: RouteContext = {
       lease: lease.id,
       gate: async step => {
@@ -505,11 +552,13 @@ export class DesktopSession {
         await this.announce(lease)
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
-        const leave = await this.enterForeground(caller, held => { ctx.foregroundLease = held.id })
+        const leave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
         return () => { ctx.foregroundLease = undefined; leave() }
       },
     }
     const result = await this.router.run(routed, ctx)
+    // The router looks for a blocker when it fails. One can be up while the intent went through, too.
+    if (!result.blocker) { const blocker = await this.blockerNow(intent.window); if (blocker) result.blocker = blocker }
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',

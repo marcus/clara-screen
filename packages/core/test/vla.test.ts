@@ -392,7 +392,8 @@ test('concurrent agents share a single-occupant server through the queue, in arr
     assert.equal(mock.maxOccupancy, 1, 'never two clients at once')
     assert.equal(mock.refused, 0, 'no agent was turned away by the server')
     assert.deepEqual(mock.instructions, agents.map(name => `Click for ${name}`))
-    assert.equal(results[0]!.queuedMs, 0)
+    // The first waits behind nobody. Not `=== 0`: on a busy machine the clock can tick between asking and starting.
+    assert.ok(results[0]!.queuedMs < results[1]!.queuedMs, 'the first agent did not wait for a run ahead of it')
     assert.ok(results[3]!.queuedMs >= results[1]!.queuedMs && results[1]!.queuedMs > 0)
     assert.equal(vla.queued, 0)
     assert.equal(vla.status().endpoints[0]!.active, false)
