@@ -1,0 +1,70 @@
+/** Policy vocabulary: what is being asked (ActionClass), what a profile says about it (Effect), and the answer. */
+import type { Caller, ScreenErrorCode } from '../types.ts'
+
+/**
+ * Six orthogonal classes. The capability layer tags each request with exactly one:
+ * - observe.metadata: window list, display bounds
+ * - observe.ax: accessibility tree text
+ * - observe.pixels: screenshots, video frames
+ * - act.background: AX actions, window-targeted events, CDP
+ * - act.foreground: focus or raise, the real pointer, global shortcuts
+ * - act.sensitive: secure fields, payment sheets, system settings, destructive or external actions
+ */
+export type ActionClass = 'observe.metadata' | 'observe.ax' | 'observe.pixels' | 'act.background' | 'act.foreground' | 'act.sensitive'
+
+export type Effect = 'allow' | 'prompt' | 'deny'
+
+/**
+ * A user's rule for one app, by bundle id:
+ * - drive: the caller's profile applies unchanged (also opens an app hidden by default)
+ * - look: observation follows the profile; every act class is denied
+ * - hidden: everything is denied, and the capability layer excludes the app from capture
+ * - prompt: observation follows the profile; every act class the profile allows needs approval
+ */
+export type BundleAccess = 'drive' | 'look' | 'hidden' | 'prompt'
+
+export interface RiskProfile {
+  name: string
+  description?: string
+  effects: Record<ActionClass, Effect>
+  /** act.foreground is refused as `user_active` unless the user is known to be idle. */
+  idleOnlyForeground?: boolean
+}
+
+/** Everything is optional: an empty config is the `supervised` profile with the built-in hidden apps. */
+export interface PolicyConfig {
+  defaultProfile?: string
+  /** Bundle id to access. Overrides the built-in hidden defaults. */
+  bundles?: Record<string, BundleAccess>
+  /** Caller id to profile name. Wins over a trust-tier binding. */
+  callers?: Record<string, string>
+  /** Caller trust tier to profile name. */
+  trustTiers?: Record<string, string>
+  /** User-defined profiles by name. Built-in names cannot be redefined. */
+  profiles?: Record<string, RiskProfile>
+}
+
+export interface PolicyRequest {
+  caller: Caller
+  actionClass: ActionClass
+  /** The target app. Leave out only when there is no single target (window list, display shot). */
+  bundle?: string
+  /** Whether the user is working right now. Unknown counts as active where a profile is idle-only. */
+  userActive?: boolean
+  /** Shown to the person approving, such as `click "Send" in Mail`. */
+  targetDescription?: string
+}
+
+export interface PolicyDecision {
+  effect: Effect
+  reason: string
+  /** The profile that applied to this caller. */
+  profile: string
+  /** The rule that decided, such as `profile:supervised:act.foreground` or `bundle:com.apple.Mail:look`. */
+  matchedRule: string
+  /** From evaluate(): approval is still needed. From authorize(): the answer came from the approval path. */
+  requireApproval: boolean
+  /** Set whenever the effect is not `allow`. */
+  code?: ScreenErrorCode
+  retryable?: boolean
+}
