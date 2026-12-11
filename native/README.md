@@ -15,7 +15,7 @@ swift build -c release --package-path native
 
 ## Development install
 
-Use your own signing identity in `CLARA_SCREEN_SIGN_ID`. The public app uses `com.opentangle.clara-screen`. The development installer’s `CLARA_SCREEN_BUNDLE_ID` override requires a build that reads its identifier from the bundle. Older checkouts hardcode the helper label.
+The development installer uses `com.opentangle.clara-screen` by default. Set `CLARA_SCREEN_BUNDLE_ID` to keep an existing development identifier. Use your own signing identity in `CLARA_SCREEN_SIGN_ID` to keep privacy grants across rebuilds. Without it, the installer uses ad-hoc signing and macOS may ask for fresh grants.
 
 | From the repository root | Effect |
 | --- | --- |
@@ -24,7 +24,7 @@ Use your own signing identity in `CLARA_SCREEN_SIGN_ID`. The public app uses `co
 | `native/install --bundles DIR` | Stages the helper and test app in a dedicated output directory, replacing existing bundles there |
 | `native/install --test-app` | Replaces only the local test app |
 
-Development builds of `doctor` can restart the helper and write the screen capture picker preference. The default development install runs that command. To inspect an existing development install without either change, use both flags below. A failed signature check on older builds can reflect a hardcoded signing team. Inspect the individual grant and socket checks.
+Development builds of `doctor` can restart the helper and write the screen capture picker preference. The default development install runs that command. To inspect an existing development install without either change, use both flags below. The signature check verifies the app and compares its signing identifier with the bundle ID.
 
 ```sh
 helper="$HOME/Applications/Clara Screen.app/Contents/MacOS/clara-screen"

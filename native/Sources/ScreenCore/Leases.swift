@@ -1,5 +1,5 @@
 // The helper's copy of who may drive what. Core owns leases and queues; the helper only refuses input to a window
-// core has not leased, lapses leases on their expiry if core goes away, and tracks stop and Marcus's own input.
+// core has not leased, lapses leases on their expiry if core goes away, and tracks stop and the user's own input.
 import Foundation
 
 /// Who drives: `id` is core's stable agent id (cursor and agent_stop name it), `name` is what the pill says.
@@ -30,8 +30,8 @@ public struct Lease: Equatable {
 }
 
 public final class LeaseTable {
-  public static let userQuiet: TimeInterval = 5
-  /// How long after Marcus's last input he counts as at the Mac, for asking before an agent takes the foreground.
+  public static let userIdleInterval: TimeInterval = 5
+  /// How long recent input warrants asking before an agent takes the foreground.
   public static let userRecent: TimeInterval = 15
 
   private let lock = NSLock()
@@ -57,7 +57,7 @@ public final class LeaseTable {
   @discardableResult
   public func set(_ l: Lease) throws -> [Lease] {
     try lock.withLock {
-      guard _armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
+      guard _armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
       if l.foreground, let other = leases.values.first(where: { $0.foreground && $0.id != l.id }) {
         throw ScreenError(.notLeased, "foreground lease held by \(other.agent.name)")
       }
@@ -104,7 +104,7 @@ public final class LeaseTable {
   /// May `leaseID` send input to `window` now? Foreground input also needs the foreground lease, held by the same agent.
   public func check(lease leaseID: String?, window: UInt32, foreground: Bool, now: Date) throws -> Lease {
     try lock.withLock {
-      guard _armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
+      guard _armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
       guard let id = leaseID, let l = leases[id], l.expires > now else {
         throw ScreenError(.notLeased, "window \(window) is not leased to this caller")
       }
@@ -118,11 +118,11 @@ public final class LeaseTable {
       } else if foreground, !leases.values.contains(where: { $0.foreground && $0.agent.id == l.agent.id && $0.expires > now }) {
         throw ScreenError(.notLeased, "foreground input needs the foreground lease")
       }
-      if let t = lastUserInput[window], now.timeIntervalSince(t) < Self.userQuiet {
-        throw ScreenError(.userActive, "Marcus is using this window; look again after \(Int(Self.userQuiet)) s without his input")
+      if let t = lastUserInput[window], now.timeIntervalSince(t) < Self.userIdleInterval {
+        throw ScreenError(.userActive, "The user is using this window. Try again after \(Int(Self.userIdleInterval)) seconds without user input")
       }
-      if foreground, let t = lastForegroundInput, now.timeIntervalSince(t) < Self.userQuiet {
-        throw ScreenError(.userActive, "Marcus is using the Mac; the foreground lease pauses until he stops")
+      if foreground, let t = lastForegroundInput, now.timeIntervalSince(t) < Self.userIdleInterval {
+        throw ScreenError(.userActive, "The user is using the Mac. The foreground lease is paused")
       }
       return l
     }
@@ -134,7 +134,7 @@ public final class LeaseTable {
   }
   public var isEmpty: Bool { lock.withLock { leases.isEmpty } }
 
-  /// Marcus touched `window` (nil when it could not be told). Returns whether an agent's work is affected:
+  /// The user touched `window` (nil when it could not be told). Returns whether an agent's work is affected:
   /// the window is leased, or a foreground lease is held, which pauses on any input at all.
   public func noteUserInput(window: UInt32?, now: Date, kind: String = "") -> Bool {
     lock.withLock {
@@ -145,7 +145,7 @@ public final class LeaseTable {
         if kind == "click" { lastUserClick[window] = now }
       }
       if leases.values.contains(where: \.foreground) {
-        // Just after Marcus allowed the foreground, his hand leaving the mouse is not him taking the Mac back.
+        // Ignore pointer movement immediately after the user clicks Allow.
         if let g = foregroundGraceUntil, now < g { return affected }
         lastForegroundInput = now; affected = true
       }
@@ -153,22 +153,20 @@ public final class LeaseTable {
     }
   }
 
-  /// Marcus did something at the Mac (any input, leased or not), for telling whether he is there to be asked.
+  /// Record any user activity, including input outside leased windows.
   public func noteUserActivity(now: Date) { lock.withLock { lastUserActivity = max(lastUserActivity ?? now, now) } }
 
-  /// Whether Marcus used the Mac within `within` seconds: he is there, so a foreground request asks him first.
+  /// Ask before taking the foreground if the user was active within this interval.
   public func userRecentlyActive(now: Date, within: TimeInterval = LeaseTable.userRecent) -> Bool {
     lock.withLock { lastUserActivity.map { now.timeIntervalSince($0) < within } ?? false }
   }
 
-  /// Marcus allowed the foreground himself: input of his from before no longer pauses it, and input for `grace`
-  /// seconds after (the click on Allow, the pointer moving away) does not count as him taking the Mac back.
+  /// After approval, ignore earlier input and give the user time to move away from the Allow button.
   public func forgiveForegroundInput(now: Date, grace: TimeInterval) {
     lock.withLock { lastForegroundInput = nil; foregroundGraceUntil = now.addingTimeInterval(grace) }
   }
 
-  /// Marcus did something that can bring an app forward (a click, a shortcut, a trackpad gesture), anywhere, leased
-  /// or not: after that, an app coming forward may be his doing.
+  /// A click, shortcut or trackpad gesture anywhere could explain a change of foreground app.
   /// A click is noted at once (`click: true`) and the app it went to filled in by `placeSwitchInput` after the hit
   /// test, because the app it brings forward can be in front before that finishes. Keys and swipes have no app.
   public func noteSwitchInput(now: Date, click: Bool = false) {
@@ -182,12 +180,12 @@ public final class LeaseTable {
   }
 
   public enum SwitchSince: Equatable {
-    case none          // nothing of Marcus's could have switched apps
+    case none          // no input could have switched apps
     case pending       // a click whose app is not known yet: look again shortly
-    case intoTarget    // he clicked the app that came forward: his doing
-    case could         // a shortcut, swipe, or click outside his front app: maybe his doing
+    case intoTarget    // the user clicked the app that came forward
+    case could         // a shortcut, swipe, or click outside the front app
   }
-  /// What Marcus did since `start` that bears on `target` coming forward over `front`. A click inside `front` cannot
+  /// What the user did since `start` that bears on `target` coming forward over `front`. A click inside `front` cannot
   /// bring another app forward.
   public func switchInput(since start: Date, front: Int32, target: Int32) -> SwitchSince {
     lock.withLock {
@@ -199,12 +197,12 @@ public final class LeaseTable {
     }
   }
 
-  /// Marcus clicked into the window himself, so it being in front is his doing, not the agent's.
+  /// A user click in the window explains why it came forward.
   public func userClickedSince(_ start: Date, window: UInt32) -> Bool {
     lock.withLock { lastUserClick[window].map { $0 > start } ?? false }
   }
 
-  /// When the window last saw Marcus's input; actions in flight that started before it are cancelled.
+  /// When the window last saw the user's input; actions in flight that started before it are cancelled.
   public func userInputSince(_ start: Date, window: UInt32, foreground: Bool) -> Bool {
     lock.withLock {
       if let t = lastUserInput[window], t > start { return true }

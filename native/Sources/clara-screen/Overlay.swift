@@ -1,4 +1,4 @@
-// What Marcus sees: each driving agent's cursor in its colour with a pill naming the action, an outline around each
+// What the user sees: each driving agent's cursor in its colour with a pill naming the action, an outline around each
 // held window, a border round every display while the foreground lease is held, and a banner while stopped.
 // Every overlay window sets sharingType = .none and the helper excludes its own app from captures, so agents never see them.
 import AppKit
@@ -300,7 +300,7 @@ final class Overlay {
     }
   }
 
-  /// Keep each outline directly above its window. Its window can change places without moving (Marcus clicks it, or
+  /// Keep each outline directly above its window. Its window can change places without moving (the user clicks it, or
   /// macOS orders it front on a click), and an outline ordered once at lease time would end up hidden behind it.
   func restack() {
     DispatchQueue.main.async { [self] in
@@ -371,9 +371,9 @@ final class Overlay {
     return CGRect(x: main.frame.midX - size.width / 2, y: main.frame.minY + 40, width: size.width, height: size.height)
   }
 
-  /// Asks Marcus whether the agent may take the foreground, and waits on the caller's thread for up to `timeout`
-  /// seconds. The prompt is a non-activating panel ordered front without activation: the app he is in stays active
-  /// and keeps the keyboard, and his click on a button is all it takes. It closes on his answer or when time is up.
+  /// Asks the user whether the agent may take the foreground, and waits on the caller's thread for up to `timeout`
+  /// seconds. The prompt is a non-activating panel ordered front without activation: the current app keeps
+  /// the keyboard. The prompt closes on a button click or timeout.
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision {
     // The answer comes from the main thread, which cannot both show the prompt and wait for it.
     if Thread.isMainThread { return .timeout }

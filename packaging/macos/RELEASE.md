@@ -111,7 +111,9 @@ Keep failed submission reports private.
 
 ## Local development
 
-The separate `native/install` workflow keeps its existing local identifier.
+The separate `native/install` workflow uses `com.opentangle.clara-screen` by default.
+Set `CLARA_SCREEN_SIGN_ID` to a stable signing identity or expect ad-hoc signing.
+Set `CLARA_SCREEN_BUNDLE_ID` before upgrading to retain an existing development ID.
 Its `CLARA_SCREEN_BUNDLE_ID` override also derives the test identifier by adding
 `-test`, giving `com.opentangle.clara-screen-test` for the public identity.
 Changing identity requires fresh privacy grants. The local and release helpers

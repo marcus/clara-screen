@@ -1,4 +1,4 @@
-// The act path: checks, method choice, the agent's cursor, input with cancellation when Marcus touches the window,
+// The act path: checks, method choice, the agent's cursor, input with cancellation when the user touches the window,
 // focus restore, and the effect check for point clicks. The platform is an adapter, so this runs under test with fakes.
 import CoreGraphics
 import Foundation
@@ -34,14 +34,14 @@ public struct WindowInfo: Equatable {
   }
 }
 
-/// Marcus's answer to an agent asking for the foreground while he is at the Mac.
+/// The user's answer to an agent asking for the foreground while they are at the Mac.
 public enum ForegroundDecision: Equatable {
   /// This lease only.
   case allowOnce
   /// This lease, and the same agent's requests for this many seconds, without asking again.
   case allowTimed(TimeInterval)
   case deny
-  /// He did not answer in time.
+  /// The user did not answer in time.
   case timeout
 }
 
@@ -161,10 +161,10 @@ public protocol Platform: AnyObject {
   /// AppKit's service rather than the app in front; nil when it cannot be read.
   func keyboardFocusPid() -> Int32?
 
-  /// Asks Marcus whether `agent` may take the foreground, without taking focus from what he is doing, and waits up
-  /// to `timeout` seconds on the caller's thread for his answer.
+  /// Asks the user whether `agent` may take the foreground, without taking focus from what they are doing, and waits up
+  /// to `timeout` seconds on the caller's thread for their answer.
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision
-  /// Tells Marcus the agent is done in the foreground and focus is his again. Returns at once.
+  /// Tells the user the agent is done in the foreground and focus has returned. Returns at once.
   func notifyForegroundDone(agent: Agent, reason: String?)
 }
 
@@ -201,9 +201,8 @@ public final class Runner<P: Platform> {
   private let appLocks = NSLock()
   private var busy: [Int32: NSLock] = [:]   // one action per app: keyboard focus and menus belong to the app
 
-  /// Some apps come forward on their own a while after the reply: DeviceHub took focus about 1 s after its Closed
-  /// press, past the settle check (td-f50775). So focus is watched for this long after every background action, off
-  /// the reply path, at `lateFocusPoll` intervals.
+  /// An app can take focus a second after a background press, past the initial settle check.
+  /// Watch focus off the reply path at `lateFocusPoll` intervals to catch delayed activation.
   public var lateFocusWatch: TimeInterval = 2
   public var lateFocusPoll: TimeInterval = 0.1
   /// Runs a watch off the reply path. Tests run it inline or hold on to it.
@@ -212,7 +211,7 @@ public final class Runner<P: Platform> {
   public var onLateFocus: (JSON) -> Void = { _ in }
   /// A line for the helper's log when a watch sees another app come forward.
   public var trace: (String) -> Void = { _ in }
-  /// `front` is the app in front other than the watched one, Marcus's to begin with.
+  /// `front` is the app in front other than the watched one, the user's to begin with.
   private struct FocusWatch { let id: Int; let window: WindowInfo; var front: Int32; let start: Date; let lease: Lease }
   private let watchLock = NSLock()
   private var watches: [Int: FocusWatch] = [:]   // one per recent action; actions on other windows run concurrently
@@ -221,19 +220,19 @@ public final class Runner<P: Platform> {
 
   // MARK: foreground handoff
 
-  /// False never asks Marcus before granting the foreground: CLARA_SCREEN_NO_PROMPT=1, for unattended runs and VM
+  /// False never asks the user before granting the foreground: CLARA_SCREEN_NO_PROMPT=1, for unattended runs and VM
   /// evals, where nobody is there to answer.
   public var promptsForForeground = ProcessInfo.processInfo.environment["CLARA_SCREEN_NO_PROMPT"] != "1"
-  /// How long the prompt waits for Marcus before the request fails as user_active.
+  /// How long the prompt waits for the user before the request fails as user_active.
   public var foregroundPromptTimeout: TimeInterval = 60
-  /// After Marcus allows the foreground, his input for this long (the click itself, the pointer moving off the
+  /// After the user allows the foreground, their input for this long (the click itself, the pointer moving off the
   /// prompt) does not pause the lease.
   public var foregroundApprovalGrace: TimeInterval = 2
   /// How a foreground lease was granted, for the lease_set reply.
   public enum ForegroundGrant: String {
     case renewed, noPrompt = "no_prompt", idle, timedGrant = "timed_grant", allowOnce = "allow_once", allowTimed = "allow_timed"
   }
-  /// One held foreground lease: whether Marcus approved it at the prompt, and what it brought forward over which app.
+  /// One held foreground lease: whether the user approved it at the prompt, and what it brought forward over which app.
   private struct ForegroundHold { let agent: Agent; var reason: String?; var approved: Bool; var took = false; var back: Int32?; var brought: Int32?; var tookAt: Date? }
   private let foregroundLock = NSLock()
   private let promptLock = NSLock()              // one prompt on screen at a time
@@ -322,14 +321,14 @@ public final class Runner<P: Platform> {
     platform.glide(agent: lease.agent, window: w, to: globalPoint, label: describe(a, w, elementInfo))
     try checkCancelled(start, a, foreground)
 
-    // A watch still running from an earlier action is checked once and ended, so focus is read as Marcus left it.
+    // A watch still running from an earlier action is checked once and ended, so focus is read as the user left it.
     settleWatches()
     if foreground {
       watchLock.withLock { foregroundActs += 1; watches = [:] }
     }
     defer { if foreground { watchLock.withLock { foregroundActs -= 1 } } }
     let focusBefore = foreground ? nil : platform.focusedPid()
-    // Whatever happens next, put Marcus's front app back if the action took it (Safari came forward on an AX focus).
+    // Whatever happens next, put the user's front app back if the action took it (Safari came forward on an AX focus).
     var focusReport: (took: Bool, restored: Bool) = (false, false)
     func restoreFocus() {
       guard let focusBefore, let after = platform.focusedPid(), after != focusBefore, after == w.pid,
@@ -357,7 +356,7 @@ public final class Runner<P: Platform> {
     var before: (thumb: [UInt8], region: [UInt8])?
     // Background events can make an AppKit app order the window front without activating it (seen on the first
     // event click into a freshly launched app). Nothing here can lower another app's window without reordering
-    // Marcus's own, so the reply says so and core records it.
+    // the user's windows, so the reply reports the change.
     let coveredBefore = foreground ? [] : platform.overlapping(w, behind: false)
     // The same app's windows (and Open and Save panels) already in front of the target: a modal dialog among them takes
     // the input, which the reply names as blocked_by instead of a bare no_effect.
@@ -599,7 +598,7 @@ public final class Runner<P: Platform> {
         throw ScreenError(.failed, "\(top.app) is still in front of the target after raising it", retryable: true)
       }
       if let element, a.op == .type || a.op == .keys { _ = platform.setFocused(element) }
-      // Put the pointer back, unless Marcus has taken the mouse meanwhile.
+      // Put the pointer back, unless the user has taken the mouse meanwhile.
       defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
       probeBefore()
       try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: true, d)
@@ -672,7 +671,7 @@ public final class Runner<P: Platform> {
     restoreFocus(); restored = true
     reply["took_focus"] = focusReport.took
     // Raised: a window that was in front of the target and still overlaps it is now behind it. Any background method
-    // counts (an AX focus can order a window front too). Marcus's own input in the window explains a change itself.
+    // counts (an AX focus can order a window front too). The user's own input in the window explains a change itself.
     if !coveredBefore.isEmpty, !leases.userInputSince(start, window: a.window, foreground: false),
        let now = platform.window(w.id), !platform.overlapping(now, behind: true).isDisjoint(with: coveredBefore) {
       reply["raised"] = true
@@ -803,9 +802,9 @@ public final class Runner<P: Platform> {
 
   // MARK: foreground handoff
 
-  /// Grants the foreground lease `l`, asking Marcus first when he is at the Mac. He is asked only when all of these
+  /// Grants the foreground lease `l`, asking the user first when active. The prompt appears when all of these
   /// hold: the caller did not turn the prompt off (`prompt`), the helper was not started with
-  /// CLARA_SCREEN_NO_PROMPT=1, he used the Mac within LeaseTable.userRecent, and the agent has no "Allow 60s" still
+  /// CLARA_SCREEN_NO_PROMPT=1, the user used the Mac within LeaseTable.userRecent, and the agent has no "Allow 60s" still
   /// running. Otherwise the lease is granted at once, so unattended runs never wait on anyone. Renewing a lease
   /// already held never asks again. Deny refuses with user_denied; no answer refuses with user_active, which can be
   /// sent again.
@@ -813,8 +812,8 @@ public final class Runner<P: Platform> {
   public func setForegroundLease(_ l: Lease, prompt: Bool = true, reason: String? = nil) throws -> (displaced: [Lease], grant: ForegroundGrant) {
     precondition(l.foreground, "setForegroundLease takes the foreground lease")
     let why = reason.map { AXTree.clean($0.trimmingCharacters(in: .whitespacesAndNewlines), 120) }.flatMap { $0.isEmpty ? nil : $0 }
-    // Refusals that need no answer from Marcus come first, so he is never asked about a request that cannot stand.
-    guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
+    // Refusals that need no answer from the user come first, so the user is never asked about a request that cannot stand.
+    guard leases.armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
     let held = leases.foregroundLease
     if let held, held.id != l.id { throw ScreenError(.notLeased, "foreground lease held by \(held.agent.name)") }
     let grant = try foregroundGrant(l.agent, renewing: held != nil, prompt: prompt, reason: why)
@@ -840,8 +839,8 @@ public final class Runner<P: Platform> {
     if hasForegroundGrant(agent.id) { return .timedGrant }
     if !leases.userRecentlyActive(now: now()) { return .idle }
     promptLock.lock(); defer { promptLock.unlock() }
-    // Waiting behind another prompt may have taken a while: he may have allowed this agent, left, or stopped it all.
-    guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
+    // Waiting behind another prompt may have taken a while: the user may have allowed this agent, left, or stopped it all.
+    guard leases.armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
     if hasForegroundGrant(agent.id) { return .timedGrant }
     switch platform.requestForegroundApproval(agent: agent, reason: reason, timeout: foregroundPromptTimeout) {
     case .allowOnce: return .allowOnce
@@ -849,8 +848,8 @@ public final class Runner<P: Platform> {
       let until = now().addingTimeInterval(seconds)
       foregroundLock.withLock { foregroundGrants[agent.id] = until }
       return .allowTimed
-    case .deny: throw ScreenError(.userDenied, "Marcus declined foreground control", retryable: false)
-    case .timeout: throw ScreenError(.userActive, "foreground request timed out waiting for Marcus", retryable: true)
+    case .deny: throw ScreenError(.userDenied, "The user declined foreground control", retryable: false)
+    case .timeout: throw ScreenError(.userActive, "foreground request timed out waiting for the user", retryable: true)
     }
   }
 
@@ -863,7 +862,7 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// Marcus stopped the agent: its "Allow 60s" ends with it.
+  /// The user stopped the agent: its "Allow 60s" ends with it.
   public func revokeForegroundGrant(agent id: String) { foregroundLock.withLock { foregroundGrants[id] = nil } }
 
   /// The stop key: every timed grant ends and nothing is announced, since the stopped banner says it all.
@@ -874,7 +873,7 @@ public final class Runner<P: Platform> {
   }
 
   /// A foreground act by `agent` brought `brought` forward over `over`. The first app it came over is kept: that is
-  /// where Marcus was.
+  /// where the user was.
   private func noteForegroundTook(agent: String, brought: Int32, over: Int32?, since start: Date) {
     foregroundLock.withLock {
       for (id, var h) in foregroundHolds where h.agent.id == agent {
@@ -885,9 +884,8 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// A foreground lease ended (released, expired or stopped by its pill). When it took the foreground, Marcus's app
-  /// comes back in front, unless he has moved on himself: another app is in front by now, or he clicked into the
-  /// agent's. Then he is told it is done, when it took the foreground or he approved it at the prompt.
+  /// Restore the previous app unless the user switched away or clicked into the agent's app.
+  /// Notify the user when a lease took the foreground or received explicit approval.
   @discardableResult
   public func foregroundEnded(_ l: Lease) -> Bool? {
     // Before anything else: a dropped or expired lease never leaves a button held down.
@@ -910,7 +908,7 @@ public final class Runner<P: Platform> {
 
   // MARK: live pointer (pointer_step, pointer_release)
 
-  /// One lease's live pointer: where it last was, which buttons it holds, and where Marcus's pointer was before.
+  /// One lease's live pointer: where it last was, which buttons it holds, and where the user's pointer was before.
   struct PointerSession {
     var window: WindowInfo
     var lastGlobalPoint: CGPoint
@@ -932,14 +930,14 @@ public final class Runner<P: Platform> {
   }
 
   /// One tick of a closed-loop drag under the foreground lease: the pointer goes to window-local (x, y) and the
-  /// buttons take the states given, each change posted at once as the event it is (no glide, no pixel probe). Marcus
-  /// using the Mac releases whatever is held and refuses with user_active.
+  /// buttons take the states given, each change posted at once as the event it is (no glide, no pixel probe). User
+  /// input releases any held buttons and stops the action with user_active.
   /// `lease` is the foreground lease's id, the key `pointer_release` and the lease ending use too. `scrollDY` scrolls
   /// like `act scroll`: positive toward the end of the content, in `scrollUnit` (lines by default).
   public func pointerStep(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int = 0, scrollUnit: ScrollUnit = .line) throws -> JSON {
     do { return try pointerStepChecked(lease: leaseID, window: id, x: x, y: y, left: left, right: right, scrollDY: scrollDY, scrollUnit: scrollUnit) }
     catch let e as ScreenError {
-      // Any refusal that says the pointer may no longer be used (Marcus took over, the lease or window went, the Mac
+      // Any refusal that says the pointer may no longer be used (the user took over, the lease or window went, the Mac
       // locked or was stopped) lets go of what the lease holds: a refused step never leaves a button down.
       let ends: Set<ErrorCode> = [.userActive, .notLeased, .stopped, .locked, .noWindow, .minimized, .hiddenApp]
       if ends.contains(e.code), let leaseID { releasePointer(forLease: leaseID, warp: e.code != .userActive) }
@@ -948,7 +946,7 @@ public final class Runner<P: Platform> {
   }
 
   private func pointerStepChecked(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int, scrollUnit: ScrollUnit) throws -> JSON {
-    guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
+    guard leases.armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
     if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
     let lease = try leases.check(lease: leaseID, window: id, foreground: true, now: now())
     guard lease.foreground else { throw ScreenError(.needsForeground, "pointer_step needs the foreground lease") }
@@ -979,7 +977,7 @@ public final class Runner<P: Platform> {
       if let old = s, old.window.id != id { releasePointer(forLease: lease.id, warp: true); s = nil }
       if let cur = s, leases.userInputSince(cur.startedAt, window: id, foreground: true) {
         releasePointer(forLease: lease.id, warp: false)
-        throw ScreenError(.userActive, "Marcus started using the Mac; the pointer was released", retryable: true)
+        throw ScreenError(.userActive, "The user started using the Mac. The pointer was released", retryable: true)
       }
       var session = s ?? PointerSession(window: w, lastGlobalPoint: global, pointerBefore: platform.pointer(), startedAt: stamp, checkedAt: stamp)
       session.window = w
@@ -1031,8 +1029,8 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// Lets go of whatever the lease's live pointer holds, where it last was, and puts the pointer back where Marcus
-  /// left it unless he has moved it since. Safe at any time: with no session it does nothing.
+  /// Lets go of whatever the lease's live pointer holds, where it last was, and puts the pointer back where the user
+  /// left it unless they have moved it since. Safe at any time: with no session it does nothing.
   @discardableResult
   public func releasePointer(forLease id: String, warp: Bool = true) -> (left: Bool, right: Bool)? {
     pointerLock.withLock {
@@ -1069,23 +1067,19 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// One look at focus for a watch; true when the watch is over. When the watched app comes forward, the agent's
-  /// action did it unless Marcus could have: a click, a shortcut or a trackpad gesture of his since the action began.
-  /// Either way the agent hears of it; focus goes back to his app only when the action did it. Plain typing cannot
-  /// switch apps, and is exactly when a grab hurts most (his keys would land in the agent's app), so it does not stop
-  /// the restore.
-  /// `last`: the watch's final look, when a click whose app is still unknown counts as possibly Marcus's rather than
-  /// a reason to look again, so a grab is never dropped.
+  /// Report activation to the agent. Restore focus unless a user click, shortcut or gesture could
+  /// have caused the switch. Plain typing cannot switch apps and should stay in the previous app.
+  /// On the last check, an unresolved click counts as a possible user switch.
   private func checkWatch(_ id: Int, last: Bool = false) -> Bool {
     watchLock.withLock {
       guard let fw = watches[id] else { return true }
       if foregroundActs > 0 { watches[id] = nil; return true }
       guard let f = platform.focusedPid() else { return false }
-      // Another app in front (Marcus switching, or another watched action's app) is followed, not a reason to stop:
+      // Another app in front (the user switching, or another watched action's app) is followed, not a reason to stop:
       // if this action's app comes forward later, focus goes back to whichever app was in front just before.
       guard f == fw.window.pid else {
-        // Only after input of Marcus's: an app that comes forward on its own (loginwindow, a helper process) is not
-        // where he was working.
+        // Only after user input: an app that comes forward on its own (loginwindow, a helper process) is not
+        // where the user was working.
         if f != fw.front, !watches.values.contains(where: { $0.window.pid == f }),
            leases.switchInput(since: fw.start, front: fw.front, target: fw.window.pid) != .none {
           watches[id]?.front = f
@@ -1095,15 +1089,15 @@ public final class Runner<P: Platform> {
       }
       let same = watches.values.filter { $0.window.pid == f }
       let back = fw.front
-      var marcusInput = leases.switchInput(since: same.map(\.start).min() ?? fw.start, front: back, target: f)
-      if marcusInput == .pending { if !last { return false }; marcusInput = .could }
+      var userInput = leases.switchInput(since: same.map(\.start).min() ?? fw.start, front: back, target: f)
+      if userInput == .pending { if !last { return false }; userInput = .could }
       // Watches for the same app end together; the latest action is named, since nothing tells them apart.
       let named = same.max { $0.id < $1.id } ?? fw
       for w in same { watches[w.id] = nil }
-      if back == f || marcusInput == .intoTarget { return true }
-      let marcus = marcusInput == .could
+      if back == f || userInput == .intoTarget { return true }
+      let possibleUserSwitch = userInput == .could
       var restored = false
-      if !marcus {
+      if !possibleUserSwitch {
         _ = platform.activate(pid: back)
         platform.pause(0.15)
         restored = platform.focusedPid() == back
@@ -1111,7 +1105,7 @@ public final class Runner<P: Platform> {
       var e: JSON = ["event": "took_focus", "late": true, "window": Int(named.window.id), "pid": Int(named.window.pid),
                      "app": named.window.app, "bundle": named.window.bundle, "lease": named.lease.id, "agent": named.lease.agent.id,
                      "name": named.lease.agent.name, "restored": restored, "after_ms": Int(now().timeIntervalSince(named.start) * 1000)]
-      if marcus { e["user_input"] = true }
+      if possibleUserSwitch { e["user_input"] = true }
       onLateFocus(e)
       return true
     }
@@ -1145,7 +1139,7 @@ public final class Runner<P: Platform> {
     case .ok(let i):
       info = i
     case .denied:
-      throw ScreenError(.noGrant, "Accessibility is not granted to Clara Screen; Marcus grants it in System Settings", retryable: false)
+      throw ScreenError(.noGrant, "The user must grant Clara Screen Accessibility access in System Settings", retryable: false)
     case .unresponsive:
       throw ScreenError(.timeout, "\(w.app) did not answer the accessibility check for \(r)", retryable: true)
     case .gone:
@@ -1248,7 +1242,7 @@ public final class Runner<P: Platform> {
 
   /// Accessibility is off for the helper: nothing was done, and no event fallback would get further.
   private func refuseDenied(_ r: AXOutcome) throws {
-    if r.isDenied { throw ScreenError(.noGrant, "Accessibility is not granted to Clara Screen; Marcus grants it in System Settings", retryable: false) }
+    if r.isDenied { throw ScreenError(.noGrant, "The user must grant Clara Screen Accessibility access in System Settings", retryable: false) }
   }
 
   /// Text read back from a field compared with what was written: \r\n and \r count as \n, since fields store line
@@ -1433,7 +1427,7 @@ public final class Runner<P: Platform> {
     // Foreground acts normally carry the window lease. Its survival alone says nothing about the pointer lease.
     _ = try leases.check(lease: a.lease, window: a.window, foreground: foreground, now: now())
     if leases.userInputSince(start, window: a.window, foreground: foreground) {
-      throw ScreenError(.userActive, "Marcus started using the window; action cancelled, look again in a few seconds")
+      throw ScreenError(.userActive, "The user started using the window. Action cancelled. Check again in a few seconds")
     }
   }
 
@@ -1523,7 +1517,7 @@ public final class Runner<P: Platform> {
   }
 
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
-  /// typing never lands in another window of the same app, perhaps the one Marcus is typing in.
+  /// typing never lands in another window of the same app, perhaps the one the user is typing in.
   private func checkKeyWindow(_ w: WindowInfo) throws {
     guard let k = platform.focusedWindow(pid: w.pid) else {
       throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true")
@@ -1555,7 +1549,7 @@ public final class Runner<P: Platform> {
       for i in 1...a.count {
         try post(.mouse(.down, a.button, global: p, local: local(p), clickState: i, flags: flags), w, start, a, foreground: foreground, d)
         platform.pause(0.028)
-        // The up always follows a down, even if Marcus arrived in between, so no app is left with a held button.
+        // The up always follows a down, even if the user arrived in between, so no app is left with a held button.
         platform.post(.mouse(.up, a.button, global: p, local: local(p), clickState: i, flags: flags), pid: w.pid, window: w, foreground: foreground)
         if i < a.count { platform.pause(0.08) }
       }

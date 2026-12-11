@@ -289,7 +289,7 @@ export const connectVlaWebSocket: VlaConnector = (url, timeoutMs) => new Promise
 // Backend
 
 export interface VlaBackendOptions {
-  /** WebSocket URLs, for example `['ws://eagle:8765/ws']`. None means the backend is unconfigured. */
+  /** WebSocket URLs, for example `['ws://127.0.0.1:8765/ws']`. None means the backend is unconfigured. */
   endpoints?: readonly string[]
   /** How long a failed endpoint is left alone. */
   cooldownMs?: number

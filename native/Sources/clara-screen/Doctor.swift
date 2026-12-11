@@ -6,11 +6,11 @@ import ScreenCore
 #if PUBLIC_RELEASE
 let label = Bundle.main.bundleIdentifier ?? "com.opentangle.clara-screen"
 #else
-let label = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.environment["CLARA_SCREEN_BUNDLE_ID"] ?? "com.marcus.clara-screen"
+let label = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.environment["CLARA_SCREEN_BUNDLE_ID"] ?? "com.opentangle.clara-screen"
 #endif
 let agentPlist = NSHomeDirectory() + "/Library/LaunchAgents/\(label).plist"
 #if !PUBLIC_RELEASE
-let appPath = NSHomeDirectory() + "/Applications/Clara Screen.app"
+let appPath = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main.bundlePath : NSHomeDirectory() + "/Applications/Clara Screen.app"
 let approvalsPlist = NSHomeDirectory() + "/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
 
 @discardableResult
@@ -57,9 +57,13 @@ enum Doctor {
     var checks: [Check] = []
     let uid = getuid()
 
-    let sig = clara_screen.run("/usr/bin/codesign", ["-dr", "-", appPath]).out
-    let signed = sig.contains("identifier \"\(label)\"") && sig.contains("H5G3VW27DZ")
-    checks.append(Check(name: "bundle", ok: signed, detail: signed ? "\(appPath) signed as \(label) (Developer ID)" : "missing or not signed as \(label)",
+    let sig = clara_screen.run("/usr/bin/codesign", ["-dv", appPath])
+    let fields = sig.out.split(separator: "\n")
+    let signed = sig.status == 0 && fields.contains("Identifier=\(label)") &&
+      clara_screen.run("/usr/bin/codesign", ["--verify", "--strict", appPath]).status == 0
+    let signing = fields.contains("Signature=adhoc") ? "ad hoc" :
+      (fields.contains { $0.hasPrefix("Authority=Developer ID Application:") } ? "Developer ID" : "code signed")
+    checks.append(Check(name: "bundle", ok: signed, detail: signed ? "\(appPath) signed as \(label) (\(signing))" : "missing or invalid signature for \(label)",
                         fix: signed ? nil : "run native/install"))
 
     let printed = clara_screen.run("/bin/launchctl", ["print", "gui/\(uid)/\(label)"]).out
@@ -90,7 +94,7 @@ enum Doctor {
                           fix: grant("screen") ? nil : "System Settings › Privacy & Security › Screen & System Audio Recording: turn on Clara Screen (x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture), then run clara-screen doctor again"))
       let caps = hello?["capabilities"] as? JSON ?? [:]
       let tap = caps["event_tap"] as? Bool ?? false
-      checks.append(Check(name: "event_tap", ok: tap, detail: tap ? "listening for the stop key and Marcus's input" : "not running (needs Accessibility)"))
+      checks.append(Check(name: "event_tap", ok: tap, detail: tap ? "listening for the stop key and the user's input" : "not running (needs Accessibility)"))
       let bg = (caps["window_location"] as? Bool ?? false) && (caps["ax_window_id"] as? Bool ?? false)
       checks.append(Check(name: "background_input", ok: bg, detail: bg ? "window-targeted events available" : "a private symbol is missing; background clicks will fall back"))
     }

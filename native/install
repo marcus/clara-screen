@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# Build Clara Screen.app, sign it as com.marcus.clara-screen with the Developer ID, and run it under its LaunchAgent.
-# Signing with the same identity and identifier is what keeps the Screen Recording and Accessibility grants across
-# rebuilds (phase 0: ten rebuilds with new cdhashes kept both). The bundle stays at ~/Applications/Clara Screen.app,
-# where the grants and the picker approval already point.
+# Build and sign a development app. Keep the signing identity and bundle ID stable
+# across rebuilds to preserve macOS privacy grants.
 #
-#   native/clara-screen/install               build, sign, (re)start, doctor
-#   native/clara-screen/install --no-restart  build and sign only
-#   native/clara-screen/install --bundles DIR build and sign Clara Screen.app and Clara Screen Test.app into DIR only
-#                                             (for the proof VM); nothing on this Mac changes
-#   native/clara-screen/install --test-app    only build and sign the test app as ~/Applications/Clara Screen Test.app;
-#                                             the helper and its job are left alone
-#   CLARA_SCREEN_SIGN_ID="..."                signing identity
+#   native/install               install in ~/Applications, start the LaunchAgent and run doctor
+#   native/install --no-restart  install the app and job without restarting the helper
+#   native/install --bundles DIR stage both apps for the proof VM without installing
+#   native/install --test-app    install only the test app
+#   CLARA_SCREEN_SIGN_ID         local signing identity (default ad hoc)
+#   CLARA_SCREEN_BUNDLE_ID       development bundle identifier
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-# Keep existing local grants unless deliberately migrating to the public identity.
-label="${CLARA_SCREEN_BUNDLE_ID:-com.marcus.clara-screen}"
+label="${CLARA_SCREEN_BUNDLE_ID:-com.opentangle.clara-screen}"
 [[ "$label" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || { echo "invalid bundle ID" >&2; exit 2; }
-id="${CLARA_SCREEN_SIGN_ID:-Developer ID Application: Marcus Vorwaller (H5G3VW27DZ)}"
+id="${CLARA_SCREEN_SIGN_ID:--}"
+if [[ -z "${CLARA_SCREEN_SIGN_ID:-}" ]]; then
+  echo "install: CLARA_SCREEN_SIGN_ID unset. Using ad-hoc signing. Rebuilds may require fresh privacy grants." >&2
+fi
 app="$HOME/Applications/Clara Screen.app"
 support="$HOME/Library/Application Support/Clara Screen"
 plist="$HOME/Library/LaunchAgents/$label.plist"
@@ -60,7 +59,8 @@ PL
   cp "$bindir/$exe" "$dest/Contents/MacOS/$exe"
   [ -f "$here/Resources/AppIcon.icns" ] && cp "$here/Resources/AppIcon.icns" "$dest/Contents/Resources/AppIcon.icns"
   codesign --force -s "$id" -i "$ident" "$dest"
-  codesign -dr - "$dest" 2>&1 | grep -q "identifier \"$ident\"" || { echo "install: $dest is not signed as $ident" >&2; exit 1; }
+  codesign --verify --strict "$dest"
+  codesign -dv "$dest" 2>&1 | grep -Fx "Identifier=$ident" >/dev/null || { echo "install: $dest is not signed as $ident" >&2; exit 1; }
 }
 
 if [ -n "$bundles" ]; then
@@ -82,7 +82,7 @@ fi
 
 # Assemble and sign a staging bundle, then swap it in, so a KeepAlive restart never runs an unsigned binary.
 stage="$HOME/Applications/.Clara Screen.app.staging"
-# Logs, socket and images live on the internal disk: launchd refuses log paths on /Volumes/Swift (exit 78).
+# Logs, socket and images live on the internal disk: launchd may reject external log paths.
 mkdir -p -m 700 "$support"
 bundle "$stage" clara-screen "$label" "Clara Screen" true
 # Same path as before: the picker approval is keyed by it. rsync swaps each file by rename, so the bundle is
@@ -92,7 +92,7 @@ rsync -a --delete "$stage/Contents/" "$app/Contents/"
 rm -rf "$stage"
 codesign --verify "$app" || { echo "install: $app does not verify after the swap" >&2; exit 1; }
 
-# The job. Program points inside the bundle so TCC attributes it to com.marcus.clara-screen.
+# The job. Program points inside the bundle so TCC uses the configured bundle identifier.
 new=$(mktemp)
 cat > "$new" <<PL
 <?xml version="1.0" encoding="UTF-8"?>

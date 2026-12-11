@@ -1,4 +1,4 @@
-// Model-affordable trees (td-864607): window-local bounds, skeletons, open surfaces, search breadcrumbs, counted
+// Model-affordable trees: window-local bounds, skeletons, open surfaces, search breadcrumbs, counted
 // truncation, a wall-clock budget, unnamed rows and cells pruned, and refs that see the element's info.
 import CoreGraphics
 import XCTest

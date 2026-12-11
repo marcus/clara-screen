@@ -7,8 +7,8 @@ import { ScreenRefusal } from '../types.ts'
 import type { Frame, Point, WindowInfo } from '../types.ts'
 
 /** Where input lands. Only `local-macos` shares a pointer with a person. */
-export type SurfaceTarget = 'local-macos' | 'headless-cdp' | 'tart-vm' | 'eagle-wayland'
-export const SURFACE_TARGETS: readonly SurfaceTarget[] = ['local-macos', 'headless-cdp', 'tart-vm', 'eagle-wayland']
+export type SurfaceTarget = 'local-macos' | 'headless-cdp' | 'tart-vm' | 'linux-wayland'
+export const SURFACE_TARGETS: readonly SurfaceTarget[] = ['local-macos', 'headless-cdp', 'tart-vm', 'linux-wayland']
 
 export type BackendId = 'ax' | 'window_event' | 'foreground_event' | 'cdp' | 'vla'
 export const BACKEND_IDS: readonly BackendId[] = ['ax', 'window_event', 'foreground_event', 'cdp', 'vla']

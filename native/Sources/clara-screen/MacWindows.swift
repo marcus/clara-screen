@@ -349,7 +349,7 @@ enum Focus {
   /// The app in front. The system-wide accessibility element's focused app, read on the main thread (NSWorkspace's
   /// frontmost application went stale for minutes off the main thread of an accessory app in phase 0), and the menu
   /// bar's owner, are checked against the window server's front window: a Safari web app fails the AX read
-  /// (kAXErrorCannotComplete), which left a stale answer naming the app it covered (td-8d3d1e).
+  /// (kAXErrorCannotComplete), which left a stale answer naming the app it covered.
   static func focusedPid(topWindowPid: pid_t?? = nil) -> pid_t? {
     let (ax, workspace): (pid_t?, pid_t?) = onMain {
       let sys = AXUIElementCreateSystemWide()

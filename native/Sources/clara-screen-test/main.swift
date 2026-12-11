@@ -9,7 +9,7 @@
 //
 // Layout (window points, top-left origin, 640 x 420 content):
 //   "Alpha" and "Beta" buttons, a "Front only" button that logs whether the app was active, a "Front later" button
-//   that activates the app 1 s after it is pressed (as DeviceHub did after its Closed press), a text field, a scroll
+//   that activates the app 1 s after it is pressed, a text field, a scroll
 //   view, a slider, and a magenta canvas with no accessibility that refuses first mouse (left clicks reach it only
 //   when the app is in front). The canvas colour is distinctive so a proof can find, or fail to find, the window in
 //   a capture of the whole display.

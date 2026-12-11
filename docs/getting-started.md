@@ -70,7 +70,7 @@ make check
 swift build -c release --package-path native
 ```
 
-This builds the executable without installing a helper. For a local app, select your own code signing identity from `security find-identity -v -p codesigning`. The development installer replaces the app in `~/Applications`, writes a per-user LaunchAgent and starts the helper. Review [what it changes](../native/README.md) first. Use a development account and avoid running a second installed copy.
+This builds the executable without installing a helper. For a local app, select your own code signing identity from `security find-identity -v -p codesigning`. Without `CLARA_SCREEN_SIGN_ID`, the installer uses ad-hoc signing. Set `CLARA_SCREEN_BUNDLE_ID` to retain an existing development ID. The development installer replaces the app in `~/Applications`, writes a per-user LaunchAgent and starts the helper. Review [what it changes](../native/README.md) first. Use a development account and avoid running a second installed copy.
 
 ```sh
 export CLARA_SCREEN_SIGN_ID='Your signing identity'

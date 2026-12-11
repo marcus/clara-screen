@@ -2,7 +2,7 @@ import CoreGraphics
 import XCTest
 @testable import ScreenCore
 
-/// td-8d3d1e: modal dialogs and Open panels are listed, the front window is the one really in front, blocked input
+/// modal dialogs and Open panels are listed, the front window is the one really in front, blocked input
 /// names what blocks it, and a menu-bar read spends its bytes on the app's own menus.
 final class StackingTests: XCTestCase {
   let display = CGRect(x: 0, y: 0, width: 1512, height: 982)
@@ -122,7 +122,7 @@ final class StackingTests: XCTestCase {
     // Clara (a Safari web app) in front: its AX read fails, and a stale answer names Bambu Studio.
     XCTAssertEqual(Stacking.frontPid(ax: nil, workspace: 27776, topWindowPid: 27776), 27776)
     XCTAssertEqual(Stacking.frontPid(ax: 18016, workspace: 27776, topWindowPid: 27776), 27776, "the claim owning the front window wins")
-    // A background click ordered the target's window front without activating it: Marcus's app is still in front.
+    // A background click ordered the target's window front without activating it: the user's app is still in front.
     XCTAssertEqual(Stacking.frontPid(ax: 100, workspace: 100, topWindowPid: 200), 100)
     XCTAssertEqual(Stacking.frontPid(ax: nil, workspace: 100, topWindowPid: nil), 100)
     XCTAssertNil(Stacking.frontPid(ax: nil, workspace: nil, topWindowPid: 200))

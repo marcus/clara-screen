@@ -1,5 +1,5 @@
 // The socket protocol: newline-delimited JSON, requests {id, op, ...}, replies {id, ok, ...} or {id, ok: false, error, detail},
-// and events the helper pushes unasked. The contract is written down in docs/plans/active/screen-control.md (Socket protocol).
+// and events the helper pushes unasked. See native/README.md for protocol details.
 import Foundation
 
 public let protocolVersion = 1
@@ -10,7 +10,7 @@ public enum ErrorCode: String, Sendable {
   case notLeased = "not_leased", staleRef = "stale_ref", staleGeneration = "stale_generation", minimized
   case locked, stopped, userActive = "user_active", needsForeground = "needs_foreground", hiddenApp = "hidden_app"
   case noGrant = "no_grant", timeout
-  /// Marcus turned a request down himself (the foreground prompt's Deny): asking again will not help.
+  /// The user declined a request (the foreground prompt's Deny): asking again will not help.
   case userDenied = "user_denied"
   case badRequest = "bad_request", noWindow = "no_window", failed
 }

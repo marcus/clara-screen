@@ -289,7 +289,7 @@ export class DesktopSession {
   /** Policy says yes, or this throws the refusal. */
   private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string): Promise<void> {
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
-    // non-activating pill if Marcus is active) rather than pre-blocking or sleeping idleMs before asking.
+    // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
     if (actionClass === 'act.foreground' && !foregroundHandoff && this.userActive() === undefined && this.watchingSince !== undefined && !this.options.userActive) {
       // Just connected: watch for input for the idle window instead of guessing either way.

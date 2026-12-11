@@ -1,4 +1,4 @@
-// Things the helper watches on its own: the screen lock, its grants, Marcus's input and the stop key (a listen-only
+// Things the helper watches on its own: the screen lock, its grants, the user's input and the stop key (a listen-only
 // session event tap; the Accessibility grant is enough for it), and the windows agents hold.
 import AppKit
 import ScreenCore
@@ -47,16 +47,16 @@ final class InputTap {
   var foregroundHeld: () -> Bool = { false }
   var anyLease: () -> Bool = { false }
   var onStopKey: () -> Void = {}
-  /// Marcus's input that could bring an app forward, leased window or not (TapClassifier.couldSwitchApps), for telling
-  /// whether an app coming forward was his doing.
+  /// User input that could bring an app forward, leased window or not (TapClassifier.couldSwitchApps), for telling
+  /// whether an app coming forward was a user choice.
   var onSwitchInput: (_ at: Date, _ click: Bool) -> Void = { _, _ in }
   /// The app a noted click landed in, once the window lookup is done.
   var onSwitchPlaced: (_ at: Date, _ pid: pid_t?) -> Void = { _, _ in }
   var onUser: (_ window: UInt32?, _ pid: pid_t?, _ kind: String) -> Void = { _, _, _ in }
-  /// Any input of Marcus's at all, leased or not, at most twice a second: he is at the Mac.
+  /// Any user activity, at most twice a second.
   var onActivity: (_ at: Date) -> Void = { _ in }
-  /// Whether a point is on the helper's own foreground prompt: a click on Allow or Deny is his answer, not him using
-  /// the window under it.
+  /// Whether a point is on the helper's own foreground prompt: a click on Allow or Deny is a response
+  /// to the prompt and should not count as input in the window below.
   var onOwnControls: (_ at: CGPoint) -> Bool = { _ in false }
   private var lastActivity = Date.distantPast
   var running: Bool { runningLock.withLock { _running } }
@@ -87,7 +87,7 @@ final class InputTap {
     }
     if TapClassifier.gestureTypes.contains(type.rawValue) { onSwitchInput(Date(), false); return }
     let src = TapClassifier.classify(userData: e.getIntegerValueField(.eventSourceUserData), sourceState: e.getIntegerValueField(.eventSourceStateID))
-    guard src == .marcus, let kind = TapClassifier.kind(type) else { return }
+    guard src == .user, let kind = TapClassifier.kind(type) else { return }
     if type == .keyDown, Keys.isStopKey(keyCode: e.getIntegerValueField(.keyboardEventKeycode), flags: e.flags) {
       onStopKey(); return
     }
@@ -103,7 +103,7 @@ final class InputTap {
         onSwitchPlaced(now, pid)
       } }
     }
-    // With nothing leased, Marcus's input concerns nobody: skip the window lookups (and their main-thread AX calls).
+    // With nothing leased, the user's input concerns nobody: skip the window lookups (and their main-thread AX calls).
     guard anyLease() else { return }
     if kind == "move" {
       // Pointer moves matter only while an agent holds the foreground and the real pointer.

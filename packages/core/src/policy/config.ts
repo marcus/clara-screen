@@ -3,7 +3,7 @@
  * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
  * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`.
  *
- * Also reads the legacy clara-ui screen-control.json, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
+ * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
 import { ScreenRefusal } from '../types.ts'
 import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS } from './profiles.ts'

@@ -159,7 +159,7 @@ final class Round4Tests: XCTestCase {
     XCTAssertEqual(kinds.last, "up-left", "the button is let go")
     XCTAssertEqual(mice.last?.2, CGPoint(x: 120, y: 120), "at the last point, not the new one")
     XCTAssertFalse(runner.heldButtons(forLease: "F").left)
-    XCTAssertFalse(mac.log.contains("warp"), "Marcus has the pointer: it is not warped back")
+    XCTAssertFalse(mac.log.contains("warp"), "the pointer stays where the user moved it")
   }
 
   func testReleaseLetsGoWarpsBackAndForgetsTheSession() throws {
@@ -169,14 +169,14 @@ final class Round4Tests: XCTestCase {
     let held = runner.releasePointer(forLease: "F")
     XCTAssertEqual(held?.left, true); XCTAssertEqual(held?.right, true)
     XCTAssertEqual(kinds.suffix(2).sorted(), ["up-left", "up-right"])
-    XCTAssertEqual(mac.pointerAt, CGPoint(x: 5, y: 5), "the pointer goes back where Marcus had it")
+    XCTAssertEqual(mac.pointerAt, CGPoint(x: 5, y: 5), "the pointer goes back where the user had it")
     XCTAssertNil(runner.releasePointer(forLease: "F"), "a second release does nothing")
     let n = mac.posted.count
     _ = runner.releasePointer(forLease: "F")
     XCTAssertEqual(mac.posted.count, n)
   }
 
-  func testReleaseDoesNotWarpWhenMarcusMovedTheMouse() throws {
+  func testReleaseDoesNotWarpWhenUserMovedTheMouse() throws {
     _ = try step(10, 10)
     _ = leases.noteUserInput(window: nil, now: t.addingTimeInterval(1))
     runner.releasePointer(forLease: "F")

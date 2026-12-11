@@ -7,7 +7,7 @@ final class FakeMac: Platform {
   typealias Element = String
   var windows: [UInt32: WindowInfo] = [:]
   var nodes: [String: NodeInfo] = [:]
-  var front: Int32 = 100                      // Marcus's app
+  var front: Int32 = 100                      // The user's app
   var hidden: Set<String> = ["com.1password.1password"]
   var locked = false
   var stealFocusOnFocus = false               // Safari's web field
@@ -172,7 +172,7 @@ final class FakeMac: Platform {
   /// The process owning keyboard focus; the front app unless a test says otherwise (an Open panel's service).
   var keyboardPid: Int32?
   func keyboardFocusPid() -> Int32? { keyboardPid ?? front }
-  /// Marcus's answer at the foreground prompt, and every prompt and completion note shown.
+  /// The user's answer at the foreground prompt, and every prompt and completion note shown.
   var foregroundAnswer: ForegroundDecision = .allowOnce
   var prompts: [(agent: String, reason: String?, timeout: TimeInterval)] = []
   var onPrompt: (() -> Void)?
@@ -261,7 +261,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(mac.log.contains("activate 100"))
   }
 
-  // MARK: late focus (td-f50775: DeviceHub came forward about 1 s after its Closed press)
+  // MARK: late focus after a delayed app activation
 
   var held: [() -> Void] = []
   var late: [JSON] = []
@@ -287,10 +287,10 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(late.first?["agent"] as? String, "clara")
   }
 
-  func testAfterMarcusCouldHaveSwitchedAppsTheGrabIsReportedButLeftAlone() throws {
+  func testAfterUserCouldHaveSwitchedAppsTheGrabIsReportedButLeftAlone() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
-    leases.noteSwitchInput(now: t0.addingTimeInterval(0.5))   // a shortcut or swipe of his: it may be his doing
+    leases.noteSwitchInput(now: t0.addingTimeInterval(0.5))   // a user shortcut or swipe could explain the switch
     mac.front = 200
     held.removeFirst()()
     XCTAssertEqual(mac.front, 200)
@@ -300,11 +300,11 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(late.first?["user_input"] as? Bool, true)
   }
 
-  func testAClickInMarcusOwnFrontAppDoesNotStopTheRestore() throws {
+  func testAClickInUsersOwnFrontAppDoesNotStopTheRestore() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
     leases.noteSwitchInput(now: t0.addingTimeInterval(0.3), click: true)
-    leases.placeSwitchInput(at: t0.addingTimeInterval(0.3), pid: 100)   // he clicked in his own app, which cannot switch
+    leases.placeSwitchInput(at: t0.addingTimeInterval(0.3), pid: 100)   // a click in the current app cannot explain a switch
     mac.front = 200
     held.removeFirst()()
     XCTAssertEqual(mac.front, 100)
@@ -360,7 +360,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(late.isEmpty)
   }
 
-  func testAfterMarcusSwitchedToAnotherAppAGrabGoesBackToThatApp() throws {
+  func testAfterUserSwitchedToAnotherAppAGrabGoesBackToThatApp() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
     var polls = 0
@@ -369,11 +369,11 @@ final class RunnerTests: XCTestCase {
       if polls == 6 { self.mac.front = 200 }
     }
     held.removeFirst()()
-    XCTAssertEqual(mac.front, 300, "back to the app he switched to, not the one at the start")
-    XCTAssertEqual(late.first?["user_input"] as? Bool, nil, "a click into the app that is now his front app is no switch away from it")
+    XCTAssertEqual(mac.front, 300, "back to the app the user switched to, not the one at the start")
+    XCTAssertEqual(late.first?["user_input"] as? Bool, nil, "a click in the current app is not a switch away from it")
   }
 
-  func testAnAppComingForwardOnItsOwnIsNotAdoptedAsMarcusFrontApp() throws {
+  func testAnAppComingForwardOnItsOwnIsNotAdoptedAsUsersFrontApp() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
     var polls = 0
@@ -394,20 +394,20 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(late.first?["user_input"] as? Bool, true)
   }
 
-  func testWhatMarcusDidSinceTheActionDecidesTheRestore() {
+  func testWhatUserDidSinceTheActionDecidesTheRestore() {
     let at = t0.addingTimeInterval(1)
     XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .none)
     leases.noteSwitchInput(now: at, click: true)
     XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .pending, "the app it went to may already be in front")
     leases.placeSwitchInput(at: at, pid: 100)
-    XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .none, "a click in his own front app")
+    XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .none, "a click in the current app")
     XCTAssertEqual(leases.switchInput(since: t0, front: 300, target: 200), .could)
     leases.placeSwitchInput(at: at, pid: 200)
     XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .intoTarget)
     XCTAssertEqual(leases.switchInput(since: at, front: 100, target: 200), .none, "only input after the action began")
   }
 
-  func testMarcusClickingTheTargetHimselfIsNoGrab() throws {
+  func testUserClickingTheTargetIsNoGrab() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
     var polls = 0
@@ -417,7 +417,7 @@ final class RunnerTests: XCTestCase {
     }
     held.removeFirst()()
     XCTAssertEqual(mac.front, 200)
-    XCTAssertTrue(late.isEmpty, "his click, his app")
+    XCTAssertTrue(late.isEmpty, "the user chose the app")
   }
 
   func testTheNextActionSettlesAWatchBeforeReadingFocus() throws {
@@ -426,7 +426,7 @@ final class RunnerTests: XCTestCase {
     mac.front = 200   // stolen while the agent already sends its next action
     let r = try act(.click, ref("ok"))
     XCTAssertEqual(late.count, 1, "the steal is reported by the settle")
-    XCTAssertEqual(mac.front, 100, "Marcus's app, not the thief, is what the next action protects")
+    XCTAssertEqual(mac.front, 100, "the user's app, not the thief, is what the next action protects")
     XCTAssertEqual(r["took_focus"] as? Bool, false)
     var polls = 0
     mac.onPause = { polls += 1 }
@@ -465,16 +465,16 @@ final class RunnerTests: XCTestCase {
   func testAnUnchangedOrderOrACovererThatWentAwayIsNotARaise() throws {
     mac.inFront = [9]
     XCTAssertNil(try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }["raised"])
-    // Marcus minimised or moved the covering window: it is no longer in front, but not behind either.
+    // The user minimised or moved the covering window: it is no longer in front, but not behind either.
     mac.onPost = { _ in self.mac.inFront = [] }
     XCTAssertNil(try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }["raised"])
   }
 
-  func testMarcusUsingTheWindowExplainsTheChangeItself() throws {
+  func testUserUsingTheWindowExplainsTheChangeItself() throws {
     mac.inFront = [9]; mac.raiseOnPost = true
     mac.onPost = { _ in _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(0.1), kind: "click") }
     runner.now = { [unowned self] in self.t0 }
-    // His input cancels the action for him, so no raise is claimed for what may have been his own click.
+    // User input cancels the action, so the agent takes no credit for the change.
     XCTAssertThrowsError(try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }) {
       XCTAssertEqual(($0 as? ScreenError)?.code, .userActive)
     }
@@ -495,7 +495,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(mac.posted.count, 10, "five characters, down and up")
   }
 
-  func testMarcusClickingTheWindowCancelsTheActionInFlight() throws {
+  func testUserClickingTheWindowCancelsTheActionInFlight() throws {
     var downs = 0
     mac.onPost = { [unowned self] e in
       if case .mouse(.down, _, _, _, _, _) = e { downs += 1; _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1)) }
@@ -578,7 +578,7 @@ final class RunnerTests: XCTestCase {
   }
 
   func testKeysNeverGoToAnotherWindowOfTheApp() throws {
-    mac.keyWindow = 8   // Marcus is typing in the app's other window
+    mac.keyWindow = 8   // The user is typing in the app's other window
     XCTAssertEqual(code { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+w") } }, .needsForeground)
     XCTAssertEqual(code { try self.act(.type, nil) { $0.text = "x" } }, .needsForeground)
     XCTAssertTrue(mac.posted.isEmpty)
@@ -588,11 +588,11 @@ final class RunnerTests: XCTestCase {
     mac.stealFocusOnFocus = true
     mac.keyWindow = 8
     XCTAssertEqual(code { try self.act(.type, self.ref("field")) { $0.text = "hi" } }, .needsForeground)
-    XCTAssertEqual(mac.front, 100, "Marcus's app is back in front")
+    XCTAssertEqual(mac.front, 100, "the user's app is back in front")
   }
 
-  func testMarcusClickingInLeavesHisChoiceOfFrontApp() throws {
-    // He clicks into the leased window mid-action: it comes forward because he chose it, so it stays.
+  func testUserClickPreservesSelectedFrontApp() throws {
+    // The user clicked into the leased window during the action, so it stays in front.
     mac.onPost = { [unowned self] _ in
       self.mac.front = 200
       _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1), kind: "click")
@@ -635,13 +635,13 @@ final class RunnerTests: XCTestCase {
 
   func testForegroundAllowsAccessibilityOnlyOps() throws {
     try leases.set(Lease(id: "F", agent: Agent(id: "clara", name: "Clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
-    let r = try act(.setValue, ref("field")) { $0.text = "/Users/marcus/.local"; $0.method = .foreground }
+    let r = try act(.setValue, ref("field")) { $0.text = "/Users/example/.local"; $0.method = .foreground }
     XCTAssertEqual(r["method_used"] as? String, "ax")
-    XCTAssertEqual(mac.values["field"], "/Users/marcus/.local")
+    XCTAssertEqual(mac.values["field"], "/Users/example/.local")
     // Confirm with Return fallback works under foreground once raising makes the window key.
     mac.keyWindow = 8
     mac.states["field"] = AXState(focused: true)
-    let r2 = try act(.setValue, ref("field")) { $0.text = "/Users/marcus/.claude"; $0.method = .foreground; $0.confirm = true }
+    let r2 = try act(.setValue, ref("field")) { $0.text = "/Users/example/.config"; $0.method = .foreground; $0.confirm = true }
     XCTAssertEqual(r2["confirmed"] as? String, "return")
     XCTAssertTrue(mac.log.contains("activate 200"))
     // If raise does not make the window key, Return is never posted to a sibling window.
@@ -649,7 +649,7 @@ final class RunnerTests: XCTestCase {
     mac.front = 100
     mac.keyWindow = 8
     mac.raiseTakesKey = false
-    XCTAssertEqual(code { try self.act(.setValue, self.ref("field")) { $0.text = "/Users/marcus/.gemini"; $0.method = .foreground; $0.confirm = true } }, .failed)
+    XCTAssertEqual(code { try self.act(.setValue, self.ref("field")) { $0.text = "/Users/example/.cache"; $0.method = .foreground; $0.confirm = true } }, .failed)
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
@@ -681,7 +681,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(mac.log.contains("perform safari AXPress"))
     XCTAssertEqual((r["acted"] as? JSON)?["label"] as? String, "Safari")
     XCTAssertTrue(mac.posted.isEmpty)
-    XCTAssertEqual(mac.front, 100, "Marcus's app stays in front")
+    XCTAssertEqual(mac.front, 100, "the user's app stays in front")
     // The same answer in an app window still means the ref is stale.
     mac.elementWindows["ok"] = 8
     XCTAssertEqual(code { try self.act(.click, self.ref("ok")) }, .staleRef)
@@ -900,7 +900,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(r2["effect"] as? String, "no_effect")
   }
 
-  // MARK: td-8d3d1e: blocked input and bringing a window forward
+  // MARK: blocked input and bringing a window forward
 
   func bambuAlert(modal: Bool = true, id: UInt32 = 57729, frame: CGRect = CGRect(x: 200, y: 200, width: 300, height: 120)) -> Blocker {
     Blocker(window: WindowInfo(id: id, pid: 200, bundle: "com.example.target", app: "Target", title: "New version of Target", frame: frame), modal: modal)
@@ -1018,7 +1018,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
-  /// Review repro PANEL_ON_OTHER_DISPLAY: the panel is uncovered, but Marcus's app on another display has the keyboard.
+  /// Review repro PANEL_ON_OTHER_DISPLAY: the panel is uncovered, but the user's app on another display has the keyboard.
   func testForegroundKeysNeverGoToAnOpenPanelWithoutTheKeyboard() throws {
     var a = try openPanelLease()
     mac.front = 100; mac.keyWindow = 7; mac.activateWorks = false
@@ -1162,7 +1162,7 @@ final class RunnerTests: XCTestCase {
 }
 
 
-// MARK: td-fdf86a: ref identity, per-app lock, delivery reporting, password fields, fallbacks
+// MARK: ref identity, per-app lock, delivery reporting, password fields, fallbacks
 
 final class SafetyTests: XCTestCase {
   var mac: FakeMac!
@@ -1536,7 +1536,7 @@ final class SafetyTests: XCTestCase {
   }
 }
 
-/// The actions audit against vercel-labs/agent-desktop (td-aa128c): crashes, false failures and unsafe input it found.
+/// The actions audit against vercel-labs/agent-desktop: crashes, false failures and unsafe input it found.
 final class AuditActionTests: XCTestCase {
   var mac: FakeMac!
   var leases: LeaseTable!

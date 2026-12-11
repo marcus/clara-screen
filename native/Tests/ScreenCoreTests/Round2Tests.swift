@@ -429,7 +429,7 @@ final class CompactSkeletonTests: XCTestCase {
 }
 
 final class CaptureOutPathTests: XCTestCase {
-  let home = "/Users/marcus", temp = "/var/folders/ab/xyz/T/"
+  let home = "/Users/example", temp = "/var/folders/ab/xyz/T/"
   /// Symlinks as macOS has them: /tmp and /var are links into /private.
   func real(_ p: String) -> String {
     for (link, to) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] where p == link || p.hasPrefix(link + "/") {
@@ -442,8 +442,8 @@ final class CaptureOutPathTests: XCTestCase {
   }
 
   func testHomeAndTheTemporaryFoldersAreAllowed() {
-    XCTAssertEqual(out("/Users/marcus/shots/a.jpg"), "/Users/marcus/shots/a.jpg")
-    XCTAssertEqual(out("/Users/marcus/a.JPEG"), "/Users/marcus/a.JPEG")
+    XCTAssertEqual(out("/Users/example/shots/a.jpg"), "/Users/example/shots/a.jpg")
+    XCTAssertEqual(out("/Users/example/a.JPEG"), "/Users/example/a.JPEG")
     XCTAssertEqual(out("/tmp/a.jpg"), "/tmp/a.jpg")
     XCTAssertEqual(out("/tmp/run-1/a.jpg"), "/tmp/run-1/a.jpg")
     XCTAssertEqual(out("/var/folders/ab/xyz/T/clara/a.jpg"), "/var/folders/ab/xyz/T/clara/a.jpg")
@@ -452,32 +452,32 @@ final class CaptureOutPathTests: XCTestCase {
   }
 
   func testThePathIsMadeStandardBeforeItIsJudged() {
-    XCTAssertEqual(out("/Users/marcus/shots/../a.jpg"), "/Users/marcus/a.jpg", "written where the path really names")
+    XCTAssertEqual(out("/Users/example/shots/../a.jpg"), "/Users/example/a.jpg", "written where the path really names")
     XCTAssertEqual(out("/tmp//x/./a.jpg"), "/tmp/x/a.jpg")
-    XCTAssertNil(out("/Users/marcus/../other/a.jpg"), "dots cannot climb out of the home folder")
+    XCTAssertNil(out("/Users/example/../other/a.jpg"), "dots cannot climb out of the home folder")
     XCTAssertNil(out("/tmp/../etc/a.jpg"))
-    XCTAssertNil(out("/Users/marcus/../../Volumes/Disk/a.jpg"))
+    XCTAssertNil(out("/Users/example/../../Volumes/Disk/a.jpg"))
   }
 
   func testAnythingElseIsRefused() {
     XCTAssertNil(out("shots/a.jpg"), "not absolute")
-    XCTAssertNil(out("/Users/marcus/a.png"), "not a JPEG")
-    XCTAssertNil(out("/etc/a.jpg")); XCTAssertNil(out("/Users/marcus2/a.jpg"), "a folder that only starts like home")
-    XCTAssertNil(out("/Volumes/Swift/a.jpg")); XCTAssertNil(out("/var/tmp/a.jpg"))
+    XCTAssertNil(out("/Users/example/a.png"), "not a JPEG")
+    XCTAssertNil(out("/etc/a.jpg")); XCTAssertNil(out("/Users/example2/a.jpg"), "a folder that only starts like home")
+    XCTAssertNil(out("/Volumes/External/a.jpg")); XCTAssertNil(out("/var/tmp/a.jpg"))
     XCTAssertNil(out("/tmpx/a.jpg"))
   }
 
   func testAFolderThatLeadsElsewhereThroughASymlinkIsRefused() {
     // ~/ext and /tmp/ext are links to an external volume; ~/sys one to /etc.
     func linked(_ p: String) -> String {
-      for (link, to) in [("/Users/marcus/ext", "/Volumes/Disk/shots"), ("/tmp/ext", "/Volumes/Disk/tmp"), ("/Users/marcus/sys", "/etc")]
+      for (link, to) in [("/Users/example/ext", "/Volumes/Disk/shots"), ("/tmp/ext", "/Volumes/Disk/tmp"), ("/Users/example/sys", "/etc")]
       where p == link || p.hasPrefix(link + "/") { return to + p.dropFirst(link.count) }
       return real(p)
     }
-    XCTAssertNil(out("/Users/marcus/ext/a.jpg", real: linked), "never an external volume")
+    XCTAssertNil(out("/Users/example/ext/a.jpg", real: linked), "never an external volume")
     XCTAssertNil(out("/tmp/ext/a.jpg", real: linked))
-    XCTAssertNil(out("/Users/marcus/sys/a.jpg", real: linked))
-    XCTAssertEqual(out("/Users/marcus/ok/a.jpg", real: linked), "/Users/marcus/ok/a.jpg")
+    XCTAssertNil(out("/Users/example/sys/a.jpg", real: linked))
+    XCTAssertEqual(out("/Users/example/ok/a.jpg", real: linked), "/Users/example/ok/a.jpg")
   }
 
   func testRealPathFollowsLinksThroughTheDeepestFolderThatExists() throws {

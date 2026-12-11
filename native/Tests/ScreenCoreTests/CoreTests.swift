@@ -25,7 +25,7 @@ final class GeometryTests: XCTestCase {
   }
 
   func testShotScaleMapsPixelsBackToPoints() {
-    // Aerie's display, 3008×1692 points at 2x, at the default 1280 edge.
+    // A high-resolution display, 3008×1692 points at 2x, at the default 1280 edge.
     let out = Shot.outputSize(points: CGSize(width: 3008, height: 1692), scale: 2, edge: 1280)
     XCTAssertEqual(out.width, 1280); XCTAssertEqual(out.height, 720)
     let s = Shot.scale(points: CGSize(width: 3008, height: 1692), output: out)
@@ -97,10 +97,10 @@ final class LeaseTests: XCTestCase {
     XCTAssertNoThrow(try t.set(lease("L2", "clara", window: 7)))
   }
 
-  func testMarcusInALeasedWindowPausesItForFiveSeconds() throws {
+  func testUserInALeasedWindowPausesItForFiveSeconds() throws {
     let t = LeaseTable()
     try t.set(lease("L1", "clara", window: 7))
-    XCTAssertFalse(t.noteUserInput(window: 8, now: t0), "an unleased window is his alone")
+    XCTAssertFalse(t.noteUserInput(window: 8, now: t0), "an unleased window belongs to the user")
     XCTAssertTrue(t.noteUserInput(window: 7, now: t0))
     XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(4))) { XCTAssertEqual(($0 as? ScreenError)?.code, .userActive) }
     XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(5.1)))
@@ -213,10 +213,10 @@ final class KeysTests: XCTestCase {
 }
 
 final class TapTests: XCTestCase {
-  func testTaggedEventsAreTheHelpersAndHIDEventsAreMarcus() {
+  func testTaggedEventsAreFromHelperAndHIDEventsAreFromUser() {
     XCTAssertEqual(TapClassifier.classify(userData: TapClassifier.tag, sourceState: 1), .helper)
-    XCTAssertEqual(TapClassifier.classify(userData: 0, sourceState: 1), .marcus)
-    XCTAssertEqual(TapClassifier.classify(userData: 0, sourceState: -1), .other, "another app's synthetic events are not Marcus")
+    XCTAssertEqual(TapClassifier.classify(userData: 0, sourceState: 1), .user)
+    XCTAssertEqual(TapClassifier.classify(userData: 0, sourceState: -1), .other, "another app's synthetic events are not user input")
     XCTAssertEqual(TapClassifier.kind(.keyDown), "key"); XCTAssertNil(TapClassifier.kind(.flagsChanged))
   }
 
@@ -368,7 +368,7 @@ final class AXTreeTests: XCTestCase {
   }
 }
 
-// MARK: td-fdf86a
+// MARK: Ref lifetime and delivery safety
 
 final class SafetyCoreTests: XCTestCase {
   func testRefsExpireAfterAMinuteAndKeepWhatWasRead() throws {

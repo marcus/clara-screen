@@ -441,7 +441,7 @@ enum AX {
           let bar = menuBar(pid: pid),
           let hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV) else { return nil }
     let pb = NSPasteboard.general
-    // Reading the pasteboard to restore it must never show Marcus a privacy prompt: without Always Allow the paste
+    // Reading the pasteboard to restore it must never show the user a privacy prompt: without Always Allow the paste
     // fallback is unsupported and the caller reports what it has. Follows vercel-labs/agent-desktop (Apache-2.0),
     // input/clipboard/clipboard_runtime.rs.
     if #available(macOS 15.4, *), pb.accessBehavior != .alwaysAllow { return nil }

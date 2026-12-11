@@ -64,7 +64,7 @@ public enum Shot {
   /// Where a capture may be written, or nil when it may not: `out` made standard first (so `..` and doubled slashes
   /// are judged as the path they name), an absolute .jpg or .jpeg under the home folder or a temporary folder (/tmp,
   /// /private/tmp, `temp`), in a directory that really is there once symlinks are followed. Never an external
-  /// volume, which can raise a removable-volume prompt on Marcus's screen, and never anywhere else, so no arbitrary
+  /// volume, which can raise a removable-volume prompt on the user's screen, and never anywhere else, so no arbitrary
   /// file is overwritten. `real` follows symlinks (Shot.realPath).
   public static func outPath(_ out: String, home: String, temp: String, real: (String) -> String = Shot.realPath) -> String? {
     guard out.hasPrefix("/") else { return nil }

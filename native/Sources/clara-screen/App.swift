@@ -412,7 +412,7 @@ final class Helper {
       Thread.sleep(forTimeInterval: 0.05)
       after = Windows.info(wid)
     }
-    // Restoring can bring the app forward; Marcus's front app goes back.
+    // Restoring can bring the app forward; the user's front app goes back.
     if let focusBefore, focusBefore != w.pid, Focus.focusedPid() == w.pid { _ = Focus.activate(focusBefore) }
     var reply: JSON = ["window": Int(wid), "action": action, "closed": after == nil, "minimized": after?.minimized ?? false]
     if let after {
@@ -447,7 +447,7 @@ final class Helper {
     let lease = Lease(id: id, agent: agent, window: window, expires: expires)
     var reply: JSON = [:]
     if fg {
-      // Asks Marcus first when he is at the Mac (Runner.setForegroundLease); this call waits for his answer.
+      // Asks an active user first (Runner.setForegroundLease); this call waits for their answer.
       let granted = try runner.setForegroundLease(lease, prompt: prompt, reason: r.string("reason"))
       dropped(granted.displaced)
       reply["foreground_grant"] = granted.grant.rawValue

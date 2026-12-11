@@ -267,8 +267,8 @@ csc = cap["image"].width / 1024 if cap.get("ok") else 1
 ccol = [cap["image"].getpixel((int((fr["x"] + fr["width"] / 2 + 80) * csc), int((fr["y"] + fr["height"] + dy) * csc))) for dy in range(-4, 9)] if cap.get("ok") else []
 check("the outline is not in the agent's own capture of the display", cap.get("ok") and not any(near(p, CYAN, 40) for p in ccol), ccol)
 
-# --- 1b. an app that comes forward after the reply (td-f50775) -----------------------------------------------------
-# "Front later" activates the test app 1 s after its press, as DeviceHub did after its Closed press.
+# --- 1b. an app that comes forward after the reply -----------------------------------------------------
+# "Front later" activates the test app 1 s after its press, after the normal settle interval.
 later = ref(tree["text"], "AXButton", "Front later")
 check("the test app has its Front later button", later is not None, tree.get("text", "")[:400])
 f0 = front()

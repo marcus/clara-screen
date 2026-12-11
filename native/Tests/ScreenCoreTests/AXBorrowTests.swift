@@ -71,15 +71,15 @@ final class AXBorrowTreeTests: XCTestCase {
       "link": (NodeInfo(role: "AXLink", label: "Holiday Deals", actions: ["AXPress", "AXShowMenu"], frame: frame()), ["dupHeading"]),
       "dupHeading": (NodeInfo(role: "AXHeading", label: "Holiday Deals", actions: ["AXShowMenu"], frame: frame()), ["dup"]),
       "dup": (NodeInfo(role: "AXStaticText", label: "Holiday Deals", actions: ["AXShowMenu"], frame: frame()), []),
-      "compound": (NodeInfo(role: "AXLink", label: "Hello, Marcus Account", actions: ["AXPress"], frame: frame(40)), ["part1", "part2"]),
-      "part1": (NodeInfo(role: "AXStaticText", label: "Hello, Marcus", frame: frame(40)), []),
+      "compound": (NodeInfo(role: "AXLink", label: "Hello, Sam Account", actions: ["AXPress"], frame: frame(40)), ["part1", "part2"]),
+      "part1": (NodeInfo(role: "AXStaticText", label: "Hello, Sam", frame: frame(40)), []),
       "part2": (NodeInfo(role: "AXStaticText", label: "Account", frame: frame(60)), []),
     ])
     let res = AXTree.render(root: "w", source: src, clip: window, maxBytes: 4096, maxDepth: 10) { $0 }
     XCTAssertTrue(res.text.contains("link AXLink \"Holiday Deals\""), res.text)
     XCTAssertFalse(res.text.contains("dupHeading AXHeading"), "duplicate child heading should be omitted: \(res.text)")
     XCTAssertFalse(res.text.contains("dup AXStaticText"), "duplicate child label should be omitted: \(res.text)")
-    XCTAssertTrue(res.text.contains("part1 AXStaticText \"Hello, Marcus\""), "distinct child labels stay: \(res.text)")
+    XCTAssertTrue(res.text.contains("part1 AXStaticText \"Hello, Sam\""), "distinct child labels stay: \(res.text)")
     XCTAssertTrue(res.text.contains("part2 AXStaticText \"Account\""), res.text)
   }
 

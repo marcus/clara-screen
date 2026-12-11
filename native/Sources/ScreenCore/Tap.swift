@@ -1,8 +1,8 @@
-// Telling Marcus's input from the helper's. Background events posted to a process never pass the session tap, so what
-// the tap sees from the HID system without our tag is Marcus. Foreground events the helper posts carry its tag.
+// Telling the user's input from the helper's. Background events posted to a process never pass the session tap, so what
+// the tap sees from the HID system without our tag is the user. Foreground events the helper posts carry its tag.
 import CoreGraphics
 
-public enum InputSource: Equatable { case marcus, helper, other }
+public enum InputSource: Equatable { case user, helper, other }
 
 public enum TapClassifier {
   /// "CLARA" in ASCII, stamped in eventSourceUserData on every event the helper creates.
@@ -12,7 +12,7 @@ public enum TapClassifier {
 
   public static func classify(userData: Int64, sourceState: Int64) -> InputSource {
     if userData == tag { return .helper }
-    if sourceState == hidState { return .marcus }
+    if sourceState == hidState { return .user }
     return .other
   }
 
@@ -29,11 +29,11 @@ public enum TapClassifier {
 
   /// The window server's dock-control and swipe event types (30, 31): swiping between Spaces or full-screen apps and
   /// Mission Control gestures. Not 29, the plain gesture type, which comes with every two-finger scroll. The helper
-  /// never posts them, so every one is Marcus's.
+  /// never posts them, so every one is the user's.
   public static let gestureTypes: [UInt32] = [30, 31]
 
-  /// Whether Marcus's input could bring another app forward: a click (the Dock, a window; core tells apart clicks in
-  /// his own front app by where they land), a swipe, or a key with Command or Control (Command-Tab, Spotlight).
+  /// Whether the user's input could bring another app forward: a click (the Dock, a window; core tells apart clicks in
+  /// the current app by where they land), a swipe, or a key with Command or Control (Command-Tab, Spotlight).
   /// Plain typing cannot.
   public static func couldSwitchApps(_ t: CGEventType, flags: CGEventFlags) -> Bool {
     if gestureTypes.contains(t.rawValue) { return true }
