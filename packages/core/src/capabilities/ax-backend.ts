@@ -6,11 +6,12 @@ import { ScreenRefusal } from '../types.ts'
 import type { AxTreeOptions, AxTreeReply, HelperClient } from './helper-port.ts'
 import type { ActResult, BackendHealth, CapabilityBackend, SurfaceTarget } from './types.ts'
 
-export interface AxNode { ref: string; role: string; label: string; depth: number; value?: string; rest: string }
+export interface AxNode { ref: string; role: string; label: string; depth: number; value?: string; rest: string; /** The tree marks it `disabled`: it takes no press. */ disabled?: boolean }
 export interface AxQuery { ref?: string; role?: string; name?: string; text?: string }
 
 const LINE = /^(\s*)(\S+) (\S+) "((?:[^"\\]|\\.)*)"(.*)$/
 const VALUE = / value="((?:[^"\\]|\\.)*)"/
+const DISABLED = /(^|\s)disabled(\s|$)/
 
 /** `AXButton`, `button` and `Button` are the same role. */
 export const normaliseRole = (role: string): string => role.replace(/^AX/, '').toLowerCase()
@@ -23,7 +24,9 @@ export function parseAxText(text: string): AxNode[] {
     const m = LINE.exec(line)
     if (!m) continue
     const value = VALUE.exec(m[5]!)
-    nodes.push({ ref: m[2]!, role: m[3]!, label: m[4]!, depth: Math.floor(m[1]!.length / 2), rest: m[5]!.trim(), ...(value ? { value: value[1]! } : {}) })
+    // The flag is a bare word after the quoted parts, so a value that says "disabled" is not one.
+    const disabled = DISABLED.test(m[5]!.replace(/"(?:[^"\\]|\\.)*"/g, '""'))
+    nodes.push({ ref: m[2]!, role: m[3]!, label: m[4]!, depth: Math.floor(m[1]!.length / 2), rest: m[5]!.trim(), ...(value ? { value: value[1]! } : {}), ...(disabled ? { disabled: true } : {}) })
   }
   return nodes
 }
@@ -94,13 +97,18 @@ export class AxBackend implements CapabilityBackend {
   /** Brings an element into view inside its scroll area (AXScrollToVisible). */
   scrollTo(window: number, ref: string, lease?: string): Promise<ActResult> { return this.action(window, ref, 'scroll_to', lease) }
 
-  /** Walks the app's menu bar: presses each item of the path in turn, reading the bar again after each one opens. */
+  /**
+   * Walks the app's menu bar: presses each item of the path in turn, reading the bar again after each one opens.
+   * An item the tree marks disabled is not pressed: macOS disables some items while their app is in the background,
+   * so that is refused as `needs_foreground` (detail.reason `disabled`) for a caller that may bring the app forward.
+   */
   async menu(window: number, path: readonly string[], lease?: string): Promise<ActResult> {
     if (!path.length) throw new ScreenRefusal('bad_request', 'a menu path needs at least one item')
     let last: ActResult | undefined
     for (const [index, name] of path.entries()) {
       const item = await this.find(window, { name }, { menubar: true, fresh: index > 0 })
       if (!item) throw new ScreenRefusal('stale_ref', `no menu item "${name}" in ${path.slice(0, index).join(' > ') || 'the menu bar'}`, { detail: { path: [...path], missing: name, index } })
+      if (item.disabled) throw new ScreenRefusal('needs_foreground', `menu item "${path.slice(0, index + 1).join(' > ')}" is disabled; an app in the background disables some of its menu items`, { retryable: true, detail: { reason: 'disabled', path: [...path], item: name, index } })
       last = await this.press(window, item.ref, lease)
     }
     return last!

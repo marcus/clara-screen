@@ -2,99 +2,19 @@
 // tick sends the page as a JPEG with the pointer drawn in, and plays the action rows the server sends back as real
 // mouse events over CDP. The model sees pixels only; the DOM is used for nothing but the verdict.
 //
+// The protocol side is the engine's own VlaBackend (packages/core), so this driver measures what clara-screen does
+// with a pointer model and not a second copy of it: the rect the server asks to see, the warmup a new frame size
+// needs, and the pointer mapping between that rect and the page are all the engine's. Only the page is the eval's.
+//
 // The server is optional. When ws://<host>:8765/ws cannot be reached the driver says so and every task is skipped.
-import { decode, encode } from '@msgpack/msgpack';
 import { existsSync } from 'node:fs';
+import { VlaBackend } from '../../../packages/core/src/capabilities/index.ts';
+import type { CaptureRect, MouseButton, MouseState, VlaSurface } from '../../../packages/core/src/capabilities/index.ts';
 import type { EvalTask, TaskStep } from '../../tasks/types.ts';
 import { skipped } from '../types.ts';
 import type { Availability, EvalDriver, EvalTaskResult } from '../types.ts';
-import { CdpPage, runWebTask, surfaceUrl, VIEW } from './cdp-dom.ts';
+import { CdpPage, runWebTask, surfaceUrl } from './cdp-dom.ts';
 import type { PointerActor } from './cdp-dom.ts';
-
-export const PROTOCOL_VERSION = 106;
-const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
-
-type Wire = Record<string, unknown> & { type: string };
-type Row = [number, number, number, number, number];
-
-/** The wire side of vla_protocol: typed sends, and receives that wait for the next message with a deadline. */
-export class VlaConnection {
-  private inbox: Wire[] = [];
-  private waiters: { resolve: (m: Wire) => void; reject: (e: Error) => void }[] = [];
-  private closed: Error | null = null;
-  private ws: WebSocket;
-
-  private constructor(ws: WebSocket) {
-    this.ws = ws;
-    ws.addEventListener('message', ev => {
-      if (typeof ev.data === 'string') return;
-      const msg = decode(new Uint8Array(ev.data as ArrayBuffer)) as Wire;
-      const w = this.waiters.shift();
-      if (w) w.resolve(msg);
-      else this.inbox.push(msg);
-    });
-    ws.addEventListener('close', ev => {
-      this.closed = new Error(`the VLA server closed the connection (${ev.code}${ev.reason ? ` ${ev.reason}` : ''})`);
-      this.waiters.splice(0).forEach(w => w.reject(this.closed!));
-    });
-  }
-
-  static connect(url: string, timeoutMs = 3000): Promise<VlaConnection> {
-    return new Promise((ok, fail) => {
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(url);
-      } catch (e) {
-        return fail(new Error(`bad VLA endpoint ${url}: ${(e as Error).message}`));
-      }
-      ws.binaryType = 'arraybuffer';
-      const timer = setTimeout(() => {
-        ws.close();
-        fail(new Error(`no answer from ${url} within ${timeoutMs} ms`));
-      }, timeoutMs);
-      ws.addEventListener('open', () => (clearTimeout(timer), ok(new VlaConnection(ws))), { once: true });
-      ws.addEventListener('error', () => (clearTimeout(timer), fail(new Error(`cannot reach ${url}`))), { once: true });
-    });
-  }
-
-  send(type: string, body: Record<string, unknown> = {}): void {
-    if (this.closed) throw this.closed;
-    this.ws.send(encode({ type, ...body }));
-  }
-
-  recv(timeoutMs = 20000): Promise<Wire> {
-    const ready = this.inbox.shift();
-    if (ready) return Promise.resolve(ready);
-    if (this.closed) return Promise.reject(this.closed);
-    return new Promise((ok, fail) => {
-      const waiter = {
-        resolve: (m: Wire) => (clearTimeout(timer), ok(m)),
-        reject: (e: Error) => (clearTimeout(timer), fail(e)),
-      };
-      const timer = setTimeout(() => {
-        this.waiters = this.waiters.filter(w => w !== waiter);
-        fail(new Error(`the VLA server sent nothing for ${timeoutMs} ms`));
-      }, timeoutMs);
-      this.waiters.push(waiter);
-    });
-  }
-
-  /** Receive until a message of this type arrives; keepalives and stragglers from an ended session are dropped. */
-  async expect(type: string, timeoutMs = 20000): Promise<Wire> {
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      const m = await this.recv(Math.max(1, deadline - Date.now()));
-      if (m.type === type) return m;
-      if (m.type === 'view_refused') throw new Error(`the VLA server refused the view: ${String(m.reason)}`);
-    }
-  }
-
-  close(): void {
-    try {
-      this.ws.close();
-    } catch {}
-  }
-}
 
 // The pointer the model sees. It follows the page's own mousemove events, so every CDP move redraws it for free.
 const CURSOR_SCRIPT = `(() => {
@@ -102,7 +22,7 @@ const CURSOR_SCRIPT = `(() => {
     if (document.getElementById('__eval_cursor')) return;
     const c = document.createElement('div');
     c.id = '__eval_cursor';
-    c.style.cssText = 'position:fixed;left:0;top:0;width:16px;height:24px;pointer-events:none;z-index:2147483647;transform:translate(${VIEW.width / 2}px,${VIEW.height / 2}px)';
+    c.style.cssText = 'position:fixed;left:0;top:0;width:16px;height:24px;pointer-events:none;z-index:2147483647;transform:translate(' + innerWidth / 2 + 'px,' + innerHeight / 2 + 'px)';
     c.innerHTML = '<svg width="16" height="24" viewBox="-1 -1 16 24"><polygon points="0,0 0,18 4,14 8,21 11,19 7,12 13,12" fill="#0f0f12" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>';
     document.documentElement.appendChild(c);
     addEventListener('mousemove', e => { c.style.transform = 'translate(' + e.clientX + 'px,' + e.clientY + 'px)'; }, true);
@@ -123,112 +43,54 @@ export interface InstructionOutcome {
   end: [number, number];
 }
 
-export class DexterSession {
-  private sessions = 0;
-  private conn: VlaConnection;
-  controlHz = 30;
-  requestStride = 4;
-  model = '';
+/**
+ * The eval's page as the surface the engine drives. Frames are the viewport, cut to the rect the server asked for;
+ * the pointer is always in whole-viewport pixels.
+ */
+export class PageSurface implements VlaSurface {
+  private clip: CaptureRect | undefined;
+  private page: CdpPage;
 
-  constructor(conn: VlaConnection) {
-    this.conn = conn;
+  constructor(page: CdpPage) {
+    this.page = page;
   }
 
-  /** config, view and warmup, in the order the server wants them. */
-  async handshake(firstFrame: Uint8Array): Promise<void> {
-    this.conn.send('config', { protocol_version: PROTOCOL_VERSION, package_version: '0.1.0', platform: 'macos', features: [] });
-    const cfg = await this.conn.expect('server_config');
-    if (typeof cfg.control_hz === 'number' && cfg.control_hz > 0) this.controlHz = cfg.control_hz;
-    const stride = (cfg.image_schedule as { request_stride?: number } | undefined)?.request_stride;
-    if (stride && stride > 0) this.requestStride = stride;
-    if (typeof cfg.model === 'string') this.model = cfg.model;
-    const rect = { x: 0, y: 0, w: VIEW.width, h: VIEW.height };
-    this.conn.send('view', { display: rect, wanted: rect });
-    await this.conn.expect('view_set');
-    this.conn.send('warmup', { frame: firstFrame });
-    await this.conn.expect('warmup_done', 90000);
+  get width(): number {
+    return this.page.view.width;
+  }
+  get height(): number {
+    return this.page.view.height;
+  }
+  get mouse(): Readonly<MouseState> {
+    return { x: this.page.x, y: this.page.y, left: this.page.leftDown, right: this.page.rightDown };
   }
 
-  /** One instruction, from session_begin to session_ended, played on the page at the server's control rate. */
-  async run(page: CdpPage, instruction: string, endRule: 'release' | 'status', timeoutMs: number): Promise<InstructionOutcome> {
-    const sid = `s${++this.sessions}`;
-    this.conn.send('session_begin', { session_id: sid });
-    await this.conn.expect('session_ready');
-    this.conn.send('instruction', { session_id: sid, text: instruction, frame_id: 0 });
+  setCaptureRect(rect: CaptureRect | undefined): void {
+    this.clip = rect;
+  }
 
-    let pending: Row[] = [];
-    let scrollAcc = 0;
-    let unreportedScroll = 0;
-    let inferenceMs = 0;
-    let calls = 0;
-    let frame = 0;
-    let outcome = 'timeout';
-    const t0 = performance.now();
-    const tick = 1000 / this.controlHz;
+  captureJpeg(): Promise<Uint8Array> {
+    return this.page.screenshotJpeg(85, this.clip);
+  }
 
-    while (performance.now() - t0 < timeoutMs) {
-      const stepStart = performance.now();
-      const row = pending.shift();
-      if (row) {
-        const [nx, ny, left, right, scroll] = row;
-        const scrollVal = Math.abs(scroll) >= 0.5 ? scroll : 0;
-        scrollAcc += scrollVal;
-        const ticks = Math.trunc(scrollAcc);
-        scrollAcc -= ticks;
-        if (Math.abs(scrollVal) > Math.abs(unreportedScroll)) unreportedScroll = scrollVal;
-        const released = await applyMouse(page, nx * VIEW.width, ny * VIEW.height, left > 0.5, right > 0.5, ticks);
-        if (endRule === 'release' && released) {
-          outcome = `released:${released}`;
-          break;
-        }
-      }
-      const jpeg = await page.screenshotJpeg();
-      const state = [page.x / VIEW.width, page.y / VIEW.height, page.leftDown ? 1 : 0, page.rightDown ? 1 : 0, unreportedScroll];
-      unreportedScroll = 0;
-      this.conn.send('obs', { session_id: sid, frame: jpeg, state, frame_id: frame, t: frame / this.controlHz, request: frame % this.requestStride === 0 });
-      frame++;
-
-      let status = '';
-      for (;;) {
-        const m = await this.conn.recv(15000);
-        if (m.session_id !== sid) continue;
-        if (m.type === 'actions') {
-          calls++;
-          inferenceMs += Number(m.inference_ms) || 0;
-          pending = m.rows as Row[];
-          if (m.step_status === 'complete' || m.step_status === 'impossible') status = m.step_status;
-        } else if (m.type === 'obs_ack') break;
-      }
-      if (endRule === 'status' && status) {
-        outcome = `status:${status}`;
-        break;
-      }
-      const rest = tick - (performance.now() - stepStart);
-      if (rest > 0) await sleep(rest);
+  /** Play one action row: move, then any button change, then wheel notches. */
+  async applyMouse(x: number, y: number, wantLeft: boolean, wantRight: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
+    const page = this.page;
+    const released = new Set<MouseButton>();
+    await page.move(x, y);
+    if (wantLeft && !page.leftDown) await page.press('left');
+    else if (!wantLeft && page.leftDown) {
+      await page.release('left');
+      released.add('left');
     }
-    if (page.leftDown || page.rightDown) await applyMouse(page, page.x, page.y, false, false, 0);
-    this.conn.send('session_end', { session_id: sid });
-    await this.conn.expect('session_ended');
-    return { instruction, outcome, elapsedMs: Math.round(performance.now() - t0), frames: frame, inferenceCalls: calls, inferenceMs: Math.round(inferenceMs), end: [Math.round(page.x), Math.round(page.y)] };
+    if (wantRight && !page.rightDown) await page.press('right');
+    else if (!wantRight && page.rightDown) {
+      await page.release('right');
+      released.add('right');
+    }
+    if (scrollTicks !== 0) await page.wheel(-scrollTicks * 40);
+    return released;
   }
-}
-
-/** Play one action row: move, then any button change, then wheel notches. Returns the button released, if one was. */
-async function applyMouse(page: CdpPage, x: number, y: number, wantLeft: boolean, wantRight: boolean, scrollTicks: number): Promise<'left' | 'right' | null> {
-  await page.move(x, y);
-  let released: 'left' | 'right' | null = null;
-  if (wantLeft && !page.leftDown) await page.press('left');
-  else if (!wantLeft && page.leftDown) {
-    await page.release('left');
-    released = 'left';
-  }
-  if (wantRight && !page.rightDown) await page.press('right');
-  else if (!wantRight && page.rightDown) {
-    await page.release('right');
-    released ??= 'right';
-  }
-  if (scrollTicks !== 0) await page.wheel(-scrollTicks * 40);
-  return released;
 }
 
 export interface DexterOptions {
@@ -245,8 +107,8 @@ export class DexterCdpDriver implements EvalDriver {
   readonly name = 'dexter-cdp';
   readonly label = 'Dexter-1 over CDP';
   private page: CdpPage | null = null;
-  private conn: VlaConnection | null = null;
-  private session: DexterSession | null = null;
+  private vla: VlaBackend | null = null;
+  private surface: PageSurface | null = null;
   private options: DexterOptions;
 
   constructor(options: DexterOptions) {
@@ -255,21 +117,25 @@ export class DexterCdpDriver implements EvalDriver {
 
   async setup(): Promise<Availability> {
     // The endpoint first: without a server there is no reason to start Chrome.
-    try {
-      this.conn = await VlaConnection.connect(this.options.url, this.options.connectTimeoutMs);
-    } catch (e) {
-      return { available: false, reason: `vla_unavailable: ${(e as Error).message}` };
+    const budget = this.options.connectTimeoutMs ?? 3000;
+    // A short cooldown: one bad step should cost the next task a moment, not the engine's 30 seconds.
+    const vla = new VlaBackend({ endpoints: [this.options.url], surface: 'headless-cdp', healthTimeoutMs: budget, connectTimeoutMs: budget, cooldownMs: 1500 });
+    const health = await vla.health({ force: true });
+    if (!health.available) {
+      return { available: false, reason: `vla_unavailable: ${vla.status().endpoints[0]?.lastError ?? health.reason ?? 'no answer'} (${this.options.url})` };
     }
     if (this.options.playground && !/^https?:/.test(this.options.playground) && !existsSync(this.options.playground.replace(/^file:\/\//, ''))) {
-      await this.teardown();
       return { available: false, reason: `driver_unavailable: no playground page at ${this.options.playground}` };
     }
     try {
       this.page = await CdpPage.launch(this.options.chrome);
       await this.page.send('Page.addScriptToEvaluateOnNewDocument', { source: CURSOR_SCRIPT });
       await this.page.navigate('data:text/html,<body style="background:%23eef1f6">');
-      this.session = new DexterSession(this.conn);
-      await this.session.handshake(await this.page.screenshotJpeg());
+      this.surface = new PageSurface(this.page);
+      // Warm the usual page size here, so no task's time includes it. A task with a viewport of its own is warmed
+      // by the engine on its first instruction, which is the thing that task is there to check.
+      await vla.warm(this.surface);
+      this.vla = vla;
       return { available: true };
     } catch (e) {
       await this.teardown();
@@ -284,13 +150,22 @@ export class DexterCdpDriver implements EvalDriver {
 
   async runTask(task: EvalTask): Promise<EvalTaskResult> {
     const url = surfaceUrl(task, this.options.playground);
-    const { page, session } = this;
-    if (!page || !session || !url) return skipped(task, 'vla', 'vla_unavailable: no session');
+    const { page, vla, surface } = this;
+    if (!page || !vla || !surface || !url) return skipped(task, 'vla', 'vla_unavailable: no session');
     const outcomes: InstructionOutcome[] = [];
     const actor: PointerActor = {
       backend: 'vla',
-      async pointer(p, step: Extract<TaskStep, { kind: 'pointer' }>) {
-        const o = await session.run(p, step.instruction, step.endRule ?? 'release', step.timeoutMs ?? 8000);
+      async pointer(_page, step: Extract<TaskStep, { kind: 'pointer' }>) {
+        const r = await vla.run(surface, step.instruction, { endRule: step.endRule ?? 'release', timeoutMs: step.timeoutMs ?? 8000 });
+        const o: InstructionOutcome = {
+          instruction: r.instruction,
+          outcome: r.outcome,
+          elapsedMs: Math.round(r.elapsedMs),
+          frames: r.frames,
+          inferenceCalls: r.calls,
+          inferenceMs: Math.round((r.inferenceMsAvg ?? 0) * r.calls),
+          end: [Math.round(r.end.x), Math.round(r.end.y)],
+        };
         outcomes.push(o);
         return { ...o };
       },
@@ -300,7 +175,7 @@ export class DexterCdpDriver implements EvalDriver {
     result.estimatedCostUsd = Number(((inferenceMs / 3_600_000) * (this.options.gpuUsdPerHour ?? 0.5)).toFixed(6));
     result.detail = {
       ...result.detail,
-      model: session.model,
+      model: vla.status().endpoints[0]?.model ?? '',
       inferenceCalls: outcomes.reduce((n, o) => n + o.inferenceCalls, 0),
       inferenceMs,
       frames: outcomes.reduce((n, o) => n + o.frames, 0),
@@ -309,9 +184,8 @@ export class DexterCdpDriver implements EvalDriver {
   }
 
   async teardown(): Promise<void> {
-    this.conn?.close();
-    this.conn = null;
-    this.session = null;
+    this.vla = null;
+    this.surface = null;
     await this.page?.close();
     this.page = null;
   }

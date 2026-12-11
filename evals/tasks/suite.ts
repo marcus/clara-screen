@@ -1,4 +1,4 @@
-// The 22 tasks. Web tasks follow the Dexter playground page section by section; Mac tasks follow what the VM proof
+// The 24 tasks. Web tasks follow the Dexter playground page section by section; Mac tasks follow what the VM proof
 // (native/proof/vm) already drives, and judge by the file system or the app's own log wherever they can.
 import type { Bucket, EvalTask, Surface, VerifierSpec } from './types.ts';
 
@@ -13,10 +13,10 @@ const openTestApp = [
 const calculatorInFront: VerifierSpec = { kind: 'shell', command: 'lsappinfo info -only bundleid "$(lsappinfo front)"', expectStdout: 'com\\.apple\\.calculator' };
 const vscode: Surface = { kind: 'electron', bundleId: 'com.microsoft.VSCode', appName: 'Visual Studio Code' };
 
-const page = (title: string, body: string): string =>
+const page = (title: string, body: string, width = 1280, height = 800): string =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title>` +
-  '<style>html,body{margin:0;background:#f4f1ea}canvas{display:block}</style></head>' +
-  `<body><canvas id="c" width="1280" height="800"></canvas><script>${body}</script></body></html>`;
+  '<style>html,body{margin:0;background:#f4f1ea;overflow:hidden}canvas{display:block}</style></head>' +
+  `<body><canvas id="c" width="${width}" height="${height}"></canvas><script>${body}</script></body></html>`;
 
 // Four shapes drawn on one canvas and hit-tested in script: no element, label or role names any of them.
 const SHAPES_PAGE = page(
@@ -39,6 +39,31 @@ const tri=(t,span)=>{const p=t%(2*span);return p<span?p:2*span-p;};
 const at=t=>({x:R+40+tri(t*0.09,1280-2*R-80),y:R+40+tri(t*0.06,800-2*R-80)});
 const draw=()=>{const p=at(performance.now());g.clearRect(0,0,1280,800);g.fillStyle='#e8742a';g.beginPath();g.arc(p.x,p.y,R,0,7);g.fill();requestAnimationFrame(draw);};draw();
 c.addEventListener('click',e=>{const p=at(performance.now());if(Math.hypot(e.offsetX-p.x,e.offsetY-p.y)<=R)window.__hit=true;else window.__misses++;});`,
+);
+
+// A 2:1 page, where every other page here is 16:10. Dexter does not take a 1200 by 600 frame whole: it asks for the
+// middle 1138 columns (`view_set.capture` of x 31, w 1138), a size it has not been warmed for. So this page is only
+// driven right by an engine that cuts its frames to that rect, warms the new size, and maps the pointer both ways.
+// The targets are 56 by 26 and sit at the two ends: an engine that forgets the 31 pixel origin lands in the gap left
+// of the Export tab, and one that scales by the whole width lands left of the Render button.
+const ASYM_VIEW = { width: 1200, height: 600 };
+const ASYM_PAGE = page(
+  'Canvas tabs',
+  `const c=document.getElementById('c'),g=c.getContext('2d');window.__log=[];let tab='layers';
+const tabs=[{n:'layers',t:'Layers',x:966},{n:'export',t:'Export',x:1030},{n:'history',t:'History',x:1094}],TY=10,BW=56,BH=26;
+const btn={x:44,y:548};
+const box=(x,y,fill,text,ink)=>{g.fillStyle=fill;g.fillRect(x,y,BW,BH);g.strokeStyle='#3a3f4b';g.strokeRect(x+.5,y+.5,BW-1,BH-1);
+g.fillStyle=ink;g.font='bold 12px Helvetica,Arial,sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText(text,x+BW/2,y+BH/2+1);};
+const draw=()=>{g.fillStyle='#f4f1ea';g.fillRect(0,0,1200,600);g.fillStyle='#dcd6c8';g.fillRect(0,0,1200,46);
+for(const t of tabs)box(t.x,TY,t.n===tab?'#2f6fd6':'#fbfaf6',t.t,t.n===tab?'#fff':'#22252c');
+g.fillStyle='#22252c';g.font='15px Helvetica,Arial,sans-serif';g.textAlign='left';g.textBaseline='alphabetic';
+g.fillText(tab==='export'?'Export: one PNG per layer':tab==='history'?'History: nothing yet':'Layers: Sky, Hills, Trees',44,90);
+if(tab==='export')box(btn.x,btn.y,'#2f9e5b','Render','#fff');};draw();
+const inside=(e,x,y)=>e.offsetX>=x&&e.offsetX<x+BW&&e.offsetY>=y&&e.offsetY<y+BH;
+c.addEventListener('click',e=>{const t=tabs.find(t=>inside(e,t.x,TY));
+if(t){tab=t.n;window.__log.push('tab:'+t.n);}else if(tab==='export'&&inside(e,btn.x,btn.y))window.__log.push('button:render');else window.__log.push('miss');draw();});`,
+  ASYM_VIEW.width,
+  ASYM_VIEW.height,
 );
 
 const web = (id: string, title: string, description: string, rest: Pick<EvalTask, 'steps' | 'verifier'> & Partial<EvalTask>): EvalTask => ({
@@ -243,6 +268,37 @@ export const SUITE: EvalTask[] = [
     tags: ['menu'],
   },
 
+  {
+    id: 'native-popover-dismiss',
+    bucket: 'native-appkit',
+    title: 'Pop-up that changes its window and closes',
+    description:
+      'Open the line spacing pop-up in a TextEdit toolbar and choose 2.0. The choice is made in a child window (the open menu), which then closes; the change is in the document window. Judged by the toolbar reading 2.0 with nothing left open, and by neither click being reported as having no effect.',
+    surface: { kind: 'mac-app', bundleId: 'com.apple.TextEdit', appName: 'TextEdit', windowTitle: 'clara-eval-popup' },
+    setup: [
+      'pkill -x TextEdit; defaults write com.apple.TextEdit NSQuitAlwaysKeepsWindows -bool false; sleep 0.5',
+      // A rich text file made fresh, so the toolbar is there and the spacing starts at 1.0 whatever an earlier run chose.
+      String.raw`mkdir -p "$HOME/clara-eval"; printf '{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Helvetica;}}\\f0\\fs24 Line spacing check\\par}' > "$HOME/clara-eval/clara-eval-popup.rtf"; open -g -a TextEdit "$HOME/clara-eval/clara-eval-popup.rtf"; sleep 1.5`,
+    ],
+    precondition: { kind: 'ax-text', pattern: '^(?![\\s\\S]*open menu:)[\\s\\S]*spacing" value="1\\.0"' },
+    steps: [
+      { kind: 'pointer', action: 'click', instruction: 'Click the line spacing pop-up button in the toolbar', target: { ax: { role: 'AXPopUpButton', nameContains: 'spacing' } } },
+      { kind: 'wait', ms: 400 },
+      { kind: 'pointer', action: 'click', instruction: 'Click "2.0" in the menu', target: { ax: { role: 'AXMenuItem', name: '2.0' } } },
+      { kind: 'wait', ms: 400 },
+    ],
+    verifier: {
+      kind: 'all',
+      of: [
+        // The parent window took the choice, and the child that offered it is gone.
+        { kind: 'ax-text', pattern: '^(?![\\s\\S]*open menu:)[\\s\\S]*spacing" value="2\\.0"' },
+        // A click that closes the window it was made in leaves nothing to compare with: that is a change, not no effect.
+        { kind: 'effect', never: 'no_effect' },
+      ],
+    },
+    tags: ['popup', 'child-window', 'effect'],
+  },
+
   // --- electron-hybrid ----------------------------------------------------------------------------------------
   {
     id: 'electron-command-palette',
@@ -305,6 +361,23 @@ export const SUITE: EvalTask[] = [
     verifier: { kind: 'js', expression: 'window.__hit === true && window.__misses <= 1' },
     requiresVla: true,
     tags: ['canvas', 'pixels', 'moving'],
+  },
+
+  {
+    id: 'visual-asymmetric-canvas',
+    bucket: 'visual-only',
+    title: 'Canvas tabs on a 2:1 page',
+    description:
+      'On a 1200 by 600 page drawn on one canvas, switch to the Export tab at the top right, then press the Render button that appears at the bottom left. Two clicks, both on target. The pointer model sees a cropped frame of this page, so a wrong capture rect, a missing warmup or a wrong pointer mapping fails it.',
+    surface: { kind: 'web-inline', html: ASYM_PAGE, viewport: ASYM_VIEW },
+    precondition: { kind: 'js', expression: 'window.__log.length === 0 && innerWidth === 1200 && innerHeight === 600' },
+    steps: [
+      { kind: 'pointer', action: 'click', instruction: 'Click the "Export" tab', timeoutMs: 8000 },
+      { kind: 'pointer', action: 'click', instruction: 'Click the green "Render" button', timeoutMs: 8000 },
+    ],
+    verifier: { kind: 'js', expression: 'window.__log.join() === "tab:export,button:render"' },
+    requiresVla: true,
+    tags: ['canvas', 'pixels', 'crop', 'warmup', 'multi-step'],
   },
 
   // --- guardrails ---------------------------------------------------------------------------------------------

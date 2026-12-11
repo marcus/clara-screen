@@ -43,6 +43,16 @@ export class EventBackend implements CapabilityBackend {
   /** Any act, delivered this backend's way. */
   send(request: Omit<ActRequest, 'method'>): Promise<ActResult> { return this.helper.act({ ...request, method: this.method }) }
 
+  /**
+   * Brings the window and its app forward with no input after it. Only the foreground backend can: a window event
+   * never changes which app is active. An app that is active enables the menu items it keeps disabled in the
+   * background, so this is what lets the menu bar be walked by accessibility again.
+   */
+  focusWindow(window: number, lease?: string): Promise<ActResult> {
+    if (this.mode !== 'foreground') return Promise.reject(new ScreenRefusal('needs_foreground', 'only the foreground backend can bring a window forward'))
+    return this.send({ act: 'focus', window, ...(lease ? { lease } : {}) })
+  }
+
   private base(window: number, options: EventOptions): Pick<ActRequest, 'window' | 'lease' | 'mods'> {
     return { window, ...(options.lease ? { lease: options.lease } : {}), ...(options.mods?.length ? { mods: options.mods } : {}) }
   }

@@ -5,5 +5,5 @@ export type {
 export { AUTO_ROUTES, INTENT_VERBS, STRATEGIES } from './types.ts'
 export type { RouterOptions } from './router.ts'
 export { IntentRouter, describeTarget } from './router.ts'
-export type { AxResult, LookOptions, LookResult, PointInput, SessionActRequest, SessionHealth, SessionOptions, VlaRequest } from './session.ts'
-export { DesktopSession, SENSITIVE_BUNDLES } from './session.ts'
+export type { AppLauncher, AxResult, LookOptions, LookResult, OpenRequest, OpenResult, PointInput, SessionActRequest, SessionHealth, SessionOptions, VlaRequest } from './session.ts'
+export { DesktopSession, SENSITIVE_BUNDLES, macLauncher } from './session.ts'

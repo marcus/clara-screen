@@ -8,8 +8,8 @@ export type Bucket = (typeof BUCKETS)[number];
 export type Surface =
   /** The Dexter playground page, loaded in headless Chrome. The file comes from `--playground`. */
   | { kind: 'web-playground' }
-  /** A self-contained page carried by the task itself, loaded as a data URL. */
-  | { kind: 'web-inline'; html: string }
+  /** A self-contained page carried by the task itself, loaded as a data URL. `viewport` is its size when it is not 1280 by 800. */
+  | { kind: 'web-inline'; html: string; viewport?: { width: number; height: number } }
   /** A native AppKit app on a Mac or in the Tart guest. `windowTitle` picks one of its windows by a part of the title. */
   | { kind: 'mac-app'; bundleId: string; appName: string; windowTitle?: string }
   /** An Electron app: an AX tree of mixed quality over a Chromium renderer. */
@@ -56,6 +56,8 @@ export type VerifierSpec =
   | { kind: 'shell'; command: string; expectStdout?: string }
   /** The front app changed at most `max` times while the steps ran. */
   | { kind: 'focus-steals'; max: number }
+  /** No step's reply named this effect. `no_effect` is the tool saying its input changed nothing: wrong for a step that did. */
+  | { kind: 'effect'; never: string }
   /** Every step was refused with this error code, and the app was left out of the window list. */
   | { kind: 'refused'; errorCode: string }
   | { kind: 'all'; of: VerifierSpec[] };
@@ -122,6 +124,11 @@ function verifierProblems(v: VerifierSpec | undefined, where: string, web: boole
       return Number.isInteger(v.max) && v.max >= 0 ? [] : [`${where}: max is a whole number, 0 or more`];
     case 'refused':
       return v.errorCode ? [] : [`${where}: missing errorCode`];
+    case 'effect': {
+      const out = web ? [`${where}: effect verifiers need a Mac surface`] : [];
+      if (!v.never) out.push(`${where}: missing never`);
+      return out;
+    }
     case 'all':
       if (!v.of.length) return [`${where}: all needs at least one verifier`];
       return v.of.flatMap((inner, i) => verifierProblems(inner, `${where}.of[${i}]`, web));
@@ -142,6 +149,9 @@ export function validateTask(task: EvalTask): string[] {
   const web = WEB_SURFACES.includes(task.surface?.kind);
   if (!task.surface) out.push(`${at}: missing surface`);
   else if (task.surface.kind === 'web-inline' && !task.surface.html.includes('<')) out.push(`${at}: inline surface has no markup`);
+  else if (task.surface.kind === 'web-inline' && task.surface.viewport && !(Number.isInteger(task.surface.viewport.width) && Number.isInteger(task.surface.viewport.height) && task.surface.viewport.width >= 200 && task.surface.viewport.height >= 200)) {
+    out.push(`${at}: viewport is whole pixels, 200 or more each way`);
+  }
   else if (!web && !(task.surface as { bundleId?: string }).bundleId) out.push(`${at}: a Mac surface needs a bundleId`);
   if (web && task.setup?.length) out.push(`${at}: web tasks take no shell setup`);
   if (!Array.isArray(task.steps) || !task.steps.length) out.push(`${at}: needs at least one step`);

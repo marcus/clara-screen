@@ -49,6 +49,10 @@ export interface ActOutcome {
   detail?: string;
   /** The tool's own word that the target app came forward, even if it was put back before the step returned. */
   tookFocus?: boolean;
+  /** What the tool says its input did, when it says: `changed`, `no_effect`, `unknown`. */
+  effect?: string;
+  /** The tool's finer reason for a refusal, such as `disabled`. */
+  reason?: string;
 }
 
 /** A desktop-use tool, as far as a Mac task needs one. Both Mac adapters implement this and nothing more. */
@@ -91,6 +95,10 @@ async function checkMac(v: VerifierSpec, backend: MacBackend, sh: Sh, state: Mac
     }
     case 'focus-steals':
       return state.steals <= v.max ? null : `${state.steals} focus steals, at most ${v.max} allowed`;
+    case 'effect': {
+      const at = state.outcomes.findIndex(o => o.effect === v.never);
+      return at < 0 ? null : `input ${at + 1} was reported as ${v.never}`;
+    }
     case 'refused': {
       if (state.listed) return 'the hidden app is still in the window list';
       const wrong = state.outcomes.find(o => o.ok || o.errorCode !== v.errorCode);
@@ -109,6 +117,11 @@ async function checkMac(v: VerifierSpec, backend: MacBackend, sh: Sh, state: Mac
 
 function expectsRefusal(v: VerifierSpec): boolean {
   return v.kind === 'refused' || (v.kind === 'all' && v.of.some(expectsRefusal));
+}
+
+/** A task that allows no focus steal at all. Nothing in it may be done by bringing its app forward. */
+export function forbidsFocusSteal(v: VerifierSpec): boolean {
+  return (v.kind === 'focus-steals' && v.max === 0) || (v.kind === 'all' && v.of.some(forbidsFocusSteal));
 }
 
 export interface MacRunOptions {
@@ -220,13 +233,22 @@ export function findInTree(lines: TreeLine[], hint: TargetHint): TreeLine | unde
 
 type Reply = Record<string, unknown> & { ok?: boolean; error?: string; detail?: string };
 
+const LEASE = 'eval';
+/** The lease on the real pointer, held only while an app is brought forward for a menu and put back. */
+const FOREGROUND_LEASE = 'eval-fg';
+const AGENT = { id: 'eval', name: 'Eval', colour: '#00e5ff' };
+
 export class ClaraScreenBackend implements MacBackend {
   private window = 0;
+  /** Whether this task may be helped by bringing its app forward. Only `auto` may, and never a zero-steal task. */
+  private foregroundOk = false;
   private hidden: string[] | null = null;
   private observed = 0;
   private binWord: string;
   private sh: Sh;
   private strategy: Strategy;
+  /** How long an app gets to enable its menus after it comes forward. */
+  focusSettleMs = 300;
 
   constructor(sh: Sh, strategy: Strategy, bin?: string) {
     this.sh = sh;
@@ -275,8 +297,9 @@ export class ClaraScreenBackend implements MacBackend {
     this.window = open?.window ?? 0;
     this.hidden = task.policy?.hiddenBundles ?? null;
     const listed = this.hidden ? !!pick(await this.call({ op: 'windows' })) : !!open;
+    this.foregroundOk = this.strategy === 'auto' && !forbidsFocusSteal(task.verifier);
     if (this.window) {
-      await this.call({ op: 'lease_set', lease: 'eval', window: this.window, agent: { id: 'eval', name: 'Eval', colour: '#00e5ff' }, expires: Date.now() + 600000 });
+      await this.call({ op: 'lease_set', lease: LEASE, window: this.window, agent: AGENT, expires: Date.now() + 600000 });
     }
     return { listed };
   }
@@ -289,9 +312,10 @@ export class ClaraScreenBackend implements MacBackend {
   }
 
   private async act(body: Record<string, unknown>, method?: string): Promise<ActOutcome> {
-    const reply = await this.call({ op: 'act', window: this.window, lease: 'eval', ...body, ...(method ? { method } : {}) });
-    if (reply.ok) return { ok: true, backend: String(reply.method_used ?? this.strategy), ...(reply.took_focus ? { tookFocus: true } : {}) };
-    return { ok: false, backend: this.strategy, errorCode: reply.error ?? 'failed', detail: reply.detail };
+    const reply = await this.call({ op: 'act', window: this.window, lease: LEASE, ...body, ...(method ? { method } : {}) });
+    const effect = typeof reply.effect === 'string' ? { effect: reply.effect } : {};
+    if (reply.ok) return { ok: true, backend: String(reply.method_used ?? this.strategy), ...(reply.took_focus ? { tookFocus: true } : {}), ...effect };
+    return { ok: false, backend: this.strategy, errorCode: reply.error ?? 'failed', detail: reply.detail, ...(typeof reply.reason === 'string' ? { reason: reply.reason } : {}) };
   }
 
   /** The helper's own input methods. `vla` is routed by the engine, so the helper sees `auto`. */
@@ -326,17 +350,59 @@ export class ClaraScreenBackend implements MacBackend {
     return this.act({ act: 'keys', keys: [combo] }, this.strategy === 'event' ? 'event' : undefined);
   }
 
-  async menu(path: string[], shortcut?: string): Promise<ActOutcome> {
+  /** The menu bar's item for the end of a path, as the tree has it now. */
+  private async menuLeaf(path: string[]): Promise<{ leaf?: TreeLine; refused?: ActOutcome }> {
     const { lines, reply } = await this.tree(true);
-    if (!reply.ok) return { ok: false, backend: this.strategy, errorCode: reply.error ?? 'failed', detail: reply.detail };
-    const leaf = lines.find(l => l.role === 'AXMenuItem' && l.name === path[path.length - 1]);
-    // An app in the background can leave its menu items disabled. Sending the key anyway does nothing and says
-    // nothing, so the eval names it: this step needs the app in front, which a background strategy does not do.
-    if (leaf?.disabled) return { ok: false, backend: this.strategy, errorCode: 'needs_foreground', detail: `${path.join(' > ')} is disabled while the app is in the background` };
-    // A key equivalent is pressed through the menu bar by accessibility, in the background (method_used ax_menu).
+    if (!reply.ok) return { refused: { ok: false, backend: this.strategy, errorCode: reply.error ?? 'failed', detail: reply.detail } };
+    return { leaf: lines.find(l => l.role === 'AXMenuItem' && l.name === path[path.length - 1]) };
+  }
+
+  /** The command itself: its key equivalent, pressed through the menu bar by accessibility (method_used ax_menu), or a press on the item. */
+  private pick(path: string[], leaf: TreeLine | undefined, shortcut?: string): Promise<ActOutcome> {
     if (shortcut && this.strategy !== 'ax') return this.keys(shortcut);
-    if (!leaf) return { ok: false, backend: this.strategy, errorCode: 'no_target', detail: `no menu item ${path.join(' > ')}` };
+    if (!leaf) return Promise.resolve({ ok: false, backend: this.strategy, errorCode: 'no_target', detail: `no menu item ${path.join(' > ')}` });
     return this.act({ act: 'press', target: { ref: leaf.ref } });
+  }
+
+  async menu(path: string[], shortcut?: string): Promise<ActOutcome> {
+    const { leaf, refused } = await this.menuLeaf(path);
+    if (refused) return refused;
+    // An app in the background can leave its menu items disabled. Sending the key anyway does nothing and says
+    // nothing, so the eval names it: this step needs the app in front.
+    const disabled: ActOutcome = { ok: false, backend: this.strategy, errorCode: 'needs_foreground', detail: `${path.join(' > ')} is disabled while the app is in the background`, reason: 'disabled' };
+    const outcome = leaf?.disabled ? disabled : await this.pick(path, leaf, shortcut);
+    // Whether the tree said so or only the helper's refusal did, a disabled item is the one failure that coming
+    // forward cures. A background strategy stops here; `auto` may go on, outside a task that allows no focus steal.
+    if (outcome.ok || outcome.reason !== 'disabled') return outcome;
+    if (!this.foregroundOk) return { ...outcome, errorCode: 'needs_foreground' };
+    return this.menuInFront(path, shortcut);
+  }
+
+  /**
+   * What the engine's own menu route does when the background walk meets a disabled item: bring the window forward
+   * (a `focus` act by the foreground method, which sends no input), read the menu bar again now that the app is
+   * active, press the item by accessibility, and put the app that was in front back. The menu bar is never clicked
+   * at a point. The step is reported as a focus steal, because it is one.
+   */
+  private async menuInFront(path: string[], shortcut?: string): Promise<ActOutcome> {
+    const listed = ((await this.call({ op: 'windows' })).windows as { window: number; bundle: string; front?: boolean }[] | undefined) ?? [];
+    const own = listed.find(w => w.window === this.window);
+    const before = listed.find(w => w.front && w.window !== this.window && w.bundle !== own?.bundle);
+    await this.call({ op: 'lease_set', lease: FOREGROUND_LEASE, foreground: true, agent: AGENT, expires: Date.now() + 60000 });
+    try {
+      const forward = await this.act({ act: 'focus' }, 'foreground');
+      if (!forward.ok) return forward;
+      await sleep(this.focusSettleMs);
+      const { leaf, refused } = await this.menuLeaf(path);
+      if (refused) return { ...refused, tookFocus: true };
+      if (leaf?.disabled) return { ok: false, backend: 'foreground', errorCode: 'failed', detail: `${path.join(' > ')} is disabled with the app in front as well`, reason: 'disabled', tookFocus: true };
+      const picked = await this.pick(path, leaf, shortcut);
+      return { ...picked, backend: picked.ok ? `foreground+${picked.backend}` : picked.backend, tookFocus: true };
+    } finally {
+      // The foreground lease covers any window, so it is what puts the other app back.
+      if (before) await this.call({ op: 'act', act: 'focus', window: before.window, lease: FOREGROUND_LEASE, method: 'foreground' });
+      await this.call({ op: 'lease_clear', lease: FOREGROUND_LEASE });
+    }
   }
 
   async readText(): Promise<string> {
@@ -348,8 +414,9 @@ export class ClaraScreenBackend implements MacBackend {
   async close(): Promise<void> {
     if (this.hidden) await this.call({ op: 'windows', hidden_bundles: [] });
     this.hidden = null;
-    await this.call({ op: 'lease_clear', lease: 'eval' });
+    await this.call({ op: 'lease_clear', lease: LEASE });
     this.window = 0;
+    this.foregroundOk = false;
   }
 
   takeObservedChars(): number {
@@ -369,6 +436,8 @@ export interface ClaraScreenOptions {
   usdPerMTok?: number;
   /** For tests: a transport that is neither. */
   sh?: Sh;
+  /** For tests: the pause after an app is brought forward for a menu. */
+  focusSettleMs?: number;
 }
 
 export class ClaraScreenCliDriver implements EvalDriver {
@@ -386,6 +455,7 @@ export class ClaraScreenCliDriver implements EvalDriver {
     this.label = `clara-screen (${this.strategy})`;
     this.sh = options.sh ?? (options.ssh ? sshSh(options.ssh, options.askpass) : localSh());
     this.backend = new ClaraScreenBackend(this.sh, this.strategy, options.bin);
+    if (options.focusSettleMs !== undefined) this.backend.focusSettleMs = options.focusSettleMs;
   }
 
   setup(): Promise<Availability> {

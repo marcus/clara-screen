@@ -5,6 +5,7 @@
  * says why), 2 the command line itself was wrong.
  */
 import { BACKEND_IDS, ScreenRefusal, VlaBackend } from '../../core/src/index.ts'
+import { readFileSync } from 'node:fs'
 import { TOOLS, VERSION, callTool, createRuntime, runtimeOptionsFromArgv, serveStdio, toolFailed } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
@@ -15,6 +16,8 @@ Commands
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
   windows                               list windows
+  open --app "Numbers" [--activate] [--timeout-ms n]
+                                        start an app behind what is in front and wait for its window
   look --window N [--out file.jpg] [--annotate]
   ax --window N [--query text] [--role r] [--menubar] [--ref e12]
   intent <click|drag|set_field|menu|scroll_until> --window N
@@ -26,6 +29,8 @@ Commands
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
+  batch --steps '[{"tool":"desktop_act","args":{...}}, ...]' [--continue-on-error]
+                                        several tool calls on one connection and one lease; --steps @file.json reads a file
   lease list|hold|release [--window N|foreground]
   tools                                 the tool table shared with the MCP server
   call <tool> [--args '{...}']          run any tool with JSON arguments
@@ -44,7 +49,7 @@ Options
   --compact               one-line JSON
 `
 
-const BOOLEAN = new Set(['force', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'sensitive'])
+const BOOLEAN = new Set(['force', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'sensitive', 'activate', 'continue-on-error'])
 const REPEATED = new Set(['vla-url'])
 
 class UsageError extends Error {}
@@ -142,6 +147,16 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       }
     }
     case 'vla': return { name: 'desktop_vla', args: defined({ window, instruction: text(flags, 'instruction'), endRule: text(flags, 'end-rule'), timeoutMs: number(flags, 'timeout-ms'), foreground: flags.foreground, warmup: flags.warmup }) }
+    case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, activate: flags.activate, timeoutMs: number(flags, 'timeout-ms') }) }
+    case 'batch': {
+      const given = text(flags, 'steps')
+      if (!given) throw new UsageError('batch needs --steps, a JSON list of {tool, args} or @file.json')
+      let source = given
+      if (given.startsWith('@')) { try { source = readFileSync(given.slice(1), 'utf8') } catch (error) { throw new UsageError(`--steps: cannot read ${given.slice(1)} (${(error as Error).message})`) } }
+      const steps = json(source, 'steps')
+      if (!Array.isArray(steps)) throw new UsageError('--steps must be a JSON list')
+      return { name: 'desktop_batch', args: defined({ steps, continueOnError: flags['continue-on-error'] }) }
+    }
     case 'cdp': { const params = text(flags, 'params'); return { name: 'desktop_cdp', args: defined({ window, method: text(flags, 'method'), params: params ? json(params, 'params') : undefined }) } }
     case 'lease': { const w = text(flags, 'window'); return { name: 'desktop_lease', args: defined({ action: sub ?? 'list', window: w === 'foreground' ? w : window }) } }
     case 'call': {

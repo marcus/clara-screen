@@ -220,6 +220,9 @@ test('stream_start, stream_frame and stream_stop carry frames for a pointer mode
   const frame = await client.streamFrame('S1', { afterSeq: 0, timeoutMs: 250, cursor: { x: 5, y: 6 } })
   assert.deepEqual([frame.seq, frame.tsMs, [...frame.jpeg]], [1, 1001, [0xff, 0xd8, 1]])
   assert.deepEqual(port.of('stream_frame')[0], { stream: 'S1', after_seq: 0, timeout_ms: 250, cursor: { x: 5, y: 6 } })
+  // A crop goes on the wire as the frame-pixel rect it is, beside the cursor in window points.
+  await client.streamFrame('S1', { cursor: { x: 5, y: 6 }, crop: { x: 0, y: 0, w: 1250, h: 753 } })
+  assert.deepEqual(port.of('stream_frame')[1], { stream: 'S1', timeout_ms: 1000, cursor: { x: 5, y: 6 }, crop: { x: 0, y: 0, w: 1250, h: 753 } })
   await client.streamStop('S1')
   assert.deepEqual(port.of('stream_stop')[0], { stream: 'S1' })
 })
@@ -264,6 +267,37 @@ test('a window stream is a VlaSurface: frames carry the cursor, a press and rele
   await fg.applyMouse(10, 10, true, false, 0)
   await fg.applyMouse(10, 10, false, false, 0)
   assert.equal(port.of('act').at(-1)!.method, 'foreground')
+})
+
+test('a window stream cut to a capture rect crops its frames and nothing else: the cursor and every act keep whole-frame places', async () => {
+  let seq = 0, latest = 1
+  const port = new MemoryHelper((op, fields) => {
+    if (op === 'stream_start') return { stream: 'S1', window: fields.window, frame: { x: 0, y: 0, width: 640, height: 400 }, width: 1280, height: 800, fps: 15 }
+    if (op === 'stream_frame') {
+      if (fields.after_seq >= latest) throw new ScreenRefusal('timeout', 'no newer window frame', { retryable: true })
+      return { stream: 'S1', seq: latest, ts_ms: ++seq, width: fields.crop?.w ?? 1280, height: fields.crop?.h ?? 800, jpeg_base64: 'AQ==' }
+    }
+    if (op === 'act') return { method_used: fields.method }
+    return {}
+  })
+  const surface = await HelperVlaSurface.open(new HelperClient(port), { window: 11, lease: 'L1', repaintWaitMs: 5 })
+  const rect = { x: 30, y: 0, w: 1250, h: 753 }
+  surface.setCaptureRect(rect)
+  assert.deepEqual([surface.width, surface.height], [1280, 800], 'the surface is still the whole frame')
+  await surface.captureJpeg()
+  assert.deepEqual(port.of('stream_frame')[0], { stream: 'S1', after_seq: 0, timeout_ms: 1000, cursor: { x: 320, y: 200 }, crop: rect })
+
+  // A click at a whole-frame pixel goes to the same window point it always did, and the cursor is drawn there.
+  await surface.applyMouse(1260, 700, true, false, 0)
+  await surface.applyMouse(1260, 700, false, false, 0)
+  assert.deepEqual(port.of('act')[0]!.target, { point: { x: 630, y: 350 } })
+  // The read that waits for a repaint after input is cropped as well, and so is the one that follows its timeout.
+  await surface.captureJpeg()
+  assert.deepEqual(port.of('stream_frame').slice(1).map(f => [f.after_seq, f.cursor, f.crop]), [[1, { x: 630, y: 350 }, rect], [0, { x: 630, y: 350 }, rect]])
+
+  surface.setCaptureRect(undefined)
+  await surface.captureJpeg()
+  assert.equal('crop' in port.of('stream_frame').at(-1)!, false, 'cleared, the whole frame comes back')
 })
 
 test('a pointer moving over a window that never repaints gets its frame at once; after input the read waits briefly for a repaint', async () => {
@@ -363,6 +397,18 @@ test('ax acts go through accessibility and the menu bar is walked one level at a
   await assert.rejects(ax.menu(11, []), refusal('bad_request'))
 })
 
+test('a menu item the tree marks disabled is not pressed: the walk says it needs the app in front', async () => {
+  const nodes = parseAxText('m1 AXMenuBarItem "File"\n  m7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled\n  m8 AXMenuItem "Open" press\n  m9 AXTextField "State" value="disabled" press')
+  assert.deepEqual(nodes.map(n => n.disabled ?? false), [false, true, false, false], 'the flag is a bare word, not a value that says so')
+  const port = new MemoryHelper((op, fields) => op === 'ax_tree' ? { text: fields.query === 'File' ? 'm1 AXMenuBarItem "File"' : '  m7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled', refs: 1, truncated: false, window: 11 } : { method_used: 'ax' })
+  const ax = new AxBackend(new HelperClient(port))
+  await assert.rejects(ax.menu(11, ['File', 'Duplicate'], 'L1'), (e: unknown) => {
+    const r = e as ScreenRefusal
+    return refusal('needs_foreground')(e) && r.retryable === true && r.detail?.reason === 'disabled' && r.detail?.item === 'Duplicate' && /File > Duplicate/.test(r.message)
+  })
+  assert.deepEqual(port.of('act').map(a => a.target.ref), ['m1'], 'the disabled item itself was never pressed')
+})
+
 test('helper-backed health reflects grants, the lock screen and a missing helper', async () => {
   const port = new MemoryHelper()
   const client = new HelperClient(port)
@@ -383,6 +429,19 @@ test('helper-backed health reflects grants, the lock screen and a missing helper
 })
 
 // Events
+
+test('only the foreground backend brings a window forward, as a focus act with no target', async () => {
+  const port = new MemoryHelper((_op, fields) => ({ method_used: fields.method, took_focus: true }))
+  const helper = new HelperClient(port)
+  const result = await new EventBackend(helper, 'foreground').focusWindow(11, 'L1')
+  assert.deepEqual(port.of('act'), [{ act: 'focus', window: 11, lease: 'L1', method: 'foreground' }])
+  assert.deepEqual([result.methodUsed, result.tookFocus], ['foreground', true])
+  await new EventBackend(helper, 'foreground').focusWindow(12)
+  assert.deepEqual(port.of('act')[1], { act: 'focus', window: 12, method: 'foreground' })
+  // A window event never changes which app is active, so the background backend does not pretend to.
+  await assert.rejects(new EventBackend(helper, 'window').focusWindow(11, 'L1'), refusal('needs_foreground'))
+  assert.equal(port.of('act').length, 2)
+})
 
 test('event acts carry the backend\'s method, and Layer 1 sends a background drag when asked', async () => {
   const port = new MemoryHelper((_op, fields) => ({ method_used: fields.method }))
@@ -550,6 +609,39 @@ test('a page is a VlaSurface: the cursor is drawn before each frame and pointer 
   socket.sent = []
   await plain.captureJpeg()
   assert.deepEqual(socket.sent.map(m => m.method), ['Page.captureScreenshot'])
+  assert.equal('clip' in socket.sent[0]!.params, false, 'the whole viewport unless a rect is set')
+})
+
+test('a page cut to a capture rect clips its screenshots, and the cursor and the mouse keep whole-page places', async () => {
+  const socket = new FakeSocket()
+  socket.respond = m => m.method === 'Page.captureScreenshot' ? { data: 'AQID' } : {}
+  const cdp = page(socket)
+  // An 850x500 page at scale 1, of which the pointer model wants 800x500 from 25 pixels in.
+  const surface = new CdpVlaSurface(cdp, { width: 850, height: 500 })
+  surface.setCaptureRect({ x: 25, y: 0, w: 800, h: 500 })
+  assert.deepEqual([surface.width, surface.height], [850, 500])
+  await surface.applyMouse(825, 250, false, false, 0)
+  socket.sent = []
+  await surface.captureJpeg()
+  const shot = socket.sent.find(m => m.method === 'Page.captureScreenshot')!
+  assert.deepEqual(shot.params.clip, { x: 25, y: 0, width: 800, height: 500, scale: 1 })
+  // Drawn at 825,250 in the page, the cursor is at 800,250 in the clipped image: the page does the subtraction.
+  assert.match(socket.sent[0]!.params.expression, /\(825, 250\)$/)
+  socket.sent = []
+  await surface.applyMouse(825, 250, true, false, 0)
+  await surface.applyMouse(825, 250, false, false, 0)
+  assert.deepEqual(socket.mouse(), ['mouseMoved@825,250:0', 'mousePressed@825,250:1', 'mouseMoved@825,250:1', 'mouseReleased@825,250:0'])
+
+  // At two device pixels per CSS pixel the rect is in frame pixels and the clip in CSS pixels.
+  const retina = new CdpVlaSurface(cdp, { width: 1000, height: 500, scale: 2 }, { drawCursor: false })
+  retina.setCaptureRect({ x: 100, y: 50, w: 1800, h: 900 })
+  socket.sent = []
+  await retina.captureJpeg()
+  assert.deepEqual(socket.sent[0]!.params.clip, { x: 50, y: 25, width: 900, height: 450, scale: 1 })
+  retina.setCaptureRect(undefined)
+  socket.sent = []
+  await retina.captureJpeg()
+  assert.equal('clip' in socket.sent[0]!.params, false)
 })
 
 test('page targets are discovered from a browser\'s DevTools endpoint', async () => {

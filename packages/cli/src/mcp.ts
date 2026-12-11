@@ -3,8 +3,8 @@
  * clara-screen as a stdio MCP server: JSON-RPC 2.0, one message per line, no SDK. The same tool table backs the
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
- * Porcelain: desktop_intent. Plumbing: desktop_windows, desktop_look, desktop_ax, desktop_act, desktop_vla,
- * desktop_cdp, desktop_lease, desktop_health, desktop_policy.
+ * Porcelain: desktop_intent, desktop_open, desktop_batch. Plumbing: desktop_windows, desktop_look, desktop_ax,
+ * desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -15,7 +15,7 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, ScreenRefusal,
   SocketHelperPort, VlaBackend, parsePolicyConfig,
 } from '../../core/src/index.ts'
-import type { ActionClass, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget } from '../../core/src/index.ts'
+import type { ActionClass, AppLauncher, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.0'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -39,6 +39,8 @@ export interface RuntimeOptions {
   auditPath?: string
   /** For tests: a helper port to use instead of the socket. */
   helper?: HelperPort
+  /** For tests: how desktop_open finds and starts an app, instead of Launch Services. */
+  launcher?: AppLauncher
 }
 
 export interface Runtime { session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string }
@@ -75,7 +77,7 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   const auditPath = options.auditPath ?? env('CLARA_SCREEN_AUDIT')
   const audit: AuditSink | undefined = auditPath ? { record: entry => appendFileSync(auditPath, JSON.stringify(entry) + '\n') } : undefined
   const id = options.caller ?? env('CLARA_SCREEN_CALLER') ?? `cli-${userInfo().username}`
-  const session = new DesktopSession({ registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}) })
+  const session = new DesktopSession({ registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}) })
   return { session, registry, caller: { id, name: id }, warnings, ...(policyPath ? { policyPath } : {}) }
 }
 
@@ -139,6 +141,22 @@ export const TOOLS: readonly ToolDef[] = [
     inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, instruction: { type: 'string' }, instructions: { type: 'array', items: { type: 'string' } }, endRule: { type: 'string', enum: ['release', 'status'] }, timeoutMs: { type: 'integer' }, foreground: { type: 'boolean' }, warmup: { type: 'boolean' } } },
   },
   {
+    name: 'desktop_open',
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. An app that policy hides or makes look-only is refused before it starts.',
+    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 5000).' } } },
+  },
+  {
+    name: 'desktop_batch',
+    description: 'Run several tool calls in order on one connection and one window lease: no start-up cost per step, and the agent cursor stays put between them. For typing into cells, filling a form, or any run of steps planned ahead. Stops at the first step that fails unless continueOnError is set. Returns ok, completed, failedAt and a result or error per step.',
+    inputSchema: {
+      type: 'object', required: ['steps'],
+      properties: {
+        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name, such as desktop_act.' }, args: { type: 'object' } } } },
+        continueOnError: { type: 'boolean' },
+      },
+    },
+  },
+  {
     name: 'desktop_cdp',
     description: 'Send any Chrome DevTools Protocol method to the page attached to a window.',
     inputSchema: { type: 'object', required: ['window', 'method'], properties: { window: WINDOW, method: { type: 'string' }, params: { type: 'object' } } },
@@ -166,7 +184,59 @@ type Args = Record<string, unknown>
 export function toolFailed(name: string, result: unknown): boolean {
   if (name === 'desktop_intent') return (result as { ok?: boolean }).ok === false
   if (name === 'desktop_vla') return ((result as { results?: { ok?: boolean }[] }).results ?? []).some(r => r.ok === false)
+  if (name === 'desktop_batch') return (result as { ok?: boolean }).ok === false
   return false
+}
+
+export const MAX_BATCH_STEPS = 200
+export interface BatchStepResult { tool: string; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> } }
+export interface BatchResult {
+  ok: boolean
+  /** Steps that ran and succeeded. */
+  completed: number
+  total: number
+  /** Index of the first step that failed. */
+  failedAt?: number
+  /** True when steps after the failure were not run. */
+  stopped?: boolean
+  results: BatchStepResult[]
+}
+
+/**
+ * Tool calls in order on one runtime. The session keeps the caller's window lease from one step to the next, so the
+ * helper sees one continuous holder. A step fails by throwing a refusal or by a result its own tool counts as failed.
+ */
+async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
+  const steps = args.steps
+  if (!Array.isArray(steps) || !steps.length) throw bad('steps is a list of {tool, args}, at least one')
+  if (steps.length > MAX_BATCH_STEPS) throw bad(`a batch takes at most ${MAX_BATCH_STEPS} steps`)
+  // The whole list is checked before the first step runs: a typo in step 9 must not leave steps 1 to 8 done.
+  const calls = steps.map((step, i) => {
+    const s = step as { tool?: unknown; args?: unknown } | null
+    if (!s || typeof s !== 'object' || typeof s.tool !== 'string') throw bad(`steps[${i}] needs a tool name`)
+    if (s.tool === 'desktop_batch') throw bad(`steps[${i}]: a batch cannot hold a batch`)
+    if (!TOOLS.some(t => t.name === s.tool)) throw bad(`steps[${i}]: unknown tool ${s.tool}`)
+    if (s.args !== undefined && (s.args === null || typeof s.args !== 'object' || Array.isArray(s.args))) throw bad(`steps[${i}]: args is an object`)
+    return { tool: s.tool, args: (s.args ?? {}) as Args }
+  })
+  const results: BatchStepResult[] = []
+  let failedAt: number | undefined
+  for (const [i, call] of calls.entries()) {
+    const t0 = Date.now()
+    let entry: BatchStepResult
+    try {
+      const result = await callTool(runtime, call.tool, call.args)
+      entry = { tool: call.tool, ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
+    } catch (error) {
+      entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
+    }
+    results.push(entry)
+    if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
+  }
+  return {
+    ok: failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
+    ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
+  }
 }
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message)
 const windowOf = (args: Args): number => {
@@ -196,6 +266,11 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       return session.act(caller, request)
     }
     case 'desktop_vla': return { results: await session.vla(caller, { window: windowOf(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) }) }
+    case 'desktop_open': {
+      if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')
+      return session.open(caller, { app: args.app, ...(args.activate === true ? { activate: true } : {}), ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
+    }
+    case 'desktop_batch': return runBatch(runtime, args)
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       return { result: await session.cdp(caller, { window: windowOf(args), method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }) }
@@ -257,7 +332,7 @@ export class McpServer {
           protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'clara-screen', version: VERSION },
-          instructions: 'See and drive desktop windows. Start with desktop_windows, then desktop_ax or desktop_look. Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. A result with a blocker needs a person: stop and say so.',
+          instructions: 'See and drive desktop windows. Start with desktop_windows (desktop_open starts an app that is not running), then desktop_ax or desktop_look. Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. Send a run of steps you have already planned as one desktop_batch. A result with a blocker needs a person: stop and say so.',
         })
       }
       case 'notifications/initialized': this.initialized = true; return undefined

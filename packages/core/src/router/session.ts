@@ -6,6 +6,7 @@
  *
  * Porcelain is `intent()`. Plumbing is `windows`, `look`, `ax`, `act`, `vla`, `cdp` and `health`.
  */
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -46,6 +47,8 @@ export interface SessionOptions {
   sensitiveBundles?: readonly string[]
   /** Where page screenshots go. Helper shots go where the helper puts them. */
   shotDir?: string
+  /** How `open` finds and starts apps. Default: Launch Services on this Mac (`osascript` for the id, `/usr/bin/open`). */
+  launcher?: AppLauncher
   now?(): number
 }
 
@@ -64,6 +67,21 @@ export interface LookOptions { window: number; out?: string; edge?: number; qual
 export interface LookResult { shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string }
 export interface AxResult { window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string }
 export interface VlaRequest { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
+export interface OpenRequest {
+  /** The app's name as Launch Services knows it (`Numbers`), or a path to its bundle. */
+  app: string
+  /** Bring it forward. Default: it opens behind whatever is in front. */
+  activate?: boolean
+  /** How long to wait for a window of it to be listed. */
+  timeoutMs?: number
+}
+export interface OpenResult { app: string; bundle: string; activated: boolean; windows: WindowInfo[]; waitedMs: number; timedOut?: boolean }
+export interface AppLauncher {
+  /** The bundle id of an app, by name or by the path of its bundle, without starting it. Undefined: no such app. */
+  bundleOf(app: string): Promise<string | undefined>
+  /** Starts it, or brings it forward when it runs already and `activate` is set. */
+  launch(app: string, options: { activate: boolean }): Promise<void>
+}
 export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
 
 export const SENSITIVE_BUNDLES: readonly string[] = ['com.apple.systempreferences', 'com.apple.SecurityAgent', 'com.apple.LocalAuthentication.UIAgent']
@@ -74,6 +92,22 @@ const WINDOW_CACHE_MS = 1_500
 const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
 
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
+
+const run = (file: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => new Promise(resolve => {
+  // No shell: an app name is one argument, whatever is in it.
+  execFile(file, args, { timeout: 15_000 }, (error, stdout, stderr) => resolve({ ok: !error, stdout: String(stdout), stderr: String(stderr).trim() || (error?.message ?? '') }))
+})
+/** Launch Services on this Mac. Asking for an app's id does not start it. */
+export const macLauncher: AppLauncher = {
+  async bundleOf(app) {
+    const r = await run('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'return id of application (item 1 of argv)', '-e', 'end run', app])
+    return r.ok && r.stdout.trim() ? r.stdout.trim() : undefined
+  },
+  async launch(app, options) {
+    const r = await run('/usr/bin/open', [...(options.activate ? [] : ['-g']), '-a', app])
+    if (!r.ok) throw new ScreenRefusal('unavailable', `could not open ${app}: ${r.stderr}`, { detail: { reason: 'launch_failed' } })
+  },
+}
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
 
 export class DesktopSession {
@@ -196,6 +230,39 @@ export class DesktopSession {
     return (await this.listWindows()).filter(w => this.policy.access(w.bundle) !== 'hidden')
   }
 
+  /**
+   * Starts an app and waits for a window of it to be listed. In the background unless `activate` is set, which is
+   * a foreground act. The app's bundle id is found first, without starting it, so policy decides as it does for any
+   * act on that app: a hidden or look-only app is refused before it runs.
+   */
+  async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
+    const app = typeof request.app === 'string' ? request.app.trim() : ''
+    if (!app || app.startsWith('-')) throw new ScreenRefusal('bad_request', 'open needs an app name such as "Numbers"')
+    if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be opened on the ${this.registry.surface} surface from here`)
+    const launcher = this.options.launcher ?? macLauncher
+    const activate = request.activate === true
+    await this.authorize(caller, 'observe.metadata')
+    const bundle = await launcher.bundleOf(app)
+    if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
+    const actionClass = this.actClass({ window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, activate)
+    await this.authorize(caller, actionClass, { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
+    const started = this.now()
+    const key = bundle.toLowerCase()
+    const matching = async (): Promise<WindowInfo[]> => (await this.listWindows()).filter(w => !w.minimized && w.bundle?.toLowerCase() === key)
+    try { await launcher.launch(app, { activate }) } catch (error) {
+      this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
+      throw error
+    }
+    const deadline = Date.now() + Math.max(0, request.timeoutMs ?? 5_000)
+    let windows = await matching()
+    while (!windows.length && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, Math.min(200, Math.max(1, deadline - Date.now()))))
+      windows = await matching()
+    }
+    this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window) } })
+    return { app, bundle, activated: activate, windows, waitedMs: this.now() - started, ...(windows.length ? {} : { timedOut: true }) }
+  }
+
   // Leases
 
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
@@ -227,9 +294,9 @@ export class DesktopSession {
   }
 
   /** The foreground lease for one attempt. The returned function gives it back unless the caller already held it. */
-  private async enterForeground(caller: Caller): Promise<() => void> {
+  private async enterForeground(caller: Caller, entered?: (lease: Lease) => void): Promise<() => void> {
     const held = this.leases.holds('foreground', caller.id)
-    await this.lease(caller, 'foreground')
+    entered?.(await this.lease(caller, 'foreground'))
     return () => { if (!held && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id) }
   }
 
@@ -389,7 +456,7 @@ export class DesktopSession {
     try {
       // Opened inside the try: a stream the helper refuses must still give the foreground back.
       surface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), { window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event' })
-      const results = await vla.runSequence(surface, instructions, { ...(request.endRule ? { endRule: request.endRule } : {}), ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}), ...(request.warmup ? { warmup: true } : {}) })
+      const results = await vla.runSequence(surface, instructions, { ...(request.endRule ? { endRule: request.endRule } : {}), ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}), ...(typeof request.warmup === 'boolean' ? { warmup: request.warmup } : {}) })
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
@@ -436,7 +503,10 @@ export class DesktopSession {
         else if (step !== 'cdp') await this.authorize(caller, 'observe.ax', info)
         await this.authorize(caller, this.actClass(info, foreground), info, describe)
         await this.announce(lease)
-        return foreground ? await this.enterForeground(caller) : undefined
+        if (!foreground) return undefined
+        // A foreground route may also put the app that was in front back, which only the foreground lease covers.
+        const leave = await this.enterForeground(caller, held => { ctx.foregroundLease = held.id })
+        return () => { ctx.foregroundLease = undefined; leave() }
       },
     }
     const result = await this.router.run(routed, ctx)

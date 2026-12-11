@@ -90,6 +90,8 @@ export interface IntentResult {
 export interface RouteContext {
   /** The helper lease that covers the window. */
   lease?: string
+  /** The helper lease on the real pointer, while a foreground route is being attempted. The gate sets and clears it. */
+  foregroundLease?: string
   /** Runs before a route is attempted. Throw a ScreenRefusal to forbid it; return a function to run afterwards. */
   gate?(step: RouteStep, intent: Intent): Promise<void | (() => void | Promise<void>)>
 }

@@ -7,9 +7,15 @@
  * refuses as `vla_unavailable`; nothing else in the engine waits on it. A failed endpoint is left alone for
  * `cooldownMs` (circuit breaker). A server holds one client at a time, so instructions queue here and are spread
  * over however many endpoints are configured.
+ *
+ * The server answers a view with the rect it wants to see (`view_set.capture`), which can be smaller than the
+ * surface. Every frame it gets must be exactly that size, and it takes a session only for a size it has been warmed
+ * for. So the surface is told to cut its frames to the rect, and this file alone converts pointer positions between
+ * the rect (what the model sees and answers in) and the whole surface (what a VlaSurface speaks).
  */
 import { decode, encode } from '@msgpack/msgpack'
 import { ScreenRefusal } from '../types.ts'
+import { clamp } from './types.ts'
 import type { BackendHealth, CapabilityBackend, MouseButton, SurfaceTarget, VlaSurface } from './types.ts'
 
 export const VLA_PROTOCOL_VERSION = 106
@@ -239,7 +245,11 @@ export interface VlaRunOptions {
   /** `release`: done when a button comes up (a click or a drag). `status`: done when the model says so. */
   endRule?: VlaEndRule
   timeoutMs?: number
-  /** Send one frame first so the model is warm; costs a round trip. */
+  /**
+   * Send one frame first so the model is warm for this frame size. Left out, it is sent only when this endpoint has
+   * not yet been warmed for the size (the server takes no session for a size it has not seen). `true` always sends
+   * it, `false` never does.
+   */
   warmup?: boolean
 }
 
@@ -283,11 +293,23 @@ interface Endpoint {
   controlHz?: number
   latencyMs?: number
   probing?: Promise<boolean>
+  /** Frame sizes (`<w>x<h>`) this endpoint has been warmed for since it last failed. */
+  warmed: Set<string>
 }
 interface Waiter { resolve(endpoint: Endpoint): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 
 const unavailable = (message: string, detail: Record<string, unknown> = {}, retryable = true): ScreenRefusal => new ScreenRefusal('vla_unavailable', message, { retryable, detail })
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error)
+
+/** The surface (a window stream, a page) failed, not the pointer model. Carries what it threw. */
+class SurfaceFailure extends Error {
+  readonly thrown: unknown
+  constructor(thrown: unknown) { super(errorText(thrown)); this.name = 'SurfaceFailure'; this.thrown = thrown }
+}
+/** A surface call, with whatever it throws marked as the surface's own, so it is never counted against an endpoint. */
+async function onSurface<T>(call: () => Promise<T>): Promise<T> {
+  try { return await call() } catch (thrown) { throw new SurfaceFailure(thrown) }
+}
 
 export class VlaBackend implements CapabilityBackend {
   readonly id = 'vla' as const
@@ -300,7 +322,7 @@ export class VlaBackend implements CapabilityBackend {
   constructor(options: VlaBackendOptions = {}) {
     this.options = options
     this.surface = options.surface ?? 'local-macos'
-    this.endpoints = [...new Set(options.endpoints ?? [])].filter(Boolean).map(url => ({ url, openUntil: 0, failures: 0, active: false }))
+    this.endpoints = [...new Set(options.endpoints ?? [])].filter(Boolean).map(url => ({ url, openUntil: 0, failures: 0, active: false, warmed: new Set<string>() }))
   }
 
   get configured(): boolean { return this.endpoints.length > 0 }
@@ -326,7 +348,7 @@ export class VlaBackend implements CapabilityBackend {
   }
 
   /** Forget every failure and probe result, so the next call probes again. */
-  reset(): void { for (const e of this.endpoints) { e.openUntil = 0; e.failures = 0; e.lastOkAt = undefined; e.lastError = undefined } }
+  reset(): void { for (const e of this.endpoints) { e.openUntil = 0; e.failures = 0; e.lastOkAt = undefined; e.lastError = undefined; e.warmed.clear() } }
 
   /**
    * Whether a pointer model can be reached. Never slow: unconfigured and open circuits answer without I/O, a recent
@@ -392,6 +414,8 @@ export class VlaBackend implements CapabilityBackend {
     e.failures += 1
     e.lastError = busy ? 'the server already has a client' : errorText(error)
     e.lastOkAt = undefined
+    // A server that failed may have restarted cold. One that is merely occupied has not.
+    if (!busy) e.warmed.clear()
     e.openUntil = this.now() + (busy ? this.options.busyCooldownMs ?? 2_000 : this.cooldownMs)
     // Nobody left to serve the queue: say so now instead of at each waiter's timeout.
     if (this.endpoints.every(x => this.isOpen(x)) && !this.endpoints.some(x => x !== e && x.active)) {
@@ -440,6 +464,30 @@ export class VlaBackend implements CapabilityBackend {
    */
   async runSequence(surface: VlaSurface, instructions: readonly string[], options: VlaRunOptions = {}): Promise<VlaRunResult[]> {
     if (!instructions.length || instructions.some(i => !i.trim())) throw new ScreenRefusal('bad_request', 'a pointer model instruction cannot be blank')
+    return this.connected(surface, options, async link => {
+      const results: VlaRunResult[] = []
+      for (const instruction of instructions) {
+        const result = await this.play(link.endpoint, link.transport, link.config, surface, link.capture, instruction, options, link.queuedMs)
+        results.push(result)
+        if (!result.ok) break
+      }
+      return results
+    })
+  }
+
+  /**
+   * Warms an endpoint for this surface's frame size ahead of time, so the first instruction does not pay for it.
+   * `warmed` is false when the endpoint already was. Queues like an instruction does.
+   */
+  async warm(surface: VlaSurface): Promise<{ endpoint: string; capture: VlaRect; warmed: boolean }> {
+    return this.connected(surface, {}, async link => ({ endpoint: link.endpoint.url, capture: link.capture, warmed: link.warmed }))
+  }
+
+  /**
+   * One connection to an endpoint, taken through the handshake: config, the view, the captured rect set on the
+   * surface, and a warmup when this frame size needs one. `body` then has the endpoint to itself.
+   */
+  private async connected<T>(surface: VlaSurface, options: VlaRunOptions, body: (link: { endpoint: Endpoint; transport: VlaTransport; config: VlaServerConfig; capture: VlaRect; queuedMs: number; warmed: boolean }) => Promise<T>): Promise<T> {
     const queuedAt = this.now()
     let busyTries = 0
     for (;;) {
@@ -447,6 +495,7 @@ export class VlaBackend implements CapabilityBackend {
       const queuedMs = this.now() - queuedAt
       let transport: VlaTransport | undefined
       let started = false
+      let cut = false
       try {
         transport = await this.connector()(e.url, this.options.connectTimeoutMs ?? 3_000)
         const config = await this.hello(e, transport, this.options.recvTimeoutMs ?? 20_000)
@@ -455,19 +504,30 @@ export class VlaBackend implements CapabilityBackend {
         const view = await this.next(transport, this.options.recvTimeoutMs ?? 20_000)
         if (view.type === 'view_refused') throw new ScreenRefusal('vla_unavailable', `the pointer model refused a ${rect.w}x${rect.h} view: ${view.reason}`, { detail: { endpoint: e.url, reason: 'view_refused' } })
         if (view.type !== 'view_set') throw new Error(`expected view_set, got ${view.type}`)
-        if (options.warmup) {
-          transport.send(encodeVla({ type: 'warmup', frame: await surface.captureJpeg() }))
+        const capture = view.capture
+        const whole = capture.x === 0 && capture.y === 0 && capture.w === rect.w && capture.h === rect.h
+        if (!whole && !surface.setCaptureRect) {
+          throw new ScreenRefusal('vla_unavailable', `the pointer model wants a ${capture.w}x${capture.h} frame of a ${rect.w}x${rect.h} surface that cannot cut its frames`, { detail: { endpoint: e.url, reason: 'capture_unsupported', capture } })
+        }
+        surface.setCaptureRect?.(whole ? undefined : capture)
+        cut = !whole
+        // After the rect is set, so the warmup frame is the size every later frame will be.
+        const size = `${capture.w}x${capture.h}`
+        const warm = options.warmup === true || (options.warmup !== false && !e.warmed.has(size))
+        if (warm) {
+          const frame = await onSurface(() => surface.captureJpeg())
+          transport.send(encodeVla({ type: 'warmup', frame }))
           for (let m = await this.next(transport, 60_000); m.type !== 'warmup_done'; m = await this.next(transport, 60_000)) { /* drain */ }
+          e.warmed.add(size)
         }
         started = true
-        const results: VlaRunResult[] = []
-        for (const instruction of instructions) {
-          const result = await this.play(e, transport, config, surface, instruction, options, queuedMs)
-          results.push(result)
-          if (!result.ok) break
-        }
-        return results
+        return await body({ endpoint: e, transport, config, capture, queuedMs, warmed: warm })
       } catch (error) {
+        // The window or page failed, not the server: the endpoint stays in service for the next caller.
+        if (error instanceof SurfaceFailure) {
+          if (error.thrown instanceof ScreenRefusal) throw error.thrown
+          throw new ScreenRefusal('unavailable', `the surface the pointer model was driving failed: ${error.message}`, { retryable: true, detail: { reason: 'surface_failed', endpoint: e.url } })
+        }
         if (error instanceof ScreenRefusal) throw error
         // Occupied is a passing state (a client that is just leaving), so it gets a moment before it counts.
         if (!started && error instanceof VlaClosed && error.code === VLA_CLOSE_REFUSED && busyTries++ < (this.options.busyRetries ?? 2)) {
@@ -481,6 +541,7 @@ export class VlaBackend implements CapabilityBackend {
         if (!started && this.endpoints.some(x => x !== e && !this.isOpen(x))) continue
         throw unavailable(`the pointer model at ${e.url} failed: ${errorText(error)}`, { endpoint: e.url, reason: started ? 'failed_mid_run' : 'unreachable' })
       } finally {
+        if (cut) { try { surface.setCaptureRect?.(undefined) } catch { /* the surface is gone */ } }
         try { await transport?.close() } catch { /* already closed */ }
         this.release(e)
       }
@@ -495,7 +556,7 @@ export class VlaBackend implements CapabilityBackend {
     }
   }
 
-  private async play(e: Endpoint, transport: VlaTransport, config: VlaServerConfig, surface: VlaSurface, instruction: string, options: VlaRunOptions, queuedMs: number): Promise<VlaRunResult> {
+  private async play(e: Endpoint, transport: VlaTransport, config: VlaServerConfig, surface: VlaSurface, capture: VlaRect, instruction: string, options: VlaRunOptions, queuedMs: number): Promise<VlaRunResult> {
     const endRule = options.endRule ?? 'release'
     const timeoutMs = options.timeoutMs ?? 8_000
     const recvMs = this.options.recvTimeoutMs ?? 20_000
@@ -522,14 +583,17 @@ export class VlaBackend implements CapabilityBackend {
           const ticks = Math.trunc(scrollAcc)
           scrollAcc -= ticks
           if (Math.abs(scroll) > Math.abs(unreportedScroll)) unreportedScroll = scroll
-          const released: ReadonlySet<MouseButton> = await surface.applyMouse(row[0] * surface.width, row[1] * surface.height, row[2] > buttonAt, row[3] > buttonAt, ticks)
+          // Rows are fractions of the frame the model saw; the surface takes whole-surface pixels.
+          const x = capture.x + row[0] * capture.w, y = capture.y + row[1] * capture.h
+          const released: ReadonlySet<MouseButton> = await onSurface(() => surface.applyMouse(x, y, row[2] > buttonAt, row[3] > buttonAt, ticks))
           if (endRule === 'release' && released.size) { outcome = `released:${[...released].sort()[0]}`; break }
         }
-        const jpeg = await surface.captureJpeg()
+        const jpeg = await onSurface(() => surface.captureJpeg())
         const mouse = surface.mouse
         transport.send(encodeVla({
           type: 'obs', session_id: sid, frame: jpeg,
-          state: [mouse.x / surface.width, mouse.y / surface.height, mouse.left ? 1 : 0, mouse.right ? 1 : 0, unreportedScroll],
+          // The pointer as the model sees it: a fraction of the captured rect, held at its edge when it is outside.
+          state: [clamp((mouse.x - capture.x) / capture.w, 0, 1), clamp((mouse.y - capture.y) / capture.h, 0, 1), mouse.left ? 1 : 0, mouse.right ? 1 : 0, unreportedScroll],
           frame_id: frames, t: frames / config.control_hz, request: frames % requestStride === 0,
         }))
         unreportedScroll = 0

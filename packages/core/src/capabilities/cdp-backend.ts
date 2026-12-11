@@ -6,7 +6,7 @@
 import { ScreenRefusal } from '../types.ts'
 import type { Frame, Point } from '../types.ts'
 import { blockerFromPageText, clamp } from './types.ts'
-import type { BackendHealth, BlockerInfo, CapabilityBackend, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
+import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
 
 /** The slice of WebSocket this file uses, so a test can hand in its own. */
 export interface WebSocketLike {
@@ -206,9 +206,13 @@ export class CdpBackend implements CapabilityBackend {
     return r.result?.value as T
   }
 
-  async screenshot(options: { format?: 'jpeg' | 'png'; quality?: number } = {}): Promise<Uint8Array> {
+  /** `clip` is a rect of the viewport in CSS pixels; the image is that rect at the page's own device scale. */
+  async screenshot(options: { format?: 'jpeg' | 'png'; quality?: number; clip?: Frame } = {}): Promise<Uint8Array> {
     const format = options.format ?? 'jpeg'
-    const r = await this.send('Page.captureScreenshot', { format, ...(format === 'jpeg' ? { quality: options.quality ?? 85 } : {}) })
+    const r = await this.send('Page.captureScreenshot', {
+      format, ...(format === 'jpeg' ? { quality: options.quality ?? 85 } : {}),
+      ...(options.clip ? { clip: { x: options.clip.x, y: options.clip.y, width: options.clip.width, height: options.clip.height, scale: 1 } } : {}),
+    })
     return Buffer.from(String(r.data ?? ''), 'base64')
   }
 
@@ -300,6 +304,7 @@ export class CdpVlaSurface implements VlaSurface {
   private scale: number
   private drawCursor: boolean
   private quality: number
+  private captureRect?: CaptureRect
 
   constructor(cdp: CdpBackend, view: { width: number; height: number; scale?: number }, options: { drawCursor?: boolean; quality?: number } = {}) {
     this.cdp = cdp
@@ -316,10 +321,14 @@ export class CdpVlaSurface implements VlaSurface {
 
   get mouse(): Readonly<MouseState> { return this.state }
 
+  setCaptureRect(rect: CaptureRect | undefined): void { this.captureRect = rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : undefined }
+
   async captureJpeg(): Promise<Uint8Array> {
-    // The model was trained on frames that show the pointer, and a headless page draws none.
+    // The model was trained on frames that show the pointer, and a headless page draws none. It is drawn at its place
+    // in the whole page, so a clipped screenshot shows it at that place less the clip's origin.
     if (this.drawCursor) await this.cdp.evaluate(`${CURSOR}(${this.state.x / this.scale}, ${this.state.y / this.scale})`)
-    return this.cdp.screenshot({ format: 'jpeg', quality: this.quality })
+    const c = this.captureRect, k = this.scale
+    return this.cdp.screenshot({ format: 'jpeg', quality: this.quality, ...(c ? { clip: { x: c.x / k, y: c.y / k, width: c.w / k, height: c.h / k } } : {}) })
   }
 
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {

@@ -30,6 +30,8 @@ export interface RouterOptions {
   vlaTimeoutMs?: number
   /** Pause after a scroll step before looking again. */
   scrollSettleMs?: number
+  /** Pause after a window is brought forward, before its menu bar is read again. */
+  focusSettleMs?: number
 }
 
 type Outcome = { ok: true; detail?: Record<string, unknown> } | { ok: false; code: RouteErrorCode; message: string; terminal?: boolean; retryable?: boolean; detail?: Record<string, unknown> }
@@ -250,6 +252,17 @@ export class IntentRouter {
     }
   }
 
+  /** The window in front right now, when it belongs to another app than `window` does: what to put back afterwards. */
+  private async frontWindow(window: number): Promise<number | undefined> {
+    try {
+      const all = await this.registry.helper!.windows()
+      const target = all.find(w => w.window === window), front = all.find(w => w.front)
+      if (!front || front.window === window) return undefined
+      const sameApp = target !== undefined && (target.pid !== undefined ? target.pid === front.pid : Boolean(target.bundle) && target.bundle === front.bundle)
+      return sameApp ? undefined : front.window
+    } catch { return undefined }
+  }
+
   private noHelper(window: number, backend: unknown, name: string): { reason: string } | undefined {
     if (!backend) return { reason: `no ${name} backend is registered` }
     if (!this.helperWindow(window)) return { reason: `window ${window} is a page, not a helper window` }
@@ -391,7 +404,7 @@ export class IntentRouter {
     }
   }
 
-  // menu: ax menu bar -> pointer model, one instruction per level -> foreground clicks
+  // menu: ax menu bar -> pointer model, one instruction per level -> the app brought forward and the ax walk again
 
   private menuRoutes(intent: MenuIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
     const { window, path } = intent, r = this.registry
@@ -414,16 +427,29 @@ export class IntentRouter {
       },
       foreground: {
         step: 'foreground',
-        skip: () => this.noHelper(window, r.foreground, 'foreground') ?? (r.ax ? undefined : { reason: 'finding menu items needs the ax backend' }),
+        skip: () => this.noHelper(window, r.foreground, 'foreground') ?? (r.ax ? undefined : { reason: 'walking the menu bar needs the ax backend' }),
+        // The menu bar is not part of the window, so there is no window point to click. What the foreground adds is
+        // an active app: macOS disables some menu items while their app is in the background, and enables them once
+        // it is in front. So the window comes forward, the accessibility walk runs again, and focus goes back.
         run: async () => {
-          let last: ActResult | undefined
-          for (const [index, name] of path.entries()) {
-            const item = await r.ax!.find(window, { name }, { menubar: true, fresh: index > 0 })
-            if (!item) return notFound(`menu item "${name}"`)
-            last = await r.foreground!.click(window, { ref: item.ref }, ctx.lease ? { lease: ctx.lease } : {})
-            if (last.blockedBy) break
+          const before = await this.frontWindow(window)
+          const focus = await r.foreground!.focusWindow(window, ctx.lease)
+          if (focus.blockedBy) return this.acted(focus)
+          let outcome: Outcome
+          let focusRestored: boolean | undefined
+          try {
+            await this.sleep(this.options.focusSettleMs ?? 150)
+            try { outcome = this.acted(await r.ax!.menu(window, path, ctx.lease), { path, focused: true }) }
+            catch (thrown) {
+              const missing = thrown instanceof ScreenRefusal && thrown.code === 'stale_ref' ? thrown.detail?.missing : undefined
+              if (typeof missing !== 'string') throw thrown
+              outcome = notFound(`menu item "${missing}"`)
+            }
+          } finally {
+            // Whatever the walk came to, the app that was in front gets its place back.
+            if (before !== undefined) focusRestored = await r.foreground!.focusWindow(before, ctx.foregroundLease ?? ctx.lease).then(() => true, () => false)
           }
-          return this.acted(last!, { path })
+          return outcome.ok && focusRestored !== undefined ? { ...outcome, detail: { ...outcome.detail, focusRestored } } : outcome
         },
       },
     }
