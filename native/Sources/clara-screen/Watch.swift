@@ -39,6 +39,9 @@ final class Session {
 
 final class InputTap {
   private var port: CFMachPort?
+  /// Whether the tap is installed, readable from any thread without touching the main one: hello must never wait on it.
+  private let runningLock = NSLock()
+  private var _running = false
   private let queue = DispatchQueue(label: "clara-screen.tap")
   private var lastMove = Date.distantPast
   var foregroundHeld: () -> Bool = { false }
@@ -56,7 +59,7 @@ final class InputTap {
   /// the window under it.
   var onOwnControls: (_ at: CGPoint) -> Bool = { _ in false }
   private var lastActivity = Date.distantPast
-  var running: Bool { port != nil }
+  var running: Bool { runningLock.withLock { _running } }
 
   func start() -> Bool {
     var mask: CGEventMask = 0
@@ -73,6 +76,7 @@ final class InputTap {
     guard let port else { return false }
     CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
     CGEvent.tapEnable(tap: port, enable: true)
+    runningLock.withLock { _running = true }
     return true
   }
 

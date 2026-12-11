@@ -163,47 +163,66 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     }
   }
 
-  /// The frame as a JPEG with its encoded size. The cursor is drawn on the whole frame first; `crop` (top-left pixels)
-  /// then cuts it to exactly crop.width x crop.height, black where the crop runs past the frame.
-  func jpeg(_ frame: Frame, cursor: CGPoint?, crop: CGRect? = nil) throws -> (base64: String, width: Int, height: Int) {
-    var image = frame.image
-    if let cursor {
-      let pixels = CGSize(width: image.width, height: image.height)
-      let point = CursorOverlayPoint.local(cursor, window: window.frame.size, pixels: pixels)
-      guard let ctx = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
-                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-        throw ScreenError(.failed, "cannot draw cursor")
-      }
-      ctx.draw(image, in: CGRect(origin: .zero, size: pixels))
-      ctx.translateBy(x: point.x + 0.5, y: pixels.height - point.y - 0.5)
-      ctx.scaleBy(x: 1, y: -1)
-      ctx.move(to: .zero)
-      for vertex in [CGPoint(x: 0, y: 17), CGPoint(x: 4, y: 13), CGPoint(x: 7, y: 20),
-                     CGPoint(x: 10, y: 19), CGPoint(x: 7, y: 12), CGPoint(x: 13, y: 12)] {
-        ctx.addLine(to: vertex)
-      }
-      ctx.closePath()
-      ctx.setLineWidth(1.5)
-      ctx.setLineJoin(.round)
-      ctx.setStrokeColor(gray: 1, alpha: 1)
-      ctx.setFillColor(gray: 0, alpha: 1)
-      ctx.drawPath(using: .fillStroke)
-      guard let marked = ctx.makeImage() else { throw ScreenError(.failed, "cannot composite cursor") }
-      image = marked
+  /// A drawing surface kept between frames and keyed by its pixel size, so a steady stream reallocates no frame-sized
+  /// buffer. One caller at a time uses it (`scratchLock`), through encoding, since the image it makes shares its pixels.
+  private let scratchLock = NSLock()
+  private var scratch: (w: Int, h: Int, ctx: CGContext)?
+
+  private func surface(_ w: Int, _ h: Int) -> CGContext? {
+    if let s = scratch, s.w == w, s.h == h { return s.ctx }
+    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+    scratch = (w, h, ctx)
+    return ctx
+  }
+
+  private static func drawCursor(_ ctx: CGContext, tipX: CGFloat, tipY: CGFloat) {
+    ctx.saveGState()
+    ctx.translateBy(x: tipX, y: tipY)
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.move(to: .zero)
+    for vertex in [CGPoint(x: 0, y: 17), CGPoint(x: 4, y: 13), CGPoint(x: 7, y: 20),
+                   CGPoint(x: 10, y: 19), CGPoint(x: 7, y: 12), CGPoint(x: 13, y: 12)] {
+      ctx.addLine(to: vertex)
     }
-    if let crop {
-      let w = Int(crop.width), h = Int(crop.height)
-      guard w >= 1, h >= 1,
-            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-        throw ScreenError(.failed, "cannot crop frame")
-      }
-      ctx.setFillColor(gray: 0, alpha: 1)
+    ctx.closePath()
+    ctx.setLineWidth(1.5)
+    ctx.setLineJoin(.round)
+    ctx.setStrokeColor(gray: 1, alpha: 1)
+    ctx.setFillColor(gray: 0, alpha: 1)
+    ctx.drawPath(using: .fillStroke)
+    ctx.restoreGState()
+  }
+
+  /// The frame as a JPEG with its encoded size. The cursor is drawn on the frame first; `crop` (top-left pixels)
+  /// then cuts it to exactly crop.width x crop.height, black where the crop runs past the frame. With neither, the
+  /// frame is encoded as it is; with one or both, a single pass draws into the reused surface.
+  func jpeg(_ frame: Frame, cursor: CGPoint?, crop: CGRect? = nil) throws -> (base64: String, width: Int, height: Int) {
+    scratchLock.lock(); defer { scratchLock.unlock() }
+    var image = frame.image
+    if cursor != nil || crop != nil {
+      let pixels = CGSize(width: image.width, height: image.height)
+      let w = crop.map { Int($0.width) } ?? image.width, h = crop.map { Int($0.height) } ?? image.height
+      guard w >= 1, h >= 1, let ctx = surface(w, h) else { throw ScreenError(.failed, crop == nil ? "cannot draw cursor" : "cannot crop frame") }
+      // The surface is reused: start each frame as a fresh one would be.
+      ctx.saveGState()
+      ctx.setBlendMode(.copy)
+      ctx.setFillColor(gray: 0, alpha: crop == nil ? 0 : 1)
       ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-      ctx.interpolationQuality = .none
-      ctx.draw(image, in: FrameCrop.drawRect(image: CGSize(width: image.width, height: image.height), crop: crop))
-      guard let cut = ctx.makeImage() else { throw ScreenError(.failed, "cannot crop frame") }
-      image = cut
+      ctx.setBlendMode(.normal)
+      ctx.interpolationQuality = crop == nil ? .default : .none
+      let rect = crop.map { FrameCrop.drawRect(image: pixels, crop: $0) } ?? CGRect(origin: .zero, size: pixels)
+      ctx.draw(image, in: rect)
+      ctx.restoreGState()
+      if let cursor {
+        let point = CursorOverlayPoint.local(cursor, window: window.frame.size, pixels: pixels)
+        ctx.saveGState()
+        ctx.clip(to: rect)   // the cursor never spills into the crop's black margin
+        Self.drawCursor(ctx, tipX: rect.minX + point.x + 0.5, tipY: rect.minY + pixels.height - point.y - 0.5)
+        ctx.restoreGState()
+      }
+      guard let drawn = ctx.makeImage() else { throw ScreenError(.failed, crop == nil ? "cannot composite cursor" : "cannot crop frame") }
+      image = drawn
     }
     let data = NSMutableData()
     guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {

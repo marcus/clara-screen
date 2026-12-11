@@ -22,11 +22,13 @@ final class HiddenApps {
 let hiddenApps = HiddenApps()
 
 enum Displays {
-  static func current() -> DisplayMap {
+  /// `offMain` takes each display's scale from its current mode (the window server) instead of NSScreen, which has
+  /// to be read on the main thread: for callers, like hello, that must never wait on it.
+  static func current(offMain: Bool = false) -> DisplayMap {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
     CGGetActiveDisplayList(16, &ids, &n)
     let mainID = CGMainDisplayID()
-    let scales: [CGDirectDisplayID: CGFloat] = onMain {
+    let scales: [CGDirectDisplayID: CGFloat] = offMain ? [:] : onMain {
       Dictionary(NSScreen.screens.compactMap { s in
         (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map { (CGDirectDisplayID($0.uint32Value), s.backingScaleFactor) }
       }, uniquingKeysWith: { a, _ in a })
@@ -305,8 +307,9 @@ enum Windows {
   /// Apps and their windows for screen_windows, and with `systemChrome` the system's own (the Dock, the menu bar,
   /// status items), each marked `system_chrome`. Hidden apps are left out entirely. System chrome never counts toward
   /// which window is in front.
-  static func list(displays: DisplayMap, systemChrome: Bool = true, leased: (UInt32) -> String?) -> [JSON] {
+  static func list(displays: DisplayMap, systemChrome: Bool = true, app: String? = nil, leased: (UInt32) -> String?) -> [JSON] {
     let frames = displayFrames(), reads = Reads()
+    let filter = WindowFilter.normalize(app)
     let onscreen = raw([.optionOnScreenOnly, .excludeDesktopElements])
     let order = Dictionary(onscreen.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
     let front = frontWindow(onscreen, displays: frames, bundle: reads.bundle)
@@ -317,6 +320,8 @@ enum Windows {
       else if r.frame.width < 40 || r.frame.height < 40 { continue }
       let b = reads.bundle(r.pid)
       if hiddenApps.contains(b) { continue }
+      // An app filter decides per process, before any off-screen accessibility read of its windows.
+      if let filter, !WindowFilter.matches(filter, app: r.app, bundle: b, panelFor: reads.panelHost(r.pid)) { continue }
       var minimized = false
       if !chrome, !r.onscreen {
         if reads.app(r.pid)?.activationPolicy != .regular { continue }

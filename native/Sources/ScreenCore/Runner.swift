@@ -340,7 +340,8 @@ public final class Runner<P: Platform> {
       if !restored { restoreFocus() }
       if sent, let focusBefore, !(focusReport.took && !focusReport.restored) { watchFocus(w, before: focusBefore, start: start, lease: lease) }
     }
-    let probePoint = (a.op == .click || a.op == .press) ? globalPoint.map { WindowSpace.toLocal($0, frame: w.frame) } : nil
+    // A drag by point is judged too: a canvas that took the drag changes some pixels of the window.
+    let probePoint = (a.op == .click || a.op == .press || a.op == .drag) ? globalPoint.map { WindowSpace.toLocal($0, frame: w.frame) } : nil
     let isPointTarget: Bool = { if case .point = a.target { return true }; return false }()
     let pointClick = isPointTarget && (a.op == .click || a.op == .press)
     // A right click or a control-click by point: the clicks that open a context menu. Only these pay for the menu
@@ -855,7 +856,11 @@ public final class Runner<P: Platform> {
   public func revokeForegroundGrant(agent id: String) { foregroundLock.withLock { foregroundGrants[id] = nil } }
 
   /// The stop key: every timed grant ends and nothing is announced, since the stopped banner says it all.
-  public func foregroundStopped() { foregroundLock.withLock { foregroundGrants = [:]; foregroundHolds = [:] } }
+  public func foregroundStopped() {
+    // A stopped helper never leaves a button held down.
+    releaseAllPointers()
+    foregroundLock.withLock { foregroundGrants = [:]; foregroundHolds = [:] }
+  }
 
   /// A foreground act by `agent` brought `brought` forward over `over`. The first app it came over is kept: that is
   /// where Marcus was.
@@ -874,6 +879,8 @@ public final class Runner<P: Platform> {
   /// comes back in front, unless he has moved on himself: another app is in front by now, or he clicked into the
   /// agent's. Then he is told it is done, when it took the foreground or he approved it at the prompt.
   public func foregroundEnded(_ l: Lease) {
+    // Before anything else: a dropped or expired lease never leaves a button held down.
+    if l.foreground { releasePointer(forLease: l.id) }
     guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return }
     guard h.took || h.approved else { return }
     if h.took, let back = h.back, let brought = h.brought, back != brought, !platform.isLocked(), platform.focusedPid() == brought,
@@ -882,6 +889,120 @@ public final class Runner<P: Platform> {
       platform.pause(0.15)
     }
     platform.notifyForegroundDone(agent: h.agent, reason: h.reason)
+  }
+
+  // MARK: live pointer (pointer_step, pointer_release)
+
+  /// One lease's live pointer: where it last was, which buttons it holds, and where Marcus's pointer was before.
+  struct PointerSession {
+    var window: WindowInfo
+    var lastGlobalPoint: CGPoint
+    var leftDown = false, rightDown = false
+    let pointerBefore: CGPoint
+    var broughtWindowId: UInt32?
+    let startedAt: Date
+  }
+  private let pointerLock = NSRecursiveLock()   // a step, a release and a lease ending never interleave
+  private var pointerSessions: [String: PointerSession] = [:]   // by lease id
+
+  /// The buttons a lease's live pointer holds, for tests and status.
+  public func heldButtons(forLease id: String) -> (left: Bool, right: Bool) {
+    pointerLock.withLock { pointerSessions[id].map { ($0.leftDown, $0.rightDown) } ?? (false, false) }
+  }
+
+  /// One tick of a closed-loop drag under the foreground lease: the pointer goes to window-local (x, y) and the
+  /// buttons take the states given, each change posted at once as the event it is (no glide, no pixel probe). Marcus
+  /// using the Mac releases whatever is held and refuses with user_active.
+  public func pointerStep(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int = 0) throws -> JSON {
+    do { return try pointerStepChecked(lease: leaseID, window: id, x: x, y: y, left: left, right: right, scrollDY: scrollDY) }
+    catch let e as ScreenError {
+      // Any refusal that says the pointer may no longer be used (Marcus took over, the lease or window went, the Mac
+      // locked or was stopped) lets go of what the lease holds: a refused step never leaves a button down.
+      let ends: Set<ErrorCode> = [.userActive, .notLeased, .stopped, .locked, .noWindow, .minimized, .hiddenApp]
+      if ends.contains(e.code), let leaseID { releasePointer(forLease: leaseID, warp: e.code != .userActive) }
+      throw e
+    }
+  }
+
+  private func pointerStepChecked(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int) throws -> JSON {
+    guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
+    if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+    guard let w = platform.window(id) else { throw ScreenError(.noWindow, "window \(id) is gone") }
+    if w.minimized { throw ScreenError(.minimized, "window \(id) is minimized; restore it first") }
+    if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
+    let lease = try leases.check(lease: leaseID, window: id, foreground: true, now: now())
+    guard lease.foreground else { throw ScreenError(.needsForeground, "pointer_step needs the foreground lease") }
+    let global = WindowSpace.toGlobal(CGPoint(x: x, y: y), frame: w.frame)
+    guard inWindow(global, w) else { throw ScreenError(.badRequest, "(\(x), \(y)) is outside window \(id)", retryable: false) }
+
+    return try pointerLock.withLock {
+      var s = pointerSessions[lease.id]
+      if let old = s, old.window.id != id { releasePointer(forLease: lease.id, warp: true); s = nil }
+      if let cur = s, leases.userInputSince(cur.startedAt, window: id, foreground: true) {
+        releasePointer(forLease: lease.id, warp: false)
+        throw ScreenError(.userActive, "Marcus started using the Mac; the pointer was released", retryable: true)
+      }
+      var session = s ?? PointerSession(window: w, lastGlobalPoint: global, pointerBefore: platform.pointer(), startedAt: now())
+      session.window = w
+      var tookFocus = false
+      let pressing = (left && !session.leftDown) || (right && !session.rightDown)
+      if session.broughtWindowId != id || (!session.leftDown && !session.rightDown && !isFront(w, keyboard: false)) {
+        let frontBefore = platform.focusedPid()
+        pointerSessions[lease.id] = session   // from here a failure still leaves the session to release
+        tookFocus = try bringForward(w, keyboard: false, Delivery())
+        session.broughtWindowId = id
+        if tookFocus { noteForegroundTook(agent: lease.agent.id, brought: w.pid, over: frontBefore) }
+      }
+      if pressing, !w.systemChrome, let top = platform.topWindow(at: global), top.pid != w.pid {
+        pointerSessions[lease.id] = session
+        throw ScreenError(.failed, "\(top.app) is in front of that point; nothing was pressed", retryable: true)
+      }
+      let local = { (g: CGPoint) in WindowSpace.toLocal(g, frame: w.frame) }
+      func mouse(_ k: MouseKind, _ b: Button, _ state: Int) {
+        platform.post(.mouse(k, b, global: global, local: local(global), clickState: state, flags: []), pid: w.pid, window: w, foreground: true)
+      }
+      var moved = false
+      switch (session.leftDown, left) {
+      case (false, true): mouse(.move, .left, 0); moved = true; mouse(.down, .left, 1)
+      case (true, true): mouse(.drag, .left, 1); moved = true
+      case (true, false): mouse(.up, .left, 1); moved = true
+      case (false, false):
+        if !session.rightDown && !right { mouse(.move, .left, 0); moved = true }
+        else if session.rightDown && right { mouse(.drag, .right, 1); moved = true }
+      }
+      switch (session.rightDown, right) {
+      case (false, true):
+        if !moved { mouse(.move, .left, 0) }
+        mouse(.down, .right, 1)
+      case (true, false): mouse(.up, .right, 1)
+      default: break
+      }
+      if scrollDY != 0 {
+        platform.post(.scroll(dx: 0, dy: Int32(clamping: scrollDY), unit: .pixel, global: global, local: local(global)), pid: w.pid, window: w, foreground: true)
+      }
+      session.leftDown = left; session.rightDown = right; session.lastGlobalPoint = global
+      pointerSessions[lease.id] = session
+      return ["took_focus": tookFocus, "left": left, "right": right]
+    }
+  }
+
+  /// Lets go of whatever the lease's live pointer holds, where it last was, and puts the pointer back where Marcus
+  /// left it unless he has moved it since. Safe at any time: with no session it does nothing.
+  @discardableResult
+  public func releasePointer(forLease id: String, warp: Bool = true) -> (left: Bool, right: Bool)? {
+    pointerLock.withLock {
+      guard let s = pointerSessions.removeValue(forKey: id) else { return nil }
+      let p = s.lastGlobalPoint, local = WindowSpace.toLocal(p, frame: s.window.frame)
+      if s.leftDown { platform.post(.mouse(.up, .left, global: p, local: local, clickState: 1, flags: []), pid: s.window.pid, window: s.window, foreground: true) }
+      if s.rightDown { platform.post(.mouse(.up, .right, global: p, local: local, clickState: 1, flags: []), pid: s.window.pid, window: s.window, foreground: true) }
+      if warp, !leases.userInputSince(s.startedAt, window: s.window.id, foreground: true) { platform.warp(s.pointerBefore) }
+      return (s.leftDown, s.rightDown)
+    }
+  }
+
+  /// Every live pointer lets go: the stop key, or the helper going away.
+  public func releaseAllPointers() {
+    for id in pointerLock.withLock({ Array(pointerSessions.keys) }) { releasePointer(forLease: id, warp: false) }
   }
 
   // MARK: late focus

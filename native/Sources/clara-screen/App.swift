@@ -79,7 +79,7 @@ final class Helper {
     case "hello": return hello()
     case "windows":
       if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
-      let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome()) { [leases] w in leases.lease(forWindow: w)?.agent.id }
+      let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome(), app: r.string("app")) { [leases] w in leases.lease(forWindow: w)?.agent.id }
       return ["windows": list]
     case "window_info": return try windowInfo(r)
     case "capture": return try capture(r)
@@ -92,6 +92,15 @@ final class Helper {
       invalidate(a.window)
       defer { invalidate(a.window) }
       return try runner.act(a)
+    case "pointer_step":
+      return try runner.pointerStep(lease: r.string("lease"), window: try r.require(r.windowID("window"), "window"),
+                                    x: try r.require(r.double("x"), "numeric x"), y: try r.require(r.double("y"), "numeric y"),
+                                    left: try r.flag("left", default: false), right: try r.flag("right", default: false),
+                                    scrollDY: r.raw["scroll_dy"] == nil ? 0 : try r.require(r.int("scroll_dy"), "integer scroll_dy"))
+    case "pointer_release":
+      let id = try r.require(r.string("lease"), "lease")
+      let held = runner.releasePointer(forLease: id)
+      return ["released": held != nil, "left": held?.left ?? false, "right": held?.right ?? false]
     case "lease_set": return try leaseSet(r)
     case "lease_clear":
       let id = try r.require(r.string("lease"), "lease")
@@ -105,13 +114,15 @@ final class Helper {
     }
   }
 
+  /// Answers from state held behind locks, never from the main thread: a main thread stalled in a slow hit test must
+  /// not push hello past the client's connect timeout. Displays come from the window server alone.
   func hello() -> JSON {
     let grants = grantWatch.read()
     return ["helper_version": helperVersion, "protocol": protocolVersion, "pid": Int(getpid()),
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
-            "displays": Displays.current().displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
+            "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
-                             "ax_window_id": AX.available, "event_tap": onMain { self.tap.running }, "window_info": true]]
+                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "pointer_step": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
