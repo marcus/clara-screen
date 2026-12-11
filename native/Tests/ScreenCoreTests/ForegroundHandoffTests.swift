@@ -116,7 +116,7 @@ final class ForegroundHandoffTests: XCTestCase {
     let notes = mac.doneNotes.count
     let gone = leases.stop(); runner.foregroundStopped()
     XCTAssertFalse(runner.hasForegroundGrant("a1"))
-    gone.forEach(runner.foregroundEnded)
+    gone.forEach { runner.foregroundEnded($0) }
     XCTAssertEqual(mac.doneNotes.count, notes, "the stop key announces nothing more")
   }
 
@@ -252,9 +252,37 @@ final class ForegroundHandoffTests: XCTestCase {
     XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true)
     XCTAssertEqual(mac.front, 200)
     mac.log = []
-    release()
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
     XCTAssertEqual(mac.front, 100, "Marcus's app is in front again")
     XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") || $0.hasPrefix("done-note") }, ["activate 100", "done-note Clara"])
+  }
+
+  func testFailedRaiseReturnsTheAppItActivatedBeforeRefusingKeys() throws {
+    _ = try runner.setForegroundLease(fg())
+    mac.keyWindow = 8
+    mac.raiseTakesKey = false
+    var a = ActRequest(op: .keys, window: 7)
+    a.lease = "F"; a.method = .foreground; a.keys = try Keys.parseSequence("return")
+    XCTAssertThrowsError(try runner.act(a))
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testSwitchDuringActivationOrStillBeingPlacedPreventsHandback() throws {
+    for click in [true, false] {
+      mac.front = 100
+      _ = try runner.setForegroundLease(fg(), prompt: false)
+      mac.onPause = { [unowned self] in
+        mac.onPause = nil
+        t.addTimeInterval(0.1)
+        leases.noteSwitchInput(now: t, click: click)
+      }
+      _ = try foregroundClick()
+      XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), false)
+      XCTAssertEqual(mac.front, 200)
+    }
   }
 
   func testAnExpiredLeaseEndsTheSameWay() throws {
@@ -264,7 +292,7 @@ final class ForegroundHandoffTests: XCTestCase {
     t += 31
     let gone = leases.expire(now: t)
     XCTAssertEqual(gone.map(\.id), ["F"])
-    gone.forEach(runner.foregroundEnded)
+    gone.forEach { runner.foregroundEnded($0) }
     XCTAssertEqual(mac.front, 100)
     XCTAssertEqual(mac.doneNotes.count, 1)
   }

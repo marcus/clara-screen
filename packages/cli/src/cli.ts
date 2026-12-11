@@ -229,7 +229,7 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       const result = await callTool(runtime, call.name, call.args)
       print(result)
       return toolFailed(call.name, result) ? 1 : 0
-    } finally { runtime.session.close() }
+    } finally { await runtime.session.close() }
   } catch (error) {
     if (error instanceof UsageError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
     print({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })

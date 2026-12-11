@@ -135,6 +135,13 @@ final class Round4Tests: XCTestCase {
 
   // MARK: user takeover and release
 
+  func testFirstPressRechecksTheLeaseAfterTheWindowCameForward() throws {
+    mac.onPause = { [unowned self] in _ = leases.clear("F") }
+    XCTAssertEqual(code { try step(10, 10, left: true) }, .notLeased)
+    XCTAssertTrue(mice.isEmpty)
+    XCTAssertFalse(runner.heldButtons(forLease: "F").left)
+  }
+
   func testUserInputReleasesHeldButtonsAndThrowsUserActive() throws {
     _ = try step(10, 10, left: true)
     _ = try step(20, 20, left: true)

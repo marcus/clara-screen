@@ -33,8 +33,15 @@ export class Leases {
   private held = new Map<LeaseKey, Lease>()
   private queues = new Map<LeaseKey, Waiter[]>()
   private options: LeaseOptions
+  private endings = new Set<(lease: Lease) => void>()
   private count = 0
   constructor(options: LeaseOptions = {}) { this.options = options }
+
+  /** Sessions also need lease endings when a host supplies its own lease table. */
+  onEnd(listener: (lease: Lease) => void): () => void {
+    this.endings.add(listener)
+    return () => { this.endings.delete(listener) }
+  }
 
   get(key: LeaseKey): Lease | undefined { return this.held.get(key) }
   all(): Lease[] { return [...this.held.values()] }
@@ -90,6 +97,7 @@ export class Leases {
     if (!lease) return undefined
     this.held.delete(key)
     this.options.onEnd?.(lease, reason)
+    for (const listener of this.endings) listener(lease)
     this.next(key)
     return lease
   }

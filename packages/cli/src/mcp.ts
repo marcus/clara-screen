@@ -459,7 +459,10 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (action === 'list') return { leases: session.leases.all().map(l => ({ key: l.key, caller: l.caller.id, since: l.since, lastInput: l.lastInput })) }
       const key = args.window === 'foreground' ? 'foreground' as const : windowOf(args)
       if (action === 'hold') { const lease = await session.lease(caller, key); return { held: true, key: lease.key, lease: lease.id } }
-      if (action === 'release') { session.release(caller, key); return { released: true, key } }
+      if (action === 'release') {
+        const focusRestored = await session.release(caller, key)
+        return { released: true, key, ...(focusRestored !== undefined ? { focusRestored } : {}) }
+      }
       throw bad('action is list, hold or release')
     }
     case 'desktop_health': {
@@ -563,7 +566,7 @@ export function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream = proc
     const job: Promise<void> = server.handleLine(line).then(out => { if (out) output.write(out + '\n') }, error => { process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`) }).finally(() => running.delete(job))
     running.add(job)
   })
-  return new Promise(resolve => lines.on('close', () => { void Promise.allSettled([...running]).then(() => { runtime.session.close(); resolve() }) }))
+  return new Promise(resolve => lines.on('close', () => { void Promise.allSettled([...running]).then(() => runtime.session.close()).then(resolve) }))
 }
 
 /** `--name value` and `--name=value` flags for the server's own command line. */

@@ -466,14 +466,17 @@ export class IntentRouter {
         // an active app: macOS disables some menu items while their app is in the background, and enables them once
         // it is in front. So the window comes forward, the accessibility walk runs again, and focus goes back.
         run: async () => {
-          const before = await this.frontWindow(window)
+          // A helper that owns handback restores once, after the entire hold. An extra focus act here
+          // would dismiss menus between steps and could override a user switch.
+          const handback = ctx.foregroundLease && r.helper?.port.state().hello?.capabilities?.foreground_restore === true
+          const before = handback ? undefined : await this.frontWindow(window)
           const focus = await r.foreground!.focusWindow(window, ctx.lease)
           if (focus.blockedBy) return this.acted(focus)
           let outcome: Outcome
           let focusRestored: boolean | undefined
           try {
             await this.sleep(this.options.focusSettleMs ?? 150)
-            try { outcome = this.acted(await r.ax!.menu(window, path, ctx.lease), { path, focused: true }) }
+            try { outcome = this.acted(await r.ax!.menu(window, path, ctx.lease), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
             catch (thrown) {
               const missing = thrown instanceof ScreenRefusal && thrown.code === 'stale_ref' ? thrown.detail?.missing : undefined
               if (typeof missing !== 'string') throw thrown

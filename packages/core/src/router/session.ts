@@ -204,6 +204,8 @@ const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
 
+type LeaveForeground = () => Promise<boolean | undefined>
+
 export class DesktopSession {
   readonly registry: CapabilityRegistry
   readonly policy: PolicyEngine
@@ -212,6 +214,8 @@ export class DesktopSession {
   readonly router: IntentRouter
   private audit?: AuditSink
   private options: SessionOptions
+  private unsubscribeLeases: () => void
+  private clearing = new Map<LeaseKey, Promise<boolean | undefined>>()
   private announced = new Map<string, number>()
   private windowCache = new Map<number, { info: WindowInfo; at: number }>()
   private lastUserInput?: number
@@ -232,8 +236,8 @@ export class DesktopSession {
       ...(options.now ? { now: options.now } : {}),
       // Unique across processes: the helper keys its own table on these.
       id: () => `cs_${randomUUID().slice(0, 12)}`,
-      onEnd: lease => this.forgetHelperLease(lease),
     })
+    this.unsubscribeLeases = this.leases.onEnd(lease => this.forgetHelperLease(lease))
     this.shots = options.shots ?? new Shots({ ...(options.shotsPath ? { path: options.shotsPath } : {}), ...(options.now ? { now: options.now } : {}) })
     this.router = options.router ?? new IntentRouter(this.registry, options.now ? { now: options.now } : {})
     this.sensitive = new Set((options.sensitiveBundles ?? SENSITIVE_BUNDLES).map(b => b.toLowerCase()))
@@ -254,7 +258,12 @@ export class DesktopSession {
   private get idleMs(): number { return this.options.userIdleMs ?? 3_000 }
 
   /** Stops listening to the helper and gives back every lease. */
-  close(): void { this.unsubscribe?.(); this.leases.endAll('released') }
+  async close(): Promise<void> {
+    this.unsubscribe?.()
+    this.leases.endAll('released')
+    this.unsubscribeLeases()
+    await Promise.all(this.clearing.values())
+  }
 
   /** True while a person is working, false once they have been idle for `userIdleMs`, undefined when it is not yet known. */
   userActive(): boolean | undefined {
@@ -401,10 +410,11 @@ export class DesktopSession {
     const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app)
     // Only an app with no window yet can be showing a splash screen next.
     const fresh = !(await matching()).length
+    const leave = activate ? await this.enterForeground(caller, `open ${app}`) : undefined
     try { await launcher.launch(app, { activate }) } catch (error) {
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
       throw error
-    }
+    } finally { await leave?.() }
     const deadline = Date.now() + Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS)
     const settleMs = fresh ? Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS) : 0
     let windows = await matching()
@@ -484,11 +494,18 @@ export class DesktopSession {
 
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
   async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000, reason?: string): Promise<Lease> {
+    const previous = this.leases.get(window)
     const lease = await this.leases.acquire(window, caller, timeoutMs)
-    await this.announce(lease, reason)
+    try { await this.announce(lease, reason) } catch (error) {
+      if (previous !== lease && this.leases.get(window) === lease) this.leases.release(window, caller.id)
+      throw error
+    }
     return lease
   }
-  release(caller: Caller, window: LeaseKey): void { this.leases.release(window, caller.id) }
+  release(caller: Caller, window: LeaseKey): Promise<boolean | undefined> {
+    this.leases.release(window, caller.id)
+    return this.clearing.get(window) ?? Promise.resolve(undefined)
+  }
   /** Gives back everything a caller holds: its session ended. */
   end(caller: Caller): void { this.leases.endCaller(caller.id) }
   /** Ends idle and expired leases. Call on a tick. */
@@ -498,6 +515,10 @@ export class DesktopSession {
   private async announce(lease: Lease, reason?: string): Promise<void> {
     const helper = this.registry.helper
     if (!helper || (typeof lease.key === 'number' && lease.key < 0)) return
+    // Do not race the preceding holder's handback, which can still be restoring focus.
+    const pending = this.clearing.get(lease.key)
+    if (pending) await pending
+    if (this.leases.get(lease.key) !== lease) throw new ScreenRefusal('not_held', 'the lease ended before the helper could grant it')
     const now = this.now()
     if ((this.announced.get(lease.id) ?? 0) > now + HELPER_LEASE_MS / 3) return
     const expires = now + HELPER_LEASE_MS
@@ -505,11 +526,17 @@ export class DesktopSession {
     const foreground = { foreground: true, ...(reason ? { reason } : {}), ...(this.options.promptForeground !== undefined ? { promptForeground: this.options.promptForeground } : {}) }
     await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? foreground : { window: lease.key }) })
     this.announced.set(lease.id, expires)
+    if (this.leases.get(lease.key) !== lease) {
+      this.forgetHelperLease(lease)
+      throw new ScreenRefusal('not_held', 'the lease ended while waiting for the helper')
+    }
   }
 
   private forgetHelperLease(lease: Lease): void {
-    if (!this.announced.delete(lease.id)) return
-    this.registry.helper?.leaseClear(lease.id).catch(() => {})
+    if (!this.announced.delete(lease.id) || !this.registry.helper) return
+    const pending = this.registry.helper.leaseClear(lease.id).catch(() => undefined)
+    this.clearing.set(lease.key, pending)
+    void pending.then(() => { if (this.clearing.get(lease.key) === pending) this.clearing.delete(lease.key) })
   }
 
   /**
@@ -517,30 +544,16 @@ export class DesktopSession {
    * unless the caller already held it. A lease the helper refuses (the person said no, another agent has it) is
    * not kept on our side either.
    */
-  private async enterForeground(caller: Caller, reason: string, entered?: (lease: Lease) => void): Promise<() => void> {
+  private async enterForeground(caller: Caller, reason: string, entered?: (lease: Lease) => void): Promise<LeaveForeground> {
     const held = this.leases.holds('foreground', caller.id)
     const hold = this.foregroundHolds.get(caller.id)
-    if (hold) {
-      // Inside a hold the first foreground step takes the lease and every later one keeps it, so focus is not handed
-      // back (and a context menu dismissed) between steps. The outermost hold gives it back.
-      let lease: Lease
-      // A lease the helper refused is not kept on our side, as outside a hold; the hold owns only one it got.
-      try { lease = await this.lease(caller, 'foreground', undefined, reason) } catch (error) {
-        if (!held && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id)
-        throw error
-      }
-      if (!held) hold.owned = true
-      entered?.(lease)
-      return () => {}
+    const lease = await this.lease(caller, 'foreground', undefined, reason)
+    entered?.(lease)
+    if (hold && !held) hold.owned = true
+    return async () => {
+      if (!held && !hold && this.leases.get('foreground') === lease) return this.release(caller, 'foreground')
+      return undefined
     }
-    const leave = (): void => { if (!held && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id) }
-    try {
-      // Taken first, on its own line: `entered?.(await ...)` evaluates nothing when there is no `entered`, which is
-      // how a direct act by the foreground method once went to the helper with no foreground lease (`not_leased`).
-      const lease = await this.lease(caller, 'foreground', undefined, reason)
-      entered?.(lease)
-    } catch (error) { leave(); throw error }
-    return leave
   }
 
   /**
@@ -556,7 +569,7 @@ export class DesktopSession {
       hold.depth -= 1
       if (hold.depth === 0) {
         this.foregroundHolds.delete(caller.id)
-        if (hold.owned && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id)
+        if (hold.owned && this.leases.holds('foreground', caller.id)) await this.release(caller, 'foreground')
       }
     }
   }
@@ -699,7 +712,8 @@ export class DesktopSession {
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
     await this.authorize(caller, actionClass, info, describe)
     const lease = await this.lease(caller, request.window)
-    let leave: (() => void) | undefined
+    let leave: LeaveForeground | undefined
+    let result: ActResult | undefined
     try {
       let resolved: ActTarget | undefined
       if (isObject(target) && 'exactName' in target) {
@@ -724,7 +738,7 @@ export class DesktopSession {
       }
       if (foreground) leave = await this.enterForeground(caller, describe)
       const page = this.registry.cdpFor(request.window)
-      const result = method === 'cdp' || (page && request.window < 0)
+      result = method === 'cdp' || (page && request.window < 0)
         ? await this.actOnPage(request.window, { ...rest, ...points })
         : await this.requireHelper().act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       this.leases.touch(request.window)
@@ -733,7 +747,10 @@ export class DesktopSession {
     } catch (error) {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
       throw await this.withBlocker(error, request.window)
-    } finally { leave?.() }
+    } finally {
+      const restored = await leave?.()
+      if (result && restored !== undefined) result.focusRestored = restored
+    }
   }
 
   private async actOnPage(window: number, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
@@ -800,7 +817,7 @@ export class DesktopSession {
       return results
     } finally {
       try { await surface?.close?.() } catch { /* the stream ends on its own when idle */ }
-      leave?.()
+      await leave?.()
     }
   }
 
@@ -836,6 +853,7 @@ export class DesktopSession {
       return result
     }
     const describe = describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
+    let restored: boolean | undefined
     const ctx: RouteContext = {
       lease: lease.id,
       gate: async step => {
@@ -847,10 +865,13 @@ export class DesktopSession {
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
         const leave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
-        return () => { ctx.foregroundLease = undefined; leave() }
+        return async () => { ctx.foregroundLease = undefined; restored = await leave() }
       },
     }
     const result = await this.router.run(routed, ctx)
+    if (restored !== undefined && result.backendUsed && isForegroundStep(result.backendUsed)) {
+      result.detail = { ...result.detail, focusRestored: restored }
+    }
     // The router looks for a blocker when it fails. One can be up while the intent went through, too.
     if (!result.blocker) { const blocker = await this.blockerNow(intent.window); if (blocker) result.blocker = blocker }
     this.leases.touch(intent.window)

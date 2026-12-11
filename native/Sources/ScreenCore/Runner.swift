@@ -331,10 +331,6 @@ public final class Runner<P: Platform> {
     }
     var restored = false
     var sent = false   // input may have reached the app, so it may come forward later
-    // A foreground act that brought its app forward is remembered on the agent's foreground lease, so focus goes
-    // back to Marcus's app when the lease ends.
-    let frontBefore = foreground ? platform.focusedPid() : nil
-    defer { if foreground, focusReport.took { noteForegroundTook(agent: lease.agent.id, brought: w.pid, over: frontBefore) } }
     defer {
       if !restored { restoreFocus() }
       if sent, let focusBefore, !(focusReport.took && !focusReport.restored) { watchFocus(w, before: focusBefore, start: start, lease: lease) }
@@ -580,11 +576,11 @@ public final class Runner<P: Platform> {
       if a.op == .focus {
         // Focus with no target: the window itself comes forward, and no input follows.
         let wasFront = isFront(w, keyboard: false)
-        focusReport.took = try bringForward(w, keyboard: false, d)
+        focusReport.took = try bringForward(w, keyboard: false, d, agent: lease.agent.id, since: start)
         axEffect = focusReport.took || (!wasFront && isFront(w, keyboard: false)) ? .changed : .noEffect
         break
       }
-      focusReport.took = try bringForward(w, keyboard: a.op == .keys || a.op == .type, d)
+      focusReport.took = try bringForward(w, keyboard: a.op == .keys || a.op == .type, d, agent: lease.agent.id, since: start)
       // System chrome is over every app window already, whichever app window is under the point.
       if !w.systemChrome, let p = globalPoint, let top = platform.topWindow(at: p), top.pid != w.pid {
         if let b = blockersBefore.first(where: { $0.window.id == top.id }) {
@@ -631,7 +627,7 @@ public final class Runner<P: Platform> {
       if case .unsupported = result {
         try checkCancelled(start, a, foreground)
         if foreground {
-          if try bringForward(w, keyboard: true, d) { focusReport.took = true }
+          if try bringForward(w, keyboard: true, d, agent: lease.agent.id, since: start) { focusReport.took = true }
           guard platform.focusedWindow(pid: w.pid) == w.id || platform.ownsFocusedWindow(w) else {
             throw ScreenError(.failed, "could not make the window key; nothing was submitted")
           }
@@ -756,7 +752,7 @@ public final class Runner<P: Platform> {
   /// target's app; false when it was in front already. Throws, before any input, when it never came forward. An app
   /// that does not say which window is key is taken at its pid: foreground is the way into apps with little
   /// accessibility.
-  private func bringForward(_ w: WindowInfo, keyboard: Bool, _ d: Delivery) throws -> Bool {
+  private func bringForward(_ w: WindowInfo, keyboard: Bool, _ d: Delivery, agent: String, since start: Date) throws -> Bool {
     if isFront(w, keyboard: keyboard) { return false }
     let panel = w.bundle == Stacking.openSavePanelBundle
     let before = platform.focusedPid()
@@ -784,6 +780,8 @@ public final class Runner<P: Platform> {
     guard platform.focusedPid() == w.pid else {
       throw ScreenError(.failed, "\(w.app) (pid \(w.pid)) did not come forward; nothing was sent", retryable: true)
     }
+    // Even a failed keyboard raise may already have activated the process. Record it before the key-window check.
+    if before != w.pid { noteForegroundTook(agent: agent, brought: w.pid, over: before, since: start) }
     if keyboard, let k = otherKeyWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
         throw ScreenError(.failed, "\(b.phrase) is in front of window \(w.id) and has its keyboard; nothing was sent. Act in window \(b.window.id) instead",
@@ -868,11 +866,10 @@ public final class Runner<P: Platform> {
 
   /// A foreground act by `agent` brought `brought` forward over `over`. The first app it came over is kept: that is
   /// where Marcus was.
-  private func noteForegroundTook(agent: String, brought: Int32, over: Int32?) {
-    let t = now()
+  private func noteForegroundTook(agent: String, brought: Int32, over: Int32?, since start: Date) {
     foregroundLock.withLock {
       for (id, var h) in foregroundHolds where h.agent.id == agent {
-        if !h.took { h.back = over; h.tookAt = t }
+        if !h.took { h.back = over; h.tookAt = start }
         h.took = true; h.brought = brought
         foregroundHolds[id] = h
       }
@@ -882,17 +879,24 @@ public final class Runner<P: Platform> {
   /// A foreground lease ended (released, expired or stopped by its pill). When it took the foreground, Marcus's app
   /// comes back in front, unless he has moved on himself: another app is in front by now, or he clicked into the
   /// agent's. Then he is told it is done, when it took the foreground or he approved it at the prompt.
-  public func foregroundEnded(_ l: Lease) {
+  @discardableResult
+  public func foregroundEnded(_ l: Lease) -> Bool? {
     // Before anything else: a dropped or expired lease never leaves a button held down.
     if l.foreground { releasePointer(forLease: l.id) }
-    guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return }
-    guard h.took || h.approved else { return }
-    if h.took, let back = h.back, let brought = h.brought, back != brought, !platform.isLocked(), platform.focusedPid() == brought,
-       leases.switchInput(since: h.tookAt ?? .distantPast, front: back, target: brought) != .intoTarget {
+    guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return nil }
+    guard h.took || h.approved else { return nil }
+    defer { platform.notifyForegroundDone(agent: h.agent, reason: h.reason) }
+    guard h.took else { return nil }
+    guard let back = h.back, let brought = h.brought, !platform.isLocked() else { return false }
+    let front = platform.focusedPid()
+    if front == back { return true }
+    if front == brought, leases.foregroundLease == nil,
+       leases.switchInput(since: h.tookAt ?? .distantPast, front: back, target: brought) == .none {
       _ = platform.activate(pid: back)
       platform.pause(0.15)
+      return platform.focusedPid() == back
     }
-    platform.notifyForegroundDone(agent: h.agent, reason: h.reason)
+    return false
   }
 
   // MARK: live pointer (pointer_step, pointer_release)
@@ -974,15 +978,18 @@ public final class Runner<P: Platform> {
       var tookFocus = false
       let pressingNow = (left && !session.leftDown) || (right && !session.rightDown)
       if session.broughtWindowId != id || (needsRefresh && !session.leftDown && !session.rightDown && !isFront(w, keyboard: false)) {
-        let frontBefore = platform.focusedPid()
         pointerSessions[lease.id] = session   // from here a failure still leaves the session to release
-        tookFocus = try bringForward(w, keyboard: false, Delivery())
+        tookFocus = try bringForward(w, keyboard: false, Delivery(), agent: lease.agent.id, since: stamp)
         session.broughtWindowId = id
-        if tookFocus { noteForegroundTook(agent: lease.agent.id, brought: w.pid, over: frontBefore) }
       }
       if pressingNow, !w.systemChrome, let top = platform.topWindow(at: global), top.pid != w.pid {
         pointerSessions[lease.id] = session
         throw ScreenError(.failed, "\(top.app) is in front of that point; nothing was pressed", retryable: true)
+      }
+      // Raising an app or refreshing its geometry can take long enough for a stop, lock or takeover.
+      if needsRefresh {
+        _ = try leases.check(lease: lease.id, window: id, foreground: true, now: now())
+        if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
       }
       let local = { (g: CGPoint) in WindowSpace.toLocal(g, frame: w.frame) }
       func mouse(_ k: MouseKind, _ b: Button, _ state: Int) {

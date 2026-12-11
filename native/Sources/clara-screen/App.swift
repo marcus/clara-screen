@@ -108,7 +108,7 @@ final class Helper {
     case "lease_set": return try leaseSet(r)
     case "lease_clear":
       let id = try r.require(r.string("lease"), "lease")
-      if let l = leases.clear(id) { dropped([l]) }
+      if let l = leases.clear(id), let restored = dropped([l]) { return ["focus_restored": restored] }
       return [:]
     case "cursor": return try cursor(r)
     case "window_manage": return try windowManage(r)
@@ -126,7 +126,7 @@ final class Helper {
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
-                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "pointer_step": true]]
+                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "pointer_step": true, "foreground_restore": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -494,13 +494,16 @@ final class Helper {
     server.broadcast(["event": "agent_stop", "agent": id, "leases": gone.map(\.id)])
   }
 
-  private func dropped(_ ls: [Lease]) {
+  @discardableResult
+  private func dropped(_ ls: [Lease]) -> Bool? {
+    var restored: Bool?
     for l in ls {
-      if l.foreground { overlay.foregroundBorder(nil); runner.foregroundEnded(l) } else { overlay.removeOutline(lease: l.id) }
+      if l.foreground { overlay.foregroundBorder(nil); restored = runner.foregroundEnded(l) } else { overlay.removeOutline(lease: l.id) }
       trackLock.withLock { tracked[l.id] = nil }
     }
     let holders = Set(leases.all.map(\.agent.id))
     for id in Set(ls.map(\.agent.id)) where !holders.contains(id) { overlay.hide(agent: id) }
+    return restored
   }
 
   private func watchLeases() {

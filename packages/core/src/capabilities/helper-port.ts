@@ -417,7 +417,10 @@ export class HelperClient {
       prompt_foreground: foreground ? options.promptForeground : undefined, reason: options.reason?.trim() || undefined,
     }), foreground ? FOREGROUND_LEASE_MS : undefined)
   }
-  async leaseClear(lease: string): Promise<void> { await this.request('lease_clear', { lease }) }
+  async leaseClear(lease: string): Promise<boolean | undefined> {
+    const reply = await this.request('lease_clear', { lease }, 2_000)
+    return typeof reply.focus_restored === 'boolean' ? reply.focus_restored : undefined
+  }
 
   async streamStart(options: StreamStartOptions): Promise<StreamInfo> {
     const reply = await this.request('stream_start', defined({ window: options.window, fps: options.fps, edge: options.edge, quality: options.quality, idle_ms: options.idleMs }))

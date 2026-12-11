@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { CapabilityRegistry, CdpBackend, VlaBackend, decodeVla, encodeVla } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow } from '../src/capabilities/index.ts'
+import { Leases } from '../src/leases.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
@@ -1588,4 +1589,87 @@ test('waits and exact-name acts require AX permission even when driving the wind
   await assert.rejects(session.ax(alice, { window: MAIL, role: 'button', waitMs: 5000 }), refusal('policy_denied'))
   await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'Save' } }), refusal('policy_denied'))
   assert.equal(desktop.of('ax_tree').length + desktop.of('act').length, 0)
+})
+
+test('an activating launch needs a foreground grant and gives it back even if launching fails', async () => {
+  const launched: boolean[] = []
+  const { session, desktop } = sessionFor({ launcher: {
+    bundleOf: async () => 'com.apple.Mail',
+    launch: async (_, options) => {
+      launched.push(options.activate)
+      if (options.activate) throw new Error('launch failed')
+    },
+  } })
+  denyForeground(desktop)
+  await session.open(alice, { app: 'Mail' })
+  assert.equal(foregroundLeases(desktop), 0)
+  await assert.rejects(session.open(alice, { app: 'Mail', activate: true }), refusal('user_denied'))
+  assert.deepEqual(launched, [false])
+  assert.equal(session.leases.get('foreground'), undefined)
+  assert.equal(desktop.of('lease_set').at(-1)?.reason, 'open Mail')
+  desktop.onLease = () => ({})
+  await assert.rejects(session.open(alice, { app: 'Mail', activate: true }), /launch failed/)
+  assert.deepEqual(launched, [false, true])
+  assert.equal(session.leases.get('foreground'), undefined)
+  assert.equal(desktop.of('lease_clear').length, 1)
+})
+
+test('a helper with handback keeps a menu in front across the batch, then returns focus once', async () => {
+  const { session, desktop } = sessionFor()
+  desktop.hello.capabilities = { foreground_restore: true }
+  desktop.windows[1]!.front = true
+  desktop.onAct = f => ({ method_used: f.method, ...(f.act === 'focus' ? { took_focus: true } : {}) })
+  const request = desktop.request.bind(desktop)
+  let returned = 0
+  desktop.request = async (op, fields) => {
+    const result = await request(op, fields)
+    if (op !== 'lease_clear') return result
+    await new Promise(resolve => setImmediate(resolve))
+    returned++
+    return { focus_restored: true }
+  }
+  const menu = () => session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Export'], strategy: 'foreground' })
+  await session.withForegroundHold(alice, async () => {
+    const result = await menu()
+    assert.equal(result.ok, true)
+    assert.equal(result.detail?.tookFocus, true)
+    assert.equal(result.detail?.focusRestored, undefined)
+    assert.equal(desktop.of('lease_clear').length, 0)
+    assert.deepEqual(desktop.of('act').filter(a => a.act === 'focus').map(a => a.window), [MAIL])
+  })
+  assert.equal(returned, 1)
+  const result = await menu()
+  assert.equal(result.detail?.focusRestored, true)
+  assert.equal(returned, 2)
+  const act = await session.act(alice, { act: 'focus', window: MAIL, method: 'foreground' })
+  assert.equal(act.focusRestored, true)
+})
+
+test('lease grants wait for helper handback, including with a supplied lease table and at shutdown', async () => {
+  const { session, desktop } = sessionFor({ leases: new Leases() })
+  const events: string[] = []
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const result = await request(op, fields)
+    if (op === 'lease_clear') await new Promise(resolve => setImmediate(resolve))
+    events.push(op)
+    return result
+  }
+  await session.lease(alice, 'foreground')
+  const next = session.lease(bob, 'foreground')
+  const release = session.release(alice, 'foreground')
+  await next
+  assert.deepEqual(events, ['lease_set', 'lease_clear', 'lease_set'])
+  await release
+  await session.close()
+  assert.deepEqual(events, ['lease_set', 'lease_clear', 'lease_set', 'lease_clear'])
+})
+
+test('a lease that ends during approval cannot authorize a late action', async () => {
+  const { session, desktop } = sessionFor()
+  desktop.onLease = f => { if (f.foreground) session.end(alice); return {} }
+  await assert.rejects(session.act(alice, { act: 'focus', window: MAIL, method: 'foreground' }), refusal('not_held'))
+  assert.deepEqual(desktop.acts(), [])
+  assert.equal(desktop.of('lease_clear').length, 2)
+  assert.equal(session.leases.get('foreground'), undefined)
 })
