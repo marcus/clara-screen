@@ -380,10 +380,12 @@ export class HelperClient {
       window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
       skeleton: options.skeleton, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth,
     }))
+    // A menu bar can have unread hosts even when every row returned by the other hosts fit.
+    const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
     return {
-      text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated: Boolean(reply.truncated), window: Number(reply.window ?? options.window),
+      text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated, window: Number(reply.window ?? options.window),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
-      ...(typeof reply.unique_ref === 'string' ? { uniqueRef: reply.unique_ref } : {}),
+      ...(typeof reply.unique_ref === 'string' && !truncated ? { uniqueRef: reply.unique_ref } : {}),
       raw: reply,
     }
   }

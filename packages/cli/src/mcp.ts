@@ -171,7 +171,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: 'Run planned steps in order on one connection. Holds the foreground across steps that request it. A click or press followed by keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
+    description: 'Run planned steps in order on one connection. Holds the foreground across steps that request it. When available, focusRestored reports the final handback. A click or press followed by keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
@@ -225,6 +225,8 @@ export interface BatchResult {
   stopped?: boolean
   /** Delivered acts and intents with no observed change, including unknown effects. */
   unverified?: number[]
+  /** The foreground lease ended and the helper checked the original app. */
+  focusRestored?: boolean
   results: BatchStepResult[]
 }
 
@@ -244,7 +246,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     if (!TOOLS.some(t => t.name === s.tool)) throw bad(`steps[${i}]: unknown tool ${s.tool}`)
     if (s.args !== undefined && (s.args === null || typeof s.args !== 'object' || Array.isArray(s.args))) throw bad(`steps[${i}]: args is an object`)
     const wanted = s.requireEffect ?? s.expectChanged
-    if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is true or "changed"`)
+    if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is false, true or "changed"`)
     if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
     let input = (s.args ?? {}) as Args
     // Agents also spell the verb as "intent" in batch JSON. Reject conflicting names before any input.
@@ -267,6 +269,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   const unverified: number[] = []
   const results: BatchStepResult[] = []
   let failedAt: number | undefined
+  let focusRestored: boolean | undefined
   // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
   // focus does not go back to the previous app (and close a context menu) between steps. Given back once at the end.
   await runtime.session.withForegroundHold(runtime.caller, async () => {
@@ -290,8 +293,9 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       results.push(entry)
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
     }
-  })
+  }, restored => { focusRestored = restored })
   return {
+    ...(focusRestored !== undefined ? { focusRestored } : {}),
     ok: failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
     ...(unverified.length ? { unverified } : {}),
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,

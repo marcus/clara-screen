@@ -1033,7 +1033,7 @@ test('an exact-name act uses a fresh unique ref and generation, never asks for f
   await callTool(rt, named.name, named.args)
   assert.deepEqual(helper.of('ax_tree').map(f => [f.fresh, f.exact_name]), [[true, 'Go Back']])
   assert.deepEqual(helper.of('act').map(f => [f.target, f.generation]), [[{ ref: 'e31' }, 7]])
-  for (const bad of [{ refs: 0 }, { refs: 2 }, { unique_ref: undefined }, { truncated: true }, { cached: true }, { timed_out: true }]) {
+  for (const bad of [{ refs: 0 }, { refs: 2 }, { unique_ref: undefined }, { truncated: true }, { cached: true }, { timed_out: true }, { generation: undefined }, { status_hosts_skipped: 1 }]) {
     helper.tree = () => ({ ...match, ...bad })
     await assert.rejects(callTool(rt, named.name, { ...named.args, target: { exactName: 'Go Back', role: 'button' }, method: 'foreground' }), (e: any) => e.code === 'stale_ref')
   }
@@ -1057,5 +1057,23 @@ test('windows --on-screen-only reaches the helper and filters a legacy listing i
   assert.deepEqual(visible.windows.map(w => w.window), [11])
   assert.equal(helper.of('windows').at(-1)?.on_screen_only, true)
   assert.equal((await callTool(rt, 'desktop_windows', {}) as { windows: unknown[] }).windows.length, 4)
+  await rt.session.close()
+})
+
+test('batch reports its final handback and leaves an explicit replacement foreground lease alone', async () => {
+  const { helper, rt } = await runtime()
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    return op === 'lease_clear' ? { focus_restored: false } : reply
+  }
+  const act = { tool: 'desktop_act', args: { window: 11, act: 'focus', method: 'foreground' } }
+  const lease = (action: string) => ({ tool: 'desktop_lease', args: { window: 'foreground', action } })
+  const batch = (...steps: object[]) => callTool(rt, 'desktop_batch', { steps }) as Promise<{ ok: boolean; focusRestored?: boolean }>
+  const plain = await batch(act)
+  assert.deepEqual([plain.ok, plain.focusRestored], [true, false])
+  const changed = await batch(act, lease('release'), lease('hold'))
+  assert.deepEqual([changed.ok, changed.focusRestored], [true, undefined])
+  assert.equal(rt.session.leases.holds('foreground', rt.caller.id), true)
   await rt.session.close()
 })

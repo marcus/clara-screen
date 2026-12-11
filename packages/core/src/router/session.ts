@@ -205,6 +205,7 @@ const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal 
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
 
 type LeaveForeground = () => Promise<boolean | undefined>
+interface ForegroundHold { depth: number; owned?: Lease }
 
 export class DesktopSession {
   readonly registry: CapabilityRegistry
@@ -223,7 +224,7 @@ export class DesktopSession {
   private unsubscribe?: () => void
   private sensitive: Set<string>
   /** Callers inside `withForegroundHold`: how deep, and whether the hold took the foreground lease and so gives it back. */
-  private foregroundHolds = new Map<string, { depth: number; owned: boolean }>()
+  private foregroundHolds = new Map<string, ForegroundHold>()
 
   constructor(options: SessionOptions) {
     this.options = options
@@ -551,7 +552,7 @@ export class DesktopSession {
     const hold = this.foregroundHolds.get(caller.id)
     const lease = await this.lease(caller, 'foreground', undefined, reason)
     entered?.(lease)
-    if (hold && !held) hold.owned = true
+    if (hold && !held) hold.owned = lease
     return async () => {
       if (!held && !hold && this.leases.get('foreground') === lease) return this.release(caller, 'foreground')
       return undefined
@@ -561,17 +562,20 @@ export class DesktopSession {
   /**
    * Runs `fn` with the caller's foreground lease kept across every step in it that asks for the foreground. Nothing
    * is taken when no step does. The first one takes the lease; the outermost hold gives it back once, whether `fn`
-   * returned or threw. Holds nest.
+   * returned or threw. Holds nest. Only the hold that released a lease gets its handback receipt.
    */
-  async withForegroundHold<T>(caller: Caller, fn: () => Promise<T>): Promise<T> {
-    const hold = this.foregroundHolds.get(caller.id) ?? { depth: 0, owned: false }
+  async withForegroundHold<T>(caller: Caller, fn: () => Promise<T>, onHandback?: (restored: boolean) => void): Promise<T> {
+    const hold: ForegroundHold = this.foregroundHolds.get(caller.id) ?? { depth: 0 }
     this.foregroundHolds.set(caller.id, hold)
     hold.depth += 1
     try { return await fn() } finally {
       hold.depth -= 1
       if (hold.depth === 0) {
         this.foregroundHolds.delete(caller.id)
-        if (hold.owned && this.leases.holds('foreground', caller.id)) await this.release(caller, 'foreground')
+        if (hold.owned && this.leases.get('foreground') === hold.owned) {
+          const restored = await this.release(caller, 'foreground')
+          if (restored !== undefined) onHandback?.(restored)
+        }
       }
     }
   }
@@ -725,7 +729,7 @@ export class DesktopSession {
           throw new ScreenRefusal('bad_request', 'an AX target needs an exactName and optional role')
         }
         const tree = await this.ax(caller, { window: info.window, exactName: target.exactName, role: target.role, fresh: true })
-        if (!tree.uniqueRef || tree.refs !== 1 || tree.truncated || tree.timedOut || tree.cached) {
+        if (!tree.uniqueRef || tree.refs !== 1 || tree.truncated || tree.timedOut || tree.cached || !Number.isInteger(tree.generation)) {
           throw new ScreenRefusal('stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', {
             detail: { window: info.window, matches: tree.refs, truncated: tree.truncated },
           })
