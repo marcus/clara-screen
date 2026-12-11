@@ -287,6 +287,14 @@ final class Helper {
       }
     }
     if root == nil, status == nil {
+      if !menubar, ref == nil, let parent = AX.sheetParent(of: w) {
+        // A successful empty observation can carry the redirect through clients that filter error fields.
+        // Mark it incomplete so it cannot prove a control absent.
+        var hint = Self.pixelFallback(w)
+        hint["text"] = ""; hint["refs"] = 0; hint["truncated"] = true
+        hint["sheet_in_parent_window"] = Int(parent)
+        return hint
+      }
       if w.systemChrome, !menubar {
         throw ScreenError(.noWindow, "\(w.app) exposes no accessibility elements for window \(wid); look at it instead (its frame is in this reply), or read an app's menus with menubar: true",
                           extra: Self.pixelFallback(w))
@@ -331,15 +339,17 @@ final class Helper {
       return j
     }
     let element = ref.flatMap { r in root.flatMap { AX.elementJSON($0, ref: r, window: w.frame, focused: focused) } }
+    let checkParent = res.refs == 0 && ref == nil && !menubar && role == nil && query == nil && exactName == nil && !skeleton
     // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own.
     if exactName == nil {
       cacheLock.withLock {
-        axCache[key] = res.cacheable && (status?.skipped ?? 0) == 0
+        axCache[key] = !checkParent && res.cacheable && (status?.skipped ?? 0) == 0
           ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, element: element, at: Date()) : nil
       }
     }
     var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "cached": false,
                        "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    if checkParent, let parent = AX.sheetParent(of: w) { reply["sheet_in_parent_window"] = Int(parent) }
     if let element { reply["element"] = element }
     if let uniqueRef = res.uniqueRef { reply["unique_ref"] = uniqueRef }
     if !surfaces.isEmpty { reply["surfaces"] = surfaces }

@@ -88,6 +88,12 @@ export function clickEvidence(result: ActResult, button?: string, systemChrome?:
   return { ...result, effect: 'unknown', incidentalChange: true }
 }
 
+export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
+  if (result.raw.column_header !== true || result.effect !== 'no_effect' || result.blockedBy) return undefined
+  return new ScreenRefusal('no_effect', 'The column header press showed no sort change. Inspect the table before trying a foreground click.',
+    { retryable: false, detail: { methodUsed: result.methodUsed, effect: result.effect, columnHeader: true } })
+}
+
 export type CheckedRoute = RouteContext & { verify?: () => Promise<Verification>; systemChrome?: boolean }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
@@ -251,6 +257,8 @@ export class IntentRouter {
   /** An act's reply as an outcome: input another window took did not reach its target. */
   private acted(result: ActResult, extra: Record<string, unknown> = {}): Outcome {
     if (result.blockedBy) return fail('blocked', `a window in front took the input${result.blockedBy.title ? `: ${result.blockedBy.title}` : ''}`, { terminal: true, detail: { blockedBy: result.blockedBy } })
+    const missed = unchangedHeader(result)
+    if (missed) return { ok: false, ...missed.toJSON(), terminal: true }
     return ok({
       methodUsed: result.methodUsed,
       ...(result.acted ? { acted: result.acted } : {}),

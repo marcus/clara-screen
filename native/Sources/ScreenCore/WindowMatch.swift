@@ -5,6 +5,22 @@ import CoreGraphics
 import Foundation
 
 public enum WindowMatch {
+  /// Some visible dialog numbers have no AX root. Only suggest a visible sibling with a sheet,
+  /// never borrow its refs. If several have sheets, only a matching sheet frame can disambiguate.
+  public static func sheetParent(of target: WindowInfo, among windows: [WindowInfo],
+                                 sheets: (WindowInfo) -> [CGRect?]) -> UInt32? {
+    guard !target.systemChrome else { return nil }
+    var candidates = Set<UInt32>(), matching = Set<UInt32>()
+    for w in windows where w.pid == target.pid && w.id != target.id && w.onscreen && !w.minimized && !w.systemChrome {
+      for frame in sheets(w) {
+        candidates.insert(w.id)
+        if let frame, sameFrame(frame, target.frame) { matching.insert(w.id) }
+      }
+    }
+    if matching.count == 1 { return matching.first }
+    return candidates.count == 1 ? candidates.first : nil
+  }
+
   /// One accessibility window, sheet or dialog of the app. `windowID` is what the element says its window number
   /// is, nil when it cannot say. `claimedElsewhere`: that number belongs to another live window of the app, so the
   /// element is certainly not the one looked for.

@@ -26,7 +26,7 @@ import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
-import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent } from './router.ts'
+import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
@@ -197,6 +197,8 @@ export interface AxOptions extends AxTreeOptions {
   waitMs?: number
 }
 export interface AxResult {
+  /** Read this same-process window for the actual sheet controls. */
+  sheetInParentWindow?: number
   window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
 }
@@ -827,6 +829,9 @@ export class DesktopSession {
       }
       const result = await this.readAx({ ...query, fresh: true })
       reads++
+      if (result.sheetInParentWindow) throw new ScreenRefusal('no_window', 'Read the sheet in its parent window.', {
+        detail: { window: query.window, sheetInParentWindow: result.sheetInParentWindow },
+      })
       // Open surface headers, truncation notices and omitted rows can all produce text with no matches.
       const matched = outline ? result.text.trim() !== '' : result.refs > 0
       if (matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
@@ -847,7 +852,9 @@ export class DesktopSession {
     }
     if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
     const reply = await this.registry.ax.tree(options)
+    const parent = reply.raw.sheet_in_parent_window
     return {
+      ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
@@ -938,7 +945,7 @@ export class DesktopSession {
     if (!ax || info.window < 0) return undefined
     const { exactName, role } = query
     const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536 })
-    if (tree.window !== info.window || tree.truncated || tree.raw.cached || tree.raw.timed_out) return undefined
+    if (tree.window !== info.window || tree.truncated || tree.raw.sheet_in_parent_window || tree.raw.cached || tree.raw.timed_out) return undefined
     const nodes = parseAxText(tree.text)
     if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs || tree.raw.omitted > 0) return undefined
     const unique = ref ?? tree.uniqueRef
@@ -1110,6 +1117,8 @@ export class DesktopSession {
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }
+      const missed = unchangedHeader(result)
+      if (missed) { result.ok = false; result.error = missed.toJSON() }
       if (verify) {
         result.verification = await verify()
         result.ok = result.verification.outcome === 'verified' && !result.blockedBy && !result.error

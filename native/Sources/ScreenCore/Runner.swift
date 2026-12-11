@@ -78,6 +78,13 @@ public enum ElementRead { case ok(NodeInfo), gone, denied, unresponsive }
 /// happened (kAXErrorFailure, cannotComplete), so nothing is sent again. `stillRunning`: it has not returned yet.
 public enum AXOutcome: Equatable { case ok, unsupported(String), failed(String), stillRunning }
 
+/// Evidence specific to an AX column header. Focus, title and unrelated cell changes are not a sort.
+public struct ColumnHeaderState<Element: Hashable>: Equatable {
+  public let direction: String?
+  public let rows: [Element]
+  public init(direction: String? = nil, rows: [Element] = []) { self.direction = direction; self.rows = rows }
+}
+
 /// Everything the runner needs from macOS.
 public protocol Platform: AnyObject {
   associatedtype Element: Hashable
@@ -103,6 +110,7 @@ public protocol Platform: AnyObject {
   func value(_ e: Element) -> String?
   /// Value (never a secure field's), selected, expanded and focused, for the before-and-after check; nil when gone.
   func state(_ e: Element) -> AXState?
+  func columnHeader(_ e: Element) -> ColumnHeaderState<Element>?
   func parent(_ e: Element) -> Element?
   func children(_ e: Element) -> [Element]
   /// Selects `child` through its table, outline or list's selected rows or children.
@@ -226,6 +234,7 @@ public extension Platform {
     return ShortcutInventory(ShortcutSource()).match(root: .init(ax: bar as! AXUIElement), combo: combo)
   }
 
+  func columnHeader(_ e: Element) -> ColumnHeaderState<Element>? { nil }
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
   func isFocusedSecure(pid: Int32) -> Bool { false }
@@ -480,6 +489,10 @@ public final class Runner<P: Platform> {
     let pointerBefore = foreground ? platform.pointer() : nil
 
     // An accessibility action on a ref reads the element's state before and after, for its effect.
+    var header: (element: P.Element, before: ColumnHeaderState<P.Element>)?
+    func checkHeader(_ e: P.Element, _ info: NodeInfo) {
+      if info.role == "AXButton", let sort = platform.columnHeader(e) { header = (e, sort) }
+    }
     var stateBefore: AXState?
     var axEffect: Effect?
     var targeted = false   // the action was aimed at the state read, so no change means no effect
@@ -532,6 +545,7 @@ public final class Runner<P: Platform> {
         }
         raw = r
       }
+      if raw == "AXPress", let element, let elementInfo { checkHeader(element, elementInfo) }
       if plan == .axPress {
         d.left = true
         let r = platform.perform(element!, action: raw, timeout: 2)
@@ -649,6 +663,7 @@ public final class Runner<P: Platform> {
         case .press:
           // A press the element certainly did not take goes as events instead; an uncertain one is never sent again.
           d.left = true
+          checkHeader(e, cands[i].info)
           let r = platform.perform(e, action: "AXPress", timeout: 2)
           if case .unsupported = r, a.method != .ax { handled = false } else { try check(r, "AXPress") }
         case .showMenu:
@@ -831,6 +846,13 @@ public final class Runner<P: Platform> {
       let focusedAfter = platform.focusedElement(pid: w.pid)
       if let focusedBefore, let focusedAfter { if focusedBefore != focusedAfter { effect = .changed } }
       else if effect == .noEffect, (focusedBefore == nil) != (focusedAfter == nil) { effect = .changed }
+    }
+    if let header, methodUsed == "ax" {
+      reply["column_header"] = true
+      if let after = platform.columnHeader(header.element) {
+        effect = header.before == after ? .noEffect : .changed
+        if let direction = after.direction { reply["sort_direction"] = direction }
+      } else { effect = .unknown }
     }
     reply["effect"] = effect.rawValue
     if !blockersBefore.isEmpty {

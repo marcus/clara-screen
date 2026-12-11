@@ -82,6 +82,8 @@ final class FakeMac: Platform {
     return r
   }
   var landsWhenUncertain = false
+  var headers: [String: ColumnHeaderState<String>] = [:]
+  func columnHeader(_ e: String) -> ColumnHeaderState<String>? { headers[e] }
   var states: [String: AXState] = [:]
   func state(_ e: String) -> AXState? {
     guard let n = nodes[e] else { return nil }

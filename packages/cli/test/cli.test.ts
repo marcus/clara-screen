@@ -1409,3 +1409,33 @@ test('compact is only JSON formatting and compact-steps independently drops succ
   assert.equal(line.out.includes('\n'), false)
   await rt.session.close()
 })
+
+test('desktop_ax surfaces a sheet parent without reusing its refs or claiming absence', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  helper.tree = () => ({ text: '', refs: 0, sheet_in_parent_window: 42 })
+  const result = await callTool(rt, 'desktop_ax', { window: 11 }) as any
+  assert.deepEqual([result.window, result.refs, result.sheetInParentWindow], [11, 0, 42])
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, role: 'button', waitMs: 0 }),
+    (e: ScreenRefusal) => e.code === 'no_window' && e.detail?.sheetInParentWindow === 42)
+  const checked = await callTool(rt, 'desktop_act', { act: 'keys', keys: ['tab'], window: 11,
+    expect: { ax: { exactName: 'OK', exists: false }, waitMs: 0 } }) as any
+  assert.equal(checked.verification.outcome, 'inconclusive')
+  assert.ok(helper.of('ax_tree').every(f => f.window === 11))
+  await rt.session.close()
+})
+
+test('unchanged AX column headers fail acts and intents without retrying a possible sort', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  helper.act = () => ({ method_used: 'ax', effect: 'no_effect', column_header: true })
+  for (const [tool, args] of [['desktop_act', { act: 'press' }], ['desktop_intent', { verb: 'click' }]] as const) {
+    const result = await callTool(rt, tool, { window: 11, target: 'ref:e3', ...args }) as any
+    assert.equal(toolFailed(tool, result), true)
+    assert.equal(result.error.code, 'no_effect')
+  }
+  assert.equal(helper.of('act').length, 2)
+  helper.act = () => ({ method_used: 'ax', effect: 'changed', column_header: true })
+  assert.equal(toolFailed('desktop_act', await callTool(rt, 'desktop_act', { window: 11, act: 'press', target: 'ref:e3' })), false)
+  await rt.session.close()
+})

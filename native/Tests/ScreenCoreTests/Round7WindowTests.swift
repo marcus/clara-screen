@@ -67,3 +67,41 @@ final class Round7WindowTests: XCTestCase {
     XCTAssertEqual(changes, [.size(CGSize(width: 600, height: 320))])
   }
 }
+
+extension Round7WindowTests {
+  func testSheetHintRequiresVisibleSameProcessParentAndResolvesAmbiguityByFrame() throws {
+    let phantom = try XCTUnwrap(mac.windows[7])
+    func sibling(_ id: UInt32, pid: Int32 = 200, visible: Bool = true) -> WindowInfo {
+      WindowInfo(id: id, pid: pid, bundle: "test", app: "Test", frame: before, onscreen: visible)
+    }
+    let unrelated = [phantom, sibling(8, pid: 201), sibling(9, visible: false)]
+    XCTAssertNil(WindowMatch.sheetParent(of: phantom, among: unrelated) { _ in XCTFail(); return [nil] })
+    let windows = unrelated + [sibling(10), sibling(11)]
+    XCTAssertNil(WindowMatch.sheetParent(of: phantom, among: windows) { _ in [] })
+    XCTAssertEqual(WindowMatch.sheetParent(of: phantom, among: windows) { $0.id == 10 ? [nil] : [] }, 10)
+    XCTAssertNil(WindowMatch.sheetParent(of: phantom, among: windows) { _ in [nil] })
+    XCTAssertEqual(WindowMatch.sheetParent(of: phantom, among: windows) { $0.id == 11 ? [self.before] : [nil] }, 11)
+  }
+
+  func testHeaderChecksActualSortIndicatorForRefActionAndPoint() throws {
+    let button = NodeInfo(role: "AXButton", label: "Size", actions: ["AXPress"], frame: CGRect(x: 20, y: 130, width: 90, height: 24))
+    mac.nodes["header"] = button
+    mac.candidates = [("header", button, false, false, 7)]
+    let ref = runner.refs.ref(for: "header", window: 7)
+    var a = ActRequest(op: .press, window: 7)
+    a.lease = "L"; a.target = .ref(ref); a.method = .ax
+    XCTAssertEqual(try runner.act(a)["effect"] as? String, "unknown", "ordinary button")
+    mac.headers["header"] = ColumnHeaderState(direction: "AXAscendingSortDirection")
+    XCTAssertEqual(try runner.act(a)["effect"] as? String, "no_effect")
+    mac.onPress = { [unowned self] e in self.mac.headers[e] = ColumnHeaderState(direction: "AXDescendingSortDirection") }
+    a.op = .action; a.action = "press"
+    let sorted = try runner.act(a)
+    XCTAssertEqual(sorted["effect"] as? String, "changed")
+    XCTAssertEqual(sorted["sort_direction"] as? String, "AXDescendingSortDirection")
+    a.op = .click; a.target = .point(CGPoint(x: 15, y: 15))
+    XCTAssertEqual(try runner.act(a)["effect"] as? String, "no_effect")
+    mac.headers["header"] = ColumnHeaderState(rows: ["a", "b"])
+    mac.onPress = { [unowned self] e in self.mac.headers[e] = ColumnHeaderState(rows: ["b", "a"]) }
+    XCTAssertEqual(try runner.act(a)["effect"] as? String, "changed")
+  }
+}
