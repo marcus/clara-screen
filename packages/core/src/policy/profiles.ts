@@ -8,7 +8,7 @@ export const BUNDLE_ACCESS: readonly BundleAccess[] = ['drive', 'look', 'hidden'
 export const isActClass = (c: ActionClass): boolean => c.startsWith('act.')
 
 export type BuiltinProfileName = 'readonly' | 'supervised' | 'concurrent' | 'unattended'
-export const DEFAULT_PROFILE: BuiltinProfileName = 'supervised'
+export const DEFAULT_PROFILE: BuiltinProfileName = 'concurrent'
 
 const profile = (name: BuiltinProfileName, description: string, background: Effect, foreground: Effect, sensitive: Effect, idleOnlyForeground = false): RiskProfile => Object.freeze({
   name, description,

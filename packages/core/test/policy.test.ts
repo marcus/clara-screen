@@ -39,9 +39,11 @@ test('built-in profiles cannot be mutated', () => {
   assert.throws(() => { (BUILTIN_PROFILES.readonly.effects as Record<ActionClass, Effect>)['act.sensitive'] = 'allow' }, TypeError)
 })
 
-test('the default profile is supervised', () => {
-  const d = new PolicyEngine().evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL })
-  assert.deepEqual(d, { effect: 'prompt', reason: 'the default profile (supervised) needs approval for act.foreground', profile: 'supervised', matchedRule: 'profile:supervised:act.foreground', requireApproval: true })
+test('the default profile is concurrent (trust-first personal workstation default)', () => {
+  const idle = new PolicyEngine().evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: false })
+  assert.deepEqual(idle, { effect: 'allow', reason: 'the default profile (concurrent) allows act.foreground', profile: 'concurrent', matchedRule: 'profile:concurrent:act.foreground', requireApproval: false })
+  const sensitive = new PolicyEngine().evaluate({ caller: agent, actionClass: 'act.sensitive', bundle: MAIL })
+  assert.deepEqual(sensitive, { effect: 'prompt', reason: 'the default profile (concurrent) needs approval for act.sensitive', profile: 'concurrent', matchedRule: 'profile:concurrent:act.sensitive', requireApproval: true })
 })
 
 test('a decision names its rule, and a denial carries a code', () => {
@@ -208,33 +210,33 @@ test('authorize passes allow and deny through without asking', async () => {
 
 test('authorize asks the handler on prompt and allows when approved', async () => {
   const asked: ApprovalRequest[] = []
-  const engine = new PolicyEngine({}, { id: () => 'ap-1', approvals: { requestApproval: async r => { asked.push(r); return { approved: true, by: 'marcus' } } } })
+  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { id: () => 'ap-1', approvals: { requestApproval: async r => { asked.push(r); return { approved: true, by: 'marcus' } } } })
   const d = await engine.authorize(request)
   assert.deepEqual(d, { effect: 'allow', reason: 'approved by marcus', profile: 'supervised', matchedRule: 'profile:supervised:act.foreground', requireApproval: true })
   assert.deepEqual(asked, [{ id: 'ap-1', caller: agent, actionClass: 'act.foreground', bundle: MAIL, targetDescription: 'click "Send" in Mail', reason: 'the default profile (supervised) needs approval for act.foreground', profile: 'supervised' }])
 })
 
 test('authorize denies when approval is refused', async () => {
-  const engine = new PolicyEngine({}, { approvals: { requestApproval: async () => ({ approved: false, reason: 'not now' }) } })
+  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { approvals: { requestApproval: async () => ({ approved: false, reason: 'not now' }) } })
   const d = await engine.authorize(request)
   assert.deepEqual([d.effect, d.code, d.reason, d.requireApproval], ['deny', 'approval_denied', 'approval was refused: not now', true])
 })
 
 test('authorize denies when there is no handler, when it throws, and when its answer is malformed', async () => {
-  const none = await new PolicyEngine().authorize(request)
+  const none = await new PolicyEngine({ defaultProfile: 'supervised' }).authorize(request)
   assert.deepEqual([none.effect, none.code, none.requireApproval], ['deny', 'approval_unavailable', true])
-  const thrown = await new PolicyEngine({}, { approvals: { requestApproval: async () => { throw new Error('socket closed') } } }).authorize(request)
+  const thrown = await new PolicyEngine({ defaultProfile: 'supervised' }, { approvals: { requestApproval: async () => { throw new Error('socket closed') } } }).authorize(request)
   assert.deepEqual([thrown.effect, thrown.code], ['deny', 'approval_unavailable'])
   assert.match(thrown.reason, /socket closed/)
   for (const answer of [undefined, {}, { approved: 'yes' }]) {
-    const d = await new PolicyEngine({}, { approvals: { requestApproval: async () => answer as never } }).authorize(request)
+    const d = await new PolicyEngine({ defaultProfile: 'supervised' }, { approvals: { requestApproval: async () => answer as never } }).authorize(request)
     assert.deepEqual([d.effect, d.code], ['deny', 'approval_denied'])
   }
 })
 
 test('authorize ids default to a counter', async () => {
   const ids: string[] = []
-  const engine = new PolicyEngine({}, { approvals: { requestApproval: async r => { ids.push(r.id); return { approved: true } } } })
+  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { approvals: { requestApproval: async r => { ids.push(r.id); return { approved: true } } } })
   await engine.authorize(request)
   await engine.authorize(request)
   assert.deepEqual(ids, ['approval_1', 'approval_2'])
@@ -242,7 +244,7 @@ test('authorize ids default to a counter', async () => {
 
 test('authorize records every outcome, and a broken sink cannot break a decision', async () => {
   const entries: AuditEntry[] = []
-  const engine = new PolicyEngine({}, { now: () => 42, audit: { record: e => { entries.push(e) } }, approvals: { requestApproval: async () => ({ approved: true, by: 'marcus' }) } })
+  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { now: () => 42, audit: { record: e => { entries.push(e) } }, approvals: { requestApproval: async () => ({ approved: true, by: 'marcus' }) } })
   await engine.authorize(request)
   await engine.authorize({ caller: agent, actionClass: 'observe.ax', bundle: 'com.apple.Passwords' })
   assert.deepEqual(entries[0], {
@@ -251,7 +253,7 @@ test('authorize records every outcome, and a broken sink cannot break a decision
   })
   assert.deepEqual([entries[1]!.effect, entries[1]!.detail?.code], ['deny', 'hidden_app'])
   for (const record of [() => { throw new Error('disk full') }, async () => { throw new Error('disk full') }]) {
-    const d = await new PolicyEngine({}, { audit: { record } }).authorize({ caller: agent, actionClass: 'act.background', bundle: MAIL })
+    const d = await new PolicyEngine({ defaultProfile: 'supervised' }, { audit: { record } }).authorize({ caller: agent, actionClass: 'act.background', bundle: MAIL })
     assert.equal(d.effect, 'allow')
   }
 })
@@ -261,15 +263,15 @@ test('refusalFor turns a decision into a ScreenRefusal', async () => {
   assert.ok(idle instanceof ScreenRefusal && idle instanceof Error)
   assert.deepEqual(idle.toJSON(), { code: 'user_active', message: 'the user is active; the foreground is only available while they are idle', retryable: true, detail: { profile: 'concurrent', matchedRule: 'profile:concurrent:idleOnlyForeground' } })
   assert.equal(refusalFor(withProfile('readonly').evaluate(request)).code, 'policy_denied')
-  assert.equal(refusalFor(new PolicyEngine().evaluate(request)).code, 'approval_unavailable')
-  assert.equal(refusalFor(await new PolicyEngine().authorize(request)).retryable, undefined)
+  assert.equal(refusalFor(withProfile('supervised').evaluate(request)).code, 'approval_unavailable')
+  assert.equal(refusalFor(await withProfile('supervised').authorize(request)).retryable, undefined)
 })
 
 // Config
 
 test('an empty or missing config parses to the defaults', () => {
   for (const input of [undefined, null, {}, '{}']) {
-    assert.deepEqual(parsePolicyConfig(input), { config: { defaultProfile: 'supervised', bundles: {}, callers: {}, trustTiers: {}, profiles: {} }, warnings: [], migrated: false })
+    assert.deepEqual(parsePolicyConfig(input), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {} }, warnings: [], migrated: false })
   }
   assert.equal(parsePolicyConfig([1]).warnings.length, 1)
 })
@@ -292,7 +294,7 @@ test('a full config round-trips through serialize and parse', () => {
 })
 
 test('serialize fills in defaults for a sparse config', () => {
-  assert.deepEqual(JSON.parse(serializePolicyConfig({})), { version: 1, defaultProfile: 'supervised', bundles: {}, callers: {}, trustTiers: {}, profiles: {} })
+  assert.deepEqual(JSON.parse(serializePolicyConfig({})), { version: 1, defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {} })
 })
 
 test('a legacy clara-ui screen-control.json migrates its app rules', () => {
@@ -300,7 +302,7 @@ test('a legacy clara-ui screen-control.json migrates its app rules', () => {
   const { config, warnings, migrated } = parsePolicyConfig(JSON.stringify(legacy))
   assert.equal(migrated, true)
   assert.deepEqual(warnings, [])
-  assert.deepEqual(config, { defaultProfile: 'supervised', bundles: legacy.apps, callers: {}, trustTiers: {}, profiles: {} })
+  assert.deepEqual(config, { defaultProfile: 'concurrent', bundles: legacy.apps, callers: {}, trustTiers: {}, profiles: {} })
   const saved = JSON.parse(serializePolicyConfig(config))
   assert.equal(saved.apps, undefined)
   assert.equal(parsePolicyConfig(saved).migrated, false)
@@ -310,7 +312,7 @@ test('a legacy clara-ui screen-control.json migrates its app rules', () => {
 
 test('legacy junk is dropped the way clara-ui dropped it, and bundles win over apps', () => {
   assert.deepEqual(parsePolicyConfig({ apps: { 'not a bundle': 'look', 'com.example.A': 'look' } }).config.bundles, { 'com.example.A': 'look' })
-  assert.deepEqual(parsePolicyConfig({ apps: 'nope' }), { config: { defaultProfile: 'supervised', bundles: {}, callers: {}, trustTiers: {}, profiles: {} }, warnings: [], migrated: false })
+  assert.deepEqual(parsePolicyConfig({ apps: 'nope' }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {} }, warnings: [], migrated: false })
   const both = parsePolicyConfig({ version: 1, apps: { 'com.example.A': 'look' }, bundles: { 'com.example.A': 'drive' } })
   assert.deepEqual(both.config.bundles, { 'com.example.A': 'drive' })
   assert.equal(both.migrated, false)
