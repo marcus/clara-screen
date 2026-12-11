@@ -1722,3 +1722,45 @@ test('one visible blocker read per intent, including a missed target and scroll 
   assert.equal(invalid.blocker?.kind, 'tcc_modal')
   assert.deepEqual(desktop.of('windows').map(f => f.on_screen_only), [true, true, true])
 })
+
+test('foreground restoration is reported only on handback, including older act replies and VLA runs', async () => {
+  for (const restored of [true, false]) {
+    const { session, desktop } = sessionFor({ vla: pointerModel().vla })
+    desktop.hello.capabilities = { pointer_step: true, foreground_restore: true }
+    desktop.onAct = () => ({ method_used: 'foreground', took_focus: true, focus_restored: !restored })
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      if (op === 'pointer_step') return { took_focus: true }
+      if (op === 'lease_clear') return { focus_restored: restored }
+      return reply
+    }
+    const act = () => session.act(alice, { window: MAIL, act: 'keys', keys: ['cmd+w'], method: 'foreground' })
+    const one = await act()
+    assert.deepEqual([one.focusRestored, one.raw.focus_restored], [restored, restored])
+    await session.withForegroundHold(alice, async () => {
+      const pending = await act()
+      assert.deepEqual([pending.focusRestored, pending.raw.focus_restored], [undefined, undefined])
+    })
+    const [run] = await session.vla(alice, { window: MAIL, instruction: 'Click Save', foreground: true })
+    assert.deepEqual([run.tookFocus, run.focusRestored], [true, restored])
+    const routed = await session.intent(alice, { window: MAIL, verb: 'drag', from: 'A', to: 'B', strategy: 'vla' })
+    assert.deepEqual([routed.backendUsed, routed.detail?.tookFocus, routed.detail?.focusRestored], ['vla+foreground', true, restored])
+    assert.equal((routed.detail?.vla as any[])[0].focusRestored, restored)
+    assert.equal(session.leases.get('foreground'), undefined)
+    assert.equal(desktop.of('lease_clear').length, 4)
+    await session.close()
+  }
+})
+
+test('menu shortcut receipts keep the resolved path and background launch reports unexpected activation', async () => {
+  const { desktop, session } = sessionFor({ launcher: { bundleOf: async () => 'com.apple.Mail', launch: async () => {} } })
+  desktop.onAct = () => ({ method_used: 'ax_menu', matched_menu: 'Edit > Undo' })
+  assert.equal((await session.act(alice, { act: 'keys', keys: ['cmd+z'], window: MAIL })).matchedMenu, 'Edit > Undo')
+  desktop.windows[0].front = true
+  assert.equal((await session.open(alice, { app: 'Mail' })).unexpectedActivation, true)
+  assert.equal((await session.open(alice, { app: 'Mail', activate: true })).unexpectedActivation, undefined)
+  desktop.windows[0].front = false
+  assert.equal((await session.open(alice, { app: 'Mail' })).unexpectedActivation, undefined)
+  await session.close()
+})

@@ -249,7 +249,9 @@ final class ForegroundHandoffTests: XCTestCase {
   func testALeaseThatTookTheForegroundGivesFocusBackThenSaysSo() throws {
     try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
     _ = try runner.setForegroundLease(fg())   // No recent input, no prompt
-    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true)
+    let receipt = try foregroundClick()
+    XCTAssertEqual(receipt["took_focus"] as? Bool, true)
+    XCTAssertNil(receipt["focus_restored"], "only lease release can report restoration")
     XCTAssertEqual(mac.front, 200)
     mac.log = []
     XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)

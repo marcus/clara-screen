@@ -82,6 +82,9 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   sensitive?: boolean
   targetDescription?: string
 }
+export interface SessionActResult extends ActResult {
+  matchedMenu?: string
+}
 export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
   /** The image's longest side in pixels. The helper has a ceiling of its own; the result says when it applied. */
@@ -119,6 +122,7 @@ export interface OpenResult {
   activated: boolean
   /** Whether one of the app's windows is the frontmost one now, from the window list. True with `activated: false` means the app or macOS brought it forward by itself. Missing when the list does not say. */
   front?: boolean
+  unexpectedActivation?: true
   windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
   /** Set with `timedOut` when the launcher can say: whether the app's process runs. True with no window means it started cold and shows none yet (Numbers wants `activate`). */
   running?: boolean
@@ -203,6 +207,13 @@ const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\
 /** An op the helper on the other end does not have: an older helper, which is asked the way it does understand. */
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
+
+function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined): void {
+  for (const result of results) {
+    if (result.tookFocus && restored !== undefined) result.focusRestored = restored
+    else delete result.focusRestored
+  }
+}
 
 type LeaveForeground = () => Promise<boolean | undefined>
 interface ForegroundHold { depth: number; owned?: Lease }
@@ -440,9 +451,10 @@ export class DesktopSession {
     const running = windows.length || !launcher.isRunning ? undefined : await launcher.isRunning(bundle).catch(() => undefined)
     const changed = first !== undefined && (first.length !== windows.length || windows.some(w => !first.includes(w.window)))
     const front = windows.some(w => typeof w.front === 'boolean') ? windows.some(w => w.front === true) : undefined
-    this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...(front !== undefined ? { front } : {}) } })
+    const activation = { ...(front !== undefined ? { front } : {}), ...(!activate && front ? { unexpectedActivation: true as const } : {}) }
+    this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...activation } })
     return {
-      app, bundle, activated: activate, ...(front !== undefined ? { front } : {}), windows, waitedMs: this.now() - started,
+      app, bundle, activated: activate, ...activation, windows, waitedMs: this.now() - started,
       ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}), ...(changed ? { settled: true } : {}),
     }
   }
@@ -723,7 +735,7 @@ export class DesktopSession {
    * takes the foreground lease for the length of the act (policy permitting) and gives it back afterwards, so a
    * caller never has to hold it first. A refusal names the blocker on the desktop, when there is one, in its detail.
    */
-  async act(caller: Caller, request: SessionActRequest): Promise<ActResult> {
+  async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
     const info = await this.windowInfo(request.window)
     const { sensitive, targetDescription, method, target, to, path, ...rest } = request
     const foreground = method === 'foreground'
@@ -732,7 +744,7 @@ export class DesktopSession {
     await this.authorize(caller, actionClass, info, describe)
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
-    let result: ActResult | undefined
+    let result: SessionActResult | undefined
     try {
       let resolved: ActTarget | undefined
       if (isObject(target) && 'exactName' in target) {
@@ -760,6 +772,10 @@ export class DesktopSession {
       result = method === 'cdp' || (page && request.window < 0)
         ? await this.actOnPage(request.window, { ...rest, ...points })
         : await this.requireHelper().act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
+      if (request.act === 'keys' && result.methodUsed === 'ax_menu') {
+        const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
+        if (typeof menu === 'string') result.matchedMenu = menu
+      }
       this.leases.touch(request.window)
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
       return result
@@ -768,7 +784,17 @@ export class DesktopSession {
       throw await this.withBlocker(error, request.window)
     } finally {
       const restored = await leave?.()
-      if (result && restored !== undefined) result.focusRestored = restored
+      if (result && foreground) {
+        // Older helpers put a provisional false on every foreground act. Handback happens at lease clear.
+        if (restored !== undefined) {
+          result.focusRestored = restored
+          result.raw = { ...result.raw, focus_restored: restored }
+        } else {
+          delete result.focusRestored
+          const { focus_restored, ...raw } = result.raw
+          result.raw = raw
+        }
+      }
     }
   }
 
@@ -827,16 +853,18 @@ export class DesktopSession {
     const leave = foreground ? await this.enterForeground(caller, `pointer model in ${info.app ?? info.title ?? `window ${request.window}`}`, held => { foregroundLease = held.id }) : undefined
     const page = this.registry.cdpFor(request.window)
     let surface: VlaSurface | undefined
+    let results: VlaRunResult[] = []
     try {
       // Opened inside the try: a stream the helper refuses must still give the foreground back.
       surface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), { window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event', ...(foregroundLease ? { foregroundLease } : {}) })
-      const results = await vla.runSequence(surface, instructions, { ...(request.endRule ? { endRule: request.endRule } : {}), ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}), ...(typeof request.warmup === 'boolean' ? { warmup: request.warmup } : {}) })
+      results = await vla.runSequence(surface, instructions, { ...(request.endRule ? { endRule: request.endRule } : {}), ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}), ...(typeof request.warmup === 'boolean' ? { warmup: request.warmup } : {}) })
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
     } finally {
       try { await surface?.close?.() } catch { /* the stream ends on its own when idle */ }
-      await leave?.()
+      const restored = await leave?.()
+      if (foreground) noteVlaHandback(results, restored)
     }
   }
 
@@ -888,8 +916,13 @@ export class DesktopSession {
       },
     }
     const result = await this.router.run(routed, ctx)
-    if (restored !== undefined && result.backendUsed && isForegroundStep(result.backendUsed)) {
-      result.detail = { ...result.detail, focusRestored: restored }
+    const last = result.attempts.at(-1)?.backend
+    if (last && isForegroundStep(last)) {
+      const receipt = result.ok ? result : result.error
+      if (receipt) {
+        if (Array.isArray(receipt.detail?.vla)) noteVlaHandback(receipt.detail.vla, restored)
+        if (restored !== undefined) receipt.detail = { ...receipt.detail, focusRestored: restored }
+      }
     }
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {

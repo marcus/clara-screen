@@ -1,5 +1,6 @@
 // The act path: checks, method choice, the agent's cursor, input with cancellation when the user touches the window,
 // focus restore, and the effect check for point clicks. The platform is an adapter, so this runs under test with fakes.
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -138,6 +139,8 @@ public protocol Platform: AnyObject {
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
   /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists).
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String?
+  /// Read-only lookup after triggerMenuShortcut declined a single command. Includes disabled equivalents.
+  func unpressedMenuShortcut(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)?
   /// Copies `text` to the pasteboard, presses Edit > Paste, and restores the prior pasteboard. Never called for secure fields.
   func pasteText(_ text: String, pid: Int32) -> String?
   /// Replaces a text field's whole value without a key window: selects all of it through AXSelectedTextRange, reads
@@ -168,7 +171,61 @@ public protocol Platform: AnyObject {
   func notifyForegroundDone(agent: Agent, reason: String?)
 }
 
+/// The press adapter skips disabled subtrees. For a miss only, read the equivalents including those subtrees.
+/// Keep the same modifier, Apple menu and blocked-command rules as the press path.
+final class ShortcutInventory<S: AXSource>: AXSource {
+  let source: S
+  var disabled = Set<S.Element>()
+  init(_ source: S) { self.source = source }
+  func info(_ e: S.Element) -> NodeInfo {
+    var node = source.info(e)
+    if !node.enabled { disabled.insert(e); node.enabled = true }
+    return node
+  }
+  func children(_ e: S.Element) -> [S.Element] {
+    let children = source.children(e)
+    if disabled.contains(e) { disabled.formUnion(children) }
+    return children
+  }
+  func match(root: S.Element, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
+    guard let hit = MenuShortcuts.find(root: root, source: self, combo: combo) else { return nil }
+    return (hit.path, disabled.contains(hit.element))
+  }
+}
+
+/// Read-only macOS adapter. AXMenuBar is available even when a background app has no focused element.
+private struct ShortcutSource: AXSource {
+  struct Item: Hashable {
+    let ax: AXUIElement
+    static func == (a: Item, b: Item) -> Bool { CFEqual(a.ax, b.ax) }
+    func hash(into h: inout Hasher) { h.combine(CFHash(ax)) }
+  }
+  private static let fields = [kAXRoleAttribute, kAXTitleAttribute, kAXEnabledAttribute, kAXMenuItemCmdCharAttribute,
+                               kAXMenuItemCmdVirtualKeyAttribute, kAXMenuItemCmdModifiersAttribute] as CFArray
+  func info(_ e: Item) -> NodeInfo {
+    var values: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(e.ax, Self.fields, [], &values) == .success,
+          let a = values as? [AnyObject], a.count == 6 else { return NodeInfo(role: "AXUnknown") }
+    let key = MenuShortcut(char: a[3] as? String, virtualKey: (a[4] as? NSNumber)?.intValue, modifiers: (a[5] as? NSNumber)?.intValue ?? 0)
+    return NodeInfo(role: a[0] as? String ?? "", label: a[1] as? String ?? "", enabled: a[2] as? Bool ?? true, shortcut: key)
+  }
+  func children(_ e: Item) -> [Item] {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(e.ax, kAXChildrenAttribute as CFString, &value) == .success else { return [] }
+    return (value as? [AXUIElement] ?? []).map(Item.init)
+  }
+}
+
 public extension Platform {
+  func unpressedMenuShortcut(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 2)
+    var bar: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar) == .success,
+          let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
+    return ShortcutInventory(ShortcutSource()).match(root: .init(ax: bar as! AXUIElement), combo: combo)
+  }
+
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
   func isFocusedSecure(pid: Int32) -> Bool { false }
@@ -665,6 +722,7 @@ public final class Runner<P: Platform> {
     if !pressed.isEmpty {
       if pressed.count == menuItems.count { methodUsed = "ax_menu" }
       extra["menu_item"] = pressed.count == 1 ? pressed[0] : pressed.joined(separator: "; ")
+      if menuItems.count == 1 { extra["matched_menu"] = pressed[0] }
       if menuItems.count > 1 { extra["menu_items"] = menuItems.map { $0 ?? NSNull() as Any } }
     }
     var reply: JSON = ["method_used": methodUsed, "generation": refs.generation(a.window)]
@@ -676,7 +734,8 @@ public final class Runner<P: Platform> {
        let now = platform.window(w.id), !platform.overlapping(now, behind: true).isDisjoint(with: coveredBefore) {
       reply["raised"] = true
     }
-    reply["focus_restored"] = focusReport.restored
+    // Foreground focus belongs to the lease. Only foregroundEnded can report its handback.
+    if !foreground && focusReport.took { reply["focus_restored"] = focusReport.restored }
     if let acted { reply["acted"] = ["role": AXTree.shortRole(acted.role), "label": AXTree.displayLabel(acted)] }
     if let after = platform.window(w.id), after.title != w.title { reply["window_title"] = after.title }
 
@@ -1500,12 +1559,22 @@ public final class Runner<P: Platform> {
         // Checked once per combination; once its first key is down, every key in it is released.
         try checkCancelled(start, a, foreground)
         // A background app drops Cmd key events posted to it, so a Cmd combo its menu bar lists is pressed there.
-        d.left = true   // a menu press or key events: either way input leaves now
-        if !foreground, a.method == .auto, combo.mods.contains(.cmd), let item = platform.triggerMenuShortcut(pid: w.pid, combo: combo) {
-          d.combosSent += 1
-          menuItems.append(item)
-          continue
+        if !foreground, a.method == .auto, combo.mods.contains(.cmd) {
+          if let item = platform.triggerMenuShortcut(pid: w.pid, combo: combo) {
+            d.left = true
+            d.combosSent += 1
+            menuItems.append(item)
+            continue
+          }
+          if a.keys.count == 1, let hit = platform.unpressedMenuShortcut(pid: w.pid, combo: combo) {
+            let reason = hit.disabled ? "is disabled" : "could not be pressed through accessibility"
+            throw ScreenError(.needsForeground, "Menu item \(hit.path) \(reason). Check the command before using foreground.",
+                              extra: ["reason": hit.disabled ? "disabled" : "unpressed", "matched_menu": hit.path])
+          }
+          try checkCancelled(start, a, foreground)
+          try checkKeyWindow(w)
         }
+        d.left = true
         menuItems.append(nil)
         for k in Keys.events(combo) { platform.post(.key(k), pid: w.pid, window: w, foreground: foreground); platform.pause(0.001) }
         d.combosSent += 1

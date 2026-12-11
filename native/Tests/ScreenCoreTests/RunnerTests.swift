@@ -134,6 +134,10 @@ final class FakeMac: Platform {
   func pause(_ seconds: Double) { onPause?() }
   /// Menu items by key equivalent; a hit is logged and its path returned.
   var menu: [(MenuShortcut, String)] = []
+  var unpressedMenu: FakeAX?
+  func unpressedMenuShortcut(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
+    unpressedMenu.flatMap { ShortcutInventory($0).match(root: "bar", combo: combo) }
+  }
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? {
     guard let hit = menu.first(where: { $0.0.matches(combo) }) else { return nil }
     log.append("menu \(hit.1)"); return hit.1

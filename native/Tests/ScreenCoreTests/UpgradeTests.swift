@@ -309,8 +309,33 @@ final class MenuRoutingTests: XCTestCase {
     let r = try keys("cmd+a")
     XCTAssertEqual(r["method_used"] as? String, "ax_menu")
     XCTAssertEqual(r["menu_item"] as? String, "Edit > Select All")
+    XCTAssertEqual(r["matched_menu"] as? String, "Edit > Select All")
     XCTAssertTrue(mac.posted.isEmpty)
     XCTAssertTrue(mac.log.contains("menu Edit > Select All"))
+  }
+
+  func testDisabledShortcutNamesItsPathWithoutSendingKeys() throws {
+    mac.unpressedMenu = FakeAX(nodes: [
+      "bar": (NodeInfo(role: "AXMenuBar"), ["edit"]),
+      "edit": (NodeInfo(role: "AXMenuBarItem", label: "Edit"), ["undo", "style"]),
+      "undo": (NodeInfo(role: "AXMenuItem", label: "Undo", enabled: false, shortcut: MenuShortcut(char: "Z")), []),
+      "style": (NodeInfo(role: "AXMenuItem", label: "Style", enabled: false), ["bold"]),
+      "bold": (NodeInfo(role: "AXMenuItem", label: "Bold", shortcut: MenuShortcut(char: "B")), []),
+    ])
+    for (key, path) in [("cmd+z", "Edit > Undo"), ("cmd+b", "Edit > Style > Bold")] {
+      XCTAssertThrowsError(try keys(key)) { error in
+        let e = error as? ScreenError
+        XCTAssertEqual(e?.code, .needsForeground)
+        XCTAssertEqual(e?.extra["reason"] as? String, "disabled")
+        XCTAssertEqual(e?.extra["matched_menu"] as? String, path)
+        XCTAssertTrue(e?.detail.contains(path) == true)
+        XCTAssertEqual(e?.retryable, true)
+      }
+    }
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(try keys("cmd+b") { $0.method = .event }["method_used"] as? String, "event")
+    XCTAssertEqual(try keys("shift+cmd+b")["method_used"] as? String, "event")
+    XCTAssertEqual(mac.posted.count, 10)
   }
 
   func testUnlistedCmdComboFallsThroughToEvents() throws {
