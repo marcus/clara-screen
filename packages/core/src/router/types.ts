@@ -79,7 +79,10 @@ export interface IntentResult {
   /** Routes passed over without an attempt, and why (no such backend, pointer model offline, nothing to aim at). */
   skipped: RouteSkip[]
   elapsedMs: number
-  /** Something only a person can clear. */
+  /**
+   * Something only a person can clear. Set whenever one is on the desktop, whatever came of the intent: a consent
+   * prompt that is up while a press went through is still worth stopping for.
+   */
   blocker?: BlockerInfo
   /** Why it failed: the last attempt's refusal, or why there was nothing to attempt. */
   error?: RouteError

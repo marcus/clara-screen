@@ -30,12 +30,15 @@ export class PolicyEngine {
   private callers: Record<string, string>
   private trustTiers: Record<string, string>
   private defaultProfile: RiskProfile
+  /** Whether macOS's own windows are listed and driven. A preference: on unless the config says `false`. */
+  readonly systemChrome: boolean
   private ports: PolicyPorts
   private count = 0
 
   /** Throws `bad_config` for anything it cannot honour. parsePolicyConfig() output never throws here. */
   constructor(config: PolicyConfig = {}, ports: PolicyPorts = {}) {
     this.ports = ports
+    this.systemChrome = config.systemChrome !== false
     for (const [name, p] of Object.entries(config.profiles ?? {})) {
       if (Object.hasOwn(BUILTIN_PROFILES, name)) throw bad(`profile ${name} is built in and cannot be redefined`)
       if (p.name !== name) throw bad(`profile ${name} is named ${String(p.name)} inside`)

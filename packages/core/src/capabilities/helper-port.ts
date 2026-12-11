@@ -16,6 +16,8 @@ import type { ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseS
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
 const REQUEST_MS = 30_000
+/** A foreground lease may wait for a person to answer the handoff prompt, which the helper gives a minute. */
+export const FOREGROUND_LEASE_MS = 65_000
 const MAX_LINE = 32 * 1024 * 1024
 
 export type HelperReply = Record<string, any>
@@ -43,7 +45,7 @@ export interface HelperPort {
 
 const HELPER_CODES: ReadonlySet<string> = new Set<ScreenErrorCode>([
   'not_leased', 'stale_ref', 'stale_generation', 'minimized', 'locked', 'stopped', 'user_active', 'needs_foreground',
-  'hidden_app', 'no_grant', 'timeout', 'bad_request', 'no_window',
+  'hidden_app', 'no_grant', 'timeout', 'bad_request', 'no_window', 'user_denied',
 ])
 
 const blockedByOf = (raw: unknown): BlockedBy | undefined => {
@@ -240,7 +242,17 @@ export interface AxTreeOptions {
   maxDepth?: number
 }
 export interface AxTreeReply { text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number; raw: HelperReply }
-export interface LeaseSetOptions { lease: string; agent: Pick<Caller, 'id' | 'name' | 'colour'>; window?: number; foreground?: boolean; expires?: number }
+export interface LeaseSetOptions {
+  lease: string
+  agent: Pick<Caller, 'id' | 'name' | 'colour'>
+  window?: number
+  foreground?: boolean
+  expires?: number
+  /** Foreground only: whether the helper asks the person before it hands the foreground over. Unset leaves it to the helper. */
+  promptForeground?: boolean
+  /** Why the foreground is wanted, for the person reading the prompt: `drag in PhotoCraft`. */
+  reason?: string
+}
 export interface StreamStartOptions { window: number; fps?: number; edge?: number; quality?: number; idleMs?: number }
 export interface StreamInfo { stream: string; window: number; frame: Frame; width: number; height: number; fps: number }
 export interface StreamFrameOptions {
@@ -266,19 +278,30 @@ export function windowFromHelper(raw: HelperReply): WindowInfo & { front?: boole
     ...(typeof raw.minimized === 'boolean' ? { minimized: raw.minimized } : {}),
     ...(typeof (raw.onscreen ?? raw.onScreen) === 'boolean' ? { onScreen: Boolean(raw.onscreen ?? raw.onScreen) } : {}),
     ...(typeof raw.generation === 'number' ? { generation: raw.generation } : {}),
+    ...(typeof raw.system_chrome === 'boolean' ? { systemChrome: raw.system_chrome } : {}),
     ...(typeof raw.front === 'boolean' ? { front: raw.front } : {}),
     ...(typeof raw.held_by === 'string' ? { heldBy: raw.held_by } : {}),
   }
 }
 
-/** Names and types for the helper's ops. `hiddenBundles` rides on every request so capture can exclude those apps. */
+export interface HelperClientOptions {
+  /** Whether macOS's own windows (menu bar extras, the Dock, Control Center) are listed and driven. Default true. */
+  systemChrome?: boolean
+}
+
+/**
+ * Names and types for the helper's ops. `hiddenBundles` rides on every request so capture can exclude those apps.
+ * `systemChrome` is on unless someone switches it off, and only then does a request say so (`system_chrome: false`).
+ */
 export class HelperClient {
   readonly port: HelperPort
   hiddenBundles: string[] = []
-  constructor(port: HelperPort) { this.port = port }
+  systemChrome: boolean
+  constructor(port: HelperPort, options: HelperClientOptions = {}) { this.port = port; this.systemChrome = options.systemChrome !== false }
 
   request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
-    return this.port.request(op, this.hiddenBundles.length ? { ...fields, hidden_bundles: this.hiddenBundles } : fields, timeoutMs)
+    const extra = { ...(this.hiddenBundles.length ? { hidden_bundles: this.hiddenBundles } : {}), ...(this.systemChrome === false ? { system_chrome: false } : {}) }
+    return this.port.request(op, Object.keys(extra).length ? { ...fields, ...extra } : fields, timeoutMs)
   }
 
   /** The hello the connection was opened with, refreshed by pushed grant and lock events. */
@@ -345,7 +368,11 @@ export class HelperClient {
 
   async leaseSet(options: LeaseSetOptions): Promise<void> {
     const agent = { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' }
-    await this.request('lease_set', defined({ lease: options.lease, agent, window: options.window, foreground: options.foreground ? true : undefined, expires: options.expires }))
+    const foreground = options.foreground === true
+    await this.request('lease_set', defined({
+      lease: options.lease, agent, window: options.window, foreground: foreground ? true : undefined, expires: options.expires,
+      prompt_foreground: foreground ? options.promptForeground : undefined, reason: options.reason?.trim() || undefined,
+    }), foreground ? FOREGROUND_LEASE_MS : undefined)
   }
   async leaseClear(lease: string): Promise<void> { await this.request('lease_clear', { lease }) }
 

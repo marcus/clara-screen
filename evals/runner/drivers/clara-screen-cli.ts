@@ -388,7 +388,13 @@ export class ClaraScreenBackend implements MacBackend {
     const listed = ((await this.call({ op: 'windows' })).windows as { window: number; bundle: string; front?: boolean }[] | undefined) ?? [];
     const own = listed.find(w => w.window === this.window);
     const before = listed.find(w => w.front && w.window !== this.window && w.bundle !== own?.bundle);
-    await this.call({ op: 'lease_set', lease: FOREGROUND_LEASE, foreground: true, agent: AGENT, expires: Date.now() + 60000 });
+    // Nobody sits at an eval guest to answer a handoff prompt, so the helper is told not to ask; the reason is what it shows.
+    const granted = await this.call({
+      op: 'lease_set', lease: FOREGROUND_LEASE, foreground: true, agent: AGENT, expires: Date.now() + 60000,
+      prompt_foreground: false, reason: `menu ${path.join(' > ')}`,
+    });
+    // A foreground that was refused (a person said no, another agent has it) is the answer, not something to push past.
+    if (granted.ok === false) return { ok: false, backend: 'foreground', errorCode: String(granted.error ?? 'failed'), detail: String(granted.detail ?? 'the foreground lease was refused') };
     try {
       const forward = await this.act({ act: 'focus' }, 'foreground');
       if (!forward.ok) return forward;

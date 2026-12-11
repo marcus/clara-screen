@@ -42,19 +42,31 @@ interface Route {
   run(): Promise<Outcome>
 }
 
-/** Refusals that no other route gets around. */
-const TERMINAL: ReadonlySet<string> = new Set(['hidden_app', 'look_only', 'locked', 'stopped', 'no_window', 'minimized'])
+/**
+ * Refusals that no other route gets around. `bad_request` is the request itself being wrong, and `user_denied` is a
+ * person saying no to the foreground: neither is a reason to try harder, least of all with the real pointer.
+ */
+const TERMINAL: ReadonlySet<string> = new Set(['hidden_app', 'look_only', 'locked', 'stopped', 'no_window', 'minimized', 'bad_request', 'user_denied'])
 const STRATEGY_STEPS: Readonly<Record<Exclude<Strategy, 'auto'>, readonly RouteStep[]>> = {
   ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], event: ['window_event'], foreground: ['foreground'],
 }
 const FIELD_ROLES = ['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield']
 
-const spec = (target: TargetInput): TargetSpec => typeof target === 'string' ? { name: target } : target
+const spec = (target: TargetInput): TargetSpec => typeof target === 'string' ? { name: target } : target && typeof target === 'object' ? target : {}
 const words = (t: TargetSpec): string | undefined => t.name ?? t.text
 const named = (t: TargetSpec): boolean => Boolean(t.ref || t.name || t.text || t.role)
 const ok = (detail?: Record<string, unknown>): Outcome => ({ ok: true, ...(detail ? { detail } : {}) })
 const fail = (code: RouteErrorCode, message: string, extra: { terminal?: boolean; detail?: Record<string, unknown> } = {}): Outcome => ({ ok: false, code, message, ...extra })
 const notFound = (what: string): Outcome => fail('not_found', `${what} was not found`)
+
+/**
+ * An intent in a few words for a person, such as `drag in PhotoCraft` or `menu File > Export in Numbers`: what the
+ * helper shows when it asks for the foreground, and what an approval prompt names.
+ */
+export function describeIntent(intent: Pick<Intent, 'verb'> & { path?: readonly string[] }, where?: string): string {
+  const what = intent.verb === 'menu' && Array.isArray(intent.path) && intent.path.length ? `menu ${intent.path.join(' > ')}` : intent.verb
+  return where ? `${what} in ${where}` : what
+}
 
 /** How a pointer model is told about a target. */
 export function describeTarget(target: TargetInput): string | undefined {
@@ -156,7 +168,7 @@ export class IntentRouter {
       error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
-      if (blocker || outcome.terminal) break
+      if (blocker || outcome.terminal || TERMINAL.has(outcome.code)) break
     }
 
     if (!blocker) { try { blocker = await this.registry.detectBlocker(intent.window) } catch { /* nothing to add */ } }

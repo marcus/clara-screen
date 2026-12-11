@@ -87,15 +87,18 @@ export interface ToolDef { name: string; description: string; inputSchema: { typ
 
 const WINDOW = { type: 'integer', description: 'Window number from desktop_windows. Pages attached over CDP have numbers below zero.' }
 const TARGET = {
-  description: 'What to act on: a name as a string, or an object with any of ref, role, name, text, selector, point {x,y} (window points), shotPoint {shot,x,y} (pixels of a desktop_look image), description.',
+  description: 'What to act on: a name as a string ("Save"), or "ref:e12", "point:120,40" (window points), "shot:<id>:x,y" (pixels of a desktop_look image), "selector:#save", "text:Save", "role:button"; or an object with any of ref, role, name, text, selector, point {x,y}, shotPoint {shot,x,y}, description.',
   anyOf: [{ type: 'string' }, { type: 'object' }],
 }
-const POINT_TARGET = { type: 'object', description: '{ref} from desktop_ax, {point:{x,y}} in window points, or {shot,x,y} in the pixels of a desktop_look image.' }
+const POINT_TARGET = {
+  description: 'An object: {ref} from desktop_ax, {point:{x,y}} in window points, or {shot,x,y} in the pixels of a desktop_look image. Or the same as a string: "ref:e12", "point:120,40", "shot:<id>:x,y".',
+  anyOf: [{ type: 'object' }, { type: 'string' }],
+}
 
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error. strategy pins one route family; strategy vla with no pointer model reachable fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. strategy pins one route family; strategy vla with no pointer model reachable fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', required: ['verb', 'window'],
       properties: {
@@ -124,7 +127,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act, delivered exactly as asked. method: auto, ax, event (background, window-targeted), foreground (real pointer), cdp (the attached page).',
+    description: 'One low-level act, delivered exactly as asked. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A refusal names a blocker on the desktop in error.detail.blocker.',
     inputSchema: {
       type: 'object', required: ['act', 'window'],
       properties: {
@@ -173,7 +176,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_policy',
-    description: 'Policy: show (the caller\'s profile and app rules), profiles (every profile and its effects), check (what would be decided for an action class and app).',
+    description: 'Policy: show (the caller\'s profile, app rules and the systemChrome preference), profiles (every profile and its effects), check (what would be decided for an action class and app).',
     inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
   },
 ]
@@ -244,6 +247,75 @@ const windowOf = (args: Args): number => {
   if (typeof w !== 'number' || !Number.isInteger(w)) throw bad('window must be a window number')
   return w
 }
+
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+/** `120,40` as a point. */
+const xy = (value: string): { x: number; y: number } | undefined => {
+  const m = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(value)
+  return m ? { x: Number(m[1]), y: Number(m[2]) } : undefined
+}
+/** `<shot id>:x,y` as a shot point. */
+const shotXy = (value: string): { shot: string; x: number; y: number } | undefined => {
+  const at = value.lastIndexOf(':'), p = at > 0 ? xy(value.slice(at + 1)) : undefined
+  return p ? { shot: value.slice(0, at), ...p } : undefined
+}
+const pointOf = (value: unknown, what: string): { x: number; y: number } => {
+  const p = typeof value === 'string' ? xy(value) : isObject(value) && finite(value.x) && finite(value.y) ? { x: value.x, y: value.y } : undefined
+  if (!p) throw bad(`${what}: a point is {x, y} or "x,y"`)
+  return p
+}
+
+/**
+ * A desktop_act target in either spelling, as the session takes it: `{ref}`, `{point: {x, y}}` or `{shot, x, y}`.
+ * Strings are `ref:e12` (or a bare ref), `point:120,40` (or a bare `120,40`) and `shot:<id>:x,y`.
+ */
+export function actTargetOf(value: unknown, what = 'target'): Record<string, unknown> {
+  const wrong = (): ScreenRefusal => bad(`${what} is {ref}, {point: {x, y}} or {shot, x, y}, or a string: "ref:e12", "point:120,40", "shot:<id>:x,y"`)
+  if (typeof value === 'string') {
+    const text = value.trim()
+    if (text.startsWith('point:')) return { point: pointOf(text.slice(6), what) }
+    if (text.startsWith('shot:')) { const s = shotXy(text.slice(5)); if (!s) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); return s }
+    const bare = xy(text)
+    if (bare) return { point: bare }
+    const ref = text.replace(/^ref:/, '')
+    if (!ref || /\s/.test(ref)) throw wrong()
+    return { ref }
+  }
+  if (!isObject(value)) throw wrong()
+  if (typeof value.ref === 'string' && value.ref) return { ref: value.ref }
+  if (value.point !== undefined) return { point: pointOf(value.point, what) }
+  const nested = isObject(value.shotPoint) ? value.shotPoint : value
+  if (typeof nested.shot === 'string') { if (!finite(nested.x) || !finite(nested.y)) throw bad(`${what}: a shot point is {shot, x, y}`); return { shot: nested.shot, x: nested.x, y: nested.y } }
+  if (finite(value.x) && finite(value.y)) return { point: { x: value.x, y: value.y } }
+  throw wrong()
+}
+
+/**
+ * A desktop_intent target in either spelling. A string is a name unless it starts with `ref:`, `point:`, `shot:`,
+ * `selector:`, `text:`, `name:`, `role:` or `description:`. An object is a target spec; `{shot, x, y}` and `{x, y}`
+ * are taken as the shot point and the point they plainly are.
+ */
+export function intentTargetOf(value: unknown, what = 'target'): unknown {
+  if (typeof value === 'string') {
+    const m = /^(ref|point|shot|selector|text|name|role|description):(.*)$/s.exec(value)
+    if (!m) return value
+    if (m[1] === 'point') return { point: pointOf(m[2], what) }
+    if (m[1] === 'shot') { const s = shotXy(m[2]!); if (!s) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); return { shotPoint: s } }
+    return { [m[1]!]: m[2] }
+  }
+  if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, text, selector, point, shotPoint, description`)
+  const { shot, x, y, ...rest } = value
+  const out: Record<string, unknown> = typeof shot === 'string' ? { ...rest, shotPoint: { shot, x, y } } : finite(x) && finite(y) && rest.point === undefined ? { ...rest, point: { x, y } } : { ...value }
+  if (out.point !== undefined) out.point = pointOf(out.point, what)
+  if (out.shotPoint !== undefined) {
+    const s = out.shotPoint
+    if (typeof s === 'string') { const parsed = shotXy(s.replace(/^shot:/, '')); if (!parsed) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); out.shotPoint = parsed }
+    else if (!isObject(s) || typeof s.shot !== 'string' || !finite(s.x) || !finite(s.y)) throw bad(`${what}: a shot point is {shot, x, y}`)
+  }
+  return out
+}
+
 const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(keys.filter(k => args[k] !== undefined && args[k] !== null).map(k => [k, args[k]]))
 
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
@@ -254,7 +326,9 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     case 'desktop_intent': {
       if (!INTENT_VERBS.includes(args.verb as Intent['verb'])) throw bad(`verb is one of ${INTENT_VERBS.join(', ')}`)
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
-      const intent = { ...pick(args, ['verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs']), window: windowOf(args) } as unknown as Intent
+      const picked = pick(args, ['verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
+      for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
+      const intent = { ...picked, window: windowOf(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
     case 'desktop_windows': return { windows: await session.windows(caller) }
@@ -262,7 +336,13 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     case 'desktop_ax': return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'maxBytes']) })
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
-      const request = { ...pick(args, ['act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive']), window: windowOf(args) } as unknown as SessionActRequest
+      const picked = pick(args, ['act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
+      for (const key of ['target', 'to']) if (picked[key] !== undefined) picked[key] = actTargetOf(picked[key], key)
+      if (picked.path !== undefined) {
+        if (!Array.isArray(picked.path)) throw bad('path is a list of targets')
+        picked.path = picked.path.map((p, i) => actTargetOf(p, `path[${i}]`))
+      }
+      const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
       return session.act(caller, request)
     }
     case 'desktop_vla': return { results: await session.vla(caller, { window: windowOf(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) }) }
@@ -297,7 +377,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       }
       if (action !== 'show') throw bad('action is show, profiles or check')
       const binding = session.policy.profileFor(who)
-      return { caller: who.id, profile: binding.profile, source: binding.source, bundles: session.policy.bundleRules(), ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
+      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles: session.policy.bundleRules(), ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     default: throw bad(`unknown tool ${name}`)
   }

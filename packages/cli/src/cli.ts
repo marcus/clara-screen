@@ -6,7 +6,7 @@
  */
 import { BACKEND_IDS, ScreenRefusal, VlaBackend } from '../../core/src/index.ts'
 import { readFileSync } from 'node:fs'
-import { TOOLS, VERSION, callTool, createRuntime, runtimeOptionsFromArgv, serveStdio, toolFailed } from './mcp.ts'
+import { TOOLS, VERSION, actTargetOf, callTool, createRuntime, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -24,8 +24,9 @@ Commands
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
   act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
-         [--target T] [--to T] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
+         [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
+         drag also takes --from P for --target, as intent drag does; --method foreground takes the foreground itself
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
@@ -36,7 +37,8 @@ Commands
   call <tool> [--args '{...}']          run any tool with JSON arguments
   mcp                                   serve MCP on stdio (same as clara-screen-mcp)
 
-A target T is a name ("Save"), or ref:e12, point:120,40, selector:#save, text:Save, or JSON.
+A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
+An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
 
 Options
   --socket <path|off>     helper socket (CLARA_SCREEN_SOCKET); off for a host with no helper
@@ -80,28 +82,19 @@ const number = (flags: Parsed['flags'], name: string): number | undefined => {
   return n
 }
 const json = (value: string, name: string): unknown => { try { return JSON.parse(value) } catch { throw new UsageError(`--${name} must be JSON`) } }
-const pointOf = (value: string, name: string): { x: number; y: number } => {
-  const [x, y] = value.split(',').map(Number)
-  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new UsageError(`--${name} point must be x,y`)
-  return { x: x!, y: y! }
-}
+/** A mistake in a target is a mistake in the command line. */
+const usage = <T>(parse: () => T): T => { try { return parse() } catch (error) { throw error instanceof ScreenRefusal ? new UsageError(`--${error.message}`) : error } }
 
-/** An intent target: a name, `ref:`, `point:`, `selector:`, `text:` or JSON. */
+/** An intent target: a name, `ref:`, `point:`, `shot:`, `selector:`, `text:` or JSON. The tool reads the same spellings. */
 function target(value: string | undefined, name: string): unknown {
   if (value === undefined) return undefined
-  if (value.startsWith('{')) return json(value, name)
-  const m = /^(ref|point|selector|text|name|role):(.*)$/s.exec(value)
-  if (!m) return value
-  return m[1] === 'point' ? { point: pointOf(m[2]!, name) } : { [m[1]!]: m[2] }
+  return usage(() => intentTargetOf(value.startsWith('{') ? json(value, name) : value, name))
 }
 
-/** An act target: `ref:e12`, a bare ref, `point:x,y`, `x,y`, or JSON. */
+/** An act target: `ref:e12`, a bare ref, `point:x,y`, `x,y`, `shot:<id>:x,y`, or JSON. */
 function actTarget(value: string | undefined, name: string): unknown {
   if (value === undefined) return undefined
-  if (value.startsWith('{')) return json(value, name)
-  if (value.startsWith('point:')) return { point: pointOf(value.slice(6), name) }
-  if (/^-?[\d.]+,-?[\d.]+$/.test(value)) return { point: pointOf(value, name) }
-  return { ref: value.replace(/^ref:/, '') }
+  return usage(() => actTargetOf(value.startsWith('{') ? json(value, name) : value, name))
 }
 
 const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
@@ -139,7 +132,8 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       return {
         name: 'desktop_act',
         args: defined({
-          act: sub.replace(/-/g, '_'), window, target: actTarget(text(flags, 'target'), 'target'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
+          // `--from` is what intent drag calls the start, so act takes it too.
+          act: sub.replace(/-/g, '_'), window, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
           text: text(flags, 'text'), keys: text(flags, 'keys')?.split(',').map(s => s.trim()).filter(Boolean), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
           unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),

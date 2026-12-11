@@ -13,6 +13,8 @@ export type ScreenErrorCode =
   | 'stopped' | 'locked'
   // policy
   | 'hidden_app' | 'look_only' | 'policy_denied' | 'approval_denied' | 'approval_unavailable'
+  // the person said no when asked to hand over the foreground: not retryable, and no other route gets around it
+  | 'user_denied'
   // lookups and input
   | 'no_window' | 'no_shot' | 'bad_point' | 'bad_request' | 'bad_config'
   // infrastructure
@@ -61,6 +63,8 @@ export interface WindowInfo {
   onScreen?: boolean
   /** Bumped by the capability layer when the window's content structure changes. */
   generation?: number
+  /** The window is part of macOS itself (menu bar extras, the Dock, Control Center). Listed unless `systemChrome` is switched off. */
+  systemChrome?: boolean
 }
 
 export interface DisplayInfo { display: number; frame: Frame; scale: number; main?: boolean }

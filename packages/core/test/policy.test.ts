@@ -271,7 +271,7 @@ test('refusalFor turns a decision into a ScreenRefusal', async () => {
 
 test('an empty or missing config parses to the defaults', () => {
   for (const input of [undefined, null, {}, '{}']) {
-    assert.deepEqual(parsePolicyConfig(input), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {} }, warnings: [], migrated: false })
+    assert.deepEqual(parsePolicyConfig(input), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
   }
   assert.equal(parsePolicyConfig([1]).warnings.length, 1)
 })
@@ -283,6 +283,7 @@ test('a full config round-trips through serialize and parse', () => {
     callers: { 'agent-1': 'unattended' },
     trustTiers: { trusted: 'concurrent' },
     profiles: { careful: { ...careful, description: 'slow and steady', idleOnlyForeground: true } },
+    systemChrome: true,
   }
   const text = serializePolicyConfig(config)
   assert.ok(text.endsWith('\n'))
@@ -294,7 +295,7 @@ test('a full config round-trips through serialize and parse', () => {
 })
 
 test('serialize fills in defaults for a sparse config', () => {
-  assert.deepEqual(JSON.parse(serializePolicyConfig({})), { version: 1, defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {} })
+  assert.deepEqual(JSON.parse(serializePolicyConfig({})), { version: 1, defaultProfile: 'concurrent', systemChrome: true, bundles: {}, callers: {}, trustTiers: {}, profiles: {} })
 })
 
 test('a legacy clara-ui screen-control.json migrates its app rules', () => {
@@ -302,7 +303,7 @@ test('a legacy clara-ui screen-control.json migrates its app rules', () => {
   const { config, warnings, migrated } = parsePolicyConfig(JSON.stringify(legacy))
   assert.equal(migrated, true)
   assert.deepEqual(warnings, [])
-  assert.deepEqual(config, { defaultProfile: 'concurrent', bundles: legacy.apps, callers: {}, trustTiers: {}, profiles: {} })
+  assert.deepEqual(config, { defaultProfile: 'concurrent', bundles: legacy.apps, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true })
   const saved = JSON.parse(serializePolicyConfig(config))
   assert.equal(saved.apps, undefined)
   assert.equal(parsePolicyConfig(saved).migrated, false)
@@ -312,7 +313,7 @@ test('a legacy clara-ui screen-control.json migrates its app rules', () => {
 
 test('legacy junk is dropped the way clara-ui dropped it, and bundles win over apps', () => {
   assert.deepEqual(parsePolicyConfig({ apps: { 'not a bundle': 'look', 'com.example.A': 'look' } }).config.bundles, { 'com.example.A': 'look' })
-  assert.deepEqual(parsePolicyConfig({ apps: 'nope' }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {} }, warnings: [], migrated: false })
+  assert.deepEqual(parsePolicyConfig({ apps: 'nope' }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
   const both = parsePolicyConfig({ version: 1, apps: { 'com.example.A': 'look' }, bundles: { 'com.example.A': 'drive' } })
   assert.deepEqual(both.config.bundles, { 'com.example.A': 'drive' })
   assert.equal(both.migrated, false)
@@ -336,6 +337,7 @@ test('entries that cannot be understood fall to the stricter reading, with a war
     callers: { 'agent-1': 'readonly', 'agent-2': 'half' },
     trustTiers: { trusted: 'readonly' },
     profiles: { half: { name: 'half', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny' } } },
+    systemChrome: true,
   })
   assert.equal(warnings.length, 12)
   assert.ok(warnings.includes('app com.example.A has unknown access hiden; hiding it'))
@@ -347,4 +349,29 @@ test('entries that cannot be understood fall to the stricter reading, with a war
 
 test('text that is not JSON is refused rather than read as an empty policy', () => {
   assert.throws(() => parsePolicyConfig('{ apps: '), badConfig)
+})
+
+// Preferences
+
+test('system chrome is a preference that is on by default, under every profile, and only a plain false switches it off', () => {
+  assert.equal(new PolicyEngine().systemChrome, true)
+  for (const name of Object.keys(BUILTIN_PROFILES)) assert.equal(withProfile(name).systemChrome, true, name)
+  assert.equal(new PolicyEngine({ systemChrome: false }).systemChrome, false)
+  assert.equal(withProfile('unattended', { systemChrome: false }).systemChrome, false)
+  // It decides no request: what may be done to a window is still the profile and the app rule.
+  assert.deepEqual(effects(new PolicyEngine({ systemChrome: false })), effects(new PolicyEngine()))
+
+  assert.equal(parsePolicyConfig({}).config.systemChrome, true)
+  assert.deepEqual([parsePolicyConfig({ systemChrome: false }).config.systemChrome, parsePolicyConfig({ systemChrome: false }).warnings], [false, []])
+  assert.equal(parsePolicyConfig({ systemChrome: true }).config.systemChrome, true)
+  // Read loosely, and the loose reading of a preference is its default.
+  for (const junk of ['false', 0, null, 'off']) {
+    const { config, warnings } = parsePolicyConfig({ systemChrome: junk })
+    assert.deepEqual([config.systemChrome, warnings.length], [true, 1], String(junk))
+    assert.match(warnings[0]!, /systemChrome is true or false/)
+  }
+  const saved = serializePolicyConfig({ systemChrome: false })
+  assert.equal(JSON.parse(saved).systemChrome, false)
+  assert.equal(parsePolicyConfig(saved).config.systemChrome, false)
+  assert.equal(new PolicyEngine(parsePolicyConfig(saved).config).systemChrome, false)
 })
