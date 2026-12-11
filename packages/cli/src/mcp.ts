@@ -1,0 +1,344 @@
+#!/usr/bin/env node
+/**
+ * clara-screen as a stdio MCP server: JSON-RPC 2.0, one message per line, no SDK. The same tool table backs the
+ * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
+ *
+ * Porcelain: desktop_intent. Plumbing: desktop_windows, desktop_look, desktop_ax, desktop_act, desktop_vla,
+ * desktop_cdp, desktop_lease, desktop_health, desktop_policy.
+ */
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { homedir, userInfo } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import {
+  ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, ScreenRefusal,
+  SocketHelperPort, VlaBackend, parsePolicyConfig,
+} from '../../core/src/index.ts'
+import type { ActionClass, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget } from '../../core/src/index.ts'
+
+export const VERSION = '0.1.0'
+export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
+
+// Runtime: what both the CLI and the server are built on
+
+export interface RuntimeOptions {
+  /** Path to the helper socket, or `off` for a host with no helper. */
+  socket?: string
+  vlaUrls?: string[]
+  /** `http://host:port` of a browser's DevTools endpoint, or a page's `ws://` URL. */
+  cdpUrl?: string
+  /** A real window number the page belongs to. Without it the page is a virtual window, -1. */
+  cdpWindow?: number
+  policyPath?: string
+  /** Overrides the policy file's default profile. */
+  profile?: string
+  caller?: string
+  surface?: SurfaceTarget
+  /** Append the audit trail here as JSON lines. */
+  auditPath?: string
+  /** For tests: a helper port to use instead of the socket. */
+  helper?: HelperPort
+}
+
+export interface Runtime { session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string }
+
+const env = (name: string): string | undefined => process.env[name] || undefined
+const list = (value: string | undefined): string[] => (value ?? '').split(',').map(s => s.trim()).filter(Boolean)
+
+export async function createRuntime(options: RuntimeOptions = {}): Promise<Runtime> {
+  const warnings: string[] = []
+  const socket = options.socket ?? env('CLARA_SCREEN_SOCKET')
+  const helper: HelperPort = options.helper ?? (socket === 'off' ? new OffHelperPort() : new SocketHelperPort(socket ? { path: socket } : {}))
+  const cdpUrl = options.cdpUrl ?? env('CLARA_SCREEN_CDP_URL')
+  const surface = options.surface ?? (socket === 'off' && cdpUrl ? 'headless-cdp' : 'local-macos')
+  const vlaUrls = options.vlaUrls?.length ? options.vlaUrls : list(env('CLARA_SCREEN_VLA_URLS'))
+  const registry = new CapabilityRegistry({ surface, helper, vla: new VlaBackend({ endpoints: vlaUrls, surface }) })
+
+  if (cdpUrl) {
+    try {
+      const page = /^wss?:/.test(cdpUrl) ? new CdpBackend({ wsUrl: cdpUrl, surface }) : await CdpBackend.discover(cdpUrl, { surface })
+      registry.attachCdp(page, options.cdpWindow !== undefined ? { window: options.cdpWindow } : {})
+    } catch (error) { warnings.push(`cdp: ${error instanceof Error ? error.message : String(error)}`) }
+  }
+
+  const defaultPath = join(homedir(), '.config/clara-screen/policy.json')
+  const policyPath = options.policyPath ?? env('CLARA_SCREEN_POLICY') ?? (existsSync(defaultPath) ? defaultPath : undefined)
+  let config: PolicyConfig = {}
+  if (policyPath) {
+    const parsed = parsePolicyConfig(readFileSync(policyPath, 'utf8'))
+    config = parsed.config
+    warnings.push(...parsed.warnings.map(w => `policy: ${w}`))
+  }
+  if (options.profile) config = { ...config, defaultProfile: options.profile }
+
+  const auditPath = options.auditPath ?? env('CLARA_SCREEN_AUDIT')
+  const audit: AuditSink | undefined = auditPath ? { record: entry => appendFileSync(auditPath, JSON.stringify(entry) + '\n') } : undefined
+  const id = options.caller ?? env('CLARA_SCREEN_CALLER') ?? `cli-${userInfo().username}`
+  const session = new DesktopSession({ registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}) })
+  return { session, registry, caller: { id, name: id }, warnings, ...(policyPath ? { policyPath } : {}) }
+}
+
+// Tools
+
+export interface ToolDef { name: string; description: string; inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[] } }
+
+const WINDOW = { type: 'integer', description: 'Window number from desktop_windows. Pages attached over CDP have numbers below zero.' }
+const TARGET = {
+  description: 'What to act on: a name as a string, or an object with any of ref, role, name, text, selector, point {x,y} (window points), shotPoint {shot,x,y} (pixels of a desktop_look image), description.',
+  anyOf: [{ type: 'string' }, { type: 'object' }],
+}
+const POINT_TARGET = { type: 'object', description: '{ref} from desktop_ax, {point:{x,y}} in window points, or {shot,x,y} in the pixels of a desktop_look image.' }
+
+export const TOOLS: readonly ToolDef[] = [
+  {
+    name: 'desktop_intent',
+    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error. strategy pins one route family; strategy vla with no pointer model reachable fails as vla_unavailable.`,
+    inputSchema: {
+      type: 'object', required: ['verb', 'window'],
+      properties: {
+        verb: { type: 'string', enum: [...INTENT_VERBS] }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
+        text: { type: 'string', description: 'set_field: the text to put in the field.' },
+        path: { type: 'array', items: { type: 'string' }, description: 'menu: item names from the menu bar down, such as ["File", "Export", "PNG"].' },
+        targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
+        container: TARGET,
+        strategy: { type: 'string', enum: [...STRATEGIES] },
+        hint: { type: 'string', description: 'The instruction for a pointer model, instead of one built from the target.' },
+        button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' }, submit: { type: 'boolean' },
+        direction: { type: 'string', enum: ['down', 'up'] }, maxSteps: { type: 'integer' }, step: { type: 'number' }, timeoutMs: { type: 'integer' },
+      },
+    },
+  },
+  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here.', inputSchema: { type: 'object', properties: {} } },
+  {
+    name: 'desktop_look',
+    description: 'Screenshot a window. Returns a shot id and the image path; shot pixels can be used as targets.',
+    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer' }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+  },
+  {
+    name: 'desktop_ax',
+    description: 'Read a window as text with element refs (accessibility tree; for a page, an outline of its controls).',
+    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, ref: { type: 'string' }, menubar: { type: 'boolean' }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, maxBytes: { type: 'integer' } } },
+  },
+  {
+    name: 'desktop_act',
+    description: 'One low-level act, delivered exactly as asked. method: auto, ax, event (background, window-targeted), foreground (real pointer), cdp (the attached page).',
+    inputSchema: {
+      type: 'object', required: ['act', 'window'],
+      properties: {
+        act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: POINT_TARGET, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
+        method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
+        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string' },
+        dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'desktop_vla',
+    description: 'Give a pointer model (optional; Dexter-1 or any vla_protocol server) one instruction or several for a window. Fails as vla_unavailable when none is configured or reachable.',
+    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, instruction: { type: 'string' }, instructions: { type: 'array', items: { type: 'string' } }, endRule: { type: 'string', enum: ['release', 'status'] }, timeoutMs: { type: 'integer' }, foreground: { type: 'boolean' }, warmup: { type: 'boolean' } } },
+  },
+  {
+    name: 'desktop_cdp',
+    description: 'Send any Chrome DevTools Protocol method to the page attached to a window.',
+    inputSchema: { type: 'object', required: ['window', 'method'], properties: { window: WINDOW, method: { type: 'string' }, params: { type: 'object' } } },
+  },
+  {
+    name: 'desktop_lease',
+    description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. Input calls hold their window on their own.',
+    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground".' } } },
+  },
+  {
+    name: 'desktop_health',
+    description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla), any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, and the pointer model endpoints.',
+    inputSchema: { type: 'object', properties: { force: { type: 'boolean', description: 'Probe again, ignoring cached results and open circuits.' } } },
+  },
+  {
+    name: 'desktop_policy',
+    description: 'Policy: show (the caller\'s profile and app rules), profiles (every profile and its effects), check (what would be decided for an action class and app).',
+    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
+  },
+]
+
+type Args = Record<string, unknown>
+const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message)
+const windowOf = (args: Args): number => {
+  const w = typeof args.window === 'string' && /^-?\d+$/.test(args.window) ? Number(args.window) : args.window
+  if (typeof w !== 'number' || !Number.isInteger(w)) throw bad('window must be a window number')
+  return w
+}
+const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(keys.filter(k => args[k] !== undefined && args[k] !== null).map(k => [k, args[k]]))
+
+/** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
+export async function callTool(runtime: Runtime, name: string, args: Args = {}): Promise<unknown> {
+  const { session, registry } = runtime
+  const caller = runtime.caller
+  switch (name) {
+    case 'desktop_intent': {
+      if (!INTENT_VERBS.includes(args.verb as Intent['verb'])) throw bad(`verb is one of ${INTENT_VERBS.join(', ')}`)
+      if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
+      const intent = { ...pick(args, ['verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs']), window: windowOf(args) } as unknown as Intent
+      return session.intent(caller, intent)
+    }
+    case 'desktop_windows': return { windows: await session.windows(caller) }
+    case 'desktop_look': return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']) })
+    case 'desktop_ax': return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'maxBytes']) })
+    case 'desktop_act': {
+      if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
+      const request = { ...pick(args, ['act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive']), window: windowOf(args) } as unknown as SessionActRequest
+      return session.act(caller, request)
+    }
+    case 'desktop_vla': return { results: await session.vla(caller, { window: windowOf(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) }) }
+    case 'desktop_cdp': {
+      if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
+      return { result: await session.cdp(caller, { window: windowOf(args), method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }) }
+    }
+    case 'desktop_lease': {
+      const action = args.action ?? 'list'
+      if (action === 'list') return { leases: session.leases.all().map(l => ({ key: l.key, caller: l.caller.id, since: l.since, lastInput: l.lastInput })) }
+      const key = args.window === 'foreground' ? 'foreground' as const : windowOf(args)
+      if (action === 'hold') { const lease = await session.lease(caller, key); return { held: true, key: lease.key, lease: lease.id } }
+      if (action === 'release') { session.release(caller, key); return { released: true, key } }
+      throw bad('action is list, hold or release')
+    }
+    case 'desktop_health': {
+      const health = await session.health({ force: args.force === true })
+      return { ...health, vla: registry.vla?.status() ?? { configured: false, queued: 0, endpoints: [] }, ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
+    }
+    case 'desktop_policy': {
+      const who: Caller = { ...caller, ...(typeof args.caller === 'string' ? { id: args.caller, name: args.caller } : {}), ...(typeof args.trustTier === 'string' ? { trustTier: args.trustTier } : {}) }
+      const action = args.action ?? 'show'
+      if (action === 'profiles') return { profiles: session.policy.profiles() }
+      if (action === 'check') {
+        if (!ACTION_CLASSES.includes(args.actionClass as ActionClass)) throw bad(`actionClass is one of ${ACTION_CLASSES.join(', ')}`)
+        return session.policy.evaluate({ caller: who, actionClass: args.actionClass as ActionClass, ...(typeof args.bundle === 'string' ? { bundle: args.bundle } : {}), ...(typeof args.userActive === 'boolean' ? { userActive: args.userActive } : {}) })
+      }
+      if (action !== 'show') throw bad('action is show, profiles or check')
+      const binding = session.policy.profileFor(who)
+      return { caller: who.id, profile: binding.profile, source: binding.source, bundles: session.policy.bundleRules(), ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
+    }
+    default: throw bad(`unknown tool ${name}`)
+  }
+}
+
+// JSON-RPC
+
+export interface JsonRpcMessage { jsonrpc?: string; id?: string | number | null; method?: string; params?: any }
+export interface JsonRpcResponse { jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string; data?: unknown } }
+
+const rpcError = (id: JsonRpcMessage['id'], code: number, message: string): JsonRpcResponse => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } })
+
+export class McpServer {
+  private runtime: Runtime
+  initialized = false
+  constructor(runtime: Runtime) { this.runtime = runtime }
+
+  /** One message in, one response out; nothing for a notification. */
+  async handle(message: unknown): Promise<JsonRpcResponse | undefined> {
+    if (!message || typeof message !== 'object' || Array.isArray(message)) return rpcError(null, -32600, 'a request must be an object')
+    const { id, method, params } = message as JsonRpcMessage
+    if ((message as JsonRpcMessage).jsonrpc !== '2.0' || typeof method !== 'string') return rpcError(id, -32600, 'not a JSON-RPC 2.0 request')
+    const notification = id === undefined
+    const reply = (result: unknown): JsonRpcResponse | undefined => notification ? undefined : { jsonrpc: '2.0', id: id ?? null, result }
+    switch (method) {
+      case 'initialize': {
+        const asked = params?.protocolVersion
+        // A client that names itself is the caller, unless the host already said who it is.
+        const client = params?.clientInfo?.name
+        if (typeof client === 'string' && client && !process.env.CLARA_SCREEN_CALLER && this.runtime.caller.id.startsWith('cli-')) this.runtime.caller = { id: `mcp-${client}-${process.pid}`, name: client }
+        return reply({
+          protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'clara-screen', version: VERSION },
+          instructions: 'See and drive desktop windows. Start with desktop_windows, then desktop_ax or desktop_look. Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. A result with a blocker needs a person: stop and say so.',
+        })
+      }
+      case 'notifications/initialized': this.initialized = true; return undefined
+      case 'ping': return reply({})
+      case 'tools/list': return reply({ tools: TOOLS })
+      case 'tools/call': {
+        const name = params?.name
+        if (typeof name !== 'string' || !TOOLS.some(t => t.name === name)) return notification ? undefined : rpcError(id, -32602, `unknown tool ${String(name)}`)
+        const args: Args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}
+        try {
+          const result = await callTool(this.runtime, name, args)
+          const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]
+          if (name === 'desktop_look' && args.image !== false) {
+            try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
+          }
+          const failed = name === 'desktop_intent' && (result as { ok?: boolean }).ok === false
+          return reply({ content, structuredContent: result, isError: failed })
+        } catch (error) {
+          const body = error instanceof ScreenRefusal ? { error: error.toJSON() } : { error: { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
+          return reply({ content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body, isError: true })
+        }
+      }
+      default:
+        if (notification) return undefined
+        return rpcError(id, -32601, `method ${method} is not supported`)
+    }
+  }
+
+  /** A line of input as the line to write back, if any. Batches are answered as batches. */
+  async handleLine(line: string): Promise<string | undefined> {
+    let parsed: unknown
+    try { parsed = JSON.parse(line) } catch { return JSON.stringify(rpcError(null, -32700, 'not JSON')) }
+    if (Array.isArray(parsed)) {
+      if (!parsed.length) return JSON.stringify(rpcError(null, -32600, 'an empty batch'))
+      const replies = (await Promise.all(parsed.map(m => this.handle(m)))).filter(r => r !== undefined)
+      return replies.length ? JSON.stringify(replies) : undefined
+    }
+    const response = await this.handle(parsed)
+    return response ? JSON.stringify(response) : undefined
+  }
+}
+
+/** Serves until stdin closes. Requests run concurrently; each answer is written whole on its own line. */
+export function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout): Promise<void> {
+  const server = new McpServer(runtime)
+  const lines = createInterface({ input, crlfDelay: Infinity })
+  const running = new Set<Promise<void>>()
+  lines.on('line', line => {
+    if (!line.trim()) return
+    const job: Promise<void> = server.handleLine(line).then(out => { if (out) output.write(out + '\n') }, error => { process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`) }).finally(() => running.delete(job))
+    running.add(job)
+  })
+  return new Promise(resolve => lines.on('close', () => { void Promise.allSettled([...running]).then(() => { runtime.session.close(); resolve() }) }))
+}
+
+/** `--name value` and `--name=value` flags for the server's own command line. */
+export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
+  const options: RuntimeOptions = {}
+  const vla: string[] = []
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (!arg.startsWith('--')) continue
+    const eq = arg.indexOf('=')
+    const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
+    const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1]
+    if (value === undefined) continue
+    const used = (): void => { if (eq < 0) i++ }
+    switch (name) {
+      case 'socket': options.socket = value; used(); break
+      case 'vla-url': vla.push(...list(value)); used(); break
+      case 'cdp-url': options.cdpUrl = value; used(); break
+      case 'cdp-window': options.cdpWindow = Number(value); used(); break
+      case 'policy': options.policyPath = value; used(); break
+      case 'profile': options.profile = value; used(); break
+      case 'caller': options.caller = value; used(); break
+      case 'surface': options.surface = value as SurfaceTarget; used(); break
+      case 'audit': options.auditPath = value; used(); break
+      default: break
+    }
+  }
+  if (vla.length) options.vlaUrls = vla
+  return options
+}
+
+if (import.meta.main) {
+  process.title = 'clara-screen-mcp'
+  createRuntime(runtimeOptionsFromArgv(process.argv.slice(2))).then(runtime => serveStdio(runtime)).then(() => process.exit(0), error => {
+    process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`)
+    process.exit(1)
+  })
+}

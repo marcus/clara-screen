@@ -1,0 +1,849 @@
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { CapabilityRegistry, CdpBackend, VlaBackend, decodeVla, encodeVla } from '../src/capabilities/index.ts'
+import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow } from '../src/capabilities/index.ts'
+import { PolicyEngine } from '../src/policy/index.ts'
+import type { PolicyConfig } from '../src/policy/index.ts'
+import { AUTO_ROUTES, DesktopSession, IntentRouter, describeTarget } from '../src/router/index.ts'
+import type { SessionOptions } from '../src/router/index.ts'
+import { ScreenRefusal } from '../src/types.ts'
+import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
+
+const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+const MAIL = 11, NOTES = 12, VAULT = 13, SETTINGS = 14, NAMELESS = 15
+const alice: Caller = { id: 'agent-a', name: 'Agent A', colour: '#e55' }
+const bob: Caller = { id: 'agent-b', name: 'Agent B', colour: '#55e' }
+
+const TREE = [
+  'e1 AXWindow "Inbox"',
+  '  e3 AXButton "Save" press 10,20 80x24',
+  '  e5 AXTextField "Subject" value="" 10,60 300x24',
+  '  e7 AXScrollArea "Messages" 0,100 800x500',
+  '    e8 AXStaticText "Message 1"',
+].join('\n')
+
+/** A desktop that is not there: windows, trees and acts are scripted, and everything asked of it is remembered. */
+class Desktop implements HelperPort {
+  calls: { op: string; fields: Record<string, any> }[] = []
+  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true } }
+  windows: Record<string, unknown>[] = [
+    { window: MAIL, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true },
+    { window: NOTES, pid: 2, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 100, y: 100, width: 600, height: 400 }, onscreen: true },
+    { window: VAULT, pid: 3, bundle: 'com.1password.1password', app: '1Password', title: 'Vault', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
+    { window: SETTINGS, pid: 4, bundle: 'com.apple.systempreferences', app: 'System Settings', title: 'Privacy', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
+    { window: NAMELESS, pid: 5, bundle: '', app: 'tool', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
+  ]
+  tree: string | ((window: number) => string) = TREE
+  menubar: string[] = ['m1 AXMenuBarItem "File"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
+  private menuReads = 0
+  /** Decides each act: return a reply, or throw a refusal. */
+  onAct: (fields: Record<string, any>) => HelperReply = fields => ({ method_used: fields.method ?? 'auto' })
+  actDelayMs = 0
+  running = new Map<number, number>()
+  maxTogether = 0
+  maxPerWindow = 0
+  maxForeground = 0
+  private foregroundNow = 0
+  private listeners = new Set<(e: HelperEvent) => void>()
+  private seq = 0
+
+  async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    this.calls.push({ op, fields })
+    const f = fields as Record<string, any>
+    switch (op) {
+      case 'hello': return this.hello
+      case 'windows': if (this.hello.locked) throw new ScreenRefusal('locked', 'the screen is locked or asleep'); return { windows: this.windows }
+      case 'ax_tree': {
+        const text = f.menubar ? this.menubar[Math.min(this.menuReads++, this.menubar.length - 1)]! : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
+        // Like the helper: a query keeps the lines that contain it.
+        const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
+        return { text: lines.join('\n'), refs: lines.length, truncated: false, window: f.window, generation: 1 }
+      }
+      case 'capture': return { path: `/tmp/shot-${f.target.window}.jpg`, size: { width: 1600, height: 1200 }, scale: 2, frame: this.windows.find(w => w.window === f.target.window)!.frame, window: f.target.window, generation: 1 }
+      case 'stream_start': return { stream: `S${f.window}`, window: f.window, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600, fps: 15 }
+      case 'stream_frame': return { stream: f.stream, seq: ++this.seq, ts_ms: this.seq, width: 800, height: 600, jpeg_base64: '/9j/2Q==' }
+      case 'act': {
+        const fg = f.method === 'foreground'
+        this.running.set(f.window, (this.running.get(f.window) ?? 0) + 1)
+        if (fg) this.foregroundNow += 1
+        this.maxPerWindow = Math.max(this.maxPerWindow, this.running.get(f.window)!)
+        this.maxTogether = Math.max(this.maxTogether, [...this.running.values()].reduce((a, b) => a + b, 0))
+        this.maxForeground = Math.max(this.maxForeground, this.foregroundNow)
+        try {
+          if (this.actDelayMs) await sleep(this.actDelayMs)
+          return this.onAct(f)
+        } finally {
+          this.running.set(f.window, this.running.get(f.window)! - 1)
+          if (fg) this.foregroundNow -= 1
+        }
+      }
+      default: return {}
+    }
+  }
+  state(): HelperState { return { connected: true, socket: 'memory', hello: this.hello } }
+  onEvent(listener: (e: HelperEvent) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+  emit(event: HelperEvent): void { for (const l of this.listeners) l(event) }
+  of(op: string): Record<string, any>[] { return this.calls.filter(c => c.op === op).map(c => c.fields) }
+  acts(): string[] { return this.of('act').map(a => `${a.act}:${a.method}`) }
+  /** Only the named methods work; the rest are refused the way the helper would. */
+  only(...methods: string[]): void {
+    this.onAct = f => {
+      if (methods.includes(f.method)) return { method_used: f.method }
+      throw new ScreenRefusal(f.method === 'event' ? 'needs_foreground' : 'unavailable', `${f.act} by ${f.method} had no effect`, { retryable: f.method === 'event' })
+    }
+  }
+}
+
+/** A pointer model server in memory: one client at a time, scripted rows per instruction. */
+function pointerModel(options: { rows?: (text: string) => VlaRow[]; status?: 'complete' | 'impossible'; down?: boolean; delayMs?: number } = {}) {
+  const model = { connections: 0, attempts: 0, instructions: [] as string[], occupied: 0, maxOccupancy: 0, down: options.down ?? false }
+  const connect: VlaConnector = async () => {
+    model.attempts += 1
+    if (model.down) throw new Error('ECONNREFUSED')
+    model.connections += 1
+    model.occupied += 1
+    model.maxOccupancy = Math.max(model.maxOccupancy, model.occupied)
+    const inbox: Uint8Array[] = []
+    let waiter: ((data: Uint8Array) => void) | undefined
+    let open = true
+    let rows: VlaRow[] = []
+    const push = (m: VlaMessage) => { const bytes = encodeVla(m); if (waiter) { const w = waiter; waiter = undefined; w(bytes) } else inbox.push(bytes) }
+    return {
+      send(data) {
+        const m = decodeVla(data)
+        if (m.type === 'config') push({ type: 'server_config', protocol_version: 106, control_hz: 1000, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [], model: 'memory-pointer' })
+        else if (m.type === 'view') push({ type: 'view_set', capture: m.wanted })
+        else if (m.type === 'session_begin') push({ type: 'session_ready', session_id: m.session_id })
+        else if (m.type === 'session_end') push({ type: 'session_ended', session_id: m.session_id })
+        else if (m.type === 'instruction') { model.instructions.push(m.text); rows = options.rows?.(m.text) ?? [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]] }
+        else if (m.type === 'obs') {
+          const answer = () => {
+            if (m.request) {
+              const left = rows.slice(m.frame_id)
+              push({ type: 'actions', session_id: m.session_id, rows: left.length ? left : [[m.state[0], m.state[1], 0, 0, 0]], first_frame_id: m.frame_id + 1, read_frame_id: m.frame_id, inference_ms: 5, ...(options.status ? { step_status: options.status } : {}) })
+            }
+            push({ type: 'obs_ack', session_id: m.session_id, frame_id: m.frame_id })
+          }
+          if (options.delayMs) setTimeout(answer, options.delayMs); else answer()
+        }
+      },
+      recv: ms => new Promise<Uint8Array>((resolve, reject) => {
+        const ready = inbox.shift()
+        if (ready) { resolve(ready); return }
+        const timer = setTimeout(() => { waiter = undefined; reject(new Error(`no message within ${ms} ms`)) }, ms)
+        waiter = data => { clearTimeout(timer); resolve(data) }
+      }),
+      close() { if (open) { open = false; model.occupied -= 1 } },
+    }
+  }
+  return { model, vla: new VlaBackend({ endpoints: ['ws://pointer/ws'], connect, healthTimeoutMs: 200, cooldownMs: 30_000 }) }
+}
+
+/** A page whose answers are scripted. Methods are replaced on a real CdpBackend, so the router sees the real type. */
+function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; visibleAfter?: number; stuck?: boolean; present?: boolean; bundle?: string } = {}) {
+  const log: string[] = []
+  let wheels = 0
+  const at = (x: number, y: number): CdpLocated => ({ x, y, frame: { x, y, width: 0, height: 0 } })
+  const cdp = Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: script.bundle ?? 'com.google.Chrome', title: 'Board', webSocket: () => { throw new Error('the fake page has no socket') } }), {
+    locate: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : q.point ? at(q.point.x, q.point.y) : at(100, 50); log.push(`locate ${q.selector ?? q.name ?? q.text ?? 'point'}${found ? '' : ' (none)'}`); return found },
+    click: async (x: number, y: number) => { log.push(`click ${x},${y}`) },
+    drag: async (from: { x: number; y: number }, to: { x: number; y: number }) => { log.push(`drag ${from.x},${from.y}>${to.x},${to.y}`) },
+    focus: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : at(1, 1); log.push(`focus ${q.selector ?? q.name ?? q.text}${found ? '' : ' (none)'}`); return Boolean(found) },
+    insertText: async (text: string) => { log.push(`insert ${text}`) },
+    key: async (key: string) => { log.push(`key ${key}`) },
+    wheel: async (_x: number, _y: number, _dx: number, dy: number) => { wheels += 1; log.push(`wheel ${dy}`) },
+    textState: async () => ({ present: script.present ?? false, visible: script.visibleAfter !== undefined && wheels >= script.visibleAfter, scrollTop: script.stuck ? 0 : wheels * 400, scrollLeft: 0, x: 640, y: 400 }),
+    viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
+    pageInfo: async () => ({ title: 'Board', url: 'https://kanban.example/' }),
+    screenshot: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+    evaluate: async () => 'button "Save" 10,10 80x24\nlink "Help" 10,40 40x16',
+    mouse: async (type: string, x: number, y: number) => { log.push(`${type} ${x},${y}`) },
+    blocker: async () => undefined,
+    send: async (method: string) => { log.push(`send ${method}`); return { ok: true } },
+  })
+  return { cdp, log }
+}
+
+function setup(options: { vla?: VlaBackend; page?: CdpBackend; window?: number } = {}) {
+  const desktop = new Desktop()
+  const registry = new CapabilityRegistry({ helper: desktop, ...(options.vla ? { vla: options.vla } : {}) })
+  if (options.page) registry.attachCdp(options.page, { window: options.window ?? MAIL })
+  return { desktop, registry, router: new IntentRouter(registry, { scrollSettleMs: 0 }) }
+}
+
+function sessionFor(options: Partial<SessionOptions> & { config?: PolicyConfig; vla?: VlaBackend; page?: CdpBackend } = {}) {
+  const { config, vla, page, ...rest } = options
+  const { desktop, registry } = setup({ ...(vla ? { vla } : {}), ...(page ? { page } : {}) })
+  const audit: AuditEntry[] = []
+  const session = new DesktopSession({ registry, userActive: () => false, audit: { record: e => { audit.push(e) } }, ...(config ? { policy: config } : {}), ...rest })
+  return { desktop, registry, session, audit }
+}
+
+// Routing: click
+
+test('the auto routes are the documented ones', () => {
+  assert.deepEqual(AUTO_ROUTES.click, ['ax', 'cdp', 'vla', 'window_event', 'foreground'])
+  assert.deepEqual(AUTO_ROUTES.drag, ['cdp', 'vla+cdp', 'vla+foreground', 'foreground'])
+  assert.deepEqual(AUTO_ROUTES.menu, ['ax', 'vla', 'foreground'])
+  assert.deepEqual(AUTO_ROUTES.set_field, ['ax', 'cdp', 'window_event', 'foreground'])
+  assert.deepEqual(AUTO_ROUTES.scroll_until, ['ax', 'cdp', 'window_event', 'foreground'])
+  assert.equal(AUTO_ROUTES.drag.includes('window_event'), false, 'a drag never goes through background events')
+  const { router } = setup()
+  assert.deepEqual(router.plan({ verb: 'drag', strategy: 'vla' }), ['vla+cdp', 'vla+foreground'])
+  assert.deepEqual(router.plan({ verb: 'click', strategy: 'event' }), ['window_event'])
+  assert.deepEqual(router.plan({ verb: 'drag', strategy: 'event' }), [])
+  assert.deepEqual(router.plan({ verb: 'scroll_until', strategy: 'vla' }), ['vla'])
+  assert.equal(describeTarget({ name: 'Save', role: 'AXButton' }), 'the "Save" button')
+  assert.equal(describeTarget('Buy milk'), '"Buy milk"')
+  assert.equal(describeTarget({ point: { x: 1, y: 2 } }), undefined)
+})
+
+test('click takes the first route that works: accessibility when the element is in the tree', async () => {
+  const { model, vla } = pointerModel()
+  const { desktop, router } = setup({ vla, page: fakePage().cdp })
+  const result = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.equal(result.ok, true)
+  assert.equal(result.backendUsed, 'ax')
+  assert.deepEqual(result.triedBackends, ['ax'])
+  assert.deepEqual(result.skipped, [])
+  assert.deepEqual(desktop.of('act'), [{ act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'ax' }])
+  assert.equal(result.detail?.ref, 'e3')
+  assert.ok(result.elapsedMs >= 0)
+  assert.equal(model.connections, 0, 'the pointer model is not even asked when an earlier route works')
+})
+
+test('click with Dexter healthy falls back ax > cdp > vla, and past it to events and the foreground when the model fails too', async () => {
+  const { model, vla } = pointerModel()
+  const { cdp, log } = fakePage({ locate: () => undefined })
+  const { desktop, router } = setup({ vla, page: cdp })
+  const viaModel = await router.click(MAIL, { name: 'Archive', role: 'button' })
+  assert.equal(viaModel.ok, true)
+  assert.equal(viaModel.backendUsed, 'vla')
+  assert.deepEqual(viaModel.triedBackends, ['ax', 'cdp', 'vla'])
+  assert.deepEqual(viaModel.attempts.map(a => [a.backend, a.ok, a.code ?? null]), [['ax', false, 'not_found'], ['cdp', false, 'not_found'], ['vla', true, null]])
+  assert.deepEqual(model.instructions, ['Click the "Archive" button'])
+  assert.deepEqual(log, ['locate Archive (none)', 'mouseMoved 640,400', 'mouseMoved 640,400', 'mousePressed 640,400', 'mouseMoved 640,400', 'mouseReleased 640,400'], 'the model drove the page, since one is attached')
+  assert.equal(desktop.of('act').length, 0)
+
+  // A model that never lets go: its attempt times out and the click goes on to events, then the real pointer.
+  const stuck = pointerModel({ rows: () => [[0.5, 0.5, 0, 0, 0]] })
+  const b = setup({ vla: stuck.vla })
+  b.desktop.only('foreground')
+  const viaForeground = await b.router.click(MAIL, { point: { x: 40, y: 30 }, description: 'the red dot' }, { timeoutMs: 30 })
+  assert.equal(viaForeground.ok, true)
+  assert.equal(viaForeground.backendUsed, 'foreground')
+  assert.deepEqual(viaForeground.triedBackends, ['vla', 'window_event', 'foreground'])
+  assert.deepEqual(viaForeground.attempts.map(a => a.code ?? 'ok'), ['timeout', 'needs_foreground', 'ok'])
+  assert.deepEqual(viaForeground.skipped.map(s => s.backend), ['ax', 'cdp'], 'a bare point is nothing accessibility can aim at, and no page is attached')
+  assert.deepEqual(b.desktop.acts(), ['click:event', 'click:foreground'])
+  assert.deepEqual(stuck.model.instructions, ['Click the red dot'])
+})
+
+test('click with Dexter offline or unconfigured silently skips the model and falls back to events', async () => {
+  for (const [label, vla, reason] of [
+    ['offline', pointerModel({ down: true }), /not reachable \(unreachable\)/],
+    ['unconfigured', { model: undefined, vla: new VlaBackend() }, /no pointer model endpoint is configured/],
+    ['absent', { model: undefined, vla: undefined }, /no pointer model endpoint is configured/],
+  ] as const) {
+    const { cdp } = fakePage({ locate: () => undefined })
+    const { desktop, router } = setup({ ...(vla.vla ? { vla: vla.vla } : {}), page: cdp })
+    desktop.tree = 'e1 AXWindow "Inbox"'
+    const t0 = Date.now()
+    const result = await router.click(MAIL, { name: 'Archive', point: { x: 40, y: 30 } })
+    assert.equal(result.ok, true, label)
+    assert.equal(result.backendUsed, 'window_event', label)
+    assert.deepEqual(result.triedBackends, ['ax', 'cdp', 'window_event'], label)
+    assert.deepEqual(result.skipped.map(s => s.backend), ['vla'], label)
+    assert.match(result.skipped[0]!.reason, reason, label)
+    assert.equal(result.error, undefined, label)
+    assert.ok(Date.now() - t0 < 1_000, `${label}: no waiting on a model that is not there`)
+    assert.deepEqual(desktop.acts(), ['click:event'], label)
+    if (vla.model) {
+      // The breaker is open now: a second intent does not try the endpoint again.
+      const attempts = vla.model.attempts
+      assert.equal(attempts, 1, label)
+      const again = await router.click(MAIL, { name: 'Archive', point: { x: 40, y: 30 } })
+      assert.equal(again.backendUsed, 'window_event')
+      assert.match(again.skipped[0]!.reason, /circuit_open/)
+      assert.equal(vla.model.attempts, 1)
+    }
+  }
+})
+
+test('an explicit strategy pins the route; vla with no model reachable is a structured vla_unavailable', async () => {
+  for (const vla of [pointerModel({ down: true }).vla, new VlaBackend(), undefined]) {
+    const { desktop, router } = setup(vla ? { vla } : {})
+    const result = await router.click(MAIL, { name: 'Save' }, { strategy: 'vla' })
+    assert.equal(result.ok, false)
+    assert.equal(result.error?.code, 'vla_unavailable')
+    assert.deepEqual(result.triedBackends, [])
+    assert.deepEqual(result.skipped.map(s => s.backend), ['vla'])
+    assert.equal(result.backendUsed, undefined)
+    assert.equal(desktop.of('act').length, 0, 'nothing else is tried in its place')
+    const drag = await router.drag(MAIL, 'Buy milk', 'Done', { strategy: 'vla' })
+    assert.equal(drag.error?.code, 'vla_unavailable')
+    assert.deepEqual(drag.triedBackends, [])
+  }
+
+  const { model, vla } = pointerModel()
+  const { desktop, router } = setup({ vla })
+  const pinned = await router.click(MAIL, { name: 'Save' }, { strategy: 'vla', hint: 'Click the blue Save button' })
+  assert.deepEqual([pinned.ok, pinned.backendUsed, pinned.triedBackends], [true, 'vla', ['vla']])
+  assert.deepEqual(model.instructions, ['Click the blue Save button'])
+  // The model drove the window through a stream and background events.
+  assert.deepEqual(desktop.acts(), ['click:event'])
+  assert.equal(desktop.of('stream_start').length, 1)
+  assert.equal(desktop.of('stream_stop').length, 1)
+
+  desktop.calls = []
+  desktop.only('foreground')
+  const ax = await router.click(MAIL, { name: 'Save' }, { strategy: 'ax' })
+  assert.deepEqual([ax.ok, ax.triedBackends, ax.error?.code], [false, ['ax'], 'unavailable'], 'no fallback from a pinned route')
+  const event = await router.click(MAIL, { name: 'Save' }, { strategy: 'event' })
+  assert.deepEqual([event.ok, event.triedBackends, event.error?.code, event.error?.retryable], [false, ['window_event'], 'needs_foreground', true])
+  const foreground = await router.click(MAIL, { name: 'Save' }, { strategy: 'foreground', button: 'right' })
+  assert.deepEqual([foreground.ok, foreground.backendUsed], [true, 'foreground'])
+  assert.deepEqual(desktop.of('act').at(-1), { window: MAIL, act: 'click', target: { ref: 'e3' }, button: 'right', method: 'foreground' })
+  const cdp = await router.click(MAIL, { name: 'Save' }, { strategy: 'cdp' })
+  assert.deepEqual([cdp.ok, cdp.triedBackends, cdp.error?.code], [false, [], 'unavailable'])
+  assert.match(cdp.error!.message, /no DevTools target/)
+})
+
+test('a request with nothing to aim at is refused before any backend is touched', async () => {
+  const { desktop, router } = setup()
+  assert.equal((await router.click(MAIL, {})).error?.code, 'bad_request')
+  assert.equal((await router.drag(MAIL, 'Card', {})).error?.code, 'bad_request')
+  assert.equal((await router.menu(MAIL, [])).error?.code, 'bad_request')
+  assert.equal((await router.setField(MAIL, {}, 'x')).error?.code, 'bad_request')
+  assert.equal((await router.scrollUntil(MAIL, undefined, ' ')).error?.code, 'bad_request')
+  assert.equal((await router.run({ verb: 'click', window: 1.5, target: 'Save' })).error?.code, 'bad_request')
+  assert.equal(desktop.calls.length, 0)
+})
+
+// Routing: drag
+
+test('drag goes cdp > vla+cdp > vla+foreground > foreground and never through background events', async () => {
+  // A page is attached and the model is healthy: DevTools first.
+  const healthy = pointerModel({ rows: () => [[0.1, 0.1, 0, 0, 0], [0.1, 0.1, 1, 0, 0], [0.8, 0.8, 1, 0, 0], [0.8, 0.8, 0, 0, 0]] })
+  const page = fakePage()
+  const a = setup({ vla: healthy.vla, page: page.cdp })
+  const direct = await a.router.drag(MAIL, { selector: '#card' }, { selector: '#done' })
+  assert.deepEqual([direct.ok, direct.backendUsed, direct.triedBackends], [true, 'cdp', ['cdp']])
+  assert.deepEqual(page.log, ['locate #card', 'locate #done', 'drag 100,50>100,50'])
+
+  // The page cannot find the ends: the model drags in the page.
+  const blind = fakePage({ locate: () => undefined })
+  const b = setup({ vla: healthy.vla, page: blind.cdp })
+  const viaModel = await b.router.drag(MAIL, 'Buy milk', 'Done')
+  assert.deepEqual([viaModel.ok, viaModel.backendUsed, viaModel.triedBackends], [true, 'vla+cdp', ['cdp', 'vla+cdp']])
+  assert.deepEqual(healthy.model.instructions, ['Drag "Buy milk" to "Done"'])
+  assert.deepEqual(blind.log.filter(l => l.startsWith('mousePressed') || l.startsWith('mouseReleased')), ['mousePressed 128,80', 'mouseReleased 1024,640'])
+  assert.equal(b.desktop.of('act').length, 0)
+
+  // No page: the model drags with the real pointer.
+  const c = setup({ vla: healthy.vla })
+  const real = await c.router.drag(MAIL, 'Buy milk', 'Done')
+  assert.deepEqual([real.ok, real.backendUsed, real.triedBackends], [true, 'vla+foreground', ['vla+foreground']])
+  assert.deepEqual(real.skipped.map(s => s.backend), ['cdp', 'vla+cdp'])
+  assert.deepEqual(c.desktop.acts(), ['drag:foreground'])
+
+  // No page and no model: straight to the foreground, with one attempt.
+  for (const vla of [pointerModel({ down: true }).vla, undefined]) {
+    const d = setup(vla ? { vla } : {})
+    const plain = await d.router.drag(MAIL, { point: { x: 10, y: 10 } }, { name: 'Save' })
+    assert.deepEqual([plain.ok, plain.backendUsed, plain.triedBackends], [true, 'foreground', ['foreground']])
+    assert.deepEqual(plain.skipped.map(s => s.backend), ['cdp', 'vla+cdp', 'vla+foreground'])
+    assert.deepEqual(d.desktop.of('act'), [{ window: MAIL, act: 'drag', target: { point: { x: 10, y: 10 } }, path: [{ ref: 'e3' }], method: 'foreground' }])
+  }
+
+  // Asking for background events is answered without wasting an attempt on something macOS drops.
+  const e = setup()
+  const refused = await e.router.drag(MAIL, { point: { x: 1, y: 1 } }, { point: { x: 9, y: 9 } }, { strategy: 'event' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends], [false, 'needs_foreground', []])
+  assert.equal(e.desktop.of('act').length, 0)
+  assert.equal((await e.router.drag(MAIL, 'a', 'b', { strategy: 'ax' })).error?.code, 'no_route')
+  for (const run of [a, b, c, e]) assert.equal(run.desktop.acts().some(act => act === 'drag:event'), false)
+})
+
+// Routing: set_field, menu, scroll_until
+
+test('set_field sets the value through accessibility, else focuses and inserts in the page, else types', async () => {
+  const a = setup()
+  const viaAx = await a.router.setField(MAIL, 'Subject', 'Hello', { submit: true })
+  assert.deepEqual([viaAx.ok, viaAx.backendUsed], [true, 'ax'])
+  assert.deepEqual(a.desktop.of('act'), [{ act: 'set_value', window: MAIL, target: { ref: 'e5' }, text: 'Hello', method: 'ax', confirm: true }])
+
+  const page = fakePage()
+  const b = setup({ page: page.cdp })
+  b.desktop.tree = 'e1 AXWindow "Inbox"'
+  const viaPage = await b.router.setField(MAIL, { selector: '#subject', name: 'Subject' }, 'Hello', { submit: true })
+  assert.deepEqual([viaPage.ok, viaPage.backendUsed, viaPage.triedBackends], [true, 'cdp', ['ax', 'cdp']])
+  assert.deepEqual(page.log, ['focus #subject', 'insert Hello', 'key Enter'])
+
+  const c = setup()
+  c.desktop.only('event')
+  const typed = await c.router.setField(MAIL, { ref: 'e5' }, 'Hello')
+  assert.deepEqual([typed.ok, typed.backendUsed, typed.triedBackends], [true, 'window_event', ['ax', 'window_event']])
+  assert.deepEqual(c.desktop.of('act').at(-1), { window: MAIL, act: 'type', text: 'Hello', target: { ref: 'e5' }, method: 'event' })
+  assert.equal((await c.router.setField(MAIL, 'Subject', 'x', { strategy: 'vla' })).error?.code, 'no_route')
+})
+
+test('menu walks the menu bar by accessibility, hands page menus to the model, and clicks in the foreground last', async () => {
+  const a = setup()
+  const viaAx = await a.router.menu(MAIL, ['File', 'Export', 'PNG'])
+  assert.deepEqual([viaAx.ok, viaAx.backendUsed, viaAx.triedBackends], [true, 'ax', ['ax']])
+  assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.target.ref, x.method]), [['press', 'm1', 'ax'], ['press', 'm5', 'ax'], ['press', 'm8', 'ax']])
+
+  // Accessibility presses do nothing here. For a native window the model is passed over (it cannot see the menu bar).
+  const healthy = pointerModel()
+  const b = setup({ vla: healthy.vla })
+  b.desktop.only('foreground')
+  const viaForeground = await b.router.menu(MAIL, ['File', 'Export', 'PNG'])
+  assert.deepEqual([viaForeground.ok, viaForeground.backendUsed, viaForeground.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+  assert.match(viaForeground.skipped[0]!.reason, /menu bar/)
+  assert.equal(healthy.model.instructions.length, 0)
+  assert.deepEqual(b.desktop.of('act').filter(x => x.method === 'foreground').map(x => x.target.ref), ['m1', 'm5', 'm8'])
+
+  // A page's own nested menu: one instruction per level over one connection.
+  const page = fakePage()
+  const c = setup({ vla: healthy.vla, page: page.cdp })
+  c.desktop.menubar = ['m1 AXMenuBarItem "Chrome"']
+  const viaModel = await c.router.menu(MAIL, ['File', 'Export', 'PNG'])
+  assert.deepEqual([viaModel.ok, viaModel.backendUsed, viaModel.triedBackends], [true, 'vla', ['ax', 'vla']])
+  assert.deepEqual(healthy.model.instructions, ['Click "File" in the menu bar', 'Click "Export" in the menu', 'Click "PNG" in the menu'])
+  assert.equal(healthy.model.connections, 2, 'one health probe, then one connection for the whole path')
+  assert.equal(viaModel.attempts[0]!.code, 'stale_ref')
+
+  // With the model offline the same intent goes on to the foreground and reports the missing item.
+  const d = setup({ vla: pointerModel({ down: true }).vla, page: fakePage().cdp })
+  d.desktop.menubar = ['m1 AXMenuBarItem "Chrome"']
+  const missing = await d.router.menu(MAIL, ['File', 'Export'])
+  assert.deepEqual([missing.ok, missing.triedBackends, missing.error?.code], [false, ['ax', 'foreground'], 'not_found'])
+  assert.deepEqual(missing.skipped.map(s => s.backend), ['vla'])
+})
+
+test('scroll_until scrolls a step, checks for the text itself, and stops at the end of the content', async () => {
+  // A page: wheel until the text is in view.
+  const page = fakePage({ visibleAfter: 3 })
+  const a = setup({ page: page.cdp, window: NOTES })
+  a.desktop.tree = 'e1 AXWindow "Notes"'
+  const found = await a.router.scrollUntil(NOTES, undefined, 'Chapter 9')
+  assert.deepEqual([found.ok, found.backendUsed, found.triedBackends, found.detail], [true, 'cdp', ['ax', 'cdp'], { found: true, steps: 3 }])
+  assert.deepEqual(page.log, ['wheel 400', 'wheel 400', 'wheel 400'])
+
+  // A page that stops scrolling: not found is final, no other backend is asked to scroll the same thing.
+  const stuck = fakePage({ stuck: true })
+  const b = setup({ page: stuck.cdp, window: NOTES })
+  b.desktop.tree = 'e1 AXWindow "Notes"'
+  const ended = await b.router.scrollUntil(NOTES, undefined, 'Chapter 99', { direction: 'up' })
+  assert.deepEqual([ended.ok, ended.error?.code, ended.error?.detail?.reason, ended.triedBackends], [false, 'not_found', 'end_reached', ['ax', 'cdp']])
+  assert.deepEqual(stuck.log, ['wheel -400', 'wheel -400'])
+  assert.equal(b.desktop.of('act').length, 0)
+
+  // A native window: scroll events, with the accessibility tree as the check.
+  const c = setup()
+  let scrolls = 0
+  c.desktop.onAct = f => { if (f.act === 'scroll') scrolls += 1; return { method_used: f.method } }
+  c.desktop.tree = () => ['e1 AXWindow "Inbox"', `  e8 AXStaticText "Message ${scrolls + 1}"`, ...(scrolls >= 3 ? ['  e9 AXStaticText "Message 40"'] : [])].join('\n')
+  const native = await c.router.scrollUntil(MAIL, { ref: 'e7' }, 'Message 40', { step: 8 })
+  assert.deepEqual([native.ok, native.backendUsed, native.triedBackends, native.detail], [true, 'window_event', ['ax', 'window_event'], { found: true, steps: 3 }])
+  assert.deepEqual(c.desktop.of('act').map(x => [x.act, x.target, x.dy, x.method]), Array(3).fill(['scroll', { ref: 'e7' }, 8, 'event']))
+
+  // Already in the tree: one accessibility action brings it into view.
+  const d = setup()
+  const direct = await d.router.scrollUntil(MAIL, undefined, 'Message 1')
+  assert.deepEqual([direct.ok, direct.backendUsed], [true, 'ax'])
+  assert.deepEqual(d.desktop.of('act'), [{ act: 'action', window: MAIL, target: { ref: 'e8' }, name: 'scroll_to', method: 'ax' }])
+
+  // Nothing changes when scrolling: the end is reported after two still steps.
+  const e = setup()
+  e.desktop.tree = 'e1 AXWindow "Inbox"\n  e8 AXStaticText "Message 1"'
+  const still = await e.router.scrollUntil(MAIL, undefined, 'Message 40')
+  assert.deepEqual([still.ok, still.error?.detail?.reason, still.triedBackends], [false, 'end_reached', ['ax', 'window_event']])
+  assert.deepEqual(e.desktop.of('act').map(x => x.target), [{ point: { x: 400, y: 300 } }, { point: { x: 400, y: 300 } }], 'with no container the middle of the window is scrolled')
+})
+
+test('a pointer model saying it is done scrolling is not believed without the check', async () => {
+  const { vla, model } = pointerModel({ rows: () => [[0.5, 0.5, 0, 0, -1]], status: 'complete' })
+  const hidden = fakePage({ visibleAfter: 99 })
+  const a = setup({ vla, page: hidden.cdp })
+  const unconfirmed = await a.router.scrollUntil(MAIL, undefined, 'Chapter 9', { strategy: 'vla' })
+  assert.deepEqual([unconfirmed.ok, unconfirmed.triedBackends, unconfirmed.error?.code], [false, ['vla'], 'not_found'])
+  assert.match(unconfirmed.error!.message, /status:complete.*not visible/)
+  assert.deepEqual(model.instructions, ['Scroll down until "Chapter 9" is visible'])
+
+  const shown = fakePage({ visibleAfter: 0 })
+  const b = setup({ vla, page: shown.cdp })
+  const confirmed = await b.router.scrollUntil(MAIL, undefined, 'Chapter 9', { strategy: 'vla' })
+  assert.deepEqual([confirmed.ok, confirmed.backendUsed], [true, 'vla'])
+})
+
+// Blockers
+
+test('a blocker is surfaced at once instead of working through every route', async () => {
+  const a = setup({ vla: pointerModel().vla })
+  a.desktop.onAct = () => { throw new ScreenRefusal('locked', 'the screen is locked or asleep') }
+  const locked = await a.router.click(MAIL, 'Save')
+  assert.deepEqual([locked.ok, locked.triedBackends, locked.error?.code], [false, ['ax'], 'locked'])
+  assert.deepEqual(locked.blocker, { kind: 'locked', message: 'the screen is locked or asleep', surface: 'local-macos', detectedBy: 'refusal' })
+
+  // An auth sheet took the input: named as the blocker, and no further route is tried against it.
+  const b = setup()
+  b.desktop.onAct = f => ({ method_used: f.method, blocked_by: { window: 99, title: 'Mail wants to make changes', app: 'SecurityAgent', bundle: 'com.apple.SecurityAgent' } })
+  const sheet = await b.router.click(MAIL, 'Save')
+  assert.deepEqual([sheet.ok, sheet.triedBackends, sheet.error?.code, sheet.blocker?.kind, sheet.blocker?.window], [false, ['ax'], 'blocked', 'auth_sheet', 99])
+
+  // An ordinary dialog in front is reported as what took the input, not as a blocker.
+  const c = setup()
+  c.desktop.onAct = f => ({ method_used: f.method, blocked_by: { window: 98, title: 'Save changes?', app: 'Mail', bundle: 'com.apple.Mail' } })
+  const dialog = await c.router.click(MAIL, 'Save')
+  assert.deepEqual([dialog.ok, dialog.error?.code, dialog.blocker, (dialog.error?.detail?.blockedBy as { window: number }).window], [false, 'blocked', undefined, 98])
+
+  // Every route failed for no stated reason: the window list is checked for a prompt nobody mentioned.
+  const d = setup()
+  d.desktop.only()
+  d.desktop.windows.push({ window: 77, pid: 9, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true })
+  const consent = await d.router.click(MAIL, 'Save')
+  assert.deepEqual([consent.ok, consent.triedBackends, consent.blocker?.kind, consent.blocker?.detectedBy], [false, ['ax', 'window_event', 'foreground'], 'tcc_modal', 'window_list'])
+})
+
+// Session: policy before every call
+
+test('a hidden app is refused everywhere and never reaches the helper', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const windows = await session.windows(alice)
+  assert.deepEqual(windows.map(w => w.window), [MAIL, NOTES, SETTINGS, NAMELESS], '1Password is not even listed')
+  assert.deepEqual(desktop.of('windows')[0]!.hidden_bundles?.includes('com.1password.1password'), true, 'and the helper is told to keep it out of captures')
+  desktop.calls = []
+  await assert.rejects(session.look(alice, { window: VAULT }), refusal('hidden_app'))
+  await assert.rejects(session.ax(alice, { window: VAULT }), refusal('hidden_app'))
+  await assert.rejects(session.act(alice, { act: 'click', window: VAULT, target: { point: { x: 1, y: 1 } } }), refusal('hidden_app'))
+  await assert.rejects(session.vla(alice, { window: VAULT, instruction: 'Click "Copy"' }), refusal('hidden_app'))
+  const intent = await session.intent(alice, { verb: 'click', window: VAULT, target: 'Copy' })
+  assert.deepEqual([intent.ok, intent.error?.code, intent.triedBackends], [false, 'hidden_app', []])
+  assert.deepEqual(desktop.calls.map(c => c.op).filter(op => op !== 'windows'), [], 'nothing was captured, read or sent')
+  assert.equal(session.leases.all().length, 0)
+  const denials = audit.filter(e => e.event === 'policy.decision' && e.effect === 'deny')
+  assert.equal(denials.length, 5)
+  assert.ok(denials.every(e => e.detail?.matchedRule === 'default:com.1password.1password:hidden'))
+
+  // The user can open it up, and then it behaves like any app.
+  const opened = sessionFor({ config: { bundles: { 'com.1password.1password': 'drive' } } })
+  assert.equal((await opened.session.windows(alice)).length, 5)
+  assert.equal((await opened.session.intent(alice, { verb: 'click', window: VAULT, target: { point: { x: 1, y: 1 } }, strategy: 'event' })).ok, true)
+})
+
+test('the readonly profile observes but denies every act', async () => {
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'readonly' } })
+  assert.equal((await session.windows(alice)).length, 4)
+  assert.equal((await session.ax(alice, { window: MAIL })).text, TREE)
+  assert.equal((await session.look(alice, { window: MAIL })).window, MAIL)
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), refusal('policy_denied'))
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, method: 'foreground' }), refusal('policy_denied'))
+  await assert.rejects(session.vla(alice, { window: MAIL, instruction: 'Click "Save"' }), refusal('policy_denied'))
+  for (const strategy of ['auto', 'ax', 'event', 'foreground'] as const) {
+    const result = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy })
+    assert.deepEqual([result.ok, result.error?.code, result.triedBackends], [false, 'policy_denied', []], strategy)
+  }
+  assert.equal(desktop.of('act').length, 0)
+  assert.equal(desktop.of('lease_set').length, 0)
+  assert.equal(session.leases.all().length, 0)
+})
+
+test('the default concurrent profile allows background work, and the foreground only while the user is idle', async () => {
+  let active: boolean | undefined = false
+  const { desktop, session } = sessionFor({ userActive: () => active })
+  assert.equal((await session.health()).profile, 'concurrent')
+  assert.equal((await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })).methodUsed, 'auto')
+  assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).backendUsed, 'ax')
+
+  // Idle: the real pointer is available, held under the foreground lease for just that attempt.
+  const idle = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' })
+  assert.deepEqual([idle.ok, idle.backendUsed], [true, 'foreground'])
+  assert.deepEqual(desktop.of('lease_set').map(l => l.foreground ? 'foreground' : l.window), [MAIL, 'foreground'])
+  assert.equal(session.leases.get('foreground'), undefined)
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+
+  // The user comes back, or it is not known: the foreground is refused as user_active, retryable, and background work goes on.
+  for (const state of [true, undefined]) {
+    active = state
+    const busy = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' })
+    assert.deepEqual([busy.ok, busy.error?.code, busy.error?.retryable, busy.triedBackends], [false, 'user_active', true, ['foreground']])
+    await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { point: { x: 1, y: 1 } }, to: { point: { x: 5, y: 5 } }, method: 'foreground' }), refusal('user_active'))
+    assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
+  }
+  assert.equal(desktop.of('act').filter(a => a.method === 'foreground').length, 1)
+
+  // In auto, a denied foreground route is one more failed attempt after the ones that were allowed.
+  desktop.only('foreground')
+  const auto = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([auto.ok, auto.triedBackends, auto.attempts.map(a => a.code)], [false, ['ax', 'window_event', 'foreground'], ['unavailable', 'needs_foreground', 'user_active']])
+})
+
+test('the supervised profile asks before the foreground, and the answer decides', async () => {
+  const asked: ApprovalRequest[] = []
+  let approve = true
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'supervised' }, approvals: { requestApproval: async request => { asked.push(request); return { approved: approve, by: 'marcus' } } } })
+  assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).backendUsed, 'ax')
+  assert.equal(asked.length, 0, 'background work needs no approval')
+
+  const approved = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' })
+  assert.deepEqual([approved.ok, approved.backendUsed], [true, 'foreground'])
+  assert.equal(asked.length, 1)
+  assert.deepEqual([asked[0]!.actionClass, asked[0]!.bundle, asked[0]!.caller.id, asked[0]!.profile, asked[0]!.targetDescription], ['act.foreground', 'com.apple.Mail', 'agent-a', 'supervised', 'click in Mail'])
+
+  approve = false
+  const refused = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends], [false, 'approval_denied', ['foreground']])
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, method: 'foreground' }), refusal('approval_denied'))
+  assert.equal(desktop.of('act').filter(a => a.method === 'foreground').length, 1)
+
+  // Nobody to ask: a prompt is a refusal, never a silent yes.
+  const alone = sessionFor({ config: { defaultProfile: 'supervised' } })
+  await assert.rejects(alone.session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, method: 'foreground' }), refusal('approval_unavailable'))
+  assert.equal(alone.desktop.of('act').length, 0)
+})
+
+test('sensitive apps, look-only apps and profile bindings are honoured per call', async () => {
+  const asked: ApprovalRequest[] = []
+  const { desktop, session } = sessionFor({
+    config: { bundles: { 'com.apple.Notes': 'look' }, callers: { 'agent-b': 'readonly' }, trustTiers: { 'small-model': 'supervised' } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: request.caller.id === 'agent-a' } } },
+  })
+  // System Settings is act.sensitive, which the default profile prompts for.
+  assert.equal((await session.act(alice, { act: 'press', window: SETTINGS, target: { ref: 'e3' } })).methodUsed, 'auto')
+  assert.deepEqual(asked.map(r => r.actionClass), ['act.sensitive'])
+  // A caller can mark any act as sensitive.
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, sensitive: true })
+  assert.equal(asked.length, 2)
+
+  // Look-only by rule, and look-only for want of a bundle id.
+  await assert.rejects(session.act(alice, { act: 'press', window: NOTES, target: { ref: 'e3' } }), refusal('look_only'))
+  assert.equal((await session.ax(alice, { window: NOTES })).window, NOTES)
+  assert.equal((await session.intent(alice, { verb: 'click', window: NAMELESS, target: 'OK' })).error?.code, 'look_only')
+
+  // Bob is bound to readonly; a small model is supervised.
+  await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), refusal('policy_denied'))
+  const small: Caller = { id: 'agent-c', name: 'Agent C', trustTier: 'small-model' }
+  await assert.rejects(session.act(small, { act: 'click', window: SETTINGS, target: { ref: 'e3' } }), refusal('approval_denied'))
+  assert.equal(desktop.of('act').length, 2)
+})
+
+// Session: many agents
+
+test('two agents drive two windows at the same time without waiting for each other', async () => {
+  const { desktop, session } = sessionFor()
+  desktop.actDelayMs = 60
+  const [a, b] = await Promise.all([
+    session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' }),
+    session.intent(bob, { verb: 'click', window: NOTES, target: 'Save' }),
+  ])
+  assert.deepEqual([a.ok, b.ok, a.backendUsed, b.backendUsed], [true, true, 'ax', 'ax'])
+  // Overlap is the proof: the second act began while the first was still running.
+  assert.equal(desktop.maxTogether, 2, 'both acts were in flight together')
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+  assert.equal(session.leases.holds(NOTES, bob.id), true)
+  // Each window is leased to its own agent in the helper too, with that agent's cursor colour.
+  assert.deepEqual(desktop.of('lease_set').map(l => [l.window, l.agent.id, l.agent.colour]).sort(), [[MAIL, 'agent-a', '#e55'], [NOTES, 'agent-b', '#55e']])
+  const leaseOf = (window: number) => desktop.of('lease_set').find(l => l.window === window)!.lease
+  assert.deepEqual(desktop.of('act').map(x => [x.window, x.lease]).sort(), [[MAIL, leaseOf(MAIL)], [NOTES, leaseOf(NOTES)]])
+  assert.notEqual(leaseOf(MAIL), leaseOf(NOTES))
+
+  // A longer run: many acts each, interleaved, and never two on one window at once.
+  desktop.actDelayMs = 5
+  const burst = (who: Caller, window: number) => Promise.all(Array.from({ length: 6 }, () => session.act(who, { act: 'press', window, target: { ref: 'e3' } })))
+  await Promise.all([burst(alice, MAIL), burst(bob, NOTES)])
+  assert.equal(desktop.of('act').length, 14)
+  assert.equal(desktop.of('lease_set').length, 2, 'a held lease is not announced again')
+})
+
+test('two agents on the same window take turns: the second waits, is told who holds it, and gets it on release', async () => {
+  const { desktop, session } = sessionFor({ leaseTimeoutMs: 40 })
+  desktop.actDelayMs = 20
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+
+  // Bob wants the same window: refused as busy after his wait, with the holder named, and nothing sent.
+  const t0 = Date.now()
+  await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), (e: unknown) => {
+    const r = e as ScreenRefusal
+    return refusal('busy')(e) && r.retryable === true && r.detail?.holder === 'Agent A' && r.detail?.holderId === 'agent-a'
+  })
+  assert.ok(Date.now() - t0 >= 35, 'he waited his turn first')
+  const viaIntent = await session.intent(bob, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.error?.retryable, viaIntent.triedBackends], [false, 'busy', true, []])
+  assert.equal(desktop.of('act').length, 1)
+
+  // Meanwhile another window is his for the taking: contention is per window.
+  assert.equal((await session.act(bob, { act: 'press', window: NOTES, target: { ref: 'e3' } })).methodUsed, 'auto')
+
+  // Alice lets go while Bob is waiting: he gets the window and his act goes through.
+  const waiting = session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  await sleep(10)
+  assert.deepEqual(session.leases.waiting(MAIL).map(c => c.id), ['agent-b'])
+  session.release(alice, MAIL)
+  assert.equal((await waiting).methodUsed, 'auto')
+  assert.equal(session.leases.holds(MAIL, bob.id), true)
+  assert.equal(desktop.maxPerWindow, 1, 'never two agents in one window at once')
+  assert.equal(desktop.of('lease_clear').length, 1, 'the helper was told the first lease ended')
+  await assert.rejects(async () => session.release(alice, MAIL), refusal('not_held'))
+
+  // Ending a caller gives back everything it holds.
+  session.end(bob)
+  assert.equal(session.leases.all().length, 0)
+  assert.equal(desktop.of('lease_clear').length, 3)
+})
+
+test('the real pointer is one for everybody: foreground acts on different windows run one at a time', async () => {
+  const { desktop, session } = sessionFor({ leaseTimeoutMs: 500 })
+  desktop.actDelayMs = 25
+  const [a, b] = await Promise.all([
+    session.intent(alice, { verb: 'drag', window: MAIL, from: { point: { x: 1, y: 1 } }, to: { point: { x: 9, y: 9 } } }),
+    session.intent(bob, { verb: 'drag', window: NOTES, from: { point: { x: 1, y: 1 } }, to: { point: { x: 9, y: 9 } } }),
+  ])
+  assert.deepEqual([a.ok, b.ok, a.backendUsed, b.backendUsed], [true, true, 'foreground', 'foreground'])
+  assert.equal(desktop.maxForeground, 1)
+  assert.equal(session.leases.get('foreground'), undefined, 'and it is given back after each')
+  assert.deepEqual(desktop.acts(), ['drag:foreground', 'drag:foreground'])
+})
+
+test('concurrent agents share one pointer model through the queue while each drives its own window', async () => {
+  const { model, vla } = pointerModel({ delayMs: 3 })
+  const { desktop, session } = sessionFor({ vla })
+  const [a, b] = await Promise.all([
+    session.intent(alice, { verb: 'click', window: MAIL, target: 'the red dot', strategy: 'vla' }),
+    session.intent(bob, { verb: 'click', window: NOTES, target: 'the blue dot', strategy: 'vla' }),
+  ])
+  assert.deepEqual([a.ok, b.ok, a.backendUsed, b.backendUsed], [true, true, 'vla', 'vla'])
+  assert.equal(model.maxOccupancy, 1, 'the single-occupant server never saw two clients')
+  assert.deepEqual(model.instructions.sort(), ['Click "the blue dot"', 'Click "the red dot"'])
+  assert.deepEqual(desktop.of('act').map(x => x.window).sort(), [MAIL, NOTES])
+})
+
+// Session: plumbing
+
+test('shot pixels become window points, and a shot goes stale when the window changes', async () => {
+  const { desktop, session } = sessionFor()
+  const look = await session.look(alice, { window: MAIL, annotate: true })
+  assert.deepEqual([look.path, look.size, look.scale, look.generation], ['/tmp/shot-11.jpg', { width: 1600, height: 1200 }, 2, 1])
+  assert.equal(session.shots.get(look.shot).caller, 'agent-a')
+  await session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 400, y: 300 }, method: 'event' })
+  assert.deepEqual(desktop.of('act')[0]!.target, { point: { x: 200, y: 150 } })
+  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: { shot: look.shot, x: 100, y: 50 } }, strategy: 'event' })
+  assert.equal(viaIntent.ok, true)
+  assert.deepEqual(desktop.of('act')[1]!.target, { point: { x: 50, y: 25 } })
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot: 'shot_nope', x: 1, y: 1 } }), refusal('no_shot'))
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 9999, y: 1 } }), refusal('bad_point'))
+
+  // The window is resized: the old shot's pixels no longer mean anything.
+  desktop.windows[0] = { ...desktop.windows[0], frame: { x: 0, y: 0, width: 900, height: 600 } }
+  desktop.emit({ event: 'window_changed', window: MAIL, generation: 2 })
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 400, y: 300 } }), refusal('stale_shot'))
+  const stale = await session.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: { shot: look.shot, x: 100, y: 50 } } })
+  assert.equal(stale.error?.code, 'stale_shot')
+  await assert.rejects(session.act(alice, { act: 'click', window: 999, target: { point: { x: 1, y: 1 } } }), refusal('no_window'))
+})
+
+test('the pointer model plumbing refuses as vla_unavailable when there is none, and runs when there is', async () => {
+  for (const vla of [undefined, new VlaBackend(), pointerModel({ down: true }).vla]) {
+    const { desktop, session } = sessionFor(vla ? { vla } : {})
+    await assert.rejects(session.vla(alice, { window: MAIL, instruction: 'Click "Save"' }), refusal('vla_unavailable'))
+    assert.equal(desktop.of('act').length, 0)
+    // Everything that is not the pointer model carries on.
+    assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
+  }
+  const { model, vla } = pointerModel()
+  const { desktop, session, audit } = sessionFor({ vla })
+  const results = await session.vla(alice, { window: MAIL, instructions: ['Click "File"', 'Click "Export"'] })
+  assert.deepEqual(results.map(r => [r.ok, r.outcome]), [[true, 'released:left'], [true, 'released:left']])
+  assert.deepEqual(model.instructions, ['Click "File"', 'Click "Export"'])
+  assert.deepEqual(desktop.acts(), ['click:event', 'click:event'])
+  assert.equal(desktop.of('stream_stop').length, 1)
+  await session.vla(alice, { window: MAIL, instruction: 'Click "Save"', foreground: true })
+  assert.equal(desktop.acts().at(-1), 'click:foreground')
+  assert.equal(session.leases.get('foreground'), undefined)
+  await assert.rejects(session.vla(alice, { window: MAIL }), refusal('bad_request'))
+  assert.deepEqual(audit.filter(e => e.event === 'screen.vla').map(e => [e.effect, e.actionClass]), [['ok', 'act.background'], ['ok', 'act.foreground']])
+})
+
+test('every call leaves an audit entry: the decision, and what came of it', async () => {
+  const { session, audit } = sessionFor()
+  await session.windows(alice)
+  await session.ax(alice, { window: MAIL })
+  await session.look(alice, { window: MAIL })
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  const decisions = audit.filter(e => e.event === 'policy.decision')
+  assert.deepEqual(decisions.map(e => [e.actionClass, e.effect]), [
+    ['observe.metadata', 'allow'], ['observe.ax', 'allow'], ['observe.pixels', 'allow'], ['act.background', 'allow'], ['observe.ax', 'allow'], ['act.background', 'allow'],
+  ])
+  assert.ok(decisions.every(e => e.caller?.id === 'agent-a'))
+  const outcome = audit.find(e => e.event === 'intent.result')!
+  assert.deepEqual([outcome.effect, outcome.bundle, outcome.detail?.backendUsed, outcome.detail?.triedBackends], ['ok', 'com.apple.Mail', 'ax', ['ax']])
+  assert.deepEqual(audit.filter(e => e.event.startsWith('screen.')).map(e => e.event), ['screen.look', 'screen.act'])
+  // A sink that throws does not break the call.
+  const broken = sessionFor({ audit: { record: () => { throw new Error('disk full') } } })
+  assert.equal((await broken.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
+})
+
+test('health names what works, what is in the way and who holds what', async () => {
+  const { vla } = pointerModel({ down: true })
+  const { desktop, session } = sessionFor({ vla })
+  await session.lease(alice, MAIL)
+  const health = await session.health()
+  assert.equal(health.surface, 'local-macos')
+  assert.deepEqual(Object.fromEntries(Object.entries(health.backends).map(([id, h]) => [id, h.available ? 'up' : h.reason])), { ax: 'up', window_event: 'up', foreground_event: 'up', cdp: 'unconfigured', vla: 'unreachable' })
+  assert.deepEqual(health.leases.map(l => [l.key, l.caller]), [[MAIL, 'Agent A']])
+  assert.equal(health.blocker, undefined)
+  desktop.hello = { ...desktop.hello, locked: true }
+  const locked = await session.health()
+  assert.equal(locked.blocker?.kind, 'locked')
+  assert.equal(locked.backends.ax.reason, 'locked')
+  assert.equal((await session.blocker())?.kind, 'locked')
+  session.close()
+  assert.equal(session.leases.all().length, 0)
+})
+
+// Session: a headless page with no helper at all
+
+test('a headless page is a window of its own: routed over DevTools, leased, and never waiting on a person', async () => {
+  const { cdp, log } = fakePage()
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = registry.attachCdp(cdp)
+  const dir = await mkdtemp(join(tmpdir(), 'cs-shots-'))
+  try {
+    const session = new DesktopSession({ registry, shotDir: dir })
+    assert.equal(session.userActive(), false, 'nobody shares a headless surface')
+    const windows = await session.windows(alice)
+    assert.deepEqual(windows.map(w => [w.window, w.bundle, w.title]), [[-1, 'com.google.Chrome', 'Board']])
+
+    const click = await session.intent(alice, { verb: 'click', window: page, target: { selector: '#save' } })
+    assert.deepEqual([click.ok, click.backendUsed, click.triedBackends, click.skipped.map(s => s.backend)], [true, 'cdp', ['cdp'], ['ax']])
+    const drag = await session.intent(alice, { verb: 'drag', window: page, from: 'Buy milk', to: 'Done' })
+    assert.deepEqual([drag.ok, drag.backendUsed], [true, 'cdp'])
+    assert.deepEqual(log, ['locate #save', 'click 100,50', 'locate Buy milk', 'locate Done', 'drag 100,50>100,50'])
+    assert.equal(session.leases.holds(page, alice.id), true)
+
+    const look = await session.look(alice, { window: page })
+    assert.ok(look.path.startsWith(dir) && existsSync(look.path))
+    assert.deepEqual([look.size, look.scale], [{ width: 1280, height: 800 }, 1])
+    await session.act(alice, { act: 'click', window: page, target: { shot: look.shot, x: 300, y: 200 } })
+    await session.act(alice, { act: 'type', window: page, text: 'hello', confirm: true })
+    await session.act(alice, { act: 'scroll', window: page, target: { point: { x: 5, y: 5 } }, dy: 3 })
+    assert.deepEqual(log.slice(5), ['click 300,200', 'insert hello', 'key Enter', 'wheel 120'])
+    await assert.rejects(session.act(alice, { act: 'click', window: page, target: { ref: 'e3' } }), refusal('bad_request'))
+    assert.match((await session.ax(alice, { window: page, query: 'save' })).text, /^button "Save"/)
+    assert.deepEqual(await session.cdp(alice, { window: page, method: 'Page.reload' }), { ok: true })
+
+    // Policy still applies to a page: it has a bundle id like any app.
+    const strict = new DesktopSession({ registry, policy: new PolicyEngine({ bundles: { 'com.google.Chrome': 'look' } }) })
+    assert.equal((await strict.intent(bob, { verb: 'click', window: page, target: { selector: '#save' } })).error?.code, 'look_only')
+    await assert.rejects(strict.cdp(bob, { window: page, method: 'Page.reload' }), refusal('look_only'))
+    await assert.rejects(session.cdp(alice, { window: MAIL, method: 'Page.reload' }), refusal('no_window'))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})

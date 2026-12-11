@@ -1,0 +1,444 @@
+/**
+ * The unix socket to Clara Screen.app: newline-delimited JSON, requests answered out of order by id, events pushed
+ * unasked. `HelperPort` is the seam (tests and other hosts plug in their own), `SocketHelperPort` is the default
+ * implementation, and `HelperClient` gives the ops names and types. A call already written to the socket is never
+ * sent twice.
+ */
+import { createConnection } from 'node:net'
+import type { Socket } from 'node:net'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { ScreenRefusal } from '../types.ts'
+import type { Caller, DisplayInfo, Frame, ScreenErrorCode, WindowInfo } from '../types.ts'
+import { clamp } from './types.ts'
+import type { ActRequest, ActResult, BlockedBy, MouseButton, MouseState, VlaSurface } from './types.ts'
+
+export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
+export const HELPER_PROTOCOL_VERSION = 1
+const REQUEST_MS = 30_000
+const MAX_LINE = 32 * 1024 * 1024
+
+export type HelperReply = Record<string, any>
+export interface HelperEvent { event: string; [key: string]: unknown }
+export interface HelperHello {
+  helper_version?: string
+  protocol?: number
+  grants?: { ax: boolean; screen: boolean }
+  armed?: boolean
+  locked?: boolean
+  displays?: unknown[]
+  capabilities?: Record<string, unknown>
+  [key: string]: unknown
+}
+export interface HelperState { connected: boolean; socket: string; hello?: HelperHello; error?: string }
+
+export interface HelperPort {
+  request(op: string, fields?: Record<string, unknown>, timeoutMs?: number): Promise<HelperReply>
+  state(): HelperState
+  onEvent(listener: (event: HelperEvent) => void): () => void
+  /** Connects now if it is not connected; false when the helper is not there. */
+  connect?(): Promise<boolean>
+  close?(): void
+}
+
+const HELPER_CODES: ReadonlySet<string> = new Set<ScreenErrorCode>([
+  'not_leased', 'stale_ref', 'stale_generation', 'minimized', 'locked', 'stopped', 'user_active', 'needs_foreground',
+  'hidden_app', 'no_grant', 'timeout', 'bad_request', 'no_window',
+])
+
+const blockedByOf = (raw: unknown): BlockedBy | undefined => {
+  if (!raw || typeof raw !== 'object') return undefined
+  const b = raw as Record<string, unknown>
+  const out: BlockedBy = {
+    ...(typeof b.window === 'number' ? { window: b.window } : {}),
+    ...(typeof b.title === 'string' ? { title: b.title } : {}),
+    ...(typeof b.app === 'string' ? { app: b.app } : {}),
+    ...(typeof b.bundle === 'string' ? { bundle: b.bundle } : {}),
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+/** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
+export function refusalFromHelper(message: HelperReply): ScreenRefusal {
+  const helperCode = String(message.error ?? 'failed')
+  const code = (HELPER_CODES.has(helperCode) ? helperCode : 'unavailable') as ScreenErrorCode
+  const blockedBy = blockedByOf(message.blocked_by)
+  const text = typeof message.detail === 'string' ? message.detail : message.detail !== undefined ? JSON.stringify(message.detail) : `Clara Screen refused (${helperCode})`
+  return new ScreenRefusal(code, text, {
+    ...(typeof message.retryable === 'boolean' ? { retryable: message.retryable } : {}),
+    detail: {
+      helper: true, helperCode,
+      ...(typeof message.reason === 'string' ? { reason: message.reason } : {}),
+      ...(typeof message.typed_chars === 'number' ? { typedChars: message.typed_chars } : {}),
+      ...(blockedBy ? { blockedBy } : {}),
+    },
+  })
+}
+
+interface Pending { resolve(value: HelperReply): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+export interface SocketHelperOptions {
+  path?: string
+  log?(message: string): void
+  /** How long a connect may take before the helper counts as away. */
+  connectTimeoutMs?: number
+}
+
+export class SocketHelperPort implements HelperPort {
+  readonly path: string
+  private socket?: Socket
+  private ready = false
+  private hello?: HelperHello
+  private error?: string
+  private next = 0
+  private pending = new Map<number, Pending>()
+  private events = new Set<(e: HelperEvent) => void>()
+  private connecting?: Promise<boolean>
+  private closed = false
+  private log: (m: string) => void
+  private connectTimeoutMs: number
+
+  constructor(options: SocketHelperOptions = {}) {
+    this.path = options.path ?? process.env.CLARA_SCREEN_SOCKET ?? HELPER_SOCKET
+    this.log = options.log ?? (() => {})
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 2_000
+  }
+
+  state(): HelperState {
+    return { connected: this.ready, socket: this.path, ...(this.hello ? { hello: this.hello } : {}), ...(this.error ? { error: this.error } : {}) }
+  }
+  onEvent(listener: (e: HelperEvent) => void): () => void { this.events.add(listener); return () => { this.events.delete(listener) } }
+
+  close(): void {
+    this.closed = true
+    this.socket?.destroy()
+    this.failAll('unavailable', 'the helper connection was closed')
+  }
+
+  async request(op: string, fields: Record<string, unknown> = {}, timeoutMs = REQUEST_MS): Promise<HelperReply> {
+    // Nothing has been written yet, so connecting first cannot send this call twice.
+    if (!this.ready && !(await this.connect())) {
+      throw new ScreenRefusal('unavailable', `Clara Screen is not running (${this.error ?? 'no connection'}) at ${this.path}`, { retryable: true })
+    }
+    return this.send(op, fields, timeoutMs)
+  }
+
+  connect(): Promise<boolean> {
+    if (this.ready) return Promise.resolve(true)
+    if (this.closed) return Promise.resolve(false)
+    return this.connecting ??= new Promise<boolean>(done => {
+      let buffer = ''
+      const socket = createConnection(this.path)
+      const giveUp = setTimeout(() => socket.destroy(new Error('connect timed out')), this.connectTimeoutMs)
+      const fail = (message: string) => {
+        clearTimeout(giveUp)
+        if (this.socket !== socket) return
+        const was = this.ready
+        this.socket = undefined
+        this.ready = false
+        this.error = message
+        this.connecting = undefined
+        this.log(`helper ${was ? 'disconnected' : 'unavailable'}: ${message}`)
+        this.failAll('unavailable', `Clara Screen went away: ${message}`)
+        done(false)
+      }
+      this.socket = socket
+      socket.setEncoding('utf8')
+      socket.on('error', e => fail((e as NodeJS.ErrnoException).code ?? e.message))
+      socket.on('close', () => fail('closed'))
+      socket.on('data', chunk => {
+        buffer += chunk
+        if (buffer.length > MAX_LINE) { socket.destroy(new Error('line too long')); return }
+        for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
+          const line = buffer.slice(0, nl); buffer = buffer.slice(nl + 1)
+          if (line.trim()) this.receive(line)
+        }
+      })
+      socket.on('connect', () => {
+        this.send('hello', { version: HELPER_PROTOCOL_VERSION }, this.connectTimeoutMs).then(hello => {
+          clearTimeout(giveUp)
+          this.ready = true
+          this.hello = hello as HelperHello
+          this.error = undefined
+          this.connecting = undefined
+          // A one-shot CLI must be able to exit with the connection idle.
+          socket.unref()
+          done(true)
+        }, e => { socket.destroy(); fail(`hello failed: ${(e as Error).message}`) })
+      })
+    })
+  }
+
+  private send(op: string, fields: Record<string, unknown>, timeoutMs: number): Promise<HelperReply> {
+    const socket = this.socket
+    if (!socket) return Promise.reject(new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }))
+    const id = ++this.next
+    return new Promise((resolve, reject) => {
+      socket.ref()
+      const settle = () => { this.pending.delete(id); clearTimeout(timer); if (!this.pending.size) socket.unref() }
+      const timer = setTimeout(() => { settle(); reject(new ScreenRefusal('timeout', `Clara Screen did not answer ${op} within ${Math.round(timeoutMs / 1000)} s`, { retryable: true })) }, timeoutMs)
+      this.pending.set(id, { resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
+      socket.write(JSON.stringify({ ...fields, id, op }) + '\n')
+    })
+  }
+
+  private receive(line: string): void {
+    let message: HelperReply
+    try { message = JSON.parse(line) } catch { this.log('the helper sent a line that is not JSON'); return }
+    if (typeof message.event === 'string') {
+      if (message.event === 'grants' && this.hello) this.hello = { ...this.hello, grants: { ax: Boolean(message.ax), screen: Boolean(message.screen) } }
+      if ((message.event === 'locked' || message.event === 'unlocked') && this.hello) this.hello = { ...this.hello, locked: message.event === 'locked' }
+      for (const l of this.events) l(message as HelperEvent)
+      return
+    }
+    const pending = this.pending.get(message.id)
+    if (!pending) return
+    if (message.ok === false) pending.reject(refusalFromHelper(message))
+    else pending.resolve(message)
+  }
+
+  private failAll(code: ScreenErrorCode, message: string): void {
+    for (const p of [...this.pending.values()]) p.reject(new ScreenRefusal(code, message, { retryable: true }))
+  }
+}
+
+/** A helper that is switched off: every call says so. For hosts and tests that must never reach a real screen. */
+export class OffHelperPort implements HelperPort {
+  private why: string
+  constructor(why = 'the Clara Screen helper is switched off for this process') { this.why = why }
+  request(): Promise<HelperReply> { return Promise.reject(new ScreenRefusal('unavailable', this.why)) }
+  onEvent(): () => void { return () => {} }
+  connect(): Promise<boolean> { return Promise.resolve(false) }
+  state(): HelperState { return { connected: false, socket: 'off', error: this.why } }
+}
+
+// Typed ops
+
+export interface CaptureOptions { window?: number; display?: number; out?: string; edge?: number; quality?: number; annotate?: boolean; maxBytes?: number }
+export interface CaptureReply {
+  path: string
+  size: { width: number; height: number }
+  scale: number
+  frame: Frame
+  window?: number
+  windowFrame?: Frame
+  display?: number
+  generation?: number
+  ax?: string
+  raw: HelperReply
+}
+export interface AxTreeOptions {
+  window: number
+  menubar?: boolean
+  query?: string
+  role?: string
+  exactName?: string
+  ref?: string
+  skeleton?: boolean
+  inline?: boolean
+  fresh?: boolean
+  maxBytes?: number
+  maxDepth?: number
+}
+export interface AxTreeReply { text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number; raw: HelperReply }
+export interface LeaseSetOptions { lease: string; agent: Pick<Caller, 'id' | 'name' | 'colour'>; window?: number; foreground?: boolean; expires?: number }
+export interface StreamStartOptions { window: number; fps?: number; edge?: number; quality?: number; idleMs?: number }
+export interface StreamInfo { stream: string; window: number; frame: Frame; width: number; height: number; fps: number }
+export interface StreamFrameOptions { afterSeq?: number; timeoutMs?: number; cursor?: { x: number; y: number } }
+export interface StreamFrame { stream: string; seq: number; tsMs: number; width: number; height: number; jpeg: Uint8Array }
+
+const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
+const frameOf = (raw: any): Frame => ({ x: Number(raw?.x ?? 0), y: Number(raw?.y ?? 0), width: Number(raw?.width ?? raw?.w ?? 0), height: Number(raw?.height ?? raw?.h ?? 0) })
+
+export function windowFromHelper(raw: HelperReply): WindowInfo & { front?: boolean; heldBy?: string } {
+  return {
+    window: Number(raw.window), frame: frameOf(raw.frame),
+    ...(typeof raw.pid === 'number' ? { pid: raw.pid } : {}),
+    ...(typeof raw.bundle === 'string' && raw.bundle ? { bundle: raw.bundle } : {}),
+    ...(typeof raw.app === 'string' ? { app: raw.app } : {}),
+    ...(typeof raw.title === 'string' ? { title: raw.title } : {}),
+    ...(typeof raw.display === 'number' ? { display: raw.display } : {}),
+    ...(typeof raw.minimized === 'boolean' ? { minimized: raw.minimized } : {}),
+    ...(typeof (raw.onscreen ?? raw.onScreen) === 'boolean' ? { onScreen: Boolean(raw.onscreen ?? raw.onScreen) } : {}),
+    ...(typeof raw.generation === 'number' ? { generation: raw.generation } : {}),
+    ...(typeof raw.front === 'boolean' ? { front: raw.front } : {}),
+    ...(typeof raw.held_by === 'string' ? { heldBy: raw.held_by } : {}),
+  }
+}
+
+/** Names and types for the helper's ops. `hiddenBundles` rides on every request so capture can exclude those apps. */
+export class HelperClient {
+  readonly port: HelperPort
+  hiddenBundles: string[] = []
+  constructor(port: HelperPort) { this.port = port }
+
+  request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
+    return this.port.request(op, this.hiddenBundles.length ? { ...fields, hidden_bundles: this.hiddenBundles } : fields, timeoutMs)
+  }
+
+  /** The hello the connection was opened with, refreshed by pushed grant and lock events. */
+  async hello(): Promise<HelperHello> {
+    const state = this.port.state()
+    if (state.connected && state.hello) return state.hello
+    if (this.port.connect && await this.port.connect()) { const hello = this.port.state().hello; if (hello) return hello }
+    return await this.port.request('hello', { version: HELPER_PROTOCOL_VERSION }, 5_000) as HelperHello
+  }
+
+  async windows(): Promise<(WindowInfo & { front?: boolean; heldBy?: string })[]> {
+    const reply = await this.request('windows')
+    return (Array.isArray(reply.windows) ? reply.windows : []).map(windowFromHelper)
+  }
+
+  async displays(): Promise<DisplayInfo[]> {
+    const hello = await this.hello()
+    return (Array.isArray(hello.displays) ? hello.displays : []).map((d: any) => ({
+      display: Number(d.display ?? d.id ?? 0), frame: frameOf(d.frame), scale: Number(d.scale ?? 1), ...(d.main ? { main: true } : {}),
+    }))
+  }
+
+  async capture(options: CaptureOptions): Promise<CaptureReply> {
+    const target = options.window !== undefined ? { window: options.window } : { display: options.display ?? 0 }
+    const reply = await this.request('capture', defined({ target, out: options.out, edge: options.edge, quality: options.quality, annotate: options.annotate, max_bytes: options.maxBytes }))
+    return {
+      path: String(reply.path), size: { width: Number(reply.size?.width ?? 0), height: Number(reply.size?.height ?? 0) }, scale: Number(reply.scale ?? 1),
+      frame: frameOf(reply.frame),
+      ...(typeof reply.window === 'number' ? { window: reply.window } : {}),
+      ...(reply.window_frame ? { windowFrame: frameOf(reply.window_frame) } : {}),
+      ...(typeof reply.display === 'number' ? { display: reply.display } : {}),
+      ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
+      ...(typeof reply.ax === 'string' ? { ax: reply.ax } : {}),
+      raw: reply,
+    }
+  }
+
+  async axTree(options: AxTreeOptions): Promise<AxTreeReply> {
+    const reply = await this.request('ax_tree', defined({
+      window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
+      skeleton: options.skeleton, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth,
+    }))
+    return {
+      text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated: Boolean(reply.truncated), window: Number(reply.window ?? options.window),
+      ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
+      ...(typeof reply.unique_ref === 'string' ? { uniqueRef: reply.unique_ref } : {}),
+      raw: reply,
+    }
+  }
+
+  async act(request: ActRequest, timeoutMs?: number): Promise<ActResult> {
+    const { settleMs, ...rest } = request
+    const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs)
+    const blockedBy = blockedByOf(reply.blocked_by)
+    return {
+      methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
+      ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
+      ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
+      ...(blockedBy ? { blockedBy } : {}),
+      ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
+      raw: reply,
+    }
+  }
+
+  async leaseSet(options: LeaseSetOptions): Promise<void> {
+    const agent = { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' }
+    await this.request('lease_set', defined({ lease: options.lease, agent, window: options.window, foreground: options.foreground ? true : undefined, expires: options.expires }))
+  }
+  async leaseClear(lease: string): Promise<void> { await this.request('lease_clear', { lease }) }
+
+  async streamStart(options: StreamStartOptions): Promise<StreamInfo> {
+    const reply = await this.request('stream_start', defined({ window: options.window, fps: options.fps, edge: options.edge, quality: options.quality, idle_ms: options.idleMs }))
+    return { stream: String(reply.stream), window: Number(reply.window ?? options.window), frame: frameOf(reply.frame), width: Number(reply.width), height: Number(reply.height), fps: Number(reply.fps ?? options.fps ?? 10) }
+  }
+  async streamFrame(stream: string, options: StreamFrameOptions = {}): Promise<StreamFrame> {
+    const timeoutMs = options.timeoutMs ?? 1_000
+    const reply = await this.request('stream_frame', defined({ stream, after_seq: options.afterSeq, timeout_ms: timeoutMs, cursor: options.cursor }), timeoutMs + 5_000)
+    return { stream, seq: Number(reply.seq ?? 0), tsMs: Number(reply.ts_ms ?? 0), width: Number(reply.width), height: Number(reply.height), jpeg: Buffer.from(String(reply.jpeg_base64 ?? ''), 'base64') }
+  }
+  async streamStop(stream: string): Promise<void> { await this.request('stream_stop', { stream }) }
+}
+
+// A window as a VLA surface
+
+export interface HelperVlaSurfaceOptions {
+  window: number
+  lease?: string
+  /** `event` posts to the window in the background; `foreground` uses the real pointer, which drags need on macOS. */
+  method?: 'event' | 'foreground'
+  fps?: number
+  edge?: number
+  quality?: number
+  /** A press and release further apart than this, in frame pixels, is a drag. */
+  dragThresholdPx?: number
+  scrollLinesPerTick?: number
+}
+
+/**
+ * A window stream plus helper input as a VlaSurface. The helper has whole gestures and no bare button events, so a
+ * press is held here and sent at release: as a click when the pointer stayed put, as a drag along the path it took
+ * otherwise.
+ */
+export class HelperVlaSurface implements VlaSurface {
+  private state: MouseState
+  private lastSeq = 0
+  private down?: { x: number; y: number; path: { x: number; y: number }[] }
+  private info: StreamInfo
+  private helper: HelperClient
+  private options: HelperVlaSurfaceOptions
+
+  private constructor(helper: HelperClient, info: StreamInfo, options: HelperVlaSurfaceOptions) {
+    this.helper = helper; this.info = info; this.options = options
+    this.state = { x: info.width / 2, y: info.height / 2, left: false, right: false }
+  }
+
+  static async open(helper: HelperClient, options: HelperVlaSurfaceOptions): Promise<HelperVlaSurface> {
+    const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 15, edge: options.edge ?? 1280, quality: options.quality ?? 0.8 })
+    return new HelperVlaSurface(helper, info, options)
+  }
+
+  get width(): number { return this.info.width }
+  get height(): number { return this.info.height }
+  get mouse(): Readonly<MouseState> { return this.state }
+
+  /** Frame pixels to the window's own points. */
+  private local(x: number, y: number): { x: number; y: number } {
+    const round = (n: number) => Math.round(n * 100) / 100
+    return { x: round(x * this.info.frame.width / this.info.width), y: round(y * this.info.frame.height / this.info.height) }
+  }
+
+  async captureJpeg(): Promise<Uint8Array> {
+    const frame = await this.helper.streamFrame(this.info.stream, { afterSeq: this.lastSeq, timeoutMs: 1_000, cursor: this.local(this.state.x, this.state.y) })
+    this.lastSeq = frame.seq
+    return frame.jpeg
+  }
+
+  async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
+    const released = new Set<MouseButton>()
+    const s = this.state
+    s.x = clamp(x, 0, this.info.width - 1); s.y = clamp(y, 0, this.info.height - 1)
+    const method = this.options.method ?? 'event'
+    const base = { window: this.options.window, method, ...(this.options.lease ? { lease: this.options.lease } : {}) }
+    if (this.down) this.down.path.push({ x: s.x, y: s.y })
+    if (left && !s.left) { s.left = true; this.down = { x: s.x, y: s.y, path: [] } }
+    else if (!left && s.left) {
+      s.left = false
+      const from = this.down ?? { x: s.x, y: s.y, path: [] }
+      this.down = undefined
+      const far = Math.hypot(s.x - from.x, s.y - from.y) > (this.options.dragThresholdPx ?? 6)
+      if (far) {
+        // A few points of the path the model took, so a drag around an obstacle keeps its shape.
+        const step = Math.max(1, Math.ceil(from.path.length / 8))
+        const path = [...from.path.filter((_, i) => i % step === step - 1).slice(0, -1), { x: s.x, y: s.y }].map(p => ({ point: this.local(p.x, p.y) }))
+        await this.helper.act({ ...base, act: 'drag', target: { point: this.local(from.x, from.y) }, path })
+      } else await this.helper.act({ ...base, act: 'click', target: { point: this.local(from.x, from.y) } })
+      released.add('left')
+    }
+    if (right && !s.right) s.right = true
+    else if (!right && s.right) {
+      s.right = false
+      await this.helper.act({ ...base, act: 'click', button: 'right', target: { point: this.local(s.x, s.y) } })
+      released.add('right')
+    }
+    if (scrollTicks !== 0) await this.helper.act({ ...base, act: 'scroll', target: { point: this.local(s.x, s.y) }, dy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3), unit: 'line' })
+    return released
+  }
+
+  async close(): Promise<void> { try { await this.helper.streamStop(this.info.stream) } catch { /* the stream ends on its own when idle */ } }
+}

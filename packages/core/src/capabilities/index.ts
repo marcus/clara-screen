@@ -1,0 +1,25 @@
+export type {
+  ActKind, ActMethod, ActRequest, ActResult, ActTarget, BackendHealth, BackendId, BlockedBy, BlockerInfo, BlockerKind, CapabilityBackend,
+  MouseButton, MouseState, SurfaceTarget, VlaSurface,
+} from './types.ts'
+export {
+  ACT_KINDS, ACT_METHODS, BACKEND_IDS, BLOCKER_KINDS, SURFACE_TARGETS, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, blockerMessage,
+} from './types.ts'
+export type {
+  AxTreeOptions, AxTreeReply, CaptureOptions, CaptureReply, HelperEvent, HelperHello, HelperPort, HelperReply, HelperState, HelperVlaSurfaceOptions,
+  LeaseSetOptions, SocketHelperOptions, StreamFrame, StreamFrameOptions, StreamInfo, StreamStartOptions,
+} from './helper-port.ts'
+export { HELPER_PROTOCOL_VERSION, HELPER_SOCKET, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, refusalFromHelper, windowFromHelper } from './helper-port.ts'
+export type { AxNode, AxQuery } from './ax-backend.ts'
+export { AxBackend, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
+export type { EventMode, EventOptions } from './event-backend.ts'
+export { EventBackend } from './event-backend.ts'
+export type { CdpLocated, CdpOptions, CdpQuery, CdpTarget, WebSocketFactory, WebSocketLike } from './cdp-backend.ts'
+export { CdpBackend, CdpVlaSurface, listCdpTargets } from './cdp-backend.ts'
+export type {
+  VlaActions, VlaBackendOptions, VlaConfig, VlaConnector, VlaEndRule, VlaEndpointStatus, VlaInstruction, VlaMessage, VlaObs, VlaObsAck, VlaPlatform, VlaRect, VlaRow,
+  VlaRunOptions, VlaRunResult, VlaServerConfig, VlaSession, VlaSignal, VlaStepStatus, VlaTransport, VlaView, VlaViewRefused, VlaViewSet, VlaWarmup,
+} from './vla-backend.ts'
+export { VLA_CLOSE_REFUSED, VLA_PACKAGE_VERSION, VLA_PROTOCOL_VERSION, VlaBackend, VlaClosed, connectVlaWebSocket, decodeVla, encodeVla, validateVla } from './vla-backend.ts'
+export type { HealthReport, RegistryOptions } from './registry.ts'
+export { CapabilityRegistry } from './registry.ts'

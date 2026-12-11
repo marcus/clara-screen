@@ -1,0 +1,472 @@
+/**
+ * One desktop, many callers. DesktopSession binds the capability registry to policy, leases, shots and the audit
+ * trail, and is the only thing a host needs to hold. Every observe and act call is authorized by the PolicyEngine
+ * first. Input holds a per-window lease, so two callers on two windows never wait for each other, and two callers
+ * on one window take turns; only the real pointer (the foreground lease) is shared by everyone.
+ *
+ * Porcelain is `intent()`. Plumbing is `windows`, `look`, `ax`, `act`, `vla`, `cdp` and `health`.
+ */
+import { randomUUID } from 'node:crypto'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
+import type { AxTreeOptions } from '../capabilities/helper-port.ts'
+import { HelperVlaSurface } from '../capabilities/helper-port.ts'
+import type { CapabilityRegistry, HealthReport } from '../capabilities/registry.ts'
+import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
+import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
+import { Leases } from '../leases.ts'
+import type { Lease, LeaseKey } from '../leases.ts'
+import { PolicyEngine, refusalFor } from '../policy/index.ts'
+import type { ActionClass, PolicyConfig } from '../policy/index.ts'
+import { Shots, windowPoint } from '../shots.ts'
+import type { Shot } from '../shots.ts'
+import { ScreenRefusal } from '../types.ts'
+import type { ApprovalHandler, AuditSink, Caller, Point, ShotPoint, WindowInfo } from '../types.ts'
+import { IntentRouter } from './router.ts'
+import type { Intent, IntentResult, RouteContext, RouteStep, TargetInput, TargetSpec } from './types.ts'
+
+export interface SessionOptions {
+  registry: CapabilityRegistry
+  /** A ready engine, or a config to build one from. Default: the built-in `concurrent` profile. */
+  policy?: PolicyEngine | PolicyConfig
+  approvals?: ApprovalHandler
+  audit?: AuditSink
+  leases?: Leases
+  shots?: Shots
+  router?: IntentRouter
+  /** Whether a person is using the desktop right now. Default: the helper's input events; never on a surface with no person. */
+  userActive?(): boolean | undefined
+  /** How long after the last input the person counts as idle. */
+  userIdleMs?: number
+  /** How long a call waits for a window another caller holds. */
+  leaseTimeoutMs?: number
+  /** Apps where every act is `act.sensitive`. */
+  sensitiveBundles?: readonly string[]
+  /** Where page screenshots go. Helper shots go where the helper puts them. */
+  shotDir?: string
+  now?(): number
+}
+
+export type PointInput = ActTarget | ShotPoint
+export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
+  target?: PointInput
+  to?: PointInput
+  path?: PointInput[]
+  /** `cdp` sends the act to the page attached to the window. */
+  method?: ActMethod | 'cdp'
+  /** Marks the act as one that needs the strictest class, whatever the app. */
+  sensitive?: boolean
+  targetDescription?: string
+}
+export interface LookOptions { window: number; out?: string; edge?: number; quality?: number; annotate?: boolean }
+export interface LookResult { shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string }
+export interface AxResult { window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string }
+export interface VlaRequest { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
+export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
+
+export const SENSITIVE_BUNDLES: readonly string[] = ['com.apple.systempreferences', 'com.apple.SecurityAgent', 'com.apple.LocalAuthentication.UIAgent']
+const HELPER_LEASE_MS = 60_000
+const WINDOW_CACHE_MS = 1_500
+
+/** Interactive elements of a page, one per line, in the shape of an AX read. */
+const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
+
+const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
+const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
+
+export class DesktopSession {
+  readonly registry: CapabilityRegistry
+  readonly policy: PolicyEngine
+  readonly leases: Leases
+  readonly shots: Shots
+  readonly router: IntentRouter
+  private audit?: AuditSink
+  private options: SessionOptions
+  private announced = new Map<string, number>()
+  private windowCache = new Map<number, { info: WindowInfo; at: number }>()
+  private lastUserInput?: number
+  private watchingSince?: number
+  private unsubscribe?: () => void
+  private sensitive: Set<string>
+
+  constructor(options: SessionOptions) {
+    this.options = options
+    this.registry = options.registry
+    if (options.audit) this.audit = options.audit
+    this.policy = options.policy instanceof PolicyEngine
+      ? options.policy
+      : new PolicyEngine(options.policy ?? {}, { ...(options.approvals ? { approvals: options.approvals } : {}), ...(options.audit ? { audit: options.audit } : {}), ...(options.now ? { now: options.now } : {}) })
+    this.leases = options.leases ?? new Leases({
+      ...(options.now ? { now: options.now } : {}),
+      // Unique across processes: the helper keys its own table on these.
+      id: () => `cs_${randomUUID().slice(0, 12)}`,
+      onEnd: lease => this.forgetHelperLease(lease),
+    })
+    this.shots = options.shots ?? new Shots()
+    this.router = options.router ?? new IntentRouter(this.registry, options.now ? { now: options.now } : {})
+    this.sensitive = new Set((options.sensitiveBundles ?? SENSITIVE_BUNDLES).map(b => b.toLowerCase()))
+    const helper = this.registry.helper
+    if (helper) {
+      helper.hiddenBundles = this.policy.hiddenBundles()
+      this.unsubscribe = helper.port.onEvent(event => {
+        if (event.event === 'user_input') this.lastUserInput = this.now()
+        if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
+      })
+    }
+  }
+
+  private now(): number { return this.options.now?.() ?? Date.now() }
+  private get idleMs(): number { return this.options.userIdleMs ?? 3_000 }
+
+  /** Stops listening to the helper and gives back every lease. */
+  close(): void { this.unsubscribe?.(); this.leases.endAll('released') }
+
+  /** True while a person is working, false once they have been idle for `userIdleMs`, undefined when it is not yet known. */
+  userActive(): boolean | undefined {
+    if (this.options.userActive) return this.options.userActive()
+    if (!this.registry.sharedWithUser) return false
+    const helper = this.registry.helper
+    if (!helper) return undefined
+    const now = this.now()
+    if (helper.port.state().connected) this.watchingSince ??= now
+    if (this.lastUserInput !== undefined && now - this.lastUserInput < this.idleMs) return true
+    return this.watchingSince !== undefined && now - this.watchingSince >= this.idleMs ? false : undefined
+  }
+
+  private record(event: string, caller: Caller, fields: { actionClass?: ActionClass; bundle?: string; effect?: string; reason?: string; detail?: Record<string, unknown> }): void {
+    if (!this.audit) return
+    try {
+      const done = this.audit.record({ at: this.now(), event, caller, ...fields })
+      if (done instanceof Promise) done.catch(() => {})
+    } catch { /* the audit trail never breaks a call */ }
+  }
+
+  /** Policy says yes, or this throws the refusal. */
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string): Promise<void> {
+    if (actionClass === 'act.foreground' && this.userActive() === undefined && this.watchingSince !== undefined && !this.options.userActive) {
+      // Just connected: watch for input for the idle window instead of guessing either way.
+      await new Promise(r => setTimeout(r, Math.max(0, this.idleMs - (this.now() - this.watchingSince!))))
+    }
+    const userActive = this.userActive()
+    const decision = await this.policy.authorize({
+      caller, actionClass,
+      ...(info?.bundle ? { bundle: info.bundle } : {}),
+      ...(userActive !== undefined ? { userActive } : {}),
+      ...(targetDescription ? { targetDescription } : {}),
+    })
+    if (decision.effect !== 'allow') throw refusalFor(decision)
+  }
+
+  private actClass(info: WindowInfo, foreground: boolean, sensitive = false): ActionClass {
+    if (sensitive || (info.bundle && this.sensitive.has(info.bundle.toLowerCase()))) return 'act.sensitive'
+    return foreground ? 'act.foreground' : 'act.background'
+  }
+
+  // Windows
+
+  private async listWindows(): Promise<WindowInfo[]> {
+    const helper = this.registry.helper
+    const pages = await this.registry.virtualWindows()
+    let real: WindowInfo[] = []
+    if (helper) {
+      // A host with pages still lists them when the helper is away.
+      try { real = await helper.windows() } catch (error) { if (!pages.length) throw error }
+    }
+    const all = [...real, ...pages]
+    const at = this.now()
+    this.windowCache.clear()
+    for (const info of all) this.windowCache.set(info.window, { info, at })
+    return all
+  }
+
+  private async windowInfo(window: number): Promise<WindowInfo> {
+    if (!Number.isInteger(window)) throw new ScreenRefusal('bad_request', 'window must be a window number')
+    const cached = this.windowCache.get(window)
+    if (cached && this.now() - cached.at < WINDOW_CACHE_MS) return cached.info
+    const info = (await this.listWindows()).find(w => w.window === window)
+    if (!info) throw new ScreenRefusal('no_window', `there is no window ${window}`)
+    return info
+  }
+
+  /** Every window the caller may know about. Apps policy hides are left out. */
+  async windows(caller: Caller): Promise<WindowInfo[]> {
+    await this.authorize(caller, 'observe.metadata')
+    return (await this.listWindows()).filter(w => this.policy.access(w.bundle) !== 'hidden')
+  }
+
+  // Leases
+
+  /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
+  async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000): Promise<Lease> {
+    const lease = await this.leases.acquire(window, caller, timeoutMs)
+    await this.announce(lease)
+    return lease
+  }
+  release(caller: Caller, window: LeaseKey): void { this.leases.release(window, caller.id) }
+  /** Gives back everything a caller holds: its session ended. */
+  end(caller: Caller): void { this.leases.endCaller(caller.id) }
+  /** Ends idle and expired leases. Call on a tick. */
+  sweep(): void { this.leases.sweep(); this.shots.prune(this.now()) }
+
+  /** The helper checks input against its own lease table, so it is told about ours. */
+  private async announce(lease: Lease): Promise<void> {
+    const helper = this.registry.helper
+    if (!helper || (typeof lease.key === 'number' && lease.key < 0)) return
+    const now = this.now()
+    if ((this.announced.get(lease.id) ?? 0) > now + HELPER_LEASE_MS / 3) return
+    const expires = now + HELPER_LEASE_MS
+    await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? { foreground: true } : { window: lease.key }) })
+    this.announced.set(lease.id, expires)
+  }
+
+  private forgetHelperLease(lease: Lease): void {
+    if (!this.announced.delete(lease.id)) return
+    this.registry.helper?.leaseClear(lease.id).catch(() => {})
+  }
+
+  /** The foreground lease for one attempt. The returned function gives it back unless the caller already held it. */
+  private async enterForeground(caller: Caller): Promise<() => void> {
+    const held = this.leases.holds('foreground', caller.id)
+    await this.lease(caller, 'foreground')
+    return () => { if (!held && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id) }
+  }
+
+  // Plumbing: observation
+
+  /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
+  async look(caller: Caller, options: LookOptions): Promise<LookResult> {
+    const info = await this.windowInfo(options.window)
+    await this.authorize(caller, 'observe.pixels', info)
+    const id = `shot_${randomUUID().slice(0, 12)}`
+    const page = this.registry.cdpFor(options.window)
+    let result: LookResult, shot: Shot
+    if (page && (options.window < 0 || !this.registry.helper)) {
+      const [jpeg, view] = await Promise.all([page.screenshot({ format: 'jpeg', quality: Math.round((options.quality ?? 0.85) * 100) }), page.viewport()])
+      const dir = this.options.shotDir ?? join(tmpdir(), 'clara-screen-shots')
+      const path = options.out ?? join(dir, `${id}.jpg`)
+      if (!options.out) await mkdir(dir, { recursive: true })
+      await writeFile(path, jpeg)
+      const size = { width: Math.round(view.width * view.scale), height: Math.round(view.height * view.scale) }
+      const frame = { x: 0, y: 0, width: view.width, height: view.height }
+      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at: this.now(), path }
+      result = { shot: id, path, size, scale: view.scale, window: options.window }
+    } else {
+      const helper = this.requireHelper()
+      const reply = await helper.capture({ window: options.window, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}) })
+      shot = {
+        id, caller: caller.id, kind: 'window', window: options.window, frame: reply.frame, scale: reply.scale, size: reply.size, at: this.now(), path: reply.path,
+        ...(reply.windowFrame ? { windowFrame: reply.windowFrame } : {}), ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
+      }
+      result = { shot: id, path: reply.path, size: reply.size, scale: reply.scale, window: options.window, ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.ax ? { ax: reply.ax } : {}) }
+    }
+    this.shots.add(shot)
+    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
+    return result
+  }
+
+  /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
+  async ax(caller: Caller, options: AxTreeOptions): Promise<AxResult> {
+    const info = await this.windowInfo(options.window)
+    await this.authorize(caller, 'observe.ax', info)
+    const page = this.registry.cdpFor(options.window)
+    if (page && (options.window < 0 || !this.registry.ax)) {
+      const text = String(await page.evaluate(DOM_OUTLINE) ?? '')
+      const lines = options.query ? text.split('\n').filter(l => l.toLowerCase().includes(options.query!.toLowerCase())) : text.split('\n')
+      return { window: options.window, text: lines.join('\n'), refs: 0, truncated: false }
+    }
+    if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
+    const reply = await this.registry.ax.tree(options)
+    return {
+      window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
+      ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
+    }
+  }
+
+  // Plumbing: actuation
+
+  private requireHelper() {
+    const helper = this.registry.helper
+    if (!helper) throw new ScreenRefusal('unavailable', 'no helper is registered on this host')
+    return helper
+  }
+
+  /** A shot pixel as a point in the window; refs and window points pass through. */
+  private target(input: PointInput, info: WindowInfo): ActTarget {
+    if (!isShotPoint(input)) return input
+    return { point: windowPoint(this.shots.get(input.shot), input, info, 0, info.generation) }
+  }
+
+  private spec(input: TargetInput, info: WindowInfo): TargetInput {
+    if (typeof input === 'string' || !input.shotPoint) return input
+    const { shotPoint, ...rest } = input
+    return { ...rest, point: windowPoint(this.shots.get(shotPoint.shot), shotPoint, info, 0, info.generation) } satisfies TargetSpec
+  }
+
+  /** One low-level act, delivered the way the request says. Holds the window for the caller. */
+  async act(caller: Caller, request: SessionActRequest): Promise<ActResult> {
+    const info = await this.windowInfo(request.window)
+    const { sensitive, targetDescription, method, target, to, path, ...rest } = request
+    const foreground = method === 'foreground'
+    const actionClass = this.actClass(info, foreground, sensitive)
+    await this.authorize(caller, actionClass, info, targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`)
+    const lease = await this.lease(caller, request.window)
+    const leave = foreground ? await this.enterForeground(caller) : undefined
+    try {
+      const points = {
+        ...(target ? { target: this.target(target, info) } : {}),
+        ...(to ? { to: this.target(to, info) } : {}),
+        ...(path ? { path: path.map(p => this.target(p, info)) } : {}),
+      }
+      const page = this.registry.cdpFor(request.window)
+      const result = method === 'cdp' || (page && request.window < 0)
+        ? await this.actOnPage(request.window, { ...rest, ...points })
+        : await this.requireHelper().act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
+      this.leases.touch(request.window)
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
+      return result
+    } catch (error) {
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
+      throw error
+    } finally { leave?.() }
+  }
+
+  private async actOnPage(window: number, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
+    const page = this.registry.cdpFor(window)
+    if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${window}`)
+    const point = (t: ActTarget | undefined, what: string): Point => {
+      if (t && 'point' in t) return t.point
+      throw new ScreenRefusal('bad_request', `a page ${request.act} needs ${what} as a point; refs belong to the accessibility tree`)
+    }
+    switch (request.act) {
+      case 'click': case 'press': { const p = point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}) }); break }
+      case 'drag': await page.drag(point(request.target, 'target'), point(request.path?.at(-1) ?? request.to, 'to')); break
+      case 'scroll': { const p = point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k); break }
+      case 'type': {
+        if (request.target) { const p = point(request.target, 'target'); await page.click(p.x, p.y) }
+        await page.insertText(request.text ?? '')
+        if (request.confirm) await page.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
+        break
+      }
+      case 'keys': for (const key of request.keys ?? (request.text ? [request.text] : [])) await page.key(key); break
+      default: throw new ScreenRefusal('bad_request', `${request.act} has no page form; use cdp for anything else`)
+    }
+    return { methodUsed: 'cdp', raw: {} }
+  }
+
+  /** Any DevTools method on the page attached to a window. Counted as an act: it can do anything a page can. */
+  async cdp(caller: Caller, request: { window: number; method: string; params?: Record<string, unknown> }): Promise<unknown> {
+    const info = await this.windowInfo(request.window)
+    const page = this.registry.cdpFor(request.window)
+    if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${request.window}`)
+    const actionClass = this.actClass(info, false)
+    await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
+    await this.lease(caller, request.window)
+    const result = await page.send(request.method, request.params ?? {})
+    this.leases.touch(request.window)
+    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method } })
+    return result
+  }
+
+  /** The pointer model, driven directly: one instruction or several. Refuses as `vla_unavailable` when there is none to reach. */
+  async vla(caller: Caller, request: VlaRequest): Promise<VlaRunResult[]> {
+    const instructions = request.instructions ?? (request.instruction ? [request.instruction] : [])
+    if (!instructions.length) throw new ScreenRefusal('bad_request', 'vla needs an instruction')
+    const info = await this.windowInfo(request.window)
+    const foreground = request.foreground === true
+    const actionClass = this.actClass(info, foreground)
+    await this.authorize(caller, 'observe.pixels', info)
+    await this.authorize(caller, actionClass, info, `pointer model: ${instructions[0]}`)
+    const vla = this.registry.vla
+    if (!vla?.configured) throw new ScreenRefusal('vla_unavailable', 'no pointer model endpoint is configured', { detail: { reason: 'unconfigured' } })
+    const health = await vla.health()
+    if (!health.available) throw new ScreenRefusal('vla_unavailable', `the pointer model is not reachable (${health.reason ?? 'unknown'})`, { retryable: true, detail: { reason: health.reason, ...health.detail } })
+    const lease = await this.lease(caller, request.window)
+    const leave = foreground ? await this.enterForeground(caller) : undefined
+    const page = this.registry.cdpFor(request.window)
+    const surface: VlaSurface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), { window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event' })
+    try {
+      const results = await vla.runSequence(surface, instructions, { ...(request.endRule ? { endRule: request.endRule } : {}), ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}), ...(request.warmup ? { warmup: true } : {}) })
+      this.leases.touch(request.window)
+      this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
+      return results
+    } finally { await surface.close?.(); leave?.() }
+  }
+
+  // Porcelain
+
+  /**
+   * An intent verb, routed. Always resolves: a refusal (policy, a busy window, a missing backend) comes back as
+   * `ok: false` with `error`, so a caller handles one shape.
+   */
+  async intent(caller: Caller, intent: Intent): Promise<IntentResult> {
+    const started = this.now()
+    const refused = (error: unknown): IntentResult => {
+      const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('bad_request', error instanceof Error ? error.message : String(error))
+      return { ok: false, verb: intent.verb, triedBackends: [], attempts: [], skipped: [], elapsedMs: this.now() - started, error: refusal.toJSON() }
+    }
+    let info: WindowInfo
+    let lease: Lease
+    let routed: Intent
+    try {
+      info = await this.windowInfo(intent.window)
+      // Nothing an intent does is allowed here: say so once instead of once per route.
+      const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
+      const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, userActive: false }))
+      if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
+      routed = this.withPoints(intent, info)
+      lease = await this.lease(caller, intent.window)
+    } catch (error) {
+      const result = refused(error)
+      this.record('intent.result', caller, { effect: 'refused', reason: result.error?.message, detail: { verb: intent.verb, window: intent.window, code: result.error?.code } })
+      return result
+    }
+    const describe = `${intent.verb} in ${info.app ?? info.title ?? `window ${intent.window}`}`
+    const ctx: RouteContext = {
+      lease: lease.id,
+      gate: async step => {
+        const foreground = isForegroundStep(step)
+        if (step.startsWith('vla')) await this.authorize(caller, 'observe.pixels', info)
+        else if (step !== 'cdp') await this.authorize(caller, 'observe.ax', info)
+        await this.authorize(caller, this.actClass(info, foreground), info, describe)
+        await this.announce(lease)
+        return foreground ? await this.enterForeground(caller) : undefined
+      },
+    }
+    const result = await this.router.run(routed, ctx)
+    this.leases.touch(intent.window)
+    this.record('intent.result', caller, {
+      ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',
+      ...(result.error ? { reason: result.error.message } : {}),
+      detail: { verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs, ...(result.blocker ? { blocker: result.blocker.kind } : {}) },
+    })
+    return result
+  }
+
+  private withPoints(intent: Intent, info: WindowInfo): Intent {
+    switch (intent.verb) {
+      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info) }
+      case 'drag': return { ...intent, from: this.spec(intent.from, info), to: this.spec(intent.to, info) }
+      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info) } : intent
+      default: return intent
+    }
+  }
+
+  // Health
+
+  /** What works right now, what is in the way, and who holds what. Reads no screen content, so it needs no caller. */
+  async health(options: { force?: boolean } = {}): Promise<SessionHealth> {
+    const backends = await this.registry.health(options)
+    let blocker: BlockerInfo | undefined
+    try { blocker = await this.registry.detectBlocker() } catch { /* nothing to add */ }
+    return {
+      surface: this.registry.surface, backends, ...(blocker ? { blocker } : {}),
+      leases: this.leases.all().map(l => ({ key: l.key, caller: l.caller.name, since: l.since })),
+      profile: this.policy.profileFor({ id: '', name: '' }).profile.name,
+    }
+  }
+
+  /** A blocker on the desktop or on one window's page, if there is one. */
+  blocker(window?: number): Promise<BlockerInfo | undefined> { return this.registry.detectBlocker(window) }
+}

@@ -1,0 +1,337 @@
+/**
+ * Chrome DevTools Protocol for Chromium and Electron targets, live or headless, over Node's built-in WebSocket.
+ * Everything here is in the background, including drags and wheel scrolling, so it is the preferred route for web
+ * content. One CdpBackend is one page target; attach as many as there are pages to drive in parallel.
+ */
+import { ScreenRefusal } from '../types.ts'
+import type { Frame, Point } from '../types.ts'
+import { blockerFromPageText, clamp } from './types.ts'
+import type { BackendHealth, BlockerInfo, CapabilityBackend, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
+
+/** The slice of WebSocket this file uses, so a test can hand in its own. */
+export interface WebSocketLike {
+  send(data: string): void
+  close(): void
+  addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: any) => void): void
+}
+export type WebSocketFactory = (url: string) => WebSocketLike
+
+export interface CdpTarget { id: string; type: string; title: string; url: string; webSocketDebuggerUrl?: string }
+export interface CdpOptions {
+  /** The page's own WebSocket URL (`ws://host:port/devtools/page/<id>`). */
+  wsUrl: string
+  surface?: SurfaceTarget
+  /** The bundle id policy sees for this target. */
+  bundle?: string
+  title?: string
+  webSocket?: WebSocketFactory
+  timeoutMs?: number
+  connectTimeoutMs?: number
+}
+export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
+export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
+
+interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+
+const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
+
+/** Page targets a browser lists at `http://host:port/json`. */
+export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promise<CdpTarget[]> {
+  const base = httpUrl.replace(/\/+$/, '').replace(/\/json(\/list)?$/, '')
+  let response: Response
+  try { response = await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(timeoutMs) }) } catch (error) {
+    throw new ScreenRefusal('unavailable', `no DevTools endpoint at ${base}: ${error instanceof Error ? error.message : String(error)}`, { retryable: true })
+  }
+  if (!response.ok) throw new ScreenRefusal('unavailable', `the DevTools endpoint at ${base} answered ${response.status}`)
+  const list = await response.json() as CdpTarget[]
+  return Array.isArray(list) ? list.filter(t => t.type === 'page' && t.webSocketDebuggerUrl) : []
+}
+
+/** Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. */
+const LOCATE = `(q => {
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+  const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), el.value, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
+  let el = null;
+  if (q.selector) el = document.querySelector(q.selector);
+  else {
+    const want = norm(q.text || q.name);
+    if (!want) return null;
+    const role = q.role ? q.role.replace(/^AX/, '').toLowerCase() : '';
+    const tags = { button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' };
+    const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
+    const own = e => norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
+    const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
+    for (const t of tests) {
+      const hits = pool.filter(t);
+      if (hits.length) { el = hits.reduce((a, b) => (a.contains(b) ? b : a)); break; }
+    }
+  }
+  if (!el) return null;
+  let r = el.getBoundingClientRect();
+  if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { el.scrollIntoView({ block: 'center', inline: 'center' }); r = el.getBoundingClientRect(); }
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || '').slice(0, 120) };
+})`
+
+/** Whether text is on the page and inside the viewport, and how far the nearest scroller has scrolled. */
+const TEXT_STATE = `((want, selector) => {
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+  const w = norm(want);
+  const root = (selector && document.querySelector(selector)) || document.scrollingElement || document.documentElement;
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  let present = false, visible = false;
+  const box = root === document.scrollingElement || root === document.documentElement ? { top: 0, left: 0, bottom: innerHeight, right: innerWidth } : root.getBoundingClientRect();
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (!norm(n.textContent).includes(w)) continue;
+    const el = n.parentElement; if (!el) continue;
+    present = true;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 && r.left >= box.left - 1 && r.right <= box.right + 1 && r.top >= 0 && r.bottom <= innerHeight) { visible = true; break; }
+  }
+  const b = root.getBoundingClientRect ? root.getBoundingClientRect() : { left: 0, top: 0, width: innerWidth, height: innerHeight };
+  const page = root === document.scrollingElement || root === document.documentElement;
+  return { present, visible, scrollTop: root.scrollTop, scrollLeft: root.scrollLeft, x: page ? innerWidth / 2 : b.left + b.width / 2, y: page ? innerHeight / 2 : b.top + b.height / 2 };
+})`
+
+const CURSOR = `((x, y) => {
+  let c = document.getElementById('__clara_screen_cursor');
+  if (!c) {
+    c = document.createElement('div'); c.id = '__clara_screen_cursor';
+    c.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;width:22px;height:22px;left:0;top:0;margin:0;padding:0';
+    c.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><polygon points="0,0 0,18 4,14 8,21 11,19 7,12 13,12" fill="#0f0f12" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+    (document.body || document.documentElement).appendChild(c);
+  }
+  c.style.transform = 'translate(' + x + 'px,' + y + 'px)';
+})`
+
+export class CdpBackend implements CapabilityBackend {
+  readonly id = 'cdp' as const
+  readonly surface: SurfaceTarget
+  readonly bundle: string
+  readonly wsUrl: string
+  title: string
+  private socket?: WebSocketLike
+  private opening?: Promise<void>
+  private next = 0
+  private pending = new Map<number, Pending>()
+  private factory: WebSocketFactory
+  private timeoutMs: number
+  private connectTimeoutMs: number
+  private lastError?: string
+
+  constructor(options: CdpOptions) {
+    this.wsUrl = options.wsUrl
+    this.surface = options.surface ?? 'headless-cdp'
+    this.bundle = options.bundle ?? 'org.chromium.Chromium'
+    this.title = options.title ?? ''
+    this.factory = options.webSocket ?? defaultFactory
+    this.timeoutMs = options.timeoutMs ?? 10_000
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 3_000
+  }
+
+  /** The first page target the browser at `httpUrl` lists, or the one whose url or title contains `match`. */
+  static async discover(httpUrl: string, options: Omit<CdpOptions, 'wsUrl'> & { match?: string } = {}): Promise<CdpBackend> {
+    const targets = await listCdpTargets(httpUrl)
+    const target = options.match ? targets.find(t => t.url.includes(options.match!) || t.title.includes(options.match!)) : targets[0]
+    if (!target?.webSocketDebuggerUrl) throw new ScreenRefusal('no_window', `no page target at ${httpUrl}${options.match ? ` matching ${options.match}` : ''}`)
+    return new CdpBackend({ ...options, wsUrl: target.webSocketDebuggerUrl, title: options.title ?? target.title })
+  }
+
+  get connected(): boolean { return this.socket !== undefined }
+
+  connect(): Promise<void> {
+    if (this.socket) return Promise.resolve()
+    return this.opening ??= new Promise<void>((resolve, reject) => {
+      let socket: WebSocketLike
+      const failed = (message: string) => {
+        clearTimeout(timer)
+        this.opening = undefined
+        this.lastError = message
+        reject(new ScreenRefusal('unavailable', `the DevTools target at ${this.wsUrl} is not reachable: ${message}`, { retryable: true }))
+      }
+      const timer = setTimeout(() => { try { socket?.close() } catch { /* already gone */ } failed('connect timed out') }, this.connectTimeoutMs)
+      try { socket = this.factory(this.wsUrl) } catch (error) { failed(error instanceof Error ? error.message : String(error)); return }
+      socket.addEventListener('open', () => { clearTimeout(timer); this.socket = socket; this.opening = undefined; this.lastError = undefined; resolve() })
+      socket.addEventListener('error', event => { if (this.socket !== socket) failed(String(event?.message ?? 'socket error')) })
+      socket.addEventListener('close', () => {
+        if (this.socket !== socket) { failed('closed'); return }
+        this.socket = undefined
+        this.lastError = 'closed'
+        for (const p of [...this.pending.values()]) p.reject(new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true }))
+      })
+      socket.addEventListener('message', event => this.receive(event?.data))
+    })
+  }
+
+  close(): void { const s = this.socket; this.socket = undefined; try { s?.close() } catch { /* already gone */ } }
+
+  private receive(data: unknown): void {
+    let message: any
+    try { message = JSON.parse(typeof data === 'string' ? data : Buffer.from(data as ArrayBuffer).toString('utf8')) } catch { return }
+    const pending = typeof message?.id === 'number' ? this.pending.get(message.id) : undefined
+    if (!pending) return
+    if (message.error) pending.reject(new ScreenRefusal('bad_request', `CDP ${message.error.message ?? JSON.stringify(message.error)}`, { detail: { cdp: message.error } }))
+    else pending.resolve(message.result ?? {})
+  }
+
+  /** Any CDP method. The plumbing escape hatch for everything this class has no name for. */
+  async send<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    await this.connect()
+    const socket = this.socket!
+    const id = ++this.next
+    return new Promise<T>((resolve, reject) => {
+      const settle = () => { this.pending.delete(id); clearTimeout(timer) }
+      const timer = setTimeout(() => { settle(); reject(new ScreenRefusal('timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`, { retryable: true })) }, this.timeoutMs)
+      this.pending.set(id, { resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
+      socket.send(JSON.stringify({ id, method, params }))
+    })
+  }
+
+  async health(): Promise<BackendHealth> {
+    const base = { id: this.id, surface: this.surface, checkedAt: Date.now() }
+    try {
+      await this.connect()
+      return { ...base, available: true, detail: { wsUrl: this.wsUrl, bundle: this.bundle } }
+    } catch (error) {
+      return { ...base, available: false, reason: this.lastError ?? (error instanceof Error ? error.message : String(error)), detail: { wsUrl: this.wsUrl } }
+    }
+  }
+
+  // Observation
+
+  /** Runtime.evaluate, by value. A page exception is a `bad_request` refusal. */
+  async evaluate<T = unknown>(expression: string): Promise<T> {
+    const r = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    if (r.exceptionDetails) throw new ScreenRefusal('bad_request', `the page threw: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'exception'}`)
+    return r.result?.value as T
+  }
+
+  async screenshot(options: { format?: 'jpeg' | 'png'; quality?: number } = {}): Promise<Uint8Array> {
+    const format = options.format ?? 'jpeg'
+    const r = await this.send('Page.captureScreenshot', { format, ...(format === 'jpeg' ? { quality: options.quality ?? 85 } : {}) })
+    return Buffer.from(String(r.data ?? ''), 'base64')
+  }
+
+  /** The viewport in CSS pixels and the device pixels per CSS pixel. */
+  async viewport(): Promise<{ width: number; height: number; scale: number }> {
+    const v = await this.evaluate<[number, number, number]>('[innerWidth, innerHeight, devicePixelRatio]')
+    return { width: Number(v?.[0] ?? 0), height: Number(v?.[1] ?? 0), scale: Number(v?.[2] ?? 1) || 1 }
+  }
+
+  async pageInfo(): Promise<{ title: string; url: string }> {
+    const v = await this.evaluate<[string, string]>('[document.title, location.href]')
+    return { title: String(v?.[0] ?? ''), url: String(v?.[1] ?? '') }
+  }
+
+  /** The element a query names, or a bare point. Undefined when the page has no such element. */
+  async locate(query: CdpQuery): Promise<CdpLocated | undefined> {
+    if (query.selector || query.text || query.name) {
+      const found = await this.evaluate<CdpLocated | null>(`${LOCATE}(${JSON.stringify({ selector: query.selector, text: query.text, name: query.name, role: query.role })})`)
+      if (found) return found
+      if (!query.point) return undefined
+    }
+    return query.point ? { x: query.point.x, y: query.point.y, frame: { x: query.point.x, y: query.point.y, width: 0, height: 0 } } : undefined
+  }
+
+  textState(text: string, containerSelector?: string): Promise<{ present: boolean; visible: boolean; scrollTop: number; scrollLeft: number; x: number; y: number }> {
+    return this.evaluate(`${TEXT_STATE}(${JSON.stringify(text)}, ${JSON.stringify(containerSelector ?? null)})`)
+  }
+
+  /** A verification wall on the page, if it is one. */
+  async blocker(): Promise<BlockerInfo | undefined> {
+    const v = await this.evaluate<[string, string]>('[document.title, (document.body && document.body.innerText || "").slice(0, 4000)]')
+    return blockerFromPageText(String(v?.[0] ?? ''), String(v?.[1] ?? ''), this.surface)
+  }
+
+  // Actuation
+
+  mouse(type: 'mouseMoved' | 'mousePressed' | 'mouseReleased' | 'mouseWheel', x: number, y: number, extra: Record<string, unknown> = {}): Promise<unknown> {
+    return this.send('Input.dispatchMouseEvent', { type, x, y, ...extra })
+  }
+
+  async click(x: number, y: number, options: { button?: MouseButton; count?: number } = {}): Promise<void> {
+    const button = options.button ?? 'left', buttons = button === 'left' ? 1 : 2, count = options.count ?? 1
+    await this.mouse('mouseMoved', x, y, { buttons: 0 })
+    for (let n = 1; n <= count; n++) {
+      await this.mouse('mousePressed', x, y, { button, buttons, clickCount: n })
+      await this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n })
+    }
+  }
+
+  /** Press at `from`, move through `steps` points, release at `to`. Works in the background, sliders included. */
+  async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number } = {}): Promise<void> {
+    const steps = Math.max(2, options.steps ?? 12)
+    await this.mouse('mouseMoved', from.x, from.y, { buttons: 0 })
+    await this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1 })
+    for (let i = 1; i <= steps; i++) {
+      await this.mouse('mouseMoved', from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps, { button: 'left', buttons: 1 })
+    }
+    if (options.holdMs) await new Promise(r => setTimeout(r, options.holdMs))
+    await this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1 })
+  }
+
+  /** Positive deltaY scrolls the content up, showing what is further down. */
+  wheel(x: number, y: number, deltaX: number, deltaY: number): Promise<unknown> { return this.mouse('mouseWheel', x, y, { deltaX, deltaY }) }
+
+  insertText(text: string): Promise<unknown> { return this.send('Input.insertText', { text }) }
+
+  async key(key: string, options: { code?: string; keyCode?: number; modifiers?: number; text?: string } = {}): Promise<void> {
+    const base = { key, ...(options.code ? { code: options.code } : {}), ...(options.keyCode ? { windowsVirtualKeyCode: options.keyCode } : {}), ...(options.modifiers ? { modifiers: options.modifiers } : {}) }
+    await this.send('Input.dispatchKeyEvent', { type: options.text ? 'keyDown' : 'rawKeyDown', ...base, ...(options.text ? { text: options.text } : {}) })
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+  }
+
+  /** Focuses an element and selects what it holds, so inserted text replaces it. False when there is no such element. */
+  async focus(query: CdpQuery): Promise<boolean> {
+    const at = await this.locate(query)
+    if (!at) return false
+    await this.click(at.x, at.y)
+    await this.evaluate('(() => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true })()')
+    return true
+  }
+}
+
+/** A page as a VlaSurface: screenshots out, mouse events in. Frame pixels are CSS pixels when the scale is 1. */
+export class CdpVlaSurface implements VlaSurface {
+  readonly width: number
+  readonly height: number
+  private state: MouseState
+  private cdp: CdpBackend
+  private scale: number
+  private drawCursor: boolean
+  private quality: number
+
+  constructor(cdp: CdpBackend, view: { width: number; height: number; scale?: number }, options: { drawCursor?: boolean; quality?: number } = {}) {
+    this.cdp = cdp
+    this.scale = view.scale ?? 1
+    this.width = Math.round(view.width * this.scale); this.height = Math.round(view.height * this.scale)
+    this.drawCursor = options.drawCursor ?? true
+    this.quality = options.quality ?? 85
+    this.state = { x: this.width / 2, y: this.height / 2, left: false, right: false }
+  }
+
+  static async open(cdp: CdpBackend, options: { drawCursor?: boolean; quality?: number } = {}): Promise<CdpVlaSurface> {
+    return new CdpVlaSurface(cdp, await cdp.viewport(), options)
+  }
+
+  get mouse(): Readonly<MouseState> { return this.state }
+
+  async captureJpeg(): Promise<Uint8Array> {
+    // The model was trained on frames that show the pointer, and a headless page draws none.
+    if (this.drawCursor) await this.cdp.evaluate(`${CURSOR}(${this.state.x / this.scale}, ${this.state.y / this.scale})`)
+    return this.cdp.screenshot({ format: 'jpeg', quality: this.quality })
+  }
+
+  async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
+    const s = this.state, released = new Set<MouseButton>()
+    s.x = clamp(x, 0, this.width - 1); s.y = clamp(y, 0, this.height - 1)
+    const cx = s.x / this.scale, cy = s.y / this.scale
+    await this.cdp.mouse('mouseMoved', cx, cy, { buttons: (s.left ? 1 : 0) | (s.right ? 2 : 0) })
+    if (left && !s.left) { s.left = true; await this.cdp.mouse('mousePressed', cx, cy, { button: 'left', buttons: 1, clickCount: 1 }) }
+    else if (!left && s.left) { s.left = false; await this.cdp.mouse('mouseReleased', cx, cy, { button: 'left', buttons: 0, clickCount: 1 }); released.add('left') }
+    if (right && !s.right) { s.right = true; await this.cdp.mouse('mousePressed', cx, cy, { button: 'right', buttons: 2, clickCount: 1 }) }
+    else if (!right && s.right) { s.right = false; await this.cdp.mouse('mouseReleased', cx, cy, { button: 'right', buttons: 0, clickCount: 1 }); released.add('right') }
+    if (scrollTicks !== 0) await this.cdp.wheel(cx, cy, 0, -scrollTicks * 40)
+    return released
+  }
+}
