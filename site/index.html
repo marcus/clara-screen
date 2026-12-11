@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Clara Screen</title>
+  <meta name="description" content="Clara Screen gives AI agents native control of your Mac's apps in the background, without stealing your focus.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F6F7F9" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121418" media="(prefers-color-scheme: dark)">
+
+  <link rel="icon" type="image/png" sizes="64x64" href="./favicon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
+  <link rel="preload" as="image" href="./logo.png" type="image/png">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Clara Screen">
+  <meta property="og:title" content="Clara Screen">
+  <meta property="og:description" content="Background desktop control for AI agents on macOS, without stealing your focus.">
+  <meta property="og:url" content="https://labs.opentangle.com/clara-screen/">
+  <meta property="og:image" content="https://labs.opentangle.com/clara-screen/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Clara Screen app icon, a white cursor beside a glowing amber glass cursor on deep navy">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Clara Screen">
+  <meta name="twitter:description" content="Background desktop control for AI agents on macOS, without stealing your focus.">
+  <meta name="twitter:image" content="https://labs.opentangle.com/clara-screen/og.png">
+  <link rel="image_src" href="./og.png">
+
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      /* Studio light */
+      --canvas: #F6F7F9;
+      --divider: #DFE3EC;
+      --text-primary: #161920;
+      --text-secondary: #5C6370;
+
+      /* Icon palette: deep navy and luminous amber */
+      --navy: #14264F;
+      --navy-hover: #1B3166;
+      --amber: #FFB35C;
+      --amber-ink: #B4610E;
+      --focus: #2658B8;
+
+      --logo-shadow: drop-shadow(0 10px 22px rgba(16, 28, 62, 0.26));
+      --logo-shadow-hover: drop-shadow(0 18px 32px rgba(16, 28, 62, 0.34));
+      --cta-shadow: 0 6px 18px rgba(20, 38, 79, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      --cta-shadow-hover: 0 10px 26px rgba(20, 38, 79, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+      --cta-ring: transparent;
+
+      /* Floating Liquid Glass badge */
+      --glass-bg: rgba(255, 255, 255, 0.78);
+      --glass-border: rgba(255, 255, 255, 0.72);
+      --glass-ring: rgba(22, 25, 32, 0.1);
+      --glass-shadow:
+        0 10px 28px rgba(22, 25, 32, 0.16),
+        0 2px 6px rgba(22, 25, 32, 0.08),
+        inset 0 1px 0 rgba(255, 255, 255, 0.85);
+      --glass-text: #161920;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        /* Studio dark */
+        --canvas: #121418;
+        --divider: #2E3440;
+        --text-primary: #F4F6FA;
+        --text-secondary: #9DA5B4;
+
+        --navy: #1C3268;
+        --navy-hover: #233D7D;
+        --amber: #FFB866;
+        --amber-ink: #FFB866;
+        --focus: #82B4FF;
+
+        --logo-shadow: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.5));
+        --logo-shadow-hover: drop-shadow(0 20px 34px rgba(0, 0, 0, 0.6));
+        --cta-shadow: 0 8px 22px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+        --cta-shadow-hover: 0 12px 28px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+        --cta-ring: rgba(140, 170, 235, 0.26);
+
+        --glass-bg: rgba(26, 30, 38, 0.78);
+        --glass-border: rgba(255, 255, 255, 0.16);
+        --glass-ring: rgba(0, 0, 0, 0.35);
+        --glass-shadow:
+          0 12px 30px rgba(0, 0, 0, 0.42),
+          0 2px 8px rgba(0, 0, 0, 0.28),
+          inset 0 1px 0 rgba(255, 255, 255, 0.16);
+        --glass-text: #F4F6FA;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background: var(--canvas);
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: var(--canvas);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      overflow-x: clip;
+    }
+
+    .page {
+      width: 100%;
+      max-width: 520px;
+      min-height: 100dvh;
+      padding:
+        max(40px, calc(env(safe-area-inset-top) + 24px))
+        24px
+        max(22px, calc(env(safe-area-inset-bottom) + 16px));
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 40px;
+    }
+
+    main {
+      margin: auto 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 30px;
+      animation: rise-in 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+    }
+
+    /* Tactile app icon: tilts toward the pointer, presses on click */
+    .logo-btn {
+      position: relative;
+      display: inline-flex;
+      padding: 0;
+      border: 0;
+      background: none;
+      cursor: pointer;
+      border-radius: 26px;
+      perspective: 600px;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .logo-btn:focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 5px;
+    }
+
+    .logo {
+      width: 112px;
+      height: 112px;
+      display: block;
+      filter: var(--logo-shadow);
+      transform:
+        translateY(var(--lift, 0px))
+        rotateX(var(--tilt-x, 0deg))
+        rotateY(var(--tilt-y, 0deg))
+        scale(var(--press, 1));
+      transition: transform 320ms cubic-bezier(0.22, 1.4, 0.36, 1), filter 220ms ease;
+      user-select: none;
+      -webkit-user-select: none;
+      pointer-events: none;
+    }
+
+    .logo-btn:hover .logo {
+      --lift: -4px;
+      filter: var(--logo-shadow-hover);
+    }
+
+    .logo-btn.is-tracking .logo {
+      transition: transform 90ms ease-out, filter 220ms ease;
+    }
+
+    .logo-btn:active .logo {
+      --press: 0.94;
+      --lift: 0px;
+      transition-duration: 90ms;
+    }
+
+    .action-pop {
+      position: absolute;
+      left: 50%;
+      top: 2px;
+      transform: translate(-50%, 0);
+      padding: 5px 11px;
+      border: 1px solid var(--glass-border);
+      border-radius: 999px;
+      background: var(--glass-bg);
+      color: var(--glass-text);
+      font: 600 0.75rem/1.1 ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", system-ui, sans-serif;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      pointer-events: none;
+      backdrop-filter: blur(16px) saturate(180%);
+      -webkit-backdrop-filter: blur(16px) saturate(180%);
+      box-shadow: var(--glass-shadow), 0 0 0 1px var(--glass-ring);
+      animation: pop-float 1150ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      z-index: 10;
+    }
+
+    .action-pop::before {
+      content: "";
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      margin-right: 6px;
+      border-radius: 50%;
+      background: var(--amber);
+      box-shadow: 0 0 8px var(--amber);
+      vertical-align: 1px;
+    }
+
+    @keyframes pop-float {
+      0%   { opacity: 0; transform: translate(-50%, 6px) scale(0.84); }
+      18%  { opacity: 1; transform: translate(-50%, -18px) scale(1.04); }
+      75%  { opacity: 1; transform: translate(-50%, -36px) scale(1); }
+      100% { opacity: 0; transform: translate(-50%, -48px) scale(0.96); }
+    }
+
+    h1 {
+      margin: 0;
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", system-ui, sans-serif;
+      font-size: clamp(2.25rem, 7vw, 2.875rem);
+      font-weight: 700;
+      line-height: 1.08;
+      letter-spacing: -0.025em;
+    }
+
+    .about {
+      margin: 0;
+      max-width: 40ch;
+      font-size: 1.0625rem;
+      line-height: 1.55;
+      color: var(--text-primary);
+      text-wrap: balance;
+    }
+
+    .highlights {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.9375rem;
+      line-height: 1.4;
+      color: var(--text-secondary);
+    }
+
+    .cta-block {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      margin-top: 6px;
+    }
+
+    .cta {
+      position: relative;
+      overflow: hidden;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      min-height: 54px;
+      padding: 13px 22px 13px 26px;
+      border: 0;
+      border-radius: 999px;
+      background: var(--navy);
+      color: #FFFFFF;
+      font: inherit;
+      font-size: 1.0625rem;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      box-shadow: var(--cta-shadow), 0 0 0 1px var(--cta-ring);
+      transition: background-color 160ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .cta::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(110deg, transparent 28%, rgba(255, 255, 255, 0.16) 48%, transparent 68%);
+      transform: translateX(-115%);
+      transition: transform 560ms cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+    }
+
+    .cta:hover {
+      background: var(--navy-hover);
+      box-shadow: var(--cta-shadow-hover), 0 0 0 1px var(--cta-ring);
+      transform: translateY(-1.5px);
+    }
+
+    .cta:hover::after {
+      transform: translateX(115%);
+    }
+
+    .cta:active {
+      transform: translateY(0) scale(0.98);
+      transition-duration: 90ms;
+    }
+
+    .cta:focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 3px;
+    }
+
+    .cta-soon {
+      color: var(--amber);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .cta-note {
+      margin: 0;
+      min-height: 1.45em;
+      font-size: 0.875rem;
+      line-height: 1.45;
+      color: var(--text-secondary);
+      opacity: 0;
+      transform: translateY(-4px);
+      transition: opacity 260ms ease, transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .cta-note.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    footer {
+      width: 100%;
+      padding-top: 18px;
+      border-top: 1px solid var(--divider);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 0.875rem;
+      color: var(--text-secondary);
+    }
+
+    .dot {
+      display: none;
+      opacity: 0.45;
+      user-select: none;
+    }
+
+    @keyframes rise-in {
+      from { opacity: 0; transform: translateY(10px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    @media (min-width: 780px) {
+      .page {
+        max-width: 720px;
+      }
+
+      footer {
+        flex-direction: row;
+        gap: 12px;
+      }
+
+      .dot {
+        display: inline;
+      }
+
+      .logo {
+        width: 128px;
+        height: 128px;
+      }
+
+      .highlights {
+        flex-direction: row;
+        gap: 0;
+        white-space: nowrap;
+      }
+
+      .highlights li + li::before {
+        content: "\00B7";
+        margin: 0 12px;
+        opacity: 0.45;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      main, .action-pop {
+        animation: none;
+      }
+      .logo, .cta, .cta::after, .cta-note {
+        transition: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <main>
+      <div class="brand">
+        <button id="logo-btn" class="logo-btn" type="button" aria-label="Clara Screen app icon">
+          <img class="logo" src="./logo.png" width="128" height="128" alt="Clara Screen app icon: a white cursor beside a glowing amber glass cursor">
+        </button>
+        <h1>Clara Screen</h1>
+      </div>
+
+      <p class="about">
+        Clara Screen gives AI agents native control of your Mac's apps in the background, without stealing your focus. When a step truly needs the foreground, it asks with a clean on-screen handoff.
+      </p>
+
+      <ul class="highlights">
+        <li>Background AX and window events</li>
+        <li>Your cursor stays yours</li>
+        <li>Local helper, MCP and CLI</li>
+      </ul>
+
+      <div class="cta-block">
+        <button id="cta" class="cta" type="button" aria-describedby="cta-note">
+          <span>Download for macOS</span>
+          <span class="cta-soon">Coming soon</span>
+        </button>
+        <p id="cta-note" class="cta-note" role="status" aria-live="polite"></p>
+      </div>
+    </main>
+
+    <footer>
+      <span>macOS 14+</span>
+      <span class="dot" aria-hidden="true">&middot;</span>
+      <span>Open source coming soon</span>
+      <span class="dot" aria-hidden="true">&middot;</span>
+      <span>Marcus Vorwaller</span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      /* Tactile icon: tilt toward the pointer, float a small action badge on click */
+      var logoBtn = document.getElementById("logo-btn");
+      var actions = ["click", "type", "scroll", "drag", "handoff"];
+      var actionIdx = 0;
+
+      if (logoBtn) {
+        var logo = logoBtn.querySelector(".logo");
+
+        if (!reducedMotion && logo) {
+          logoBtn.addEventListener("pointermove", function (e) {
+            if (e.pointerType === "touch") return;
+            var r = logoBtn.getBoundingClientRect();
+            var px = (e.clientX - r.left) / r.width - 0.5;
+            var py = (e.clientY - r.top) / r.height - 0.5;
+            logoBtn.classList.add("is-tracking");
+            logo.style.setProperty("--tilt-y", (px * 16).toFixed(2) + "deg");
+            logo.style.setProperty("--tilt-x", (-py * 16).toFixed(2) + "deg");
+          });
+
+          logoBtn.addEventListener("pointerleave", function () {
+            logoBtn.classList.remove("is-tracking");
+            logo.style.setProperty("--tilt-x", "0deg");
+            logo.style.setProperty("--tilt-y", "0deg");
+          });
+        }
+
+        logoBtn.addEventListener("click", function () {
+          var pop = document.createElement("span");
+          pop.className = "action-pop";
+          pop.textContent = actions[actionIdx % actions.length];
+          actionIdx += 1;
+          logoBtn.appendChild(pop);
+          window.setTimeout(function () {
+            if (pop.parentNode) pop.parentNode.removeChild(pop);
+          }, 1200);
+        });
+      }
+
+      /* Download is not live yet: say so inline instead of linking anywhere */
+      var cta = document.getElementById("cta");
+      var note = document.getElementById("cta-note");
+
+      if (cta && note) {
+        cta.addEventListener("click", function () {
+          note.textContent = "Coming soon. Open-source release in progress.";
+          note.classList.add("is-visible");
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
