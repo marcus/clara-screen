@@ -191,7 +191,11 @@ export class IntentRouter {
 
   private fromThrown(thrown: unknown): Outcome {
     if (thrown instanceof ScreenRefusal) {
-      return { ok: false, code: thrown.code, message: thrown.message, ...(TERMINAL.has(thrown.code) ? { terminal: true } : {}), ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), ...(thrown.detail ? { detail: thrown.detail } : {}) }
+      // A different route cannot safely replay partial text or overrule a keyboard safety check.
+      const terminal = TERMINAL.has(thrown.code) || thrown.code === 'user_active' || thrown.code === 'not_leased'
+        || thrown.detail?.reason === 'secure_field' || thrown.detail?.reason === 'focus_changed'
+        || (typeof thrown.detail?.typedChars === 'number' && thrown.detail.typedChars > 0)
+      return { ok: false, code: thrown.code, message: thrown.message, ...(terminal ? { terminal: true } : {}), ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), ...(thrown.detail ? { detail: thrown.detail } : {}) }
     }
     return fail('failed', thrown instanceof Error ? thrown.message : String(thrown))
   }
@@ -398,7 +402,13 @@ export class IntentRouter {
         const target = t.point ? { point: t.point } : await this.axRef(window, t, { prefer: FIELD_ROLES }).then(ref => ref ? { ref } : undefined)
         if (!target) return notFound(describeTarget(t) ?? 'the field')
         // A point has no element to clear, so the field is clicked first and what is typed lands at the caret.
-        if ('point' in target) await backend!.click(window, target, ctx.lease ? { lease: ctx.lease } : {})
+        if ('point' in target) {
+          const click = await backend!.click(window, target, ctx.lease ? { lease: ctx.lease } : {})
+          if (click.blockedBy) return this.acted(click)
+          if (click.effect === 'no_effect') return fail('no_effect', 'The field click produced no visible change. Check the caret before typing.', {
+            terminal: true, detail: { methodUsed: click.methodUsed, effect: click.effect, typedChars: 0 },
+          })
+        }
         return this.acted(await backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }))
       },
     })

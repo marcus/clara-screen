@@ -1404,6 +1404,54 @@ final class SafetyTests: XCTestCase {
     XCTAssertEqual(e?.extra["typed_chars"] as? Int, 3)
   }
 
+  func testTabSeparatedTextUsesRealKeysAndStopsWhenAnotherWindowTakesTheKeyboard() throws {
+    mac.onPost = { [unowned self] e in if case let .key(k) = e, k.down, k.keyCode == 36 { mac.keyWindow = 8 } }
+    let e = error { try self.act(.type, nil) { $0.text = "A\tB\r\nC" } }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 4)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(mac.posted.compactMap { event -> UInt16? in
+      if case let .key(k) = event { return k.keyCode }
+      return nil
+    }, [0, 0, 48, 48, 0, 0, 36, 36])
+  }
+
+  func testAnUnchangedFirstFieldNeverReplaysMultiFieldText() throws {
+    mac.values["field"] = ""
+    for op in [ActOp.type, .setValue] {
+      mac.ignoreSetValue = true
+      _ = try act(op, ref("field")) { $0.text = "A\tB" }
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("insert ") || $0.hasPrefix("paste ") })
+    }
+    XCTAssertEqual(mac.posted.count, 12)
+  }
+
+  func testKeySequenceRechecksSecureFocusAndWindowAfterTab() throws {
+    let keys = try Keys.parseSequence("tab,a")
+    mac.focusedSecure = { [unowned self] in !mac.posted.isEmpty }
+    let e = error { try self.act(.keys, nil) { $0.keys = keys } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(mac.posted.count, 2)
+    mac.focusedSecure = { false }
+    mac.onPost = { [unowned self] _ in mac.keyWindow = 8 }
+    XCTAssertEqual(error { try self.act(.keys, nil) { $0.keys = keys } }?.code, .needsForeground)
+    XCTAssertEqual(mac.posted.count, 4)
+  }
+
+  func testForegroundSequenceStopsOnAppSwitchOrLossOfTheSeparateForegroundLease() throws {
+    let keys = try Keys.parseSequence("tab,a")
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.onPost = { [unowned self] _ in mac.front = 300 }
+    let e = error { try self.act(.keys, nil) { $0.method = .foreground; $0.keys = keys } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed")
+    XCTAssertEqual(mac.posted.count, 2)
+    XCTAssertEqual(mac.front, 300)
+    mac.onPost = { [unowned self] _ in _ = leases.clear("F") }
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.method = .foreground; $0.text = "ab" } }?.code, .notLeased)
+    XCTAssertEqual(mac.posted.count, 4, "the first key went up but the second never went down")
+  }
+
   func testAPointClickOnAPasswordFieldIsRefused() throws {
     let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
     mac.candidates = [("pw", pw, false, true, 7)]

@@ -178,7 +178,8 @@ public enum Keys {
   public static func textEvents(_ text: String) -> [KeyEventSpec] {
     var out: [KeyEventSpec] = []
     for ch in text {
-      let code: UInt16? = ch == "\n" || ch == "\r" ? 36 : ch == "\t" ? 48 : nil
+      // Swift treats CRLF as one Character. A pasted row ending should commit once on every platform.
+      let code: UInt16? = ch == "\n" || ch == "\r" || ch == "\r\n" ? 36 : ch == "\t" ? 48 : nil
       let u = code == nil ? String(ch) : nil
       out.append(KeyEventSpec(keyCode: code ?? 0, down: true, flags: [], unicode: u))
       out.append(KeyEventSpec(keyCode: code ?? 0, down: false, flags: [], unicode: u))

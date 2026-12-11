@@ -277,7 +277,6 @@ public final class Runner<P: Platform> {
 
     let l = lock(for: w.pid); l.lock(); defer { l.unlock() }
     // Waiting for another action in this app may have taken a while: nothing read before the wait still stands.
-    _ = try leases.check(lease: a.lease, window: a.window, foreground: foreground, now: now())
     try checkCancelled(start, a, foreground)
     if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
     guard let fresh = platform.window(a.window), fresh.pid == w.pid else { throw ScreenError(.noWindow, "window \(a.window) is gone") }
@@ -479,7 +478,7 @@ public final class Runner<P: Platform> {
               methodUsed = "event"; extra["fallback"] = "events"
               landed = !Self.sameText(platform.value(element!) ?? "", before)
             }
-            if !landed, (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid) {
+            if !landed, !text.contains(where: Self.movesFocus), (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid) {
               methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
             }
           }
@@ -605,7 +604,9 @@ public final class Runner<P: Platform> {
 
     // Typing by events into a ref: if its value did not change, try AXSelectedText, then clipboard-preserving Edit > Paste
     // (never for secure fields), and report the read-back effect rather than leaving it unknown.
-    if plan == .focusThenEvents, a.op == .type, let element, let text = a.text, !text.isEmpty, let before = valueBefore {
+    // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
+    if plan == .focusThenEvents, a.op == .type, let element, let text = a.text, !text.isEmpty,
+       !text.contains(where: Self.movesFocus), let before = valueBefore {
       var after = platform.value(element)
       func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
       if unchanged(), platform.insertText(element, text) == .ok {
@@ -1412,8 +1413,8 @@ public final class Runner<P: Platform> {
   }
 
   private func checkCancelled(_ start: Date, _ a: ActRequest, _ foreground: Bool) throws {
-    if !leases.armed { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
-    if !leases.holds(a.lease, now: now()) { throw ScreenError(.notLeased, "the lease ended during the action") }
+    // Foreground acts normally carry the window lease. Its survival alone says nothing about the pointer lease.
+    _ = try leases.check(lease: a.lease, window: a.window, foreground: foreground, now: now())
     if leases.userInputSince(start, window: a.window, foreground: foreground) {
       throw ScreenError(.userActive, "Marcus started using the window; action cancelled, look again in a few seconds")
     }
@@ -1438,6 +1439,18 @@ public final class Runner<P: Platform> {
   @discardableResult
   private func sendEvents(_ a: ActRequest, _ w: WindowInfo, element: P.Element?, globalPoint: CGPoint?, start: Date, foreground: Bool, _ d: Delivery) throws -> [String?] {
     var menuItems: [String?] = []
+    // A cell commit or shortcut can open a sibling editor, close the target or switch apps. Never re-activate
+    // mid-sequence. Keep the same foreground allowance for apps that cannot identify their key window.
+    func checkContinuation() throws {
+      if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+      if !foreground { try checkKeyWindow(w); return }
+      if w.systemChrome { return }
+      let owner = w.bundle == Stacking.openSavePanelBundle ? platform.keyboardFocusPid() : platform.focusedPid()
+      guard owner == w.pid, otherKeyWindow(w) == nil else {
+        throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so the remaining keys were not sent",
+                          extra: ["reason": "focus_changed"])
+      }
+    }
     switch a.op {
     case .press, .click, .drag, .scroll:
       guard let p = globalPoint else { throw ScreenError(.badRequest, "no point for \(a.op.rawValue)") }
@@ -1446,7 +1459,9 @@ public final class Runner<P: Platform> {
       if !foreground { try checkKeyWindow(w) }
       // Typing into wherever the app's focus is, rather than a named field, never starts in a password field.
       if element == nil, platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+      var moved = false
       for ch in a.text ?? "" {
+        if moved { try checkContinuation() }
         // A key that went down always comes up, even when the action is cancelled between them.
         for k in Keys.textEvents(String(ch)) {
           if k.down { try post(.key(k), w, start, a, foreground: foreground, d); d.typed += 1 }
@@ -1454,7 +1469,8 @@ public final class Runner<P: Platform> {
           platform.pause(k.down ? 0.001 : 0.004)
         }
         // A Tab or Return can move focus into a password field: the rest of the text never follows it there.
-        if Self.movesFocus(ch) {
+        moved = Self.movesFocus(ch)
+        if moved {
           platform.pause(0.03)
           if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
         }
@@ -1465,7 +1481,11 @@ public final class Runner<P: Platform> {
       // Untargeted printable keys never go into a password field either.
       if element == nil, a.keys.contains(where: Keys.isTextKey), platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
       for (i, combo) in a.keys.enumerated() {
-        if i > 0 { platform.pause(0.03) }
+        if i > 0 {
+          platform.pause(0.03)
+          try checkContinuation()
+          if Keys.isTextKey(combo), platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+        }
         // Checked once per combination; once its first key is down, every key in it is released.
         try checkCancelled(start, a, foreground)
         // A background app drops Cmd key events posted to it, so a Cmd combo its menu bar lists is pressed there.

@@ -1552,3 +1552,29 @@ test('open says whether the app is running when no window appeared by the deadli
   const shown = await sessionFor({ openSettleMs: 0, launcher: { bundleOf: async () => 'com.apple.Mail', launch: async () => {}, isRunning: async () => { throw new Error('not asked') } } }).session.open(alice, { app: 'Mail', timeoutMs: 30 })
   assert.deepEqual([shown.timedOut, 'running' in shown], [undefined, false], 'with a window, running is not asked')
 })
+
+test('set_field stops before typing after a missed or intercepted point click, without repeating the click in front', async () => {
+  for (const reply of [{ effect: 'no_effect' }, { blocked_by: { window: 77 }, effect: 'changed' }]) {
+    const { router, desktop } = setup()
+    desktop.onAct = () => ({ method_used: 'event', ...reply })
+    const result = await router.setField(MAIL, { point: { x: 10, y: 20 } }, 'Hello')
+    assert.deepEqual([result.ok, result.error?.code], [false, reply.blocked_by ? 'blocked' : 'no_effect'])
+    assert.deepEqual(desktop.acts(), ['click:event'])
+  }
+})
+
+test('partial typing, a secure field and takeover refusals never fall through to another input route', async () => {
+  for (const error of [
+    new ScreenRefusal('needs_foreground', 'another key window', { retryable: false, detail: { typedChars: 2 } }),
+    new ScreenRefusal('unavailable', 'password', { detail: { reason: 'secure_field' } }),
+    new ScreenRefusal('unavailable', 'lost focus', { detail: { reason: 'focus_changed' } }),
+    new ScreenRefusal('user_active', 'user input'),
+    new ScreenRefusal('not_leased', 'revoked'),
+  ]) {
+    const { router, desktop } = setup()
+    desktop.onAct = () => { throw error }
+    const result = await router.setField(MAIL, 'Subject', 'A\tB')
+    assert.deepEqual([result.ok, result.error?.code, result.error?.detail], [false, error.code, error.detail])
+    assert.deepEqual(desktop.acts(), ['set_value:ax'])
+  }
+})
