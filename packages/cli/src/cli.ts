@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { TOOLS, VERSION, actTargetOf, callTool, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed } from './mcp.ts'
+import { TOOLS, VERSION, actTargetOf, callTool, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -54,6 +54,10 @@ Commands
          verification.outcome is verified, failed or inconclusive. Inspect before repeating a mutation.
          A single auto command shortcut reports matchedMenu or needs_foreground for a disabled item.
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
+  vla and intent accept --roi x,y,w,h or JSON '{"x":100,"y":40,"width":300,"height":200}' in window points
+         to magnify a region for Dexter (native windows only). --trace adds timing and pointer state per observation.
+         --no-progress-ms 2200 and --no-progress-calls 10 set the stall thresholds for release tasks.
+         Use intent --strategy vla to require the pointer model.
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
@@ -90,7 +94,7 @@ Options
   --compact               one-line JSON
 `
 
-const BOOLEAN = new Set(['json', 'force', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'sensitive', 'activate', 'continue-on-error'])
+const BOOLEAN = new Set(['json', 'force', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error'])
 const REPEATED = new Set(['vla-url'])
 
 class UsageError extends Error {}
@@ -121,8 +125,13 @@ const number = (flags: Parsed['flags'], name: string): number | undefined => {
   return n
 }
 const json = (value: string, name: string): unknown => { try { return JSON.parse(value) } catch { throw new UsageError(`--${name} must be JSON`) } }
-/** A mistake in a target is a mistake in the command line. */
-const usage = <T>(parse: () => T): T => { try { return parse() } catch (error) { throw error instanceof ScreenRefusal ? new UsageError(`--${error.message}`) : error } }
+function usage<T>(parse: () => T): T {
+  try { return parse() } catch (error) {
+    if (!(error instanceof ScreenRefusal)) throw error
+    const message = error.message.replace(/^noProgress\.windowMs/, 'no-progress-ms').replace(/^noProgress\.minCalls/, 'no-progress-calls')
+    throw new UsageError(`--${message}`)
+  }
+}
 
 /** An intent target: a name, `ref:`, `point:`, `shot:`, `selector:`, `text:` or JSON. The tool reads the same spellings. */
 function target(value: string | undefined, name: string): unknown {
@@ -137,6 +146,13 @@ function actTarget(value: string | undefined, name: string): unknown {
 }
 
 const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
+
+function vlaFlags(flags: Parsed['flags']) {
+  const roi = text(flags, 'roi')?.trim()
+  const windowMs = number(flags, 'no-progress-ms'), minCalls = number(flags, 'no-progress-calls')
+  const noProgress = windowMs === undefined && minCalls === undefined ? undefined : defined({ windowMs, minCalls })
+  return usage(() => vlaControls({ roi: roi?.startsWith('{') ? json(roi, 'roi') : roi, trace: flags.trace, noProgress }))
+}
 
 /** A command line as a tool call. */
 export function toolCall(positional: readonly string[], flags: Parsed['flags']): { name: string; args: Record<string, unknown> } {
@@ -164,7 +180,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       return {
         name: 'desktop_intent',
         args: defined({
-          verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
+          ...vlaFlags(flags), verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
           text: text(flags, 'text'), path: path?.startsWith('[') ? json(path, 'path') : path?.split('>').map(s => s.trim()).filter(Boolean),
           targetText: text(flags, 'target-text'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
           button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'),
@@ -184,7 +200,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         }),
       }
     }
-    case 'vla': return { name: 'desktop_vla', args: defined({ window, instruction: text(flags, 'instruction'), endRule: text(flags, 'end-rule'), timeoutMs: number(flags, 'timeout-ms'), foreground: flags.foreground, warmup: flags.warmup }) }
+    case 'vla': return { name: 'desktop_vla', args: defined({ ...vlaFlags(flags), window, instruction: text(flags, 'instruction'), endRule: text(flags, 'end-rule'), timeoutMs: number(flags, 'timeout-ms'), foreground: flags.foreground, warmup: flags.warmup }) }
     case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, activate: flags.activate, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'quit': return { name: 'desktop_quit', args: defined({ app: text(flags, 'app') ?? sub, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'batch': {

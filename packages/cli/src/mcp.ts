@@ -17,7 +17,7 @@ import {
 } from '../../core/src/index.ts'
 import { validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import type { Verification } from '../../core/src/router/session.ts'
-import type { ActionClass, AppLauncher, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget } from '../../core/src/index.ts'
+import type { ActionClass, AppLauncher, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.0'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -115,6 +115,23 @@ const POINT_TARGET = {
 
 const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
 const BOOL = { type: 'boolean' }
+const VLA_CONTROLS = {
+  roi: {
+    description: 'Magnify a sub-region of a native window for Dexter. Give x, y, width, height in window points from the top-left corner, as {"x":100,"y":40,"width":300,"height":200} or "100,40,300,200". Include both ends of a drag. Unsupported on CDP pages.',
+    anyOf: [
+      { type: 'object', required: ['x', 'y', 'width', 'height'], properties: {
+        x: { type: 'number', minimum: 0 }, y: { type: 'number', minimum: 0 },
+        width: { type: 'number', exclusiveMinimum: 0 }, height: { type: 'number', exclusiveMinimum: 0 },
+      } },
+      { type: 'string', description: 'x,y,w,h' },
+    ],
+  },
+  trace: { type: 'boolean', description: 'Include per-observation timing and pointer state in each model result, without images.' },
+  noProgress: {
+    type: 'object', additionalProperties: false, description: 'For release tasks, stop a stalled model after both thresholds are met.',
+    properties: { windowMs: { type: 'number', exclusiveMinimum: 0, default: 2200 }, minCalls: { type: 'integer', minimum: 2, default: 10 } },
+  },
+}
 const EXPECT = {
   type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }],
   description: 'Verify all requested conditions before continuing. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000.',
@@ -131,11 +148,11 @@ const EXPECT = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. strategy pins one route family; strategy vla with no pointer model reachable fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', required: ['window'],
       properties: {
-        expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
+        ...VLA_CONTROLS, expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
         intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
         text: { type: 'string', description: 'set_field: the text to put in the field.' },
         path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Menu items from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG".' },
@@ -174,8 +191,8 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_vla',
-    description: 'Give a pointer model (optional; Dexter-1 or any vla_protocol server) one instruction or several for a window. Fails as vla_unavailable when none is configured or reachable.',
-    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, instruction: { type: 'string' }, instructions: { type: 'array', items: { type: 'string' } }, endRule: { type: 'string', enum: ['release', 'status'] }, timeoutMs: { type: 'integer' }, foreground: { type: 'boolean' }, warmup: { type: 'boolean' } } },
+    description: 'Give Dexter-1 or another vla_protocol server one instruction or several for a window. Use roi to magnify small targets and trace to inspect each observation. Fails as vla_unavailable when none is configured or reachable.',
+    inputSchema: { type: 'object', required: ['window'], properties: { ...VLA_CONTROLS, window: WINDOW, instruction: { type: 'string' }, instructions: { type: 'array', items: { type: 'string' } }, endRule: { type: 'string', enum: ['release', 'status'] }, timeoutMs: { type: 'integer' }, foreground: { type: 'boolean' }, warmup: { type: 'boolean' } } },
   },
   {
     name: 'desktop_open',
@@ -193,7 +210,7 @@ export const TOOLS: readonly ToolDef[] = [
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
-        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, desktop_ax or desktop_look to verify.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
+        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
         expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean' },
       },
     },
@@ -210,7 +227,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_health',
-    description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla), any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, and the pointer model endpoints.',
+    description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla), the helper version and buildVersion in backends.ax.detail, any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, and the pointer model endpoints.',
     inputSchema: { type: 'object', properties: { force: { type: 'boolean', description: 'Probe again, ignoring cached results and open circuits.' } } },
   },
   {
@@ -481,8 +498,8 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
 }
 
 /** A crop in either spelling, `{x, y, width, height}` (or `w`, `h`) or `"x,y,w,h"`, in window points. */
-export function cropOf(value: unknown): { x: number; y: number; width: number; height: number } {
-  const wrong = (): ScreenRefusal => bad('crop is {x, y, width, height} or "x,y,w,h" in window points, with a width and height above zero')
+export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): { x: number; y: number; width: number; height: number } {
+  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points, with a width and height above zero`)
   let n: unknown[]
   if (typeof value === 'string') { n = value.split(','); if (n.length !== 4 || n.some(v => !String(v).trim())) throw wrong(); n = n.map(Number) }
   else if (isObject(value)) n = [value.x, value.y, value.width ?? value.w, value.height ?? value.h]
@@ -490,6 +507,21 @@ export function cropOf(value: unknown): { x: number; y: number; width: number; h
   const [x, y, width, height] = n
   if (!finite(x) || !finite(y) || !finite(width) || !finite(height) || x < 0 || y < 0 || width <= 0 || height <= 0) throw wrong()
   return { x, y, width, height }
+}
+
+export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
+  if (trace !== undefined && typeof trace !== 'boolean') throw bad('trace must be a boolean')
+  if (noProgress !== undefined) {
+    if (!isObject(noProgress) || Object.keys(noProgress).some(k => k !== 'windowMs' && k !== 'minCalls')) throw bad('noProgress takes windowMs and minCalls')
+    const { windowMs, minCalls } = noProgress
+    if (windowMs !== undefined && (!finite(windowMs) || windowMs <= 0)) throw bad('noProgress.windowMs must be positive')
+    if (minCalls !== undefined && (!finite(minCalls) || !Number.isSafeInteger(minCalls) || minCalls < 2)) throw bad('noProgress.minCalls must be an integer of at least 2')
+  }
+  return {
+    ...(roi !== undefined ? { roi: cropOf(roi, 'roi') } : {}),
+    ...(trace !== undefined ? { trace } : {}),
+    ...(noProgress !== undefined ? { noProgress } : {}),
+  }
 }
 
 const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(keys.filter(k => args[k] !== undefined && args[k] !== null).map(k => [k, args[k]]))
@@ -507,7 +539,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split('>').map(part => part.trim())
-      const intent = { ...picked, window: windowOf(args) } as unknown as Intent
+      const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
     case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
@@ -529,7 +561,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       return session.act(caller, request)
     }
     case 'desktop_vla': {
-      const results = await session.vla(caller, { window: windowOf(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
+      const results = await session.vla(caller, { window: windowOf(args), ...vlaControls(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
       const focusRestored = results.find(r => r.tookFocus)?.focusRestored
       return { results, ...(results.some(r => r.tookFocus !== undefined) ? { tookFocus: results.some(r => r.tookFocus) } : {}),
         ...(focusRestored !== undefined ? { focusRestored } : {}) }

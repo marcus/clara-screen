@@ -32,6 +32,20 @@ node packages/cli/src/cli.ts vla --window 123 --instruction "Click the blue circ
 
 The MCP tool is `desktop_vla`. The [backend](../packages/core/src/capabilities/vla-backend.ts) negotiates a capture rectangle, warms a new frame size and maps the model’s actions back to the target. Requests can queue when a server is occupied. Check the resulting window state before another action.
 
+## Magnify a target and inspect a run
+
+For a small target, give Dexter a rectangle in window points measured from the top-left corner. Include both ends of a drag. The helper magnifies the region and maps actions back to the window. CDP pages reject a region with `bad_request`.
+
+| CLI on `vla` or `intent` | MCP on `desktop_vla` or `desktop_intent` | Effect |
+| --- | --- | --- |
+| `--roi 100,40,300,200` | `"roi":{"x":100,"y":40,"width":300,"height":200}` | Magnify the specified region. Both accept a comma-separated string or a JSON object. |
+| `--trace` | `"trace":true` | Include per-observation timing and pointer state without images. |
+| `--no-progress-ms 2200 --no-progress-calls 10` | `"noProgress":{"windowMs":2200,"minCalls":10}` | Tune the two stall thresholds for release tasks. Both must be met. |
+
+Use `--strategy vla` or `"strategy":"vla"` on an intent to require the model. For batch steps put the same fields in `args`. Each instruction reports `telemetry` and any requested `trace`. Read `results` for direct calls and `detail.vla` or `error.detail.vla` for intents. When a later route takes over, the earlier model runs remain in `attempts[].vla`.
+
+A stalled run reports `reason: "no_progress"`. On `partialDelivery: true` the router stops. Inspect the window before sending more input. The reported drag endpoints and displacement describe confirmed movement only.
+
 ## When the model is offline
 
 The default probe budget is 1.5 seconds and the default cooldown after failure is 30 seconds. Health and queue state live in the running process. Check `health --force` to refresh availability. If the handshake fails, check the WebSocket path and protocol version.

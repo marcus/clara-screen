@@ -10,7 +10,8 @@ import { createInterface } from 'node:readline'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { rmSync } from 'node:fs'
-import { ScreenRefusal, decodeVla, encodeVla } from '../../core/src/index.ts'
+import { pointerModel } from '../../core/test/pointer-model.ts'
+import { OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { main, toolCall } from '../src/cli.ts'
 import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, toolFailed } from '../src/mcp.ts'
@@ -47,17 +48,20 @@ function shell(file: string, args: string[]): Promise<{ code: number; stdout: st
 }
 
 class MemoryHelper implements HelperPort {
+  allowEvents = false
   calls: { op: string; fields: Record<string, any> }[] = []
   /** Windows that appear later, as an app that was just started would. */
   extraWindows: Record<string, unknown>[] = []
   async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
     this.calls.push({ op, fields })
     const f = fields as Record<string, any>
-    if (op === 'hello') return { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
+    if (op === 'hello') return { helper_version: '1.0.0', build_version: 'a123def', grants: { ax: true, screen: true }, armed: true, locked: false }
     if (op === 'windows') return { windows: [...this.extraWindows, { window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }, { window: 12, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }] }
     if (op === 'ax_tree') return { text: 'e1 AXWindow "Inbox"\n  e3 AXButton "Save" press', refs: 2, truncated: false, window: f.window, generation: 1 }
     if (op === 'capture') return { path: SHOT, size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 0, y: 0, width: 800, height: 600 }, window: f.target.window, generation: 1 }
-    if (op === 'act') { if (f.method === 'event') throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: f.method ?? 'auto' } }
+    if (op === 'stream_start') return { stream: 'S', window: f.window, roi: f.roi, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600 }
+    if (op === 'stream_frame') return { seq: 1, jpeg_base64: '/9j/2Q==' }
+    if (op === 'act') { if (f.method === 'event' && !this.allowEvents) throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: f.method ?? 'auto' } }
     return {}
   }
   state(): HelperState { return { connected: true, socket: 'memory' } }
@@ -1221,4 +1225,84 @@ test('transient resolution refuses missing, ambiguous, busy, replaced or stale c
     assert.equal(rt.session.leases.get(22), undefined)
     await rt.session.close()
   }
+})
+
+test('CLI health prints the running helper build and version from hello', async t => {
+  const helper = new MemoryHelper()
+  t.mock.method(OffHelperPort.prototype, 'request', helper.request.bind(helper))
+  const health = await run(...OFF, 'health')
+  assert.equal(health.code, 0)
+  assert.deepEqual(health.json.backends.ax.detail, { helperVersion: '1.0.0', buildVersion: 'a123def' })
+})
+
+test('CLI vla and intent send ROI and trace through to the stream and model, rejecting malformed regions as usage errors', async t => {
+  const helper = new MemoryHelper()
+  helper.allowEvents = true
+  t.mock.method(OffHelperPort.prototype, 'request', helper.request.bind(helper))
+  const { vla } = pointerModel()
+  t.mock.method(VlaBackend.prototype, 'health', vla.health.bind(vla))
+  const runs = t.mock.method(VlaBackend.prototype, 'runSequence', vla.runSequence.bind(vla))
+  const roi = { x: 100, y: 40, width: 300, height: 200 }
+  const help = (await run('help')).out
+  for (const flag of ['--roi', '--trace', '--no-progress-ms', '--no-progress-calls']) assert.ok(help.includes(flag))
+  for (const command of [['vla', '--instruction', 'Click Save'], ['intent', 'click', '--target', 'Save', '--strategy', 'vla']]) {
+    const args = [...OFF, ...command, '--window', '11', '--vla-url', 'ws://127.0.0.1:9/ws']
+    const result = await run(...args, '--trace', '--roi', command[0] === 'vla' ? '100,40,300,200' : JSON.stringify(roi),
+      '--no-progress-ms', '1500', '--no-progress-calls', '8')
+    assert.equal(result.code, 0, result.err + result.out)
+    const runResult = result.json.results?.[0] ?? result.json.detail.vla[0]
+    assert.deepEqual(runResult.endWindow, { x: 250, y: 140 })
+    assert.ok(runResult.trace.length > 0)
+    assert.equal(runResult.trace.length, runResult.telemetry.observationsSent)
+    assert.deepEqual(runs.mock.calls.at(-1)!.arguments[2]?.noProgress, { windowMs: 1500, minCalls: 8 })
+    const invalidCalls = await run(...args, '--no-progress-calls', '1')
+    assert.equal(invalidCalls.code, 2)
+    assert.match(invalidCalls.err, /--no-progress-calls/)
+    for (const bad of ['1,2,3', '0,0,0,3', '-1,0,2,3', '{"x":1}', '{bad']) {
+      const invalid = await run(...args, '--roi', bad)
+      assert.equal(invalid.code, 2, bad)
+      assert.match(invalid.err, /--roi/)
+    }
+  }
+  assert.deepEqual(helper.of('stream_start').map(f => f.roi), [roi, roi])
+})
+
+test('MCP discovers, validates and runs both Dexter tools with ROI and trace individually and in batches', async () => {
+  const { helper, rt } = await runtime()
+  helper.allowEvents = true
+  rt.registry.vla = pointerModel().vla
+  const server = new McpServer(rt)
+  const rpc = async (method: string, params?: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method, params }))!.result as any
+  const call = (name: string, args: object) => rpc('tools/call', { name, arguments: args })
+  const { tools } = await rpc('tools/list')
+  const roi = { x: 100, y: 40, width: 300, height: 200 }
+  const steps = [
+    { tool: 'desktop_vla', args: { window: 11, instruction: 'Click Save', roi, trace: true } },
+    { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'Save', strategy: 'vla', roi: '100,40,300,200', trace: true } },
+  ]
+  const check = (result: any) => {
+    const run = result.results?.[0] ?? result.detail.vla[0]
+    assert.deepEqual(run.endWindow, { x: 250, y: 140 })
+    assert.ok(run.trace.length > 0)
+    assert.equal(run.trace.length, run.telemetry.observationsSent)
+  }
+  for (const { tool, args } of steps) {
+    const props = tools.find((t: { name: string }) => t.name === tool).inputSchema.properties
+    assert.match(props.roi.description, /magnify.*Dexter.*x, y, width, height.*window points/i)
+    assert.deepEqual(props.roi.anyOf.map((v: { type: string }) => v.type), ['object', 'string'])
+    assert.equal(props.trace.type, 'boolean')
+    assert.equal(props.noProgress.properties.minCalls.minimum, 2)
+    const reply = await call(tool, args)
+    assert.equal(reply.isError, false)
+    check(reply.structuredContent)
+    for (const bad of [{ roi: '1,2,,4' }, { roi: { ...roi, height: 0 } }, { trace: 'false' }, { noProgress: { minCalls: 1 } }]) {
+      const invalid = await call(tool, { ...args, ...bad })
+      assert.deepEqual([invalid.isError, invalid.structuredContent.error.code], [true, 'bad_request'])
+    }
+  }
+  const batch = await call('desktop_batch', { steps, compact: true })
+  assert.equal(batch.isError, false)
+  for (const entry of batch.structuredContent.results) check(entry.result)
+  assert.deepEqual(helper.of('stream_start').map(f => f.roi), [roi, roi, roi, roi])
+  await rt.session.close()
 })
