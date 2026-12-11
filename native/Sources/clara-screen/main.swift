@@ -61,9 +61,9 @@ case "serve", nil, "--resume-setup", "--show-setup":
       usleep(50_000)
     }
   }
-  if (try? Client.call(["op": "hello"], timeout: 2)) != nil {
+  if let hello = try? Client.call(["op": "hello"], timeout: 2) {
     if !background {
-      if isatty(STDIN_FILENO) == 0 && isatty(STDOUT_FILENO) == 0 {
+      if hello["bundle"] as? String != label, isatty(STDIN_FILENO) == 0 && isatty(STDOUT_FILENO) == 0 {
         MainActor.assumeIsolated { SetupDiagnostics.showConflict() }
       }
       SetupDiagnostics.request(headless: false)

@@ -107,3 +107,49 @@ test('bundled launcher resolves paths with spaces, forwards args and preserves a
   assert.equal(spawnSync(executable, ['install-cli'], { env: { HOME: home } }).status, 1)
   assert.equal(read(link), 'existing')
 })
+
+test('native/install refuses to overwrite a mismatched bundle ID or LaunchAgent without --migrate', { skip: process.platform !== 'darwin' }, t => {
+  const installer = join(root, 'native/install')
+  execFileSync('/bin/bash', ['-n', installer])
+  const home = mkdtempSync(join(tmpdir(), 'screen-install-guard-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const fakeBin = join(home, 'bin')
+  mkdirSync(fakeBin, { recursive: true })
+  writeFileSync(join(fakeBin, 'swift'), '#!/bin/sh\necho unexpected-swift-build >&2\nexit 99\n', { mode: 0o755 })
+  const guardEnv = { HOME: home, PATH: `${fakeBin}:/usr/bin:/bin` }
+
+  // 1. Existing signed bundle with a different identifier.
+  const app = join(home, 'Applications/Clara Screen.app')
+  mkdirSync(join(app, 'Contents/MacOS'), { recursive: true })
+  writeFileSync(join(app, 'Contents/Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.example.existing-screen</string>
+  <key>CFBundleExecutable</key><string>clara-screen</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>`)
+  writeFileSync(join(app, 'Contents/MacOS/clara-screen'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  execFileSync('/usr/bin/codesign', ['--force', '-s', '-', '-i', 'org.example.existing-screen', app])
+
+  const idMismatch = spawnSync(installer, ['--no-restart'], { env: guardEnv, encoding: 'utf8' })
+  assert.equal(idMismatch.status, 1)
+  assert.match(idMismatch.stderr, /CLARA_SCREEN_BUNDLE_ID=org\.example\.existing-screen/)
+  assert.doesNotMatch(idMismatch.stderr, /unexpected-swift-build/)
+
+  // 2. Competing LaunchAgent pointing at the same app path.
+  const agents = join(home, 'Library/LaunchAgents')
+  mkdirSync(agents, { recursive: true })
+  writeFileSync(join(agents, 'org.example.other-screen.plist'), `<plist><dict><key>Program</key><string>${app}/Contents/MacOS/clara-screen</string></dict></plist>`)
+
+  const agentMismatch = spawnSync(installer, ['--no-restart'], { env: guardEnv, encoding: 'utf8' })
+  assert.equal(agentMismatch.status, 1)
+  assert.match(agentMismatch.stderr, /CLARA_SCREEN_BUNDLE_ID=org\.example\.other-screen/)
+  assert.doesNotMatch(agentMismatch.stderr, /unexpected-swift-build/)
+
+  // 3. Existing Developer ID authority refuses ad-hoc signing without --migrate.
+  unlinkSync(join(agents, 'org.example.other-screen.plist'))
+  writeFileSync(join(fakeBin, 'codesign'), '#!/bin/sh\nprintf "Identifier=com.opentangle.clara-screen\\nAuthority=Developer ID Application: Example Team (EX12345678)\\n" >&2\n', { mode: 0o755 })
+  const authMismatch = spawnSync(installer, ['--no-restart'], { env: guardEnv, encoding: 'utf8' })
+  assert.equal(authMismatch.status, 1)
+  assert.match(authMismatch.stderr, /CLARA_SCREEN_SIGN_ID="Developer ID Application: Example Team \(EX12345678\)"/)
+  assert.doesNotMatch(authMismatch.stderr, /unexpected-swift-build/)
+})

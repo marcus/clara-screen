@@ -4,6 +4,7 @@
 #
 #   native/install               install in ~/Applications, start the LaunchAgent and run doctor
 #   native/install --no-restart  install the app and job without restarting the helper
+#   native/install --migrate     allow changing an existing app's bundle ID, signing authority or LaunchAgent
 #   native/install --bundles DIR stage both apps for the proof VM without installing
 #   native/install --test-app    install only the test app
 #   CLARA_SCREEN_SIGN_ID         local signing identity (default ad hoc)
@@ -20,16 +21,43 @@ app="$HOME/Applications/Clara Screen.app"
 support="$HOME/Library/Application Support/Clara Screen"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 uid=$(id -u)
-restart=1 bundles="" test_app=0
+restart=1 bundles="" test_app=0 migrate=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-restart) restart=0 ;;
+    --migrate) migrate=1 ;;
     --bundles) [ -n "${2:-}" ] || { echo "install: --bundles needs a folder" >&2; exit 2; }; bundles="$2"; shift ;;
     --test-app) test_app=1 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
+
+existing_auth=""
+if [ -z "$bundles" ] && [ "$test_app" = 0 ] && [ "$migrate" = 0 ]; then
+  for existing_plist in "$HOME/Library/LaunchAgents/"*.plist; do
+    [ -f "$existing_plist" ] || continue
+    [ "$(basename "$existing_plist")" = "$label.plist" ] && continue
+    if grep -Fq "$app/Contents/MacOS/clara-screen" "$existing_plist" 2>/dev/null; then
+      existing_label=$(basename "$existing_plist" .plist)
+      echo "install: $existing_plist already manages $app; export CLARA_SCREEN_BUNDLE_ID=$existing_label or pass --migrate" >&2
+      exit 1
+    fi
+  done
+  if [ -d "$app" ]; then
+    existing_info=$(codesign -dv "$app" 2>&1 || true)
+    existing_id=$(printf '%s\n' "$existing_info" | sed -n 's/^Identifier=//p' | head -n 1)
+    existing_auth=$(printf '%s\n' "$existing_info" | sed -n 's/^Authority=//p' | head -n 1)
+    if [ -n "$existing_id" ] && [ "$existing_id" != "$label" ]; then
+      echo "install: $app is signed as $existing_id, not $label; export CLARA_SCREEN_BUNDLE_ID=$existing_id or pass --migrate" >&2
+      exit 1
+    fi
+    if [ -n "$existing_auth" ] && [ "$id" = "-" ]; then
+      echo "install: $app is signed with \"$existing_auth\"; ad-hoc signing would invalidate privacy grants. Export CLARA_SCREEN_SIGN_ID=\"$existing_auth\" or pass --migrate" >&2
+      exit 1
+    fi
+  fi
+fi
 version=$(git -C "$here" rev-parse --short HEAD 2>/dev/null || echo dev)
 
 swift build -c release --package-path "$here" >&2
@@ -85,6 +113,14 @@ stage="$HOME/Applications/.Clara Screen.app.staging"
 # Logs, socket and images live on the internal disk: launchd may reject external log paths.
 mkdir -p -m 700 "$support"
 bundle "$stage" clara-screen "$label" "Clara Screen" true
+if [ "$migrate" = 0 ] && [ -n "$existing_auth" ]; then
+  stage_auth=$(codesign -dv "$stage" 2>&1 | sed -n 's/^Authority=//p' | head -n 1 || true)
+  if [ "$stage_auth" != "$existing_auth" ]; then
+    rm -rf "$stage"
+    echo "install: $app is signed with \"$existing_auth\", not \"${stage_auth:-ad-hoc}\"; export CLARA_SCREEN_SIGN_ID=\"$existing_auth\" or pass --migrate" >&2
+    exit 1
+  fi
+fi
 # Same path as before: the picker approval is keyed by it. rsync swaps each file by rename, so the bundle is
 # only mixed for the moment between files.
 mkdir -p "$app/Contents"
