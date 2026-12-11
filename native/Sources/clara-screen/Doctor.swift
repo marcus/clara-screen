@@ -3,9 +3,14 @@
 import Foundation
 import ScreenCore
 
-let label = "com.marcus.clara-screen"
-let appPath = NSHomeDirectory() + "/Applications/Clara Screen.app"
+#if PUBLIC_RELEASE
+let label = Bundle.main.bundleIdentifier ?? "com.opentangle.clara-screen"
+#else
+let label = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.environment["CLARA_SCREEN_BUNDLE_ID"] ?? "com.marcus.clara-screen"
+#endif
 let agentPlist = NSHomeDirectory() + "/Library/LaunchAgents/\(label).plist"
+#if !PUBLIC_RELEASE
+let appPath = NSHomeDirectory() + "/Applications/Clara Screen.app"
 let approvalsPlist = NSHomeDirectory() + "/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
 
 @discardableResult
@@ -55,14 +60,14 @@ enum Doctor {
     let sig = clara_screen.run("/usr/bin/codesign", ["-dr", "-", appPath]).out
     let signed = sig.contains("identifier \"\(label)\"") && sig.contains("H5G3VW27DZ")
     checks.append(Check(name: "bundle", ok: signed, detail: signed ? "\(appPath) signed as \(label) (Developer ID)" : "missing or not signed as \(label)",
-                        fix: signed ? nil : "run native/clara-screen/install in ~/code/clara-ui"))
+                        fix: signed ? nil : "run native/install"))
 
     let printed = clara_screen.run("/bin/launchctl", ["print", "gui/\(uid)/\(label)"]).out
     let running = printed.contains("state = running")
     let pid = printed.split(separator: "\n").first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("pid = ") }
       .map { $0.trimmingCharacters(in: .whitespaces).dropFirst(6) }.map(String.init) ?? ""
     checks.append(Check(name: "launch_agent", ok: running, detail: running ? "\(label) running, pid \(pid)" : (FileManager.default.fileExists(atPath: agentPlist) ? "loaded but not running" : "not installed"),
-                        fix: running ? nil : "run native/clara-screen/install"))
+                        fix: running ? nil : "run native/install"))
 
     var hello = try? Client.call(["op": "hello", "version": protocolVersion], timeout: 10)
     var restarted = false
@@ -115,3 +120,4 @@ enum Doctor {
     if r["restarted"] as? Bool == true { Swift.print("(restarted the helper once to pick up Screen Recording)") }
   }
 }
+#endif

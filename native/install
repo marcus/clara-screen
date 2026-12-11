@@ -13,7 +13,9 @@
 #   CLARA_SCREEN_SIGN_ID="..."                signing identity
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-label=com.marcus.clara-screen
+# Keep existing local grants unless deliberately migrating to the public identity.
+label="${CLARA_SCREEN_BUNDLE_ID:-com.marcus.clara-screen}"
+[[ "$label" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || { echo "invalid bundle ID" >&2; exit 2; }
 id="${CLARA_SCREEN_SIGN_ID:-Developer ID Application: Marcus Vorwaller (H5G3VW27DZ)}"
 app="$HOME/Applications/Clara Screen.app"
 support="$HOME/Library/Application Support/Clara Screen"

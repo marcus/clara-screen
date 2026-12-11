@@ -11,7 +11,7 @@ final class Helper {
   lazy var platform = MacPlatform(overlay: overlay)
   lazy var runner = Runner(platform: platform, leases: leases, refs: refs)
   var server: Server!
-  private let grantWatch = GrantWatch { (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()) }
+  let grantWatch = GrantWatch { (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()) }
   /// Stopped survives a restart (KeepAlive, doctor, install): only re-arming clears it.
   private let stoppedFlag = supportDir + "/stopped"
   private var announced: [UInt32: Int] = [:]   // last generation broadcast per leased window
@@ -77,6 +77,10 @@ final class Helper {
     if let bundles = r.strings("hidden_bundles") { streams.updateHidden(bundles) }
     switch r.op {
     case "hello": return hello()
+    case "setup":
+      DispatchQueue.main.async { (NSApp.delegate as? SetupController)?.show() }
+      return ["opening": true]
+    case "setup_status": return SetupDiagnostics.report(watch: grantWatch)
     case "windows":
       if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
       let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome(), app: r.string("app")) { [leases] w in leases.lease(forWindow: w)?.agent.id }
