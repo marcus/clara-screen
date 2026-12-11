@@ -61,3 +61,16 @@ public enum WindowMatch {
     return titled.count == 1 ? titled[0].offset : nil
   }
 }
+
+/// The optional `app` filter of the `windows` op: a trimmed, case-insensitive substring of an app's name, its bundle
+/// id, or the app an Open or Save panel is shown for.
+public enum WindowFilter {
+  /// The filter to apply, or nil for none (absent, or only whitespace).
+  public static func normalize(_ s: String?) -> String? {
+    guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+    return t
+  }
+  public static func matches(_ filter: String, app: String, bundle: String, panelFor: String?) -> Bool {
+    [app, bundle, panelFor ?? ""].contains { $0.range(of: filter, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+  }
+}
