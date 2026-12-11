@@ -690,6 +690,9 @@ public final class Runner<P: Platform> {
       if t == nil && r == nil { effect = .unknown }
       else { effect = (t == true || r == true) ? .changed : .noEffect }
     } else { effect = .unknown }
+    // A drag that moved or resized its own window (by the title bar, by an edge) leaves the window's pixels as they
+    // were: the frame says what changed.
+    if effect != .changed, a.op == .drag, let after = platform.window(w.id), after.frame != w.frame { effect = .changed }
     if let chromeBefore {
       var after = platform.chromeWindows()
       // A panel animates in or out (Control Center: about 0.2 s to open, 0.35 s to close): a few more looks before
@@ -913,8 +916,10 @@ public final class Runner<P: Platform> {
   /// One tick of a closed-loop drag under the foreground lease: the pointer goes to window-local (x, y) and the
   /// buttons take the states given, each change posted at once as the event it is (no glide, no pixel probe). Marcus
   /// using the Mac releases whatever is held and refuses with user_active.
-  public func pointerStep(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int = 0) throws -> JSON {
-    do { return try pointerStepChecked(lease: leaseID, window: id, x: x, y: y, left: left, right: right, scrollDY: scrollDY) }
+  /// `lease` is the foreground lease's id, the key `pointer_release` and the lease ending use too. `scrollDY` scrolls
+  /// like `act scroll`: positive toward the end of the content, in `scrollUnit` (lines by default).
+  public func pointerStep(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int = 0, scrollUnit: ScrollUnit = .line) throws -> JSON {
+    do { return try pointerStepChecked(lease: leaseID, window: id, x: x, y: y, left: left, right: right, scrollDY: scrollDY, scrollUnit: scrollUnit) }
     catch let e as ScreenError {
       // Any refusal that says the pointer may no longer be used (Marcus took over, the lease or window went, the Mac
       // locked or was stopped) lets go of what the lease holds: a refused step never leaves a button down.
@@ -924,7 +929,7 @@ public final class Runner<P: Platform> {
     }
   }
 
-  private func pointerStepChecked(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int) throws -> JSON {
+  private func pointerStepChecked(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int, scrollUnit: ScrollUnit) throws -> JSON {
     guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped; Marcus re-arms it") }
     if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
     guard let w = platform.window(id) else { throw ScreenError(.noWindow, "window \(id) is gone") }
@@ -978,7 +983,8 @@ public final class Runner<P: Platform> {
       default: break
       }
       if scrollDY != 0 {
-        platform.post(.scroll(dx: 0, dy: Int32(clamping: scrollDY), unit: .pixel, global: global, local: local(global)), pid: w.pid, window: w, foreground: true)
+        // As act scroll: dy > 0 scrolls toward the end of the content, and the wheel's sign is the opposite. One event.
+        platform.post(.scroll(dx: 0, dy: Int32(clamping: -scrollDY), unit: scrollUnit, global: global, local: local(global)), pid: w.pid, window: w, foreground: true)
       }
       session.leftDown = left; session.rightDown = right; session.lastGlobalPoint = global
       pointerSessions[lease.id] = session

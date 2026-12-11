@@ -96,7 +96,11 @@ final class Helper {
       return try runner.pointerStep(lease: r.string("lease"), window: try r.require(r.windowID("window"), "window"),
                                     x: try r.require(r.double("x"), "numeric x"), y: try r.require(r.double("y"), "numeric y"),
                                     left: try r.flag("left", default: false), right: try r.flag("right", default: false),
-                                    scrollDY: r.raw["scroll_dy"] == nil ? 0 : try r.require(r.int("scroll_dy"), "integer scroll_dy"))
+                                    scrollDY: r.raw["scroll_dy"] == nil ? 0 : try r.require(r.int("scroll_dy"), "integer scroll_dy"),
+                                    scrollUnit: try r.string("scroll_unit").map { u in
+                                      guard let v = ScrollUnit(rawValue: u) else { throw ScreenError(.badRequest, "scroll_unit is line or pixel") }
+                                      return v
+                                    } ?? .line)
     case "pointer_release":
       let id = try r.require(r.string("lease"), "lease")
       let held = runner.releasePointer(forLease: id)

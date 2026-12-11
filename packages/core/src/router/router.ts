@@ -259,10 +259,11 @@ export class IntentRouter {
       : fail(last?.outcome === 'timeout' ? 'timeout' : 'failed', `the pointer model did not finish "${last?.instruction ?? ''}" (${last?.outcome ?? 'no result'})`, { detail: { vla: run.results } })
   }
 
-  private surfaceFor(window: number, mode: 'cdp' | 'event' | 'foreground', lease?: string): Promise<VlaSurface> {
+  /** `foregroundLease` drives a live pointer: the helper keys it by the foreground lease, never the window's. */
+  private surfaceFor(window: number, mode: 'cdp' | 'event' | 'foreground', lease?: string, foregroundLease?: string): Promise<VlaSurface> {
     const cdp = this.registry.cdpFor(window)
     if (mode === 'cdp') return CdpVlaSurface.open(cdp!)
-    return HelperVlaSurface.open(this.registry.helper!, { window, method: mode, ...(lease ? { lease } : {}) })
+    return HelperVlaSurface.open(this.registry.helper!, { window, method: mode, ...(lease ? { lease } : {}), ...(mode === 'foreground' && foregroundLease ? { foregroundLease } : {}) })
   }
 
   private routes(intent: Intent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
@@ -372,7 +373,7 @@ export class IntentRouter {
       'vla+foreground': {
         step: 'vla+foreground',
         skip: async () => await this.vlaSkip() ?? this.noHelper(window, r.foreground, 'foreground') ?? needWords(),
-        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(window, 'foreground', ctx.lease), [instruction!], intent)),
+        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(window, 'foreground', ctx.lease, ctx.foregroundLease), [instruction!], intent)),
       },
       foreground: {
         step: 'foreground',

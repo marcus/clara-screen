@@ -75,10 +75,14 @@ final class Round4Tests: XCTestCase {
     XCTAssertEqual(r["right"] as? Bool, false)
   }
 
-  func testScrollPostsAWheelEventAtThePoint() throws {
+  func testScrollPostsOneLineWheelEventAtThePointSignedLikeActScroll() throws {
+    // Core sends lines, positive down like act scroll (-3: up three lines); the wheel's sign is the opposite.
     _ = try step(10, 10, scroll: -3)
-    guard case let .scroll(_, dy, _, global, _)? = mac.posted.last else { return XCTFail("no scroll posted") }
-    XCTAssertEqual(dy, -3); XCTAssertEqual(global, CGPoint(x: 110, y: 110))
+    guard case let .scroll(_, dy, unit, global, _)? = mac.posted.last else { return XCTFail("no scroll posted") }
+    XCTAssertEqual(dy, 3); XCTAssertEqual(unit, .line); XCTAssertEqual(global, CGPoint(x: 110, y: 110))
+    _ = try runner.pointerStep(lease: "F", window: 7, x: 10, y: 10, left: false, right: false, scrollDY: 40, scrollUnit: .pixel)
+    guard case let .scroll(_, dy2, unit2, _, _)? = mac.posted.last else { return XCTFail("no scroll posted") }
+    XCTAssertEqual(dy2, -40); XCTAssertEqual(unit2, .pixel)
   }
 
   // MARK: pointer_step refusals
@@ -239,6 +243,16 @@ final class Round4Tests: XCTestCase {
     let still = [UInt8](repeating: 50, count: 400)
     mac.probes = [still, still]
     XCTAssertEqual(try drag()["effect"] as? String, "no_effect")
+  }
+
+  func testDragThatMovesItsWindowReportsChanged() throws {
+    // A title-bar drag moves the window and leaves its pixels as they were: the frame says it changed.
+    let still = [UInt8](repeating: 50, count: 400)
+    mac.probes = [still, still]
+    mac.onPost = { [unowned self] e in
+      if case .mouse(.up, _, _, _, _, _) = e { self.mac.windows[7]!.frame = self.mac.windows[7]!.frame.offsetBy(dx: 190, dy: 190) }
+    }
+    XCTAssertEqual(try drag()["effect"] as? String, "changed")
   }
 
   func testDragWithAFailedProbeStaysUnknown() throws {

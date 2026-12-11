@@ -276,7 +276,9 @@ export interface LeaseSetOptions {
 }
 export interface StreamStartOptions { window: number; fps?: number; edge?: number; quality?: number; idleMs?: number }
 export interface PointerStepOptions {
-  window: number; lease: string
+  window: number
+  /** The foreground lease's id: the helper keys a live pointer by it, and releases it when that lease ends. */
+  lease: string
   /** Window points from the window's top left. */
   x: number; y: number
   left: boolean; right: boolean
@@ -441,7 +443,7 @@ export class HelperClient {
       raw: reply,
     }
   }
-  /** Lifts every button a live pointer holds for this lease. Safe to send when none is held. */
+  /** Lifts every button a live pointer holds for this foreground lease. Safe to send when none is held. */
   async pointerRelease(lease: string): Promise<void> { await this.request('pointer_release', { lease }) }
   async streamStop(stream: string): Promise<void> { await this.request('stream_stop', { stream }) }
 }
@@ -450,7 +452,13 @@ export class HelperClient {
 
 export interface HelperVlaSurfaceOptions {
   window: number
+  /** The window's lease, for acts. */
   lease?: string
+  /**
+   * The foreground lease, for a live pointer: `pointer_step` and `pointer_release` are keyed by it, as is the helper's
+   * release when it ends. A window lease there is refused as `needs_foreground`.
+   */
+  foregroundLease?: string
   /** `event` posts to the window in the background; `foreground` uses the real pointer, which drags need on macOS. */
   method?: 'event' | 'foreground'
   /** Frames per second of the window stream. 30 by default, the rate a pointer model such as Dexter-1 runs at. */
@@ -464,7 +472,7 @@ export interface HelperVlaSurfaceOptions {
   repaintWaitMs?: number
   /**
    * Stream every pointer step to the helper (`pointer_step`) instead of buffering a press until its release. Used with
-   * `method: foreground` and a lease. Unset: on when the helper's hello says `capabilities.pointer_step`.
+   * `method: foreground` and a `foregroundLease`. Unset: on when the helper's hello says `capabilities.pointer_step`.
    */
   livePointer?: boolean
 }
@@ -495,7 +503,7 @@ export class HelperVlaSurface implements VlaSurface {
 
   static async open(helper: HelperClient, options: HelperVlaSurfaceOptions): Promise<HelperVlaSurface> {
     const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge: options.edge ?? 1280, quality: options.quality ?? 0.5 })
-    const live = (options.livePointer ?? helper.port.state().hello?.capabilities?.pointer_step === true) && options.method === 'foreground' && Boolean(options.lease)
+    const live = (options.livePointer ?? helper.port.state().hello?.capabilities?.pointer_step === true) && options.method === 'foreground' && Boolean(options.foregroundLease)
     return new HelperVlaSurface(helper, info, options, live)
   }
 
@@ -551,7 +559,7 @@ export class HelperVlaSurface implements VlaSurface {
     const point = this.local(s.x, s.y)
     s.left = left; s.right = right
     const reply = await this.helper.pointerStep({
-      window: this.options.window, lease: this.options.lease!, x: point.x, y: point.y, left, right,
+      window: this.options.window, lease: this.options.foregroundLease!, x: point.x, y: point.y, left, right,
       ...(scrollTicks !== 0 ? { scrollDy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3) } : {}),
     })
     const newlyFocused = reply.tookFocus === true && !this.focusTaken
@@ -604,6 +612,6 @@ export class HelperVlaSurface implements VlaSurface {
 
   async close(): Promise<void> {
     // Before the stream goes: no button may stay held on the real pointer.
-    if (this.live && this.options.lease) await this.helper.pointerRelease(this.options.lease).catch(() => {})
+    if (this.live && this.options.foregroundLease) await this.helper.pointerRelease(this.options.foregroundLease).catch(() => {})
     try { await this.helper.streamStop(this.info.stream) } catch { /* the stream ends on its own when idle */ } }
 }

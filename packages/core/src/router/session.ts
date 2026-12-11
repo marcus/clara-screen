@@ -360,9 +360,11 @@ export class DesktopSession {
   async windows(caller: Caller, options: { app?: string } = {}): Promise<WindowInfo[]> {
     await this.authorize(caller, 'observe.metadata')
     const chrome = this.systemChrome
-    const app = options.app?.trim().toLowerCase()
+    // Case- and accent-insensitive like the helper's filter, so this second pass never drops a window it kept.
+    const fold = (v: string): string => v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+    const app = options.app?.trim() ? fold(options.app.trim()) : undefined
     // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
-    const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v?.toLowerCase().includes(app))
+    const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app))
     return (await this.listWindows(options.app?.trim() ? { app: options.app.trim() } : undefined)).filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w))
   }
 
@@ -513,7 +515,12 @@ export class DesktopSession {
     if (hold) {
       // Inside a hold the first foreground step takes the lease and every later one keeps it, so focus is not handed
       // back (and a context menu dismissed) between steps. The outermost hold gives it back.
-      const lease = await this.lease(caller, 'foreground', undefined, reason)
+      let lease: Lease
+      // A lease the helper refused is not kept on our side, as outside a hold; the hold owns only one it got.
+      try { lease = await this.lease(caller, 'foreground', undefined, reason) } catch (error) {
+        if (!held && this.leases.holds('foreground', caller.id)) this.leases.release('foreground', caller.id)
+        throw error
+      }
       if (!held) hold.owned = true
       entered?.(lease)
       return () => {}
@@ -725,12 +732,13 @@ export class DesktopSession {
     const health = await vla.health()
     if (!health.available) throw new ScreenRefusal('vla_unavailable', `the pointer model is not reachable (${health.reason ?? 'unknown'})`, { retryable: true, detail: { reason: health.reason, ...health.detail } })
     const lease = await this.lease(caller, request.window)
-    const leave = foreground ? await this.enterForeground(caller, `pointer model in ${info.app ?? info.title ?? `window ${request.window}`}`) : undefined
+    let foregroundLease: string | undefined
+    const leave = foreground ? await this.enterForeground(caller, `pointer model in ${info.app ?? info.title ?? `window ${request.window}`}`, held => { foregroundLease = held.id }) : undefined
     const page = this.registry.cdpFor(request.window)
     let surface: VlaSurface | undefined
     try {
       // Opened inside the try: a stream the helper refuses must still give the foreground back.
-      surface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), { window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event' })
+      surface = page && !foreground ? await CdpVlaSurface.open(page) : await HelperVlaSurface.open(this.requireHelper(), { window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event', ...(foregroundLease ? { foregroundLease } : {}) })
       const results = await vla.runSequence(surface, instructions, { ...(request.endRule ? { endRule: request.endRule } : {}), ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}), ...(typeof request.warmup === 'boolean' ? { warmup: request.warmup } : {}) })
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })

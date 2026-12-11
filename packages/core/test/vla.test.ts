@@ -339,7 +339,8 @@ test('a click instruction plays the model\'s rows on the surface and ends at the
     const obs = mock.received.filter(m => m.type === 'obs') as Extract<VlaMessage, { type: 'obs' }>[]
     assert.equal(obs[0]!.request, true)
     assert.deepEqual(obs[0]!.state, [0.5, 0.5, 0, 0, 0])
-    assert.equal(obs[2]!.state[2], 1, 'the held button is reported back')
+    // Acks are pipelined, so which frame the chunk lands on depends on timing: some observation reports the press.
+    assert.ok(obs.some(o => o.state[2] === 1), 'the held button is reported back')
     assert.equal(surface.frames, obs.length + 1, 'one frame per observation, and the warmup frame')
     assert.deepEqual(surface.rects, [undefined], 'the server took the whole surface, so nothing is cut')
   } finally { await mock.close() }

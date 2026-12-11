@@ -1484,6 +1484,51 @@ test('a hold with no foreground step never takes the foreground, and holds nest 
   await session.withForegroundHold(bob, async () => { assert.equal(session.leases.holds('foreground', bob.id), false) })
 })
 
+test('a live pointer is keyed by the foreground lease in session.vla and in the vla+foreground route, never the window lease', async () => {
+  const check = (desktop: Desktop) => {
+    const foregroundIds = new Set(desktop.of('lease_set').filter(f => f.foreground === true).map(f => f.lease))
+    const windowIds = new Set(desktop.of('lease_set').filter(f => f.foreground !== true).map(f => f.lease))
+    const steps = desktop.of('pointer_step'), releases = desktop.of('pointer_release')
+    assert.ok(steps.length > 0, 'the live pointer was used')
+    assert.ok(releases.length > 0, 'and lifted at the end')
+    for (const f of [...steps, ...releases]) {
+      assert.ok(foregroundIds.has(f.lease), `${f.lease} is the foreground lease`)
+      assert.equal(windowIds.has(f.lease), false)
+    }
+    assert.equal(desktop.acts().length, 0, 'nothing went through buffered acts')
+  }
+  // Direct, with the foreground.
+  const direct = sessionFor({ vla: pointerModel().vla })
+  direct.desktop.hello = { ...direct.desktop.hello, capabilities: { skylight_post: true, pointer_step: true } }
+  const results = await direct.session.vla(alice, { window: MAIL, instruction: 'Click "Save"', foreground: true })
+  assert.deepEqual(results.map(r => r.ok), [true])
+  check(direct.desktop)
+  // Routed: a drag with no page goes to the model on the real pointer.
+  const drag = pointerModel({ rows: () => [[0.1, 0.1, 0, 0, 0], [0.1, 0.1, 1, 0, 0], [0.8, 0.8, 1, 0, 0], [0.8, 0.8, 0, 0, 0]] })
+  const routed = sessionFor({ vla: drag.vla })
+  routed.desktop.hello = { ...routed.desktop.hello, capabilities: { skylight_post: true, pointer_step: true } }
+  const result = await routed.session.intent(alice, { verb: 'drag', window: MAIL, from: 'Buy milk', to: 'Done', strategy: 'vla' })
+  assert.deepEqual([result.ok, result.backendUsed], [true, 'vla+foreground'])
+  check(routed.desktop)
+})
+
+test('a foreground lease the helper refuses inside a hold is not kept on our side', async () => {
+  const { desktop, session } = sessionFor()
+  desktop.onLease = f => { if (f.foreground) throw new ScreenRefusal('not_leased', 'Marcus said no'); return {} }
+  await session.withForegroundHold(alice, async () => {
+    await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' }), refusal('not_leased'))
+    assert.equal(session.leases.holds('foreground', alice.id), false, 'given back at once, not at the end of the hold')
+  })
+  assert.equal(session.leases.holds('foreground', alice.id), false)
+})
+
+test('the windows app filter ignores accents like the helper does', async () => {
+  const { desktop, session } = sessionFor()
+  desktop.windows.push({ window: 41, pid: 10, bundle: 'com.example.sheets', app: 'Números', title: 'Hoja', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: true })
+  assert.deepEqual((await session.windows(alice, { app: 'numeros' })).map(w => w.window), [41])
+  assert.deepEqual((await session.windows(alice, { app: 'NÚMEROS' })).map(w => w.window), [41])
+})
+
 test('windows takes an app filter: sent to the helper, and applied here too so an older helper answers the same', async () => {
   const { desktop, session } = sessionFor()
   const named = await session.windows(alice, { app: 'MAIL' })
