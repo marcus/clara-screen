@@ -1,0 +1,602 @@
+import assert from 'node:assert/strict'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer } from 'node:net'
+import type { AddressInfo, Server, Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import {
+  AxBackend, CapabilityRegistry, CdpBackend, CdpVlaSurface, EventBackend, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, VlaBackend,
+  blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, listCdpTargets, matchAxNodes, parseAxText, refusalFromHelper,
+} from '../src/capabilities/index.ts'
+import type { HelperEvent, HelperPort, HelperReply, HelperState, WebSocketLike } from '../src/capabilities/index.ts'
+import { ScreenRefusal } from '../src/types.ts'
+import type { WindowInfo } from '../src/types.ts'
+
+const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
+
+// An in-memory helper: answers ops from a handler and remembers what it was asked.
+class MemoryHelper implements HelperPort {
+  calls: { op: string; fields: Record<string, any> }[] = []
+  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true } }
+  private listeners = new Set<(e: HelperEvent) => void>()
+  private handler: (op: string, fields: Record<string, any>) => HelperReply | Promise<HelperReply>
+  constructor(handler: (op: string, fields: Record<string, any>) => HelperReply | Promise<HelperReply> = () => ({})) { this.handler = handler }
+  async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    this.calls.push({ op, fields })
+    return op === 'hello' ? this.hello : this.handler(op, fields)
+  }
+  state(): HelperState { return { connected: true, socket: 'memory', hello: this.hello } }
+  onEvent(listener: (e: HelperEvent) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+  of(op: string): Record<string, any>[] { return this.calls.filter(c => c.op === op).map(c => c.fields) }
+}
+
+const mail: WindowInfo = { window: 11, frame: { x: 0, y: 0, width: 800, height: 600 }, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', onScreen: true }
+
+// Blockers
+
+test('known system prompts are blockers by bundle id, and ordinary windows are not', () => {
+  assert.equal(blockerFromWindow(mail), undefined)
+  const auth = blockerFromWindow({ window: 3, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: 'Installer wants to make changes' })
+  assert.deepEqual(auth, { kind: 'auth_sheet', message: 'an authentication prompt is waiting for a password or Touch ID (SecurityAgent)', surface: 'local-macos', detectedBy: 'window_list', window: 3, app: 'SecurityAgent', bundle: 'com.apple.SecurityAgent', title: 'Installer wants to make changes' })
+  assert.equal(blockerFromWindow({ bundle: 'com.apple.UserNotificationCenter' })?.kind, 'tcc_modal')
+  assert.equal(blockerFromWindow({ bundle: 'com.apple.CoreServicesUIAgent' })?.kind, 'verification_gate')
+  assert.equal(blockerFromWindow({ bundle: 'com.apple.loginwindow' }, 'tart-vm')?.surface, 'tart-vm')
+  // A title that merely sounds like a prompt decides nothing.
+  assert.equal(blockerFromWindow({ bundle: 'com.apple.Notes', title: 'Enter your password' }), undefined)
+})
+
+test('the lock screen wins, and off-screen windows are ignored', () => {
+  const windows: WindowInfo[] = [
+    mail,
+    { window: 2, frame: mail.frame, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', onScreen: true },
+    { window: 3, frame: mail.frame, bundle: 'com.apple.loginwindow', app: 'loginwindow', onScreen: true },
+  ]
+  assert.equal(blockerFromWindows(windows)?.kind, 'locked')
+  assert.equal(blockerFromWindows(windows.slice(0, 2))?.kind, 'auth_sheet')
+  assert.equal(blockerFromWindows([mail, { ...windows[1]!, onScreen: false }]), undefined)
+  assert.equal(blockerFromWindows([]), undefined)
+})
+
+test('a refusal and a page can carry a blocker', () => {
+  assert.equal(blockerFromError(new ScreenRefusal('locked', 'the screen is locked or asleep'))?.kind, 'locked')
+  assert.equal(blockerFromError(new ScreenRefusal('unavailable', 'no effect', { detail: { blockedBy: { window: 9, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent' } } }))?.kind, 'auth_sheet')
+  assert.equal(blockerFromError(new ScreenRefusal('unavailable', 'no effect', { detail: { blockedBy: { window: 9, bundle: 'com.apple.Mail', title: 'Save' } } })), undefined)
+  assert.equal(blockerFromError(new Error('boom')), undefined)
+  assert.equal(blockerFromPageText('Just a moment...', 'Verify you are human by completing the action below.')?.kind, 'verification_gate')
+  assert.equal(blockerFromPageText('Inbox', 'Three new messages'), undefined)
+})
+
+// Helper socket
+
+async function socketHelper(handle: (message: any, socket: Socket) => unknown | Promise<unknown>): Promise<{ path: string; server: Server; sockets: Set<Socket>; close(): Promise<void> }> {
+  const path = join(tmpdir(), `cs-test-${process.pid}-${Math.random().toString(36).slice(2, 8)}.sock`)
+  const sockets = new Set<Socket>()
+  const server = createServer(socket => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.on('error', () => {})
+    let buffer = ''
+    socket.setEncoding('utf8')
+    socket.on('data', chunk => {
+      buffer += chunk
+      for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
+        const message = JSON.parse(buffer.slice(0, nl)); buffer = buffer.slice(nl + 1)
+        void Promise.resolve(handle(message, socket)).then(reply => { if (reply !== undefined) socket.write(JSON.stringify({ id: message.id, ...(reply as object) }) + '\n') })
+      }
+    })
+  })
+  await new Promise<void>(r => server.listen(path, r))
+  return { path, server, sockets, close: () => new Promise(r => { for (const s of sockets) s.destroy(); server.close(() => r()) }) }
+}
+
+test('the socket port says hello, answers out of order by id, and turns refusals into ScreenRefusal', async () => {
+  const seen: any[] = []
+  const helper = await socketHelper(async message => {
+    seen.push(message)
+    if (message.op === 'hello') return { ok: true, helper_version: '1.0.0', protocol: 1, grants: { ax: true, screen: false }, locked: false }
+    if (message.op === 'slow') { await new Promise(r => setTimeout(r, 40)); return { ok: true, which: 'slow' } }
+    if (message.op === 'fast') return { ok: true, which: 'fast' }
+    if (message.op === 'act') return { ok: false, error: 'needs_foreground', detail: 'the window is covered', retryable: true, blocked_by: { window: 7, title: 'Save', app: 'Mail' } }
+    if (message.op === 'weird') return { ok: false, error: 'failed', detail: 'no effect', reason: 'secure_field' }
+    return { ok: false, error: 'bad_request', detail: `unknown op "${message.op}"` }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  try {
+    assert.equal(port.state().connected, false)
+    const order: string[] = []
+    const [slow, fast] = await Promise.all([port.request('slow').then(r => { order.push('slow'); return r }), port.request('fast').then(r => { order.push('fast'); return r })])
+    assert.deepEqual(order, ['fast', 'slow'])
+    assert.equal(slow.which, 'slow')
+    assert.equal(fast.which, 'fast')
+    assert.deepEqual(seen[0], { version: 1, id: 1, op: 'hello' })
+    assert.equal(port.state().hello?.helper_version, '1.0.0')
+
+    await assert.rejects(port.request('act', { act: 'drag' }), (e: unknown) => {
+      const r = e as ScreenRefusal
+      return refusal('needs_foreground')(e) && r.message === 'the window is covered' && r.retryable === true && (r.detail?.blockedBy as { window: number }).window === 7
+    })
+    // The helper's own `failed` has no core code: it arrives as unavailable and keeps its name.
+    await assert.rejects(port.request('weird'), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).detail?.helperCode === 'failed' && (e as ScreenRefusal).detail?.reason === 'secure_field')
+    await assert.rejects(port.request('nope'), refusal('bad_request'))
+  } finally { port.close(); await helper.close() }
+})
+
+test('pushed events reach listeners and keep the hello current', async () => {
+  const helper = await socketHelper(message => message.op === 'hello' ? { ok: true, grants: { ax: true, screen: true }, locked: false } : { ok: true })
+  const port = new SocketHelperPort({ path: helper.path })
+  try {
+    const events: HelperEvent[] = []
+    const off = port.onEvent(e => events.push(e))
+    assert.equal(await port.connect(), true)
+    const [socket] = helper.sockets
+    socket!.write(JSON.stringify({ event: 'user_input', kind: 'key' }) + '\n' + JSON.stringify({ event: 'locked' }) + '\n' + JSON.stringify({ event: 'grants', ax: false, screen: true }) + '\n')
+    await port.request('ping')
+    assert.deepEqual(events.map(e => e.event), ['user_input', 'locked', 'grants'])
+    assert.equal(port.state().hello?.locked, true)
+    assert.deepEqual(port.state().hello?.grants, { ax: false, screen: true })
+    off()
+    socket!.write(JSON.stringify({ event: 'unlocked' }) + '\n')
+    await port.request('ping')
+    assert.equal(events.length, 3)
+    assert.equal(port.state().hello?.locked, false)
+  } finally { port.close(); await helper.close() }
+})
+
+test('a missing helper is unavailable at once, a silent one times out, and a dropped one fails what was in flight', async () => {
+  const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
+  await assert.rejects(none.request('windows'), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).retryable === true)
+  assert.equal(none.state().connected, false)
+  assert.ok(none.state().error)
+
+  const helper = await socketHelper((message, socket) => {
+    if (message.op === 'hello') return { ok: true }
+    if (message.op === 'drop') { socket.destroy(); return undefined }
+    return undefined
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  try {
+    await assert.rejects(port.request('silent', {}, 40), refusal('timeout'))
+    await assert.rejects(port.request('drop'), refusal('unavailable'))
+    assert.equal(port.state().connected, false)
+    // The next call reconnects on its own.
+    await assert.rejects(port.request('silent', {}, 40), refusal('timeout'))
+    assert.equal(port.state().connected, true)
+  } finally { port.close(); await helper.close() }
+
+  const off = new OffHelperPort()
+  await assert.rejects(off.request(), refusal('unavailable'))
+  assert.equal(off.state().connected, false)
+  assert.equal(refusalFromHelper({ error: 'locked', detail: 'the screen is locked or asleep' }).code, 'locked')
+})
+
+test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {
+  const port = new MemoryHelper(op => {
+    if (op === 'windows') return { windows: [{ window: 11, pid: 90, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 1, y: 2, width: 800, height: 600 }, display: 1, front: true, minimized: false, onscreen: true, held_by: 'agent-1' }, { window: 12, bundle: '', app: 'Helper', title: '', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: false }] }
+    if (op === 'capture') return { path: '/tmp/x.jpg', size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 1, y: 2, width: 800, height: 600 }, window: 11, generation: 4, bytes: 9 }
+    if (op === 'ax_tree') return { text: 'e1 AXButton "Save"\n', refs: 1, generation: 4, truncated: false, window: 11, unique_ref: 'e1' }
+    if (op === 'act') return { method_used: 'ax', generation: 5, took_focus: false, acted: { role: 'button', label: 'Save' }, blocked_by: { window: 3, title: 'Replace?', app: 'Mail' } }
+    return {}
+  })
+  const client = new HelperClient(port)
+  client.hiddenBundles = ['com.1password.1password']
+  const windows = await client.windows()
+  assert.deepEqual(windows[0], { window: 11, frame: { x: 1, y: 2, width: 800, height: 600 }, pid: 90, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', display: 1, minimized: false, onScreen: true, front: true, heldBy: 'agent-1' })
+  assert.equal(windows[1]!.bundle, undefined, 'an empty bundle id is no bundle id')
+
+  const shot = await client.capture({ window: 11, annotate: true, edge: 1600 })
+  assert.deepEqual([shot.path, shot.size, shot.scale, shot.generation], ['/tmp/x.jpg', { width: 1600, height: 1200 }, 2, 4])
+  assert.deepEqual(port.of('capture')[0], { target: { window: 11 }, edge: 1600, annotate: true, hidden_bundles: ['com.1password.1password'] })
+
+  const tree = await client.axTree({ window: 11, exactName: 'Save', role: 'button', maxBytes: 4096 })
+  assert.equal(tree.uniqueRef, 'e1')
+  assert.deepEqual(port.of('ax_tree')[0], { window: 11, role: 'button', exact_name: 'Save', max_bytes: 4096, hidden_bundles: ['com.1password.1password'] })
+
+  const acted = await client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settleMs: 50 })
+  assert.deepEqual([acted.methodUsed, acted.generation, acted.tookFocus, acted.acted, acted.blockedBy], ['ax', 5, false, { role: 'button', label: 'Save' }, { window: 3, title: 'Replace?', app: 'Mail' }])
+  assert.deepEqual(port.of('act')[0], { act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settle_ms: 50, hidden_bundles: ['com.1password.1password'] })
+
+  await client.leaseSet({ lease: 'L1', agent: { id: 'a1', name: 'Agent One', colour: '#f80' }, window: 11, expires: 99 })
+  await client.leaseSet({ lease: 'L2', agent: { id: 'a1', name: 'Agent One' }, foreground: true })
+  await client.leaseClear('L1')
+  assert.deepEqual(port.of('lease_set').map(({ hidden_bundles: _h, ...rest }) => rest), [
+    { lease: 'L1', agent: { id: 'a1', name: 'Agent One', colour: '#f80' }, window: 11, expires: 99 },
+    { lease: 'L2', agent: { id: 'a1', name: 'Agent One', colour: '' }, foreground: true },
+  ])
+  assert.equal(port.of('lease_clear')[0]!.lease, 'L1')
+})
+
+test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
+  let seq = 0
+  const port = new MemoryHelper((op, fields) => {
+    if (op === 'stream_start') return { stream: 'S1', window: fields.window, frame: { x: 10, y: 20, width: 640, height: 400 }, width: 1280, height: 800, fps: fields.fps }
+    if (op === 'stream_frame') return { stream: 'S1', seq: ++seq, ts_ms: 1000 + seq, width: 1280, height: 800, jpeg_base64: Buffer.from([0xff, 0xd8, seq]).toString('base64') }
+    return { stopped: true }
+  })
+  const client = new HelperClient(port)
+  const info = await client.streamStart({ window: 11, fps: 20, edge: 1280, quality: 0.7, idleMs: 5000 })
+  assert.deepEqual(info, { stream: 'S1', window: 11, frame: { x: 10, y: 20, width: 640, height: 400 }, width: 1280, height: 800, fps: 20 })
+  assert.deepEqual(port.of('stream_start')[0], { window: 11, fps: 20, edge: 1280, quality: 0.7, idle_ms: 5000 })
+  const frame = await client.streamFrame('S1', { afterSeq: 0, timeoutMs: 250, cursor: { x: 5, y: 6 } })
+  assert.deepEqual([frame.seq, frame.tsMs, [...frame.jpeg]], [1, 1001, [0xff, 0xd8, 1]])
+  assert.deepEqual(port.of('stream_frame')[0], { stream: 'S1', after_seq: 0, timeout_ms: 250, cursor: { x: 5, y: 6 } })
+  await client.streamStop('S1')
+  assert.deepEqual(port.of('stream_stop')[0], { stream: 'S1' })
+})
+
+test('a window stream is a VlaSurface: frames carry the cursor, a press and release is a click, a moved one a drag', async () => {
+  let seq = 0
+  const port = new MemoryHelper((op, fields) => {
+    if (op === 'stream_start') return { stream: 'S1', window: fields.window, frame: { x: 0, y: 0, width: 640, height: 400 }, width: 1280, height: 800, fps: 15 }
+    if (op === 'stream_frame') return { stream: 'S1', seq: ++seq, ts_ms: seq, width: 1280, height: 800, jpeg_base64: Buffer.from([seq]).toString('base64') }
+    if (op === 'act') return { method_used: fields.method }
+    return {}
+  })
+  const surface = await HelperVlaSurface.open(new HelperClient(port), { window: 11, lease: 'L1', method: 'event' })
+  assert.deepEqual([surface.width, surface.height], [1280, 800])
+  assert.deepEqual(surface.mouse, { x: 640, y: 400, left: false, right: false })
+  await surface.captureJpeg()
+  await surface.captureJpeg()
+  // The cursor goes in window points (half the frame pixels here), and each read asks for a newer frame.
+  assert.deepEqual(port.of('stream_frame').map(f => [f.after_seq, f.cursor]), [[0, { x: 320, y: 200 }], [1, { x: 320, y: 200 }]])
+
+  assert.deepEqual([...await surface.applyMouse(200, 100, false, false, 0)], [])
+  assert.deepEqual([...await surface.applyMouse(200, 100, true, false, 0)], [])
+  assert.equal(port.of('act').length, 0, 'nothing is sent while the button is only down')
+  assert.deepEqual([...await surface.applyMouse(202, 101, false, false, 0)], ['left'])
+  assert.deepEqual(port.of('act')[0], { act: 'click', window: 11, method: 'event', lease: 'L1', target: { point: { x: 100, y: 50 } } })
+
+  await surface.applyMouse(100, 100, true, false, 0)
+  await surface.applyMouse(400, 300, true, false, 0)
+  assert.deepEqual([...await surface.applyMouse(800, 600, false, false, 0)], ['left'])
+  const drag = port.of('act')[1]!
+  assert.equal(drag.act, 'drag')
+  assert.deepEqual(drag.target, { point: { x: 50, y: 50 } })
+  assert.deepEqual(drag.path.at(-1), { point: { x: 400, y: 300 } })
+
+  await surface.applyMouse(800, 600, false, true, 0)
+  assert.deepEqual([...await surface.applyMouse(800, 600, false, false, 2)], ['right'])
+  assert.deepEqual(port.of('act').slice(2).map(a => [a.act, a.button ?? null, a.dy ?? null]), [['click', 'right', null], ['scroll', null, -6]])
+  await surface.close()
+  assert.equal(port.of('stream_stop').length, 1)
+
+  const fg = await HelperVlaSurface.open(new HelperClient(port), { window: 11, method: 'foreground' })
+  await fg.applyMouse(10, 10, true, false, 0)
+  await fg.applyMouse(10, 10, false, false, 0)
+  assert.equal(port.of('act').at(-1)!.method, 'foreground')
+})
+
+// AX
+
+const TREE = [
+  'e1 AXWindow "Inbox" (40 elements, 12 actionable)',
+  '  e2 AXToolbar ""',
+  '    e3 AXButton "Save" press 10,20 80x24',
+  '    e4 AXButton "Save As…" press 100,20 80x24',
+  '    e5 AXTextField "Subject" value="Hello \\"world\\"" focused 10,60 300x24',
+  '  e6 AXStaticText "Saved drafts"',
+  '… 3 more elements not listed; scroll, or use query or ref',
+].join('\n')
+
+test('the tree text parses into nodes and matching prefers exact labels', () => {
+  const nodes = parseAxText(TREE)
+  assert.deepEqual(nodes.map(n => [n.ref, n.role, n.label, n.depth]), [['e1', 'AXWindow', 'Inbox', 0], ['e2', 'AXToolbar', '', 1], ['e3', 'AXButton', 'Save', 2], ['e4', 'AXButton', 'Save As…', 2], ['e5', 'AXTextField', 'Subject', 2], ['e6', 'AXStaticText', 'Saved drafts', 1]])
+  assert.equal(nodes[4]!.value, 'Hello \\"world\\"')
+  assert.deepEqual(matchAxNodes(nodes, { name: 'save' }).map(n => n.ref), ['e3'])
+  assert.deepEqual(matchAxNodes(nodes, { name: 'Save As' }).map(n => n.ref), ['e4'], 'a trailing ellipsis does not matter')
+  assert.deepEqual(matchAxNodes(nodes, { text: 'sav' }).map(n => n.ref), ['e3', 'e4', 'e6'])
+  assert.deepEqual(matchAxNodes(nodes, { role: 'button' }).map(n => n.ref), ['e3', 'e4'])
+  assert.deepEqual(matchAxNodes(nodes, { role: 'AXTextField', name: 'Subject' }).map(n => n.ref), ['e5'])
+  assert.deepEqual(matchAxNodes(nodes, { name: 'Delete' }), [])
+  assert.deepEqual(matchAxNodes(nodes, {}), [])
+})
+
+test('ax acts go through accessibility and the menu bar is walked one level at a time', async () => {
+  const bars = ['m1 AXMenuBarItem "File"\nm2 AXMenuBarItem "Edit"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n  m6 AXMenuItem "Print…"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
+  let reads = 0
+  const port = new MemoryHelper((op, fields) => {
+    if (op === 'ax_tree') return { text: fields.menubar ? bars[Math.min(reads++, 2)] : TREE, refs: 3, truncated: false, window: 11 }
+    return { method_used: 'ax' }
+  })
+  const ax = new AxBackend(new HelperClient(port))
+  assert.equal((await ax.find(11, { name: 'Save' }))?.ref, 'e3')
+  assert.equal(await ax.find(11, { name: 'Nope' }), undefined)
+  assert.equal((await ax.find(11, { ref: 'e9', name: 'whatever' }))?.ref, 'e9', 'a ref is taken as given')
+  assert.equal(port.of('ax_tree').length, 2)
+  assert.equal(port.of('ax_tree')[0]!.query, 'Save')
+
+  await ax.press(11, 'e3', 'L1')
+  await ax.setValue(11, 'e5', 'Re: hello', { confirm: true })
+  await ax.action(11, 'e3', 'menu')
+  await ax.scrollTo(11, 'e6')
+  await ax.focus(11, 'e5')
+  assert.deepEqual(port.of('act'), [
+    { act: 'press', window: 11, target: { ref: 'e3' }, method: 'ax', lease: 'L1' },
+    { act: 'set_value', window: 11, target: { ref: 'e5' }, text: 'Re: hello', method: 'ax', confirm: true },
+    { act: 'action', window: 11, target: { ref: 'e3' }, name: 'menu', method: 'ax' },
+    { act: 'action', window: 11, target: { ref: 'e6' }, name: 'scroll_to', method: 'ax' },
+    { act: 'focus', window: 11, target: { ref: 'e5' }, method: 'ax' },
+  ])
+
+  port.calls = []
+  await ax.menu(11, ['File', 'Export', 'PNG'], 'L1')
+  assert.deepEqual(port.of('act').map(a => a.target.ref), ['m1', 'm5', 'm8'])
+  assert.deepEqual(port.of('ax_tree').map(t => [t.menubar, t.query, t.fresh ?? false]), [[true, 'File', false], [true, 'Export', true], [true, 'PNG', true]])
+  await assert.rejects(ax.menu(11, ['File', 'Missing']), (e: unknown) => refusal('stale_ref')(e) && (e as ScreenRefusal).detail?.missing === 'Missing')
+  await assert.rejects(ax.menu(11, []), refusal('bad_request'))
+})
+
+test('helper-backed health reflects grants, the lock screen and a missing helper', async () => {
+  const port = new MemoryHelper()
+  const client = new HelperClient(port)
+  const ax = new AxBackend(client), events = new EventBackend(client, 'window'), fg = new EventBackend(client, 'foreground')
+  assert.equal((await ax.health()).available, true)
+  assert.deepEqual([events.id, fg.id], ['window_event', 'foreground_event'])
+  port.hello = { ...port.hello, grants: { ax: false, screen: true } }
+  assert.deepEqual([(await ax.health()).reason, (await events.health()).reason], ['no_grant', 'no_grant'])
+  port.hello = { ...port.hello, grants: { ax: true, screen: true }, capabilities: { skylight_post: false } }
+  assert.equal((await events.health()).available, false)
+  assert.equal((await fg.health()).available, true, 'the real pointer does not need background posting')
+  port.hello = { ...port.hello, locked: true }
+  assert.deepEqual([(await ax.health()).reason, (await fg.health()).reason], ['locked', 'locked'])
+  port.hello = { ...port.hello, locked: false, armed: false }
+  assert.equal((await fg.health()).reason, 'stopped')
+  const off = new AxBackend(new HelperClient(new OffHelperPort()))
+  assert.equal((await off.health()).available, false)
+})
+
+// Events
+
+test('event acts carry the backend\'s method, and Layer 1 sends a background drag when asked', async () => {
+  const port = new MemoryHelper((_op, fields) => ({ method_used: fields.method }))
+  const client = new HelperClient(port)
+  const bg = new EventBackend(client, 'window'), fg = new EventBackend(client, 'foreground')
+  await bg.click(11, { point: { x: 5, y: 6 } }, { lease: 'L1', button: 'right', count: 2, mods: ['cmd'] })
+  await bg.scroll(11, { ref: 'e2' }, 0, 5)
+  await bg.type(11, 'hello', { target: { ref: 'e5' }, confirm: true })
+  await bg.keys(11, ['cmd+s'])
+  // No opinion here about whether macOS will deliver it: that is the router's call.
+  assert.equal((await bg.drag(11, { point: { x: 1, y: 1 } }, { point: { x: 9, y: 9 } })).methodUsed, 'event')
+  await fg.drag(11, { ref: 'e3' }, { point: { x: 9, y: 9 } }, { waypoints: [{ point: { x: 4, y: 4 } }], lease: 'L1' })
+  assert.deepEqual(port.of('act'), [
+    { window: 11, lease: 'L1', mods: ['cmd'], act: 'click', target: { point: { x: 5, y: 6 } }, button: 'right', count: 2, method: 'event' },
+    { window: 11, act: 'scroll', target: { ref: 'e2' }, dx: 0, dy: 5, unit: 'line', method: 'event' },
+    { window: 11, act: 'type', text: 'hello', target: { ref: 'e5' }, confirm: true, method: 'event' },
+    { window: 11, act: 'keys', keys: ['cmd+s'], method: 'event' },
+    { window: 11, act: 'drag', target: { point: { x: 1, y: 1 } }, path: [{ point: { x: 9, y: 9 } }], method: 'event' },
+    { window: 11, lease: 'L1', act: 'drag', target: { ref: 'e3' }, path: [{ point: { x: 4, y: 4 } }, { point: { x: 9, y: 9 } }], method: 'foreground' },
+  ])
+})
+
+// CDP
+
+class FakeSocket implements WebSocketLike {
+  sent: { id: number; method: string; params: Record<string, any> }[] = []
+  private listeners: Record<string, ((event: any) => void)[]> = {}
+  respond: (message: { id: number; method: string; params: Record<string, any> }) => unknown = () => ({})
+  private opens: boolean
+  constructor(open = true) { this.opens = open }
+  /** Opens once someone is listening for it, however long after construction that is. */
+  addEventListener(type: string, listener: (event: any) => void): void {
+    (this.listeners[type] ??= []).push(listener)
+    if (type === 'open' && this.opens) queueMicrotask(() => this.emit('open', {}))
+  }
+  emit(type: string, event: unknown): void { for (const l of this.listeners[type] ?? []) l(event) }
+  send(data: string): void {
+    const message = JSON.parse(data)
+    this.sent.push(message)
+    const result = this.respond(message)
+    if (result === undefined) return
+    queueMicrotask(() => this.emit('message', { data: JSON.stringify(result && typeof result === 'object' && 'error' in result ? { id: message.id, ...result } : { id: message.id, result }) }))
+  }
+  close(): void { queueMicrotask(() => this.emit('close', {})) }
+  mouse(): string[] { return this.sent.filter(m => m.method === 'Input.dispatchMouseEvent').map(m => `${m.params.type}@${m.params.x},${m.params.y}:${m.params.buttons ?? '-'}`) }
+}
+
+const page = (socket: FakeSocket, extra: object = {}) => new CdpBackend({ wsUrl: 'ws://page/1', webSocket: () => socket, ...extra })
+
+test('cdp sends id-matched commands: screenshot, click, wheel, insertText, evaluate', async () => {
+  const socket = new FakeSocket()
+  socket.respond = m => {
+    if (m.method === 'Page.captureScreenshot') return { data: Buffer.from([0xff, 0xd8, 7]).toString('base64') }
+    if (m.method === 'Runtime.evaluate') return m.params.expression.includes('throw') ? { result: {}, exceptionDetails: { text: 'Uncaught', exception: { description: 'Error: nope' } } } : { result: { value: [1280, 800, 2] } }
+    if (m.method === 'Bad.method') return { error: { code: -32601, message: "'Bad.method' wasn't found" } }
+    return {}
+  }
+  const cdp = page(socket)
+  assert.equal(cdp.connected, false)
+  assert.deepEqual([...await cdp.screenshot({ quality: 60 })], [0xff, 0xd8, 7])
+  assert.deepEqual(socket.sent[0], { id: 1, method: 'Page.captureScreenshot', params: { format: 'jpeg', quality: 60 } })
+  assert.deepEqual(await cdp.viewport(), { width: 1280, height: 800, scale: 2 })
+
+  socket.sent = []
+  await cdp.click(100, 50)
+  await cdp.click(10, 20, { button: 'right', count: 2 })
+  assert.deepEqual(socket.mouse(), ['mouseMoved@100,50:0', 'mousePressed@100,50:1', 'mouseReleased@100,50:0', 'mouseMoved@10,20:0', 'mousePressed@10,20:2', 'mouseReleased@10,20:0', 'mousePressed@10,20:2', 'mouseReleased@10,20:0'])
+  assert.deepEqual(socket.sent.filter(m => m.method === 'Input.dispatchMouseEvent' && m.params.type === 'mousePressed').map(m => m.params.clickCount), [1, 1, 2])
+
+  socket.sent = []
+  await cdp.wheel(300, 200, 0, 400)
+  await cdp.insertText('héllo')
+  await cdp.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
+  assert.deepEqual(socket.sent.map(m => [m.method, m.params.type ?? m.params.text]), [['Input.dispatchMouseEvent', 'mouseWheel'], ['Input.insertText', 'héllo'], ['Input.dispatchKeyEvent', 'keyDown'], ['Input.dispatchKeyEvent', 'keyUp']])
+  assert.deepEqual([socket.sent[0]!.params.deltaX, socket.sent[0]!.params.deltaY], [0, 400])
+
+  await assert.rejects(cdp.evaluate('throw new Error("nope")'), (e: unknown) => refusal('bad_request')(e) && /Error: nope/.test((e as Error).message))
+  await assert.rejects(cdp.send('Bad.method'), (e: unknown) => refusal('bad_request')(e) && /wasn't found/.test((e as Error).message))
+  assert.equal((await cdp.health()).available, true)
+})
+
+test('a cdp drag presses, moves with the button held, and releases at the end', async () => {
+  const socket = new FakeSocket()
+  const cdp = page(socket)
+  await cdp.drag({ x: 0, y: 0 }, { x: 100, y: 40 }, { steps: 4 })
+  assert.deepEqual(socket.mouse(), ['mouseMoved@0,0:0', 'mousePressed@0,0:1', 'mouseMoved@25,10:1', 'mouseMoved@50,20:1', 'mouseMoved@75,30:1', 'mouseMoved@100,40:1', 'mouseReleased@100,40:0'])
+})
+
+test('locate, focus and textState ask the page; a point alone needs no page work', async () => {
+  const socket = new FakeSocket()
+  const answers: unknown[] = [{ x: 60, y: 30, frame: { x: 10, y: 20, width: 100, height: 20 }, tag: 'button', text: 'Save' }, null]
+  socket.respond = m => m.method === 'Runtime.evaluate' ? { result: { value: answers.length ? answers.shift() : true } } : {}
+  const cdp = page(socket)
+  assert.deepEqual(await cdp.locate({ name: 'Save', role: 'button' }), { x: 60, y: 30, frame: { x: 10, y: 20, width: 100, height: 20 }, tag: 'button', text: 'Save' })
+  assert.match(socket.sent[0]!.params.expression, /"name":"Save","role":"button"/)
+  assert.equal(await cdp.locate({ selector: '#missing' }), undefined)
+  const before = socket.sent.length
+  assert.deepEqual(await cdp.locate({ point: { x: 5, y: 6 } }), { x: 5, y: 6, frame: { x: 5, y: 6, width: 0, height: 0 } })
+  assert.equal(socket.sent.length, before)
+
+  answers.push({ x: 60, y: 30, frame: { x: 0, y: 0, width: 1, height: 1 } })
+  socket.sent = []
+  assert.equal(await cdp.focus({ selector: '#subject' }), true)
+  assert.deepEqual(socket.sent.map(m => m.method), ['Runtime.evaluate', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent', 'Runtime.evaluate'])
+
+  answers.push({ present: true, visible: false, scrollTop: 0, scrollLeft: 0, x: 640, y: 400 })
+  assert.equal((await cdp.textState('Chapter 9', '#list')).visible, false)
+  assert.match(socket.sent.at(-1)!.params.expression, /\("Chapter 9", "#list"\)$/)
+
+  answers.push(['Just a moment...', 'Verify you are human'])
+  assert.equal((await cdp.blocker())?.kind, 'verification_gate')
+})
+
+test('an unreachable page is unavailable, a silent one times out, and a closed one fails what was waiting', async () => {
+  const dead = new FakeSocket(false)
+  const cdp = new CdpBackend({ wsUrl: 'ws://gone/1', webSocket: () => { queueMicrotask(() => dead.emit('error', { message: 'ECONNREFUSED' })); return dead } })
+  await assert.rejects(cdp.send('Page.enable'), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).retryable === true)
+  const health = await cdp.health()
+  assert.deepEqual([health.available, health.reason], [false, 'ECONNREFUSED'])
+
+  const never = new CdpBackend({ wsUrl: 'ws://slow/1', webSocket: () => new FakeSocket(false), connectTimeoutMs: 30 })
+  await assert.rejects(never.connect(), (e: unknown) => refusal('unavailable')(e) && /timed out/.test((e as Error).message))
+
+  const silent = new FakeSocket()
+  silent.respond = () => undefined
+  const unanswered = page(silent, { timeoutMs: 30 })
+  await assert.rejects(unanswered.send('Page.enable'), refusal('timeout'))
+  const waiting = unanswered.send('Page.reload')
+  await Promise.resolve()
+  silent.emit('close', {})
+  await assert.rejects(waiting, refusal('unavailable'))
+  assert.equal(unanswered.connected, false)
+})
+
+test('a page is a VlaSurface: the cursor is drawn before each frame and pointer state becomes mouse events', async () => {
+  const socket = new FakeSocket()
+  socket.respond = m => m.method === 'Page.captureScreenshot' ? { data: 'AQID' } : m.method === 'Runtime.evaluate' ? { result: { value: [1000, 500, 2] } } : {}
+  const cdp = page(socket)
+  const surface = await CdpVlaSurface.open(cdp)
+  assert.deepEqual([surface.width, surface.height, surface.mouse.x, surface.mouse.y], [2000, 1000, 1000, 500])
+  socket.sent = []
+  assert.deepEqual([...await surface.captureJpeg()], [1, 2, 3])
+  assert.deepEqual(socket.sent.map(m => m.method), ['Runtime.evaluate', 'Page.captureScreenshot'])
+  assert.match(socket.sent[0]!.params.expression, /__clara_screen_cursor[\s\S]*\(500, 250\)$/, 'the cursor is placed in CSS pixels')
+
+  socket.sent = []
+  assert.deepEqual([...await surface.applyMouse(400, 200, true, false, 0)], [])
+  assert.deepEqual([...await surface.applyMouse(800, 400, true, false, 0)], [])
+  assert.deepEqual([...await surface.applyMouse(800, 400, false, false, 0)], ['left'])
+  assert.deepEqual([...await surface.applyMouse(800, 400, false, true, 0)], [])
+  assert.deepEqual([...await surface.applyMouse(800, 400, false, false, -3)], ['right'])
+  assert.deepEqual(socket.mouse(), [
+    'mouseMoved@200,100:0', 'mousePressed@200,100:1', 'mouseMoved@400,200:1', 'mouseMoved@400,200:1', 'mouseReleased@400,200:0',
+    'mouseMoved@400,200:0', 'mousePressed@400,200:2', 'mouseMoved@400,200:2', 'mouseReleased@400,200:0', 'mouseWheel@400,200:-',
+  ])
+  assert.equal(socket.sent.at(-1)!.params.deltaY, 120)
+  // Out of bounds is clamped to the frame.
+  await surface.applyMouse(-50, 99999, false, false, 0)
+  assert.deepEqual([surface.mouse.x, surface.mouse.y], [0, 999])
+
+  const plain = new CdpVlaSurface(cdp, { width: 800, height: 600 }, { drawCursor: false })
+  socket.sent = []
+  await plain.captureJpeg()
+  assert.deepEqual(socket.sent.map(m => m.method), ['Page.captureScreenshot'])
+})
+
+test('page targets are discovered from a browser\'s DevTools endpoint', async () => {
+  const server = createHttpServer((req, res) => {
+    if (req.url !== '/json/list') { res.statusCode = 404; res.end(); return }
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify([
+      { id: 'w', type: 'service_worker', title: 'sw', url: 'https://a/sw.js', webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/page/w' },
+      { id: 'a', type: 'page', title: 'Inbox', url: 'https://mail.example/inbox', webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/page/a' },
+      { id: 'b', type: 'page', title: 'Board', url: 'https://kanban.example/', webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/page/b' },
+    ]))
+  })
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  try {
+    assert.deepEqual((await listCdpTargets(`${base}/json`)).map(t => t.id), ['a', 'b'])
+    assert.equal((await CdpBackend.discover(base)).wsUrl, 'ws://127.0.0.1/devtools/page/a')
+    const board = await CdpBackend.discover(base, { match: 'kanban', bundle: 'com.google.Chrome' })
+    assert.deepEqual([board.wsUrl, board.title, board.bundle, board.surface], ['ws://127.0.0.1/devtools/page/b', 'Board', 'com.google.Chrome', 'headless-cdp'])
+    await assert.rejects(CdpBackend.discover(base, { match: 'nothing' }), refusal('no_window'))
+  } finally { await new Promise(r => server.close(r)) }
+  await assert.rejects(listCdpTargets('http://127.0.0.1:9'), refusal('unavailable'))
+})
+
+// Registry
+
+test('the registry reports each backend, and a missing pointer model is simply unconfigured', async () => {
+  const port = new MemoryHelper(op => op === 'windows' ? { windows: [] } : {})
+  const registry = new CapabilityRegistry({ helper: port })
+  assert.equal(registry.surface, 'local-macos')
+  assert.equal(registry.sharedWithUser, true)
+  assert.deepEqual(registry.backends(), ['ax', 'window_event', 'foreground_event'])
+  assert.deepEqual(registry.status(), {})
+  const health = await registry.health()
+  assert.deepEqual(Object.fromEntries(Object.entries(health).map(([id, h]) => [id, h.available ? 'up' : h.reason])), { ax: 'up', window_event: 'up', foreground_event: 'up', cdp: 'unconfigured', vla: 'unconfigured' })
+  assert.equal(registry.status().ax?.available, true)
+  assert.equal(await registry.vlaAvailable(), false)
+
+  // Configured but offline: still fast, and it does not touch the other backends.
+  registry.vla = new VlaBackend({ endpoints: ['ws://127.0.0.1:9/ws'], healthTimeoutMs: 500 })
+  const t0 = Date.now()
+  const again = await registry.health()
+  assert.ok(Date.now() - t0 < 1_500)
+  assert.deepEqual([again.vla.available, again.vla.reason, again.ax.available], [false, 'unreachable', true])
+  assert.equal(await registry.vlaAvailable(), false)
+  assert.equal(registry.status().vla?.reason, 'circuit_open')
+  assert.deepEqual(registry.backends(), ['ax', 'window_event', 'foreground_event', 'vla'])
+})
+
+test('pages attach as windows of their own, and a host with no helper is a headless surface', async () => {
+  const socket = new FakeSocket()
+  socket.respond = m => m.method === 'Runtime.evaluate' ? { result: { value: m.params.expression.includes('document.title, location.href') ? ['Board', 'https://kanban.example/'] : [1280, 800, 1] } } : {}
+  const registry = new CapabilityRegistry()
+  assert.equal(registry.surface, 'headless-cdp')
+  assert.equal(registry.sharedWithUser, false)
+  assert.equal(registry.helper, undefined)
+  const first = registry.attachCdp(page(socket, { bundle: 'com.google.Chrome' }))
+  const second = registry.attachCdp(page(new FakeSocket()))
+  const bound = registry.attachCdp(page(new FakeSocket()), { window: 42 })
+  assert.deepEqual([first, second, bound], [-1, -2, 42])
+  assert.deepEqual(registry.cdpWindows(), [-1, -2, 42])
+  assert.ok(registry.cdpFor(42))
+  assert.equal(registry.cdpFor(7), undefined)
+  const windows = await registry.virtualWindows()
+  assert.deepEqual(windows[0], { window: -1, frame: { x: 0, y: 0, width: 1280, height: 800 }, bundle: 'com.google.Chrome', app: 'CDP page', title: 'Board', onScreen: true })
+  assert.deepEqual(windows.map(w => w.window), [-1, -2], 'a page bound to a real window is not listed twice')
+  const health = await registry.health()
+  assert.deepEqual([health.cdp.available, health.ax.reason, health.vla.reason], [true, 'unconfigured', 'unconfigured'])
+  assert.equal((health.cdp.detail?.targets as unknown[]).length, 3)
+  registry.detachCdp(-2)
+  assert.deepEqual(registry.cdpWindows(), [-1, 42])
+})
+
+test('the registry surfaces a blocker from the lock state, the window list, or a page', async () => {
+  const windows: unknown[] = [{ window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 1, height: 1 }, onscreen: true }]
+  const port = new MemoryHelper(op => op === 'windows' ? { windows } : {})
+  const registry = new CapabilityRegistry({ helper: port })
+  assert.equal(await registry.detectBlocker(), undefined)
+  windows.push({ window: 5, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 1, height: 1 }, onscreen: true })
+  assert.deepEqual([(await registry.detectBlocker())?.kind, (await registry.detectBlocker())?.window], ['tcc_modal', 5])
+  port.hello = { ...port.hello, locked: true }
+  assert.deepEqual(await registry.detectBlocker(), { kind: 'locked', message: 'the screen is locked or asleep', surface: 'local-macos', detectedBy: 'helper.hello' })
+
+  const socket = new FakeSocket()
+  socket.respond = () => ({ result: { value: ['Security check', 'Please complete the security check to continue'] } })
+  const headless = new CapabilityRegistry()
+  const window = headless.attachCdp(page(socket))
+  assert.deepEqual([(await headless.detectBlocker(window))?.kind, (await headless.detectBlocker(window))?.window], ['verification_gate', -1])
+  assert.equal(await headless.detectBlocker(), undefined)
+})

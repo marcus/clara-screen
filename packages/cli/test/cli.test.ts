@@ -1,0 +1,394 @@
+import assert from 'node:assert/strict'
+import { execFile, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { after, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { rmSync } from 'node:fs'
+import { ScreenRefusal, decodeVla, encodeVla } from '../../core/src/index.ts'
+import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
+import { main, toolCall } from '../src/cli.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, runtimeOptionsFromArgv } from '../src/mcp.ts'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
+const scratch = mkdtempSync(join(tmpdir(), 'cs-cli-'))
+after(() => rmSync(scratch, { recursive: true, force: true }))
+// A policy file of our own, so a real one in the home folder never decides a test.
+const POLICY = join(scratch, 'policy.json')
+writeFileSync(POLICY, JSON.stringify({ version: 1, bundles: { 'com.apple.Notes': 'look' } }))
+const SHOT = join(scratch, 'shot.jpg')
+writeFileSync(SHOT, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+// Nothing here may reach a real screen: the helper is off for every process we start.
+const ENV = { ...process.env, CLARA_SCREEN_SOCKET: 'off', CLARA_SCREEN_POLICY: POLICY, CLARA_SCREEN_VLA_URLS: '', CLARA_SCREEN_CDP_URL: '', CLARA_SCREEN_CALLER: '', CLARA_SCREEN_AUDIT: '' }
+const OFF = ['--socket', 'off', '--policy', POLICY]
+
+/** Runs the CLI in this process and collects what it printed. */
+async function run(...argv: string[]): Promise<{ code: number; out: string; err: string; json: any }> {
+  const out: string[] = [], err: string[] = []
+  const code = await main(argv, line => out.push(line), line => err.push(line))
+  const text = out.join('\n')
+  let json: unknown
+  try { json = JSON.parse(text) } catch { json = undefined }
+  return { code, out: text, err: err.join('\n'), json }
+}
+
+/** Runs the real file with node, the way a person or an agent would. */
+function shell(file: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise(resolve => execFile(process.execPath, [file, ...args], { env: ENV, timeout: 20_000 }, (error, stdout, stderr) => resolve({ code: error ? Number((error as { code?: number }).code ?? 1) : 0, stdout, stderr })))
+}
+
+class MemoryHelper implements HelperPort {
+  calls: { op: string; fields: Record<string, any> }[] = []
+  async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    this.calls.push({ op, fields })
+    const f = fields as Record<string, any>
+    if (op === 'hello') return { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
+    if (op === 'windows') return { windows: [{ window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }, { window: 12, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }] }
+    if (op === 'ax_tree') return { text: 'e1 AXWindow "Inbox"\n  e3 AXButton "Save" press', refs: 2, truncated: false, window: f.window, generation: 1 }
+    if (op === 'capture') return { path: SHOT, size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 0, y: 0, width: 800, height: 600 }, window: f.target.window, generation: 1 }
+    if (op === 'act') { if (f.method === 'event') throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: f.method ?? 'auto' } }
+    return {}
+  }
+  state(): HelperState { return { connected: true, socket: 'memory' } }
+  onEvent(_listener: (e: HelperEvent) => void): () => void { return () => {} }
+  of(op: string): Record<string, any>[] { return this.calls.filter(c => c.op === op).map(c => c.fields) }
+}
+
+const runtime = async (extra: object = {}) => {
+  const helper = new MemoryHelper()
+  return { helper, rt: await createRuntime({ helper, policyPath: POLICY, caller: 'tester', ...extra }) }
+}
+
+// CLI
+
+test('help, version and tools need no helper, and a bad command line exits 2', async () => {
+  const help = await run('help')
+  assert.equal(help.code, 0)
+  for (const word of ['health', 'policy show|profiles|check', 'windows', 'look', 'ax', 'intent', 'vla-check', '--vla-url']) assert.ok(help.out.includes(word), word)
+  assert.equal((await run('--help')).code, 0)
+  assert.match((await run('version')).out, /^\d+\.\d+\.\d+$/)
+  const tools = await run('tools', '--compact')
+  assert.deepEqual(tools.json.tools.map((t: { name: string }) => t.name), TOOLS.map(t => t.name))
+
+  const none = await run()
+  assert.deepEqual([none.code, none.out], [2, ''])
+  assert.match(none.err, /Usage: clara-screen/)
+  const unknown = await run(...OFF, 'teleport')
+  assert.equal(unknown.code, 2)
+  assert.match(unknown.err, /unknown command teleport/)
+  assert.equal((await run(...OFF, 'intent')).code, 2)
+  assert.equal((await run(...OFF, 'look', '--window')).code, 2)
+  assert.equal((await run(...OFF, 'look', '--window', 'eleven')).code, 2)
+  assert.equal((await run(...OFF, 'call', 'desktop_windows', '--args', '{nope')).code, 2)
+})
+
+test('policy show, profiles and check print the engine\'s answers as JSON', async () => {
+  const profiles = await run(...OFF, 'policy', 'profiles')
+  assert.equal(profiles.code, 0)
+  assert.deepEqual(profiles.json.profiles.map((p: { name: string }) => p.name), ['readonly', 'supervised', 'concurrent', 'unattended'])
+  assert.equal(profiles.json.profiles[2].effects['act.sensitive'], 'prompt')
+
+  const show = await run(...OFF, 'policy', 'show', '--caller', 'agent-7')
+  assert.deepEqual([show.json.caller, show.json.profile.name, show.json.source, show.json.file], ['agent-7', 'concurrent', 'default', POLICY])
+  assert.deepEqual(show.json.bundles.find((b: { bundle: string }) => b.bundle === 'com.apple.Notes'), { bundle: 'com.apple.Notes', access: 'look', source: 'set' })
+  assert.ok(show.json.bundles.some((b: { bundle: string; access: string }) => b.bundle === 'com.1password.1password' && b.access === 'hidden'))
+  assert.equal((await run(...OFF, '--profile', 'readonly', 'policy', 'show')).json.profile.name, 'readonly')
+
+  const idle = await run(...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-idle', '--compact')
+  assert.deepEqual(idle.json, { effect: 'allow', reason: 'the default profile (concurrent) allows act.foreground', profile: 'concurrent', matchedRule: 'profile:concurrent:act.foreground', requireApproval: false })
+  assert.equal(idle.out.includes('\n'), false, '--compact is one line')
+  const active = await run(...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-active')
+  assert.deepEqual([active.json.effect, active.json.code], ['deny', 'user_active'])
+  const look = await run(...OFF, 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.Notes')
+  assert.deepEqual([look.json.effect, look.json.code], ['deny', 'look_only'])
+  const hidden = await run(...OFF, 'policy', 'check', '--class', 'observe.pixels', '--bundle', 'com.1password.1password')
+  assert.equal(hidden.json.code, 'hidden_app')
+  const readonly = await run(...OFF, '--profile', 'readonly', 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.Mail')
+  assert.equal(readonly.json.code, 'policy_denied')
+
+  const bad = await run(...OFF, 'policy', 'check', '--class', 'act.everything')
+  assert.deepEqual([bad.code, bad.json.error.code], [1, 'bad_request'])
+  const noProfile = await run(...OFF, '--profile', 'cowboy', 'policy', 'show')
+  assert.deepEqual([noProfile.code, noProfile.json.error.code], [1, 'bad_config'])
+})
+
+test('with no helper, health still answers and screen commands fail with a structured refusal', async () => {
+  const health = await run(...OFF, 'health')
+  assert.equal(health.code, 0)
+  assert.deepEqual(Object.keys(health.json.backends), ['ax', 'window_event', 'foreground_event', 'cdp', 'vla'])
+  assert.ok(Object.values(health.json.backends).every(b => (b as { available: boolean }).available === false))
+  assert.deepEqual([health.json.backends.vla.reason, health.json.backends.cdp.reason, health.json.profile, health.json.vla.configured], ['unconfigured', 'unconfigured', 'concurrent', false])
+
+  const windows = await run(...OFF, 'windows')
+  assert.deepEqual([windows.code, windows.json.error.code], [1, 'unavailable'])
+  const intent = await run(...OFF, 'intent', 'click', '--window', '11', '--target', 'Save')
+  assert.deepEqual([intent.code, intent.json.ok, intent.json.error.code, intent.json.triedBackends], [1, false, 'unavailable', []])
+  const vla = await run(...OFF, 'vla', '--window', '11', '--instruction', 'Click "Save"')
+  assert.equal(vla.code, 1)
+})
+
+test('command lines become the same tool calls MCP makes', () => {
+  assert.deepEqual(toolCall(['intent', 'click'], { window: '11', target: 'Save', strategy: 'ax', button: 'right', count: '2' }), { name: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save', strategy: 'ax', button: 'right', count: 2 } })
+  assert.deepEqual(toolCall(['intent', 'drag'], { window: '11', from: 'text:Buy milk', to: 'selector:#done', hint: 'Drag the card' }).args, { verb: 'drag', window: 11, from: { text: 'Buy milk' }, to: { selector: '#done' }, hint: 'Drag the card' })
+  assert.deepEqual(toolCall(['intent', 'set-field'], { window: '11', target: '{"role":"textfield","name":"Subject"}', text: 'Hello', submit: true }).args, { verb: 'set_field', window: 11, target: { role: 'textfield', name: 'Subject' }, text: 'Hello', submit: true })
+  assert.deepEqual(toolCall(['intent', 'menu'], { window: '11', path: 'File > Export > PNG' }).args, { verb: 'menu', window: 11, path: ['File', 'Export', 'PNG'] })
+  assert.deepEqual(toolCall(['intent', 'scroll_until'], { window: '-1', 'target-text': 'Chapter 9', container: 'ref:e7', 'max-steps': '10' }).args, { verb: 'scroll_until', window: -1, targetText: 'Chapter 9', container: { ref: 'e7' }, maxSteps: 10 })
+  assert.deepEqual(toolCall(['intent', 'click'], { window: '11', target: 'point:120,40' }).args.target, { point: { x: 120, y: 40 } })
+  assert.deepEqual(toolCall(['act', 'drag'], { window: '11', target: '10,20', to: 'point:300,40', method: 'foreground' }), { name: 'desktop_act', args: { act: 'drag', window: 11, target: { point: { x: 10, y: 20 } }, to: { point: { x: 300, y: 40 } }, method: 'foreground' } })
+  assert.deepEqual(toolCall(['act', 'keys'], { window: '11', keys: 'cmd+s, return' }).args, { act: 'keys', window: 11, keys: ['cmd+s', 'return'] })
+  assert.deepEqual(toolCall(['act', 'press'], { window: '11', target: 'e3' }).args.target, { ref: 'e3' })
+  assert.deepEqual(toolCall(['ax'], { window: '11', query: 'save', menubar: true }), { name: 'desktop_ax', args: { window: 11, query: 'save', menubar: true } })
+  assert.deepEqual(toolCall(['look'], { window: '11', out: '/tmp/a.jpg', annotate: true }), { name: 'desktop_look', args: { window: 11, out: '/tmp/a.jpg', annotate: true } })
+  assert.deepEqual(toolCall(['vla'], { window: '11', instruction: 'Click "Save"', 'end-rule': 'status', foreground: true }).args, { window: 11, instruction: 'Click "Save"', endRule: 'status', foreground: true })
+  assert.deepEqual(toolCall(['cdp'], { window: '-1', method: 'Page.navigate', params: '{"url":"https://example.com"}' }).args, { window: -1, method: 'Page.navigate', params: { url: 'https://example.com' } })
+  assert.deepEqual(toolCall(['lease', 'release'], { window: 'foreground' }).args, { action: 'release', window: 'foreground' })
+  assert.deepEqual(toolCall(['health'], { force: true }), { name: 'desktop_health', args: { force: true } })
+  assert.deepEqual(toolCall(['call', 'desktop_windows'], {}), { name: 'desktop_windows', args: {} })
+  assert.deepEqual(runtimeOptionsFromArgv(['--vla-url', 'ws://a/ws,ws://b/ws', 'health', '--vla-url=ws://c/ws', '--socket=off', '--cdp-window', '42', '--profile', 'supervised']), { vlaUrls: ['ws://a/ws', 'ws://b/ws', 'ws://c/ws'], socket: 'off', cdpWindow: 42, profile: 'supervised' })
+})
+
+test('the tool table drives a desktop: windows, ax, look, intent, act and leases', async () => {
+  const { helper, rt } = await runtime()
+  assert.equal(rt.caller.id, 'tester')
+  const windows = await callTool(rt, 'desktop_windows') as { windows: { window: number }[] }
+  assert.deepEqual(windows.windows.map(w => w.window), [11, 12])
+  assert.match((await callTool(rt, 'desktop_ax', { window: 11, query: 'Save' }) as { text: string }).text, /e3 AXButton "Save"/)
+  const look = await callTool(rt, 'desktop_look', { window: '11' }) as { shot: string; path: string }
+  assert.deepEqual([look.path, typeof look.shot], [SHOT, 'string'])
+
+  const click = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: { name: 'Save', role: 'button' } }) as { ok: boolean; backendUsed: string; triedBackends: string[] }
+  assert.deepEqual([click.ok, click.backendUsed, click.triedBackends], [true, 'ax', ['ax']])
+  // The pointer model is not configured: asking for it by name says so, and auto would have gone around it.
+  const pinned = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', strategy: 'vla' }) as { ok: boolean; error: { code: string } }
+  assert.deepEqual([pinned.ok, pinned.error.code], [false, 'vla_unavailable'])
+  await assert.rejects(callTool(rt, 'desktop_vla', { window: 11, instruction: 'Click "Save"' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'vla_unavailable')
+
+  const act = await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: { shot: look.shot, x: 400, y: 300 }, method: 'foreground' }) as { methodUsed: string }
+  assert.equal(act.methodUsed, 'foreground')
+  assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 200, y: 150 } })
+  await assert.rejects(callTool(rt, 'desktop_act', { act: 'click', window: 11, target: { ref: 'e3' }, method: 'event' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'needs_foreground')
+  // The policy file makes Notes look-only.
+  await assert.rejects(callTool(rt, 'desktop_act', { act: 'press', window: 12, target: { ref: 'e3' } }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'look_only')
+
+  const leases = await callTool(rt, 'desktop_lease') as { leases: { key: number; caller: string }[] }
+  assert.deepEqual(leases.leases.map(l => [l.key, l.caller]), [[11, 'tester']])
+  assert.deepEqual(await callTool(rt, 'desktop_lease', { action: 'release', window: 11 }), { released: true, key: 11 })
+  assert.equal((await callTool(rt, 'desktop_lease', { action: 'hold', window: 12 }) as { held: boolean }).held, true)
+  const health = await callTool(rt, 'desktop_health') as { backends: Record<string, { available: boolean }>; leases: unknown[] }
+  assert.deepEqual([health.backends.ax!.available, health.backends.vla!.available, health.leases.length], [true, false, 1])
+
+  for (const [name, args] of [['desktop_intent', { verb: 'fly', window: 11 }], ['desktop_intent', { verb: 'click', window: 11, target: 'x', strategy: 'magic' }], ['desktop_act', { act: 'smash', window: 11 }], ['desktop_look', {}], ['desktop_cdp', { window: 11 }], ['desktop_nope', {}]] as const) {
+    await assert.rejects(callTool(rt, name, args), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request', name)
+  }
+  rt.session.close()
+})
+
+test('an audit file gets a line per decision', async () => {
+  const auditPath = join(scratch, 'audit.jsonl')
+  const { rt } = await runtime({ auditPath })
+  await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' })
+  const lines = readFileSync(auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.deepEqual(lines.map(l => l.event), ['policy.decision', 'policy.decision', 'intent.result'])
+  assert.ok(lines.every(l => l.caller.id === 'tester'))
+})
+
+// vla-check
+
+/** Just enough of a vla_protocol server to say hello. */
+async function pointerServer(): Promise<{ url: string; close(): Promise<void> }> {
+  const server = createServer((_req, res) => { res.statusCode = 404; res.end() })
+  server.on('upgrade', (req, socket) => {
+    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.on('error', () => {})
+    socket.on('data', chunk => {
+      const opcode = chunk[0]! & 0x0f
+      if (opcode === 8) { socket.end(Buffer.from([0x88, 0])); return }
+      let length = chunk[1]! & 0x7f, offset = 2
+      if (length === 126) { length = chunk.readUInt16BE(2); offset = 4 }
+      const mask = chunk.subarray(offset, offset + 4), payload = Buffer.from(chunk.subarray(offset + 4, offset + 4 + length))
+      for (let i = 0; i < payload.length; i++) payload[i]! ^= mask[i % 4]!
+      if (decodeVla(payload).type !== 'config') return
+      const reply = encodeVla({ type: 'server_config', protocol_version: 106, control_hz: 30, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: false }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [], model: 'Dexter-1-0.8B' })
+      socket.write(Buffer.concat([Buffer.from(reply.length < 126 ? [0x82, reply.length] : [0x82, 126, reply.length >> 8, reply.length & 255]), reply]))
+    })
+  })
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  return { url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/ws`, close: () => new Promise(r => { server.closeAllConnections(); server.close(() => r()) }) }
+}
+
+test('vla-check reports an unconfigured, an offline and a live pointer model, and exits 0 only for the live one', async () => {
+  const saved = process.env.CLARA_SCREEN_VLA_URLS
+  delete process.env.CLARA_SCREEN_VLA_URLS
+  try {
+    const none = await run('vla-check')
+    assert.deepEqual([none.code, none.json.configured, none.json.available, none.json.reason, none.json.endpoints], [1, false, false, 'unconfigured', []])
+    assert.match(none.json.fallback, /ax, window_event, foreground_event, cdp/)
+
+    const t0 = Date.now()
+    const offline = await run('vla-check', '--vla-url', 'ws://127.0.0.1:9/ws')
+    assert.ok(Date.now() - t0 < 2_500, 'an offline endpoint is reported quickly')
+    assert.deepEqual([offline.code, offline.json.configured, offline.json.available, offline.json.reason], [1, true, false, 'unreachable'])
+    assert.deepEqual([offline.json.endpoints[0].url, offline.json.endpoints[0].available, typeof offline.json.endpoints[0].error], ['ws://127.0.0.1:9/ws', false, 'string'])
+
+    const server = await pointerServer()
+    try {
+      const live = await run('vla-check', '--vla-url', server.url, '--vla-url', 'ws://127.0.0.1:9/ws')
+      assert.deepEqual([live.code, live.json.available], [0, true])
+      assert.deepEqual([live.json.endpoints[0].available, live.json.endpoints[0].model, live.json.endpoints[0].controlHz, live.json.endpoints[1].available], [true, 'Dexter-1-0.8B', 30, false])
+      assert.equal(typeof live.json.endpoints[0].latencyMs, 'number')
+      // The same endpoint through the health command.
+      const health = await run(...OFF, '--vla-url', server.url, 'health')
+      assert.deepEqual([health.json.backends.vla.available, health.json.vla.endpoints[0].model], [true, 'Dexter-1-0.8B'])
+    } finally { await server.close() }
+  } finally { if (saved !== undefined) process.env.CLARA_SCREEN_VLA_URLS = saved }
+})
+
+test('the files run under plain node, as the bin entries do', async () => {
+  const profiles = await shell(CLI, ['policy', 'profiles', '--compact'])
+  assert.equal(profiles.code, 0, profiles.stderr)
+  assert.deepEqual(JSON.parse(profiles.stdout).profiles.map((p: { name: string }) => p.name), ['readonly', 'supervised', 'concurrent', 'unattended'])
+  const health = await shell(CLI, ['health', '--compact'])
+  assert.equal(health.code, 0, health.stderr)
+  assert.equal(JSON.parse(health.stdout).backends.vla.reason, 'unconfigured')
+  const check = await shell(CLI, ['vla-check'])
+  assert.equal(check.code, 1)
+  assert.equal(JSON.parse(check.stdout).configured, false)
+  const usage = await shell(CLI, ['nonsense'])
+  assert.deepEqual([usage.code, usage.stdout], [2, ''])
+  const refused = await shell(CLI, ['windows', '--compact'])
+  assert.deepEqual([refused.code, JSON.parse(refused.stdout).error.code], [1, 'unavailable'])
+})
+
+// MCP
+
+test('initialize negotiates a version and names the server; notifications get no reply', async () => {
+  const { rt } = await runtime()
+  const server = new McpServer(rt)
+  const init = await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test-client', version: '1' } } })
+  assert.deepEqual([init!.jsonrpc, init!.id], ['2.0', 1])
+  const result = init!.result as { protocolVersion: string; capabilities: unknown; serverInfo: unknown; instructions: string }
+  assert.equal(result.protocolVersion, '2024-11-05')
+  assert.deepEqual(result.capabilities, { tools: { listChanged: false } })
+  assert.deepEqual(result.serverInfo, { name: 'clara-screen', version: '0.1.0' })
+  assert.match(result.instructions, /desktop_windows/)
+  const newer = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2099-01-01' } })
+  assert.equal((newer!.result as { protocolVersion: string }).protocolVersion, MCP_PROTOCOL_VERSIONS[0])
+
+  assert.equal(server.initialized, false)
+  assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), undefined)
+  assert.equal(server.initialized, true)
+  assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } }), undefined)
+  assert.deepEqual(await server.handle({ jsonrpc: '2.0', id: 'p', method: 'ping' }), { jsonrpc: '2.0', id: 'p', result: {} })
+})
+
+test('tools/list offers porcelain and plumbing with schemas', async () => {
+  const { rt } = await runtime()
+  const listed = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 3, method: 'tools/list' })
+  const tools = (listed!.result as { tools: { name: string; description: string; inputSchema: { type: string; properties: Record<string, unknown>; required?: string[] } }[] }).tools
+  const names = tools.map(t => t.name)
+  for (const name of ['desktop_intent', 'desktop_windows', 'desktop_look', 'desktop_ax', 'desktop_act', 'desktop_vla', 'desktop_health', 'desktop_policy']) assert.ok(names.includes(name), name)
+  assert.equal(names[0], 'desktop_intent', 'porcelain first')
+  assert.equal(new Set(names).size, names.length)
+  for (const tool of tools) {
+    assert.equal(tool.inputSchema.type, 'object', tool.name)
+    assert.ok(tool.description.length > 20, tool.name)
+    for (const key of tool.inputSchema.required ?? []) assert.ok(key in tool.inputSchema.properties, `${tool.name}.${key}`)
+  }
+  const intent = tools[0]!
+  assert.deepEqual(intent.inputSchema.required, ['verb', 'window'])
+  assert.deepEqual((intent.inputSchema.properties.verb as { enum: string[] }).enum, ['click', 'drag', 'set_field', 'menu', 'scroll_until'])
+  assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'event', 'foreground'])
+  assert.match(intent.description, /click: ax > cdp > vla > window_event > foreground/)
+  assert.match(intent.description, /drag: cdp > vla\+cdp > vla\+foreground > foreground/)
+})
+
+test('tools/call returns text and structured content, marks failures, and attaches the image for a look', async () => {
+  const { rt } = await runtime()
+  const server = new McpServer(rt)
+  const call = async (name: string, args: object = {}) => (await server.handle({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } }))!.result as { content: { type: string; text?: string; data?: string; mimeType?: string }[]; structuredContent: any; isError: boolean }
+
+  const windows = await call('desktop_windows')
+  assert.equal(windows.isError, false)
+  assert.deepEqual(windows.structuredContent.windows.map((w: { window: number }) => w.window), [11, 12])
+  assert.deepEqual(JSON.parse(windows.content[0]!.text!), windows.structuredContent)
+
+  const click = await call('desktop_intent', { verb: 'click', window: 11, target: 'Save' })
+  assert.deepEqual([click.isError, click.structuredContent.ok, click.structuredContent.backendUsed], [false, true, 'ax'])
+  const pinned = await call('desktop_intent', { verb: 'click', window: 11, target: 'Save', strategy: 'vla' })
+  assert.deepEqual([pinned.isError, pinned.structuredContent.error.code, pinned.structuredContent.triedBackends], [true, 'vla_unavailable', []])
+
+  const look = await call('desktop_look', { window: 11 })
+  assert.deepEqual(look.content.map(c => c.type), ['text', 'image'])
+  assert.deepEqual([look.content[1]!.mimeType, look.content[1]!.data], ['image/jpeg', '/9j/2Q=='])
+  assert.deepEqual((await call('desktop_look', { window: 11, image: false })).content.map(c => c.type), ['text'])
+
+  const refused = await call('desktop_act', { act: 'press', window: 12, target: { ref: 'e3' } })
+  assert.deepEqual([refused.isError, refused.structuredContent.error.code], [true, 'look_only'])
+  assert.deepEqual(JSON.parse(refused.content[0]!.text!).error.code, 'look_only')
+  const policy = await call('desktop_policy', { action: 'check', actionClass: 'act.sensitive', bundle: 'com.apple.Mail' })
+  assert.deepEqual([policy.structuredContent.effect, policy.structuredContent.requireApproval], ['prompt', true])
+  assert.equal((await call('desktop_vla', { window: 11, instruction: 'Click "Save"' })).structuredContent.error.code, 'vla_unavailable')
+  assert.equal((await call('desktop_health')).structuredContent.backends.ax.available, true)
+  rt.session.close()
+})
+
+test('malformed and unknown requests get JSON-RPC errors', async () => {
+  const { rt } = await runtime()
+  const server = new McpServer(rt)
+  assert.deepEqual((await server.handle({ jsonrpc: '2.0', id: 1, method: 'resources/list' }))!.error, { code: -32601, message: 'method resources/list is not supported' })
+  assert.equal((await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'desktop_teleport' } }))!.error!.code, -32602)
+  assert.equal((await server.handle({ id: 3, method: 'ping' }))!.error!.code, -32600)
+  assert.equal((await server.handle('ping'))!.error!.code, -32600)
+  assert.equal(await server.handle({ jsonrpc: '2.0', method: 'some/notification' }), undefined)
+  assert.deepEqual(JSON.parse((await server.handleLine('{not json'))!), { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'not JSON' } })
+  assert.equal(JSON.parse((await server.handleLine('[]'))!).error.code, -32600)
+  const batch = JSON.parse((await server.handleLine(JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', method: 'notifications/initialized' }, { jsonrpc: '2.0', id: 2, method: 'tools/list' }])))!)
+  assert.deepEqual(batch.map((r: { id: number }) => r.id), [1, 2])
+  assert.equal(await server.handleLine(JSON.stringify([{ jsonrpc: '2.0', method: 'notifications/initialized' }])), undefined)
+})
+
+test('the server speaks MCP over real stdio and exits when stdin closes', async () => {
+  const child = spawn(process.execPath, [MCP], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] })
+  const replies = new Map<number, any>()
+  const waiters = new Map<number, (value: any) => void>()
+  const stray: string[] = []
+  createInterface({ input: child.stdout }).on('line', line => {
+    let message: any
+    try { message = JSON.parse(line) } catch { stray.push(line); return }
+    replies.set(message.id, message)
+    waiters.get(message.id)?.(message)
+  })
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += chunk })
+  const exited = new Promise<number | null>(resolve => child.on('exit', resolve))
+  const ask = (id: number, method: string, params?: object): Promise<any> => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no reply to ${method}; stderr: ${stderr}`)), 15_000)
+    waiters.set(id, value => { clearTimeout(timer); resolve(value) })
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }) + '\n')
+  })
+  try {
+    const init = await ask(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'stdio-test', version: '0' } })
+    assert.deepEqual([init.result.protocolVersion, init.result.serverInfo.name], ['2025-06-18', 'clara-screen'])
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+    const [list, policy, health, windows] = await Promise.all([
+      ask(2, 'tools/list'),
+      ask(3, 'tools/call', { name: 'desktop_policy', arguments: { action: 'check', actionClass: 'act.background', bundle: 'com.apple.Notes' } }),
+      ask(4, 'tools/call', { name: 'desktop_health', arguments: {} }),
+      ask(5, 'tools/call', { name: 'desktop_windows', arguments: {} }),
+    ])
+    assert.equal(list.result.tools.length, TOOLS.length)
+    assert.deepEqual([policy.result.isError, policy.result.structuredContent.code], [false, 'look_only'])
+    assert.equal(health.result.structuredContent.backends.vla.reason, 'unconfigured')
+    assert.deepEqual([windows.result.isError, windows.result.structuredContent.error.code], [true, 'unavailable'])
+    assert.equal((await ask(6, 'nope/nope')).error.code, -32601)
+    assert.deepEqual(stray, [], 'stdout carries nothing but JSON-RPC')
+  } finally { child.stdin.end() }
+  assert.equal(await exited, 0, stderr)
+})

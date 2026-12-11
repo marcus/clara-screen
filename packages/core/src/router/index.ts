@@ -1,0 +1,9 @@
+export type {
+  ClickIntent, DragIntent, Intent, IntentResult, IntentVerb, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
+  ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec,
+} from './types.ts'
+export { AUTO_ROUTES, INTENT_VERBS, STRATEGIES } from './types.ts'
+export type { RouterOptions } from './router.ts'
+export { IntentRouter, describeTarget } from './router.ts'
+export type { AxResult, LookOptions, LookResult, PointInput, SessionActRequest, SessionHealth, SessionOptions, VlaRequest } from './session.ts'
+export { DesktopSession, SENSITIVE_BUNDLES } from './session.ts'

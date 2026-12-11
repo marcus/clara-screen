@@ -1,0 +1,180 @@
+/**
+ * Layer 1 vocabulary: surfaces, backends, blockers and the low-level act request. Nothing here decides whether a
+ * caller may do something; that is Layer 2 (policy). Backends report what the surface says and never refuse on
+ * their own opinion.
+ */
+import { ScreenRefusal } from '../types.ts'
+import type { Frame, Point, WindowInfo } from '../types.ts'
+
+/** Where input lands. Only `local-macos` shares a pointer with a person. */
+export type SurfaceTarget = 'local-macos' | 'headless-cdp' | 'tart-vm' | 'eagle-wayland'
+export const SURFACE_TARGETS: readonly SurfaceTarget[] = ['local-macos', 'headless-cdp', 'tart-vm', 'eagle-wayland']
+
+export type BackendId = 'ax' | 'window_event' | 'foreground_event' | 'cdp' | 'vla'
+export const BACKEND_IDS: readonly BackendId[] = ['ax', 'window_event', 'foreground_event', 'cdp', 'vla']
+
+export interface BackendHealth {
+  id: BackendId
+  available: boolean
+  /** Why not, in a few words: `unconfigured`, `circuit_open`, `no_grant`, a socket error. */
+  reason?: string
+  surface: SurfaceTarget
+  checkedAt: number
+  detail?: Record<string, unknown>
+}
+
+export interface CapabilityBackend {
+  readonly id: BackendId
+  readonly surface: SurfaceTarget
+  health(options?: { force?: boolean }): Promise<BackendHealth>
+}
+
+// Blockers
+
+/** Things the OS puts in the way that no amount of retrying gets past. */
+export type BlockerKind = 'locked' | 'tcc_modal' | 'auth_sheet' | 'verification_gate'
+export const BLOCKER_KINDS: readonly BlockerKind[] = ['locked', 'tcc_modal', 'auth_sheet', 'verification_gate']
+
+export interface BlockerInfo {
+  kind: BlockerKind
+  message: string
+  surface: SurfaceTarget
+  /** What noticed it: `helper.hello`, `window_list`, `refusal`, `blocked_by`, `page_text`. */
+  detectedBy: string
+  window?: number
+  app?: string
+  bundle?: string
+  title?: string
+}
+
+const BLOCKER_BUNDLES: Readonly<Record<string, BlockerKind>> = {
+  'com.apple.loginwindow': 'locked',
+  'com.apple.screensaver.engine': 'locked',
+  'com.apple.securityagent': 'auth_sheet',
+  'com.apple.localauthentication.uiagent': 'auth_sheet',
+  'com.apple.authorizationhost': 'auth_sheet',
+  'com.apple.coreautha': 'auth_sheet',
+  'com.apple.usernotificationcenter': 'tcc_modal',
+  'com.apple.tccd': 'tcc_modal',
+  'com.apple.accessibility.universalaccessauthwarn': 'tcc_modal',
+  'com.apple.coreservicesuiagent': 'verification_gate',
+  'com.apple.gatekeeper': 'verification_gate',
+}
+
+const BLOCKER_SENTENCE: Readonly<Record<BlockerKind, string>> = {
+  locked: 'the screen is locked or asleep',
+  tcc_modal: 'a macOS privacy consent prompt is waiting for a person',
+  auth_sheet: 'an authentication prompt is waiting for a password or Touch ID',
+  verification_gate: 'a verification gate is waiting for a person',
+}
+
+const VERIFICATION_TEXT = /verify (that )?you('| a)re (a )?human|are you a robot|i'?m not a robot|captcha|checking your browser|complete the security check|unusual traffic|cannot be opened because apple cannot|can(no|')t be opened because the developer cannot be verified/i
+
+export function blockerMessage(kind: BlockerKind, app?: string): string {
+  return app ? `${BLOCKER_SENTENCE[kind]} (${app})` : BLOCKER_SENTENCE[kind]
+}
+
+/** The blocker a window is, if it is one. Only bundle ids decide: a title alone never does. */
+export function blockerFromWindow(window: Pick<WindowInfo, 'bundle' | 'app' | 'title'> & { window?: number }, surface: SurfaceTarget = 'local-macos', detectedBy = 'window_list'): BlockerInfo | undefined {
+  const kind = window.bundle ? BLOCKER_BUNDLES[window.bundle.toLowerCase()] : undefined
+  if (!kind) return undefined
+  return {
+    kind, message: blockerMessage(kind, window.app), surface, detectedBy,
+    ...(window.window !== undefined ? { window: window.window } : {}),
+    ...(window.app ? { app: window.app } : {}),
+    ...(window.bundle ? { bundle: window.bundle } : {}),
+    ...(window.title ? { title: window.title } : {}),
+  }
+}
+
+/** The first blocker among on-screen windows. `locked` wins over the others. */
+export function blockerFromWindows(windows: readonly WindowInfo[], surface: SurfaceTarget = 'local-macos'): BlockerInfo | undefined {
+  const found = windows.filter(w => w.onScreen !== false && !w.minimized).map(w => blockerFromWindow(w, surface)).filter(b => b !== undefined)
+  return found.find(b => b.kind === 'locked') ?? found[0]
+}
+
+/** A web page that is a human-verification wall. */
+export function blockerFromPageText(title: string, text: string, surface: SurfaceTarget = 'headless-cdp'): BlockerInfo | undefined {
+  const sample = `${title}\n${text.slice(0, 4000)}`
+  if (!VERIFICATION_TEXT.test(sample)) return undefined
+  return { kind: 'verification_gate', message: blockerMessage('verification_gate', title || undefined), surface, detectedBy: 'page_text', ...(title ? { title } : {}) }
+}
+
+/** A blocker carried by an error: a `locked` refusal, or a `blockedBy` window that is one of the known prompts. */
+export function blockerFromError(error: unknown, surface: SurfaceTarget = 'local-macos'): BlockerInfo | undefined {
+  if (!(error instanceof ScreenRefusal)) return undefined
+  if (error.code === 'locked') return { kind: 'locked', message: error.message || blockerMessage('locked'), surface, detectedBy: 'refusal' }
+  const by = error.detail?.blockedBy
+  return by && typeof by === 'object' ? blockerFromWindow(by as BlockedBy, surface, 'blocked_by') : undefined
+}
+
+// Acts
+
+export type ActKind = 'press' | 'action' | 'click' | 'drag' | 'scroll' | 'type' | 'keys' | 'set_value' | 'focus'
+export const ACT_KINDS: readonly ActKind[] = ['press', 'action', 'click', 'drag', 'scroll', 'type', 'keys', 'set_value', 'focus']
+/** How the helper delivers an act: its own choice, accessibility, window-targeted events, or the real pointer. */
+export type ActMethod = 'auto' | 'ax' | 'event' | 'foreground'
+export const ACT_METHODS: readonly ActMethod[] = ['auto', 'ax', 'event', 'foreground']
+export type MouseButton = 'left' | 'right'
+
+/** An element ref from the window's last AX read, or a point in the window's own top-left coordinates. */
+export type ActTarget = { ref: string } | { point: Point }
+
+export interface ActRequest {
+  act: ActKind
+  window: number
+  /** The helper lease that covers this window (or the foreground). */
+  lease?: string
+  target?: ActTarget
+  to?: ActTarget
+  /** Drag waypoints, released at the last one. */
+  path?: ActTarget[]
+  button?: MouseButton
+  count?: number
+  mods?: string[]
+  text?: string
+  keys?: string[]
+  /** For `action`: a named accessibility action such as `menu`, `scroll_to`, `expand`. */
+  name?: string
+  dx?: number
+  dy?: number
+  unit?: 'line' | 'pixel'
+  confirm?: boolean
+  method?: ActMethod
+  generation?: number
+  settleMs?: number
+}
+
+export interface BlockedBy { window?: number; title?: string; app?: string; bundle?: string }
+
+export interface ActResult {
+  methodUsed: string
+  generation?: number
+  tookFocus?: boolean
+  /** A window in front that took the input instead. */
+  blockedBy?: BlockedBy
+  acted?: { role?: string; label?: string }
+  /** The backend's reply as it came. */
+  raw: Record<string, unknown>
+}
+
+// Pixels for a pointer model
+
+export interface MouseState { x: number; y: number; left: boolean; right: boolean }
+
+/**
+ * What a VLA pointer model drives: frames out, pointer state in. Coordinates are frame pixels, origin top left.
+ * `applyMouse` moves to the point, brings the buttons to the wanted state and scrolls, and returns the buttons this
+ * call released (a release is how a click or a drag ends).
+ */
+export interface VlaSurface {
+  readonly width: number
+  readonly height: number
+  readonly mouse: Readonly<MouseState>
+  captureJpeg(): Promise<Uint8Array>
+  applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>>
+  close?(): Promise<void>
+}
+
+export const clamp = (n: number, low: number, high: number): number => Math.min(high, Math.max(low, n))
+export const frameCentre = (f: Frame): Point => ({ x: f.x + f.width / 2, y: f.y + f.height / 2 })

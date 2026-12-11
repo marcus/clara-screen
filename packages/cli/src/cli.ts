@@ -1,0 +1,207 @@
+#!/usr/bin/env node
+/**
+ * clara-screen on the command line. Every command prints JSON and is a thin name over the same tool table the MCP
+ * server exposes (`call <tool>` reaches any of them directly). Exit status: 0 done, 1 refused or failed (the JSON
+ * says why), 2 the command line itself was wrong.
+ */
+import { BACKEND_IDS, ScreenRefusal, VlaBackend } from '../../core/src/index.ts'
+import { TOOLS, VERSION, callTool, createRuntime, runtimeOptionsFromArgv, serveStdio } from './mcp.ts'
+
+const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
+
+Usage: clara-screen [options] <command> [arguments]
+
+Commands
+  health [--force]                      which backends work, blockers, leases, pointer model endpoints
+  policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
+  windows                               list windows
+  look --window N [--out file.jpg] [--annotate]
+  ax --window N [--query text] [--role r] [--menubar] [--ref e12]
+  intent <click|drag|set_field|menu|scroll_until> --window N
+         [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
+         [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
+  act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
+         [--target T] [--to T] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
+         [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
+  vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
+  vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
+  cdp --window N --method Page.navigate [--params '{"url":"..."}']
+  lease list|hold|release [--window N|foreground]
+  tools                                 the tool table shared with the MCP server
+  call <tool> [--args '{...}']          run any tool with JSON arguments
+  mcp                                   serve MCP on stdio (same as clara-screen-mcp)
+
+A target T is a name ("Save"), or ref:e12, point:120,40, selector:#save, text:Save, or JSON.
+
+Options
+  --socket <path|off>     helper socket (CLARA_SCREEN_SOCKET); off for a host with no helper
+  --vla-url <ws://...>    pointer model endpoint, repeatable or comma separated (CLARA_SCREEN_VLA_URLS)
+  --cdp-url <url>         DevTools endpoint or page WebSocket (CLARA_SCREEN_CDP_URL); --cdp-window N binds it to a window
+  --policy <file>         policy file (CLARA_SCREEN_POLICY, else ~/.config/clara-screen/policy.json)
+  --profile <name>        override the default profile: readonly, supervised, concurrent, unattended
+  --caller <id>           who is asking (CLARA_SCREEN_CALLER)
+  --audit <file>          append the audit trail as JSON lines (CLARA_SCREEN_AUDIT)
+  --compact               one-line JSON
+`
+
+const BOOLEAN = new Set(['force', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'sensitive'])
+const REPEATED = new Set(['vla-url'])
+
+class UsageError extends Error {}
+
+interface Parsed { positional: string[]; flags: Record<string, string | boolean> }
+
+function parse(argv: readonly string[]): Parsed {
+  const positional: string[] = [], flags: Record<string, string | boolean> = {}
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (!arg.startsWith('--') || arg === '--') { positional.push(arg); continue }
+    const eq = arg.indexOf('=')
+    const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
+    if (BOOLEAN.has(name)) { flags[name] = eq > 0 ? arg.slice(eq + 1) !== 'false' : true; continue }
+    const value = eq > 0 ? arg.slice(eq + 1) : argv[++i]
+    if (value === undefined) throw new UsageError(`--${name} needs a value`)
+    flags[name] = REPEATED.has(name) && typeof flags[name] === 'string' ? `${flags[name]},${value}` : value
+  }
+  return { positional, flags }
+}
+
+const text = (flags: Parsed['flags'], name: string): string | undefined => typeof flags[name] === 'string' ? flags[name] : undefined
+const number = (flags: Parsed['flags'], name: string): number | undefined => {
+  const v = text(flags, name)
+  if (v === undefined) return undefined
+  const n = Number(v)
+  if (!Number.isFinite(n)) throw new UsageError(`--${name} must be a number`)
+  return n
+}
+const json = (value: string, name: string): unknown => { try { return JSON.parse(value) } catch { throw new UsageError(`--${name} must be JSON`) } }
+const pointOf = (value: string, name: string): { x: number; y: number } => {
+  const [x, y] = value.split(',').map(Number)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new UsageError(`--${name} point must be x,y`)
+  return { x: x!, y: y! }
+}
+
+/** An intent target: a name, `ref:`, `point:`, `selector:`, `text:` or JSON. */
+function target(value: string | undefined, name: string): unknown {
+  if (value === undefined) return undefined
+  if (value.startsWith('{')) return json(value, name)
+  const m = /^(ref|point|selector|text|name|role):(.*)$/s.exec(value)
+  if (!m) return value
+  return m[1] === 'point' ? { point: pointOf(m[2]!, name) } : { [m[1]!]: m[2] }
+}
+
+/** An act target: `ref:e12`, a bare ref, `point:x,y`, `x,y`, or JSON. */
+function actTarget(value: string | undefined, name: string): unknown {
+  if (value === undefined) return undefined
+  if (value.startsWith('{')) return json(value, name)
+  if (value.startsWith('point:')) return { point: pointOf(value.slice(6), name) }
+  if (/^-?[\d.]+,-?[\d.]+$/.test(value)) return { point: pointOf(value, name) }
+  return { ref: value.replace(/^ref:/, '') }
+}
+
+const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
+
+/** A command line as a tool call. */
+export function toolCall(positional: readonly string[], flags: Parsed['flags']): { name: string; args: Record<string, unknown> } {
+  const [command, sub] = positional
+  // `foreground` names the one lease that is not a window.
+  const window = text(flags, 'window') === 'foreground' ? undefined : number(flags, 'window')
+  switch (command) {
+    case 'health': return { name: 'desktop_health', args: defined({ force: flags.force }) }
+    case 'windows': return { name: 'desktop_windows', args: {} }
+    case 'policy': {
+      const action = sub ?? 'show'
+      const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined
+      return { name: 'desktop_policy', args: defined({ action, actionClass: text(flags, 'class'), bundle: text(flags, 'bundle'), userActive, caller: text(flags, 'for'), trustTier: text(flags, 'trust-tier') }) }
+    }
+    case 'look': return { name: 'desktop_look', args: defined({ window, out: text(flags, 'out'), edge: number(flags, 'edge'), quality: number(flags, 'quality'), annotate: flags.annotate }) }
+    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, maxBytes: number(flags, 'max-bytes') }) }
+    case 'intent': {
+      if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu or scroll_until')
+      const path = text(flags, 'path')
+      return {
+        name: 'desktop_intent',
+        args: defined({
+          verb: sub.replace(/-/g, '_'), window, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
+          text: text(flags, 'text'), path: path?.startsWith('[') ? json(path, 'path') : path?.split('>').map(s => s.trim()).filter(Boolean),
+          targetText: text(flags, 'target-text'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
+          button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'),
+        }),
+      }
+    }
+    case 'act': {
+      if (!sub) throw new UsageError('act needs a kind: press, action, click, drag, scroll, type, keys, set_value or focus')
+      return {
+        name: 'desktop_act',
+        args: defined({
+          act: sub.replace(/-/g, '_'), window, target: actTarget(text(flags, 'target'), 'target'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
+          text: text(flags, 'text'), keys: text(flags, 'keys')?.split(',').map(s => s.trim()).filter(Boolean), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
+          unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
+          mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
+        }),
+      }
+    }
+    case 'vla': return { name: 'desktop_vla', args: defined({ window, instruction: text(flags, 'instruction'), endRule: text(flags, 'end-rule'), timeoutMs: number(flags, 'timeout-ms'), foreground: flags.foreground, warmup: flags.warmup }) }
+    case 'cdp': { const params = text(flags, 'params'); return { name: 'desktop_cdp', args: defined({ window, method: text(flags, 'method'), params: params ? json(params, 'params') : undefined }) } }
+    case 'lease': { const w = text(flags, 'window'); return { name: 'desktop_lease', args: defined({ action: sub ?? 'list', window: w === 'foreground' ? w : window }) } }
+    case 'call': {
+      if (!sub) throw new UsageError(`call needs a tool: ${TOOLS.map(t => t.name).join(', ')}`)
+      const args = text(flags, 'args')
+      return { name: sub, args: args ? json(args, 'args') as Record<string, unknown> : {} }
+    }
+    default: throw new UsageError(command ? `unknown command ${command}` : 'a command is needed')
+  }
+}
+
+/** Probes the pointer model and nothing else, so it works on a host with no helper at all. */
+async function vlaCheck(urls: string[]): Promise<{ report: unknown; available: boolean }> {
+  const vla = new VlaBackend({ endpoints: urls })
+  const health = await vla.health({ force: true })
+  const status = vla.status()
+  return {
+    available: health.available,
+    report: {
+      configured: status.configured, available: health.available, ...(health.reason ? { reason: health.reason } : {}),
+      endpoints: status.endpoints.map(e => ({ url: e.url, available: e.circuit === 'closed' && e.lastOkAt !== undefined, ...(e.model ? { model: e.model } : {}), ...(e.controlHz ? { controlHz: e.controlHz } : {}), ...(e.latencyMs !== undefined ? { latencyMs: e.latencyMs } : {}), ...(e.lastError ? { error: e.lastError } : {}) })),
+      fallback: `without a pointer model, intents use ${BACKEND_IDS.filter(b => b !== 'vla').join(', ')}`,
+    },
+  }
+}
+
+export async function main(argv: readonly string[], out: (line: string) => void = line => process.stdout.write(line + '\n'), err: (line: string) => void = line => process.stderr.write(line + '\n')): Promise<number> {
+  let parsed: Parsed
+  try { parsed = parse(argv) } catch (error) { err(`clara-screen: ${(error as Error).message}`); return 2 }
+  const { positional, flags } = parsed
+  const print = (value: unknown): void => out(flags.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2))
+  const command = positional[0]
+  if (flags.help || !command || command === 'help') { (command || flags.help ? out : err)(USAGE); return command || flags.help ? 0 : 2 }
+  if (command === 'version') { out(VERSION); return 0 }
+  if (command === 'tools') { print({ tools: TOOLS }); return 0 }
+
+  const options = runtimeOptionsFromArgv(argv)
+  try {
+    if (command === 'vla-check') {
+      const urls = options.vlaUrls ?? (process.env.CLARA_SCREEN_VLA_URLS ?? '').split(',').map(s => s.trim()).filter(Boolean)
+      const { report, available } = await vlaCheck(urls)
+      print(report)
+      return available ? 0 : 1
+    }
+    if (command === 'mcp') { await serveStdio(await createRuntime(options)); return 0 }
+    const call = toolCall(positional, flags)
+    const runtime = await createRuntime(options)
+    try {
+      const result = await callTool(runtime, call.name, call.args)
+      print(result)
+      return call.name === 'desktop_intent' && (result as { ok?: boolean }).ok === false ? 1 : 0
+    } finally { runtime.session.close() }
+  } catch (error) {
+    if (error instanceof UsageError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
+    print({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
+    return 1
+  }
+}
+
+if (import.meta.main) {
+  process.title = 'clara-screen'
+  main(process.argv.slice(2)).then(code => process.exit(code), error => { process.stderr.write(`clara-screen: ${error instanceof Error ? error.stack : String(error)}\n`); process.exit(1) })
+}

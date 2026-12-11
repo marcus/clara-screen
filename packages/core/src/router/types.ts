@@ -1,0 +1,95 @@
+/** Layer 3 vocabulary: intents (porcelain), the routes they take through the backends, and what comes back. */
+import type { BlockerInfo, MouseButton } from '../capabilities/types.ts'
+import type { Point, ScreenErrorCode, ShotPoint } from '../types.ts'
+
+/** `auto` picks the route; the others pin it to one family, for recovery and for benchmarking. */
+export type Strategy = 'auto' | 'ax' | 'cdp' | 'vla' | 'event' | 'foreground'
+export const STRATEGIES: readonly Strategy[] = ['auto', 'ax', 'cdp', 'vla', 'event', 'foreground']
+
+/** One way of carrying out an intent. `vla+cdp` is the pointer model driving a page; `vla+foreground` the real pointer. */
+export type RouteStep = 'ax' | 'cdp' | 'vla' | 'vla+cdp' | 'vla+foreground' | 'window_event' | 'foreground'
+
+export type IntentVerb = 'click' | 'drag' | 'set_field' | 'menu' | 'scroll_until'
+export const INTENT_VERBS: readonly IntentVerb[] = ['click', 'drag', 'set_field', 'menu', 'scroll_until']
+
+/** The order `auto` tries, per verb. A drag never goes through window-targeted events: macOS drops them. */
+export const AUTO_ROUTES: Readonly<Record<IntentVerb, readonly RouteStep[]>> = {
+  click: ['ax', 'cdp', 'vla', 'window_event', 'foreground'],
+  drag: ['cdp', 'vla+cdp', 'vla+foreground', 'foreground'],
+  set_field: ['ax', 'cdp', 'window_event', 'foreground'],
+  menu: ['ax', 'vla', 'foreground'],
+  scroll_until: ['ax', 'cdp', 'window_event', 'foreground'],
+}
+
+/**
+ * What to act on. Give whatever is known: an AX ref, a role and name, visible text, a CSS selector, a point in the
+ * window's own coordinates, or a point in a shot. Each backend uses the parts it understands.
+ */
+export interface TargetSpec {
+  ref?: string
+  role?: string
+  name?: string
+  text?: string
+  selector?: string
+  point?: Point
+  shotPoint?: ShotPoint
+  /** Words for a pointer model, such as `the blue Save button`. Defaults to the name or text. */
+  description?: string
+}
+/** A bare string is a name. */
+export type TargetInput = string | TargetSpec
+
+interface IntentBase {
+  window: number
+  strategy?: Strategy
+  /** The instruction a pointer model gets, instead of one built from the target. */
+  hint?: string
+  /** Budget for one pointer model instruction. */
+  timeoutMs?: number
+}
+export interface ClickIntent extends IntentBase { verb: 'click'; target: TargetInput; button?: MouseButton; count?: number }
+export interface DragIntent extends IntentBase { verb: 'drag'; from: TargetInput; to: TargetInput }
+export interface SetFieldIntent extends IntentBase { verb: 'set_field'; target: TargetInput; text: string; submit?: boolean }
+export interface MenuIntent extends IntentBase { verb: 'menu'; path: string[] }
+export interface ScrollUntilIntent extends IntentBase {
+  verb: 'scroll_until'
+  /** What to scroll. Defaults to the middle of the window or page. */
+  container?: TargetInput
+  targetText: string
+  direction?: 'down' | 'up'
+  maxSteps?: number
+  /** Lines per step for events, 100 CSS pixels per unit for a page. */
+  step?: number
+}
+export type Intent = ClickIntent | DragIntent | SetFieldIntent | MenuIntent | ScrollUntilIntent
+
+export type RouteErrorCode = ScreenErrorCode | 'not_found' | 'no_route' | 'blocked' | 'failed'
+export interface RouteError { code: RouteErrorCode; message: string; retryable?: boolean; detail?: Record<string, unknown> }
+export interface RouteAttempt { backend: RouteStep; ok: boolean; ms: number; code?: RouteErrorCode; message?: string }
+export interface RouteSkip { backend: RouteStep; reason: string }
+
+export interface IntentResult {
+  ok: boolean
+  verb: IntentVerb
+  /** The route that did it. */
+  backendUsed?: RouteStep
+  /** Every route attempted, in order, the successful one last. */
+  triedBackends: RouteStep[]
+  attempts: RouteAttempt[]
+  /** Routes passed over without an attempt, and why (no such backend, pointer model offline, nothing to aim at). */
+  skipped: RouteSkip[]
+  elapsedMs: number
+  /** Something only a person can clear. */
+  blocker?: BlockerInfo
+  /** Why it failed: the last attempt's refusal, or why there was nothing to attempt. */
+  error?: RouteError
+  detail?: Record<string, unknown>
+}
+
+/** What a host wraps around each attempt. DesktopSession supplies policy and leases here. */
+export interface RouteContext {
+  /** The helper lease that covers the window. */
+  lease?: string
+  /** Runs before a route is attempted. Throw a ScreenRefusal to forbid it; return a function to run afterwards. */
+  gate?(step: RouteStep, intent: Intent): Promise<void | (() => void | Promise<void>)>
+}
