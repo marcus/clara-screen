@@ -1,0 +1,110 @@
+// Accessibility mutations graded by what their error proves, typed values, the light state read before and after an
+// accessibility action, and the semantic verbs built on them. Follows vercel-labs/agent-desktop (Apache-2.0):
+// ax_mutation.rs for the grading, chain_value_write.rs for typed writes, toggle_state.rs and select/ for the verbs.
+import Foundation
+
+/// An AXError's raw values, so the grading is testable without ApplicationServices.
+public enum AXCode {
+  public static let success: Int32 = 0, failure: Int32 = -25200, illegalArgument: Int32 = -25201
+  public static let invalidUIElement: Int32 = -25202, cannotComplete: Int32 = -25204
+  public static let attributeUnsupported: Int32 = -25205, actionUnsupported: Int32 = -25206
+  public static let notImplemented: Int32 = -25208, apiDisabled: Int32 = -25211, noValue: Int32 = -25212
+
+  /// What an accessibility call's error proves. A perform's attributeUnsupported or noValue proves nothing (responders
+  /// return both after acting), so it is uncertain; for an attribute write it means the attribute is not there.
+  public static func grade(_ code: Int32, write: Bool) -> AXOutcome {
+    switch code {
+    case success: return .ok
+    // apiDisabled means this process lost the Accessibility grant: an event fallback needs the same grant, so it is
+    // a denial, never a reason to fall back. Follows vercel-labs/agent-desktop (Apache-2.0), ax_mutation.rs.
+    case apiDisabled: return .denied
+    case actionUnsupported, notImplemented, illegalArgument: return .unsupported("AXError \(code)")
+    case invalidUIElement: return write ? .unsupported("the element is gone") : .failed("the element is gone")
+    case attributeUnsupported, noValue: return write ? .unsupported("AXError \(code)") : .failed("AXError \(code)")
+    default: return .failed("AXError \(code)")   // failure, cannotComplete, anything else: it may have happened
+    }
+  }
+}
+
+public extension AXOutcome {
+  /// Accessibility is turned off for this process (apiDisabled). Carried as an uncertain failure so every caller
+  /// that does not ask `isDenied` still never sends anything again; the runner turns it into `no_grant`.
+  static let deniedReason = "AXError -25211: accessibility is not granted"
+  static let denied = AXOutcome.failed(deniedReason)
+  var isDenied: Bool { self == .denied }
+}
+
+/// A typed attribute value for a write.
+public enum AXAttrValue: Equatable {
+  case bool(Bool), int(Int), double(Double), string(String)
+}
+
+/// The kind of value an element holds now, which a written string is coerced to.
+public enum ValueKind: Equatable { case bool, number, string, none }
+
+public enum ValueCoercion {
+  static let toggleRoles: Set<String> = ["AXCheckBox", "AXRadioButton", "AXSwitch", "AXDisclosureTriangle"]
+  static let numberRoles: Set<String> = ["AXSlider", "AXIncrementor", "AXValueIndicator", "AXLevelIndicator", "AXProgressIndicator", "AXStepper"]
+
+  /// A toggle's state from text: true/false, on/off, yes/no, 1/0. nil when it says neither.
+  public static func flag(_ s: String) -> Bool? {
+    switch s.trimmingCharacters(in: .whitespaces).lowercased() {
+    case "true", "1", "on", "yes", "checked": true
+    case "false", "0", "off", "no", "unchecked": false
+    default: nil
+    }
+  }
+
+  /// The value to write for `text` on an element with this role and current value kind: 1 or 0 for toggles, a number
+  /// for sliders and steppers, the text otherwise. nil when the text cannot be that type ("abc" for a slider).
+  public static func coerce(_ text: String, role: String, subrole: String = "", current: ValueKind) -> AXAttrValue? {
+    if toggleRoles.contains(role) || subrole == "AXSwitch" || subrole == "AXToggle" {
+      guard let f = flag(text) else { return nil }
+      return current == .bool ? .bool(f) : .int(f ? 1 : 0)
+    }
+    if numberRoles.contains(role) || (current == .number && !AXTree.textRoles.contains(role)) {
+      guard let d = Double(text.trimmingCharacters(in: .whitespaces)), d.isFinite else { return nil }
+      return .double(d)
+    }
+    if current == .bool, let f = flag(text) { return .bool(f) }
+    return .string(text)
+  }
+}
+
+/// The parts of an element's state an accessibility action can change. Secure fields never carry a value.
+public struct AXState: Equatable {
+  public var value: String?
+  public var selected: Bool?
+  public var expanded: Bool?
+  public var focused: Bool?
+  public var secure = false
+  public init(value: String? = nil, selected: Bool? = nil, expanded: Bool? = nil, focused: Bool? = nil, secure: Bool = false) {
+    self.value = secure ? nil : value; self.selected = selected; self.expanded = expanded; self.focused = focused; self.secure = secure
+  }
+  /// Checked: a checkbox, radio button or switch's value is 1 (2 is mixed).
+  public var checked: Bool? { value.flatMap { ValueCoercion.flag($0) } }
+}
+
+extension Effect {
+  /// The effect an accessibility action had, from the target's state before and after. A change is evidence either
+  /// way. No change proves no effect only when the action was aimed at that state (`targeted`: a set value, a check,
+  /// a toggle's press); a plain button's press acts elsewhere, so it stays unknown. A secure field, an element with
+  /// nothing to compare, or one gone after the action is unknown.
+  public static func ax(before: AXState?, after: AXState?, targeted: Bool, focus: Bool = false) -> Effect {
+    guard let b = before, let a = after, !b.secure, !a.secure else { return .unknown }
+    let fb = focus ? b.focused : nil, fa = focus ? a.focused : nil
+    let measured = b.value != nil || b.selected != nil || b.expanded != nil || fb != nil
+    guard measured || a.value != nil || a.selected != nil || a.expanded != nil || fa != nil else { return .unknown }
+    if b.value != a.value || b.selected != a.selected || b.expanded != a.expanded || fb != fa { return .changed }
+    return targeted && measured ? .noEffect : .unknown
+  }
+}
+
+/// Built-in verbs for `act: action` (screen_click's action) that work across apps, before the element's own actions.
+public enum Semantic: String, CaseIterable {
+  case select, expand, collapse, check, uncheck, clear
+  case scrollTo = "scroll_to"
+  public static func parse(_ name: String) -> Semantic? {
+    Semantic(rawValue: name.lowercased().replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: " ", with: "_"))
+  }
+}

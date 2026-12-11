@@ -1,0 +1,263 @@
+// What Marcus sees: each driving agent's cursor in its colour with a pill naming the action, an outline around each
+// held window, a border round every display while the foreground lease is held, and a banner while stopped.
+// Every overlay window sets sharingType = .none and the helper excludes its own app from captures, so agents never see them.
+import AppKit
+import ScreenCore
+
+func colour(_ hex: String) -> NSColor {
+  var s = hex.trimmingCharacters(in: .whitespaces)
+  if s.hasPrefix("#") { s.removeFirst() }
+  guard s.count == 6, let v = UInt32(s, radix: 16) else { return .systemPink }
+  return NSColor(srgbRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255, alpha: 1)
+}
+
+private func panel(_ rect: NSRect, clickThrough: Bool, level: NSWindow.Level) -> NSPanel {
+  let p = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+  p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false
+  p.ignoresMouseEvents = clickThrough
+  p.level = level
+  p.sharingType = .none
+  p.isReleasedWhenClosed = false
+  p.hidesOnDeactivate = false
+  p.becomesKeyOnlyIfNeeded = true
+  p.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+  return p
+}
+
+final class ArrowView: NSView {
+  var fill: NSColor = .systemPink { didSet { needsDisplay = true } }
+  override var isFlipped: Bool { true }
+  override func draw(_ r: NSRect) {
+    let p = NSBezierPath()
+    p.move(to: NSPoint(x: 3, y: 2)); p.line(to: NSPoint(x: 3, y: 21)); p.line(to: NSPoint(x: 8, y: 16.5))
+    p.line(to: NSPoint(x: 11.5, y: 24)); p.line(to: NSPoint(x: 14.5, y: 22.5)); p.line(to: NSPoint(x: 11, y: 15.5))
+    p.line(to: NSPoint(x: 17.5, y: 15.5)); p.close()
+    p.lineJoinStyle = .round
+    NSColor.white.setStroke(); p.lineWidth = 2.5; p.stroke()
+    fill.setFill(); p.fill()
+  }
+}
+
+final class BorderView: NSView {
+  var stroke: NSColor = .systemPink { didSet { needsDisplay = true } }
+  var width: CGFloat = 3
+  var radius: CGFloat = 10
+  override func draw(_ r: NSRect) {
+    let p = NSBezierPath(roundedRect: bounds.insetBy(dx: width / 2, dy: width / 2), xRadius: radius, yRadius: radius)
+    stroke.withAlphaComponent(0.9).setStroke(); p.lineWidth = width; p.stroke()
+  }
+}
+
+final class PillView: NSView {
+  let text = NSTextField(labelWithString: "")
+  let close: NSButton
+  var onClose: () -> Void = {}
+  var tint: NSColor = .systemPink { didSet { layer?.backgroundColor = tint.withAlphaComponent(0.92).cgColor } }
+  override init(frame: NSRect) {
+    close = NSButton(title: "✕", target: nil, action: nil)
+    super.init(frame: frame)
+    wantsLayer = true; layer?.cornerRadius = 11
+    text.textColor = .white; text.font = .systemFont(ofSize: 12, weight: .medium); text.lineBreakMode = .byTruncatingTail
+    close.isBordered = false; close.contentTintColor = .white; close.font = .systemFont(ofSize: 11, weight: .bold)
+    close.attributedTitle = NSAttributedString(string: "✕", attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 11, weight: .bold)])
+    close.target = self; close.action = #selector(closeTapped); close.toolTip = "Stop this agent"
+    addSubview(text); addSubview(close)
+  }
+  required init?(coder: NSCoder) { nil }
+  @objc func closeTapped() { onClose() }
+  func set(_ s: String) -> NSSize {
+    text.stringValue = s
+    let w = min(360, ceil(text.intrinsicContentSize.width) + 40)
+    text.frame = NSRect(x: 10, y: 3, width: w - 36, height: 16)
+    close.frame = NSRect(x: w - 24, y: 2, width: 20, height: 18)
+    return NSSize(width: w, height: 22)
+  }
+}
+
+final class Overlay {
+  struct AgentViews { var cursor: NSPanel; var arrow: ArrowView; var pill: NSPanel; var pillView: PillView; var at: CGPoint; var token = 0 }
+  private var agents: [String: AgentViews] = [:]
+  private var outlines: [String: (panel: NSPanel, view: BorderView, window: UInt32)] = [:]
+  private var fgBorders: [NSPanel] = []
+  private var banner: NSPanel?
+  var onStopAgent: (String) -> Void = { _ in }
+  var onRearm: () -> Void = {}
+
+  private func displays() -> DisplayMap { Displays.current() }
+
+  private func views(for a: Agent) -> AgentViews {
+    if let v = agents[a.id] {
+      if !a.colour.isEmpty { v.arrow.fill = colour(a.colour); v.pillView.tint = colour(a.colour); agents[a.id] = v }
+      return v
+    }
+    let c = panel(NSRect(x: 0, y: 0, width: 26, height: 28), clickThrough: true, level: .screenSaver)
+    let arrow = ArrowView(frame: NSRect(x: 0, y: 0, width: 26, height: 28))
+    arrow.fill = colour(a.colour); c.contentView = arrow
+    let p = panel(NSRect(x: 0, y: 0, width: 200, height: 22), clickThrough: false, level: .screenSaver)
+    let pv = PillView(frame: NSRect(x: 0, y: 0, width: 200, height: 22)); pv.tint = colour(a.colour)
+    let id = a.id
+    pv.onClose = { [weak self] in self?.onStopAgent(id) }
+    p.contentView = pv
+    let v = AgentViews(cursor: c, arrow: arrow, pill: p, pillView: pv, at: .zero)
+    agents[a.id] = v
+    return v
+  }
+
+  private func place(_ v: AgentViews, at g: CGPoint) {
+    let map = displays()
+    let tip = map.cocoa(g)
+    v.cursor.setFrameOrigin(NSPoint(x: tip.x - 3, y: tip.y - 28 + 2))
+    v.pill.setFrameOrigin(Self.pillOrigin(tip: tip, size: v.pill.frame.size))
+  }
+
+  /// The pill below and right of the cursor, kept inside its screen's visible frame (clear of the menu bar and Dock),
+  /// flipping to the cursor's left or above it at an edge. Follows vercel-labs/agent-desktop (Apache-2.0),
+  /// cursor_overlay_display_bridge.m.
+  static func pillOrigin(tip: NSPoint, size: NSSize) -> NSPoint {
+    var o = NSPoint(x: tip.x + 16, y: tip.y - 28 - 14)
+    let screen = NSScreen.screens.first { NSMouseInRect(tip, $0.frame, false) }
+      ?? NSScreen.screens.min { hypot($0.frame.midX - tip.x, $0.frame.midY - tip.y) < hypot($1.frame.midX - tip.x, $1.frame.midY - tip.y) }
+    guard let vf = screen?.visibleFrame, vf.width >= size.width, vf.height >= size.height else { return o }
+    if o.x + size.width > vf.maxX { o.x = tip.x - 8 - size.width }
+    if o.y < vf.minY { o.y = tip.y + 8 }
+    o.x = min(max(o.x, vf.minX), vf.maxX - size.width)
+    o.y = min(max(o.y, vf.minY), vf.maxY - size.height)
+    return o
+  }
+
+  /// Reduce Motion: the cursor jumps instead of gliding.
+  static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+  /// Moves the agent's cursor to a global point along a curve and shows the pill. Returns the glide's duration
+  /// so the caller waits for it before acting.
+  func glide(agent: Agent, window: WindowInfo, to target: CGPoint, label: String) -> Double {
+    DispatchQueue.main.sync {
+      var v = views(for: agent)
+      let size = v.pillView.set("\(agent.name): \(label)")
+      v.pill.setContentSize(size); v.pillView.frame.size = size
+      let visible = v.cursor.isVisible
+      let from = visible ? v.at : CGPoint(x: window.frame.midX, y: window.frame.minY + 12)
+      v.token += 1
+      let token = v.token
+      v.at = target
+      agents[agent.id] = v
+      if Self.reduceMotion {
+        place(v, at: target)
+        v.cursor.orderFrontRegardless(); v.pill.orderFrontRegardless()
+        return 0
+      }
+      place(v, at: from)
+      v.cursor.orderFrontRegardless(); v.pill.orderFrontRegardless()
+      let duration = visible ? Glide.duration(from: from, to: target) : 0.18
+      let start = Date()
+      Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] t in
+        guard let self, let cur = self.agents[agent.id], cur.token == token else { t.invalidate(); return }
+        let k = min(1, Date().timeIntervalSince(start) / duration)
+        self.place(cur, at: Glide.point(from: from, to: target, t: Glide.easeInOut(CGFloat(k))))
+        if k >= 1 { t.invalidate() }
+      }
+      return duration
+    }
+  }
+
+  func cursor(agent: Agent, window: WindowInfo?, label: String?, visible: Bool) {
+    DispatchQueue.main.async { [self] in
+      if !visible { hide(agent: agent.id); return }
+      var v = views(for: agent)
+      if let label { let s = v.pillView.set("\(agent.name): \(label)"); v.pill.setContentSize(s); v.pillView.frame.size = s }
+      if let window, !v.cursor.isVisible { v.at = CGPoint(x: window.frame.midX, y: window.frame.midY) }
+      agents[agent.id] = v
+      place(v, at: v.at)
+      v.cursor.orderFrontRegardless(); v.pill.orderFrontRegardless()
+    }
+  }
+
+  func hide(agent id: String) {
+    DispatchQueue.main.async { [self] in
+      guard let v = agents[id] else { return }
+      v.cursor.orderOut(nil); v.pill.orderOut(nil)
+    }
+  }
+
+  var visibleAgents: [String] { onMain { agents.filter { $0.value.cursor.isVisible }.map(\.key) } }
+
+  // MARK: window outlines
+
+  func outline(lease: String, agent: Agent, window: WindowInfo) {
+    DispatchQueue.main.async { [self] in
+      let rect = displays().cocoa(window.frame.insetBy(dx: -4, dy: -4))
+      var o = outlines[lease]
+      if o == nil {
+        let p = panel(rect, clickThrough: true, level: .normal)
+        p.collectionBehavior = [.ignoresCycle, .transient]
+        let v = BorderView(frame: NSRect(origin: .zero, size: rect.size)); v.autoresizingMask = [.width, .height]
+        p.contentView = v
+        o = (p, v, window.id)
+      }
+      guard let o else { return }
+      o.view.stroke = colour(agent.colour)
+      o.panel.setFrame(rect, display: true)
+      if window.onscreen { o.panel.order(.above, relativeTo: Int(window.id)) } else { o.panel.orderOut(nil) }
+      outlines[lease] = o
+    }
+  }
+
+  /// Keep each outline directly above its window. Its window can change places without moving (Marcus clicks it, or
+  /// macOS orders it front on a click), and an outline ordered once at lease time would end up hidden behind it.
+  func restack() {
+    DispatchQueue.main.async { [self] in
+      guard !outlines.isEmpty,
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
+      let order = list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.intValue }
+      for o in outlines.values {
+        // A window hidden, minimised or on another Space takes its outline with it, and gets it back on return.
+        guard let ti = order.firstIndex(of: Int(o.window)) else { if o.panel.isVisible { o.panel.orderOut(nil) }; continue }
+        if !o.panel.isVisible || order.firstIndex(of: o.panel.windowNumber) != ti - 1 { o.panel.order(.above, relativeTo: Int(o.window)) }
+      }
+    }
+  }
+
+  func removeOutline(lease: String) {
+    DispatchQueue.main.async { [self] in outlines.removeValue(forKey: lease)?.panel.orderOut(nil) }
+  }
+
+  // MARK: foreground lease border and the stopped banner
+
+  func foregroundBorder(_ agent: Agent?) {
+    DispatchQueue.main.async { [self] in
+      fgBorders.forEach { $0.orderOut(nil) }; fgBorders = []
+      guard let agent else { return }
+      let map = displays()
+      for d in map.displays {
+        let p = panel(map.cocoa(d.frame), clickThrough: true, level: .screenSaver)
+        let v = BorderView(frame: NSRect(origin: .zero, size: d.frame.size)); v.width = 6; v.radius = 0; v.stroke = colour(agent.colour)
+        p.contentView = v; p.orderFrontRegardless()
+        fgBorders.append(p)
+      }
+    }
+  }
+
+  func stopped(_ on: Bool) {
+    DispatchQueue.main.async { [self] in
+      if !on { banner?.orderOut(nil); return }
+      agents.values.forEach { $0.cursor.orderOut(nil); $0.pill.orderOut(nil) }
+      outlines.values.forEach { $0.panel.orderOut(nil) }; outlines = [:]
+      fgBorders.forEach { $0.orderOut(nil) }; fgBorders = []
+      let map = displays()
+      guard let main = map.main else { return }
+      let w: CGFloat = 330, h: CGFloat = 30
+      let rect = map.cocoa(CGRect(x: main.frame.midX - w / 2, y: main.frame.minY + 40, width: w, height: h))
+      let p = banner ?? panel(rect, clickThrough: false, level: .screenSaver)
+      let v = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h)); v.wantsLayer = true
+      v.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.8).cgColor; v.layer?.cornerRadius = 15
+      let t = NSTextField(labelWithString: "Screen control stopped"); t.textColor = .white; t.font = .systemFont(ofSize: 12, weight: .medium)
+      t.frame = NSRect(x: 14, y: 7, width: 200, height: 16)
+      let b = NSButton(title: "Re-arm", target: self, action: #selector(rearmTapped)); b.bezelStyle = .inline
+      b.frame = NSRect(x: w - 80, y: 4, width: 70, height: 22)
+      v.addSubview(t); v.addSubview(b)
+      p.contentView = v; p.setFrame(rect, display: true); p.orderFrontRegardless()
+      banner = p
+    }
+  }
+  @objc private func rearmTapped() { onRearm() }
+}

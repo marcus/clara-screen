@@ -1,0 +1,345 @@
+// The Runner's macOS adapter: window-targeted events, foreground events, AX writes, focus, effect probes and cursors.
+// Background pointer events follow Peekaboo's WindowRoutedPointerDriver (MIT, Peter Steinberger): window location,
+// target pid, window number in fields 51, 91 and 92, a click group in field 58, and SkyLight's per-process posting
+// for Chromium, Electron and Catalyst apps.
+import AppKit
+import ApplicationServices
+import ScreenCore
+
+private let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_GLOBAL)
+typealias SLPostToPidFn = @convention(c) (pid_t, CGEvent) -> Void
+typealias SetWindowLocationFn = @convention(c) (CGEvent, CGFloat, CGFloat) -> Void
+let slPostToPid: SLPostToPidFn? = dlsym(skyLight, "SLEventPostToPid").map { unsafeBitCast($0, to: SLPostToPidFn.self) }
+let setWindowLocation: SetWindowLocationFn? = (dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")
+  ?? dlsym(skyLight, "SLEventSetWindowLocation")).map { unsafeBitCast($0, to: SetWindowLocationFn.self) }
+
+final class MacPlatform: Platform {
+  typealias Element = El
+  let overlay: Overlay
+  init(overlay: Overlay) { self.overlay = overlay }
+
+  func window(_ id: UInt32) -> WindowInfo? { Windows.info(id) }
+  func topWindow(at p: CGPoint) -> WindowInfo? { Windows.top(at: p) }
+  func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }
+  func blockers(_ w: WindowInfo) -> [Blocker] { Windows.blockers(w) }
+  func keyboardFocusPid() -> Int32? { Focus.keyboardPid() }
+  func isLocked() -> Bool { Session.shared.locked }
+  func isHidden(bundle: String) -> Bool { hiddenApps.contains(bundle) }
+
+  func info(_ e: El) -> NodeInfo? { AX.info(e.e) }
+  func liveInfo(_ e: El) -> ElementRead {
+    switch AX.infoResult(e.e) {
+    case .success(let info): .ok(info)
+    case .failure(.gone): .gone
+    case .failure(.denied): .denied
+    case .failure(.unresponsive): .unresponsive
+    }
+  }
+  func perform(_ e: El, action: String, timeout: TimeInterval) -> AXOutcome { AX.perform(e.e, action, timeout: timeout) }
+  /// AXValue typed for the control: its current value's type and its role decide between a number, a boolean and
+  /// text, so "true" checks a checkbox and "0.5" moves a slider. Follows vercel-labs/agent-desktop (Apache-2.0),
+  /// chain_value_write.rs.
+  func setValue(_ e: El, _ s: String) -> AXOutcome {
+    if Self.isFileName(e) { return Self.fileNameRefusal }
+    let role = AX.attr(e.e, kAXRoleAttribute) as? String ?? "", subrole = AX.attr(e.e, kAXSubroleAttribute) as? String ?? ""
+    // A secure field's current value is never read; it takes text.
+    let current: ValueKind
+    if NodeInfo.isSecure(role: role, subrole: subrole) { current = .string }
+    else {
+      switch AX.attr(e.e, kAXValueAttribute) {
+      case let n as NSNumber: current = CFGetTypeID(n) == CFBooleanGetTypeID() ? .bool : .number
+      case is String: current = .string
+      default: current = .none
+      }
+    }
+    guard let v = ValueCoercion.coerce(s, role: role, subrole: subrole, current: current) else {
+      return .unsupported("\"\(AXTree.clean(s, 20))\" is not a value for \(AXTree.shortRole(role))")
+    }
+    return setAttribute(e, kAXValueAttribute, v)
+  }
+  func insertText(_ e: El, _ s: String) -> AXOutcome {
+    if Self.isFileName(e) { return Self.fileNameRefusal }
+    return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
+  }
+  /// Only an attribute the element says is settable is written: Chromium crashes on some writes it never offered.
+  /// Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state.rs and chain_disclosure_steps.rs.
+  func setAttribute(_ e: El, _ name: String, _ v: AXAttrValue) -> AXOutcome {
+    guard AX.settable(e.e, name) else { return .unsupported("\(name) is not settable") }
+    let value: CFTypeRef = switch v {
+    case .bool(let b): b ? kCFBooleanTrue : kCFBooleanFalse
+    case .int(let i): NSNumber(value: i)
+    case .double(let d): NSNumber(value: d)
+    case .string(let s): s as CFString
+    }
+    return AXCode.grade(AXUIElementSetAttributeValue(e.e, name as CFString, value).rawValue, write: true)
+  }
+  /// A Finder name cell takes AXValue and AXSelectedText writes into its display only; the file is renamed only by
+  /// typing, so the runner falls through to key events. Follows vercel-labs/agent-desktop (Apache-2.0),
+  /// chain_value_write.rs (refuse_file_name_field).
+  static func isFileName(_ e: El) -> Bool { AX.attr(e.e, "AXFilename") != nil }
+  static let fileNameRefusal = AXOutcome.unsupported("file-name field requires keyboard events")
+
+  /// Selects all of the field's text through AXSelectedTextRange, checks the selection took, then replaces it through
+  /// AXSelectedText; no key window is needed. Follows vercel-labs/agent-desktop (Apache-2.0), cell_editor.rs.
+  func replaceTextViaSelection(_ e: El, _ s: String) -> AXOutcome {
+    if Self.isFileName(e) { return Self.fileNameRefusal }
+    if AX.isSecure(e.e) { return .unsupported("a password field is never read") }
+    guard AX.settable(e.e, kAXSelectedTextRangeAttribute), AX.settable(e.e, kAXSelectedTextAttribute) else {
+      return .unsupported("the selection is not settable")
+    }
+    let count = (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
+    var range = CFRange(location: 0, length: count)
+    guard let rv = AXValueCreate(.cfRange, &range) else { return .unsupported("no range value") }
+    let r = AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv).rawValue, write: true)
+    guard r == .ok else { return r }
+    var back = CFRange(location: -1, length: -1)
+    guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
+          AXValueGetValue(got as! AXValue, .cfRange, &back), back.location == 0, back.length == count else {
+      return .unsupported("the selection did not cover the text")
+    }
+    return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
+  }
+
+  /// The element's window through any sheet, or nil inside a menu or popover, whose own windows are not the target's.
+  func elementWindowID(_ e: El) -> UInt32? {
+    var cur: AXUIElement? = e.e
+    var surface: AXUIElement?
+    for _ in 0..<32 {
+      guard let el = cur else { break }
+      let role = AX.attr(el, kAXRoleAttribute) as? String ?? ""
+      let subrole = AX.attr(el, kAXSubroleAttribute) as? String ?? ""
+      if role == kAXMenuRole || role == kAXMenuItemRole || role == kAXMenuBarRole || role == "AXPopover" { return nil }
+      if role == kAXSheetRole || subrole == "AXSheet" || role == kAXWindowRole {
+        surface = el
+        break
+      }
+      if role == kAXApplicationRole { break }
+      guard let p = AX.attr(el, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+      cur = (p as! AXUIElement)
+    }
+    if let surface { return AX.owningWindowID(surface) }
+    if let win = AX.element(AX.attr(e.e, kAXWindowAttribute)) { return AX.owningWindowID(win) }
+    return AX.owningWindowID(e.e)
+  }
+
+  func setFocused(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success }
+  func setSelected(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success }
+  func value(_ e: El) -> String? { AX.isSecure(e.e) ? nil : AX.string(AX.attr(e.e, kAXValueAttribute)) }
+  func state(_ e: El) -> AXState? { AX.state(e.e) }
+  func parent(_ e: El) -> El? {
+    guard let p = AX.attr(e.e, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { return nil }
+    return El(e: p as! AXUIElement)
+  }
+  func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
+  /// Selects `child` through the nearest of up to 6 ancestors that takes it: a table or outline's AXSelectedRows (with
+  /// the child's row), AXSelectedCells (for a cell), or AXSelectedChildren (with the ancestor's own child on the way
+  /// down). Only settable attributes are written, and a write counts once the selection reads back with the element.
+  /// An uncertain write stops the walk, so nothing is selected twice. Follows vercel-labs/agent-desktop (Apache-2.0),
+  /// select/container_select.rs and select/selection_write.rs.
+  func selectChild(_ child: El, in parent: El) -> AXOutcome {
+    func role(_ e: AXUIElement) -> String { AX.attr(e, kAXRoleAttribute) as? String ?? "" }
+    func up(_ e: AXUIElement) -> AXUIElement? {
+      guard let p = AX.attr(e, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { return nil }
+      return (p as! AXUIElement)
+    }
+    let childRole = role(child.e)
+    let row: AXUIElement? = childRole == kAXRowRole ? child.e : (role(parent.e) == kAXRowRole ? parent.e : nil)
+    var item = child.e
+    var ancestor: AXUIElement? = parent.e
+    var refusal = "no container takes its selection"
+    for _ in 0..<6 {
+      guard let a = ancestor else { break }
+      let ar = role(a)
+      if ar == kAXWindowRole || ar == kAXApplicationRole { break }
+      var tries: [(String, AXUIElement)] = []
+      if let row, ar == kAXTableRole || ar == kAXOutlineRole { tries.append((kAXSelectedRowsAttribute, row)) }
+      if childRole == kAXCellRole { tries.append((kAXSelectedCellsAttribute, child.e)) }
+      tries.append((kAXSelectedChildrenAttribute, item))
+      for (attr, el) in tries where AX.settable(a, attr) {
+        let r = AXCode.grade(AXUIElementSetAttributeValue(a, attr as CFString, [el] as CFArray).rawValue, write: true)
+        switch r {
+        case .failed, .stillRunning: return r
+        case .unsupported(let why): refusal = why; continue
+        case .ok:
+          if (AX.attr(a, attr) as? [AXUIElement])?.contains(where: { CFEqual($0, el) }) == true { return .ok }
+          refusal = "\(attr) did not take it"
+        }
+      }
+      item = a
+      ancestor = up(a)
+    }
+    return .unsupported(refusal)
+  }
+  func openMenu(window: WindowInfo) -> El? { AX.openMenu(window: window).map(El.init) }
+
+  /// The hit element, its descendants (breadth first, up to 256, depth 8) and up to 8 ancestors, each containing the point.
+  func pickCandidates(pid: Int32, at p: CGPoint) -> [(element: El, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] {
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AX.app(pid), Float(p.x), Float(p.y), &hit) == .success, let hit else { return [] }
+    var out: [(El, NodeInfo, Bool, Bool, UInt32?)] = []
+    var winCache: [El: UInt32?] = [:]
+    func ownerWindow(_ e: AXUIElement) -> UInt32? {
+      if let w = AX.element(AX.attr(e, kAXWindowAttribute)) {
+        let key = El(e: w)
+        if let cached = winCache[key] { return cached }
+        let id = AX.owningWindowID(w)
+        winCache[key] = id
+        return id
+      }
+      return AX.owningWindowID(e)
+    }
+    @discardableResult
+    func add(_ e: AXUIElement, always: Bool = false) -> Bool {
+      guard let i = AX.info(e) else { return false }
+      if !always, let f = i.frame, !f.contains(p) { return !i.secure }
+      if !always, i.frame == nil { return !i.secure }
+      out.append((El(e: e), i, AX.settable(e, kAXSelectedAttribute), AX.settable(e, kAXFocusedAttribute), ownerWindow(e)))
+      return !i.secure
+    }
+    let descendHit = add(hit, always: true)
+    var queue = descendHit ? AX.children(hit).map { ($0, 1) } : [], seen = 0
+    while !queue.isEmpty, seen < 256 {
+      let (e, d) = queue.removeFirst(); seen += 1
+      let descend = add(e)
+      if descend, d < 8 { queue += AX.children(e).map { ($0, d + 1) } }
+    }
+    var parent = AX.attr(hit, kAXParentAttribute)
+    for _ in 0..<8 {
+      guard let p = parent, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+      add(p as! AXUIElement)
+      parent = AX.attr(p as! AXUIElement, kAXParentAttribute)
+    }
+    return out.map { (element: $0.0, info: $0.1, selectable: $0.2, focusable: $0.3, window: $0.4) }
+  }
+
+  // MARK: events
+
+  private var clickGroup: Int64 = 0
+  private let groupLock = NSLock()
+
+  func post(_ ev: InputEvent, pid: Int32, window w: WindowInfo, foreground: Bool) {
+    if foreground { return postForeground(ev) }
+    let src = CGEventSource(stateID: .hidSystemState)
+    let skylight = slPostToPid != nil && AX.kind(pid: pid) != .appKit
+    func send(_ e: CGEvent) {
+      e.setIntegerValueField(.eventSourceUserData, value: TapClassifier.tag)
+      e.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+      if skylight, let slPostToPid { slPostToPid(pid, e) } else { e.postToPid(pid) }
+    }
+    func route(_ e: CGEvent, _ local: CGPoint) {
+      setWindowLocation?(e, local.x, local.y)
+      for f: UInt32 in [51, 91, 92] { e.setIntegerValueField(CGEventField(rawValue: f)!, value: Int64(w.id)) }
+      e.setIntegerValueField(CGEventField(rawValue: 58)!, value: groupLock.withLock { clickGroup })
+    }
+    switch ev {
+    case let .mouse(kind, button, global, local, clickState, flags):
+      groupLock.withLock { if kind == .move || (kind == .down && clickState == 1) { clickGroup = Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) } }
+      guard let e = CGEvent(mouseEventSource: src, mouseType: mouseType(kind, button), mouseCursorPosition: global, mouseButton: button == .right ? .right : .left) else { return }
+      route(e, local)
+      e.flags = flags
+      e.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+      e.setIntegerValueField(.mouseEventButtonNumber, value: button == .right ? 1 : 0)
+      e.setIntegerValueField(.mouseEventSubtype, value: 3)
+      send(e)
+    case let .scroll(dx, dy, unit, global, local):
+      guard let e = CGEvent(scrollWheelEvent2Source: src, units: unit == .line ? .line : .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+      e.location = global
+      groupLock.withLock { clickGroup = Int64(bitPattern: DispatchTime.now().uptimeNanoseconds) }
+      route(e, local)
+      send(e)
+    case let .key(k):
+      guard let e = keyEvent(src, k) else { return }
+      send(e)
+    }
+  }
+
+  private func postForeground(_ ev: InputEvent) {
+    let src = CGEventSource(stateID: .privateState)
+    src?.userData = TapClassifier.tag
+    let e: CGEvent?
+    switch ev {
+    case let .mouse(kind, button, global, _, clickState, flags):
+      e = CGEvent(mouseEventSource: src, mouseType: mouseType(kind, button), mouseCursorPosition: global, mouseButton: button == .right ? .right : .left)
+      e?.flags = flags
+      e?.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+    case let .scroll(dx, dy, unit, global, _):
+      e = CGEvent(scrollWheelEvent2Source: src, units: unit == .line ? .line : .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+      e?.location = global
+    case let .key(k):
+      e = keyEvent(src, k)
+    }
+    guard let e else { return }
+    e.setIntegerValueField(.eventSourceUserData, value: TapClassifier.tag)
+    e.post(tap: .cghidEventTap)
+  }
+
+  private func mouseType(_ k: MouseKind, _ b: Button) -> CGEventType {
+    switch (k, b) {
+    case (.move, _): .mouseMoved
+    case (.down, .left): .leftMouseDown
+    case (.up, .left): .leftMouseUp
+    case (.drag, .left): .leftMouseDragged
+    case (.down, .right): .rightMouseDown
+    case (.up, .right): .rightMouseUp
+    case (.drag, .right): .rightMouseDragged
+    }
+  }
+
+  private func keyEvent(_ src: CGEventSource?, _ k: KeyEventSpec) -> CGEvent? {
+    guard let e = CGEvent(keyboardEventSource: src, virtualKey: k.keyCode, keyDown: k.down) else { return nil }
+    e.flags = k.flags
+    if let u = k.unicode {
+      let utf16 = Array(u.utf16)
+      utf16.withUnsafeBufferPointer { e.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
+    }
+    return e
+  }
+
+  // MARK: focus and pointer
+
+  func focusedPid() -> Int32? { Focus.focusedPid() }
+  func focusedWindow(pid: Int32) -> UInt32? {
+    guard let fw = AX.attr(AX.app(pid), kAXFocusedWindowAttribute), CFGetTypeID(fw) == AXUIElementGetTypeID() else { return nil }
+    return AX.windowID(fw as! AXUIElement)
+  }
+  func ownsFocusedWindow(_ w: WindowInfo) -> Bool {
+    guard let fw = AX.attr(AX.app(w.pid), kAXFocusedWindowAttribute), CFGetTypeID(fw) == AXUIElementGetTypeID() else { return false }
+    let el = fw as! AXUIElement
+    return AX.windowID(el) == w.id || AX.owningWindowID(el) == w.id
+  }
+  func activate(pid: Int32) -> Bool { Focus.activate(pid) }
+  func raise(window w: WindowInfo) -> Bool {
+    guard let el = AX.window(pid: w.pid, id: w.id) else { return false }
+    AXUIElementSetAttributeValue(el, kAXMainAttribute as CFString, kCFBooleanTrue)
+    return AXUIElementPerformAction(el, kAXRaiseAction as CFString) == .success
+  }
+  func pointer() -> CGPoint { Focus.pointer() }
+  func warp(_ p: CGPoint) { CGWarpMouseCursorPosition(p); CGAssociateMouseAndMouseCursorPosition(1) }
+
+  func effectProbe(window w: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? {
+    Capture.probe(window: w, around: local)
+  }
+
+  func glide(agent: Agent, window w: WindowInfo, to global: CGPoint, label: String) {
+    let d = overlay.glide(agent: agent, window: w, to: global, label: label)
+    if d > 0 { Thread.sleep(forTimeInterval: d) }
+  }
+
+  func pause(_ s: Double) { if s > 0 { Thread.sleep(forTimeInterval: s) } }
+
+  func isFocusedSecure(pid: Int32) -> Bool { AX.focusedElement(pid: pid).map(AX.isSecure) ?? false }
+  /// Walks up to 12 parents looking for a browser's AXWebArea.
+  func isInsideWebArea(_ e: El) -> Bool {
+    var cur: AXUIElement? = e.e
+    for _ in 0..<12 {
+      guard let el = cur else { return false }
+      if AX.attr(el, kAXRoleAttribute) as? String == "AXWebArea" { return true }
+      guard let p = AX.attr(el, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { return false }
+      cur = (p as! AXUIElement)
+    }
+    return false
+  }
+
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? { AX.triggerMenuShortcut(pid: pid, combo: combo) }
+  func pasteText(_ text: String, pid: Int32) -> String? { AX.pasteText(text, pid: pid) }
+}

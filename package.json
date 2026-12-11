@@ -1,0 +1,27 @@
+{
+  "name": "clara-screen",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone desktop-use engine for macOS: decoupled capabilities, user-tunable permission profiles, pluggable AX/CDP/event/VLA backends, and a real Mac eval suite.",
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "bin": {
+    "clara-screen": "packages/cli/src/cli.ts",
+    "clara-screen-mcp": "packages/cli/src/mcp.ts"
+  },
+  "scripts": {
+    "test": "node --test 'packages/*/test/**/*.test.ts' 'evals/runner/**/*.test.ts'",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "swift:test": "cd native && swift test",
+    "check": "npm run typecheck && npm test && npm run swift:test"
+  },
+  "dependencies": {
+    "@msgpack/msgpack": "^3.1.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^6.0.3"
+  }
+}

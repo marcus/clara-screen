@@ -1,0 +1,220 @@
+// ScreenCaptureKit captures: a window (works when covered), a display, the whole desktop or a region. The helper's own
+// overlay and hidden apps are excluded inside the filter, so their pixels never reach an agent. Images go to files.
+import AppKit
+import CoreText
+import ScreenCaptureKit
+import ScreenCore
+import UniformTypeIdentifiers
+
+/// Run async work from a handler thread and wait for it.
+final class ResultBox<T>: @unchecked Sendable { var r: Result<T, Error>? }
+func blocking<T>(_ f: @escaping @Sendable () async throws -> T) throws -> T {
+  let box = ResultBox<T>(), done = DispatchSemaphore(value: 0)
+  Task.detached { do { box.r = .success(try await f()) } catch { box.r = .failure(error) }; done.signal() }
+  // A capture can hang behind a system dialog; never hold a window's action lock forever.
+  if done.wait(timeout: .now() + 10) == .timedOut { throw ScreenError(.timeout, "the capture did not finish within 10 s") }
+  return try box.r!.get()
+}
+
+enum Capture {
+  static let shotsDir = supportDir + "/shots"
+
+  static func content() throws -> SCShareableContent {
+    do { return try blocking { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) } }
+    catch { throw ScreenError(.noGrant, "Screen Recording is not usable (\(error.localizedDescription)); run clara-screen doctor") }
+  }
+
+  static func image(_ filter: SCContentFilter, width: Int, height: Int, source: CGRect? = nil) throws -> CGImage {
+    let c = SCStreamConfiguration()
+    c.width = width; c.height = height
+    c.showsCursor = false
+    c.ignoreShadowsSingleWindow = true
+    c.captureResolution = .best
+    if let source { c.sourceRect = source }
+    do { return try blocking { try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: c) } }
+    catch {
+      let ns = error as NSError
+      if ns.code == -3801 { throw ScreenError(.noGrant, "Screen Recording was refused (-3801); run clara-screen doctor") }
+      throw ScreenError(.failed, "capture failed: \(ns.localizedDescription)")
+    }
+  }
+
+  static func excluded(_ content: SCShareableContent) -> [SCRunningApplication] {
+    let hidden = hiddenApps.all
+    return content.applications.filter { $0.processID == selfPid || hidden.contains($0.bundleIdentifier) }
+  }
+
+  struct Shot {
+    var image: CGImage; var frame: CGRect; var scale: Double; var display: UInt32?; var window: UInt32?
+    /// How a window shot was fitted when its content was wider than the window: "crop" or "display_region".
+    var fit: String?
+    /// The window's global frame when the shot covers only part of it (fit "display_region"), so pixels map back.
+    var windowFrame: CGRect?
+  }
+
+  /// Captures a target from a request: {window}, {display}, {desktop: true} or {region, display}.
+  static func shot(_ target: JSON, edge: Int, displays: DisplayMap) throws -> Shot {
+    let content = try content()
+    if let wid = (target["window"] as? NSNumber)?.uint32Value {
+      guard let info = Windows.info(wid) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
+      if hiddenApps.contains(info.bundle) { throw ScreenError(.hiddenApp, "\(info.app) is hidden from agents") }
+      if info.minimized { throw ScreenError(.minimized, "window \(wid) is minimized; restore it to look at it") }
+      guard let w = content.windows.first(where: { $0.windowID == wid }) else { throw ScreenError(.noWindow, "window \(wid) is not capturable") }
+      let d = displays.display(for: info.frame)
+      let scale = d?.scale ?? 2
+      // The filter's content can be wider than the window (an attached popup or menu). The output keeps the content's
+      // own shape so nothing is squeezed, then the window is cropped out of it, or, when the content's place is
+      // unknown, the window's screen region is captured instead, so pixels always map through info.frame.
+      let filter = SCContentFilter(desktopIndependentWindow: w)
+      let cr = filter.contentRect
+      let contentSize = cr.isEmpty ? w.frame.size : cr.size
+      let out = ScreenCore.Shot.outputSize(points: contentSize, scale: scale, edge: edge)
+      let s = CGFloat(out.width) / max(1, contentSize.width)
+      switch ScreenCore.Shot.windowFit(content: cr, window: info.frame, scale: s) {
+      case .exact:
+        let out = ScreenCore.Shot.outputSize(points: w.frame.size, scale: scale, edge: edge)
+        let img = try image(filter, width: out.width, height: out.height)
+        return Shot(image: img, frame: info.frame, scale: ScreenCore.Shot.scale(points: info.frame.size, output: out), display: d?.id, window: wid)
+      case .crop(let r):
+        let img = try image(filter, width: out.width, height: out.height)
+        let box = r.intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height))
+        guard !box.isNull, let cropped = img.cropping(to: box) else { throw ScreenError(.failed, "the window is outside its captured content") }
+        log("capture \(wid): content \(cr) is wider than the window \(info.frame); cropped")
+        return Shot(image: cropped, frame: info.frame, scale: Double(s), display: d?.id, window: wid, fit: "crop")
+      case .unknown:
+        guard let d, let scd = content.displays.first(where: { $0.displayID == d.id }) else { throw ScreenError(.failed, "window \(wid) is on no display") }
+        let frame = info.frame.intersection(d.frame)
+        guard !frame.isNull, frame.width >= 1, frame.height >= 1 else { throw ScreenError(.failed, "window \(wid) is off screen") }
+        log("capture \(wid): content \(cr) does not place the window \(info.frame); captured its screen region")
+        let out = ScreenCore.Shot.outputSize(points: frame.size, scale: d.scale, edge: edge)
+        let img = try image(SCContentFilter(display: scd, excludingApplications: excluded(content), exceptingWindows: []), width: out.width, height: out.height,
+                            source: CGRect(x: frame.minX - d.frame.minX, y: frame.minY - d.frame.minY, width: frame.width, height: frame.height))
+        return Shot(image: img, frame: frame, scale: ScreenCore.Shot.scale(points: frame.size, output: out), display: d.id, window: wid, fit: "display_region", windowFrame: info.frame)
+      }
+    }
+    if target["desktop"] as? Bool == true {
+      let all = displays.desktop
+      let maxScale = displays.displays.map(\.scale).max() ?? 2
+      let out = ScreenCore.Shot.outputSize(points: all.size, scale: maxScale, edge: edge)
+      let s = CGFloat(out.width) / all.width
+      guard let ctx = CGContext(data: nil, width: out.width, height: out.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw ScreenError(.failed, "no canvas") }
+      ctx.setFillColor(gray: 0, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: out.width, height: out.height))
+      for d in displays.displays {
+        guard let scd = content.displays.first(where: { $0.displayID == d.id }) else { continue }
+        let w = max(1, Int(d.frame.width * s)), h = max(1, Int(d.frame.height * s))
+        let img = try image(SCContentFilter(display: scd, excludingApplications: excluded(content), exceptingWindows: []), width: w, height: h)
+        let x = (d.frame.minX - all.minX) * s, yTop = (d.frame.minY - all.minY) * s
+        ctx.draw(img, in: CGRect(x: x, y: CGFloat(out.height) - yTop - CGFloat(h), width: CGFloat(w), height: CGFloat(h)))
+      }
+      guard let img = ctx.makeImage() else { throw ScreenError(.failed, "no image") }
+      return Shot(image: img, frame: all, scale: Double(s), display: nil, window: nil)
+    }
+    var display: Display?
+    if let id = (target["display"] as? NSNumber)?.uint32Value {
+      guard let d = displays.display(id: id) else { throw ScreenError(.badRequest, "no display \(id)") }
+      display = d
+    }
+    let region = parseRect(target["region"])
+    if let region, display == nil { display = displays.display(for: region) }
+    guard let d = display ?? displays.main, let scd = content.displays.first(where: { $0.displayID == d.id }) else {
+      throw ScreenError(.badRequest, "capture target is {window}, {display}, {desktop: true} or {region, display}")
+    }
+    var frame = d.frame
+    var source: CGRect?
+    if let region {
+      frame = region.intersection(d.frame)
+      guard !frame.isNull, frame.width >= 1, frame.height >= 1 else { throw ScreenError(.badRequest, "region is outside display \(d.id)") }
+      source = CGRect(x: frame.minX - d.frame.minX, y: frame.minY - d.frame.minY, width: frame.width, height: frame.height)
+    }
+    let out = ScreenCore.Shot.outputSize(points: frame.size, scale: d.scale, edge: edge)
+    let img = try image(SCContentFilter(display: scd, excludingApplications: excluded(content), exceptingWindows: []),
+                        width: out.width, height: out.height, source: source)
+    return Shot(image: img, frame: frame, scale: ScreenCore.Shot.scale(points: frame.size, output: out), display: d.id, window: nil)
+  }
+
+  static func writeJPEG(_ img: CGImage, quality: Double, to path: String) throws -> Int {
+    let url = URL(fileURLWithPath: path)
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let tmp = path + ".tmp"
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: tmp) as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+      throw ScreenError(.failed, "cannot write \(path)")
+    }
+    CGImageDestinationAddImage(dest, img, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { throw ScreenError(.failed, "cannot encode \(path)") }
+    _ = rename(tmp, path)
+    return ((try? FileManager.default.attributesOfItem(atPath: path)[.size]) as? NSNumber)?.intValue ?? 0
+  }
+
+  /// Set-of-Marks: ref badges drawn on a copy of a shot. `targets` are element frames in the shot's pixels (top-left origin).
+  static func annotate(_ img: CGImage, targets: [(ref: String, rect: CGRect)], pixelsPerPoint: CGFloat) -> CGImage? {
+    let w = img.width, h = img.height
+    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+    let fontSize = max(10, min(22, 10.5 * pixelsPerPoint))
+    let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+    let white = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+    func line(_ s: String) -> CTLine {
+      CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): font, NSAttributedString.Key(kCTForegroundColorAttributeName as String): white,
+      ]))
+    }
+    let padX = fontSize * 0.35, height = (fontSize * 1.3).rounded()
+    var lines: [String: CTLine] = [:]
+    let badges = Marks.layout(targets, image: CGSize(width: w, height: h)) { ref in
+      let l = line(ref); lines[ref] = l
+      return CGSize(width: (CGFloat(CTLineGetTypographicBounds(l, nil, nil, nil)) + 2 * padX).rounded(.up), height: height)
+    }
+    let border = max(1, (pixelsPerPoint * 0.75).rounded())
+    for b in badges {
+      // Badge rects are top-left; the context is bottom-left.
+      let r = CGRect(x: b.rect.minX, y: CGFloat(h) - b.rect.maxY, width: b.rect.width, height: b.rect.height)
+      let path = CGPath(roundedRect: r.insetBy(dx: border / 2, dy: border / 2), cornerWidth: height * 0.3, cornerHeight: height * 0.3, transform: nil)
+      ctx.addPath(path); ctx.setFillColor(red: 0x11 / 255, green: 0x18 / 255, blue: 0x27 / 255, alpha: 0.88); ctx.fillPath()
+      ctx.addPath(path); ctx.setStrokeColor(red: 0xfa / 255, green: 0xcc / 255, blue: 0x15 / 255, alpha: 1); ctx.setLineWidth(border); ctx.strokePath()
+      guard let l = lines[b.ref] else { continue }
+      var descent: CGFloat = 0, ascent: CGFloat = 0
+      CTLineGetTypographicBounds(l, &ascent, &descent, nil)
+      ctx.textPosition = CGPoint(x: r.minX + padX, y: r.minY + (r.height - ascent - descent) / 2 + descent)
+      CTLineDraw(l, ctx)
+    }
+    return ctx.makeImage()
+  }
+
+  /// A small grayscale view of the window and of the area around a point, for the before-and-after click check.
+  static func probe(window w: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? {
+    guard let content = try? content(), let scw = content.windows.first(where: { $0.windowID == w.id }) else { return nil }
+    let out = ScreenCore.Shot.outputSize(points: w.frame.size, scale: 1, edge: 480)
+    guard let img = try? image(SCContentFilter(desktopIndependentWindow: scw), width: out.width, height: out.height) else { return nil }
+    let s = CGFloat(out.width) / w.frame.width
+    let thumb = gray(img, crop: nil, size: (96, max(1, Int(96 * CGFloat(out.height) / CGFloat(out.width)))))
+    let r = CGRect(x: (local.x - 48) * s, y: (local.y - 48) * s, width: 96 * s, height: 96 * s)
+      .intersection(CGRect(x: 0, y: 0, width: out.width, height: out.height))
+    let region = r.isNull ? [] : gray(img, crop: r, size: (32, 32))
+    return (thumb, region)
+  }
+
+  static func gray(_ img: CGImage, crop: CGRect?, size: (Int, Int)) -> [UInt8] {
+    let src = crop.flatMap { img.cropping(to: $0.integral) } ?? img
+    var buf = [UInt8](repeating: 0, count: size.0 * size.1)
+    buf.withUnsafeMutableBytes { p in
+      guard let ctx = CGContext(data: p.baseAddress, width: size.0, height: size.1, bitsPerComponent: 8, bytesPerRow: size.0,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+      ctx.interpolationQuality = .medium
+      ctx.draw(src, in: CGRect(x: 0, y: 0, width: size.0, height: size.1))
+    }
+    return buf
+  }
+
+  /// Shots the helper wrote to its own folder (when core gave no path) older than an hour.
+  static func sweep() {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: shotsDir) else { return }
+    let cutoff = Date().addingTimeInterval(-3600)
+    for n in names {
+      let p = shotsDir + "/" + n
+      if let d = (try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date, d < cutoff { try? fm.removeItem(atPath: p) }
+    }
+  }
+}

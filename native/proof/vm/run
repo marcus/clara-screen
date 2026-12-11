@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# The screen-control proof in a macOS guest VM: the real helper, real TCC grants, a real display, and none of it on
+# Marcus's screen. Clones the SIP-off golden tart image, installs Clara Screen.app and Clara Screen Test.app, grants
+# both without a human, then runs proof.py, which plays Marcus through the guest's own VNC (his clicks, his stop key).
+#
+#   native/clara-screen/proof/vm/run [proof-dir]      clone, boot, set up, prove, shut down, delete the clone
+#   KEEP=1 native/clara-screen/proof/vm/run           leave the clone running afterwards (prints how to reach it)
+#
+# Needs tart (brew install openai/tools/tart) and the golden image (../README.md says how it is made).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+export TART_HOME="${TART_HOME:-/Volumes/Swift/scratch/clara-ui/screen-vm/tart}"
+golden="${CLARA_SCREEN_VM_GOLDEN:-golden}"
+scratch="${CLARA_SCREEN_VM_SCRATCH:-/Volumes/Swift/scratch/clara-ui/screen-vm}"
+out="${1:-/Volumes/Swift/proofs/clara-ui/$(date +%F)-screen-vm}"
+vm="proof-$(date +%H%M%S)"
+mkdir -p "$out" "$scratch"
+
+# vncdotool drives the guest's framebuffer; keep it in its own venv on scratch.
+py="$scratch/venv/bin/python"
+if ! "$py" -c 'import vncdotool, PIL' 2>/dev/null; then
+  python3 -m venv "$scratch/venv" && "$scratch/venv/bin/pip" -q install vncdotool pillow
+fi
+
+tart list --quiet | grep -x "$golden" >/dev/null || { echo "vm: no golden image \"$golden\" under $TART_HOME (see $here/../README.md)" >&2; exit 1; }
+tpid=""
+cleanup() {
+  if [ "${KEEP:-0}" = 1 ]; then echo "vm: left $vm running (tart pid ${tpid:-none}); TART_HOME=$TART_HOME tart stop $vm && tart delete $vm"; return; fi
+  tart stop "$vm" >/dev/null 2>&1 || { [ -n "$tpid" ] && kill "$tpid" 2>/dev/null; } || true
+  [ -n "$tpid" ] && wait "$tpid" 2>/dev/null || true
+  tart delete "$vm" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT   # before the clone, so an interrupt never leaves one behind
+tart clone "$golden" "$vm"
+runlog="$out/tart-run.log"
+tart run --no-graphics --vnc-experimental "$vm" > "$runlog" 2>&1 &
+tpid=$!
+
+vnc=""; for _ in $(seq 1 60); do vnc=$(grep -o 'vnc://[^ ]*' "$runlog" | head -1 || true); [ -n "$vnc" ] && break; sleep 1; done
+[ -n "$vnc" ] || { echo "vm: no VNC URL from tart" >&2; cat "$runlog" >&2; exit 1; }
+ip=""; for _ in $(seq 1 60); do ip=$(tart ip "$vm" 2>/dev/null || true); [ -n "$ip" ] && break; sleep 2; done
+[ -n "$ip" ] || { echo "vm: no IP" >&2; exit 1; }
+export CLARA_SCREEN_VM_IP="$ip"
+ssh_() { SSH_ASKPASS="$here/askpass.sh" SSH_ASKPASS_REQUIRE=force ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  -o LogLevel=ERROR -o ConnectTimeout=5 "admin@$ip" "$@"; }
+for _ in $(seq 1 40); do ssh_ true 2>/dev/null && break; sleep 3; done
+# Wait for the console login: the helper's LaunchAgent needs Marcus's (here admin's) GUI session.
+for _ in $(seq 1 40); do ssh_ 'who | grep -q console' && break; sleep 3; done
+
+"$here/../../install" --bundles "$scratch/bundles" >&2
+tar -C "$scratch/bundles" -cf - "Clara Screen.app" "Clara Screen Test.app" | ssh_ 'mkdir -p ~/Applications && tar -C ~/Applications -xf -'
+ssh_ 'mkdir -p ~/proof' && tar -C "$here" -cf - grant.sh seed-approval.sh | ssh_ 'tar -C ~/proof -xf -'
+ssh_ 'sh ~/proof/grant.sh ~/Applications/"Clara Screen.app" && sh ~/proof/seed-approval.sh ~/Applications/"Clara Screen.app" && kill $(pgrep -x replayd) 2>/dev/null; true'
+ssh_ 'sh -s' <<'GUEST'
+set -e
+label=com.marcus.clara-screen
+app="$HOME/Applications/Clara Screen.app"
+support="$HOME/Library/Application Support/Clara Screen"
+mkdir -p -m 700 "$support" "$HOME/Library/LaunchAgents"
+cat > "$HOME/Library/LaunchAgents/$label.plist" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>Program</key><string>$app/Contents/MacOS/clara-screen</string>
+  <key>ProgramArguments</key><array><string>$app/Contents/MacOS/clara-screen</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>StandardOutPath</key><string>$support/helper.log</string>
+  <key>StandardErrorPath</key><string>$support/helper.log</string>
+</dict></plist>
+PL
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
+for i in $(seq 1 40); do "$app/Contents/MacOS/clara-screen" call '{"op":"hello"}' >/dev/null 2>&1 && break; sleep 0.25; done
+"$app/Contents/MacOS/clara-screen" doctor || true
+GUEST
+
+if [ "${CLARA_SCREEN_VM_PROOF:-1}" = 0 ]; then   # set up only, for poking at the guest by hand (implies KEEP=1)
+  KEEP=1; echo "vm: $vm ready at $ip, VNC $vnc"; exit 0
+fi
+"$py" "$here/proof.py" --ip "$ip" --vnc "$vnc" --out "$out"

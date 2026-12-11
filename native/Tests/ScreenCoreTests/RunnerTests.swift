@@ -1,0 +1,1462 @@
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+/// A Mac in memory: windows, elements, focus, and a log of what the runner did.
+final class FakeMac: Platform {
+  typealias Element = String
+  var windows: [UInt32: WindowInfo] = [:]
+  var nodes: [String: NodeInfo] = [:]
+  var front: Int32 = 100                      // Marcus's app
+  var hidden: Set<String> = ["com.1password.1password"]
+  var locked = false
+  var stealFocusOnFocus = false               // Safari's web field
+  var axResult: AXOutcome = .ok
+  var probes: [[UInt8]] = []                  // effect probes returned in order
+  var candidates: [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] = []
+  var values: [String: String] = [:]
+  var log: [String] = []
+  var posted: [InputEvent] = []
+  var onPost: ((InputEvent) -> Void)?
+  var pointerAt = CGPoint(x: 1, y: 1)
+
+  func window(_ id: UInt32) -> WindowInfo? { windows[id] }
+  func topWindow(at p: CGPoint) -> WindowInfo? { windows.values.first { $0.frame.contains(p) && $0.bundle != "com.example.target" } ?? windows.values.first { $0.frame.contains(p) } }
+  var inFront: Set<UInt32> = []              // other apps' windows over the target
+  var behindIt: Set<UInt32> = []
+  var raiseOnPost = false                     // AppKit ordering the window front on a background click
+  func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { behind ? behindIt : inFront }
+  func isLocked() -> Bool { locked }
+  func isHidden(bundle: String) -> Bool { hidden.contains(bundle) }
+  func info(_ e: String) -> NodeInfo? { nodes[e] }
+  var liveReadOverride: [String: ElementRead] = [:]
+  func liveInfo(_ e: String) -> ElementRead {
+    if let r = liveReadOverride[e] { return r }
+    return nodes[e].map(ElementRead.ok) ?? .gone
+  }
+  var onPerform: ((String) -> Void)?
+  /// Per-action results, over `axResult`.
+  var performResults: [String: AXOutcome] = [:]
+  var menuCancelCloses = true
+  func perform(_ e: String, action: String, timeout: TimeInterval) -> AXOutcome {
+    log.append("perform \(e) \(action)"); onPerform?(e)
+    let r = performResults[action] ?? axResult
+    if r == .ok, action == "AXPress" { onPress?(e) }
+    if r == .ok, action == "AXCancel", (openMenuElement == e && menuCancelCloses) || parents[e] == openMenuElement { openMenuElement = nil }
+    return r
+  }
+  var onPress: ((String) -> Void)?
+  var setResult: AXOutcome = .ok
+  var ignoreSetValue = false
+  var insertResult: AXOutcome = .ok
+  func setValue(_ e: String, _ s: String) -> AXOutcome {
+    log.append("set \(e) \(s)")
+    if setResult == .ok && !ignoreSetValue { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
+    return setResult
+  }
+  func insertText(_ e: String, _ s: String) -> AXOutcome {
+    log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return insertResult
+  }
+  /// Attribute writes: a result per attribute name (default ok), and whether the app takes an ok write.
+  var attrResults: [String: AXOutcome] = [:]
+  var elementAttrResults: [String: AXOutcome] = [:]
+  var ignoredAttrs: Set<String> = []
+  func setAttribute(_ e: String, _ name: String, _ v: AXAttrValue) -> AXOutcome {
+    log.append("attr \(e) \(name)=\(v)")
+    let r = elementAttrResults[e] ?? attrResults[name] ?? .ok
+    // An uncertain write that landed anyway is modelled by `landsWhenUncertain`.
+    if r == .ok || (landsWhenUncertain && { if case .failed = r { return true }; return false }()), !ignoredAttrs.contains(name) {
+      var s = states[e] ?? AXState()
+      switch (name, v) {
+      case ("AXValue", .int(let i)): values[e] = String(i)
+      case ("AXValue", .string(let t)): values[e] = t
+      case ("AXSelected", .bool(let b)): s.selected = b
+      case ("AXDisclosing", .bool(let b)), ("AXExpanded", .bool(let b)): s.expanded = b
+      default: break
+      }
+      states[e] = s
+    }
+    return r
+  }
+  var landsWhenUncertain = false
+  var states: [String: AXState] = [:]
+  func state(_ e: String) -> AXState? {
+    guard let n = nodes[e] else { return nil }
+    var s = states[e] ?? AXState()
+    s.secure = n.secure
+    s.value = n.secure ? nil : (values[e] ?? n.value)
+    return s
+  }
+  var parents: [String: String] = [:]
+  func parent(_ e: String) -> String? { parents[e] }
+  func children(_ e: String) -> [String] { parents.filter { $0.value == e }.map(\.key).sorted() }
+  var selectChildResult: AXOutcome = .ok
+  func selectChild(_ child: String, in parent: String) -> AXOutcome {
+    log.append("select-child \(child) in \(parent)")
+    if selectChildResult == .ok { states[child, default: AXState()].selected = true }
+    return selectChildResult
+  }
+  var openMenuElement: String?
+  func openMenu(window: WindowInfo) -> String? { log.append("open-menu?"); return openMenuElement }
+  func setFocused(_ e: String) -> Bool { log.append("focus \(e)"); if stealFocusOnFocus { front = 200 }; return true }
+  func setSelected(_ e: String) -> Bool { log.append("select \(e)"); return true }
+  func value(_ e: String) -> String? { nodes[e]?.secure == true ? nil : values[e] }
+  func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
+  func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
+    posted.append(e); log.append(foreground ? "fg-event" : "event"); onPost?(e)
+    if raiseOnPost { behindIt.formUnion(inFront); inFront = [] }
+  }
+  func focusedPid() -> Int32? { front }
+  var keyWindow: UInt32? = 7
+  var ownsFocused = false
+  func focusedWindow(pid: Int32) -> UInt32? { keyWindow }
+  func ownsFocusedWindow(_ w: WindowInfo) -> Bool { keyWindow == w.id || ownsFocused }
+  var raiseTakesKey = true
+  var activateWorks = true                    // false: the app never comes forward
+  func activate(pid: Int32) -> Bool { log.append("activate \(pid)"); if activateWorks { front = pid }; return activateWorks }
+  func raise(window: WindowInfo) -> Bool {
+    log.append("raise \(window.id)")
+    if raiseTakesKey { keyWindow = window.id }
+    return true
+  }
+  func pointer() -> CGPoint { pointerAt }
+  func warp(_ p: CGPoint) { log.append("warp"); pointerAt = p }
+  func effectProbe(window: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? {
+    guard !probes.isEmpty else { return nil }
+    let p = probes.removeFirst(); return (p, p)
+  }
+  func glide(agent: Agent, window: WindowInfo, to global: CGPoint, label: String) { log.append("glide \(agent.name): \(label)") }
+  var onPause: (() -> Void)?
+  func pause(_ seconds: Double) { onPause?() }
+  /// Menu items by key equivalent; a hit is logged and its path returned.
+  var menu: [(MenuShortcut, String)] = []
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? {
+    guard let hit = menu.first(where: { $0.0.matches(combo) }) else { return nil }
+    log.append("menu \(hit.1)"); return hit.1
+  }
+  /// Whether the app's focused element is a password field, asked after each Tab or Return too.
+  var focusedSecure: () -> Bool = { false }
+  func isFocusedSecure(pid: Int32) -> Bool { log.append("secure?"); return focusedSecure() }
+  var webArea: Set<String> = []
+  func isInsideWebArea(_ e: String) -> Bool { webArea.contains(e) }
+  var onPaste: ((String) -> String?)?
+  func pasteText(_ text: String, pid: Int32) -> String? {
+    log.append("paste \(text)")
+    return onPaste?(text)
+  }
+  /// Whole-text replacement through AXSelectedTextRange and AXSelectedText; refused unless a test allows it.
+  var selectionResult: AXOutcome = .unsupported("no selection write")
+  /// Fields that store line ends as \n, as many text views do.
+  var storesNewlines = false
+  func replaceTextViaSelection(_ e: String, _ s: String) -> AXOutcome {
+    log.append("replace-selection \(e) \(s)")
+    if selectionResult == .ok { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
+    return selectionResult
+  }
+  /// The window each element says it is in; absent means it cannot say.
+  var elementWindows: [String: UInt32] = [:]
+  func elementWindowID(_ e: String) -> UInt32? { elementWindows[e] }
+  /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
+  var blockerList: [Blocker] = []
+  func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); return blockerList }
+  /// The process owning keyboard focus; the front app unless a test says otherwise (an Open panel's service).
+  var keyboardPid: Int32?
+  func keyboardFocusPid() -> Int32? { keyboardPid ?? front }
+}
+
+final class RunnerTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress", "AXShowMenu"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
+    mac.nodes["field"] = NodeInfo(role: "AXTextField", value: "", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+    leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }   // late-focus watches run only in the tests that hold them
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(60)))
+  }
+
+  func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
+    return try runner.act(a)
+  }
+  func ref(_ e: String) -> Target {
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    return .ref(runner.refs.ref(for: e, window: 7))
+  }
+  func code(_ f: () throws -> Any) -> ErrorCode? {
+    do { _ = try f(); return nil } catch { return (error as? ScreenError)?.code }
+  }
+
+  func testPressingARefUsesAccessibilityAndShowsTheCursor() throws {
+    let r = try act(.click, ref("ok"))
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.log.first, "glide clara: clicking \"OK\" in Target")
+    XCTAssertTrue(mac.log.contains("perform ok AXPress"))
+    XCTAssertTrue(mac.posted.isEmpty, "no events, so nothing touches the pointer")
+    XCTAssertEqual(r["took_focus"] as? Bool, false)
+  }
+
+  func testRefusals() throws {
+    XCTAssertEqual(code { var a = ActRequest(op: .click, window: 7); a.target = .point(.zero); return try self.runner.act(a) }, .notLeased)
+    XCTAssertEqual(code { try self.act(.click, .ref("e99")) }, .staleRef)
+    let gone = ref("ok"); mac.nodes["ok"] = nil
+    XCTAssertEqual(code { try self.act(.click, gone) }, .staleRef, "a dead element is stale, never pressed")
+    XCTAssertEqual(code { try self.act(.click, .point(CGPoint(x: 900, y: 5))) }, .badRequest)
+    mac.locked = true
+    XCTAssertEqual(code { try self.act(.click, .point(.zero)) }, .locked)
+    mac.locked = false
+    mac.windows[7]!.minimized = true
+    XCTAssertEqual(code { try self.act(.click, .point(.zero)) }, .minimized)
+    mac.windows[7]!.minimized = false
+    _ = leases.stop()
+    XCTAssertEqual(code { try self.act(.click, .point(.zero)) }, .stopped)
+  }
+
+  func testHiddenAppOverTheTargetPointIsRefusedAtTheMomentOfInput() throws {
+    mac.windows[9] = WindowInfo(id: 9, pid: 300, bundle: "com.1password.1password", app: "1Password", frame: CGRect(x: 120, y: 120, width: 100, height: 100))
+    XCTAssertEqual(code { try self.act(.click, .point(CGPoint(x: 50, y: 50))) }, .hiddenApp)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testStaleGenerationAfterResize() throws {
+    let t = ref("ok")
+    mac.windows[7]!.frame.size = CGSize(width: 700, height: 400)
+    XCTAssertEqual(code { try self.act(.click, t) { $0.generation = 1 } }, .staleGeneration)
+  }
+
+  func testFocusStolenByAnAccessibilityFocusIsRestored() throws {
+    // Safari came forward when a web field got accessibility focus in phase 0.
+    mac.stealFocusOnFocus = true
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(r["focus_restored"] as? Bool, true)
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertTrue(mac.log.contains("activate 100"))
+  }
+
+  // MARK: late focus (td-f50775: DeviceHub came forward about 1 s after its Closed press)
+
+  var held: [() -> Void] = []
+  var late: [JSON] = []
+  func holdWatches() {
+    runner.spawn = { [unowned self] in held.append($0) }
+    runner.onLateFocus = { [unowned self] in late.append($0) }
+  }
+
+  func testAnAppThatComesForwardAfterTheReplyIsPutBackAndReported() throws {
+    holdWatches()
+    let r = try act(.click, ref("ok"))
+    XCTAssertEqual(r["took_focus"] as? Bool, false, "nothing had happened by the reply")
+    XCTAssertEqual(held.count, 1)
+    var polls = 0
+    mac.onPause = { polls += 1; if polls == 8 { self.mac.front = 200 } }   // the app activates itself 0.8 s in
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.count, 1)
+    XCTAssertEqual(late.first?["event"] as? String, "took_focus")
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    XCTAssertEqual(late.first?["window"] as? Int, 7)
+    XCTAssertEqual(late.first?["lease"] as? String, "L")
+    XCTAssertEqual(late.first?["agent"] as? String, "clara")
+  }
+
+  func testAfterMarcusCouldHaveSwitchedAppsTheGrabIsReportedButLeftAlone() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    leases.noteSwitchInput(now: t0.addingTimeInterval(0.5))   // a shortcut or swipe of his: it may be his doing
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
+    XCTAssertEqual(late.count, 1)
+    XCTAssertEqual(late.first?["restored"] as? Bool, false)
+    XCTAssertEqual(late.first?["user_input"] as? Bool, true)
+  }
+
+  func testAClickInMarcusOwnFrontAppDoesNotStopTheRestore() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    leases.noteSwitchInput(now: t0.addingTimeInterval(0.3), click: true)
+    leases.placeSwitchInput(at: t0.addingTimeInterval(0.3), pid: 100)   // he clicked in his own app, which cannot switch
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+  }
+
+  func testWatchesForConcurrentActionsOnOtherWindowsBothStand() throws {
+    holdWatches()
+    mac.windows[8] = WindowInfo(id: 8, pid: 300, bundle: "com.example.other", app: "Other", frame: CGRect(x: 800, y: 100, width: 300, height: 300))
+    try leases.set(Lease(id: "M", agent: Agent(name: "doc", colour: "#00a"), window: 8, expires: t0.addingTimeInterval(60)))
+    runner.refs.observe(8, size: mac.windows[8]!.frame.size)
+    mac.nodes["b"] = NodeInfo(role: "AXButton", label: "B", actions: ["AXPress"], frame: CGRect(x: 850, y: 150, width: 60, height: 30))
+    var b = ActRequest(op: .click, window: 8); b.lease = "M"; b.target = .ref(runner.refs.ref(for: "b", window: 8))
+    // The second action runs whole while the first is mid-press, so its watch starts first and the first's after.
+    mac.onPerform = { [unowned self] e in if e == "ok" { mac.onPerform = nil; _ = try! runner.act(b) } }
+    _ = try act(.click, ref("ok"))
+    XCTAssertEqual(held.count, 2)
+    mac.front = 200   // the first action's app comes forward; the second's watch must not swallow it
+    held.removeFirst()()
+    XCTAssertEqual(late.count, 0, "not the second action's app, and its watch defers to the first's")
+    held.removeFirst()()
+    XCTAssertEqual(late.count, 1)
+    XCTAssertEqual(late.first?["agent"] as? String, "clara")
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testTakingTheForegroundLeaseEndsWatches() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    runner.endWatches()   // screen_open with foreground: true brings an app forward on purpose
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertTrue(late.isEmpty)
+  }
+
+  func testAForegroundActionEndsWatchesSoNothingFightsIt() throws {
+    holdWatches()
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    _ = try act(.click, ref("ok"))
+    _ = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground }   // brings the target forward on purpose
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertTrue(late.isEmpty)
+  }
+
+  func testAThirdAppComingForwardIsNotTheAction() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    mac.front = 300
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 300)
+    XCTAssertTrue(late.isEmpty)
+  }
+
+  func testAfterMarcusSwitchedToAnotherAppAGrabGoesBackToThatApp() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    var polls = 0
+    mac.onPause = { polls += 1
+      if polls == 2 { self.leases.noteSwitchInput(now: self.t0.addingTimeInterval(0.2), click: true); self.leases.placeSwitchInput(at: self.t0.addingTimeInterval(0.2), pid: 300); self.mac.front = 300 }
+      if polls == 6 { self.mac.front = 200 }
+    }
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 300, "back to the app he switched to, not the one at the start")
+    XCTAssertEqual(late.first?["user_input"] as? Bool, nil, "a click into the app that is now his front app is no switch away from it")
+  }
+
+  func testAnAppComingForwardOnItsOwnIsNotAdoptedAsMarcusFrontApp() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    var polls = 0
+    mac.onPause = { polls += 1; if polls == 2 { self.mac.front = 300 }; if polls == 6 { self.mac.front = 200 } }
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testAClickStillUnplacedAtTheLastLookReportsWithoutRestoring() throws {
+    holdWatches()
+    runner.lateFocusWatch = 0.5
+    _ = try act(.click, ref("ok"))
+    leases.noteSwitchInput(now: t0.addingTimeInterval(0.2), click: true)   // its hit test never returns in time
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertEqual(late.count, 1, "never dropped")
+    XCTAssertEqual(late.first?["user_input"] as? Bool, true)
+  }
+
+  func testWhatMarcusDidSinceTheActionDecidesTheRestore() {
+    let at = t0.addingTimeInterval(1)
+    XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .none)
+    leases.noteSwitchInput(now: at, click: true)
+    XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .pending, "the app it went to may already be in front")
+    leases.placeSwitchInput(at: at, pid: 100)
+    XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .none, "a click in his own front app")
+    XCTAssertEqual(leases.switchInput(since: t0, front: 300, target: 200), .could)
+    leases.placeSwitchInput(at: at, pid: 200)
+    XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .intoTarget)
+    XCTAssertEqual(leases.switchInput(since: at, front: 100, target: 200), .none, "only input after the action began")
+  }
+
+  func testMarcusClickingTheTargetHimselfIsNoGrab() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    var polls = 0
+    mac.onPause = { polls += 1
+      if polls == 2 { self.leases.noteSwitchInput(now: self.t0.addingTimeInterval(0.2), click: true); self.mac.front = 200 }
+      if polls == 4 { self.leases.placeSwitchInput(at: self.t0.addingTimeInterval(0.2), pid: 200) }
+    }
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertTrue(late.isEmpty, "his click, his app")
+  }
+
+  func testTheNextActionSettlesAWatchBeforeReadingFocus() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    mac.front = 200   // stolen while the agent already sends its next action
+    let r = try act(.click, ref("ok"))
+    XCTAssertEqual(late.count, 1, "the steal is reported by the settle")
+    XCTAssertEqual(mac.front, 100, "Marcus's app, not the thief, is what the next action protects")
+    XCTAssertEqual(r["took_focus"] as? Bool, false)
+    var polls = 0
+    mac.onPause = { polls += 1 }
+    held.removeFirst()()
+    XCTAssertEqual(polls, 1, "the superseded watch ends at its first look")
+    XCTAssertEqual(late.count, 1)
+  }
+
+  func testAWatchEndsAfterItsWindowWithNothingToDo() throws {
+    holdWatches()
+    runner.lateFocusWatch = 1; runner.lateFocusPoll = 0.1
+    _ = try act(.click, ref("ok"))
+    var polls = 0
+    mac.onPause = { polls += 1 }
+    held.removeFirst()()
+    XCTAssertEqual(polls, 10)
+    mac.front = 200   // after the window: not watched any more, and no later action reads it as a steal
+    _ = try act(.click, ref("ok"))
+    XCTAssertTrue(late.isEmpty)
+  }
+
+  func testForegroundActionsAndRefusalsStartNoWatch() throws {
+    holdWatches()
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    _ = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground }
+    _ = code { try self.act(.click, .ref("e99")) }
+    XCTAssertTrue(held.isEmpty)
+  }
+
+  func testAnEventClickThatRaisesTheWindowOverOtherAppsSaysSo() throws {
+    mac.inFront = [9]; mac.raiseOnPost = true
+    let r = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }
+    XCTAssertEqual(r["raised"] as? Bool, true)
+  }
+
+  func testAnUnchangedOrderOrACovererThatWentAwayIsNotARaise() throws {
+    mac.inFront = [9]
+    XCTAssertNil(try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }["raised"])
+    // Marcus minimised or moved the covering window: it is no longer in front, but not behind either.
+    mac.onPost = { _ in self.mac.inFront = [] }
+    XCTAssertNil(try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }["raised"])
+  }
+
+  func testMarcusUsingTheWindowExplainsTheChangeItself() throws {
+    mac.inFront = [9]; mac.raiseOnPost = true
+    mac.onPost = { _ in _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(0.1), kind: "click") }
+    runner.now = { [unowned self] in self.t0 }
+    // His input cancels the action for him, so no raise is claimed for what may have been his own click.
+    XCTAssertThrowsError(try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }) {
+      XCTAssertEqual(($0 as? ScreenError)?.code, .userActive)
+    }
+  }
+
+  func testForegroundActionsNeverReportRaised() throws {
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.inFront = [9]; mac.raiseOnPost = true
+    let r = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground }
+    XCTAssertNil(r["raised"])
+  }
+
+  func testTypingFallsBackToInsertingTextWhenKeysDidNothing() throws {
+    mac.values["field"] = "draft"
+    let r = try act(.type, ref("field")) { $0.text = " more" }
+    XCTAssertEqual(r["fallback"] as? String, "insert_text")
+    XCTAssertEqual(mac.values["field"], "draft more")
+    XCTAssertEqual(mac.posted.count, 10, "five characters, down and up")
+  }
+
+  func testMarcusClickingTheWindowCancelsTheActionInFlight() throws {
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      if case .mouse(.down, _, _, _, _, _) = e { downs += 1; _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1)) }
+    }
+    XCTAssertEqual(code { try self.act(.click, .point(CGPoint(x: 10, y: 10))) { $0.method = .event; $0.count = 2 } }, .userActive)
+    XCTAssertEqual(downs, 1, "the second click never went")
+    if case .mouse(.up, _, _, _, _, _)? = mac.posted.last {} else { XCTFail("the button is released, not left held") }
+  }
+
+  func testPointClickReportsNoEffectWhenAViewSwallowsIt() throws {
+    let still = [UInt8](repeating: 50, count: 400)
+    mac.probes = [still, still]
+    let r = try act(.click, .point(CGPoint(x: 10, y: 10)))
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    // Window-targeted events carry the window-local point.
+    guard case let .mouse(_, _, global, local, _, _)? = mac.posted.first else { return XCTFail() }
+    XCTAssertEqual(global, CGPoint(x: 110, y: 110)); XCTAssertEqual(local, CGPoint(x: 10, y: 10))
+
+    var changed = still; for i in 0..<50 { changed[i] = 250 }
+    mac.probes = [still, changed]
+    XCTAssertEqual(try act(.click, .point(CGPoint(x: 10, y: 10)))["effect"] as? String, "changed")
+  }
+
+  func testPointClickPrefersTheElementUnderIt() throws {
+    mac.candidates = [
+      ("web", NodeInfo(role: "AXWebArea", actions: ["AXPress"]), false, false, 7),
+      ("link", NodeInfo(role: "AXLink", label: "More", actions: ["AXPress"]), false, false, 7),
+    ]
+    let still = [UInt8](repeating: 50, count: 400)
+    mac.probes = [still, still]
+    let r = try act(.click, .point(CGPoint(x: 10, y: 10)))
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["picked"] as? String, "link \"More\"")
+    XCTAssertEqual(r["effect"] as? String, "unknown", "a button press that changes nothing on screen is not reported as swallowed")
+    XCTAssertEqual(mac.probes.count, 2, "no captures spent on an accessibility press")
+    mac.probes = []
+    // An element from another window (occluding) is never pressed.
+    mac.candidates = [("other", NodeInfo(role: "AXButton", label: "X", actions: ["AXPress"]), false, false, 8)]
+    XCTAssertEqual(try act(.click, .point(CGPoint(x: 10, y: 10)))["method_used"] as? String, "event")
+  }
+
+  func testForegroundNeedsTheLeaseRaisesAndPutsThePointerBack() throws {
+    XCTAssertEqual(code { try self.act(.click, .point(CGPoint(x: 10, y: 10))) { $0.method = .foreground } }, .notLeased)
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    let r = try act(.click, .point(CGPoint(x: 10, y: 10))) { $0.method = .foreground }
+    XCTAssertEqual(r["method_used"] as? String, "foreground")
+    XCTAssertEqual(Array(mac.log.drop { !$0.hasPrefix("activate") }.prefix(2)), ["activate 200", "raise 7"])
+    XCTAssertTrue(mac.log.contains("fg-event")); XCTAssertEqual(mac.log.last, "warp")
+    XCTAssertEqual(mac.pointerAt, CGPoint(x: 1, y: 1))
+  }
+
+  func testDragAutoAsksForForeground() throws {
+    XCTAssertEqual(code { try self.act(.drag, .point(.zero)) { $0.to = .point(CGPoint(x: 50, y: 50)) } }, .needsForeground)
+  }
+
+  func testScrollDirectionAndTicks() throws {
+    _ = try act(.scroll, .point(CGPoint(x: 10, y: 10))) { $0.dy = 3 }
+    let ticks = mac.posted.compactMap { e -> Int32? in if case let .scroll(_, dy, _, _, _) = e { return dy }; return nil }
+    XCTAssertEqual(ticks, [-1, -1, -1], "dy > 0 scrolls toward the end, which is a negative wheel")
+  }
+
+  func testCancellingMidCombinationReleasesEveryKey() throws {
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    var n = 0
+    mac.onPost = { [unowned self] _ in n += 1; if n == 2 { _ = self.leases.noteUserInput(window: nil, now: self.t0.addingTimeInterval(1)) } }
+    XCTAssertEqual(code { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+s cmd+w"); $0.method = .foreground } }, .userActive)
+    let keys = mac.posted.compactMap { e -> KeyEventSpec? in if case let .key(k) = e { return k }; return nil }
+    XCTAssertEqual(keys.count, 4, "cmd+s went out whole, cmd+w never started")
+    XCTAssertEqual(keys.filter(\.down).count, keys.filter { !$0.down }.count, "every key down has its key up")
+  }
+
+  func testCancellingMidTextReleasesTheKey() throws {
+    var n = 0
+    mac.onPost = { [unowned self] _ in n += 1; if n == 3 { _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1)) } }
+    XCTAssertEqual(code { try self.act(.type, nil) { $0.text = "abcdef" } }, .userActive)
+    let keys = mac.posted.compactMap { e -> KeyEventSpec? in if case let .key(k) = e { return k }; return nil }
+    XCTAssertEqual(keys.filter(\.down).count, keys.filter { !$0.down }.count)
+  }
+
+  func testKeysNeverGoToAnotherWindowOfTheApp() throws {
+    mac.keyWindow = 8   // Marcus is typing in the app's other window
+    XCTAssertEqual(code { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+w") } }, .needsForeground)
+    XCTAssertEqual(code { try self.act(.type, nil) { $0.text = "x" } }, .needsForeground)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testFocusIsRestoredWhenTheActionFails() throws {
+    mac.stealFocusOnFocus = true
+    mac.keyWindow = 8
+    XCTAssertEqual(code { try self.act(.type, self.ref("field")) { $0.text = "hi" } }, .needsForeground)
+    XCTAssertEqual(mac.front, 100, "Marcus's app is back in front")
+  }
+
+  func testMarcusClickingInLeavesHisChoiceOfFrontApp() throws {
+    // He clicks into the leased window mid-action: it comes forward because he chose it, so it stays.
+    mac.onPost = { [unowned self] _ in
+      self.mac.front = 200
+      _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1), kind: "click")
+    }
+    XCTAssertEqual(code { try self.act(.type, nil) { $0.text = "abc" } }, .userActive)
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
+  }
+
+  func testUnknownKeyWindowIsRefusedBeforeFocusing() throws {
+    mac.keyWindow = nil
+    XCTAssertEqual(code { try self.act(.type, self.ref("field")) { $0.text = "x" } }, .needsForeground)
+    XCTAssertFalse(mac.log.contains("focus field"), "nothing moved inside the app")
+  }
+
+  func testClearingTheLeaseStopsAnActionInFlight() throws {
+    var n = 0
+    mac.onPost = { [unowned self] _ in n += 1; if n == 2 { self.leases.clear("L") } }
+    XCTAssertEqual(code { try self.act(.type, nil) { $0.text = "abcdef" } }, .notLeased)
+  }
+
+  func testForegroundLeaseCannotDriveAnotherAgentsWindow() throws {
+    try leases.set(Lease(id: "F", agent: Agent(id: "doc", name: "Doc", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    var a = ActRequest(op: .click, window: 7); a.lease = "F"; a.target = .point(CGPoint(x: 5, y: 5)); a.method = .foreground
+    XCTAssertEqual(code { try self.runner.act(a) }, .notLeased)
+  }
+
+  func testKeysToTheProcess() throws {
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+s") }
+    XCTAssertEqual(mac.posted.count, 4)
+  }
+
+  func testKeysWorkInBackgroundWhenAnAttachedSheetIsKey() throws {
+    mac.keyWindow = 99   // modal sheet attached to leased window 7
+    mac.ownsFocused = true
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") }
+    _ = try act(.type, nil) { $0.text = "hi" }
+    XCTAssertFalse(mac.posted.isEmpty)
+  }
+
+  func testForegroundAllowsAccessibilityOnlyOps() throws {
+    try leases.set(Lease(id: "F", agent: Agent(id: "clara", name: "Clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    let r = try act(.setValue, ref("field")) { $0.text = "/Users/marcus/.local"; $0.method = .foreground }
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.values["field"], "/Users/marcus/.local")
+    // Confirm with Return fallback works under foreground once raising makes the window key.
+    mac.keyWindow = 8
+    mac.states["field"] = AXState(focused: true)
+    let r2 = try act(.setValue, ref("field")) { $0.text = "/Users/marcus/.claude"; $0.method = .foreground; $0.confirm = true }
+    XCTAssertEqual(r2["confirmed"] as? String, "return")
+    XCTAssertTrue(mac.log.contains("activate 200"))
+    // If raise does not make the window key, Return is never posted to a sibling window.
+    mac.posted.removeAll()
+    mac.front = 100
+    mac.keyWindow = 8
+    mac.raiseTakesKey = false
+    XCTAssertEqual(code { try self.act(.setValue, self.ref("field")) { $0.text = "/Users/marcus/.gemini"; $0.method = .foreground; $0.confirm = true } }, .failed)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testForegroundSkipsRedundantActivationWhenAlreadyFrontmost() throws {
+    try leases.set(Lease(id: "F", agent: Agent(id: "clara", name: "Clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.front = 200
+    mac.keyWindow = 7
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("return"); $0.method = .foreground }
+    XCTAssertFalse(mac.log.contains("activate 200"))
+    XCTAssertFalse(mac.log.contains("raise 7"))
+  }
+
+  func testSelectOnOutlineCellSelectsEnclosingRow() throws {
+    mac.nodes["row"] = NodeInfo(role: "AXRow", label: "", actions: [], frame: CGRect(x: 10, y: 10, width: 100, height: 20))
+    mac.nodes["cell"] = NodeInfo(role: "AXCell", label: "Swift", actions: ["AXOpen"], frame: CGRect(x: 10, y: 10, width: 100, height: 20))
+    mac.parents["cell"] = "row"
+    mac.states["row"] = AXState(selected: false)
+    mac.states["cell"] = AXState(selected: false)   // cell reports selected:false even when its row becomes selected
+    mac.elementAttrResults["cell"] = .failed("AXError -25200")
+    let r = try act(.action, ref("cell")) { $0.action = "select" }
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(mac.states["row"]?.selected, true)
+    // Repeating select is idempotent (no_effect) when row is already selected.
+    let r2 = try act(.action, ref("cell")) { $0.action = "select" }
+    XCTAssertEqual(r2["effect"] as? String, "no_effect")
+  }
+
+  // MARK: td-8d3d1e: blocked input and bringing a window forward
+
+  func bambuAlert(modal: Bool = true, id: UInt32 = 57729, frame: CGRect = CGRect(x: 200, y: 200, width: 300, height: 120)) -> Blocker {
+    Blocker(window: WindowInfo(id: id, pid: 200, bundle: "com.example.target", app: "Target", title: "New version of Target", frame: frame), modal: modal)
+  }
+
+  func testAClickBehindAModalAlertNamesTheAlert() throws {
+    mac.blockerList = [bambuAlert()]
+    mac.probes = [[0, 0, 0], [0, 0, 0]]
+    let r = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    let b = r["blocked_by"] as? JSON
+    XCTAssertEqual(b?["window"] as? Int, 57729)
+    XCTAssertEqual(b?["title"] as? String, "New version of Target")
+    XCTAssertEqual(b?["app"] as? String, "Target")
+  }
+
+  func testKeysBehindAModalAlertNameItEvenWhenSomethingChanged() throws {
+    mac.blockerList = [bambuAlert()]
+    let r = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+i"); $0.method = .event }
+    XCTAssertEqual((r["blocked_by"] as? JSON)?["window"] as? Int, 57729)
+  }
+
+  func testAWindowTheClickOpenedIsNotBlamedAndNoBlockersMeansNoField() throws {
+    mac.onPress = { _ in self.mac.blockerList = [self.bambuAlert(id: 57773)] }   // the Open… button opened a panel
+    let r = try act(.click, ref("ok"))
+    XCTAssertNil(r["blocked_by"])
+    mac.blockerList = []
+    mac.onPress = nil
+    XCTAssertNil(try act(.click, ref("ok"))["blocked_by"])
+  }
+
+  func testAccessibilityWritesDoNotLookForBlockers() throws {
+    mac.blockerList = [bambuAlert()]
+    _ = try act(.setValue, ref("field")) { $0.text = "x" }
+    XCTAssertFalse(mac.log.contains("blockers?"))
+  }
+
+  func testBackgroundKeysRefusedForAModalKeyWindowSayWhichWindow() throws {
+    mac.keyWindow = 57729
+    mac.blockerList = [bambuAlert()]
+    let e = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual((e?.extra["blocked_by"] as? JSON)?["window"] as? Int, 57729)
+    XCTAssertTrue(e?.detail.contains("window 57729 \"New version of Target\"") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func error(_ f: () throws -> Any) -> ScreenError? {
+    do { _ = try f(); return nil } catch { return error as? ScreenError }
+  }
+
+  func foregroundLease() throws {
+    try leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+  }
+
+  func testForegroundBringsACoveredWindowForwardAndSaysFocusMoved() throws {
+    try foregroundLease()
+    // The focus read says the target's app is in front, but another app's window covers the target (Clara over Bambu).
+    mac.front = 200; mac.keyWindow = 7; mac.inFront = [46334]
+    mac.onPause = { if self.mac.log.last == "raise 7" { self.mac.inFront = [] } }
+    let r = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground }
+    XCTAssertTrue(mac.log.contains("activate 200") && mac.log.contains("raise 7"), "\(mac.log)")
+    XCTAssertEqual(r["took_focus"] as? Bool, false, "focus was already on the target's app; only its window came up")
+  }
+
+  func testForegroundReportsTookFocusWhenFocusMoved() throws {
+    try foregroundLease()
+    mac.front = 100; mac.keyWindow = 8
+    let r = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground }
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(mac.posted.count, 3, "move, down, up")
+  }
+
+  func testForegroundNeverSendsWhenTheAppDoesNotComeForward() throws {
+    try foregroundLease()
+    mac.front = 100; mac.activateWorks = false
+    let e = error { try self.act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, true, "nothing reached the app")
+    XCTAssertTrue(mac.posted.isEmpty, "no click lands in whatever app is in front instead")
+    XCTAssertEqual(mac.log.filter { $0 == "activate 200" }.count, 2, "asked twice before giving up")
+  }
+
+  func testForegroundMatchesTheProcessNotTheBundle() throws {
+    try foregroundLease()
+    // Another process of the same app (Bambu Studio runs several) is in front.
+    mac.windows[8] = WindowInfo(id: 8, pid: 300, bundle: "com.example.target", app: "Target", frame: CGRect(x: 0, y: 0, width: 50, height: 50))
+    mac.front = 300; mac.keyWindow = 7
+    let r = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("return"); $0.method = .foreground }
+    XCTAssertTrue(mac.log.contains("activate 200"))
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+  }
+
+  func openPanelLease() throws -> ActRequest {
+    try foregroundLease()
+    // Bambu Studio is the focused app; its Open panel's window belongs to AppKit's service process.
+    mac.windows[57773] = WindowInfo(id: 57773, pid: 30442, bundle: Stacking.openSavePanelBundle, app: "Open and Save Panel Service",
+                                    title: "Open", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    try leases.set(Lease(id: "P", agent: Agent(name: "clara", colour: "#0a0"), window: 57773, expires: t0.addingTimeInterval(60)))
+    var a = ActRequest(op: .keys, window: 57773); a.lease = "P"; a.keys = try Keys.parseSequence("cmd+shift+g"); a.method = .foreground
+    return a
+  }
+
+  func testForegroundKeysToAnOpenPanelThatHasTheKeyboard() throws {
+    let a = try openPanelLease()
+    mac.front = 18016; mac.keyboardPid = 30442; mac.activateWorks = false
+    let r = try runner.act(a)
+    XCTAssertEqual(r["method_used"] as? String, "foreground")
+    XCTAssertFalse(mac.log.contains("activate 30442"), "on top already: nothing to bring forward")
+    XCTAssertFalse(mac.posted.isEmpty)
+    // Covered by another app's window that never moves: refused, nothing sent.
+    mac.posted.removeAll(); mac.inFront = [46334]
+    let e = error { try self.runner.act(a) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// Review repro PANEL_ON_OTHER_DISPLAY: the panel is uncovered, but Marcus's app on another display has the keyboard.
+  func testForegroundKeysNeverGoToAnOpenPanelWithoutTheKeyboard() throws {
+    var a = try openPanelLease()
+    mac.front = 100; mac.keyWindow = 7; mac.activateWorks = false
+    let e = error { try self.runner.act(a) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertTrue(e?.detail.contains("does not have the keyboard") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty, "no keys sprayed into the app in front")
+    a.op = .type; a.text = "~/Downloads"; a.keys = []
+    XCTAssertEqual(error { try self.runner.act(a) }?.code, .failed)
+    XCTAssertTrue(mac.posted.isEmpty)
+    // A click needs only the panel uncovered: it lands there and brings it the keyboard.
+    var click = ActRequest(op: .click, window: 57773); click.lease = "P"; click.target = .point(CGPoint(x: 40, y: 40)); click.method = .foreground
+    _ = try runner.act(click)
+    XCTAssertFalse(mac.posted.isEmpty)
+  }
+
+  /// Review repro FOREGROUND_WRONG_KEY_WINDOW: the app comes forward but a sibling window stays key.
+  func testForegroundKeysNeverGoToASiblingThatStayedKey() throws {
+    try foregroundLease()
+    mac.front = 200; mac.keyWindow = 8; mac.raiseTakesKey = false
+    let e = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+w"); $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertTrue(e?.detail.contains("window 8 of Target stayed the key window") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty, "cmd+w never reaches the sibling")
+    XCTAssertTrue(mac.log.contains("activate 200") && mac.log.contains("raise 7"))
+    // A modal sibling holding the keyboard is named.
+    mac.blockerList = [bambuAlert(id: 8)]
+    XCTAssertEqual((error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return"); $0.method = .foreground } }?.extra["blocked_by"] as? JSON)?["window"] as? Int, 8)
+    // A pointer click does not need the key window: its point decides where it lands.
+    _ = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground }
+    XCTAssertFalse(mac.posted.isEmpty)
+    // Once raising makes the window key, the keys go.
+    mac.posted.removeAll(); mac.raiseTakesKey = true; mac.blockerList = []
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+w"); $0.method = .foreground }
+    XCTAssertFalse(mac.posted.isEmpty)
+  }
+
+  /// Review repro PALETTE_WITH_CORRECT_KEY_WINDOW: keys into the key target window are not blamed on a palette over it.
+  func testKeysToTheKeyWindowAreNotBlamedOnAPalette() throws {
+    mac.front = 100; mac.keyWindow = 7
+    mac.blockerList = [Blocker(window: WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Tools",
+                                                  frame: CGRect(x: 120, y: 120, width: 200, height: 300)), modal: false)]
+    let r = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+i"); $0.method = .event }
+    XCTAssertNil(r["blocked_by"])
+    // A point click inside the palette with no effect is blamed on it; one beside it is not.
+    mac.probes = [[0, 0, 0], [0, 0, 0]]
+    XCTAssertEqual((try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .event }["blocked_by"] as? JSON)?["title"] as? String, "Tools")
+    mac.probes = [[0, 0, 0], [0, 0, 0]]
+    XCTAssertNil(try act(.click, .point(CGPoint(x: 500, y: 300))) { $0.method = .event }["blocked_by"])
+  }
+
+  func testForegroundBlockedByAnOpenPanelOverThePointSaysSo() throws {
+    try foregroundLease()
+    mac.front = 200; mac.keyWindow = 7
+    let panel = WindowInfo(id: 57773, pid: 30442, bundle: Stacking.openSavePanelBundle, app: "Open and Save Panel Service", title: "Open",
+                           frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.windows[57773] = panel
+    mac.blockerList = [Blocker(window: panel, modal: false)]
+    let e = error { try self.act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual((e?.extra["blocked_by"] as? JSON)?["window"] as? Int, 57773)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+}
+
+
+// MARK: td-fdf86a: ref identity, per-app lock, delivery reporting, password fields, fallbacks
+
+final class SafetyTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  var refNow: Date!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", title: "Inbox", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress", "AXShowMenu"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
+    mac.nodes["field"] = NodeInfo(role: "AXTextField", value: "", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+    leases = LeaseTable()
+    refNow = t0
+    let refs = RefTable<String>(now: { [unowned self] in refNow })
+    runner = Runner(platform: mac, leases: leases, refs: refs)
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(600)))
+  }
+
+  func act(_ op: ActOp, _ target: Target?, window: UInt32 = 7, lease: String = "L", _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: window); a.lease = lease; a.target = target; edit(&a)
+    return try runner.act(a)
+  }
+  /// A ref as an ax_tree read gives it: with the role and label the agent saw.
+  func ref(_ e: String, window: UInt32 = 7) -> Target {
+    runner.refs.observe(window, size: mac.windows[window]!.frame.size)
+    return .ref(runner.refs.ref(for: e, window: window, info: mac.nodes[e]))
+  }
+  func error(_ f: () throws -> Any) -> ScreenError? {
+    do { _ = try f(); return nil } catch { return error as? ScreenError }
+  }
+
+  // 1. staleness and live identity
+
+  func testARefOlderThanAMinuteIsRefusedBeforeAnythingIsSent() {
+    let t = ref("ok")
+    refNow = t0.addingTimeInterval(61)
+    let e = error { try self.act(.click, t) }
+    XCTAssertEqual(e?.code, .staleRef)
+    XCTAssertTrue(e?.detail.contains("61 s ago") == true, e?.detail ?? "")
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") })
+    refNow = t0.addingTimeInterval(62)
+    _ = ref("ok")   // a fresh read renews the same ref
+    XCTAssertNoThrow(try act(.click, t))
+  }
+
+  func testARefWhoseLabelOrRoleChangedIsDroppedAndNamed() {
+    let t = ref("ok")
+    mac.nodes["ok"]!.label = "Delete"
+    let e = error { try self.act(.click, t) }
+    XCTAssertEqual(e?.code, .staleRef)
+    XCTAssertTrue(e?.detail.contains("\"OK\"") == true && e?.detail.contains("\"Delete\"") == true, e?.detail ?? "")
+    XCTAssertFalse(mac.log.contains("perform ok AXPress"), "the element that took its place is never pressed")
+    mac.nodes["ok"]!.label = "OK"
+    XCTAssertTrue(error { try self.act(.click, t) }?.detail.contains("not in window") == true, "the ref was dropped")
+
+    let f = ref("field")
+    mac.nodes["field"]!.role = "AXButton"
+    let r = error { try self.act(.type, f) { $0.text = "x" } }
+    XCTAssertEqual(r?.code, .staleRef)
+    XCTAssertTrue(r?.detail.contains("textField") == true && r?.detail.contains("button") == true, r?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testARefReadWithoutIdentityStillWorks() throws {
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    let t = Target.ref(runner.refs.ref(for: "ok", window: 7))
+    mac.nodes["ok"]!.label = "Renamed"
+    XCTAssertNoThrow(try act(.click, t), "nothing recorded, nothing to compare")
+  }
+
+  func testDragWaypointsAreCheckedLiveAndInsideTheWindow() throws {
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(600)))
+    let w = ref("ok")
+    mac.nodes["ok"]!.label = "Gone"
+    XCTAssertEqual(error { try self.act(.drag, .point(CGPoint(x: 10, y: 10)), lease: "F") { $0.method = .foreground; $0.to = w } }?.code, .staleRef)
+    mac.posted = []
+    let out = error { try self.act(.drag, .point(CGPoint(x: 10, y: 10)), lease: "F") { $0.method = .foreground; $0.to = .point(CGPoint(x: 900, y: 10)) } }
+    XCTAssertEqual(out?.code, .badRequest)
+    let mid = error { try self.act(.drag, .point(CGPoint(x: 10, y: 10)), lease: "F") { $0.method = .foreground; $0.waypoints = [.point(CGPoint(x: -5, y: 10))]; $0.to = .point(CGPoint(x: 20, y: 20)) } }
+    XCTAssertEqual(mid?.code, .badRequest)
+    XCTAssertFalse(mac.posted.contains { if case .mouse(.down, _, _, _, _, _) = $0 { return true }; return false }, "no button went down")
+  }
+
+  func testTheReplyNamesWhatWasActedOnAndANewTitle() throws {
+    mac.onPerform = { [unowned self] _ in mac.windows[7]!.title = "Sent" }
+    let r = try act(.click, ref("ok"))
+    XCTAssertEqual(r["acted"] as? NSDictionary, ["role": "button", "label": "OK"] as NSDictionary)
+    XCTAssertEqual(r["window_title"] as? String, "Sent")
+    mac.onPerform = nil
+    let same = try act(.click, ref("ok"))
+    XCTAssertNil(same["window_title"], "unchanged titles are not repeated")
+  }
+
+  func testAPickedElementIsNamed() throws {
+    mac.candidates = [("ok", mac.nodes["ok"]!, false, false, 7)]
+    let r = try act(.click, .point(CGPoint(x: 70, y: 65)))
+    XCTAssertEqual((r["acted"] as? JSON)?["label"] as? String, "OK")
+  }
+
+  // 2. one action per app, and checks after the wait
+
+  /// Holds an action on window 7 (pid 200) inside its press, runs `second` on another thread, and reports whether it
+  /// finished while the first was held, and what it threw.
+  func whileHeld(change: () -> Void = {}, _ second: @escaping () throws -> Any) -> (finishedEarly: Bool, error: ScreenError?) {
+    let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    let done1 = DispatchSemaphore(value: 0), done2 = DispatchSemaphore(value: 0)
+    let t = ref("ok")
+    mac.onPerform = { e in if e == "ok" { entered.signal(); release.wait() } }
+    DispatchQueue.global().async { _ = try? self.act(.click, t); done1.signal() }
+    entered.wait()
+    var thrown: ScreenError?
+    DispatchQueue.global().async {
+      do { _ = try second() } catch { thrown = error as? ScreenError }
+      done2.signal()
+    }
+    let early = done2.wait(timeout: .now() + 0.2) == .success
+    change()
+    release.signal()
+    XCTAssertEqual(done1.wait(timeout: .now() + 5), .success)
+    if !early { XCTAssertEqual(done2.wait(timeout: .now() + 5), .success) }
+    mac.onPerform = nil
+    return (early, thrown)
+  }
+
+  func addWindow8(pid: Int32) throws -> Target {
+    mac.windows[8] = WindowInfo(id: 8, pid: pid, bundle: pid == 200 ? "com.example.target" : "com.example.other", app: "Other",
+                                frame: CGRect(x: 100, y: 600, width: 300, height: 300))
+    try leases.set(Lease(id: "M", agent: Agent(name: "doc", colour: "#00a"), window: 8, expires: t0.addingTimeInterval(600)))
+    mac.nodes["b"] = NodeInfo(role: "AXButton", label: "B", actions: ["AXPress"], frame: CGRect(x: 150, y: 650, width: 60, height: 30))
+    return ref("b", window: 8)
+  }
+
+  func testTwoWindowsOfOneAppNeverActAtOnce() throws {
+    let b = try addWindow8(pid: 200)
+    let r = whileHeld { try self.act(.click, b, window: 8, lease: "M") }
+    XCTAssertFalse(r.finishedEarly, "the same app's other window waits for the first action")
+    XCTAssertNil(r.error)
+  }
+
+  func testDifferentAppsStillRunConcurrently() throws {
+    let b = try addWindow8(pid: 300)
+    let r = whileHeld { try self.act(.click, b, window: 8, lease: "M") }
+    XCTAssertTrue(r.finishedEarly)
+    XCTAssertNil(r.error)
+  }
+
+  func testEverythingIsCheckedAgainAfterWaitingForTheApp() throws {
+    let b = try addWindow8(pid: 200)
+    XCTAssertEqual(whileHeld(change: { self.mac.windows[8]!.minimized = true }) { try self.act(.click, b, window: 8, lease: "M") }.error?.code, .minimized)
+    mac.windows[8]!.minimized = false
+    XCTAssertEqual(whileHeld(change: { self.mac.locked = true }) { try self.act(.click, b, window: 8, lease: "M") }.error?.code, .locked)
+    mac.locked = false
+    XCTAssertEqual(whileHeld(change: { self.mac.windows[8] = nil }) { try self.act(.click, b, window: 8, lease: "M") }.error?.code, .noWindow)
+    _ = try addWindow8(pid: 200)
+    XCTAssertEqual(whileHeld(change: { self.mac.hidden.insert("com.example.target") }) { try self.act(.click, b, window: 8, lease: "M") }.error?.code, .hiddenApp)
+    XCTAssertFalse(mac.log.contains("perform b AXPress"))
+  }
+
+  // 3. retryable and typed_chars
+
+  func testRetryableSaysWhetherInputLeftTheHelper() throws {
+    mac.keyWindow = 8
+    let before = error { try self.act(.type, nil) { $0.text = "x" } }
+    XCTAssertEqual(before?.code, .needsForeground)
+    XCTAssertEqual(before?.retryable, true)
+    XCTAssertEqual(Wire.failure(1, before!)["retryable"] as? Bool, true)
+    mac.keyWindow = 7
+
+    mac.axResult = .failed("cannot complete")
+    let after = error { try self.act(.click, self.ref("ok")) }
+    XCTAssertEqual(after?.code, .failed)
+    XCTAssertEqual(after?.retryable, false, "an uncertain press may have happened")
+    mac.axResult = .ok
+
+    // A refusal with the same code before anything went is still retryable: decided by delivery, not the code.
+    mac.nodes["ok"]!.actions = ["AXShowMenu"]
+    let none = error { try self.act(.click, self.ref("ok")) { $0.method = .ax } }
+    XCTAssertEqual(none?.code, .failed)
+    XCTAssertEqual(none?.retryable, true)
+  }
+
+  func testInterruptedTypingSaysHowManyCharactersWent() throws {
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      if case let .key(k) = e, k.down { downs += 1; if downs == 3 { _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1)) } }
+    }
+    let e = error { try self.act(.type, nil) { $0.text = "secret-ish" } }
+    XCTAssertEqual(e?.code, .userActive)
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 3)
+    XCTAssertEqual(e?.retryable, false)
+    let wire = Wire.failure(9, e!)
+    XCTAssertEqual(wire["typed_chars"] as? Int, 3)
+    XCTAssertFalse("\(wire)".contains("secret"), "typed text is never repeated")
+  }
+
+  func testStoppedMidTypingCountsToo() throws {
+    var downs = 0
+    mac.onPost = { [unowned self] e in if case let .key(k) = e, k.down { downs += 1; if downs == 2 { _ = leases.stop() } } }
+    let e = error { try self.act(.type, nil) { $0.text = "abcd" } }
+    XCTAssertEqual(e?.code, .stopped)
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 2)
+  }
+
+  // 4. password fields
+
+  func testTypingNeverStartsInAPasswordField() throws {
+    mac.focusedSecure = { true }
+    let e = error { try self.act(.type, nil) { $0.text = "hunter2" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertNil(e?.extra["typed_chars"])
+    XCTAssertFalse(e!.detail.contains("hunter2"))
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testATabIntoAPasswordFieldStopsTheRestOfTheText() throws {
+    var tabbed = false
+    mac.onPost = { e in if case let .key(k) = e, k.keyCode == 48, k.down { tabbed = true } }
+    mac.focusedSecure = { tabbed }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "user\tpassw0rd" } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 5, "user and the Tab")
+    XCTAssertEqual(e?.retryable, false)
+    let chars = mac.posted.compactMap { e -> String? in if case let .key(k) = e, k.down { return k.unicode ?? "⇥" }; return nil }.joined()
+    XCTAssertEqual(chars, "user⇥")
+    XCTAssertFalse(e!.detail.contains("passw0rd"))
+  }
+
+  func testAReturnIntoAPasswordFieldStopsToo() throws {
+    var returned = false
+    mac.onPost = { e in if case let .key(k) = e, k.keyCode == 36, k.down { returned = true } }
+    mac.focusedSecure = { returned }
+    let e = error { try self.act(.type, nil) { $0.text = "me\nhidden" } }
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 3)
+  }
+
+  func testAPointClickOnAPasswordFieldIsRefused() throws {
+    let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+    mac.candidates = [("pw", pw, false, true, 7)]
+    let e = error { try self.act(.click, .point(CGPoint(x: 100, y: 110))) }
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    let ev = error { try self.act(.click, .point(CGPoint(x: 100, y: 110))) { $0.method = .event } }
+    XCTAssertEqual(ev?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains("focus pw"))
+  }
+
+  func testOnlyElementsOfTheNamedWindowArePicked() throws {
+    mac.candidates = [("other", NodeInfo(role: "AXButton", label: "X", actions: ["AXPress"]), false, false, nil),
+                      ("pw", NodeInfo(role: "AXSecureTextField"), false, true, 9)]
+    _ = try act(.click, .point(CGPoint(x: 10, y: 10)))
+    XCTAssertFalse(mac.log.contains("perform other AXPress"), "an element that will not name its window is not pressed")
+    XCTAssertFalse(mac.posted.isEmpty, "and another window's password field does not block this window's click")
+  }
+
+  // 7. background typing, web press fallback, web menus
+
+  func testTypingByRefIntoANonKeyWindowClicksTheFieldFirst() throws {
+    mac.keyWindow = 8
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { mac.keyWindow = 7 } }
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["focus_click"] as? Bool, true)
+    let first = mac.posted.first { if case .mouse(.down, _, _, _, _, _) = $0 { return true }; return false }
+    if case let .mouse(_, _, global, _, _, _)? = first { XCTAssertEqual(global, CGPoint(x: 250, y: 212)) } else { XCTFail("no click") }
+    XCTAssertTrue(mac.posted.contains { if case let .key(k) = $0 { return k.unicode == "h" }; return false })
+  }
+
+  func testTheFocusClickFallsBackToNeedsForegroundAndNeverClicksAButton() throws {
+    mac.keyWindow = 8
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    XCTAssertEqual(error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }?.code, .needsForeground, "still not key after the click")
+    XCTAssertFalse(mac.posted.contains { if case .key = $0 { return true }; return false })
+    mac.posted = []
+    mac.candidates = [("send", NodeInfo(role: "AXButton", label: "Send", actions: ["AXPress"]), false, false, 7), ("field", mac.nodes["field"]!, false, true, 7)]
+    XCTAssertEqual(error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }?.code, .needsForeground)
+    XCTAssertTrue(mac.posted.isEmpty, "a button over the field is never clicked")
+    mac.nodes["ok"]!.actions = ["AXPress"]
+    XCTAssertEqual(error { try self.act(.type, self.ref("ok")) { $0.text = "hi" } }?.code, .needsForeground)
+    XCTAssertTrue(mac.posted.isEmpty, "only text roles get the click")
+  }
+
+  func testAnUnsupportedPressBecomesAClickAndAnUncertainOneIsNeverRepeated() throws {
+    mac.axResult = .unsupported("web")
+    let r = try act(.click, ref("ok"))
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(r["fallback"] as? String, "event")
+    XCTAssertEqual(mac.posted.filter { if case .mouse(.down, _, _, _, _, _) = $0 { return true }; return false }.count, 1)
+    mac.posted = []
+    mac.axResult = .failed("cannot complete")
+    XCTAssertEqual(error { try self.act(.click, self.ref("ok")) }?.code, .failed)
+    XCTAssertTrue(mac.posted.isEmpty)
+    mac.axResult = .unsupported("web")
+    XCTAssertEqual(error { try self.act(.click, self.ref("ok")) { $0.method = .ax } }?.code, .failed, "method ax never becomes an event")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testShowMenuIsSkippedInsideAWebArea() throws {
+    mac.webArea = ["ok"]
+    let r = try act(.click, ref("ok")) { $0.button = .right; $0.method = .ax }
+    XCTAssertFalse(mac.log.contains("perform ok AXShowMenu"))
+    XCTAssertEqual(r["fallback"] as? String, "event")
+    XCTAssertTrue(mac.posted.contains { if case .mouse(.down, .right, _, _, _, _) = $0 { return true }; return false })
+    mac.posted = []
+    mac.candidates = [("ok", mac.nodes["ok"]!, false, false, 7)]
+    _ = try act(.click, .point(CGPoint(x: 70, y: 65))) { $0.button = .right; $0.method = .ax }
+    XCTAssertFalse(mac.log.contains("perform ok AXShowMenu"))
+    XCTAssertFalse(mac.posted.isEmpty)
+    mac.webArea = []
+    _ = try act(.click, ref("ok")) { $0.button = .right; $0.method = .ax }
+    XCTAssertTrue(mac.log.contains("perform ok AXShowMenu"), "outside a web page it is still used")
+  }
+}
+
+/// The actions audit against vercel-labs/agent-desktop (td-aa128c): crashes, false failures and unsafe input it found.
+final class AuditActionTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+  let f = CGRect(x: 150, y: 150, width: 60, height: 30)
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress"], frame: f)
+    mac.nodes["field"] = NodeInfo(role: "AXTextField", value: "", frame: f)
+    leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(60)))
+  }
+
+  func ref(_ e: String) -> Target {
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    return .ref(runner.refs.ref(for: e, window: 7))
+  }
+  func act(_ op: ActOp, _ target: Target?, lease: String = "L", _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: 7); a.lease = lease; a.target = target; edit(&a)
+    return try runner.act(a)
+  }
+  func verb(_ e: String, _ name: String) throws -> JSON { try act(.action, ref(e)) { $0.action = name } }
+  func error(_ f: () throws -> Any) -> ScreenError? {
+    do { _ = try f(); return nil } catch { return error as? ScreenError }
+  }
+
+  // MARK: Chromium web tabs
+
+  func testCheckingAChromiumTabPressesItAndNeverWritesItsValue() throws {
+    mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", subrole: "AXTabButton", label: "Inbox", value: "0", actions: ["AXPress"], frame: f)
+    mac.onPress = { [unowned self] e in if e == "tab" { mac.values["tab"] = "1" } }
+    let r = try verb("tab", "check")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("attr tab") }, "AXValue on a Chromium tab crashes the browser")
+    XCTAssertTrue(mac.log.contains("perform tab AXPress"))
+    // An ordinary radio button still takes the value write first.
+    mac.nodes["radio"] = NodeInfo(role: "AXRadioButton", label: "Left", value: "0", actions: ["AXPress"], frame: f)
+    _ = try verb("radio", "check")
+    XCTAssertTrue(mac.log.contains("attr radio AXValue=int(1)"))
+  }
+
+  // MARK: outline rows
+
+  /// A Finder or Mail outline row: no AXExpand, unsettable disclosure attributes, and its triangle inside a cell.
+  func outlineRow(press: AXOutcome) {
+    mac.nodes["row"] = NodeInfo(role: "AXRow", label: "Documents", frame: f)
+    mac.nodes["cell"] = NodeInfo(role: "AXCell", frame: f)
+    mac.nodes["tri"] = NodeInfo(role: "AXDisclosureTriangle", actions: ["AXPress"], frame: f)
+    mac.parents = ["cell": "row", "tri": "cell"]
+    mac.states["row"] = AXState(expanded: false)
+    mac.attrResults = ["AXDisclosing": .unsupported("AXDisclosing is not settable"), "AXExpanded": .unsupported("AXExpanded is not settable")]
+    mac.performResults["AXPress"] = press
+  }
+
+  func testExpandingAnOutlineRowPressesTheTriangleInsideItsCellAndJudgesByReadback() throws {
+    outlineRow(press: .failed("AXError -25205"))   // what Finder's triangle answers to a press that worked
+    mac.onPerform = { [unowned self] e in if e == "tri" { mac.states["row"]?.expanded = true } }
+    let r = try verb("row", "expand")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") }, ["perform tri AXPress"])
+  }
+
+  func testAFailedTrianglePressThatChangedNothingIsUncertain() {
+    outlineRow(press: .failed("AXError -25200"))
+    let e = error { try self.verb("row", "collapse") }
+    XCTAssertNil(e, "already collapsed: nothing to do")
+    let open = error { try self.verb("row", "expand") }
+    XCTAssertEqual(open?.code, .failed)
+    XCTAssertTrue(open?.detail.contains("may have happened") == true, open?.detail ?? "")
+    XCTAssertEqual(mac.log.filter { $0 == "perform tri AXPress" }.count, 1, "never pressed twice")
+  }
+
+  func testExpandUsesTheElementsOwnActionFirst() throws {
+    mac.nodes["group"] = NodeInfo(role: "AXGroup", label: "Details", actions: ["AXExpand", "AXCollapse", "AXPress"], frame: f)
+    mac.states["group"] = AXState(expanded: false)
+    mac.onPerform = { [unowned self] e in mac.states[e]?.expanded = true }
+    XCTAssertEqual(try verb("group", "expand")["effect"] as? String, "changed")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") || $0.hasPrefix("attr") }, ["perform group AXExpand"])
+  }
+
+  func testARowThatTakesAPressIsPressedBeforeItsTriangle() throws {
+    outlineRow(press: .ok)
+    mac.nodes["row"]!.actions = ["AXPress"]
+    mac.onPress = { [unowned self] e in if e == "row" { mac.states["row"]?.expanded = true } }
+    XCTAssertEqual(try verb("row", "expand")["effect"] as? String, "changed")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") }, ["perform row AXPress"])
+  }
+
+  // MARK: drags
+
+  func testACancelledDragGoesBackAndReleasesWhereItStarted() throws {
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(600)))
+    var drags = 0
+    mac.onPost = { [unowned self] ev in
+      if case .mouse(.drag, _, _, _, _, _) = ev { drags += 1; if drags == 5 { _ = leases.noteUserInput(window: nil, now: t0.addingTimeInterval(1)) } }
+    }
+    let e = error { try self.act(.drag, .point(CGPoint(x: 10, y: 10)), lease: "F") { $0.method = .foreground; $0.to = .point(CGPoint(x: 300, y: 300)) } }
+    XCTAssertEqual(e?.code, .userActive)
+    let origin = CGPoint(x: 110, y: 110)
+    let mice = mac.posted.compactMap { ev -> (MouseKind, CGPoint)? in if case let .mouse(k, _, g, _, _, _) = ev { return (k, g) }; return nil }
+    let ups = mice.filter { $0.0 == .up }
+    XCTAssertEqual(ups.count, 1)
+    XCTAssertEqual(ups.first?.1, origin, "released where it started, never over whatever is midway")
+    XCTAssertEqual(mice.suffix(2).map(\.0), [.drag, .up])
+    XCTAssertEqual(mice.suffix(2).map(\.1), [origin, origin])
+  }
+
+  // MARK: session shortcuts
+
+  func testSessionShortcutsAreNeverSentWhicheverWayTheyAreBuilt() throws {
+    mac.menu = [(MenuShortcut(char: "\u{8}", virtualKey: 51, modifiers: 1), "File > Empty Trash"), (MenuShortcut(char: "Q"), "Target > Quit Target")]
+    for (mods, code) in [([Modifier.cmd, .shift], UInt16(12)), ([.cmd, .opt], 53), ([.ctrl, .cmd], 12), ([.shift, .cmd], 51), ([.cmd, .shift, .opt, .ctrl], 51)] {
+      for method in [InputMethod.auto, .foreground] {
+        let e = error { try self.act(.keys, nil) { $0.keys = [Keys.Combo(mods: mods, keyCode: code, char: nil)]; $0.method = method } }
+        XCTAssertEqual(e?.code, .badRequest, "\(mods) \(code)")
+        XCTAssertEqual(e?.extra["reason"] as? String, "blocked_shortcut")
+        XCTAssertEqual(e?.retryable, false)
+      }
+    }
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("menu") || $0.hasPrefix("activate") })
+    let r = try act(.keys, nil) { $0.keys = [try! Keys.parseCombo("cmd+q")] }
+    XCTAssertEqual(r["menu_item"] as? String, "Target > Quit Target", "plain cmd+q is allowed")
+  }
+
+  // MARK: grants, disabled refs, unadvertised actions, closed windows
+
+  func testApiDisabledIsNoGrantAndNeverFallsBackToEvents() {
+    XCTAssertTrue(AXCode.grade(AXCode.apiDisabled, write: false).isDenied)
+    XCTAssertTrue(AXCode.grade(AXCode.apiDisabled, write: true).isDenied)
+    XCTAssertFalse(AXCode.grade(AXCode.failure, write: false).isDenied)
+    mac.performResults["AXPress"] = AXCode.grade(AXCode.apiDisabled, write: false)
+    let e = error { try self.act(.click, self.ref("ok")) }
+    XCTAssertEqual(e?.code, .noGrant)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty, "an event fallback needs the same grant")
+    mac.performResults = [:]
+    mac.setResult = .denied
+    XCTAssertEqual(error { try self.act(.setValue, self.ref("field")) { $0.text = "x" } }?.code, .noGrant)
+    mac.nodes["box"] = NodeInfo(role: "AXCheckBox", label: "Wrap", value: "0", actions: ["AXPress"], frame: f)
+    mac.attrResults["AXValue"] = .denied
+    XCTAssertEqual(error { try self.verb("box", "check") }?.code, .noGrant)
+    XCTAssertFalse(mac.log.contains("perform box AXPress"))
+  }
+
+  func testADisabledRefIsRefusedBeforeAnythingIsSent() throws {
+    mac.nodes["ok"]!.enabled = false
+    for (op, edit) in [(ActOp.click, { (_: inout ActRequest) in }), (.press, { _ in }), (.type, { $0.text = "x" }), (.setValue, { $0.text = "x" }),
+                       (.focus, { _ in }), (.action, { $0.action = "check" }), (.action, { $0.action = "scroll_to" })] as [(ActOp, (inout ActRequest) -> Void)] {
+      let e = error { try self.act(op, self.ref("ok"), edit) }
+      XCTAssertEqual(e?.code, .failed, "\(op)")
+      XCTAssertEqual(e?.retryable, false)
+      XCTAssertEqual(e?.extra["reason"] as? String, "disabled")
+      XCTAssertTrue(e?.detail.contains("disabled") == true && e?.detail.contains("\"OK\"") == true, e?.detail ?? "")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("set") || $0.hasPrefix("focus") || $0.hasPrefix("glide") })
+    XCTAssertTrue(mac.posted.isEmpty)
+    mac.nodes["ok"]!.enabled = true
+    XCTAssertNoThrow(try act(.click, ref("ok")))
+  }
+
+  func testScrollToNeedsTheActionAdvertised() throws {
+    mac.nodes["row"] = NodeInfo(role: "AXRow", label: "Far", actions: [], frame: f)
+    let e = error { try self.verb("row", "scroll_to") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertFalse(mac.log.contains("perform row AXScrollToVisible"))
+    mac.nodes["row"]!.actions = ["AXScrollToVisible"]
+    _ = try verb("row", "scroll_to")
+    XCTAssertTrue(mac.log.contains("perform row AXScrollToVisible"))
+  }
+
+  func testARefWhoseElementSaysItIsInAnotherWindowIsStale() throws {
+    let r = ref("ok")
+    mac.elementWindows["ok"] = 99   // the window it was read in closed; the element lingers with its old role and name
+    XCTAssertEqual(error { try self.act(.click, r) }?.code, .staleRef)
+    mac.elementWindows["ok"] = 7
+    XCTAssertEqual(error { try self.act(.click, r) }?.code, .staleRef, "the ref was dropped, not revived")
+    XCTAssertFalse(mac.log.contains("perform ok AXPress"))
+    XCTAssertNoThrow(try act(.click, ref("ok")), "a fresh read in this window works")
+    mac.elementWindows["ok"] = nil
+    XCTAssertNoThrow(try act(.click, ref("ok")), "an element that cannot say is not refused")
+  }
+
+  // MARK: WebKit select-all and line ends
+
+  func testAnIgnoredValueWriteIsReplacedThroughTheSelectionWithoutAKeyWindow() throws {
+    mac.values["field"] = "old"
+    mac.ignoreSetValue = true
+    mac.selectionResult = .ok
+    mac.keyWindow = 8   // another window is key: cmd+a and typing would go there
+    let r = try act(.setValue, ref("field")) { $0.text = "new" }
+    XCTAssertEqual(r["fallback"] as? String, "selected_text")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(mac.values["field"], "new")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("menu") || $0.hasPrefix("focus") })
+  }
+
+  func testARefusedSelectionWriteFallsBackToTheKeyboard() throws {
+    mac.values["field"] = "old"
+    mac.ignoreSetValue = true
+    mac.menu = [(MenuShortcut(char: "A"), "Edit > Select All")]
+    mac.onPost = { [unowned self] ev in if case .key(let k) = ev, k.down, let s = k.unicode { mac.values["field", default: ""] += s } }
+    let r = try act(.setValue, ref("field")) { $0.text = "x" }
+    XCTAssertTrue(mac.log.contains("replace-selection field x"))
+    XCTAssertTrue(mac.log.contains("menu Edit > Select All"))
+    XCTAssertEqual(r["fallback"] as? String, "events")
+  }
+
+  func testLineEndsAreNormalisedWhenReadingBack() throws {
+    XCTAssertTrue(Runner<FakeMac>.sameText("a\r\nb\rc", "a\nb\nc"))
+    XCTAssertFalse(Runner<FakeMac>.sameText("a\nb", "ab"))
+    mac.storesNewlines = true
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    let r = try act(.setValue, ref("field")) { $0.text = "one\r\ntwo"; $0.confirm = true }
+    XCTAssertEqual(r["confirmed"] as? String, "ax_confirm", "a field that stores \\n accepted the text")
+    // The selection fallback counts a \r\n write that reads back as \n as landed.
+    mac.values["field"] = "old"
+    mac.ignoreSetValue = true
+    mac.selectionResult = .ok
+    let s = try act(.setValue, ref("field")) { $0.text = "x\ry" }
+    XCTAssertEqual(s["fallback"] as? String, "selected_text")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  // MARK: Review fixes
+
+  func testNilWindowPasswordFieldIsRefusedOnPointClicks() throws {
+    let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: f)
+    mac.candidates = [("pw", pw, false, true, nil)]
+    XCTAssertEqual(error { try self.act(.click, .point(CGPoint(x: 60, y: 60))) }?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(error { try self.act(.click, .point(CGPoint(x: 60, y: 60))) { $0.method = .event } }?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testDeniedAndUnresponsiveReadsPreserveTheRef() throws {
+    let r = ref("ok")
+    mac.liveReadOverride["ok"] = .denied
+    let denied = error { try self.act(.click, r) }
+    XCTAssertEqual(denied?.code, .noGrant)
+    XCTAssertEqual(denied?.retryable, false)
+    mac.liveReadOverride["ok"] = .unresponsive
+    let hung = error { try self.act(.click, r) }
+    XCTAssertEqual(hung?.code, .timeout)
+    XCTAssertEqual(hung?.retryable, true)
+    mac.liveReadOverride["ok"] = nil
+    XCTAssertNoThrow(try act(.click, r), "the ref was not dropped by transient or grant errors")
+  }
+
+  func testUnsupportedPressFallbackRefusesCoveredOrSecureTargets() throws {
+    mac.axResult = .unsupported("web")
+    let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: f)
+    mac.candidates = [("pw", pw, false, true, 7)]
+    XCTAssertEqual(error { try self.act(.click, self.ref("ok")) }?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+    let cover = NodeInfo(role: "AXButton", label: "Cover", actions: ["AXPress"], frame: f)
+    mac.candidates = [("cover", cover, false, false, 7)]
+    XCTAssertEqual(error { try self.act(.click, self.ref("ok")) }?.code, .failed)
+    XCTAssertTrue(mac.posted.isEmpty, "never clicks a different control covering the ref")
+  }
+
+  func testBlockedSessionMenuItemRefIsRefused() throws {
+    mac.nodes["logout"] = NodeInfo(role: "AXMenuItem", label: "Log Out…", actions: ["AXPress"], frame: f,
+                                   shortcut: MenuShortcut(char: "Q", modifiers: 1))
+    let e = error { try self.act(.click, self.ref("logout")) }
+    XCTAssertEqual(e?.code, .badRequest)
+    XCTAssertEqual(e?.extra["reason"] as? String, "blocked_shortcut")
+    XCTAssertFalse(mac.log.contains("perform logout AXPress"))
+  }
+
+  func testUntargetedPrintableKeysStopInPasswordFieldWhileEscapeWorks() throws {
+    mac.focusedSecure = { true }
+    let e = error { try self.act(.keys, nil) { $0.keys = [try! Keys.parseCombo("a")] } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertNoThrow(try act(.keys, nil) { $0.keys = [try! Keys.parseCombo("escape")] })
+    XCTAssertFalse(mac.posted.isEmpty)
+  }
+
+  func testOffWindowRefIsRefusedForPointerEvents() throws {
+    mac.nodes["off"] = NodeInfo(role: "AXButton", label: "Off", frame: CGRect(x: 900, y: 900, width: 40, height: 20))
+    XCTAssertEqual(error { try self.act(.click, self.ref("off")) { $0.method = .event } }?.code, .badRequest)
+    XCTAssertEqual(error { try self.act(.drag, self.ref("ok")) { $0.method = .event; $0.to = self.ref("off") } }?.code, .badRequest)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+}

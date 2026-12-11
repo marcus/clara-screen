@@ -1,0 +1,430 @@
+// The running helper: op handlers over the socket, and the watchers that push events.
+import AppKit
+import ScreenCore
+
+final class Helper {
+  let leases = LeaseTable()
+  let refs = RefTable<El>()
+  let overlay = Overlay()
+  let tap = InputTap()
+  lazy var platform = MacPlatform(overlay: overlay)
+  lazy var runner = Runner(platform: platform, leases: leases, refs: refs)
+  var server: Server!
+  private let grantWatch = GrantWatch { (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()) }
+  /// Stopped survives a restart (KeepAlive, doctor, install): only re-arming clears it.
+  private let stoppedFlag = supportDir + "/stopped"
+  private var announced: [UInt32: Int] = [:]   // last generation broadcast per leased window
+  private var tracked: [String: CGRect] = [:]   // lease id -> last outline frame
+  private let trackLock = NSLock()
+  private struct Cached { let text: String; let refs: Int; let truncated: Bool; let omitted: Int; let element: JSON?; let at: Date }
+  private var axCache: [String: Cached] = [:]
+  private let cacheLock = NSLock()
+
+  func start() throws {
+    if FileManager.default.fileExists(atPath: stoppedFlag) { _ = leases.stop(); overlay.stopped(true) }
+    let fd = try Server.makeSocket(at: socketPath)
+    server = Server { [unowned self] req, _ in try handle(req) }
+    server.serve(fd: fd)
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
+    Session.shared.onChange = { [unowned self] locked in server.broadcast(["event": locked ? "locked" : "unlocked"]) }
+    Session.shared.start()
+    overlay.onStopAgent = { [unowned self] name in stopAgent(name) }
+    overlay.onRearm = { [unowned self] in arm() }
+    tap.foregroundHeld = { [unowned self] in leases.foregroundLease != nil }
+    tap.onStopKey = { [unowned self] in stop(reason: "stop_key") }
+    tap.anyLease = { [unowned self] in !leases.isEmpty }
+    tap.onSwitchInput = { [unowned self] at, click in leases.noteSwitchInput(now: at, click: click) }
+    tap.onSwitchPlaced = { [unowned self] at, pid in leases.placeSwitchInput(at: at, pid: pid) }
+    runner.trace = { log($0) }
+    runner.onLateFocus = { [unowned self] e in
+      log("late focus: \(e["app"] ?? "?") came forward \(e["after_ms"] ?? "?") ms after an action by \(e["name"] ?? "?"); restored=\(e["restored"] ?? false)")
+      server.broadcast(e)
+    }
+    tap.onUser = { [unowned self] window, pid, kind in
+      if leases.noteUserInput(window: window, now: Date(), kind: kind) {
+        var e: JSON = ["event": "user_input", "kind": kind]
+        e["window"] = window.map { Int($0) } ?? NSNull(); e["pid"] = pid.map { Int($0) } ?? NSNull()
+        server.broadcast(e)
+      }
+    }
+    watchGrants()
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "clara-screen.watch"))
+    timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+    var ticks = 0
+    timer.setEventHandler { [unowned self] in
+      ticks += 1
+      watchLeases()
+      if ticks % 6 == 0 { DispatchQueue.main.async { self.watchGrants() } }
+      if ticks % 120 == 0 { prune() }
+      if ticks % 1200 == 0 { Capture.sweep() }
+    }
+    timer.resume()
+    keep = timer
+    let grants = grantWatch.read()
+    log("clara-screen \(helperVersion) listening on \(socketPath); ax=\(grants.ax) screen=\(grants.screen) skylight=\(slPostToPid != nil) windowLocation=\(setWindowLocation != nil)")
+  }
+  private var keep: Any?
+
+  // MARK: ops
+
+  func handle(_ r: Request) throws -> JSON {
+    hiddenApps.update(r.strings("hidden_bundles"))
+    switch r.op {
+    case "hello": return hello()
+    case "windows":
+      if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
+      let list = Windows.list(displays: Displays.current()) { [leases] w in leases.lease(forWindow: w)?.agent.id }
+      return ["windows": list]
+    case "capture": return try capture(r)
+    case "ax_tree": return try axTree(r)
+    case "act":
+      let a = try ActRequest.parse(r)
+      invalidate(a.window)
+      defer { invalidate(a.window) }
+      return try runner.act(a)
+    case "lease_set": return try leaseSet(r)
+    case "lease_clear":
+      let id = try r.require(r.string("lease"), "lease")
+      if let l = leases.clear(id) { dropped([l]) }
+      return [:]
+    case "cursor": return try cursor(r)
+    case "window_manage": return try windowManage(r)
+    case "stop": stop(reason: "request"); return ["armed": false]
+    case "arm": arm(); return ["armed": true]
+    default: throw ScreenError(.badRequest, "unknown op \"\(r.op)\"")
+    }
+  }
+
+  func hello() -> JSON {
+    let grants = grantWatch.read()
+    return ["helper_version": helperVersion, "protocol": protocolVersion, "pid": Int(getpid()),
+            "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
+            "displays": Displays.current().displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
+            "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
+                             "ax_window_id": AX.available, "event_tap": onMain { self.tap.running }]]
+  }
+
+  func capture(_ r: Request) throws -> JSON {
+    if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
+    let target = try r.require(r.object("target"), "target")
+    let edge = Shot.clampEdge(r.int("edge"))
+    let quality = min(1, max(0.3, r.double("quality") ?? 0.75))
+    let t0 = Date()
+    let shot = try Capture.shot(target, edge: edge, displays: Displays.current())
+    let out = r.string("out") ?? Capture.shotsDir + "/\(UUID().uuidString).jpg"
+    // Only JPEGs under the home folder: never overwrite arbitrary files, and never write to an external volume,
+    // which can raise a removable-volume prompt on Marcus's screen.
+    let std = (out as NSString).standardizingPath
+    let realDir = URL(fileURLWithPath: std).deletingLastPathComponent().resolvingSymlinksInPath().path
+    guard out.hasPrefix("/"), std == out, std.hasPrefix(NSHomeDirectory() + "/"), realDir.hasPrefix(NSHomeDirectory()),
+          !realDir.hasPrefix("/Volumes/"), [".jpg", ".jpeg"].contains(where: { std.lowercased().hasSuffix($0) }) else {
+      throw ScreenError(.badRequest, "out must be an absolute .jpg path under \(NSHomeDirectory())")
+    }
+    var image = shot.image
+    var ax: AXTree.Result?
+    if r.bool("annotate") == true, let wid = shot.window, AXIsProcessTrusted(),
+       let w = Windows.info(wid), let root = AX.window(pid: w.pid, id: wid) {
+      // Set-of-Marks: the same refs an ax_tree read gives, drawn where their elements are. Without AX the plain shot stands.
+      _ = refs.observe(wid, size: w.frame.size)
+      // Each ref records the role and label drawn, for the live identity check before an act.
+      let source = RecordingSource(LiveAX(focused: AX.focusedElement(pid: w.pid)))
+      let res = AXTree.render(root: El(e: root), source: source, clip: w.frame, maxBytes: axBytes(r), maxDepth: 40,
+                              options: AXTree.Options(inline: true)) { self.refs.ref(for: $0, window: wid, info: source.last($0)) }
+      let targets = res.marks.filter { $0.frame.intersects(shot.frame) }
+        .map { (ref: $0.ref, rect: Marks.toPixels($0.frame, frame: shot.frame, scale: shot.scale)) }
+      if let marked = Capture.annotate(image, targets: targets, pixelsPerPoint: CGFloat(shot.scale)) { image = marked }
+      ax = res
+    }
+    let bytes = try Capture.writeJPEG(image, quality: quality, to: out)
+    var reply: JSON = ["path": out, "size": ["width": shot.image.width, "height": shot.image.height], "scale": shot.scale,
+                       "frame": rectJSON(shot.frame), "bytes": bytes, "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    if let w = shot.window {
+      reply["window"] = Int(w)
+      // The window's own size: a display_region shot covers only its on-screen part, and observing that size would
+      // bump the generation and drop the refs just drawn on it.
+      reply["generation"] = refs.observe(w, size: (shot.windowFrame ?? shot.frame).size).generation
+      if let wf = shot.windowFrame { reply["window_frame"] = rectJSON(wf) }
+    }
+    if let d = shot.display { reply["display"] = Int(d) }
+    if let fit = shot.fit { reply["fit"] = fit }
+    if let ax { reply["ax"] = ax.text; reply["refs"] = ax.refs; reply["truncated"] = ax.truncated }
+    return reply
+  }
+
+  private func axBytes(_ r: Request) -> Int {
+    min(64 * 1024, max(512, r.int("max_bytes") ?? AXTree.defaultMaxBytes))
+  }
+
+  func axTree(_ r: Request) throws -> JSON {
+    if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
+    guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted; run clara-screen doctor") }
+    let wid = try r.require(r.windowID("window"), "window")
+    guard let w = Windows.info(wid) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
+    if hiddenApps.contains(w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
+    if w.minimized { throw ScreenError(.minimized, "window \(wid) is minimized") }
+    let menubar = r.bool("menubar") ?? false
+    let maxBytes = axBytes(r)
+    let inline = r.bool("inline") == true
+    let maxDepth = min(80, max(1, r.int("max_depth") ?? 40))
+    func nonEmpty(_ k: String) -> String? { r.string(k).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } }
+    let ref = nonEmpty("ref"), query = nonEmpty("query"), role = nonEmpty("role")
+    let exactName = nonEmpty("exact_name")
+    let skeleton = r.bool("skeleton") ?? false
+    if r.raw["exact_name"] != nil, exactName == nil || role == nil || ref != nil || query != nil || menubar {
+      throw ScreenError(.badRequest, "exact_name needs a name and role for a whole-window read")
+    }
+    let gen = refs.observe(wid, size: w.frame.size).generation
+    // Filtered and scoped reads are cached apart from full ones. The window number leads, for invalidate.
+    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
+    if exactName == nil, r.bool("fresh") != true, let c = cacheLock.withLock({ axCache[key] }), Date().timeIntervalSince(c.at) < 3 {
+      var reply: JSON = ["text": c.text, "refs": c.refs, "generation": gen, "truncated": c.truncated, "cached": true, "window": Int(wid)]
+      if let e = c.element { reply["element"] = e }
+      if c.omitted > 0 { reply["omitted"] = c.omitted }
+      return reply
+    }
+    let t0 = Date()
+    if AX.enableWebAccessibility(pid: w.pid) { Thread.sleep(forTimeInterval: 0.4) }
+    let root: AXUIElement?
+    if let ref {
+      let e = try refs.resolve(ref, window: wid)
+      guard AX.info(e.e) != nil else {
+        refs.drop(ref, window: wid)
+        throw ScreenError(.staleRef, "\(ref) is no longer in the window; read it again")
+      }
+      root = e.e
+    } else if menubar {
+      root = AX.menuBar(pid: w.pid)
+    } else {
+      root = AX.window(pid: w.pid, id: wid)
+    }
+    guard let root else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility \(menubar ? "menu bar" : "window") for \(wid)") }
+    let focused = AX.focusedElement(pid: w.pid)
+    // Menus report 0×0 frames while closed, and so does a background-launched app's whole menu bar.
+    // Frames on lines are window-local; menu bar frames are on the screen, so they carry none. A read gets 6 seconds.
+    let options = AXTree.Options(allowZeroFrame: menubar, query: query, role: role, exactName: exactName, includeRoot: ref != nil,
+                                 inline: inline, windowFrame: menubar ? nil : w.frame, skeleton: skeleton, breadcrumbs: true,
+                                 collapseAppleMenu: menubar, deadline: Date().addingTimeInterval(6))
+    // What is open over a whole window (sheets, dialogs, popovers, a menu) leads the text. A context or pop-up menu is
+    // not in the window's tree, so it is also read in full after the window.
+    let open = ref == nil && !menubar && exactName == nil ? AX.openSurfaces(window: w) : []
+    let menu = open.first { (AX.attr($0, kAXRoleAttribute) as? String) == kAXMenuRole }
+    let surface = ref == nil && !menubar ? (exactName == nil ? menu : AX.openMenu(window: w)).map(El.init) : nil
+    let res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: menubar ? nil : w.frame,
+                            maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface, surfaces: open.map(El.init)) {
+      self.refs.ref(for: $0, window: wid, info: $1)
+    }
+    let surfaces: [JSON] = res.surfaces.map { s in
+      var j: JSON = ["ref": s.ref, "role": s.info.role, "label": AXTree.displayLabel(s.info)]
+      if !s.info.subrole.isEmpty { j["subrole"] = s.info.subrole }
+      if let f = s.info.frame {
+        j["frame"] = rectJSON(f)
+        j["localFrame"] = rectJSON(CGRect(x: f.minX - w.frame.minX, y: f.minY - w.frame.minY, width: f.width, height: f.height))
+      }
+      return j
+    }
+    let element = ref.flatMap { AX.elementJSON(root, ref: $0, window: w.frame, focused: focused) }
+    // An open surface comes and goes quickly, and a timed-out read is incomplete, so neither is cached.
+    if exactName == nil, surfaces.isEmpty, !res.timedOut {
+      cacheLock.withLock { axCache[key] = Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, element: element, at: Date()) }
+    }
+    var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "cached": false,
+                       "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    if let element { reply["element"] = element }
+    if let uniqueRef = res.uniqueRef { reply["unique_ref"] = uniqueRef }
+    if !surfaces.isEmpty { reply["surfaces"] = surfaces }
+    if res.omitted > 0 { reply["omitted"] = res.omitted }
+    if res.timedOut { reply["timed_out"] = true }
+    return reply
+  }
+
+  /// Restore, minimize, close, move or resize a window through accessibility, then report what it became.
+  func windowManage(_ r: Request) throws -> JSON {
+    if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
+    guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted; run clara-screen doctor") }
+    let wid = try r.require(r.windowID("window"), "window")
+    guard let w = Windows.info(wid) else { throw ScreenError(.noWindow, "window \(wid) is gone") }
+    if hiddenApps.contains(w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
+    let actions = ["restore", "minimize", "close", "move", "resize"]
+    guard let action = r.string("action"), actions.contains(action) else {
+      throw ScreenError(.badRequest, "window_manage needs action: one of \(actions.joined(separator: ", "))")
+    }
+    // Arguments first, so a bad request changes nothing.
+    var point = CGPoint.zero, size = CGSize.zero
+    if action == "move" {
+      guard let x = r.double("x"), let y = r.double("y"), x.isFinite, y.isFinite else { throw ScreenError(.badRequest, "move needs finite x and y") }
+      point = CGPoint(x: x, y: y)
+    }
+    if action == "resize" {
+      guard let wd = r.double("width"), let ht = r.double("height"), wd.isFinite, ht.isFinite, wd > 0, ht > 0 else {
+        throw ScreenError(.badRequest, "resize needs finite width and height above 0")
+      }
+      size = CGSize(width: wd, height: ht)
+    }
+    // Like input, managing a window needs core's lease on it: a caller that skips core cannot close or move windows.
+    // A minimized window can be leased (Windows.info lists it), so restore works under the lease too.
+    _ = try leases.check(lease: r.string("lease"), window: wid, foreground: false, now: Date())
+    guard let el = AX.window(pid: w.pid, id: wid) else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(wid)") }
+    let focusBefore = Focus.focusedPid()
+    func set(_ attr: String, _ v: CFTypeRef) throws {
+      let err = AXUIElementSetAttributeValue(el, attr as CFString, v)
+      if err != .success { throw ScreenError(.failed, "\(w.app) refused \(action) (AXError \(err.rawValue))") }
+    }
+    switch action {
+    case "restore": try set(kAXMinimizedAttribute, kCFBooleanFalse)
+    case "minimize": try set(kAXMinimizedAttribute, kCFBooleanTrue)
+    case "close":
+      guard let b = AX.attr(el, kAXCloseButtonAttribute), CFGetTypeID(b) == AXUIElementGetTypeID() else {
+        throw ScreenError(.failed, "window \(wid) has no close button")
+      }
+      let outcome = AX.perform(b as! AXUIElement, kAXPressAction, timeout: 2)
+      if outcome.isDenied { throw ScreenError(.noGrant, "Accessibility is not granted; run clara-screen doctor") }
+      switch outcome {
+      case .ok, .stillRunning: break
+      case .unsupported(let why), .failed(let why): throw ScreenError(.failed, "close failed: \(why)")
+      }
+    case "move":
+      guard let v = AXValueCreate(.cgPoint, &point) else { throw ScreenError(.failed, "no position value") }
+      try set(kAXPositionAttribute, v)
+    default:
+      guard let v = AXValueCreate(.cgSize, &size) else { throw ScreenError(.failed, "no size value") }
+      try set(kAXSizeAttribute, v)
+    }
+    invalidate(wid)
+    // Wait briefly for the window server to show the change (minimizing animates).
+    var after = Windows.info(wid)
+    for _ in 0..<12 {
+      let done: Bool = switch action {
+      case "restore": after.map { !$0.minimized } ?? false
+      case "minimize": after?.minimized == true
+      case "close": after == nil
+      default: after.map { $0.frame != w.frame } ?? false
+      }
+      if done { break }
+      Thread.sleep(forTimeInterval: 0.05)
+      after = Windows.info(wid)
+    }
+    // Restoring can bring the app forward; Marcus's front app goes back.
+    if let focusBefore, focusBefore != w.pid, Focus.focusedPid() == w.pid { _ = Focus.activate(focusBefore) }
+    var reply: JSON = ["window": Int(wid), "action": action, "closed": after == nil, "minimized": after?.minimized ?? false]
+    if let after {
+      reply["frame"] = rectJSON(after.frame)
+      reply["generation"] = refs.observe(wid, size: after.frame.size).generation
+    } else {
+      refs.forget(wid)
+    }
+    return reply
+  }
+
+  private func invalidate(_ w: UInt32) {
+    cacheLock.withLock { axCache = axCache.filter { !$0.key.hasPrefix("\(w)/") } }
+  }
+
+  func leaseSet(_ r: Request) throws -> JSON {
+    let id = try r.require(r.string("lease"), "lease")
+    guard let agent = Agent.parse(r.raw["agent"]) else { throw ScreenError(.badRequest, "agent {name, colour} is required") }
+    let fg = r.bool("foreground") ?? false
+    let window = r.windowID("window")
+    if r.raw["window"] != nil, window == nil { throw ScreenError(.badRequest, "window must be a window number") }
+    guard fg != (window != nil) else { throw ScreenError(.badRequest, "lease_set takes window or foreground: true") }
+    let expires = r.double("expires").map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date().addingTimeInterval(60)
+    var info: WindowInfo?
+    if let window {
+      guard let w = Windows.info(window) else { throw ScreenError(.noWindow, "window \(window) is gone") }
+      if hiddenApps.contains(w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
+      info = w
+    }
+    let displaced = try leases.set(Lease(id: id, agent: agent, window: window, expires: expires))
+    dropped(displaced)
+    if let info {
+      overlay.outline(lease: id, agent: agent, window: info)
+      let gen = refs.observe(info.id, size: info.frame.size).generation
+      trackLock.withLock { tracked[id] = info.frame; announced[info.id] = announced[info.id] ?? gen }
+    }
+    if fg { overlay.foregroundBorder(agent); runner.endWatches() }
+    return ["armed": leases.armed]
+  }
+
+  func cursor(_ r: Request) throws -> JSON {
+    guard let agent = Agent.parse(r.raw["agent"]) else { throw ScreenError(.badRequest, "agent is required") }
+    let full = leases.agent(id: agent.id) ?? agent
+    let window = r.windowID("window").flatMap { Windows.info($0) }
+    overlay.cursor(agent: full, window: window, label: r.string("label"), visible: r.bool("visible") ?? true)
+    return [:]
+  }
+
+  // MARK: stop, leases ending, watchers
+
+  func stop(reason: String) {
+    FileManager.default.createFile(atPath: stoppedFlag, contents: Data(reason.utf8))
+    let gone = leases.stop()
+    overlay.stopped(true)
+    trackLock.withLock { tracked = [:] }
+    log("stopped (\(reason)); ended \(gone.count) leases")
+    server.broadcast(["event": "stop_key", "reason": reason])
+  }
+
+  func arm() {
+    try? FileManager.default.removeItem(atPath: stoppedFlag)
+    leases.arm()
+    overlay.stopped(false)
+    server.broadcast(["event": "armed", "armed": true])
+  }
+
+  func stopAgent(_ id: String) {
+    let gone = leases.clear(agent: id)
+    dropped(gone)
+    overlay.hide(agent: id)
+    server.broadcast(["event": "agent_stop", "agent": id, "leases": gone.map(\.id)])
+  }
+
+  private func dropped(_ ls: [Lease]) {
+    for l in ls {
+      if l.foreground { overlay.foregroundBorder(nil) } else { overlay.removeOutline(lease: l.id) }
+      trackLock.withLock { tracked[l.id] = nil }
+    }
+    let holders = Set(leases.all.map(\.agent.id))
+    for id in Set(ls.map(\.agent.id)) where !holders.contains(id) { overlay.hide(agent: id) }
+  }
+
+  private func watchLeases() {
+    dropped(leases.expire(now: Date()))
+    for l in leases.all {
+      guard let wid = l.window else { continue }
+      guard let w = Windows.info(wid) else {
+        refs.forget(wid)
+        _ = leases.clear(l.id); dropped([l])
+        server.broadcast(["event": "window_changed", "window": Int(wid), "closed": true])
+        continue
+      }
+      let (gen, changed) = refs.observe(wid, size: w.frame.size)
+      if changed { invalidate(wid) }
+      // Compare with what was last announced, since an act, capture or AX read may have seen the resize first.
+      let last = trackLock.withLock { () -> Int? in let l = announced[wid]; announced[wid] = gen; return l }
+      if let last, last != gen { server.broadcast(["event": "window_changed", "window": Int(wid), "generation": gen]) }
+      let moved = trackLock.withLock { () -> Bool in let m = tracked[l.id] != w.frame; tracked[l.id] = w.frame; return m }
+      if moved || changed { overlay.outline(lease: l.id, agent: l.agent, window: w) }
+    }
+    overlay.restack()
+  }
+
+  /// Forget refs and cached trees of windows that are gone.
+  private func prune() {
+    for wid in refs.windowIDs where Windows.info(wid) == nil { refs.forget(wid); invalidate(wid) }
+    let cutoff = Date().addingTimeInterval(-30)
+    cacheLock.withLock { axCache = axCache.filter { $0.value.at > cutoff } }
+    let held = Set(leases.all.compactMap(\.window))
+    trackLock.withLock { announced = announced.filter { held.contains($0.key) } }
+  }
+
+  private func watchGrants() {
+    precondition(Thread.isMainThread)
+    grantWatch.tick(tapRunning: tap.running, startTap: { _ = self.tap.start() }) { now in
+      self.server.broadcast(["event": "grants", "ax": now.ax, "screen": now.screen])
+    }
+  }
+}
+
+func log(_ s: String) {
+  let line = ISO8601DateFormatter().string(from: Date()) + " " + s + "\n"
+  FileHandle.standardError.write(Data(line.utf8))
+}

@@ -1,0 +1,116 @@
+// Things the helper watches on its own: the screen lock, its grants, Marcus's input and the stop key (a listen-only
+// session event tap; the Accessibility grant is enough for it), and the windows agents hold.
+import AppKit
+import ScreenCore
+
+final class Session {
+  static let shared = Session()
+  private let lock = NSLock()
+  private var screenLocked = false, asleep = false
+  /// Another user is at the screen (Fast User Switching): it counts as locked, since nothing here can be checked.
+  private var offConsole = false
+  var onChange: (Bool) -> Void = { _ in }
+
+  var locked: Bool { lock.withLock { Liveness.locked(screenLocked: screenLocked, asleep: asleep, offConsole: offConsole) } }
+
+  func start() {
+    let s = Liveness.session(CGSessionCopyCurrentDictionary() as? [String: Any])
+    lock.withLock { screenLocked = s.screenLocked; offConsole = s.offConsole }
+    let dnc = DistributedNotificationCenter.default()
+    dnc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.set(locked: true) }
+    dnc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in self?.set(locked: false) }
+    let nc = NSWorkspace.shared.notificationCenter
+    nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.set(asleep: true) }
+    nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.set(asleep: false) }
+    nc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.set(offConsole: true) }
+    nc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.set(offConsole: false) }
+  }
+  private func set(locked l: Bool? = nil, asleep s: Bool? = nil, offConsole o: Bool? = nil) {
+    let (before, after) = lock.withLock { () -> (Bool, Bool) in
+      let b = screenLocked || asleep || offConsole
+      if let l { screenLocked = l }
+      if let s { asleep = s }
+      if let o { offConsole = o }
+      return (b, screenLocked || asleep || offConsole)
+    }
+    if before != after { onChange(after) }
+  }
+}
+
+final class InputTap {
+  private var port: CFMachPort?
+  private let queue = DispatchQueue(label: "clara-screen.tap")
+  private var lastMove = Date.distantPast
+  var foregroundHeld: () -> Bool = { false }
+  var anyLease: () -> Bool = { false }
+  var onStopKey: () -> Void = {}
+  /// Marcus's input that could bring an app forward, leased window or not (TapClassifier.couldSwitchApps), for telling
+  /// whether an app coming forward was his doing.
+  var onSwitchInput: (_ at: Date, _ click: Bool) -> Void = { _, _ in }
+  /// The app a noted click landed in, once the window lookup is done.
+  var onSwitchPlaced: (_ at: Date, _ pid: pid_t?) -> Void = { _, _ in }
+  var onUser: (_ window: UInt32?, _ pid: pid_t?, _ kind: String) -> Void = { _, _, _ in }
+  var running: Bool { port != nil }
+
+  func start() -> Bool {
+    var mask: CGEventMask = 0
+    for t: CGEventType in [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged] {
+      mask |= 1 << t.rawValue
+    }
+    for t in TapClassifier.gestureTypes { mask |= 1 << CGEventMask(t) }
+    let me = Unmanaged.passUnretained(self).toOpaque()
+    port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask, callback: { _, type, e, me in
+      let tap = Unmanaged<InputTap>.fromOpaque(me!).takeUnretainedValue()
+      tap.handle(type, e)
+      return Unmanaged.passUnretained(e)
+    }, userInfo: me)
+    guard let port else { return false }
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
+    CGEvent.tapEnable(tap: port, enable: true)
+    return true
+  }
+
+  private func handle(_ type: CGEventType, _ e: CGEvent) {
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+      if let port { CGEvent.tapEnable(tap: port, enable: true) }
+      return
+    }
+    if TapClassifier.gestureTypes.contains(type.rawValue) { onSwitchInput(Date(), false); return }
+    let src = TapClassifier.classify(userData: e.getIntegerValueField(.eventSourceUserData), sourceState: e.getIntegerValueField(.eventSourceStateID))
+    guard src == .marcus, let kind = TapClassifier.kind(type) else { return }
+    if type == .keyDown, Keys.isStopKey(keyCode: e.getIntegerValueField(.keyboardEventKeycode), flags: e.flags) {
+      onStopKey(); return
+    }
+    if TapClassifier.couldSwitchApps(type, flags: e.flags) {
+      let now = Date()
+      onSwitchInput(now, type != .keyDown)
+      if type != .keyDown { let at = e.location; queue.async { [self] in
+        let t = Date(), pid = Windows.clickedPid(at: at)
+        if Date().timeIntervalSince(t) > 0.3 { log("tap: hit test took \(Int(Date().timeIntervalSince(t) * 1000)) ms") }
+        onSwitchPlaced(now, pid)
+      } }
+    }
+    // With nothing leased, Marcus's input concerns nobody: skip the window lookups (and their main-thread AX calls).
+    guard anyLease() else { return }
+    if kind == "move" {
+      // Pointer moves matter only while an agent holds the foreground and the real pointer.
+      guard foregroundHeld(), Date().timeIntervalSince(lastMove) > 0.2 else { return }
+      lastMove = Date()
+    }
+    let loc = e.location
+    // Work out the window off the tap's thread so the tap never times out.
+    queue.async { [self] in
+      if type == .keyDown {
+        let pid = Focus.focusedPid()
+        var wid: UInt32?
+        if let pid, let fw = AX.attr(AX.app(pid), kAXFocusedWindowAttribute), CFGetTypeID(fw) == AXUIElementGetTypeID() {
+          wid = AX.windowID(fw as! AXUIElement)
+        }
+        onUser(wid, pid, kind)
+      } else {
+        let w = Windows.top(at: loc)
+        onUser(w?.id, w?.pid, kind)
+      }
+    }
+  }
+}

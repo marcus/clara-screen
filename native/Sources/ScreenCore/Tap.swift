@@ -1,0 +1,46 @@
+// Telling Marcus's input from the helper's. Background events posted to a process never pass the session tap, so what
+// the tap sees from the HID system without our tag is Marcus. Foreground events the helper posts carry its tag.
+import CoreGraphics
+
+public enum InputSource: Equatable { case marcus, helper, other }
+
+public enum TapClassifier {
+  /// "CLARA" in ASCII, stamped in eventSourceUserData on every event the helper creates.
+  public static let tag: Int64 = 0x434C415241
+  /// kCGEventSourceStateHIDSystemState.
+  public static let hidState: Int64 = 1
+
+  public static func classify(userData: Int64, sourceState: Int64) -> InputSource {
+    if userData == tag { return .helper }
+    if sourceState == hidState { return .marcus }
+    return .other
+  }
+
+  /// Which kinds count as using a window: clicks, scrolls and keys. Pointer moves only count while the foreground lease is held.
+  public static func kind(_ t: CGEventType) -> String? {
+    switch t {
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown: "click"
+    case .scrollWheel: "scroll"
+    case .keyDown: "key"
+    case .mouseMoved, .leftMouseDragged, .rightMouseDragged: "move"
+    default: nil
+    }
+  }
+
+  /// The window server's dock-control and swipe event types (30, 31): swiping between Spaces or full-screen apps and
+  /// Mission Control gestures. Not 29, the plain gesture type, which comes with every two-finger scroll. The helper
+  /// never posts them, so every one is Marcus's.
+  public static let gestureTypes: [UInt32] = [30, 31]
+
+  /// Whether Marcus's input could bring another app forward: a click (the Dock, a window; core tells apart clicks in
+  /// his own front app by where they land), a swipe, or a key with Command or Control (Command-Tab, Spotlight).
+  /// Plain typing cannot.
+  public static func couldSwitchApps(_ t: CGEventType, flags: CGEventFlags) -> Bool {
+    if gestureTypes.contains(t.rawValue) { return true }
+    switch t {
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown: return true
+    case .keyDown: return !flags.intersection([.maskCommand, .maskControl]).isEmpty
+    default: return false
+    }
+  }
+}

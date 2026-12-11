@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Build Clara Screen.app, sign it as com.marcus.clara-screen with the Developer ID, and run it under its LaunchAgent.
+# Signing with the same identity and identifier is what keeps the Screen Recording and Accessibility grants across
+# rebuilds (phase 0: ten rebuilds with new cdhashes kept both). The bundle stays at ~/Applications/Clara Screen.app,
+# where the grants and the picker approval already point.
+#
+#   native/clara-screen/install               build, sign, (re)start, doctor
+#   native/clara-screen/install --no-restart  build and sign only
+#   native/clara-screen/install --bundles DIR build and sign Clara Screen.app and Clara Screen Test.app into DIR only
+#                                             (for the proof VM); nothing on this Mac changes
+#   native/clara-screen/install --test-app    only build and sign the test app as ~/Applications/Clara Screen Test.app;
+#                                             the helper and its job are left alone
+#   CLARA_SCREEN_SIGN_ID="..."                signing identity
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+label=com.marcus.clara-screen
+id="${CLARA_SCREEN_SIGN_ID:-Developer ID Application: Marcus Vorwaller (H5G3VW27DZ)}"
+app="$HOME/Applications/Clara Screen.app"
+support="$HOME/Library/Application Support/Clara Screen"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+uid=$(id -u)
+restart=1 bundles="" test_app=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-restart) restart=0 ;;
+    --bundles) [ -n "${2:-}" ] || { echo "install: --bundles needs a folder" >&2; exit 2; }; bundles="$2"; shift ;;
+    --test-app) test_app=1 ;;
+    *) echo "install: unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+version=$(git -C "$here" rev-parse --short HEAD 2>/dev/null || echo dev)
+
+swift build -c release --package-path "$here" >&2
+bindir="$(swift build -c release --package-path "$here" --show-bin-path)"
+
+# bundle DEST EXECUTABLE IDENTIFIER NAME UIELEMENT: assemble and sign one app bundle at DEST.
+bundle() {
+  local dest=$1 exe=$2 ident=$3 name=$4 ui=$5
+  rm -rf "$dest"
+  mkdir -p "$dest/Contents/MacOS"
+  cat > "$dest/Contents/Info.plist" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>$ident</string>
+  <key>CFBundleName</key><string>$name</string>
+  <key>CFBundleExecutable</key><string>$exe</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSUIElement</key><$ui/>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PL
+  cp "$bindir/$exe" "$dest/Contents/MacOS/$exe"
+  codesign --force -s "$id" -i "$ident" "$dest"
+  codesign -dr - "$dest" 2>&1 | grep -q "identifier \"$ident\"" || { echo "install: $dest is not signed as $ident" >&2; exit 1; }
+}
+
+if [ -n "$bundles" ]; then
+  mkdir -p "$bundles"
+  # Never the installed helper's folder: bundle() starts by deleting its target, which would skip the staging swap.
+  if [ "$(cd "$bundles" && pwd -P)" = "$(cd "$(dirname "$app")" && pwd -P)" ]; then
+    echo "install: --bundles must not be $(dirname "$app")" >&2; exit 2
+  fi
+  bundle "$bundles/Clara Screen.app" clara-screen "$label" "Clara Screen" true
+  bundle "$bundles/Clara Screen Test.app" clara-screen-test "$label-test" "Clara Screen Test" false
+  echo "built $bundles/Clara Screen.app and Clara Screen Test.app ($version)"
+  exit 0
+fi
+if [ "$test_app" = 1 ]; then
+  bundle "$HOME/Applications/Clara Screen Test.app" clara-screen-test "$label-test" "Clara Screen Test" false
+  echo "built $HOME/Applications/Clara Screen Test.app ($version)"
+  exit 0
+fi
+
+# Assemble and sign a staging bundle, then swap it in, so a KeepAlive restart never runs an unsigned binary.
+stage="$HOME/Applications/.Clara Screen.app.staging"
+# Logs, socket and images live on the internal disk: launchd refuses log paths on /Volumes/Swift (exit 78).
+mkdir -p -m 700 "$support"
+bundle "$stage" clara-screen "$label" "Clara Screen" true
+# Same path as before: the picker approval is keyed by it. rsync swaps each file by rename, so the bundle is
+# only mixed for the moment between files.
+mkdir -p "$app/Contents"
+rsync -a --delete "$stage/Contents/" "$app/Contents/"
+rm -rf "$stage"
+codesign --verify "$app" || { echo "install: $app does not verify after the swap" >&2; exit 1; }
+
+# The job. Program points inside the bundle so TCC attributes it to com.marcus.clara-screen.
+new=$(mktemp)
+cat > "$new" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>Program</key><string>$app/Contents/MacOS/clara-screen</string>
+  <key>ProgramArguments</key><array><string>$app/Contents/MacOS/clara-screen</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>StandardOutPath</key><string>$support/helper.log</string>
+  <key>StandardErrorPath</key><string>$support/helper.log</string>
+</dict></plist>
+PL
+changed=1
+[ -f "$plist" ] && cmp -s "$new" "$plist" && changed=0
+[ "$changed" = 1 ] && mv "$new" "$plist" || rm -f "$new"
+
+if [ "$restart" = 1 ]; then
+  if launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+    if [ "$changed" = 1 ]; then
+      launchctl bootout "gui/$uid/$label" 2>/dev/null || true
+      # bootstrap fails (error 5) while the old job is still going away.
+      for _ in $(seq 1 40); do launchctl print "gui/$uid/$label" >/dev/null 2>&1 || break; sleep 0.25; done
+      for i in 1 2 3 4 5; do launchctl bootstrap "gui/$uid" "$plist" && break; [ "$i" = 5 ] && exit 1; sleep 1; done
+    else
+      launchctl kickstart -k "gui/$uid/$label"
+    fi
+  else
+    launchctl bootstrap "gui/$uid" "$plist"
+  fi
+  for _ in $(seq 1 40); do [ -S "$support/screen.sock" ] && "$app/Contents/MacOS/clara-screen" call '{"op":"hello"}' >/dev/null 2>&1 && break; sleep 0.25; done
+  # Doctor seeds the picker approval and restarts once if Screen Recording reads as missing.
+  "$app/Contents/MacOS/clara-screen" doctor || true
+fi
+echo "installed $app ($version), signed as $label"

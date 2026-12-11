@@ -1,0 +1,485 @@
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+final class GeometryTests: XCTestCase {
+  // Two virtual displays: the main 3008×1692 at 2x, a 1920×1080 at 1x arranged to its left and higher up.
+  let map = DisplayMap([
+    Display(id: 1, frame: CGRect(x: 0, y: 0, width: 3008, height: 1692), scale: 2, main: true),
+    Display(id: 2, frame: CGRect(x: -1920, y: -300, width: 1920, height: 1080), scale: 1, main: false),
+  ])
+
+  func testDisplayLookupAcrossTwoDisplays() {
+    XCTAssertEqual(map.display(at: CGPoint(x: 10, y: 10))?.id, 1)
+    XCTAssertEqual(map.display(at: CGPoint(x: -10, y: -200))?.id, 2)
+    XCTAssertEqual(map.display(at: CGPoint(x: -10, y: 1500))?.id, 1, "a gap goes to the nearest display")
+    // A window straddling both belongs to the one holding most of it.
+    XCTAssertEqual(map.display(for: CGRect(x: -300, y: 100, width: 400, height: 300))?.id, 2)
+    XCTAssertEqual(map.desktop, CGRect(x: -1920, y: -300, width: 4928, height: 1992))
+  }
+
+  func testCocoaConversionUsesMainDisplayHeight() {
+    XCTAssertEqual(map.cocoa(CGRect(x: 100, y: 0, width: 50, height: 20)), CGRect(x: 100, y: 1672, width: 50, height: 20))
+    XCTAssertEqual(map.cocoa(CGRect(x: -1920, y: -300, width: 1920, height: 1080)), CGRect(x: -1920, y: 912, width: 1920, height: 1080))
+    XCTAssertEqual(map.cocoa(CGPoint(x: 5, y: 1692)), CGPoint(x: 5, y: 0))
+  }
+
+  func testShotScaleMapsPixelsBackToPoints() {
+    // Aerie's display, 3008×1692 points at 2x, at the default 1280 edge.
+    let out = Shot.outputSize(points: CGSize(width: 3008, height: 1692), scale: 2, edge: 1280)
+    XCTAssertEqual(out.width, 1280); XCTAssertEqual(out.height, 720)
+    let s = Shot.scale(points: CGSize(width: 3008, height: 1692), output: out)
+    // A shot pixel at (640, 360) is the display's centre in points.
+    XCTAssertEqual(640 / s, 1504, accuracy: 0.5); XCTAssertEqual(360 / s, 846, accuracy: 0.5)
+    // A small window on the 1x display is never upscaled.
+    let small = Shot.outputSize(points: CGSize(width: 400, height: 300), scale: 1, edge: 1280)
+    XCTAssertEqual(small.width, 400); XCTAssertEqual(small.height, 300)
+    XCTAssertEqual(Shot.clampEdge(5000), 1920); XCTAssertEqual(Shot.clampEdge(nil), 1280)
+  }
+
+  func testWindowLocalPointsOnTheSecondDisplay() {
+    let frame = CGRect(x: -1500, y: -100, width: 800, height: 600)
+    let g = WindowSpace.toGlobal(CGPoint(x: 10, y: 20), frame: frame)
+    XCTAssertEqual(g, CGPoint(x: -1490, y: -80))
+    XCTAssertEqual(WindowSpace.toLocal(g, frame: frame), CGPoint(x: 10, y: 20))
+  }
+
+  func testGlideStartsAndEndsOnTheTargets() {
+    let a = CGPoint(x: 0, y: 0), b = CGPoint(x: 300, y: 400)
+    XCTAssertEqual(Glide.point(from: a, to: b, t: 0), a)
+    XCTAssertEqual(Glide.point(from: a, to: b, t: 1), b)
+    let mid = Glide.point(from: a, to: b, t: 0.5)
+    XCTAssertNotEqual(mid, CGPoint(x: 150, y: 200), "the path bends")
+    XCTAssertLessThanOrEqual(Glide.duration(from: a, to: b), 0.35)
+  }
+}
+
+final class LeaseTests: XCTestCase {
+  let t0 = Date(timeIntervalSince1970: 1_000_000)
+  func lease(_ id: String, _ agent: String, window: UInt32?, ttl: TimeInterval = 60) -> Lease {
+    Lease(id: id, agent: Agent(name: agent, colour: "#f00"), window: window, expires: t0.addingTimeInterval(ttl))
+  }
+
+  func testOnlyTheHolderMayDriveItsWindow() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7))
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: false, now: t0))
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 8, foreground: false, now: t0)) { XCTAssertEqual(($0 as? ScreenError)?.code, .notLeased) }
+    XCTAssertThrowsError(try t.check(lease: nil, window: 7, foreground: false, now: t0)) { XCTAssertEqual(($0 as? ScreenError)?.code, .notLeased) }
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(61)), "expired")
+  }
+
+  func testCoreMovingAWindowDisplacesTheOldLease() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7))
+    let displaced = try t.set(lease("L2", "doc", window: 7))
+    XCTAssertEqual(displaced.map(\.id), ["L1"])
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: false, now: t0))
+  }
+
+  func testForegroundInputNeedsTheForegroundLease() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7))
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: true, now: t0))
+    try t.set(lease("F", "clara", window: nil))
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: true, now: t0))
+    XCTAssertNoThrow(try t.check(lease: "F", window: 99, foreground: true, now: t0), "the foreground lease covers any window")
+    XCTAssertThrowsError(try t.set(lease("F2", "doc", window: nil)), "one foreground lease for the whole Mac")
+  }
+
+  func testStopEndsEveryLeaseUntilRearmed() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7))
+    XCTAssertEqual(t.stop().count, 1)
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: false, now: t0)) { XCTAssertEqual(($0 as? ScreenError)?.code, .stopped) }
+    XCTAssertThrowsError(try t.set(lease("L2", "clara", window: 7))) { XCTAssertEqual(($0 as? ScreenError)?.code, .stopped) }
+    t.arm()
+    XCTAssertNoThrow(try t.set(lease("L2", "clara", window: 7)))
+  }
+
+  func testMarcusInALeasedWindowPausesItForFiveSeconds() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7))
+    XCTAssertFalse(t.noteUserInput(window: 8, now: t0), "an unleased window is his alone")
+    XCTAssertTrue(t.noteUserInput(window: 7, now: t0))
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(4))) { XCTAssertEqual(($0 as? ScreenError)?.code, .userActive) }
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(5.1)))
+    XCTAssertTrue(t.userInputSince(t0.addingTimeInterval(-1), window: 7, foreground: false))
+    XCTAssertFalse(t.userInputSince(t0.addingTimeInterval(1), window: 7, foreground: false))
+  }
+
+  func testAnyInputPausesTheForegroundLease() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7)); try t.set(lease("F", "clara", window: nil))
+    XCTAssertTrue(t.noteUserInput(window: nil, now: t0))
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: true, now: t0.addingTimeInterval(1)))
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(1)), "background work carries on")
+  }
+}
+
+final class RefTests: XCTestCase {
+  func testRefsAreStableAcrossReadsAndNeverReused() throws {
+    let r = RefTable<String>()
+    r.observe(1, size: CGSize(width: 100, height: 100))
+    let a = r.ref(for: "button-a", window: 1), b = r.ref(for: "button-b", window: 1)
+    XCTAssertEqual(r.ref(for: "button-a", window: 1), a, "same element, same ref on a second read")
+    XCTAssertEqual(try r.resolve(b, window: 1), "button-b")
+    // A resize starts a new generation; old refs are stale, and new refs get new numbers.
+    XCTAssertEqual(r.observe(1, size: CGSize(width: 200, height: 100)).changed, true)
+    XCTAssertThrowsError(try r.resolve(a, window: 1)) { XCTAssertEqual(($0 as? ScreenError)?.code, .staleRef) }
+    XCTAssertNotEqual(r.ref(for: "button-a", window: 1), a)
+    XCTAssertThrowsError(try r.resolve("e3", window: 1, generation: 1)) { XCTAssertEqual(($0 as? ScreenError)?.code, .staleGeneration) }
+  }
+}
+
+final class KeysTests: XCTestCase {
+  func testCombosAndSequences() throws {
+    let c = try Keys.parseCombo("cmd+shift+s")
+    XCTAssertEqual(c.mods, [.cmd, .shift]); XCTAssertEqual(c.keyCode, 1)
+    XCTAssertEqual(try Keys.parseCombo("return").keyCode, 36)
+    XCTAssertEqual(try Keys.parseCombo("ctrl+opt+cmd+.").keyCode, 47)
+    XCTAssertEqual(try Keys.parseSequence("cmd+a delete").count, 2)
+    XCTAssertThrowsError(try Keys.parseCombo("hyper+x"))
+    XCTAssertThrowsError(try Keys.parseCombo("cmd+"))
+  }
+
+  func testModifiersWrapTheKeyAndUnwind() throws {
+    let ev = Keys.events(try Keys.parseCombo("cmd+shift+s"))
+    XCTAssertEqual(ev.map(\.keyCode), [0x37, 0x38, 1, 1, 0x38, 0x37])
+    XCTAssertEqual(ev.map(\.down), [true, true, true, false, false, false])
+    XCTAssertEqual(ev[2].flags, [.maskCommand, .maskShift])
+    XCTAssertEqual(ev[4].flags, [.maskCommand]); XCTAssertEqual(ev[5].flags, [])
+  }
+
+  func testTextUsesRealReturnAndWholeGraphemes() {
+    let ev = Keys.textEvents("é👍🏽\n")
+    XCTAssertEqual(ev.count, 6)
+    XCTAssertEqual(ev[2].unicode, "👍🏽")
+    XCTAssertEqual(ev[4].keyCode, 36); XCTAssertNil(ev[4].unicode)
+  }
+
+  // Session shortcuts: log out, Force Quit, lock screen, Empty Trash; matched by key code and modifier superset.
+  func testSessionShortcutsAreRefusedWhenParsedWithEveryModifierSuperset() throws {
+    let blocked = [
+      "cmd+shift+q", "shift+cmd+q", "cmd+shift+opt+q",                       // log out, with or without asking
+      "cmd+opt+escape", "command+option+esc", "cmd+opt+shift+esc",           // Force Quit
+      "cmd+ctrl+q", "control+cmd+q", "ctrl+opt+cmd+q",                       // lock screen
+      "cmd+shift+delete", "cmd+shift+backspace", "opt+shift+cmd+delete",     // Empty Trash, with or without asking
+    ]
+    for k in blocked {
+      XCTAssertNotNil(Keys.blockedReason(try Keys.parseCombo(k)), k)
+      XCTAssertThrowsError(try Keys.parseSequence(k), k) { e in
+        XCTAssertEqual((e as? ScreenError)?.code, .badRequest)
+        XCTAssertEqual((e as? ScreenError)?.retryable, false)
+        XCTAssertEqual((e as? ScreenError)?.extra["reason"] as? String, "blocked_shortcut")
+      }
+      XCTAssertThrowsError(try Keys.parseSequence(["cmd+s", k]), "anywhere in a sequence: \(k)")
+    }
+    // A combination built from parts, as a request's text and mods are, is refused just the same.
+    XCTAssertThrowsError(try Keys.refuseBlocked(Keys.Combo(mods: [.shift, .cmd], keyCode: 12, char: "q")))
+    for k in ["cmd+q", "cmd+w", "cmd+shift+s", "ctrl+q", "shift+q", "cmd+delete", "opt+cmd+left", "escape", "cmd+opt+d", "ctrl+opt+cmd+."] {
+      XCTAssertNil(Keys.blockedReason(try Keys.parseCombo(k)), k)
+      XCTAssertNoThrow(try Keys.parseSequence(k), k)
+    }
+  }
+
+  func testTheMenuRouteNeverFindsASessionShortcut() throws {
+    let src = FakeAX(nodes: [
+      "bar": (NodeInfo(role: "AXMenuBar"), ["file", "finder"]),
+      "file": (NodeInfo(role: "AXMenuBarItem", label: "File"), ["fileMenu"]),
+      "fileMenu": (NodeInfo(role: "AXMenu"), ["trash", "out", "quit"]),
+      "trash": (NodeInfo(role: "AXMenuItem", label: "Empty Trash", shortcut: MenuShortcut(char: "\u{8}", virtualKey: 51, modifiers: 1)), []),
+      "out": (NodeInfo(role: "AXMenuItem", label: "Log Out", shortcut: MenuShortcut(char: "Q", modifiers: 1)), []),
+      "quit": (NodeInfo(role: "AXMenuItem", label: "Quit", shortcut: MenuShortcut(char: "Q")), []),
+      "finder": (NodeInfo(role: "AXMenuBarItem", label: "Finder"), ["finderMenu"]),
+      "finderMenu": (NodeInfo(role: "AXMenu"), ["fq"]),
+      "fq": (NodeInfo(role: "AXMenuItem", label: "Force Quit…", shortcut: MenuShortcut(char: "\u{238B}", virtualKey: 53, modifiers: 2)), []),
+    ])
+    for k in ["cmd+shift+delete", "cmd+shift+backspace", "cmd+shift+q", "cmd+opt+escape"] {
+      XCTAssertNil(MenuShortcuts.find(root: "bar", source: src, combo: try Keys.parseCombo(k)), k)
+    }
+    XCTAssertEqual(MenuShortcuts.find(root: "bar", source: src, combo: try Keys.parseCombo("cmd+q"))?.path, "File > Quit", "plain cmd+q stays allowed")
+    // An item whose own equivalent is a session shortcut is skipped even if a combination were to match it.
+    XCTAssertEqual(MenuShortcut(char: "Q", modifiers: 1).combo.flatMap(Keys.blockedReason), "log out")
+    XCTAssertEqual(MenuShortcut(char: "\u{8}", virtualKey: 51, modifiers: 1).combo.flatMap(Keys.blockedReason), "Empty Trash")
+    XCTAssertNil(MenuShortcut(char: "Q").combo.flatMap(Keys.blockedReason))
+  }
+
+  func testStopKey() {
+    XCTAssertTrue(Keys.isStopKey(keyCode: 47, flags: [.maskControl, .maskAlternate, .maskCommand]))
+    XCTAssertFalse(Keys.isStopKey(keyCode: 47, flags: [.maskControl, .maskAlternate, .maskCommand, .maskShift]))
+    XCTAssertFalse(Keys.isStopKey(keyCode: 47, flags: [.maskCommand]))
+  }
+}
+
+final class TapTests: XCTestCase {
+  func testTaggedEventsAreTheHelpersAndHIDEventsAreMarcus() {
+    XCTAssertEqual(TapClassifier.classify(userData: TapClassifier.tag, sourceState: 1), .helper)
+    XCTAssertEqual(TapClassifier.classify(userData: 0, sourceState: 1), .marcus)
+    XCTAssertEqual(TapClassifier.classify(userData: 0, sourceState: -1), .other, "another app's synthetic events are not Marcus")
+    XCTAssertEqual(TapClassifier.kind(.keyDown), "key"); XCTAssertNil(TapClassifier.kind(.flagsChanged))
+  }
+
+  func testWhatCouldBringAnotherAppForward() {
+    XCTAssertTrue(TapClassifier.couldSwitchApps(.leftMouseDown, flags: []))
+    XCTAssertTrue(TapClassifier.couldSwitchApps(.keyDown, flags: .maskCommand), "Command-Tab")
+    XCTAssertTrue(TapClassifier.couldSwitchApps(.keyDown, flags: .maskControl), "Control-arrow between Spaces")
+    XCTAssertTrue(TapClassifier.couldSwitchApps(CGEventType(rawValue: 31)!, flags: []), "a swipe")
+    XCTAssertFalse(TapClassifier.couldSwitchApps(CGEventType(rawValue: 29)!, flags: []), "the gesture type that comes with every scroll")
+    XCTAssertFalse(TapClassifier.couldSwitchApps(.keyDown, flags: .maskShift), "typing")
+    XCTAssertFalse(TapClassifier.couldSwitchApps(.scrollWheel, flags: []))
+  }
+}
+
+final class ProtocolTests: XCTestCase {
+  func testRequestsAndReplies() throws {
+    let r = try Wire.decode(Data(#"{"id":4,"op":"act","act":"click","window":9,"target":{"point":{"x":3,"y":4}},"mods":["cmd"]}"#.utf8))
+    XCTAssertEqual(r.op, "act")
+    let a = try ActRequest.parse(r)
+    XCTAssertEqual(a.op, .click); XCTAssertEqual(a.target, .point(CGPoint(x: 3, y: 4))); XCTAssertEqual(a.mods, [.cmd])
+    XCTAssertThrowsError(try Wire.decode(Data("[1]".utf8)))
+    XCTAssertThrowsError(try ActRequest.parse(Request(["op": "act", "act": "drag", "window": 1, "target": ["ref": "e1"]])))
+    XCTAssertThrowsError(try ActRequest.parse(Request(["op": "act", "act": "focus", "window": 1, "target": ["point": ["x": 1, "y": 1]]])))
+    XCTAssertThrowsError(try ActRequest.parse(Request(["act": "type", "window": 1, "text": "hi", "confirm": true])))
+    XCTAssertTrue(try ActRequest.parse(Request(["act": "type", "window": 1, "target": ["ref": "e1"], "text": "hi", "confirm": true])).confirm)
+    // Core's forms: keys as one key name in text with mods, drag as a path, agent with an id.
+    let k = try ActRequest.parse(Request(["op": "act", "act": "keys", "window": 1, "text": "s", "mods": ["cmd"]]))
+    XCTAssertEqual(k.keys, [Keys.Combo(mods: [.cmd], keyCode: 1, char: "s")])
+    let d = try ActRequest.parse(Request(["op": "act", "act": "drag", "window": 1, "target": ["point": ["x": 1, "y": 1]],
+                                          "path": [["ref": "e2"], ["point": ["x": 9, "y": 9]]]]))
+    XCTAssertEqual(d.waypoints, [.ref("e2")]); XCTAssertEqual(d.to, .point(CGPoint(x: 9, y: 9)))
+    XCTAssertEqual(Agent.parse(["id": "a1", "name": "Clara", "colour": "#7c5cff"]), Agent(id: "a1", name: "Clara", colour: "#7c5cff"))
+    XCTAssertEqual(Agent.parse("a1")?.id, "a1")
+    XCTAssertEqual(rectJSON(CGRect(x: 1, y: 2, width: 3, height: 4)) as NSDictionary, ["x": 1, "y": 2, "width": 3, "height": 4] as NSDictionary)
+    XCTAssertEqual(parseRect(["x": 1, "y": 2, "width": 3, "height": 4]), CGRect(x: 1, y: 2, width: 3, height: 4))
+    for bad: JSON in [["window": -1], ["window": 5_000_000_000], ["window": 1.5], ["window": 1, "dy": 1e300], ["window": 1, "dx": Double.infinity]] {
+      var raw: JSON = ["op": "act", "act": "scroll", "target": ["point": ["x": 1, "y": 1]], "dy": 1]
+      for (k, v) in bad { raw[k] = v }
+      XCTAssertThrowsError(try ActRequest.parse(Request(raw)), "\(bad)") { XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest) }
+    }
+    XCTAssertThrowsError(try ActRequest.parse(Request(["op": "act", "act": "type", "window": 1, "text": String(repeating: "x", count: 10_001)])))
+    let fail = Wire.failure(4, ScreenError(.notLeased, "x"))
+    XCTAssertEqual(fail["error"] as? String, "not_leased"); XCTAssertEqual(fail["ok"] as? Bool, false)
+    let line = Wire.encode(Wire.reply(4, ["path": "/a/b"]))
+    XCTAssertEqual(line.last, 10); XCTAssertTrue(String(decoding: line, as: UTF8.self).contains("\"path\":\"/a/b\""))
+  }
+}
+
+final class MethodTests: XCTestCase {
+  func req(_ op: ActOp, _ target: Target?, method: InputMethod = .auto, button: Button = .left, count: Int = 1) -> ActRequest {
+    var a = ActRequest(op: op, window: 1); a.target = target; a.method = method; a.button = button; a.count = count; return a
+  }
+
+  func testAccessibilityFirstThenEventsAndNeverEscalatesItself() throws {
+    XCTAssertEqual(try Methods.choose(req(.click, .ref("e1")), actions: ["AXPress"]), .axPress)
+    XCTAssertEqual(try Methods.choose(req(.click, .ref("e1"), button: .right), actions: ["AXPress", "AXShowMenu"]), .events,
+                   "AXShowMenu opened a modal menu in TextEdit; a right click is a window-targeted event")
+    XCTAssertEqual(try Methods.choose(req(.click, .ref("e1"), method: .ax, button: .right), actions: ["AXShowMenu"]), .axShowMenu)
+    XCTAssertEqual(try Methods.choose(req(.click, .point(.zero), button: .right), actions: []), .events)
+    XCTAssertEqual(try Methods.choose(req(.click, .point(.zero), method: .ax, button: .right), actions: []), .pickThenEvents)
+    XCTAssertEqual(try Methods.choose(req(.click, .ref("e1"), count: 2), actions: ["AXPress"]), .events)
+    XCTAssertEqual(try Methods.choose(req(.click, .ref("e1")), actions: []), .events)
+    XCTAssertEqual(try Methods.choose(req(.click, .point(.zero)), actions: []), .pickThenEvents)
+    XCTAssertEqual(try Methods.choose(req(.click, .ref("e1"), method: .event), actions: ["AXPress"]), .events)
+    XCTAssertEqual(try Methods.choose(req(.click, .ref("e1"), method: .foreground), actions: ["AXPress"]), .foreground)
+    var drag = req(.drag, .point(.zero)); drag.to = .point(.zero)
+    XCTAssertThrowsError(try Methods.choose(drag, actions: [])) { XCTAssertEqual(($0 as? ScreenError)?.code, .needsForeground) }
+    var type = req(.type, .ref("e2")); type.text = "hi"
+    XCTAssertEqual(try Methods.choose(type, actions: []), .focusThenEvents)
+    type.method = .ax
+    XCTAssertEqual(try Methods.choose(type, actions: []), .axInsertText)
+  }
+
+  func testEffectComparison() {
+    let a = [UInt8](repeating: 100, count: 1000)
+    var b = a; b[3] = 200; b[4] = 200; b[5] = 200
+    XCTAssertEqual(Effect.differs(a, b), true)
+    var c = a; c[3] = 110
+    XCTAssertEqual(Effect.differs(a, c), false, "small noise is not an effect")
+    XCTAssertNil(Effect.differs(a, []))
+  }
+}
+
+// MARK: the accessibility tree
+
+struct FakeAX: AXSource {
+  var nodes: [String: (NodeInfo, [String])]
+  func info(_ e: String) -> NodeInfo { nodes[e]!.0 }
+  func children(_ e: String) -> [String] { nodes[e]!.1 }
+}
+
+final class AXTreeTests: XCTestCase {
+  // A Finder-like window: toolbar, then a split group whose sidebar comes before the file list in AX order.
+  let src = FakeAX(nodes: [
+    "win": (NodeInfo(role: "AXWindow", label: "Downloads", frame: CGRect(x: 0, y: 0, width: 800, height: 600)), ["close", "toolbar", "split"]),
+    "close": (NodeInfo(role: "AXButton", subrole: "AXCloseButton", actions: ["AXPress"], frame: CGRect(x: 5, y: 5, width: 12, height: 12)), []),
+    "toolbar": (NodeInfo(role: "AXToolbar", frame: CGRect(x: 0, y: 0, width: 800, height: 50)), ["back"]),
+    "back": (NodeInfo(role: "AXButton", label: "Back", actions: ["AXPress", "AXShowDefaultUI"], frame: CGRect(x: 10, y: 10, width: 30, height: 30)), []),
+    "split": (NodeInfo(role: "AXSplitGroup", frame: CGRect(x: 0, y: 50, width: 800, height: 550)), ["sidebar", "files"]),
+    "sidebar": (NodeInfo(role: "AXScrollArea", frame: CGRect(x: 0, y: 50, width: 180, height: 550)), ["fav"]),
+    "fav": (NodeInfo(role: "AXRow", label: "Applications", actions: ["AXPress"], frame: CGRect(x: 0, y: 60, width: 180, height: 20)), []),
+    "files": (NodeInfo(role: "AXScrollArea", frame: CGRect(x: 180, y: 50, width: 620, height: 550)), ["f1", "far", "field"]),
+    "f1": (NodeInfo(role: "AXRow", label: "report.pdf", actions: ["AXPress"], frame: CGRect(x: 180, y: 60, width: 620, height: 20)), []),
+    "far": (NodeInfo(role: "AXRow", label: "offscreen.txt", actions: ["AXPress"], frame: CGRect(x: 180, y: 5000, width: 620, height: 20)), []),
+    "field": (NodeInfo(role: "AXTextField", value: "draft", actions: ["Name:Close Tab\nTarget:0x0\nSelector:(null)"], frame: CGRect(x: 200, y: 100, width: 100, height: 20), focused: true), []),
+  ])
+
+  func render(max: Int = 8192) -> AXTree.Result {
+    let refs = RefTable<String>()
+    return AXTree.render(root: "win", source: src, clip: CGRect(x: 0, y: 0, width: 800, height: 600), maxBytes: max, maxDepth: 40) {
+      refs.ref(for: $0, window: 1)
+    }
+  }
+
+  func testContentComesBeforeSidebarAndToolbar() {
+    let lines = render().text.split(separator: "\n").map(String.init)
+    let idx = { (s: String) in lines.firstIndex { $0.contains(s) } ?? -1 }
+    XCTAssertLessThan(idx("report.pdf"), idx("Applications"))
+    XCTAssertLessThan(idx("Applications"), idx("Back"))
+    XCTAssertLessThan(idx("Back"), idx("AXButton \"close\" press"), "window buttons come last, named by subrole")
+    XCTAssertFalse(lines.contains { $0.contains("offscreen.txt") }, "rows outside the window are pruned")
+    XCTAssertTrue(lines.contains { $0.contains("AXTextField \"\" value=\"draft\"") && $0.contains("Close Tab") && $0.hasSuffix("focused") })
+    XCTAssertTrue(lines.contains { $0.range(of: #"^e\d+ AXRow "report.pdf" press$"#, options: .regularExpression) != nil }, lines.joined(separator: "\n"))
+    XCTAssertFalse(lines.joined().contains("ShowDefaultUI"))
+  }
+
+  func testCapIsHonoured() {
+    let r = render(max: 60)
+    XCTAssertTrue(r.truncated)
+    XCTAssertLessThan(r.text.utf8.count, 60 + 120)
+  }
+
+  func testNamedActionsResolveByDisplayName() {
+    let raw = "Name:Close Tab\nTarget:0x0\nSelector:(null)"
+    XCTAssertEqual(AXTree.resolveAction("Close Tab", in: [raw, "AXPress"]), raw)
+    XCTAssertEqual(AXTree.resolveAction("press", in: [raw, "AXPress"]), "AXPress")
+  }
+
+  func testPointPickSkipsContainers() {
+    let web = NodeInfo(role: "AXWebArea", actions: ["AXPress"])
+    let link = NodeInfo(role: "AXLink", label: "More", actions: ["AXPress"])
+    XCTAssertEqual(AXTree.pick([(web, false, false), (link, false, false)], right: false)?.index, 1)
+    let row = NodeInfo(role: "AXRow", label: "a.txt")
+    XCTAssertEqual(AXTree.pick([(row, true, false)], right: false)?.how, .select)
+    XCTAssertNil(AXTree.pick([(row, true, false)], right: true))
+    let menu = NodeInfo(role: "AXTextArea", actions: ["AXShowMenu"])
+    XCTAssertNil(AXTree.pick([(menu, false, true)], right: true), "auto right clicks are events")
+    XCTAssertEqual(AXTree.pick([(menu, false, true)], right: true, showMenu: true)?.how, .showMenu)
+  }
+}
+
+// MARK: td-fdf86a
+
+final class SafetyCoreTests: XCTestCase {
+  func testRefsExpireAfterAMinuteAndKeepWhatWasRead() throws {
+    var now = Date(timeIntervalSince1970: 1000)
+    let r = RefTable<String>(now: { now })
+    r.observe(1, size: CGSize(width: 10, height: 10))
+    let a = r.ref(for: "a", window: 1, info: NodeInfo(role: "AXButton", label: "Send"))
+    let e = try r.entry(a, window: 1)
+    XCTAssertEqual(e.role, "AXButton"); XCTAssertEqual(e.label, "Send"); XCTAssertEqual(e.observedAt, now)
+    now += 60
+    XCTAssertNoThrow(try r.resolve(a, window: 1), "a minute is still good")
+    now += 1
+    XCTAssertThrowsError(try r.resolve(a, window: 1)) { XCTAssertEqual(($0 as? ScreenError)?.code, .staleRef) }
+    // A read without identity renews the time and keeps the identity an earlier read recorded.
+    XCTAssertEqual(r.ref(for: "a", window: 1), a)
+    let renewed = try r.entry(a, window: 1)
+    XCTAssertEqual(renewed.observedAt, now); XCTAssertEqual(renewed.label, "Send")
+    // An untitled window button is recorded by what it does, as the agent saw it.
+    let close = r.ref(for: "c", window: 1, info: NodeInfo(role: "AXButton", subrole: "AXCloseButton"))
+    XCTAssertEqual(try r.entry(close, window: 1).label, "close")
+  }
+
+  func testRecordingSourceKeepsTheInfoTheRenderRead() {
+    struct Src: AXSource {
+      func info(_ e: String) -> NodeInfo { NodeInfo(role: "AXButton", label: e.uppercased(), actions: ["AXPress"], frame: CGRect(x: 0, y: 0, width: 5, height: 5)) }
+      func children(_ e: String) -> [String] { e == "root" ? ["ok"] : [] }
+    }
+    let src = RecordingSource(Src())
+    let refs = RefTable<String>()
+    _ = AXTree.render(root: "root", source: src, clip: nil, maxBytes: 4096, maxDepth: 4) { refs.ref(for: $0, window: 1, info: src.last($0)) }
+    XCTAssertEqual(src.last("ok")?.label, "OK")
+    let ok = refs.ref(for: "ok", window: 1)   // the same ref, identity kept from the render
+    XCTAssertEqual(try refs.entry(ok, window: 1).label, "OK")
+    XCTAssertEqual(try refs.entry(ok, window: 1).role, "AXButton")
+  }
+
+  func testNumbersAreNeverBooleansOrInfinite() throws {
+    let r = Request(["t": true, "n": 3, "f": 2.5, "s": "4"])
+    XCTAssertNil(r.int("t")); XCTAssertNil(r.double("t")); XCTAssertNil(r.int("s"))
+    XCTAssertEqual(r.int("n"), 3); XCTAssertEqual(r.double("f"), 2.5)
+    XCTAssertNil(Request(["x": Double.infinity]).double("x")); XCTAssertNil(Request(["x": Double.nan]).int("x"))
+    XCTAssertNil(Request(["x": 1e300]).int("x"), "out of range never traps")
+    func parse(_ extra: JSON) throws -> ActRequest {
+      var raw: JSON = ["op": "act", "act": "click", "window": 1, "target": ["point": ["x": 1, "y": 1]]]
+      for (k, v) in extra { raw[k] = v }
+      return try ActRequest.parse(Request(raw))
+    }
+    for bad: JSON in [["settle_ms": -1], ["settle_ms": true], ["count": true], ["generation": false], ["settle_ms": "5"]] {
+      XCTAssertThrowsError(try parse(bad), "\(bad)") { XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest) }
+    }
+    XCTAssertEqual(try parse(["settle_ms": 500]).settle, 0.5)
+    XCTAssertEqual(try parse(["settle_ms": 9000]).settle, 2)
+  }
+
+  func testFailuresCarryRetryableAndExtrasBesideTheUsualFields() {
+    let plain = Wire.failure(1, ScreenError(.locked, "x"))
+    XCTAssertNil(plain["retryable"])
+    XCTAssertEqual(Set(plain.keys), ["id", "ok", "error", "detail"])
+    let e = ScreenError(.userActive, "stopped", retryable: false, extra: ["typed_chars": 4, "error": "spoof", "ok": true])
+    let f = Wire.failure(2, e)
+    XCTAssertEqual(f["error"] as? String, "user_active"); XCTAssertEqual(f["detail"] as? String, "stopped")
+    XCTAssertEqual(f["ok"] as? Bool, false, "extras never overwrite the envelope")
+    XCTAssertEqual(f["retryable"] as? Bool, false); XCTAssertEqual(f["typed_chars"] as? Int, 4)
+    XCTAssertNotEqual(ScreenError(.failed, "a", retryable: true), ScreenError(.failed, "a"))
+    XCTAssertEqual(ScreenError(.failed, "a", extra: ["n": 1]), ScreenError(.failed, "a", extra: ["n": 1]))
+  }
+
+  func testStopHelloAndArmBypassTheWorkerLimit() {
+    XCTAssertEqual(RequestGate.lane("stop"), .priority)
+    XCTAssertEqual(RequestGate.lane("hello"), .priority)
+    XCTAssertEqual(RequestGate.lane("arm"), .priority)
+    XCTAssertEqual(RequestGate.lane("act"), .worker)
+    let g = RequestGate(maxConnections: 2, maxWorkers: 1, maxWaiting: 1)
+    XCTAssertTrue(g.admitConnection()); XCTAssertTrue(g.admitConnection()); XCTAssertFalse(g.admitConnection())
+    g.releaseConnection(); XCTAssertTrue(g.admitConnection())
+    XCTAssertTrue(g.admitRequest()); XCTAssertTrue(g.admitRequest()); XCTAssertFalse(g.admitRequest())
+    g.finishRequest(); XCTAssertTrue(g.admitRequest())
+    XCTAssertEqual(RequestGate.busy.retryable, true)
+    XCTAssertEqual(RequestGate().maxWorkers, 16); XCTAssertEqual(RequestGate().maxConnections, 32)
+  }
+
+  func testTheSocketFileIsRemovedOnlyWhileItIsStillOurs() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("clara-screen-sock-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let path = dir.appendingPathComponent("s").path
+    FileManager.default.createFile(atPath: path, contents: Data())
+    let ours = SocketFile.identity(path)
+    XCTAssertNotNil(ours)
+    // A newer helper replaced it: never removed.
+    unlink(path); FileManager.default.createFile(atPath: path, contents: Data("new".utf8))
+    let replacement = SocketFile.identity(path)
+    if replacement != ours {
+      XCTAssertFalse(SocketFile.remove(path, ifStill: ours))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+    }
+    XCTAssertTrue(SocketFile.remove(path, ifStill: replacement))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+    XCTAssertFalse(SocketFile.remove(path, ifStill: nil))
+  }
+
+  func testOffscreenZombiesAndAnotherUserAtTheScreen() {
+    XCTAssertTrue(Liveness.zombie(onscreen: false, minimized: false, axTrusted: true) { false })
+    XCTAssertFalse(Liveness.zombie(onscreen: false, minimized: false, axTrusted: true) { true }, "another Space's window with an AX window is open")
+    XCTAssertFalse(Liveness.zombie(onscreen: false, minimized: true, axTrusted: true) { false })
+    XCTAssertFalse(Liveness.zombie(onscreen: true, minimized: false, axTrusted: true) { false })
+    XCTAssertFalse(Liveness.zombie(onscreen: false, minimized: false, axTrusted: false) { false }, "without AX nothing is pruned")
+    XCTAssertEqual(Liveness.session(["kCGSSessionOnConsoleKey": false]).offConsole, true)
+    XCTAssertEqual(Liveness.session(["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": true]).screenLocked, true)
+    XCTAssertEqual(Liveness.session(nil).offConsole, false)
+    XCTAssertTrue(Liveness.locked(screenLocked: false, asleep: false, offConsole: true))
+    XCTAssertFalse(Liveness.locked(screenLocked: false, asleep: false, offConsole: false))
+  }
+}

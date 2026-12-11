@@ -1,0 +1,170 @@
+// The socket protocol: newline-delimited JSON, requests {id, op, ...}, replies {id, ok, ...} or {id, ok: false, error, detail},
+// and events the helper pushes unasked. The contract is written down in docs/plans/active/screen-control.md (Socket protocol).
+import Foundation
+
+public let protocolVersion = 1
+public let helperVersion = "1.0.0"
+
+/// Every refusal the helper can give. Raw values are the wire strings.
+public enum ErrorCode: String, Sendable {
+  case notLeased = "not_leased", staleRef = "stale_ref", staleGeneration = "stale_generation", minimized
+  case locked, stopped, userActive = "user_active", needsForeground = "needs_foreground", hiddenApp = "hidden_app"
+  case noGrant = "no_grant", timeout
+  case badRequest = "bad_request", noWindow = "no_window", failed
+}
+
+public struct ScreenError: Error, Equatable, CustomStringConvertible {
+  public let code: ErrorCode
+  public let detail: String
+  /// Whether the same call is safe to send again, from whether input left the helper (never from the code). nil: not said.
+  public var retryable: Bool?
+  /// More fields for the failure reply, such as typed_chars. Never the text an agent tried to type.
+  public var extra: JSON
+  public init(_ code: ErrorCode, _ detail: String = "", retryable: Bool? = nil, extra: JSON = [:]) {
+    self.code = code; self.detail = detail; self.retryable = retryable; self.extra = extra
+  }
+  public var description: String { detail.isEmpty ? code.rawValue : "\(code.rawValue): \(detail)" }
+  public static func == (a: ScreenError, b: ScreenError) -> Bool {
+    a.code == b.code && a.detail == b.detail && a.retryable == b.retryable && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
+  }
+}
+
+public typealias JSON = [String: Any]
+
+/// Typed reads over a decoded request, with errors in protocol terms.
+public struct Request {
+  public let raw: JSON
+  public init(_ raw: JSON) { self.raw = raw }
+  public var id: Any? { raw["id"] }
+  public var op: String { raw["op"] as? String ?? "" }
+  public func string(_ k: String) -> String? { raw[k] as? String }
+  /// A JSON number that is not a boolean (NSNumber bridges both), finite and in range; else nil.
+  public func int(_ k: String) -> Int? {
+    guard let d = double(k), d >= -9_007_199_254_740_991, d <= 9_007_199_254_740_991 else { return nil }
+    return Int(d.rounded(.towardZero))
+  }
+  public func double(_ k: String) -> Double? {
+    guard let n = raw[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+    let d = n.doubleValue
+    return d.isFinite ? d : nil
+  }
+  public func bool(_ k: String) -> Bool? {
+    guard let n = raw[k] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+    return n.boolValue
+  }
+  public func object(_ k: String) -> JSON? { raw[k] as? JSON }
+  /// A window number: a positive integer that fits CGWindowID, else nil.
+  public func windowID(_ k: String) -> UInt32? {
+    guard let n = raw[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+    let d = n.doubleValue
+    guard d.isFinite, d == d.rounded(), d >= 1, d <= Double(UInt32.max) else { return nil }
+    return UInt32(d)
+  }
+  public func strings(_ k: String) -> [String]? { raw[k] as? [String] }
+  public func require<T>(_ v: T?, _ k: String) throws -> T {
+    guard let v else { throw ScreenError(.badRequest, "missing \(k)") }
+    return v
+  }
+}
+
+public enum Wire {
+  public static func decode(_ line: Data) throws -> Request {
+    guard let obj = try? JSONSerialization.jsonObject(with: line), let raw = obj as? JSON else {
+      throw ScreenError(.badRequest, "not a JSON object")
+    }
+    return Request(raw)
+  }
+  public static func reply(_ id: Any?, _ body: JSON) -> JSON {
+    var r = body; r["id"] = id ?? NSNull(); r["ok"] = true; return r
+  }
+  public static func failure(_ id: Any?, _ e: ScreenError) -> JSON {
+    var r: JSON = e.extra
+    if let retryable = e.retryable { r["retryable"] = retryable }
+    r["id"] = id ?? NSNull(); r["ok"] = false; r["error"] = e.code.rawValue; r["detail"] = e.detail
+    return r
+  }
+  public static func encode(_ obj: JSON) -> Data {
+    var d = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
+    d.append(10)
+    return d
+  }
+}
+
+// MARK: shapes shared by replies
+
+public func rectJSON(_ r: CGRect) -> JSON {
+  ["x": round2(r.origin.x), "y": round2(r.origin.y), "width": round2(r.size.width), "height": round2(r.size.height)]
+}
+public func round2(_ v: CGFloat) -> Double { (Double(v) * 100).rounded() / 100 }
+
+public func parsePoint(_ v: Any?) -> CGPoint? {
+  if let o = v as? JSON, let x = (o["x"] as? NSNumber)?.doubleValue, let y = (o["y"] as? NSNumber)?.doubleValue { return CGPoint(x: x, y: y) }
+  if let a = v as? [NSNumber], a.count == 2 { return CGPoint(x: a[0].doubleValue, y: a[1].doubleValue) }
+  return nil
+}
+public func parseRect(_ v: Any?) -> CGRect? {
+  guard let o = v as? JSON, let x = (o["x"] as? NSNumber)?.doubleValue, let y = (o["y"] as? NSNumber)?.doubleValue,
+        let w = ((o["width"] ?? o["w"]) as? NSNumber)?.doubleValue, let h = ((o["height"] ?? o["h"]) as? NSNumber)?.doubleValue else { return nil }
+  return CGRect(x: x, y: y, width: w, height: h)
+}
+
+/// An act's target: an element ref from the window's last AX read, or a window-local top-left point.
+public enum Target: Equatable {
+  case ref(String)
+  case point(CGPoint)
+  public static func parse(_ v: Any?) -> Target? {
+    guard let o = v as? JSON else { return nil }
+    if let r = o["ref"] as? String { return .ref(r) }
+    if let p = parsePoint(o["point"]) { return .point(p) }
+    return nil
+  }
+}
+
+// MARK: socket admission and cleanup
+
+/// Admission for the socket. Stop, arm and hello run on a lane of their own that no worker limit holds, so a wedged
+/// app can never block Stop or status. Other requests run at most `maxWorkers` at a time with at most `maxWaiting`
+/// queued behind them, and connections are capped.
+public final class RequestGate {
+  public enum Lane: Equatable { case priority, worker }
+  public static let priorityOps: Set<String> = ["stop", "arm", "hello"]
+  public static func lane(_ op: String) -> Lane { priorityOps.contains(op) ? .priority : .worker }
+
+  public let maxConnections: Int, maxWorkers: Int, maxWaiting: Int
+  private let lock = NSLock()
+  private var connections = 0, requests = 0
+
+  public init(maxConnections: Int = 32, maxWorkers: Int = 16, maxWaiting: Int = 128) {
+    self.maxConnections = maxConnections; self.maxWorkers = maxWorkers; self.maxWaiting = maxWaiting
+  }
+
+  public func admitConnection() -> Bool {
+    lock.withLock { guard connections < maxConnections else { return false }; connections += 1; return true }
+  }
+  public func releaseConnection() { lock.withLock { connections = max(0, connections - 1) } }
+
+  /// A worker-lane request, running or waiting; false when too many are already in flight.
+  public func admitRequest() -> Bool {
+    lock.withLock { guard requests < maxWorkers + maxWaiting else { return false }; requests += 1; return true }
+  }
+  public func finishRequest() { lock.withLock { requests = max(0, requests - 1) } }
+
+  public static let busy = ScreenError(.failed, "the helper has too many requests in flight; try again shortly", retryable: true)
+  public static let full = ScreenError(.failed, "the helper has too many connections open", retryable: true)
+}
+
+/// The socket file, removed on exit only while it is still the one this helper bound, so a helper that is going
+/// away never removes a newer helper's socket.
+public enum SocketFile {
+  public struct Identity: Equatable { public let dev: UInt64; public let ino: UInt64 }
+  public static func identity(_ path: String) -> Identity? {
+    var st = stat()
+    guard lstat(path, &st) == 0 else { return nil }
+    return Identity(dev: UInt64(bitPattern: Int64(st.st_dev)), ino: UInt64(st.st_ino))
+  }
+  @discardableResult
+  public static func remove(_ path: String, ifStill id: Identity?) -> Bool {
+    guard let id, identity(path) == id else { return false }
+    return unlink(path) == 0
+  }
+}

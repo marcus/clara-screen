@@ -1,0 +1,629 @@
+// Accessibility: live elements, window lookup, tree reads, actions run detached with a timeout, Chromium enabling.
+import AppKit
+import ApplicationServices
+import ScreenCore
+
+/// An AXUIElement compared by CFEqual, so the same live element gets the same ref across reads.
+struct El: Hashable {
+  let e: AXUIElement
+  static func == (a: El, b: El) -> Bool { CFEqual(a.e, b.e) }
+  func hash(into h: inout Hasher) { h.combine(CFHash(e)) }
+}
+
+typealias AXGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+private let axGetWindow: AXGetWindowFn? = {
+  let h = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY)
+  return dlsym(h, "_AXUIElementGetWindow").map { unsafeBitCast($0, to: AXGetWindowFn.self) }
+}()
+
+enum AX {
+  static var available: Bool { axGetWindow != nil }
+
+  static func attr(_ e: AXUIElement, _ a: String) -> AnyObject? {
+    var v: AnyObject?
+    return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
+  }
+  static func settable(_ e: AXUIElement, _ a: String) -> Bool {
+    var b: DarwinBoolean = false
+    return AXUIElementIsAttributeSettable(e, a as CFString, &b) == .success && b.boolValue
+  }
+  /// An element's children. When AXChildren fails, AXChildrenInNavigationOrder and then AXContents stand in; an
+  /// element that is gone or hung is not asked twice. Follows vercel-labs/agent-desktop (Apache-2.0),
+  /// tree/properties/element.rs.
+  static func children(_ e: AXUIElement) -> [AXUIElement] {
+    var v: AnyObject?
+    let err = AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &v)
+    if err == .success { return v as? [AXUIElement] ?? [] }
+    if err == .invalidUIElement || err == .cannotComplete { return [] }
+    for a in ["AXChildrenInNavigationOrder", kAXContentsAttribute] {
+      if let kids = attr(e, a) as? [AXUIElement] { return kids }
+    }
+    return []
+  }
+
+  /// The attribute a collection's children are read from, with how many it holds: AXColumns for a browser,
+  /// otherwise AXChildren, AXChildrenInNavigationOrder, then AXContents. Follows vercel-labs/agent-desktop
+  /// (Apache-2.0), tree/properties/element.rs and tree/query/child_read.rs.
+  static func childSource(_ e: AXUIElement) -> (attribute: String, count: Int)? {
+    let role = attr(e, kAXRoleAttribute) as? String
+    let names = role == kAXBrowserRole ? [kAXColumnsAttribute, kAXChildrenAttribute]
+      : [kAXChildrenAttribute, "AXChildrenInNavigationOrder", kAXContentsAttribute]
+    for a in names {
+      var n: CFIndex = 0
+      let err = AXUIElementGetAttributeValueCount(e, a as CFString, &n)
+      if err == .success { return (a, n) }
+      if err == .invalidUIElement || err == .cannotComplete { return nil }
+    }
+    return nil
+  }
+
+  /// Up to `maxCount` of `attribute`'s values from `index`, read in pages of at most `AXTree.pageSize`. Nil when
+  /// the first page fails; a later failure returns what was read.
+  static func values(_ e: AXUIElement, _ attribute: String, from index: Int, maxCount: Int) -> [AXUIElement]? {
+    var out: [AXUIElement] = []
+    while out.count < maxCount {
+      var page: CFArray?
+      let want = min(AXTree.pageSize, maxCount - out.count)
+      guard AXUIElementCopyAttributeValues(e, attribute as CFString, index + out.count, want, &page) == .success,
+            let got = page as? [AXUIElement] else { return out.isEmpty ? nil : out }
+      out += got
+      if got.count < want { break }
+    }
+    return out
+  }
+
+  /// A table's or outline's on-screen rows, with its header first, when their AXIndex values run contiguously;
+  /// nil otherwise, so the caller pages through AXChildren instead. Follows vercel-labs/agent-desktop (Apache-2.0),
+  /// tree/query/visible_rows.rs.
+  static func visibleRows(_ e: AXUIElement) -> [AXUIElement]? {
+    let role = attr(e, kAXRoleAttribute) as? String
+    guard role == kAXTableRole || role == kAXOutlineRole,
+          let rows = attr(e, kAXVisibleRowsAttribute) as? [AXUIElement], let first = rows.first, let last = rows.last,
+          let i0 = (attr(first, kAXIndexAttribute) as? NSNumber)?.intValue,
+          let i1 = (attr(last, kAXIndexAttribute) as? NSNumber)?.intValue,
+          i1 - i0 + 1 == rows.count else { return nil }
+    if let h = attr(e, kAXHeaderAttribute), CFGetTypeID(h) == AXUIElementGetTypeID() { return [h as! AXUIElement] + rows }
+    return rows
+  }
+  static func actions(_ e: AXUIElement) -> [String] {
+    var a: CFArray?
+    return AXUIElementCopyActionNames(e, &a) == .success ? (a as? [String] ?? []) : []
+  }
+  static func windowID(_ e: AXUIElement) -> UInt32? {
+    var id: CGWindowID = 0
+    guard let axGetWindow, axGetWindow(e, &id) == .success, id != 0 else { return nil }
+    return id
+  }
+  static func element(_ v: AnyObject?) -> AXUIElement? {
+    guard let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+    return (v as! AXUIElement)
+  }
+
+  /// Roles and subroles of what opens over a window and belongs to it.
+  private static let ownedOverlays: Set<String> = [kAXSheetRole, "AXPopover", "AXDialog", "AXSystemDialog", "AXAlert"]
+
+  /// The window number of `e`, walking out through any attached sheet, popover, dialog or alert to the top-level
+  /// window that owns it: first through its AXWindow attribute, then up its parents to a window or sheet. A focused
+  /// popover then resolves to its owner rather than counting as another key window.
+  /// Follows vercel-labs/agent-desktop (Apache-2.0), system/window/window_ax_state.rs.
+  static func owningWindowID(_ e: AXUIElement) -> UInt32? {
+    var cur = e
+    for _ in 0..<8 {
+      let role = attr(cur, kAXRoleAttribute) as? String ?? ""
+      let subrole = attr(cur, kAXSubroleAttribute) as? String ?? ""
+      guard ownedOverlays.contains(role) || ownedOverlays.contains(subrole) else { break }
+      if let w = element(attr(cur, kAXWindowAttribute)), !CFEqual(w, cur) { cur = w; continue }
+      var p = element(attr(cur, kAXParentAttribute)), owner: AXUIElement?
+      for _ in 0..<8 {
+        guard let el = p else { break }
+        let pRole = attr(el, kAXRoleAttribute) as? String
+        if pRole == kAXWindowRole || pRole == kAXSheetRole { owner = el; break }
+        if pRole == kAXApplicationRole { break }
+        p = element(attr(el, kAXParentAttribute))
+      }
+      guard let owner else { break }
+      cur = owner
+    }
+    return windowID(cur) ?? windowID(e)
+  }
+  static func frame(_ e: AXUIElement) -> CGRect? { frame(attr(e, kAXPositionAttribute), attr(e, kAXSizeAttribute)) }
+  static func string(_ v: AnyObject?) -> String? {
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    return nil
+  }
+
+  /// The attributes a tree read needs, fetched in one round trip. AXValue is not among them: it is read after, and
+  /// only when the role is not a password field's, so a secure field is never asked for its value.
+  /// Follows vercel-labs/agent-desktop (Apache-2.0), node_attribute_names.rs and ax_ipc.rs.
+  private static let infoAttrList = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                                     "AXPlaceholderValue", kAXHelpAttribute, kAXEnabledAttribute, kAXFocusedAttribute,
+                                     kAXPositionAttribute, kAXSizeAttribute, kAXMenuItemCmdCharAttribute,
+                                     kAXMenuItemCmdVirtualKeyAttribute, kAXMenuItemCmdModifiersAttribute,
+                                     kAXTitleUIElementAttribute]
+  private static let infoAttrs = infoAttrList as CFArray
+
+  /// The AXError a batched read put in place of a value, or nil for a real value.
+  static func errorIn(_ v: AnyObject?) -> AXError? {
+    guard let v, CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError else { return nil }
+    var err = AXError.success
+    AXValueGetValue(v as! AXValue, .axError, &err)
+    return err
+  }
+
+  enum ReadError: Error { case gone, denied, unresponsive }
+
+  /// Fetches `attrs` in one round trip, distinguishing a vanished element (`gone`), revoked Accessibility (`denied`)
+  /// and a hung app (`unresponsive`). Single-attribute reads stand in only when the app rejects the batch call itself
+  /// (illegalArgument, notImplemented, failure): after a timeout they would each wait the full messaging timeout,
+  /// about 26 s a node. A cannotComplete that came back fast is retried twice; a slow one means a hung app and is not.
+  /// Follows vercel-labs/agent-desktop (Apache-2.0), tree/properties/node_attribute_fetch.rs and tree/read_recovery.rs.
+  private static func copyAttributesResult(_ e: AXUIElement, _ names: [String], _ cfNames: CFArray) -> Result<[AnyObject?], ReadError> {
+    var out: CFArray?
+    var err = AXError.success
+    for attempt in 0...2 {
+      out = nil
+      let start = DispatchTime.now().uptimeNanoseconds
+      err = AXUIElementCopyMultipleAttributeValues(e, cfNames, [], &out)
+      guard err == .cannotComplete else { break }
+      let fast = DispatchTime.now().uptimeNanoseconds - start < 250_000_000
+      if !fast || attempt == 2 { return .failure(.unresponsive) }
+    }
+    if err == .apiDisabled { return .failure(.denied) }
+    if err == .invalidUIElement { return .failure(.gone) }
+    if err == .success, let raw = out as? [AnyObject], raw.count == names.count {
+      if let first = raw.first {
+        if errorIn(first) == .invalidUIElement { return .failure(.gone) }
+        if errorIn(first) == .apiDisabled { return .failure(.denied) }
+      }
+      return .success(raw.map { errorIn($0) == nil ? $0 : nil })
+    }
+    guard err == .success || err == .illegalArgument || err == .notImplemented || err == .failure else { return .failure(.unresponsive) }
+    var role: AnyObject?
+    let roleErr = AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &role)
+    if roleErr == .apiDisabled { return .failure(.denied) }
+    if roleErr == .invalidUIElement { return .failure(.gone) }
+    return .success(names.enumerated().map { i, name in i == 0 ? role : attr(e, name) })
+  }
+
+  private static func copyAttributes(_ e: AXUIElement, _ names: [String], _ cfNames: CFArray) -> [AnyObject?]? {
+    try? copyAttributesResult(e, names, cfNames).get()
+  }
+
+  static func infoResult(_ e: AXUIElement) -> Result<NodeInfo, ReadError> {
+    switch copyAttributesResult(e, infoAttrList, infoAttrs) {
+    case .failure(let err): return .failure(err)
+    case .success(let v):
+      func at(_ i: Int) -> AnyObject? { i < v.count ? v[i] : nil }
+      let r = at(0) as? String ?? "AXUnknown"
+      let subrole = at(1) as? String ?? ""
+      let labels = [at(2), at(3), at(4), at(5)].map { $0 as? String }
+      let secure = NodeInfo.isSecure(role: r, subrole: subrole)
+      // The value is read when it is shown, or names an element with no label (a static text's string). Help never
+      // names one, so it does not count.
+      let needValue = !secure && (AXTree.valueRoles.contains(r) || !labels.prefix(3).contains { !($0 ?? "").isEmpty })
+      let titleElement = element(at(13))
+      let (label, value) = AXTree.labelAndValue(role: r, subrole: subrole, labels: labels, value: needValue ? value(e, role: r, secure: secure) : nil) {
+        // AXTitleUIElement came in the batch: only an element that has one costs a read.
+        guard let titleElement else { return nil }
+        return attr(titleElement, kAXValueAttribute) as? String ?? attr(titleElement, kAXTitleAttribute) as? String
+      }
+      var shortcut: MenuShortcut?
+      if r == kAXMenuItemRole {
+        let char = at(10) as? String, vk = (at(11) as? NSNumber)?.intValue
+        if !(char ?? "").isEmpty || vk != nil { shortcut = MenuShortcut(char: char, virtualKey: vk, modifiers: (at(12) as? NSNumber)?.intValue ?? 0) }
+      }
+      return .success(NodeInfo(role: r, subrole: subrole, label: label, value: value, actions: actions(e), frame: frame(at(8), at(9)),
+                               enabled: (at(6) as? Bool) ?? true, focused: (at(7) as? Bool) ?? false, shortcut: shortcut))
+    }
+  }
+
+  static func info(_ e: AXUIElement) -> NodeInfo? { try? infoResult(e).get() }
+
+  static func frame(_ pv: AnyObject?, _ sv: AnyObject?) -> CGRect? {
+    guard let pv, let sv, CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
+    var p = CGPoint.zero, s = CGSize.zero
+    guard AXValueGetValue(pv as! AXValue, .cgPoint, &p), AXValueGetValue(sv as! AXValue, .cgSize, &s) else { return nil }
+    return CGRect(origin: p, size: s)
+  }
+
+  /// An element's AXValue as text, never read for a secure field. An empty text field that answers noValue
+  /// (-25212) with no characters is "", so it still lists and its typing readback still runs.
+  /// Follows vercel-labs/agent-desktop (Apache-2.0), tree/properties/empty_text.rs.
+  static func value(_ e: AXUIElement, role: String, secure: Bool) -> String? {
+    guard !secure else { return nil }
+    var v: AnyObject?
+    let err = AXUIElementCopyAttributeValue(e, kAXValueAttribute as CFString, &v)
+    if err == .success { return string(v) }
+    if err == .noValue, AXTree.textRoles.contains(role), (attr(e, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue == 0 {
+      return ""
+    }
+    return nil
+  }
+
+  static func isSecure(_ e: AXUIElement) -> Bool {
+    NodeInfo.isSecure(role: attr(e, kAXRoleAttribute) as? String ?? "", subrole: attr(e, kAXSubroleAttribute) as? String ?? "")
+  }
+
+  private static let stateAttrList = [kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedAttribute, "AXDisclosing", kAXExpandedAttribute, kAXFocusedAttribute]
+  private static let stateAttrs = stateAttrList as CFArray
+
+  /// The light state an action is checked against. A secure field's value is never read.
+  static func state(_ e: AXUIElement) -> AXState? {
+    guard let v = copyAttributes(e, stateAttrList, stateAttrs), v.count == 6 else { return nil }
+    let role = v[0] as? String ?? "", subrole = v[1] as? String ?? ""
+    let secure = NodeInfo.isSecure(role: role, subrole: subrole)
+    let value = value(e, role: role, secure: secure)
+    var expanded = (v[3] as? Bool) ?? (v[4] as? Bool)
+    if expanded == nil, role == "AXDisclosureTriangle", let value { expanded = value != "0" }
+    return AXState(value: value, selected: v[2] as? Bool, expanded: expanded, focused: v[5] as? Bool, secure: secure)
+  }
+
+  /// The menu the app has open for `window` (a context menu or pop-up button's menu). Checks app-level menus,
+  /// keyboard-focus ancestors, and the target window's own AX tree (AppKit attaches context menus to views like
+  /// AXTextArea with a 0×0 AXMenu frame while its AXMenuItem children carry on-screen frames). Scoped to the leased
+  /// window so an agent leasing one window never sees or cancels a menu open in another.
+  static func openMenu(window: WindowInfo) -> AXUIElement? {
+    let a = app(window.pid)
+    let windowFocused = isFocusedWindow(window, app: a)
+    func shown(_ m: AXUIElement, checkWindow: Bool) -> Bool { menuShown(m, window: window, windowFocused: windowFocused, checkWindow: checkWindow) }
+    for c in children(a) where shown(c, checkWindow: true) { return c }
+    // Focus inside an open menu: its nearest menu.
+    var el = focusedElement(pid: window.pid)
+    for _ in 0..<6 {
+      guard let e = el else { break }
+      let role = attr(e, kAXRoleAttribute) as? String
+      if role == kAXMenuRole, shown(e, checkWindow: true) { return e }
+      guard role == kAXMenuItemRole || role == kAXMenuRole, let p = attr(e, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+      el = (p as! AXUIElement)
+    }
+    // AppKit context menu inside the window's own AX tree (e.g. under AXTextArea).
+    if let win = AX.window(pid: window.pid, id: window.id) {
+      var queue: [(AXUIElement, Int)] = [(win, 0)]
+      var visited = 0
+      while !queue.isEmpty, visited < 120 {
+        let (e, d) = queue.removeFirst(); visited += 1
+        let r = attr(e, kAXRoleAttribute) as? String ?? ""
+        if r == kAXMenuRole {
+          if shown(e, checkWindow: false) { return e }
+          continue
+        }
+        if r == "AXWebArea" || d >= 6 { continue }
+        for c in children(e) { queue.append((c, d + 1)) }
+      }
+    }
+    return nil
+  }
+
+  /// Whether `window` is its app's focused window, or the window a focused sheet or popover belongs to.
+  static func isFocusedWindow(_ window: WindowInfo, app a: AXUIElement) -> Bool {
+    guard let el = element(attr(a, kAXFocusedWindowAttribute)) else { return false }
+    return windowID(el) == window.id || owningWindowID(el) == window.id
+  }
+
+  /// Whether `m` is a menu on screen, over `window` when `checkWindow` (or anywhere when the window is focused).
+  /// A menu's own frame decides, else its first items': AppKit context menus can report 0×0 on AXMenu itself.
+  /// Menus are never clipped by AXTopLevelUIElement, which for a menu is the 29 pt menu bar.
+  static func menuShown(_ m: AXUIElement, window: WindowInfo, windowFocused: Bool, checkWindow: Bool) -> Bool {
+    guard attr(m, kAXRoleAttribute) as? String == kAXMenuRole else { return false }
+    if (attr(m, "AXVisible") as? Bool) == false || (attr(m, "AXHidden") as? Bool) == true { return false }
+    let reach = window.frame.insetBy(dx: -8, dy: -8)
+    if let f = frame(attr(m, kAXPositionAttribute), attr(m, kAXSizeAttribute)), f.width > 0, f.height > 0 {
+      return !checkWindow || windowFocused || f.intersects(reach)
+    }
+    for child in children(m).prefix(6) {
+      if let cf = frame(attr(child, kAXPositionAttribute), attr(child, kAXSizeAttribute)), cf.width > 0, cf.height > 0 {
+        return !checkWindow || windowFocused || cf.intersects(reach)
+      }
+    }
+    return false
+  }
+
+  /// What is open over `window` and belongs to it alone: attached sheets, dialogs and alerts the window owns, popovers
+  /// in its tree, and its open menu. An app window counts only when its own id or the id of the window its sheet
+  /// chain hangs from is `window.id`; a popover or sheet counts when it is found inside this window's own tree, or
+  /// that same id check passes. Another window's sheet, or a free-standing alert of the same app, is never listed.
+  static func openSurfaces(window: WindowInfo) -> [AXUIElement] {
+    guard let root = AX.window(pid: window.pid, id: window.id) else { return openMenu(window: window).map { [$0] } ?? [] }
+    var out: [AXUIElement] = []
+    var seen: Set<El> = [El(e: root)]
+    func add(_ e: AXUIElement) { if seen.insert(El(e: e)).inserted { out.append(e) } }
+    func surfaceInfo(_ e: AXUIElement) -> (role: String, subrole: String) {
+      (attr(e, kAXRoleAttribute) as? String ?? "", attr(e, kAXSubroleAttribute) as? String ?? "")
+    }
+    func isOverlay(_ e: AXUIElement) -> Bool {
+      let (r, s) = surfaceInfo(e)
+      return r == kAXSheetRole || r == "AXDialog" || r == "AXPopover" || s == "AXDialog" || s == "AXSystemDialog" || s == "AXSheet"
+    }
+    func owned(_ e: AXUIElement) -> Bool {
+      if CFEqual(e, root) { return false }
+      return owningWindowID(e) == window.id
+    }
+    // Sheets the window reports, and sheet or dialog windows of the app whose owner is this window.
+    for s in attr(root, "AXSheets") as? [AXUIElement] ?? [] where owned(s) { add(s) }
+    for w in attr(app(window.pid), kAXWindowsAttribute) as? [AXUIElement] ?? [] where isOverlay(w) && owned(w) { add(w) }
+    // Sheets, dialogs and popovers inside the window's own tree, a few levels deep and outside web content.
+    var queue: [(AXUIElement, Int)] = [(root, 0)]
+    var visited = 0
+    while !queue.isEmpty, visited < 200 {
+      let (e, d) = queue.removeFirst(); visited += 1
+      if !CFEqual(e, root), isOverlay(e) {
+        let wid = windowID(e)
+        // An overlay in this tree is this window's unless it reports a window that belongs to someone else.
+        if wid == nil || wid == window.id || owningWindowID(e) == window.id || surfaceInfo(e).role == "AXPopover" { add(e) }
+        continue
+      }
+      let r = surfaceInfo(e).role
+      if r == "AXWebArea" || r == kAXMenuRole || d >= 6 { continue }
+      for c in children(e) { queue.append((c, d + 1)) }
+    }
+    if let m = openMenu(window: window) { add(m) }
+    // Menus the app lists in AXMenus, and a menu-bar menu: the AXMenu under a selected AXMenuBarItem, counted only
+    // for the app's focused window. Follows vercel-labs/agent-desktop (Apache-2.0), tree/app_menu.rs.
+    let a = app(window.pid)
+    let focused = isFocusedWindow(window, app: a)
+    for m in attr(a, "AXMenus") as? [AXUIElement] ?? []
+    where menuShown(m, window: window, windowFocused: focused, checkWindow: true) { add(m) }
+    if focused, let bar = menuBar(pid: window.pid) {
+      for item in children(bar) where (attr(item, kAXSelectedAttribute) as? Bool) == true {
+        for m in children(item) where menuShown(m, window: window, windowFocused: true, checkWindow: false) { add(m) }
+      }
+    }
+    return out
+  }
+
+  /// A menu item's key equivalent, or nil when it has none.
+  static func shortcut(_ e: AXUIElement) -> MenuShortcut? {
+    let char = attr(e, kAXMenuItemCmdCharAttribute) as? String
+    let vk = (attr(e, kAXMenuItemCmdVirtualKeyAttribute) as? NSNumber)?.intValue
+    guard !(char ?? "").isEmpty || vk != nil else { return nil }
+    return MenuShortcut(char: char, virtualKey: vk, modifiers: (attr(e, kAXMenuItemCmdModifiersAttribute) as? NSNumber)?.intValue ?? 0)
+  }
+
+  /// The app's menu bar element.
+  static func menuBar(pid: pid_t) -> AXUIElement? {
+    guard let m = attr(app(pid), kAXMenuBarAttribute), CFGetTypeID(m) == AXUIElementGetTypeID() else { return nil }
+    return (m as! AXUIElement)
+  }
+
+  /// The app's keyboard focus, for marking the one focused element: Open panels report AXFocused on dozens of cells.
+  static func focusedElement(pid: pid_t) -> AXUIElement? {
+    guard let f = attr(app(pid), kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { return nil }
+    return (f as! AXUIElement)
+  }
+
+  /// Presses the menu item a key combination is the equivalent of; its path, or nil when none matches or the item
+  /// certainly refused the press, so the keys can go as events instead.
+  static func triggerMenuShortcut(pid: pid_t, combo: Keys.Combo) -> String? {
+    guard let bar = menuBar(pid: pid), let hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: combo) else { return nil }
+    let outcome = perform(hit.element.e, kAXPressAction, timeout: 2)
+    if outcome.isDenied { return nil }
+    switch outcome {
+    case .ok, .stillRunning: return hit.path   // a command that opens a modal sheet can hold the press open
+    // An uncertain press may have run the command: sending the keys as well could run it twice.
+    case .failed: return hit.path
+    case .unsupported: return nil
+    }
+  }
+
+  private static let pasteLock = NSLock()
+
+  /// Copies `text` to the general pasteboard, presses the app's Edit > Paste menu item, waits briefly for the app to
+  /// read it, and restores the prior pasteboard contents if nothing else changed them. Never called for secure fields.
+  static func pasteText(_ text: String, pid: pid_t) -> String? {
+    guard let cmdV = (try? Keys.parseSequence("cmd+v"))?.first,
+          let bar = menuBar(pid: pid),
+          let hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV) else { return nil }
+    let pb = NSPasteboard.general
+    // Reading the pasteboard to restore it must never show Marcus a privacy prompt: without Always Allow the paste
+    // fallback is unsupported and the caller reports what it has. Follows vercel-labs/agent-desktop (Apache-2.0),
+    // input/clipboard/clipboard_runtime.rs.
+    if #available(macOS 15.4, *), pb.accessBehavior != .alwaysAllow { return nil }
+    return pasteLock.withLock {
+      let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
+        item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
+      }.filter { !$0.isEmpty }
+      pb.clearContents()
+      pb.setString(text, forType: .string)
+      pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+      let written = pb.changeCount
+      defer {
+        Thread.sleep(forTimeInterval: 0.12)
+        // Nothing saved is nothing to restore: clearing would only wipe what may be an unreadable clipboard.
+        if pb.changeCount == written, !saved.isEmpty {
+          pb.clearContents()
+          let items: [NSPasteboardItem] = saved.map { pairs in
+            let item = NSPasteboardItem()
+            for (t, d) in pairs { item.setData(d, forType: t) }
+            return item
+          }
+          pb.writeObjects(items)
+        }
+      }
+      switch perform(hit.element.e, kAXPressAction, timeout: 2) {
+      case .ok, .stillRunning, .failed: return hit.path
+      case .unsupported: return nil
+      }
+    }
+  }
+
+  /// One element in full for a ref-scoped read: untruncated value (capped), selected text and both frames.
+  static func elementJSON(_ e: AXUIElement, ref: String, window: CGRect, focused: AXUIElement?) -> JSON? {
+    guard var i = info(e) else { return nil }
+    if let focused { i.focused = CFEqual(e, focused) }
+    var j: JSON = ["ref": ref, "role": i.role, "subrole": i.subrole, "label": AXTree.displayLabel(i),
+                   "actions": i.actions.filter { !$0.hasPrefix("AXScrollToVisible") }.map(AXTree.shortAction),
+                   "enabled": i.enabled, "focused": i.focused]
+    if i.secure {
+      // A password field: its value and selection are never read.
+      j["secure"] = true
+    } else {
+      let full = string(attr(e, kAXValueAttribute)) ?? ""
+      j["value"] = full.count > 32768 ? String(full.prefix(32768)) : full
+      if let sel = attr(e, kAXSelectedTextAttribute) as? String, !sel.isEmpty { j["selectedText"] = sel.count > 32768 ? String(sel.prefix(32768)) : sel }
+    }
+    if let f = i.frame {
+      j["frame"] = rectJSON(f)
+      j["localFrame"] = rectJSON(CGRect(x: f.minX - window.minX, y: f.minY - window.minY, width: f.width, height: f.height))
+    }
+    if let s = i.shortcut { j["shortcut"] = s.display }
+    return j
+  }
+
+  static func app(_ pid: pid_t) -> AXUIElement {
+    let a = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(a, 2)
+    return a
+  }
+
+  /// The AX window (or attached sheet) element for a window number.
+  static func window(pid: pid_t, id: UInt32) -> AXUIElement? {
+    let wins = attr(app(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []
+    if let direct = wins.first(where: { windowID($0) == id }) { return direct }
+    // A window on another Space or in full screen can be missing from AXWindows but still be main or focused.
+    // Follows vercel-labs/agent-desktop (Apache-2.0), tree/application_windows.rs.
+    for a in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+      if let w = element(attr(app(pid), a)), windowID(w) == id { return w }
+    }
+    var visited = Set(wins.map(El.init))
+    var queue: [(AXUIElement, Int)] = wins.map { ($0, 0) }
+    while !queue.isEmpty {
+      let (el, depth) = queue.removeFirst()
+      guard depth < 6 else { continue }
+      var next = attr(el, "AXSheets") as? [AXUIElement] ?? []
+      if (attr(el, kAXRoleAttribute) as? String) == kAXSheetRole {
+        for c in children(el).prefix(32) where (attr(c, kAXRoleAttribute) as? String) == kAXSheetRole {
+          next.append(c)
+        }
+      }
+      for s in next {
+        if windowID(s) == id { return s }
+        if visited.insert(El(e: s)).inserted { queue.append((s, depth + 1)) }
+      }
+    }
+    return nil
+  }
+
+  static func isMinimized(pid: pid_t, window: UInt32) -> Bool {
+    guard let w = AX.window(pid: pid, id: window) else { return false }
+    return (attr(w, kAXMinimizedAttribute) as? Bool) ?? false
+  }
+
+  /// Whether accessibility marks the window modal (an app-modal dialog takes all of its app's input).
+  static func isModal(pid: pid_t, window: UInt32) -> Bool {
+    guard let w = AX.window(pid: pid, id: window) else { return false }
+    return (attr(w, kAXModalAttribute) as? Bool) ?? false
+  }
+
+  // MARK: Chromium and Electron expose web content only when asked.
+
+  private static let enabledLock = NSLock()
+  private static var enabled: Set<pid_t> = []
+
+  enum Kind { case chromium, electron, catalyst, appKit }
+
+  private static var kinds: [pid_t: Kind] = [:]
+
+  /// Peekaboo's classifier rules (MIT, Peter Steinberger): Chromium by bundle prefix, Electron and Catalyst by
+  /// Info.plist keys. An Electron Framework or Chromium Embedded Framework inside Contents/Frameworks also marks the
+  /// app (Opera, Dia, Spotify), following vercel-labs/agent-desktop (Apache-2.0), system/renderer_kind.rs. Cached per pid.
+  static func kind(pid: pid_t) -> Kind {
+    if let k = enabledLock.withLock({ kinds[pid] }) { return k }
+    let k = classify(pid: pid)
+    enabledLock.withLock { kinds[pid] = k }
+    return k
+  }
+
+  private static func classify(pid: pid_t) -> Kind {
+    guard let app = NSRunningApplication(processIdentifier: pid) else { return .appKit }
+    let b = (app.bundleIdentifier ?? "").lowercased()
+    let chromium = ["com.google.chrome", "org.chromium.chromium", "com.microsoft.edgemac", "com.brave.browser", "com.vivaldi.vivaldi", "company.thebrowser.browser"]
+    if chromium.contains(where: { b.hasPrefix($0) }) { return .chromium }
+    let plist = app.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary } ?? [:]
+    if ((plist["NSPrincipalClass"] as? String) ?? "").lowercased().contains("atomapplication") || plist["ElectronAsarIntegrity"] != nil { return .electron }
+    if let frameworks = app.bundleURL?.appendingPathComponent("Contents/Frameworks") {
+      let fm = FileManager.default
+      if fm.fileExists(atPath: frameworks.appendingPathComponent("Electron Framework.framework").path) { return .electron }
+      if fm.fileExists(atPath: frameworks.appendingPathComponent("Chromium Embedded Framework.framework").path) { return .chromium }
+    }
+    if plist["UIApplicationSceneManifest"] != nil || plist["UIDeviceFamily"] != nil { return .catalyst }
+    return .appKit
+  }
+
+  /// Asks a Chromium or Electron app for its web content once per process: AXManualAccessibility when the app lets
+  /// it be set, else AXEnhancedUserInterface, which slows Electron's window animations and is not set when the
+  /// manual flag works. A flag already true is not written. Returns true when something was written, so the caller
+  /// waits for the tree to fill. Follows vercel-labs/agent-desktop (Apache-2.0), tree/renderer_probe.rs and
+  /// system/renderer_activation.rs.
+  @discardableResult
+  static func enableWebAccessibility(pid: pid_t) -> Bool {
+    let first = enabledLock.withLock { enabled.insert(pid).inserted }
+    guard first else { return false }
+    let k = kind(pid: pid)
+    guard k == .chromium || k == .electron else { return false }
+    let a = app(pid)
+    func on(_ name: String) -> Bool { (attr(a, name) as? Bool) == true }
+    let manual = "AXManualAccessibility", enhanced = "AXEnhancedUserInterface"
+    if on(manual) { return false }
+    if settable(a, manual) {
+      AXUIElementSetAttributeValue(a, manual as CFString, kCFBooleanTrue)
+      if on(manual) { return true }
+    }
+    if on(enhanced) { return false }
+    AXUIElementSetAttributeValue(a, enhanced as CFString, kCFBooleanTrue)
+    return true
+  }
+
+  /// AXPress and friends can block until the target app answers (or until an opened menu closes),
+  /// so they run on their own thread and the caller waits at most `timeout`. Peekaboo's DetachedAXActionRunner does the same.
+  static func perform(_ e: AXUIElement, _ action: String, timeout: TimeInterval) -> AXOutcome {
+    let done = DispatchSemaphore(value: 0)
+    final class Box: @unchecked Sendable { var r: AXError = .success }
+    let box = Box()
+    Thread.detachNewThread {
+      box.r = AXUIElementPerformAction(e, action as CFString)
+      done.signal()
+    }
+    if done.wait(timeout: .now() + timeout) == .timedOut { return .stillRunning }
+    return AXCode.grade(box.r.rawValue, write: false)
+  }
+}
+
+/// The tree walk's view of live elements. `focused` is the app's keyboard focus: only that element is marked focused,
+/// since cells in an Open panel all report AXFocused. Without it, cells are never marked.
+struct LiveAX: AXSource {
+  var focused: AXUIElement?
+  func info(_ e: El) -> NodeInfo {
+    guard var i = AX.info(e.e) else { return NodeInfo(role: "AXUnknown") }
+    if let focused { i.focused = CFEqual(e.e, focused) }
+    else if i.role == "AXCell" { i.focused = false }
+    return i
+  }
+  func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
+  // Collections are read a page at a time. Follows vercel-labs/agent-desktop (Apache-2.0), tree/query/child_read.rs.
+  func childCount(_ e: El) -> Int? { AX.childSource(e.e)?.count }
+  func children(_ e: El, from index: Int, maxCount: Int) -> [El]? {
+    guard let src = AX.childSource(e.e) else { return nil }
+    return AX.values(e.e, src.attribute, from: index, maxCount: maxCount)?.map(El.init)
+  }
+  func visibleRows(_ e: El) -> [El]? { AX.visibleRows(e.e)?.map(El.init) }
+}
+
+/// A light view of menus for the shortcut search: role, title, enabled and key equivalent in one round trip per item.
+struct MenuAX: AXSource {
+  static let attrs = [kAXRoleAttribute, kAXTitleAttribute, kAXEnabledAttribute, kAXMenuItemCmdCharAttribute,
+                      kAXMenuItemCmdVirtualKeyAttribute, kAXMenuItemCmdModifiersAttribute] as CFArray
+  func info(_ e: El) -> NodeInfo {
+    var out: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(e.e, Self.attrs, [], &out) == .success, let v = out as? [AnyObject], v.count == 6 else {
+      return NodeInfo(role: "AXUnknown", enabled: false)
+    }
+    // Missing attributes come back as AXValue errors, which the casts below turn into nil.
+    let role = v[0] as? String ?? "AXUnknown"
+    let char = v[3] as? String, vk = (v[4] as? NSNumber)?.intValue
+    let shortcut = (role == kAXMenuItemRole && (!(char ?? "").isEmpty || vk != nil))
+      ? MenuShortcut(char: char, virtualKey: vk, modifiers: (v[5] as? NSNumber)?.intValue ?? 0) : nil
+    return NodeInfo(role: role, label: v[1] as? String ?? "", enabled: (v[2] as? Bool) ?? true, shortcut: shortcut)
+  }
+  func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
+}

@@ -1,0 +1,173 @@
+// Which input method an act uses. Accessibility first, then window-targeted events, and foreground only when the
+// caller asks for it: `auto` returns needs_foreground rather than escalating itself.
+import Foundation
+
+public enum ActOp: String, CaseIterable {
+  case press, action, click, drag, scroll, type, keys, setValue = "set_value", focus
+  /// Pointer and keyboard input, which a window in front of the target can take instead; not accessibility writes.
+  public var isInput: Bool { [.click, .press, .keys, .type, .drag, .scroll].contains(self) }
+}
+public enum InputMethod: String { case auto, ax, event, foreground }
+public enum Button: String { case left, right }
+public enum ScrollUnit: String { case line, pixel }
+
+public struct ActRequest {
+  public var op: ActOp
+  public var window: UInt32
+  public var lease: String?
+  public var target: Target?
+  public var to: Target?
+  public var waypoints: [Target] = []
+  public var button: Button = .left
+  public var count = 1
+  public var mods: [Modifier] = []
+  public var text: String?
+  public var confirm = false
+  public var keys: [Keys.Combo] = []
+  public var action: String?
+  public var dx: Double = 0, dy: Double = 0
+  public var unit: ScrollUnit = .line
+  public var method: InputMethod = .auto
+  public var generation: Int?
+  public var settle: Double = 0.2
+
+  public static let maxText = 10_000
+  public init(op: ActOp, window: UInt32) { self.op = op; self.window = window }
+
+  public static func parse(_ r: Request) throws -> ActRequest {
+    guard let opName = r.string("act"), let op = ActOp(rawValue: opName) else {
+      throw ScreenError(.badRequest, "act needs act: one of \(ActOp.allCases.map(\.rawValue).joined(separator: ", "))")
+    }
+    guard let w = r.windowID("window") else { throw ScreenError(.badRequest, "act needs window, a window number") }
+    var a = ActRequest(op: op, window: w)
+    a.lease = r.string("lease")
+    a.target = Target.parse(r.raw["target"])
+    a.to = Target.parse(r.raw["to"])
+    // drag: `path` is a list of {ref} or {point}, released at its last entry; `to` and `waypoints` are accepted too.
+    if let path = r.raw["path"] as? [Any] {
+      let ts = path.compactMap(Target.parse)
+      guard ts.count == path.count, !ts.isEmpty else { throw ScreenError(.badRequest, "path is a list of {ref} or {point}") }
+      a.waypoints = Array(ts.dropLast()); a.to = ts.last
+    } else {
+      a.waypoints = (r.raw["waypoints"] as? [Any])?.compactMap { Target.parse($0) ?? parsePoint($0).map(Target.point) } ?? []
+    }
+    if let b = r.string("button") { guard let v = Button(rawValue: b) else { throw ScreenError(.badRequest, "button is left or right") }; a.button = v }
+    // A number sent where one belongs, or a refusal: a boolean or a string never stands in for one.
+    for k in ["count", "generation", "dx", "dy", "settle_ms"] where r.raw[k] != nil && r.double(k) == nil {
+      throw ScreenError(.badRequest, "\(k) is a finite number")
+    }
+    if let c = r.int("count") { guard (1...3).contains(c) else { throw ScreenError(.badRequest, "count is 1 to 3") }; a.count = c }
+    a.mods = try (r.strings("mods") ?? []).map { s in
+      guard let m = Modifier.parse(s) else { throw ScreenError(.badRequest, "unknown modifier \(s)") }
+      return m
+    }
+    a.text = r.string("text")
+    if r.raw["confirm"] != nil { a.confirm = try r.require(r.bool("confirm"), "boolean confirm") }
+    if r.raw["keys"] != nil { a.keys = try Keys.parseSequence(r.raw["keys"]) }
+    else if op == .keys, let key = a.text {
+      // One key name in `text` with `mods`, as core sends it.
+      let c = try Keys.parseCombo(key == "+" ? "plus" : key)
+      var mods = c.mods
+      for m in a.mods where !mods.contains(m) { mods.append(m) }
+      a.keys = [Keys.Combo(mods: mods, keyCode: c.keyCode, char: c.char)]
+    }
+    a.action = r.string("name")
+    a.dx = r.double("dx") ?? 0; a.dy = r.double("dy") ?? 0
+    guard a.dx.isFinite, a.dy.isFinite, abs(a.dx) <= 10_000, abs(a.dy) <= 10_000 else { throw ScreenError(.badRequest, "dx and dy are at most 10000") }
+    if let t = a.text, t.count > Self.maxText { throw ScreenError(.badRequest, "text is at most \(Self.maxText) characters; use set_value for more") }
+    if let u = r.string("unit") { guard let v = ScrollUnit(rawValue: u) else { throw ScreenError(.badRequest, "unit is line or pixel") }; a.unit = v }
+    if let m = r.string("method") { guard let v = InputMethod(rawValue: m) else { throw ScreenError(.badRequest, "method is auto, ax, event or foreground") }; a.method = v }
+    a.generation = r.int("generation")
+    if let s = r.double("settle_ms") {
+      guard s >= 0 else { throw ScreenError(.badRequest, "settle_ms is 0 or more") }
+      a.settle = min(2, s / 1000)
+    }
+    try a.validate()
+    return a
+  }
+
+  func validate() throws {
+    func need(_ ok: Bool, _ msg: String) throws { if !ok { throw ScreenError(.badRequest, msg) } }
+    switch op {
+    case .press, .focus: try need(target != nil, "\(op.rawValue) needs target")
+    case .action: try need(target != nil && action != nil, "action needs target {ref} and name")
+    case .setValue: try need(target != nil && text != nil, "set_value needs target and text")
+    case .click, .scroll: try need(target != nil, "\(op.rawValue) needs target")
+    case .drag: try need(target != nil && to != nil, "drag needs target and to")
+    case .type: try need(text != nil, "type needs text")
+    case .keys: try need(!keys.isEmpty, "keys needs keys")
+    }
+    if case .point = target, [.action, .setValue, .focus].contains(op) { throw ScreenError(.badRequest, "\(op.rawValue) needs an element ref, not a point") }
+    if confirm {
+      guard op == .type || op == .setValue, case .ref = target else { throw ScreenError(.badRequest, "confirm needs type or set_value on an element ref") }
+    }
+    if op == .scroll, dx == 0, dy == 0 { throw ScreenError(.badRequest, "scroll needs dx or dy") }
+  }
+}
+
+/// What the runner will do. `pickThenEvents`: try the accessibility element under a point, then events.
+public enum Plan: Equatable {
+  case axPress, axShowMenu, axAction, axSetValue, axFocus, axInsertText, axCancelMenu
+  case pickThenEvents, events, focusThenEvents, foreground
+}
+
+public enum Methods {
+  public static func choose(_ a: ActRequest, actions: [String]) throws -> Plan {
+    let isRef: Bool = { if case .ref = a.target { return true }; return false }()
+    let isPoint: Bool = { if case .point = a.target { return true }; return false }()
+    switch a.op {
+    case .action: return .axAction
+    case .setValue: return .axSetValue
+    case .focus: return .axFocus
+    case .press, .click:
+      if a.method == .foreground { return .foreground }
+      let plainLeft = a.button == .left && a.count == 1 && a.mods.isEmpty
+      let plainRight = a.button == .right && a.count == 1 && a.mods.isEmpty
+      if a.method == .event { return .events }
+      // A right click is a window-targeted right-click event unless method ax asks for AXShowMenu: in TextEdit
+      // AXShowMenu opened a modal context menu that stole focus, while the event works in the background.
+      if isRef {
+        if plainLeft || a.op == .press, actions.contains("AXPress") { return .axPress }
+        if plainRight, a.method == .ax, actions.contains("AXShowMenu") { return .axShowMenu }
+        if a.method == .ax { throw ScreenError(.failed, "the element has no accessibility action for this click") }
+        return .events
+      }
+      if isPoint, plainLeft || (plainRight && a.method == .ax) { return .pickThenEvents }
+      if a.method == .ax { throw ScreenError(.failed, "no accessibility form for this click; use a ref or method auto") }
+      return .events
+    case .drag:
+      if a.method == .foreground { return .foreground }
+      // Phase 0: background drags never dragged in any app (press and release arrive, moves do not).
+      if a.method == .event { return .events }
+      throw ScreenError(.needsForeground, "drags only work in the foreground; retry with foreground: true")
+    case .scroll:
+      if a.method == .foreground { return .foreground }
+      if a.method == .ax { throw ScreenError(.badRequest, "scroll has no accessibility form") }
+      return .events
+    case .type:
+      if a.method == .foreground { return .foreground }
+      if a.method == .ax {
+        guard isRef else { throw ScreenError(.badRequest, "method ax types into a ref") }
+        return .axInsertText
+      }
+      return isRef ? .focusThenEvents : .events
+    case .keys:
+      if a.method == .foreground { return .foreground }
+      if a.method == .ax { throw ScreenError(.badRequest, "keys have no accessibility form") }
+      return isRef ? .focusThenEvents : .events
+    }
+  }
+}
+
+/// Before-and-after comparison of small grayscale captures, for point clicks a view may have swallowed.
+public enum Effect: String {
+  case changed, noEffect = "no_effect", unknown
+
+  /// Changed when more than `fraction` of pixels moved by more than `delta` levels. Sizes must match.
+  public static func differs(_ a: [UInt8], _ b: [UInt8], delta: Int = 24, fraction: Double = 0.002) -> Bool? {
+    guard !a.isEmpty, a.count == b.count else { return nil }
+    var n = 0
+    for i in a.indices where abs(Int(a[i]) - Int(b[i])) > delta { n += 1 }
+    return Double(n) / Double(a.count) > fraction
+  }
+}

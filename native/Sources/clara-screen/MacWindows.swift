@@ -1,0 +1,259 @@
+// Windows, displays and focus, read from the window server and the system-wide accessibility element.
+import AppKit
+import ApplicationServices
+import ScreenCore
+
+let selfPid = getpid()
+
+/// Password managers and Apple Pay sheets stay hidden even if core forgets to say so.
+let builtinHidden: Set<String> = [
+  "com.1password.1password", "com.agilebits.onepassword7", "com.agilebits.onepassword-osx",
+  "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.Passwords.MenuBarExtra",
+  "com.apple.PassbookUIService", "com.apple.PassKit.PaymentAuthorizationUIExtension", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+]
+
+final class HiddenApps {
+  private let lock = NSLock()
+  private var fromCore: Set<String> = []
+  func update(_ list: [String]?) { if let list { lock.withLock { fromCore = Set(list) } } }
+  func contains(_ bundle: String) -> Bool { !bundle.isEmpty && (builtinHidden.contains(bundle) || lock.withLock { fromCore.contains(bundle) }) }
+  var all: Set<String> { lock.withLock { fromCore.union(builtinHidden) } }
+}
+let hiddenApps = HiddenApps()
+
+enum Displays {
+  static func current() -> DisplayMap {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    let mainID = CGMainDisplayID()
+    let scales: [CGDirectDisplayID: CGFloat] = onMain {
+      Dictionary(NSScreen.screens.compactMap { s in
+        (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map { (CGDirectDisplayID($0.uint32Value), s.backingScaleFactor) }
+      }, uniquingKeysWith: { a, _ in a })
+    }
+    return DisplayMap(ids.prefix(Int(n)).map { id in
+      Display(id: id, frame: CGDisplayBounds(id), scale: scales[id] ?? modeScale(id) ?? 2, main: id == mainID)
+    })
+  }
+
+  /// Pixels per point from the display's current mode, for a display NSScreen does not list yet (just after it is
+  /// plugged in). Exact and safe off the main thread. Follows vercel-labs/agent-desktop (Apache-2.0), system/display.rs.
+  static func modeScale(_ id: CGDirectDisplayID) -> CGFloat? {
+    guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0, mode.pixelWidth > 0 else { return nil }
+    return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
+  }
+}
+
+/// Run on the main thread and wait, unless already there.
+func onMain<T>(_ f: () -> T) -> T { Thread.isMainThread ? f() : DispatchQueue.main.sync(execute: f) }
+
+enum Windows {
+  /// Looked up every time: a cache keyed by pid could give a reused pid the old app's bundle and unhide a password manager.
+  static func bundle(_ pid: pid_t) -> String { NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "" }
+
+  struct Raw { let id: UInt32; let pid: pid_t; let app: String; let title: String; let frame: CGRect; let onscreen: Bool; let layer: Int; let alpha: Double }
+
+  /// Display bounds in global points, straight from the window server (no main-thread hop).
+  static func displayFrames() -> [CGRect] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    return ids.prefix(Int(n)).map { CGDisplayBounds($0) }
+  }
+
+  /// An app's own window: any ordinary (layer 0) window, or a visible floating panel, modal dialog or Open and Save
+  /// panel up to the modal-panel layer. Never the helper's own overlay.
+  static func isAppWindow(_ r: Raw, displays: [CGRect]) -> Bool {
+    r.pid != selfPid && Stacking.isAppWindow(layer: r.layer, onscreen: r.onscreen, alpha: r.alpha, frame: r.frame,
+                                             bundle: r.layer == 0 ? "" : bundle(r.pid), owner: r.app, displays: displays)
+  }
+
+  static func raw(_ options: CGWindowListOption, _ relativeTo: CGWindowID = kCGNullWindowID) -> [Raw] {
+    let list = CGWindowListCopyWindowInfo(options, relativeTo) as? [[String: Any]] ?? []
+    return list.compactMap { w in
+      guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+            let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+            let b = w[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: b) else { return nil }
+      return Raw(id: id, pid: pid, app: w[kCGWindowOwnerName as String] as? String ?? "", title: w[kCGWindowName as String] as? String ?? "",
+                 frame: frame, onscreen: (w[kCGWindowIsOnscreen as String] as? Bool) ?? false,
+                 layer: (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0, alpha: (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1)
+    }
+  }
+
+  static func info(_ id: UInt32) -> WindowInfo? {
+    // Only app windows (ordinary ones, floating panels, modal dialogs and Open and Save panels): not the Dock, menu bar
+    // or Notification Center, and never the helper's own overlay. optionIncludingWindow omits minimized windows on
+    // macOS, so fall back to optionAll to find them (for restore).
+    let match = raw([.optionIncludingWindow], id).first(where: { $0.id == id })
+      ?? raw([.optionAll, .excludeDesktopElements]).first(where: { $0.id == id })
+    guard let r = match, isAppWindow(r, displays: displayFrames()) else { return nil }
+    let minimized = !r.onscreen && AX.isMinimized(pid: r.pid, window: r.id)
+    if isZombie(r, minimized: minimized) { return nil }
+    return WindowInfo(id: r.id, pid: r.pid, bundle: bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
+                      onscreen: r.onscreen, minimized: minimized)
+  }
+
+  /// Which windows sit on a Space other than the active one, so off-Space windows are never mistaken for closed
+  /// zombies. Follows vercel-labs/agent-desktop (Apache-2.0), system/window/window_spaces.rs.
+  private enum Spaces {
+    typealias MainConnectionFn = @convention(c) () -> Int32
+    typealias ActiveSpaceFn = @convention(c) (Int32) -> UInt64
+    typealias SpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+    private static let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private static let mainConn: MainConnectionFn? = handle.flatMap { dlsym($0, "CGSMainConnectionID") }.map { unsafeBitCast($0, to: MainConnectionFn.self) }
+    private static let activeSpace: ActiveSpaceFn? = handle.flatMap { dlsym($0, "CGSGetActiveSpace") }.map { unsafeBitCast($0, to: ActiveSpaceFn.self) }
+    private static let spacesForWindows: SpacesForWindowsFn? = handle.flatMap { dlsym($0, "CGSCopySpacesForWindows") }.map { unsafeBitCast($0, to: SpacesForWindowsFn.self) }
+    static var available: Bool { mainConn != nil && activeSpace != nil && spacesForWindows != nil }
+
+    static func isOnAnotherSpace(_ id: UInt32) -> Bool {
+      guard let mainConn, let activeSpace, let spacesForWindows else { return false }
+      let conn = mainConn()
+      let active = activeSpace(conn)
+      let arr = [NSNumber(value: id)] as CFArray
+      guard let raw = spacesForWindows(conn, 0x7, arr)?.takeRetainedValue() as? [NSNumber] else { return false }
+      let spaces = raw.map(\.uint64Value)
+      return !spaces.isEmpty && !spaces.contains(active)
+    }
+  }
+
+  /// A closed browser window can linger in the window server's list, off screen. A window on another Space is still
+  /// open (AXWindows often omits off-Space windows), so it is never dropped as a zombie. When Space membership cannot
+  /// be read, only Chromium/Electron windows (where the lingering bug occurs) undergo the zombie check.
+  static func isZombie(_ r: Raw, minimized: Bool) -> Bool {
+    guard !r.onscreen, !minimized else { return false }
+    if Spaces.available {
+      if Spaces.isOnAnotherSpace(r.id) { return false }
+    } else {
+      let k = AX.kind(pid: r.pid)
+      guard k == .chromium || k == .electron else { return false }
+    }
+    return Liveness.zombie(onscreen: r.onscreen, minimized: minimized, axTrusted: AXIsProcessTrusted()) { AX.window(pid: r.pid, id: r.id) != nil }
+  }
+
+  /// The topmost app window under a global point (a modal dialog or Open panel included), on screen, ignoring the
+  /// helper's own overlay.
+  static func top(at p: CGPoint) -> WindowInfo? {
+    let displays = displayFrames()
+    for r in raw([.optionOnScreenOnly, .excludeDesktopElements]) where r.pid != selfPid && r.alpha > 0 && r.frame.contains(p) {
+      if isAppWindow(r, displays: displays) || hiddenApps.contains(bundle(r.pid)) {
+        return WindowInfo(id: r.id, pid: r.pid, bundle: bundle(r.pid), app: r.app, title: r.title, frame: r.frame)
+      }
+    }
+    return nil
+  }
+
+  /// The app a click at a point goes to, by accessibility hit test (the Dock and menu bar included), or nil. The
+  /// topmost window there can be another app's: NotificationCenter keeps a transparent window over the whole screen.
+  static func clickedPid(at p: CGPoint) -> pid_t? {
+    var el: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &el) == .success, let el else { return nil }
+    var pid: pid_t = 0
+    AXUIElementGetPid(el, &pid)
+    return pid > 0 ? pid : nil
+  }
+
+  /// On-screen app windows of other apps that overlap `w`, in front of it or behind it (the list is front to back).
+  /// Empty when `w` itself is not on screen (minimised, hidden, another Space).
+  static func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> {
+    let list = raw([.optionOnScreenOnly, .excludeDesktopElements]), displays = displayFrames()
+    guard let at = list.firstIndex(where: { $0.id == w.id }) else { return [] }
+    let side = behind ? list[(at + 1)...] : list[..<at]
+    return Set(side.filter { $0.pid != w.pid && $0.alpha > 0 && $0.frame.intersects(w.frame) && isAppWindow($0, displays: displays) }.map(\.id))
+  }
+
+  /// Windows in front of `w` that can take its input, front to back: the same process's other on-screen windows, and
+  /// Open and Save panels over it (AppKit runs those in an XPC service, so their pid is not the app's). A window at
+  /// the modal-panel layer, or one accessibility marks AXModal, is modal: it takes the whole app's input. A panel is
+  /// not marked modal; Blocker.pick asks whether it held the keyboard or sat under the pointer.
+  static func blockers(_ w: WindowInfo) -> [Blocker] {
+    let list = raw([.optionOnScreenOnly, .excludeDesktopElements]), displays = displayFrames()
+    guard let at = list.firstIndex(where: { $0.id == w.id }) else { return [] }
+    return list[..<at].compactMap { r -> Blocker? in
+      guard r.alpha > 0, r.frame.width >= 40, r.frame.height >= 40, isAppWindow(r, displays: displays) else { return nil }
+      let b = bundle(r.pid)
+      let panel = b == Stacking.openSavePanelBundle
+      guard r.pid == w.pid || (panel && r.frame.intersects(w.frame)), !hiddenApps.contains(b) else { return nil }
+      // A panel is judged by where each input went (Blocker.pick), not taken as modal over every window.
+      let modal = !panel && (r.layer >= Int(CGWindowLevelForKey(.modalPanelWindow)) || AX.isModal(pid: r.pid, window: r.id))
+      return Blocker(window: WindowInfo(id: r.id, pid: r.pid, bundle: b, app: r.app, title: r.title, frame: r.frame), modal: modal)
+    }
+  }
+
+  /// The pid owning the frontmost ordinary on-screen window.
+  static func topAppWindowPid() -> pid_t? {
+    raw([.optionOnScreenOnly, .excludeDesktopElements]).first {
+      $0.layer == 0 && $0.pid != selfPid && $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40
+    }?.pid
+  }
+
+  /// Apps and their windows for screen_windows. Hidden apps are left out entirely.
+  static func list(displays: DisplayMap, leased: (UInt32) -> String?) -> [JSON] {
+    let frames = displayFrames()
+    let onscreen = raw([.optionOnScreenOnly, .excludeDesktopElements])
+    let order = Dictionary(onscreen.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+    let shown = onscreen.filter { $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40 && isAppWindow($0, displays: frames) }
+    let frontWindow = Stacking.frontWindow(shown.map { Stacking.Listed(id: $0.id, pid: $0.pid, frame: $0.frame, panel: bundle($0.pid) == Stacking.openSavePanelBundle) },
+                                           frontPid: Focus.focusedPid(topWindowPid: shown.first { $0.layer == 0 }?.pid))
+    var out: [(Int, JSON)] = []
+    for r in raw([.optionAll, .excludeDesktopElements]) where r.frame.width >= 40 && r.frame.height >= 40 && isAppWindow(r, displays: frames) {
+      let b = bundle(r.pid)
+      if hiddenApps.contains(b) { continue }
+      let app = NSRunningApplication(processIdentifier: r.pid)
+      if !r.onscreen, app?.activationPolicy != .regular { continue }
+      let minimized = !r.onscreen && AX.isMinimized(pid: r.pid, window: r.id)
+      if !r.onscreen && !minimized && r.title.isEmpty { continue }   // offscreen helper windows, other Spaces' unnamed panels
+      if isZombie(r, minimized: minimized) { continue }
+      var j: JSON = ["window": Int(r.id), "pid": Int(r.pid), "bundle": b, "app": r.app, "title": r.title, "frame": rectJSON(r.frame),
+                     "display": Int(displays.display(for: r.frame)?.id ?? 0), "front": r.id == frontWindow,
+                     "minimized": minimized, "onscreen": r.onscreen]
+      if let l = leased(r.id) { j["held_by"] = l }
+      out.append((order[r.id] ?? Int.max, j))
+    }
+    return out.sorted { $0.0 < $1.0 }.map(\.1)
+  }
+}
+
+enum Focus {
+  /// The app in front. The system-wide accessibility element's focused app, read on the main thread (NSWorkspace's
+  /// frontmost application went stale for minutes off the main thread of an accessory app in phase 0), and the menu
+  /// bar's owner, are checked against the window server's front window: a Safari web app fails the AX read
+  /// (kAXErrorCannotComplete), which left a stale answer naming the app it covered (td-8d3d1e).
+  static func focusedPid(topWindowPid: pid_t?? = nil) -> pid_t? {
+    let (ax, workspace): (pid_t?, pid_t?) = onMain {
+      let sys = AXUIElementCreateSystemWide()
+      var v: AnyObject?
+      var ax: pid_t?
+      if AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute as CFString, &v) == .success, let v {
+        var pid: pid_t = 0
+        AXUIElementGetPid(v as! AXUIElement, &pid)
+        if pid > 0 { ax = pid }
+      }
+      let ws = NSWorkspace.shared
+      return (ax, (ws.menuBarOwningApplication ?? ws.frontmostApplication)?.processIdentifier)
+    }
+    let top = topWindowPid ?? Windows.topAppWindowPid()
+    return Stacking.frontPid(ax: ax, workspace: workspace, topWindowPid: top)
+  }
+
+  /// The process owning keyboard focus: the system-wide focused element's pid, read on the main thread. For an Open
+  /// or Save panel that is AppKit's service, not the app in front. Nil when the read fails (a Safari web app in front).
+  static func keyboardPid() -> pid_t? {
+    onMain {
+      var v: AnyObject?
+      guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &v) == .success,
+            let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+      var pid: pid_t = 0
+      AXUIElementGetPid(v as! AXUIElement, &pid)
+      return pid > 0 ? pid : nil
+    }
+  }
+
+  /// Asks the app to come forward: NSRunningApplication first, then accessibility's AXFrontmost, which a background
+  /// accessory helper's request reaches even when cooperative activation turns the first down.
+  static func activate(_ pid: pid_t) -> Bool {
+    let ok = onMain { NSRunningApplication(processIdentifier: pid)?.activate(options: []) ?? false }
+    let ax = AXUIElementSetAttributeValue(AX.app(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
+    return ok || ax
+  }
+
+  static func pointer() -> CGPoint { CGEvent(source: nil)?.location ?? .zero }
+}

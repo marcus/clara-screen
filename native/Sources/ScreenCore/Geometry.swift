@@ -1,0 +1,124 @@
+// Coordinates. Global points follow macOS's CG convention: origin at the top left of the main display, y down,
+// other displays at their arranged offsets (negative allowed). Window-local points are top-left points inside a window frame.
+// Cocoa (AppKit window placement) puts the origin at the bottom left of the main display, y up.
+import Foundation
+
+public struct Display: Equatable {
+  public let id: UInt32
+  public let frame: CGRect     // global points
+  public let scale: CGFloat    // backing pixels per point
+  public let main: Bool
+  public init(id: UInt32, frame: CGRect, scale: CGFloat, main: Bool) {
+    self.id = id; self.frame = frame; self.scale = scale; self.main = main
+  }
+  public var json: JSON { ["id": Int(id), "frame": rectJSON(frame), "scale": Double(scale), "main": main] }
+}
+
+public struct DisplayMap {
+  public let displays: [Display]
+  public init(_ displays: [Display]) { self.displays = displays }
+
+  public var main: Display? { displays.first(where: \.main) ?? displays.first }
+  public var desktop: CGRect { displays.map(\.frame).reduce(CGRect.null) { $0.union($1) } }
+
+  public func display(id: UInt32) -> Display? { displays.first { $0.id == id } }
+
+  /// The display holding a global point; nearest display when the point is in a gap.
+  public func display(at p: CGPoint) -> Display? {
+    if let d = displays.first(where: { $0.frame.contains(p) }) { return d }
+    return displays.min { distance($0.frame, p) < distance($1.frame, p) }
+  }
+  /// The display holding most of a rect (a window's display).
+  public func display(for r: CGRect) -> Display? {
+    let best = displays.max { area($0.frame.intersection(r)) < area($1.frame.intersection(r)) }
+    if let best, area(best.frame.intersection(r)) > 0 { return best }
+    return display(at: CGPoint(x: r.midX, y: r.midY))
+  }
+
+  /// Global top-left rect to Cocoa screen coordinates, for placing overlay windows.
+  public func cocoa(_ r: CGRect) -> CGRect {
+    let h = main?.frame.height ?? 0
+    return CGRect(x: r.minX, y: h - r.maxY, width: r.width, height: r.height)
+  }
+  public func cocoa(_ p: CGPoint) -> CGPoint {
+    CGPoint(x: p.x, y: (main?.frame.height ?? 0) - p.y)
+  }
+
+  private func distance(_ r: CGRect, _ p: CGPoint) -> CGFloat {
+    let dx = max(r.minX - p.x, 0, p.x - r.maxX), dy = max(r.minY - p.y, 0, p.y - r.maxY)
+    return (dx * dx + dy * dy).squareRoot()
+  }
+  private func area(_ r: CGRect) -> CGFloat { r.isNull ? 0 : r.width * r.height }
+}
+
+public enum Shot {
+  public static let defaultEdge = 1280, maxEdge = 1920, minEdge = 64
+
+  public static func clampEdge(_ e: Int?) -> Int { min(maxEdge, max(minEdge, e ?? defaultEdge)) }
+
+  /// Output size in pixels for a source of `points` captured at `scale`, so its long side is at most `edge`.
+  /// Never upscales past the source's own pixels.
+  public static func outputSize(points: CGSize, scale: CGFloat, edge: Int) -> (width: Int, height: Int) {
+    let pw = points.width * scale, ph = points.height * scale
+    let longest = max(pw, ph)
+    guard longest > 0 else { return (0, 0) }
+    let s = min(1, CGFloat(edge) / longest)
+    return (max(1, Int((pw * s).rounded())), max(1, Int((ph * s).rounded())))
+  }
+
+  /// How a single-window capture's content lines up with the window. ScreenCaptureKit can widen a window filter's
+  /// content (SCContentFilter.contentRect) past the window, for an attached popup or menu; sizing the output from the
+  /// window then squeezes that content into the window's shape and skews every pixel coordinate.
+  public enum WindowFit: Equatable {
+    case exact                 // content is the window: map pixels with the window frame
+    case crop(CGRect)          // crop these pixels (top-left origin) out of a capture of the whole content
+    case unknown               // wider content at an unknown place: capture the window's screen region instead
+  }
+
+  /// `content` is the filter's content rect in points, `window` the window's global frame, `scale` output pixels per
+  /// point. Content in global coordinates that holds the window is cropped; content of the window's own size is exact.
+  public static func windowFit(content: CGRect, window: CGRect, scale: CGFloat) -> WindowFit {
+    let tol: CGFloat = 1
+    if content.isEmpty || (abs(content.width - window.width) <= tol && abs(content.height - window.height) <= tol) { return .exact }
+    let grown = content.insetBy(dx: -tol, dy: -tol)
+    guard grown.contains(window) else { return .unknown }
+    return .crop(CGRect(x: (window.minX - content.minX) * scale, y: (window.minY - content.minY) * scale,
+                        width: window.width * scale, height: window.height * scale).integral)
+  }
+
+  /// Output pixels per point; core uses it with the frame to map a shot pixel back to points.
+  public static func scale(points: CGSize, output: (width: Int, height: Int)) -> Double {
+    points.width > 0 ? Double(output.width) / Double(points.width) : 1
+  }
+}
+
+public enum WindowSpace {
+  public static func toGlobal(_ p: CGPoint, frame: CGRect) -> CGPoint { CGPoint(x: frame.minX + p.x, y: frame.minY + p.y) }
+  public static func toLocal(_ p: CGPoint, frame: CGRect) -> CGPoint { CGPoint(x: p.x - frame.minX, y: p.y - frame.minY) }
+  /// The point at the middle of an element, for clicking a ref or gliding a cursor to it.
+  public static func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
+}
+
+/// The agent cursor's glide: a quadratic Bézier with a perpendicular bend so it reads as a hand moving, not a teleport.
+/// The curve follows Peekaboo's AgentCursorView (MIT, Peter Steinberger).
+public enum Glide {
+  public static func control(from a: CGPoint, to b: CGPoint) -> CGPoint {
+    let dx = b.x - a.x, dy = b.y - a.y
+    let len = (dx * dx + dy * dy).squareRoot()
+    let nx = -dy / max(len, 1), ny = dx / max(len, 1)
+    let bend = min(54, max(12, 0.09 * len))
+    return CGPoint(x: (a.x + b.x) / 2 + nx * bend, y: (a.y + b.y) / 2 + ny * bend)
+  }
+  public static func point(from a: CGPoint, to b: CGPoint, t: CGFloat) -> CGPoint {
+    if t <= 0 { return a }
+    if t >= 1 { return b }
+    let c = control(from: a, to: b), u = 1 - t
+    return CGPoint(x: u * u * a.x + 2 * u * t * c.x + t * t * b.x, y: u * u * a.y + 2 * u * t * c.y + t * t * b.y)
+  }
+  public static func easeInOut(_ t: CGFloat) -> CGFloat { t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2 }
+  /// Longer moves take longer, between 0.12 s and 0.35 s.
+  public static func duration(from a: CGPoint, to b: CGPoint) -> Double {
+    let len = Double(((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).squareRoot())
+    return min(0.35, max(0.12, 0.12 + len / 4000))
+  }
+}
