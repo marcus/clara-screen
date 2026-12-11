@@ -129,7 +129,8 @@ final class Helper {
   /// not push hello past the client's connect timeout. Displays come from the window server alone.
   func hello() -> JSON {
     let grants = grantWatch.read()
-    return ["helper_version": reportedVersion, "protocol": protocolVersion, "pid": Int(getpid()),
+    let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev"
+    return ["helper_version": reportedVersion, "build_version": build, "protocol": protocolVersion, "pid": Int(getpid()),
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,

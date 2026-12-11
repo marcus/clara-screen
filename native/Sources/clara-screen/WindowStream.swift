@@ -9,10 +9,12 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     let image: CGImage
     let seq: Int
     let timestampMS: Int64
+    let displayedAt: TimeInterval
   }
 
   let config: FrameStreamConfig
   let window: WindowInfo
+  let region: StreamRegion?
   private let state = NSCondition()
   private var capture: SCStream?
   private var started = false
@@ -22,7 +24,8 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
   private var seq = 0
   private static let context = CIContext(options: [.cacheIntermediates: false])
 
-  init(config: FrameStreamConfig, window: WindowInfo) {
+  init(config: FrameStreamConfig, window: WindowInfo, region: StreamRegion?) {
+    self.region = region
     self.config = config
     self.window = window
   }
@@ -50,17 +53,19 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     }
     let filter = SCContentFilter(desktopIndependentWindow: target)
     let c = SCStreamConfiguration()
-    let size = Shot.outputSize(points: window.frame.size, scale: CGFloat(filter.pointPixelScale), edge: config.maxEdge)
+    let size = region?.outputSize(edge: config.maxEdge) ?? Shot.outputSize(points: window.frame.size, scale: CGFloat(filter.pointPixelScale), edge: config.maxEdge)
     guard size.width > 0, size.height > 0 else { throw ScreenError(.noWindow, "window has no capture area") }
     switch Shot.windowFit(content: filter.contentRect, window: window.frame, scale: 1) {
-    case .exact: break
-    case .crop(let rect): c.sourceRect = rect
+    case .exact:
+      if let region { c.sourceRect = region.local }
+    case .crop(let rect): c.sourceRect = region?.sourceRect(windowOriginInContent: rect.origin) ?? rect
     case .unknown: throw ScreenError(.failed, "cannot locate the window inside its captured content")
     }
     c.width = size.width
     c.height = size.height
     c.showsCursor = false
     c.scalesToFit = true
+    if region != nil { c.preservesAspectRatio = false } // fill both rounded output dimensions
     c.ignoreShadowsSingleWindow = true
     c.ignoreGlobalClipSingleWindow = true
     if #available(macOS 14.2, *) { c.includeChildWindows = false }
@@ -115,13 +120,15 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
       return
     }
     guard status == .complete || status == .started, let buffer = sample.imageBuffer else { return }
+    let ticks = attachments.first?[.displayTime] as? UInt64
+    let displayedAt = CMClockMakeHostTimeFromSystemUnits(ticks.flatMap { $0 > 0 ? $0 : nil } ?? mach_absolute_time()).seconds
     let source = CIImage(cvPixelBuffer: buffer)
     guard let image = Self.context.createCGImage(source, from: source.extent, format: .BGRA8,
                                                  colorSpace: source.colorSpace ?? CGColorSpaceCreateDeviceRGB(), deferred: false) else { return }
     state.withLock {
       guard failure == nil else { return }
       seq += 1
-      latest = Frame(image: image, seq: seq, timestampMS: Int64(Date().timeIntervalSince1970 * 1000))
+      latest = Frame(image: image, seq: seq, timestampMS: Int64(Date().timeIntervalSince1970 * 1000), displayedAt: displayedAt)
       state.broadcast()
     }
   }
@@ -214,8 +221,11 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
       let rect = crop.map { FrameCrop.drawRect(image: pixels, crop: $0) } ?? CGRect(origin: .zero, size: pixels)
       ctx.draw(image, in: rect)
       ctx.restoreGState()
-      if let cursor {
-        let point = CursorOverlayPoint.local(cursor, window: window.frame.size, pixels: pixels)
+      let hotspot = cursor.flatMap { cursor -> CGPoint? in
+        if let region { return region.cursor(cursor, pixels: pixels) }
+        return CursorOverlayPoint.local(cursor, window: window.frame.size, pixels: pixels)
+      }
+      if let point = hotspot {
         ctx.saveGState()
         ctx.clip(to: rect)   // the cursor never spills into the crop's black margin
         Self.drawCursor(ctx, tipX: rect.minX + point.x + 0.5, tipY: rect.minY + pixels.height - point.y - 0.5)
@@ -306,7 +316,8 @@ final class WindowStreams {
     let config = try r.streamConfig()
     try checkAccess(leases)
     let w = try WindowStream.checkWindow(config.windowID, systemChrome: try r.systemChrome())
-    let stream = WindowStream(config: config, window: w)
+    let region = try StreamRegion(r, window: w.frame.size)
+    let stream = WindowStream(config: config, window: w, region: region)
     let id = try lock.withLock {
       try checkAccess(leases)
       guard !hiddenApps.contains(w.bundle) else { throw ScreenError(.hiddenApp, "window is hidden from agents") }
@@ -320,8 +331,13 @@ final class WindowStreams {
       let first = try stream.start()
       try stream.checkGeometry()
       try stream.checkActive()
-      return ["stream": id, "window": Int(w.id), "frame": rectJSON(w.frame), "width": first.image.width,
+      var reply: JSON = ["stream": id, "window": Int(w.id), "frame": rectJSON(w.frame), "width": first.image.width,
               "height": first.image.height, "fps": config.fps]
+      if let region {
+        let rect = region.local
+        reply["roi"] = ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
+      }
+      return reply
     } catch {
       stop(id)
       throw error
@@ -347,7 +363,10 @@ final class WindowStreams {
       let jpeg = try stream.jpeg(frame, cursor: options.cursor, crop: options.crop)
       if stream.isHidden { throw ScreenError(.hiddenApp, "\(stream.window.app) is hidden from agents") }
       try stream.checkActive()
-      return ["stream": id, "seq": frame.seq, "ts_ms": frame.timestampMS, "width": jpeg.width,
+      // Source identity survives cursor redraws, JPEG re-encoding and model crops.
+      let age = max(0, CMClockGetTime(CMClockGetHostTimeClock()).seconds - frame.displayedAt)
+      return ["stream": id, "seq": frame.seq, "source_seq": frame.seq, "frame_age_ms": round2(age * 1000),
+              "ts_ms": frame.timestampMS, "width": jpeg.width,
               "height": jpeg.height, "jpeg_base64": jpeg.base64]
     } catch let error as ScreenError where error.code != .timeout {
       stream.stop(error)

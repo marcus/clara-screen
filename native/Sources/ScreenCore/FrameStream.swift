@@ -79,6 +79,39 @@ public struct FrameStreamRegistry<Value> {
   }
 }
 
+/// Window points, before scaling. Distinct from the model's later crop in stream pixels.
+public struct StreamRegion {
+  public let local: CGRect
+
+  public init?(_ request: Request, window: CGSize) throws {
+    guard request.raw["roi"] != nil else { return nil }
+    let bad = ScreenError(.badRequest, "roi needs finite x, y, width and height covering at least one window point per axis")
+    guard let obj = request.object("roi") else { throw bad }
+    let r = Request(obj)
+    guard let x = r.double("x"), let y = r.double("y"),
+          let w = r.double("width"), let h = r.double("height"),
+          w > 0, h > 0, (x + w).isFinite, (y + h).isFinite else { throw bad }
+    let clipped = CGRect(x: x, y: y, width: w, height: h).intersection(CGRect(origin: .zero, size: window))
+    guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { throw bad }
+    local = clipped
+  }
+
+  /// The filter can include extra content around the window, even on a negative-origin display.
+  public func sourceRect(windowOriginInContent: CGPoint) -> CGRect {
+    local.offsetBy(dx: windowOriginInContent.x, dy: windowOriginInContent.y)
+  }
+
+  public func outputSize(edge: Int) -> (width: Int, height: Int) {
+    Shot.outputSize(points: local.size, scale: CGFloat(edge) / max(local.width, local.height), edge: edge)
+  }
+
+  public func cursor(_ point: CGPoint, pixels: CGSize) -> CGPoint? {
+    guard local.contains(point) else { return nil }
+    return CursorOverlayPoint.local(CGPoint(x: point.x - local.minX, y: point.y - local.minY),
+                                    window: local.size, pixels: pixels)
+  }
+}
+
 /// Pixel containing the cursor hotspot. All inputs have a top-left origin.
 public enum CursorOverlayPoint {
   public static func normalized(_ point: CGPoint, pixels: CGSize) -> CGPoint {
