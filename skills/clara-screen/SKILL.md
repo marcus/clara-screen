@@ -20,6 +20,18 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 - Move or resize with `desktop_window` in global points. A display to the left can have negative X. Set `display` (CLI `--display main|secondary|id`) to center omitted axes and clamp placement to the visible work area.
 - For unlabeled controls, use `desktop_look` with a `crop` in window points. Target pixels in that returned image with `shot:<id>:x,y`. Never guess window coordinates. If `occluded: true`, macOS may have frozen the pixels. Use a fresh `desktop_ax` read instead.
 
+## Find a menu or status item
+
+On an app window, `desktop_ax` with `menubar: true` (CLI `--menubar`) reads the left-side main menu bar, including File and Edit.
+
+For right-side status items (`NSStatusItem` or tray icons), including apps with no windows, use Clara Screen directly. No System Events scripting is needed.
+
+1. Call `desktop_windows` with `app: "Window Server"` and find `title: "Menubar"` on the intended display.
+2. Call `desktop_ax` with that window number and `query` set to the app or icon label. Omit `query` to list all status items.
+3. Use `desktop_act` with `act: "press"` and the item’s ref. If it opens a menu, read the same window with `desktop_ax`, `ref` set to the status item and `fresh: true`. Press the menu entry by its own ref. Check `desktop_windows` for a new panel or Settings window.
+
+If a background action reports `targetAlreadyFront`, the app was already in front during user activity. Check focus before sending more input.
+
 ## Hold focus for dependent steps
 
 Native drags need `foreground`. Background menus that return `needs_foreground`, inline Finder rename and some Electron or web controls can need it too. Check policy before taking focus.

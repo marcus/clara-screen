@@ -798,6 +798,7 @@ test('initialize negotiates a version and names the server; notifications get no
   assert.deepEqual(result.capabilities, { tools: { listChanged: false } })
   assert.deepEqual(result.serverInfo, { name: 'clara-screen', version: '0.1.0' })
   assert.match(result.instructions, /desktop_windows/)
+  assert.match(result.instructions, /menubar: true.*left-side.*Window Server.*Menubar.*desktop_ax.*query/)
   const newer = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2099-01-01' } })
   assert.equal((newer!.result as { protocolVersion: string }).protocolVersion, MCP_PROTOCOL_VERSIONS[0])
 
@@ -829,6 +830,9 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
     assert.ok(tool.description.length > 20, tool.name)
     for (const key of tool.inputSchema.required ?? []) assert.ok(key in tool.inputSchema.properties, `${tool.name}.${key}`)
   }
+  const menubar = tools.find(tool => tool.name === 'desktop_ax')!.inputSchema.properties.menubar as { description: string }
+  assert.match(menubar.description, /left-side main menu bar.*File, Edit.*right-side status items.*Window Server.*Menubar/)
+  assert.match(tools.find(tool => tool.name === 'desktop_windows')!.description, /Window Server.*Menubar.*desktop_ax.*query/)
   const intent = tools[0]!
   assert.deepEqual(intent.inputSchema.required, ['window'])
   assert.deepEqual((intent.inputSchema.properties.intent as { enum: string[] }).enum, (intent.inputSchema.properties.verb as { enum: string[] }).enum)

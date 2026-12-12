@@ -33,7 +33,7 @@ Commands
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
-                                        unexpectedActivation flags a front window after a background request
+                                        unexpectedActivation flags a background launch that came forward. Check focusRestored
   quit --app "TextEdit" [--timeout-ms n]
                                         ask an app to quit and wait for it to go. quit: false with timedOut means it
                                         is still there, usually asking about unsaved changes: windows is what it shows
@@ -43,6 +43,9 @@ Commands
                                         says whether it was applied. The shot id works in later commands too
                                         occluded means the image may be stale. Check occludedBy and prefer ax
   ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n] [--wait-ms n]
+                                        --menubar reads the left-side main menu (File, Edit) of an app window.
+                                        For right-side status items, find the Menubar window with windows --app "Window Server"
+                                        and use ax --window N --query label. Press the item and read its menu with --ref.
                                         --exact-name with --role finds the one element with exactly that name;
                                         --skeleton lists only the containers; --fresh reads past the helper's cache;
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
