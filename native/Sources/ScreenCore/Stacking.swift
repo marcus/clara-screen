@@ -124,6 +124,33 @@ public enum Stacking {
   }
 }
 
+/// An empty AX read can offer a parent hint, but a single unresponsive sibling can
+/// outlast the whole budget. Allow at most one such scan per process, even after timeout.
+public final class SheetParentLookup {
+  private let lock = NSLock()
+  private var scanning = Set<Int32>()
+  public init() {}
+
+  public func parent(of target: WindowInfo, among windows: [WindowInfo], timeout: TimeInterval = 0.15,
+                     sheets: @escaping (WindowInfo) -> [CGRect?]) -> UInt32? {
+    let siblings = windows.filter { $0.pid == target.pid && $0.id != target.id && $0.onscreen &&
+      !$0.minimized && !$0.systemChrome && $0.frame.intersects(target.frame) }
+    guard !target.systemChrome, !siblings.isEmpty, lock.withLock({ scanning.insert(target.pid).inserted }) else { return nil }
+    let deadline = DispatchTime.now() + timeout
+    var parent: UInt32?
+    let work = DispatchWorkItem { [self] in
+      defer { _ = lock.withLock { scanning.remove(target.pid) } }
+      parent = WindowMatch.sheetParent(of: target, among: siblings) { sibling in
+        DispatchTime.now() < deadline ? sheets(sibling) : []
+      }
+    }
+    DispatchQueue.global(qos: .userInitiated).async(execute: work)
+    // Never use a partial scan as evidence that a parent is unique.
+    guard work.wait(timeout: deadline) == .success, DispatchTime.now() < deadline else { return nil }
+    return parent
+  }
+}
+
 /// A window in front of a target that can take its input: one of the same app's windows, or an Open or Save panel.
 /// `modal`: one of the app's own windows at the modal-panel layer or marked AXModal, which takes all the app's input.
 /// An Open or Save panel is never `modal` here: whether it took an input depends on where the input went.

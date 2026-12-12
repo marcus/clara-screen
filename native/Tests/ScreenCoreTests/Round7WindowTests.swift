@@ -112,6 +112,40 @@ extension Round7WindowTests {
     XCTAssertEqual(WindowMatch.sheetParent(of: phantom, among: windows) { $0.id == 11 ? [self.before] : [nil] }, 11)
   }
 
+  func testSheetLookupSkipsDistantWindowsAndBoundsAnUnresponsiveSibling() throws {
+    let lookup = SheetParentLookup(), target = try XCTUnwrap(mac.windows[7])
+    var parent = target, distant = target
+    parent.id = 8
+    distant.id = 9; distant.frame.origin.x = 2000
+    XCTAssertNil(lookup.parent(of: target, among: [target, distant]) { _ in XCTFail(); return [] })
+    XCTAssertEqual(lookup.parent(of: target, among: [parent, distant]) { _ in [target.frame] }, 8)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    XCTAssertNil(lookup.parent(of: target, among: [parent]) { _ in
+      _ = gate.wait(timeout: .now() + 2)
+      return [target.frame]
+    })
+    XCTAssertNil(lookup.parent(of: target, among: [parent]) { _ in XCTFail("second scan while first is blocked"); return [] })
+  }
+
+  func testHeaderRecognizesReorderedCellValuesWhenAXReusesRows() throws {
+    mac.nodes["header"] = NodeInfo(role: "AXColumnHeader", label: "Name", actions: ["AXPress"])
+    var action = ActRequest(op: .press, window: 7)
+    action.lease = "L"; action.method = .ax
+    action.target = .ref(runner.refs.ref(for: "header", window: 7))
+    let rows = ["row0", "row1"]
+    let text = [["B", "2"], ["A", "1"]]
+    mac.headers["header"] = ColumnHeaderState(rows: rows, rowText: text)
+    XCTAssertEqual(try runner.act(action)["effect"] as? String, "no_effect")
+    mac.onPress = { [unowned self] e in self.mac.headers[e] = ColumnHeaderState(rows: rows, rowText: text.reversed()) }
+    let sorted = try runner.act(action)
+    XCTAssertEqual(sorted["column_header"] as? Bool, true)
+    XCTAssertEqual(sorted["effect"] as? String, "changed")
+    XCTAssertNil(sorted["sort_direction"])
+    mac.onPress = { [unowned self] e in self.mac.headers[e] = ColumnHeaderState(rows: rows) }
+    XCTAssertEqual(try runner.act(action)["effect"] as? String, "unknown")
+  }
+
   func testHeaderChecksActualSortIndicatorForRefActionAndPoint() throws {
     let button = NodeInfo(role: "AXButton", label: "Size", actions: ["AXPress"], frame: CGRect(x: 20, y: 130, width: 90, height: 24))
     mac.nodes["header"] = button

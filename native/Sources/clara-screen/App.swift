@@ -342,6 +342,7 @@ final class Helper {
     }
     let element = ref.flatMap { r in root.flatMap { AX.elementJSON($0, ref: r, window: w.frame, focused: focused) } }
     let checkParent = res.refs == 0 && ref == nil && !menubar && role == nil && query == nil && exactName == nil && !skeleton
+    let parent = checkParent && !res.timedOut ? AX.sheetParent(of: w) : nil
     // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own.
     if exactName == nil {
       cacheLock.withLock {
@@ -351,7 +352,7 @@ final class Helper {
     }
     var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "cached": false,
                        "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
-    if checkParent, let parent = AX.sheetParent(of: w) { reply["sheet_in_parent_window"] = Int(parent) }
+    if let parent { reply["sheet_in_parent_window"] = Int(parent) }
     if let element { reply["element"] = element }
     if let uniqueRef = res.uniqueRef { reply["unique_ref"] = uniqueRef }
     if !surfaces.isEmpty { reply["surfaces"] = surfaces }

@@ -78,11 +78,23 @@ public enum ElementRead { case ok(NodeInfo), gone, denied, unresponsive }
 /// happened (kAXErrorFailure, cannotComplete), so nothing is sent again. `stillRunning`: it has not returned yet.
 public enum AXOutcome: Equatable { case ok, unsupported(String), failed(String), stillRunning }
 
-/// Evidence specific to an AX column header. Focus, title and unrelated cell changes are not a sort.
+/// A table may reuse the very same row objects after a sort. Keep their visible
+/// cell text by value, for comparison only. It never goes in the receipt.
 public struct ColumnHeaderState<Element: Hashable>: Equatable {
   public let direction: String?
   public let rows: [Element]
-  public init(direction: String? = nil, rows: [Element] = []) { self.direction = direction; self.rows = rows }
+  public let rowText: [[String]]?
+  public init(direction: String? = nil, rows: [Element] = [], rowText: [[String]]? = nil) {
+    self.direction = direction; self.rows = rows; self.rowText = rowText
+  }
+
+  func effect(after: Self) -> Effect {
+    if direction != nil || after.direction != nil { return direction == after.direction ? .noEffect : .changed }
+    if rows.isEmpty != after.rows.isEmpty { return .unknown }
+    if rows != after.rows { return .changed }
+    guard let rowText, let other = after.rowText else { return rowText == after.rowText ? .noEffect : .unknown }
+    return rowText == other ? .noEffect : .changed
+  }
 }
 
 /// Everything the runner needs from macOS.
@@ -492,7 +504,7 @@ public final class Runner<P: Platform> {
     // An accessibility action on a ref reads the element's state before and after, for its effect.
     var header: (element: P.Element, before: ColumnHeaderState<P.Element>)?
     func checkHeader(_ e: P.Element, _ info: NodeInfo) {
-      if info.role == "AXButton", let sort = platform.columnHeader(e) { header = (e, sort) }
+      if info.role == "AXButton" || info.role == "AXColumnHeader", let sort = platform.columnHeader(e) { header = (e, sort) }
     }
     var stateBefore: AXState?
     var axEffect: Effect?
@@ -851,7 +863,7 @@ public final class Runner<P: Platform> {
     if let header, methodUsed == "ax" {
       reply["column_header"] = true
       if let after = platform.columnHeader(header.element) {
-        effect = header.before == after ? .noEffect : .changed
+        effect = header.before.effect(after: after)
         if let direction = after.direction { reply["sort_direction"] = direction }
       } else { effect = .unknown }
     }

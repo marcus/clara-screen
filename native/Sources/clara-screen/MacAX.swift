@@ -226,6 +226,23 @@ enum AX {
 
   static func info(_ e: AXUIElement) -> NodeInfo? { try? infoResult(e).get() }
 
+  /// Sample rows, their first cells and the text nodes inside those cells. Ask for
+  /// values separately so neither a secure field nor its children are ever read.
+  static func sortSample(_ rows: [AXUIElement]) -> [[String]]? {
+    let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute]
+    let attrs = names as CFArray
+    func sample(_ item: AXUIElement, depth: Int) throws -> [String] {
+      let v = try copyAttributesResult(item, names, attrs).get()
+      guard let role = v[0] as? String, !NodeInfo.isSecure(role: role, subrole: v[1] as? String ?? "") else { return [] }
+      var parts = [v[2] as? String, value(item, role: role, secure: false)].compactMap { $0.map { String($0.prefix(128)) } }
+      if depth < 2, let children = values(item, kAXChildrenAttribute, from: 0, maxCount: depth == 0 ? 3 : 2) {
+        for child in children { parts += try sample(child, depth: depth + 1) }
+      }
+      return parts
+    }
+    return try? rows.prefix(4).map { try sample($0, depth: 0) }
+  }
+
   /// The static text inside a control, for naming one that names itself nowhere else: its own children and theirs,
   /// a dozen elements at most, joined in order.
   static func childText(_ e: AXUIElement) -> String? {
@@ -398,6 +415,8 @@ enum AX {
     return out
   }
 
+  private static let sheetLookup = SheetParentLookup()
+
   /// Look only in the owning process, using the same sheet discovery as the suggested parent read.
   static func sheetParent(of w: WindowInfo) -> UInt32? {
     guard !w.systemChrome else { return nil }
@@ -406,12 +425,9 @@ enum AX {
       guard r.pid == w.pid, r.id != w.id, r.alpha > 0, Windows.isAppWindow(r, displays: displays) else { return nil }
       return WindowInfo(id: r.id, pid: r.pid, bundle: w.bundle, app: r.app, title: r.title, frame: r.frame)
     }
-    let deadline = Date().addingTimeInterval(2)
-    let parent = WindowMatch.sheetParent(of: w, among: siblings) { candidate in
-      guard Date() < deadline else { return [] }
-      return openSurfaces(window: candidate).filter { attr($0, kAXRoleAttribute) as? String == kAXSheetRole }.map { frame($0) }
+    return sheetLookup.parent(of: w, among: siblings) { candidate in
+      openSurfaces(window: candidate).filter { attr($0, kAXRoleAttribute) as? String == kAXSheetRole }.map { frame($0) }
     }
-    return Date() < deadline ? parent : nil
   }
 
   /// A menu item's key equivalent, or nil when it has none.
@@ -728,28 +744,31 @@ struct MenuAX: AXSource {
 }
 
 extension MacPlatform {
-  /// AppKit exposes sort direction on the header button, or on its column. Without an
-  /// indicator, compare a bounded sample of the table's visible row identities only.
+  /// AppKit exposes sort direction on the header button or its column. Otherwise
+  /// continue up to the table, since the column itself may have no visible rows.
   func columnHeader(_ e: El) -> ColumnHeaderState<El>? {
     func direction(_ item: AXUIElement) -> String? { AX.attr(item, kAXSortDirectionAttribute) as? String }
     if let sort = direction(e.e) { return ColumnHeaderState(direction: sort) }
-    let sortButton = AX.attr(e.e, kAXSubroleAttribute) as? String == kAXSortButtonSubrole
+    var isHeader = AX.attr(e.e, kAXSubroleAttribute) as? String == kAXSortButtonSubrole ||
+      AX.attr(e.e, kAXRoleAttribute) as? String == "AXColumnHeader"
     var path = Set([e]), current = e
     for _ in 0..<5 {
       guard let p = parent(current), let role = AX.attr(p.e, kAXRoleAttribute) as? String else { break }
       if role == kAXTableRole || role == kAXOutlineRole || role == kAXScrollAreaRole || role == kAXColumnRole {
         let header = AX.element(AX.attr(p.e, kAXHeaderAttribute)).map(El.init)
         let buttons = AX.attr(p.e, kAXColumnHeaderUIElementsAttribute) as? [AXUIElement] ?? []
-        if sortButton || header.map(path.contains) == true || buttons.contains(where: { CFEqual($0, e.e) }) {
+        if isHeader || header.map(path.contains) == true || buttons.contains(where: { CFEqual($0, e.e) }) {
+          isHeader = true
           if role == kAXColumnRole, let sort = direction(p.e) { return ColumnHeaderState(direction: sort) }
-          let rows = AX.values(p.e, kAXVisibleRowsAttribute, from: 0, maxCount: 12)
-          return ColumnHeaderState(rows: rows?.map(El.init) ?? [])
+          if let rows = AX.values(p.e, kAXVisibleRowsAttribute, from: 0, maxCount: 12), !rows.isEmpty {
+            return ColumnHeaderState(rows: rows.map(El.init), rowText: AX.sortSample(rows))
+          }
         }
       }
       guard role == kAXGroupRole || role == kAXColumnRole || role == "AXTableHeader" else { break }
       guard path.insert(p).inserted else { break }
       current = p
     }
-    return sortButton ? ColumnHeaderState() : nil
+    return isHeader ? ColumnHeaderState() : nil
   }
 }
