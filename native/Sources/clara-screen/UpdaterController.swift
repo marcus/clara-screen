@@ -9,7 +9,8 @@ final class UpdaterController: ObservableObject {
   private let controller: SPUStandardUpdaterController?
   private var observations = Set<AnyCancellable>()
 
-  init(bundle: Bundle = .main) {
+  init() {
+    let bundle = Bundle.main
     configuration = SparkleConfig.evaluate(
       bundlePath: bundle.bundlePath,
       feedURL: bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String,

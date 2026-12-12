@@ -184,13 +184,17 @@ private struct AgentPreferences: View {
         Button("Stop All Agents", role: .destructive) { controller.stopAgents() }
           .disabled(!state.helperConnected || controller.stopped)
       }
-      Text("CLI \(state.cli.rawValue)   ·   MCP \(state.mcp.rawValue)   ·   LaunchAgent \(launchAgent)")
+      HStack {
+        Text("CLI \(state.cli.rawValue)   ·   MCP \(state.mcp.rawValue)   ·   LaunchAgent \(launchAgent)")
+        Spacer()
+        if let count = controller.leasedWindowCount, !controller.stopped {
+          Text("Leased windows on screen: \(count)").foregroundStyle(.secondary)
+        }
+      }.font(.callout)
       if !SetupDiagnostics.bundled {
         Text("This build uses a separate clara-screen CLI on your PATH.")
       } else if state.cli == .unavailable || state.mcp == .unavailable {
         Text("Check the installation and policy file, then test again.")
-      } else if let count = controller.leasedWindowCount {
-        Text("Leased windows on screen: \(count)").foregroundStyle(.secondary)
       }
       Divider()
       snippets

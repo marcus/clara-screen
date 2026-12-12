@@ -23,6 +23,11 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   private var timer: Timer?
   private var sampling = false
   private var lastSample = Date.distantPast
+  private var lastConnectionTest = Date.distantPast
+  private var agentsVisible: Bool {
+    let tabs = window?.contentViewController as? PreferencesTabs
+    return tabs?.selectedTabViewItemIndex == PreferencesTabs.Pane.agents.rawValue
+  }
   private let resumeKey = "ReopenSetupAfterRestart"
 
   init(watch: GrantWatch, checkAtLaunch: Bool, explicitSetup: Bool) {
@@ -143,7 +148,9 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   @objc private func tick() {
     if let guide { followSettings(guide) }
     if !sampling && Date().timeIntervalSince(lastSample) > 2 && window?.isMiniaturized != true {
-      refresh()
+      // The CLI and MCP probes each launch a process. Keep them current on
+      // the Agents tab without launching both on every permission sample.
+      refresh(test: agentsVisible && SetupDiagnostics.bundled && Date().timeIntervalSince(lastConnectionTest) > 60)
     }
   }
 
@@ -156,9 +163,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     testing = test
     sampling = true
     let previous = state, running = watch.read()
-    let tabs = window?.contentViewController as? PreferencesTabs
-    let agentsVisible = tabs?.selectedTabViewItemIndex == PreferencesTabs.Pane.agents.rawValue
-    DispatchQueue.global(qos: .userInitiated).async {
+    DispatchQueue.global(qos: .userInitiated).async { [agentsVisible] in
       var next = previous
       SetupDiagnostics.sample(running, into: &next, remember: true)
       if test { SetupDiagnostics.checkConnection(into: &next) }
@@ -177,6 +182,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       DispatchQueue.main.async { [next, count] in
         self.sampling = false
         self.lastSample = Date()
+        if test { self.lastConnectionTest = self.lastSample }
         if self.state != next { self.state = next }
         if self.stopped != stopped { self.stopped = stopped }
         if self.leasedWindowCount != count { self.leasedWindowCount = count }
