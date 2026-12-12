@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ScreenCore
 
@@ -75,12 +76,61 @@ struct PermissionGuide: View {
         Text("Access granted. Relaunch to apply it and end active sessions.")
         Button("Relaunch Clara Screen") { controller.relaunch() }.buttonStyle(.borderedProminent)
       default:
-        Text("1. Turn on Clara Screen. If it’s missing, click + and choose the app.")
+        HStack(spacing: 10) {
+          Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 44, height: 44)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Clara Screen.app").font(.headline)
+            Text("Drag into the list").font(.callout).foregroundStyle(.secondary)
+          }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { AppDragSource() }
+        .accessibilityElement(children: .combine)
+        Text("1. Drag Clara Screen into the list, or turn on its switch.")
         Text("2. Confirm with Touch ID or your password if asked.")
-        Text("Already on? Remove the old entry and add this copy.").font(.callout).foregroundStyle(.secondary)
+        if controller.state[permission] == .stale {
+          Text("Already on? Remove the old entry and add this copy.").font(.callout).foregroundStyle(.secondary)
+        }
         Button("Show App in Finder") { NSWorkspace.shared.activateFileViewerSelecting([SetupDiagnostics.bundle]) }
+          .buttonStyle(.link)
       }
     }
-    .frame(width: 250, height: 184, alignment: .topLeading).padding(16)
+    .frame(width: 250, alignment: .leading)
+    .fixedSize(horizontal: false, vertical: true)
+    .padding(16)
+  }
+}
+
+private struct AppDragSource: NSViewRepresentable {
+  func makeNSView(context: Context) -> AppDragView { AppDragView() }
+  func updateNSView(_ nsView: AppDragView, context: Context) {}
+}
+
+final class AppDragView: NSView, NSDraggingSource {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  override func resetCursorRects() {
+    addCursorRect(bounds, cursor: .openHand)
+  }
+
+  // Keep the first press here so the inactive panel delivers the drag to us.
+  override func mouseDown(with event: NSEvent) {}
+
+  override func mouseDragged(with event: NSEvent) {
+    let item = draggingItem(at: convert(event.locationInWindow, from: nil))
+    beginDraggingSession(with: [item], event: event, source: self)
+  }
+
+  func draggingItem(at point: NSPoint) -> NSDraggingItem {
+    let item = NSDraggingItem(pasteboardWriter: SetupDiagnostics.bundle as NSURL)
+    let frame = NSRect(x: point.x - 24, y: point.y - 24, width: 48, height: 48)
+    item.setDraggingFrame(frame, contents: NSApp.applicationIconImage)
+    return item
+  }
+
+  func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+    .copy
   }
 }

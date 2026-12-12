@@ -35,16 +35,22 @@ public struct OnboardingState: Encodable, Equatable, Sendable {
   public let automation = "Automation is optional. macOS asks the app running the CLI or MCP client for access to individual apps."
   public let needsMove: Bool
   public static let moveMessage = "Move Clara Screen.app to /Applications first."
-  public var launchAtLogin: LoginStatus = .unavailable
+  public var launchAtLogin: LoginStatus
   public var launchAgent: AgentStatus
   public var helperConnected = false
   public var cli: ConnectionStatus = .unchecked
   public var mcp: ConnectionStatus = .unchecked
   public let snippets: [String: String]
 
-  public init(command: String, launchAgent: AgentStatus = .notInstalled, bundled: Bool = false, bundlePath: String = "") {
+  public static func needsMove(_ bundlePath: String) -> Bool {
+    bundlePath.hasPrefix("/Volumes/") || bundlePath.contains("/AppTranslocation/")
+  }
+
+  public init(command: String, launchAgent: AgentStatus = .notInstalled, launchAtLogin: LoginStatus = .unavailable,
+              bundled: Bool = false, bundlePath: String = "") {
     self.launchAgent = launchAgent
-    needsMove = bundlePath.hasPrefix("/Volumes/") || bundlePath.contains("/AppTranslocation/")
+    self.launchAtLogin = launchAtLogin
+    needsMove = Self.needsMove(bundlePath)
     guard !needsMove else { snippets = [:]; return }
     var commands = Self.commands(command)
     if bundled { commands["Install CLI"] = Self.shellQuote(command) + " install-cli" }
