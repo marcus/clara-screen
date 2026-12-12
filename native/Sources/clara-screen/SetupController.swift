@@ -5,10 +5,15 @@ import SwiftUI
 /// The existing helper owns the menu, window and guide. No second server or
 /// launch job, and no setup timers or permission prompts during normal service.
 @MainActor
-final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
+final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, ObservableObject {
   @Published private(set) var state = SetupDiagnostics.initial
   @Published private(set) var testing = false
   @Published private(set) var message: String?
+  @Published private(set) var stopped = false
+  @Published private(set) var leasedWindowCount: Int?
+  @Published private(set) var installingSkill = false
+  @Published private(set) var skillMessage: String?
+  private(set) lazy var updater = UpdaterController()
   private let watch: GrantWatch
   private let checkAtLaunch: Bool
   private let explicitSetup: Bool
@@ -18,24 +23,27 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   private var timer: Timer?
   private var sampling = false
   private var lastSample = Date.distantPast
+  private var lastConnectionTest = Date.distantPast
+  private var agentsVisible: Bool {
+    let tabs = window?.contentViewController as? PreferencesTabs
+    return tabs?.selectedTabViewItemIndex == PreferencesTabs.Pane.agents.rawValue
+  }
   private let resumeKey = "ReopenSetupAfterRestart"
 
   init(watch: GrantWatch, checkAtLaunch: Bool, explicitSetup: Bool) {
+    PreferencesState.register()
     self.watch = watch
     self.checkAtLaunch = checkAtLaunch
     self.explicitSetup = explicitSetup
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    installMenus()
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     status.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Clara Screen")
     status.button?.toolTip = "Clara Screen"
     let menu = NSMenu()
-    menu.addItem(withTitle: "Clara Screen Setup…", action: #selector(show), keyEquivalent: ",").target = self
-    if !managedByLaunchd {
-      menu.addItem(.separator())
-      menu.addItem(withTitle: "Quit Clara Screen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    }
+    addAppCommands(to: menu)
     status.menu = menu
     item = status
     if explicitSetup || UserDefaults.standard.bool(forKey: resumeKey) {
@@ -48,9 +56,27 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    show()
+    showSettings()
     return false
   }
+
+  private func addAppCommands(to menu: NSMenu) {
+    menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+    let check = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+    check.target = self
+    check.toolTip = updater.disabledReason
+    check.isEnabled = updater.canCheckForUpdates
+    if !managedByLaunchd {
+      menu.addItem(.separator())
+      menu.addItem(withTitle: "Quit Clara Screen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+  }
+
+  func validateMenuItem(_ item: NSMenuItem) -> Bool {
+    item.action != #selector(checkForUpdates) || updater.canCheckForUpdates
+  }
+
+  @objc private func checkForUpdates() { updater.checkForUpdates() }
 
   private func installMenus() {
     let menu = NSMenu()
@@ -59,10 +85,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = child
       return child
     }
-    let app = submenu("Clara Screen")
-    if !managedByLaunchd {
-      app.addItem(withTitle: "Quit Clara Screen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    }
+    addAppCommands(to: submenu("Clara Screen"))
     let edit = submenu("Edit")
     edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
     edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
@@ -73,23 +96,42 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     NSApp.windowsMenu = windows
   }
 
-  @objc func show() {
+  /// Explicit setup requests and the floating guide return to Permissions.
+  func show() { present(.permissions) }
+
+  @objc private func showSettings() { present(nil) }
+
+  private func present(_ pane: PreferencesTabs.Pane?) {
     guide?.close()
     if window == nil {
-      installMenus()
-      let w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(controller: self)))
-      w.title = "Clara Screen Setup"
+      let w: NSWindow
+      if state.needsMove {
+        w = NSWindow(contentViewController: NSHostingController(rootView: SetupView(controller: self)))
+        w.title = "Clara Screen Setup"
+      } else {
+        let tabs = PreferencesTabs()
+        let grants = watch.read()
+        let initial: PreferencesTabs.Pane = grants.ax && grants.screen ? .general : .permissions
+        tabs.configure(self, initial: pane ?? initial)
+        w = NSWindow(contentViewController: tabs)
+        w.title = "Clara Screen Settings"
+        w.toolbarStyle = .preference
+        w.toolbar?.displayMode = .iconAndLabel
+        tabs.resize(w)
+      }
       w.styleMask = [.titled, .closable, .miniaturizable]
       w.isReleasedWhenClosed = false
       w.delegate = self
       w.center()
       window = w
+    } else if let pane, let tabs = window?.contentViewController as? PreferencesTabs {
+      tabs.selectedTabViewItemIndex = pane.rawValue
     }
     window?.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
     if timer == nil && !state.needsMove {
       timer = Timer.scheduledTimer(timeInterval: 0.3, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
-      refresh(test: true)
+      if !sampling && !testing { refresh(test: true) }
     }
   }
 
@@ -106,7 +148,9 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   @objc private func tick() {
     if let guide { followSettings(guide) }
     if !sampling && Date().timeIntervalSince(lastSample) > 2 && window?.isMiniaturized != true {
-      refresh()
+      // The CLI and MCP probes each launch a process. Keep them current on
+      // the Agents tab without launching both on every permission sample.
+      refresh(test: agentsVisible && SetupDiagnostics.bundled && Date().timeIntervalSince(lastConnectionTest) > 60)
     }
   }
 
@@ -119,21 +163,96 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     testing = test
     sampling = true
     let previous = state, running = watch.read()
-    DispatchQueue.global(qos: .userInitiated).async {
+    DispatchQueue.global(qos: .userInitiated).async { [agentsVisible] in
       var next = previous
       SetupDiagnostics.sample(running, into: &next, remember: true)
       if test { SetupDiagnostics.checkConnection(into: &next) }
-      else { next.launchAtLogin = SetupDiagnostics.loginStatus }
-      DispatchQueue.main.async { [next] in
+      else {
+        next.launchAtLogin = SetupDiagnostics.loginStatus
+        next.launchAgent = SetupDiagnostics.agentStatus
+      }
+      let hello = try? Client.call(["op": "hello"], timeout: 2)
+      next.helperConnected = hello?["pid"] as? Int == Int(getpid()) && hello?["protocol"] as? Int == protocolVersion
+      let stopped = hello?["armed"] as? Bool == false
+      var count: Int?
+      if agentsVisible && next.helperConnected && !stopped {
+        let reply = try? Client.call(["op": "windows", "on_screen_only": true], timeout: 2)
+        count = (reply?["windows"] as? [JSON])?.filter { $0["held_by"] != nil }.count
+      }
+      DispatchQueue.main.async { [next, count] in
         self.sampling = false
         self.lastSample = Date()
+        if test { self.lastConnectionTest = self.lastSample }
         if self.state != next { self.state = next }
-        if openIfNeeded && !next.ready && self.window == nil { self.show() }
+        if self.stopped != stopped { self.stopped = stopped }
+        if self.leasedWindowCount != count { self.leasedWindowCount = count }
+        if openIfNeeded && !next.ready && self.window == nil {
+          let granted = SetupPermission.allCases.allSatisfy { next[$0] == .granted }
+          self.present(granted ? .agents : .permissions)
+        }
         let pending = self.testing && !test
         self.testing = false
         if pending { self.refresh(test: true) }
       }
     }
+  }
+
+  func stopAgents() {
+    message = nil
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = try? Client.call(["op": "stop"], timeout: 2)
+      let stopped = result?["armed"] as? Bool == false
+      DispatchQueue.main.async {
+        if stopped { self.stopped = true }
+        else { self.message = "Couldn’t confirm the stop. Press ⌃⌥⌘. to stop all agents." }
+      }
+    }
+  }
+
+  func openFolder(_ path: String) {
+    message = nil
+    let folder = URL(fileURLWithPath: path, isDirectory: true)
+    do {
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      if !NSWorkspace.shared.open(folder) { message = "Couldn’t open the folder in Finder." }
+    } catch { message = error.localizedDescription }
+  }
+
+  func installSkill() {
+    guard SetupDiagnostics.bundled, !installingSkill else { return }
+    installingSkill = true
+    skillMessage = nil
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = Self.runSkillInstaller()
+      DispatchQueue.main.async {
+        self.skillMessage = result
+        self.installingSkill = false
+      }
+    }
+  }
+
+  private nonisolated static func runSkillInstaller() -> String {
+    let process = Process(), output = Pipe()
+    process.executableURL = URL(fileURLWithPath: SetupDiagnostics.launcher)
+    process.arguments = ["install-skill"]
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    let failure = "Couldn’t install the skill. Run clara-screen install-skill in Terminal for details."
+    do { try process.run() } catch { return failure }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
+      if process.isRunning { process.terminate() }
+    }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0,
+          let report = try? JSONSerialization.jsonObject(with: data) as? JSON,
+          report["ok"] as? Bool == true, let results = report["results"] as? [JSON], !results.isEmpty
+    else { return failure }
+    if results.contains(where: { $0["status"] as? String == "skipped" }) {
+      return "Some targets were skipped. Run clara-screen install-skill --list to review them."
+    }
+    return "Skill up to date for " + results.compactMap { $0["harness"] as? String }.joined(separator: ", ") + "."
   }
 
   func setLogin(_ enabled: Bool) {

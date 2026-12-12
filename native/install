@@ -11,6 +11,7 @@
 #   CLARA_SCREEN_BUNDLE_ID       development bundle identifier
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+source "$here/../packaging/macos/release.sh"
 label="${CLARA_SCREEN_BUNDLE_ID:-com.opentangle.clara-screen}"
 [[ "$label" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || { echo "invalid bundle ID" >&2; exit 2; }
 id="${CLARA_SCREEN_SIGN_ID:--}"
@@ -86,8 +87,12 @@ bundle() {
 PL
   cp "$bindir/$exe" "$dest/Contents/MacOS/$exe"
   [ -f "$here/Resources/AppIcon.icns" ] && cp "$here/Resources/AppIcon.icns" "$dest/Contents/Resources/AppIcon.icns"
+  if [ "$exe" = clara-screen ]; then
+    cp "$here/../THIRD_PARTY_NOTICES.md" "$dest/Contents/Resources/"
+    embed_sparkle "$bindir" "$dest/Contents" --force --sign "$id" --options runtime
+  fi
   codesign --force -s "$id" -i "$ident" "$dest"
-  codesign --verify --strict "$dest"
+  codesign --verify --deep --strict "$dest"
   codesign -dv "$dest" 2>&1 | grep -Fx "Identifier=$ident" >/dev/null || { echo "install: $dest is not signed as $ident" >&2; exit 1; }
 }
 
@@ -126,7 +131,7 @@ fi
 mkdir -p "$app/Contents"
 rsync -a --delete "$stage/Contents/" "$app/Contents/"
 rm -rf "$stage"
-codesign --verify "$app" || { echo "install: $app does not verify after the swap" >&2; exit 1; }
+codesign --verify --deep --strict "$app" || { echo "install: $app does not verify after the swap" >&2; exit 1; }
 
 # The job. Program points inside the bundle so TCC uses the configured bundle identifier.
 new=$(mktemp)
