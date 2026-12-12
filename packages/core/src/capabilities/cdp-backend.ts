@@ -104,6 +104,29 @@ const CURSOR = `((x, y) => {
   c.style.transform = 'translate(' + x + 'px,' + y + 'px)';
 })`
 
+const CROP_JPEG = `(async (b64, x, y, w, h, quality) => {
+  const bytes = typeof Uint8Array.fromBase64 === 'function'
+    ? Uint8Array.fromBase64(b64)
+    : Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+  try {
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('2d context unavailable');
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bitmap, -x, -y);
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+    const out = new Uint8Array(await blob.arrayBuffer());
+    if (typeof out.toBase64 === 'function') return out.toBase64();
+    let s = '';
+    for (let i = 0; i < out.length; i += 8192) s += String.fromCharCode(...out.subarray(i, i + 8192));
+    return btoa(s);
+  } finally {
+    bitmap.close();
+  }
+})`
+
 export class CdpBackend implements CapabilityBackend {
   readonly id = 'cdp' as const
   readonly surface: SurfaceTarget
@@ -206,7 +229,11 @@ export class CdpBackend implements CapabilityBackend {
     return r.result?.value as T
   }
 
-  /** `clip` is a rect of the viewport in CSS pixels; the image is that rect at the page's own device scale. */
+  /**
+   * `clip` is a rect of the viewport in CSS pixels; the image is that rect at the page's own device scale.
+   * Note: passing `clip` to Chromium's Page.captureScreenshot mutates device emulation and view size during capture,
+   * which visibly shifts headed windows. Prefer unclipped capture + offscreen crop (as CdpVlaSurface does) for live tabs.
+   */
   async screenshot(options: { format?: 'jpeg' | 'png'; quality?: number; clip?: Frame } = {}): Promise<Uint8Array> {
     const format = options.format ?? 'jpeg'
     const r = await this.send('Page.captureScreenshot', {
@@ -305,6 +332,7 @@ export class CdpVlaSurface implements VlaSurface {
   private drawCursor: boolean
   private quality: number
   private captureRect?: CaptureRect
+  private cropContextId?: number
 
   constructor(cdp: CdpBackend, view: { width: number; height: number; scale?: number }, options: { drawCursor?: boolean; quality?: number } = {}) {
     this.cdp = cdp
@@ -325,10 +353,68 @@ export class CdpVlaSurface implements VlaSurface {
 
   async captureJpeg(): Promise<Uint8Array> {
     // The model was trained on frames that show the pointer, and a headless page draws none. It is drawn at its place
-    // in the whole page, so a clipped screenshot shows it at that place less the clip's origin.
+    // in the whole page, so cropping the unclipped frame puts it at that place less the crop origin.
     if (this.drawCursor) await this.cdp.evaluate(`${CURSOR}(${this.state.x / this.scale}, ${this.state.y / this.scale})`)
-    const c = this.captureRect, k = this.scale
-    return this.cdp.screenshot({ format: 'jpeg', quality: this.quality, ...(c ? { clip: { x: c.x / k, y: c.y / k, width: c.w / k, height: c.h / k } } : {}) })
+    const c = this.captureRect
+    const needsCrop = c !== undefined && (c.x !== 0 || c.y !== 0 || c.w !== this.width || c.h !== this.height)
+    if (!needsCrop) return this.cdp.screenshot({ format: 'jpeg', quality: this.quality })
+    // Never pass `clip` to Page.captureScreenshot: Chromium mutates device emulation and RenderWidgetHostView size
+    // during clipped captures, visibly shifting headed windows and flashing a blank band at the bottom on every frame.
+    // Capture the full viewport unclipped and crop offscreen in an isolated world instead.
+    const full = await this.cdp.screenshot({ format: 'jpeg', quality: Math.max(this.quality, 95) })
+    return this.cropJpeg(full, c)
+  }
+
+  private async cropContext(): Promise<number | undefined> {
+    if (this.cropContextId !== undefined) return this.cropContextId
+    try {
+      const tree = await this.cdp.send<{ frameTree?: { frame?: { id?: string } } }>('Page.getFrameTree')
+      const frameId = tree?.frameTree?.frame?.id
+      if (!frameId) return undefined
+      const world = await this.cdp.send<{ executionContextId?: number }>('Page.createIsolatedWorld', {
+        frameId,
+        worldName: 'clara_screen_crop',
+      })
+      if (typeof world?.executionContextId === 'number') {
+        this.cropContextId = world.executionContextId
+        return this.cropContextId
+      }
+    } catch {
+      // Fall back to the main world if isolated worlds are unavailable on this target.
+    }
+    return undefined
+  }
+
+  private async cropJpeg(jpeg: Uint8Array, rect: CaptureRect): Promise<Uint8Array> {
+    const x = Math.round(rect.x), y = Math.round(rect.y)
+    const w = Math.max(1, Math.round(rect.w)), h = Math.max(1, Math.round(rect.h))
+    const quality = clamp(this.quality, 1, 100) / 100
+    const expression = `${CROP_JPEG}(${JSON.stringify(Buffer.from(jpeg).toString('base64'))}, ${x}, ${y}, ${w}, ${h}, ${quality})`
+    const run = async (contextId?: number): Promise<string> => {
+      const r = await this.cdp.send<{ result?: { value?: unknown }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>(
+        'Runtime.evaluate',
+        { expression, returnByValue: true, awaitPromise: true, ...(contextId !== undefined ? { contextId } : {}) },
+      )
+      if (r.exceptionDetails) {
+        throw new ScreenRefusal('bad_request', `the page threw: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'exception'}`)
+      }
+      if (typeof r.result?.value !== 'string') {
+        throw new ScreenRefusal('unavailable', 'cropping the CDP screenshot did not return JPEG bytes', { retryable: true })
+      }
+      return r.result.value
+    }
+    const contextId = await this.cropContext()
+    let cropped: string
+    try {
+      cropped = await run(contextId)
+    } catch (error) {
+      // A page navigation destroys the isolated world context; recreate it once and retry.
+      if (contextId === undefined || !(error instanceof ScreenRefusal && error.code === 'bad_request' && error.detail?.cdp)) throw error
+      this.cropContextId = undefined
+      const fresh = await this.cropContext()
+      cropped = await run(fresh)
+    }
+    return Buffer.from(cropped, 'base64')
   }
 
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
@@ -346,6 +432,7 @@ export class CdpVlaSurface implements VlaSurface {
 
   /** Takes the drawn pointer out of the page, so later screenshots and reads do not show it. */
   async close(): Promise<void> {
+    this.cropContextId = undefined
     if (!this.drawCursor) return
     try { await this.cdp.evaluate(`document.getElementById('__clara_screen_cursor')?.remove()`) } catch { /* the page is gone */ }
   }
