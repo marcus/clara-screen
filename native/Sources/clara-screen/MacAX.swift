@@ -472,17 +472,31 @@ enum AX {
 
   private static let pasteLock = NSLock()
 
+  /// Same as MenuAX, but marks items enabled so MenuShortcuts.find can check whether a shortcut exists at all
+  /// before putting transient string data on the pasteboard (when the clipboard is empty or holds non-text data,
+  /// AppKit/WebKit disables Edit > Paste until plain text is present).
+  private struct AnyMenuAX: AXSource {
+    let base = MenuAX()
+    func info(_ e: El) -> NodeInfo { var n = base.info(e); n.enabled = true; return n }
+    func children(_ e: El) -> [El] { base.children(e) }
+  }
+
   /// Copies `text` to the general pasteboard, presses the app's Edit > Paste menu item, waits briefly for the app to
   /// read it, and restores the prior pasteboard contents if nothing else changed them. Never called for secure fields.
   static func pasteText(_ text: String, pid: pid_t) -> String? {
-    guard let cmdV = (try? Keys.parseSequence("cmd+v"))?.first,
-          let bar = menuBar(pid: pid),
-          let hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV) else { return nil }
+    guard let cmdV = (try? Keys.parseSequence("cmd+v"))?.first else { return nil }
     let pb = NSPasteboard.general
     // Reading the pasteboard to restore it must never show the user a privacy prompt: without Always Allow the paste
     // fallback is unsupported and the caller reports what it has. Follows vercel-labs/agent-desktop (Apache-2.0),
     // input/clipboard/clipboard_runtime.rs.
     if #available(macOS 15.4, *), pb.accessBehavior != .alwaysAllow { return nil }
+    guard let bar = menuBar(pid: pid) else { return nil }
+    var hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV)
+    if hit == nil {
+      // If the clipboard already has plain text, Edit > Paste is disabled for this target; do not touch the pasteboard.
+      guard pb.types?.contains(.string) != true,
+            MenuShortcuts.find(root: El(e: bar), source: AnyMenuAX(), combo: cmdV) != nil else { return nil }
+    }
     return pasteLock.withLock {
       let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
         item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
@@ -491,8 +505,9 @@ enum AX {
       pb.setString(text, forType: .string)
       pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
       let written = pb.changeCount
+      var pasted = false
       defer {
-        Thread.sleep(forTimeInterval: 0.12)
+        if pasted { Thread.sleep(forTimeInterval: 0.12) }
         // Nothing saved is nothing to restore: clearing would only wipe what may be an unreadable clipboard.
         if pb.changeCount == written, !saved.isEmpty {
           pb.clearContents()
@@ -504,9 +519,18 @@ enum AX {
           pb.writeObjects(items)
         }
       }
-      switch perform(hit.element.e, kAXPressAction, timeout: 2) {
-      case .ok, .stillRunning, .failed: return hit.path
-      case .unsupported: return nil
+      if hit == nil {
+        hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV)
+      }
+      guard let target = hit else { return nil }
+      let outcome = perform(target.element.e, kAXPressAction, timeout: 2)
+      if outcome.isDenied { return nil }
+      switch outcome {
+      case .ok, .stillRunning, .failed:
+        pasted = true
+        return target.path
+      case .unsupported:
+        return nil
       }
     }
   }

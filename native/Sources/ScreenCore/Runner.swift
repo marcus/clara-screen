@@ -555,7 +555,9 @@ public final class Runner<P: Platform> {
 
     var methodUsed = "ax"
     var extra: JSON = [:]
-    var valueBefore: String?
+    var typeTarget: (element: P.Element, info: NodeInfo, before: String?)?
+    var pastedType = false
+    var attemptedTypePaste = false
     var menuItems: [String?] = []   // per key combination: the menu item it pressed, or nil when sent as events
     let pointerBefore = foreground ? platform.pointer() : nil
 
@@ -649,7 +651,8 @@ public final class Runner<P: Platform> {
       try write(platform.setValue(element!, text), "the value")
       targeted = true
       // WebKit HTML inputs can return ok on AXValue writes while ignoring them. Replacing the selection through
-      // AXSelectedTextRange and AXSelectedText needs no key window, so it goes first; then focus + events or paste.
+      // AXSelectedTextRange and AXSelectedText needs no key window, so it goes first; then focus + atomic paste
+      // (to avoid macOS Text Replacement expansion) or char-by-char events with readback verification.
       if a.method == .auto, let info = elementInfo, AXTree.textRoles.contains(info.role), !info.secure,
          stateBefore != nil, let before = Optional(stateBefore?.value ?? ""), !Self.sameText(before, text),
          Self.sameText(platform.value(element!) ?? "", before), !text.isEmpty,
@@ -672,16 +675,51 @@ public final class Runner<P: Platform> {
               methodUsed = "event"; extra["fallback"] = "events"
             }
           } else {
+            let movesFocus = text.contains(where: Self.movesFocus)
             var landed = false
-            if (try? checkKeyWindow(w)) != nil {
-              var typed = a; typed.op = .type
-              _ = try sendEvents(typed, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
-              platform.pause(a.settle)
-              methodUsed = "event"; extra["fallback"] = "events"
-              landed = !Self.sameText(platform.value(element!) ?? "", before)
+            var attemptedPaste = false
+            if !movesFocus, (try? checkKeyWindow(w)) != nil {
+              try checkCancelled(start, a, false)
+              if let path = platform.pasteText(text, pid: w.pid) {
+                attemptedPaste = true
+                methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
+                if waitForText(element!, text) {
+                  landed = true
+                } else if let afterPaste = platform.value(element!) {
+                  if Self.sameText(afterPaste, before) {
+                    // Paste left the field unchanged; clear paste metadata and fall back to char-by-char events.
+                    methodUsed = "ax"; extra["fallback"] = nil; extra["menu_item"] = nil
+                  } else if platform.replaceTextViaSelection(element!, text) == .ok, waitForText(element!, text) {
+                    methodUsed = "ax"; extra["fallback"] = "selected_text"; extra["menu_item"] = nil; extra["repaired"] = true
+                    landed = true
+                  } else {
+                    throw Self.valueMismatch(expected: text, actual: afterPaste)
+                  }
+                } else {
+                  // Value could not be read back after paste; avoid double-entering via events.
+                  landed = true
+                }
+              }
             }
-            if !landed, !text.contains(where: Self.movesFocus), (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid) {
-              methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
+            if !landed, (try? checkKeyWindow(w)) != nil {
+              var stillReady = !attemptedPaste || before.isEmpty
+              if !stillReady, let selectAll = (try? Keys.parseSequence("cmd+a"))?.first {
+                stillReady = platform.triggerMenuShortcut(pid: w.pid, combo: selectAll) != nil
+              }
+              if stillReady, (try? checkKeyWindow(w)) != nil {
+                var typed = a; typed.op = .type
+                _ = try sendEvents(typed, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
+                platform.pause(a.settle)
+                methodUsed = "event"; extra["fallback"] = "events"; extra["menu_item"] = nil
+                if !movesFocus, let afterEvents = platform.value(element!),
+                   !Self.sameText(afterEvents, text), !Self.sameText(afterEvents, before) {
+                  if platform.replaceTextViaSelection(element!, text) == .ok, waitForText(element!, text) {
+                    methodUsed = "ax"; extra["fallback"] = "selected_text"; extra["repaired"] = true
+                  } else {
+                    throw Self.valueMismatch(expected: text, actual: afterEvents)
+                  }
+                }
+              }
             }
           }
         }
@@ -764,7 +802,22 @@ public final class Runner<P: Platform> {
     case .events:
       methodUsed = "event"
       probeBefore()
-      menuItems = try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
+      if a.op == .type {
+        try checkKeyWindow(w)
+        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: false, start: start, foreground: false, d)
+        attemptedTypePaste = paste.attempted
+        if paste.pasted {
+          pastedType = true
+          methodUsed = "ax_menu"; extra["fallback"] = "paste"
+          if let path = paste.path { extra["menu_item"] = path }
+          if let changed = paste.changed { axEffect = changed ? .changed : .noEffect }
+        } else {
+          menuItems = try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
+        }
+      } else {
+        menuItems = try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
+      }
     case .focusThenEvents:
       methodUsed = "event"
       do {
@@ -778,8 +831,21 @@ public final class Runner<P: Platform> {
       }
       d.left = true
       if let element, !platform.setFocused(element) { throw ScreenError(.failed, "the element refused focus") }
-      if a.op == .type, let element { valueBefore = platform.value(element) }
-      menuItems = try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
+      if a.op == .type {
+        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: false, d)
+        attemptedTypePaste = paste.attempted
+        if paste.pasted {
+          pastedType = true
+          methodUsed = "ax_menu"; extra["fallback"] = "paste"
+          if let path = paste.path { extra["menu_item"] = path }
+          if let changed = paste.changed { axEffect = changed ? .changed : .noEffect }
+        } else {
+          menuItems = try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
+        }
+      } else {
+        menuItems = try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
+      }
     case .foreground:
       methodUsed = "foreground"
       if a.op == .focus {
@@ -802,7 +868,21 @@ public final class Runner<P: Platform> {
       // Put the pointer back, unless the user has taken the mouse meanwhile.
       defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
       probeBefore()
-      try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: true, d)
+      if a.op == .type {
+        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: true, d)
+        attemptedTypePaste = paste.attempted
+        if paste.pasted {
+          pastedType = true
+          extra["fallback"] = "paste"
+          if let path = paste.path { extra["menu_item"] = path }
+          if let changed = paste.changed { axEffect = changed ? .changed : .noEffect }
+        } else {
+          try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: true, d)
+        }
+      } else {
+        try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: true, d)
+      }
     }
 
     // A Settings window can accept the user's typing even during the settle delay.
@@ -819,23 +899,43 @@ public final class Runner<P: Platform> {
       platform.pause(a.settle)
     }
 
-    // Typing by events into a ref: if its value did not change, try AXSelectedText, then clipboard-preserving Edit > Paste
-    // (never for secure fields), and report the read-back effect rather than leaving it unknown.
+    // Typing by events into a text field: on a ref, if its value did not change, try AXSelectedText, then
+    // clipboard-preserving Edit > Paste (never for secure fields). When char-by-char events did change the field,
+    // check readback for corruption (such as macOS Text Replacement expanding mid-stream), repairing via selection
+    // when empty or failing honestly with value_mismatch.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
-    if plan == .focusThenEvents, a.op == .type, let element, let text = a.text, !text.isEmpty,
-       !text.contains(where: Self.movesFocus), let before = valueBefore {
-      var after = platform.value(element)
-      func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
-      if unchanged(), platform.insertText(element, text) == .ok {
-        methodUsed = "ax"; extra["fallback"] = "insert_text"
-        after = platform.value(element)
+    if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
+       !text.contains(where: Self.movesFocus), let target = typeTarget, !target.info.secure, let before = target.before {
+      let stillSameTarget = element != nil || platform.focusedElement(pid: w.pid) == target.element
+      if stillSameTarget {
+        var after = platform.value(target.element)
+        func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
+        if plan == .focusThenEvents, let element {
+          if unchanged(), platform.insertText(element, text) == .ok {
+            methodUsed = "ax"; extra["fallback"] = "insert_text"
+            after = platform.value(element)
+          }
+          if unchanged(), a.method == .auto, !attemptedTypePaste,
+             (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid) {
+            methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
+            after = platform.value(element)
+          }
+        }
+        if (methodUsed == "event" || methodUsed == "foreground"), AXTree.textRoles.contains(target.info.role),
+           let current = after, !unchanged(),
+           Self.isCorruptedTypeReadback(before: before, text: text, after: current) {
+          if before.isEmpty, a.method != .event,
+             platform.replaceTextViaSelection(target.element, text) == .ok, waitForText(target.element, text) {
+            if !foreground { methodUsed = "ax"; extra["fallback"] = "selected_text" }
+            extra["repaired"] = true
+            after = platform.value(target.element)
+          } else {
+            let maxExpected = before.isEmpty ? nil : Self.normalizeLineEnds(before).count + Self.normalizeLineEnds(text).count
+            throw Self.valueMismatch(expected: text, actual: current, maxExpected: maxExpected)
+          }
+        }
+        if after != nil { axEffect = unchanged() ? .noEffect : .changed }
       }
-      if unchanged(), a.method == .auto, !(elementInfo?.secure ?? true),
-         (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid) {
-        methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
-        after = platform.value(element)
-      }
-      if after != nil { axEffect = unchanged() ? .noEffect : .changed }
     }
 
     if a.confirm, let element, let info = elementInfo {
@@ -1533,8 +1633,95 @@ public final class Runner<P: Platform> {
 
   /// Waits up to half a second for a field to read `text`.
   private func waitForText(_ e: P.Element, _ text: String) -> Bool {
-    for _ in 0..<10 { if Self.sameText(platform.value(e) ?? "", text) { return true }; platform.pause(0.05) }
-    return Self.sameText(platform.value(e) ?? "", text)
+    for _ in 0..<10 {
+      if let v = platform.value(e), Self.sameText(v, text) { return true }
+      platform.pause(0.05)
+    }
+    if let v = platform.value(e), Self.sameText(v, text) { return true }
+    return false
+  }
+
+  /// Waits up to half a second for a field's value to differ from `before`.
+  private func waitForChange(_ e: P.Element, from before: String) -> String? {
+    for _ in 0..<10 {
+      if let v = platform.value(e), !Self.sameText(v, before) { return v }
+      platform.pause(0.05)
+    }
+    if let v = platform.value(e), !Self.sameText(v, before) { return v }
+    return nil
+  }
+
+  /// Whether `e` is a non-secure text field or web editing surface where atomic Edit > Paste avoids macOS Text
+  /// Replacement expansion without risking pasting onto a non-text canvas or into a password field.
+  private func isPasteableTextTarget(_ e: P.Element, info: NodeInfo) -> Bool {
+    guard !info.secure else { return false }
+    return AXTree.textRoles.contains(info.role) || info.role == "AXWebArea" || platform.isInsideWebArea(e)
+  }
+
+  /// Resolves the text target for `type`, refusing a focused password field before any paste or event leaves.
+  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> (element: P.Element, info: NodeInfo, before: String?)? {
+    if let element, let info {
+      return (element, info, info.secure ? nil : platform.value(element))
+    }
+    if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+    guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused) else { return nil }
+    if info.secure { throw secureFocus(d) }
+    let before = AXTree.textRoles.contains(info.role) ? platform.value(focused) : nil
+    return (focused, info, before)
+  }
+
+  /// Attempts atomic Edit > Paste for multi-character non-secure text without focus-moving keys.
+  /// Returns `pasted: true` when paste was delivered (either confirmed changed, replaced an identical selection,
+  /// or unreadable so events must not double-send), or `pasted: false` when events should run instead.
+  private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: (element: P.Element, info: NodeInfo, before: String?)?,
+                                  focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
+    guard a.op == .type, a.method != .event, !w.systemChrome,
+          let text = a.text, text.count > 1, !text.contains(where: Self.movesFocus),
+          let target, isPasteableTextTarget(target.element, info: target.info) else {
+      return (false, false, nil, nil)
+    }
+    if !foreground { try checkKeyWindow(w) }
+    try checkCancelled(start, a, foreground)
+    if focusedNow { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
+    guard let path = platform.pasteText(text, pid: w.pid) else { return (true, false, nil, nil) }
+    d.left = true
+    if let before = target.before {
+      if waitForChange(target.element, from: before) != nil {
+        return (true, true, path, true)
+      }
+      // If value is unreadable now, avoid double-sending via events.
+      if platform.value(target.element) == nil { return (true, true, path, nil) }
+      // Replacing a selected substring identical to `text` leaves the field value unchanged; never double-type it.
+      if Self.normalizeLineEnds(before).contains(Self.normalizeLineEnds(text)) {
+        return (true, true, path, false)
+      }
+      return (true, false, nil, nil)
+    }
+    return (true, true, path, nil)
+  }
+
+  /// Whether char-by-char typing into a text field produced corrupted readback (such as macOS Text Replacement
+  /// expanding a trigger mid-stream and appending the remaining characters). For an empty field, the whole value
+  /// must match `text`; for a non-empty field where caret/selection is unknown, growing by more characters than
+  /// `text` proves mid-stream expansion.
+  static func isCorruptedTypeReadback(before: String, text: String, after: String) -> Bool {
+    let normAfter = normalizeLineEnds(after)
+    let normText = normalizeLineEnds(text)
+    if before.isEmpty { return normAfter != normText }
+    let normBefore = normalizeLineEnds(before)
+    return normAfter.count > normBefore.count + normText.count
+  }
+
+  /// Honest failure when a text field's readback does not match what was written. Never includes the text itself.
+  static func valueMismatch(expected: String, actual: String, maxExpected: Int? = nil) -> ScreenError {
+    let expectedCount = maxExpected ?? normalizeLineEnds(expected).count
+    let actualCount = normalizeLineEnds(actual).count
+    let detail = maxExpected == nil
+      ? "the field value did not match expected text (\(actualCount) chars vs \(expectedCount) expected); macOS Text Replacement or input formatting may have altered it"
+      : "the field grew by more characters than typed (\(actualCount) chars vs at most \(expectedCount) expected); macOS Text Replacement may have expanded mid-stream"
+    var extra: JSON = ["reason": "value_mismatch", "expected_length": expectedCount, "actual_length": actualCount]
+    if maxExpected != nil { extra["typed_length"] = normalizeLineEnds(expected).count }
+    return ScreenError(.failed, detail, retryable: false, extra: extra)
   }
 
   // MARK: semantic verbs

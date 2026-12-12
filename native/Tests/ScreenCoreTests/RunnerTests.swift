@@ -1768,11 +1768,18 @@ final class AuditActionTests: XCTestCase {
     mac.values["field"] = "old"
     mac.ignoreSetValue = true
     mac.menu = [(MenuShortcut(char: "A"), "Edit > Select All")]
-    mac.onPost = { [unowned self] ev in if case .key(let k) = ev, k.down, let s = k.unicode { mac.values["field", default: ""] += s } }
+    var replacedSelection = false
+    mac.onPost = { [unowned self] ev in
+      if case .key(let k) = ev, k.down, let s = k.unicode {
+        if !replacedSelection { mac.values["field"] = s; replacedSelection = true }
+        else { mac.values["field", default: ""] += s }
+      }
+    }
     let r = try act(.setValue, ref("field")) { $0.text = "x" }
     XCTAssertTrue(mac.log.contains("replace-selection field x"))
     XCTAssertTrue(mac.log.contains("menu Edit > Select All"))
     XCTAssertEqual(r["fallback"] as? String, "events")
+    XCTAssertEqual(mac.values["field"], "x")
   }
 
   func testLineEndsAreNormalisedWhenReadingBack() throws {
