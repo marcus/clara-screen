@@ -186,6 +186,7 @@ final class Helper {
     let quality = min(1, max(0.3, r.double("quality") ?? 0.75))
     let t0 = Date()
     let shot = try Capture.shot(target, edge: edge, rect: rect, displays: Displays.current(), systemChrome: try r.systemChrome())
+    let covers = shot.window.map { Windows.occludedBy($0, region: shot.frame) } ?? []
     // Only JPEGs under the home folder or a temporary one, at the path `out` names once made standard (Shot.outPath).
     guard let out = ScreenCore.Shot.outPath(r.string("out") ?? Capture.shotsDir + "/\(UUID().uuidString).jpg",
                                             home: NSHomeDirectory(), temp: NSTemporaryDirectory()) else {
@@ -211,6 +212,7 @@ final class Helper {
                        "frame": rectJSON(shot.frame), "bytes": bytes, "ms": Int(Date().timeIntervalSince(t0) * 1000)]
     if let w = shot.window {
       reply["window"] = Int(w)
+      if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
       // The window's own size: a display_region shot covers only its on-screen part, and observing that size would
       // bump the generation and drop the refs just drawn on it.
       reply["generation"] = refs.observe(w, size: (shot.windowFrame ?? shot.frame).size).generation

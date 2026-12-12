@@ -5,6 +5,35 @@ import XCTest
 /// modal dialogs and Open panels are listed, the front window is the one really in front, blocked input
 /// names what blocks it, and a menu-bar read spends its bytes on the app's own menus.
 final class StackingTests: XCTestCase {
+  func testOcclusionUsesOnlyCompleteCoverageAboveTheCapturedWindowOrCrop() {
+    let region = CGRect(x: -400, y: 30, width: 300, height: 200)
+    func window(_ id: UInt32, _ rect: CGRect) -> WindowInfo {
+      WindowInfo(id: id, pid: Int32(id), bundle: "test", app: "Test", frame: rect)
+    }
+    let target = window(1, region), cover = window(2, region.insetBy(dx: -5, dy: -5))
+    let left = window(3, region.offsetBy(dx: -150, dy: 0))
+    let right = window(4, region.offsetBy(dx: 150, dy: 0))
+    let crop = CGRect(x: -390, y: 40, width: 100, height: 100)
+    XCTAssertEqual(Stacking.occludedBy(1, region: region, windows: [cover, target]), [2])
+    XCTAssertEqual(Stacking.occludedBy(1, region: region, windows: [left, target, cover]), [])
+    XCTAssertEqual(Stacking.occludedBy(1, region: crop, windows: [left, target]), [3])
+    XCTAssertEqual(Stacking.occludedBy(1, region: region, windows: [left, right, target]), [3, 4])
+    XCTAssertEqual(Stacking.occludedBy(1, region: region, windows: [cover]), [])
+    let middle = window(5, region.insetBy(dx: 1, dy: 1))
+    XCTAssertEqual(Stacking.occludedBy(1, region: region, windows: [middle, left, target]), [])
+    XCTAssertEqual(Stacking.occludedBy(1, region: region, windows: [middle, left, right, target]), [5, 3, 4])
+  }
+
+  func testOcclusionExcludesChromeMinimizedAndOffscreenWindows() {
+    let target = WindowInfo(id: 1, pid: 1, bundle: "test", app: "Test", frame: display)
+    var chrome = target, minimized = target, offscreen = target, dock = target
+    chrome.id = 2; chrome.systemChrome = true
+    minimized.id = 3; minimized.minimized = true
+    offscreen.id = 4; offscreen.onscreen = false
+    dock.id = 5; dock.bundle = "com.apple.dock"
+    XCTAssertEqual(Stacking.occludedBy(1, region: display, windows: [chrome, minimized, offscreen, dock, target]), [])
+  }
+
   let display = CGRect(x: 0, y: 0, width: 1512, height: 982)
   func app(_ layer: Int, _ frame: CGRect = CGRect(x: 100, y: 100, width: 480, height: 200), onscreen: Bool = true, alpha: Double = 1,
            bundle: String = "com.bambulab.bambu-studio", owner: String = "Bambu Studio") -> Bool {

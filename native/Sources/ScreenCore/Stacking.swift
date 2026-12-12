@@ -97,6 +97,31 @@ public enum Stacking {
     let w = windows[i]
     return windows[..<i].contains { $0.pid != frontPid && $0.frame.intersects(w.frame) } ? nil : w.id
   }
+
+  /// The opaque windows that together hide the entire captured region in global points.
+  /// Subtract each cover from the remaining rectangles so overlaps never count twice.
+  public static func occludedBy(_ target: UInt32, region: CGRect, windows: [WindowInfo]) -> [UInt32] {
+    guard !region.isEmpty, let index = windows.firstIndex(where: { $0.id == target }) else { return [] }
+    var visible = [region], covers: [UInt32] = []
+    for w in windows[..<index] where w.onscreen && !w.minimized && !w.systemChrome &&
+      !systemBundles.contains(w.bundle) && !systemOwners.contains(w.app) {
+      var remaining: [CGRect] = []
+      var contributed = false
+      for part in visible {
+        let cut = part.intersection(w.frame)
+        guard !cut.isEmpty else { remaining.append(part); continue }
+        contributed = true
+        if part.minY < cut.minY { remaining.append(CGRect(x: part.minX, y: part.minY, width: part.width, height: cut.minY - part.minY)) }
+        if cut.maxY < part.maxY { remaining.append(CGRect(x: part.minX, y: cut.maxY, width: part.width, height: part.maxY - cut.maxY)) }
+        if part.minX < cut.minX { remaining.append(CGRect(x: part.minX, y: cut.minY, width: cut.minX - part.minX, height: cut.height)) }
+        if cut.maxX < part.maxX { remaining.append(CGRect(x: cut.maxX, y: cut.minY, width: part.maxX - cut.maxX, height: cut.height)) }
+      }
+      if contributed { covers.append(w.id) }
+      if remaining.isEmpty { return covers }
+      visible = remaining
+    }
+    return []
+  }
 }
 
 /// A window in front of a target that can take its input: one of the same app's windows, or an Open or Save panel.

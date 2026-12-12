@@ -156,6 +156,22 @@ enum Windows {
     }
   }
 
+  /// A geometry warning only. The window server supplies stacking order and whole-window
+  /// alpha, but cannot tell us whether individual pixels are transparent or stale.
+  static func occludedBy(_ target: UInt32, region: CGRect) -> [UInt32] {
+    let reads = Reads(), displays = displayFrames()
+    var windows: [WindowInfo] = []
+    for r in raw([.optionOnScreenOnly, .excludeDesktopElements]) {
+      if r.id != target {
+        guard r.onscreen, r.alpha >= 1, r.frame.intersects(region),
+              isAppWindow(r, displays: displays, bundle: reads.bundle), !hiddenApps.contains(reads.bundle(r.pid)) else { continue }
+      }
+      windows.append(WindowInfo(id: r.id, pid: r.pid, bundle: reads.bundle(r.pid), app: r.app, frame: r.frame))
+      if r.id == target { break }
+    }
+    return Stacking.occludedBy(target, region: region, windows: windows)
+  }
+
   /// A window by number: an app window (ordinary ones, floating panels, modal dialogs and Open and Save panels) or,
   /// unless `systemChrome` is false, system chrome (the Dock, the menu bar, Notification Center), marked as such.
   /// Never the helper's own overlay.

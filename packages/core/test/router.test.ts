@@ -779,6 +779,27 @@ test('an act says what it did apart from how it was delivered, and a look says w
   assert.deepEqual([plain.edge, 'edge' in desktop.of('capture').at(-1)!, 'rect' in desktop.of('capture').at(-1)!], [undefined, false, false])
 })
 
+test('look keeps the shot and reports native occlusion only for the captured region', async () => {
+  const { session, desktop } = sessionFor()
+  const request = desktop.request.bind(desktop)
+  let whole = false
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    if (op !== 'capture') return reply
+    if (fields?.rect) return { ...reply, rect: fields.rect, occluded: true, occludedBy: [NOTES, SETTINGS] }
+    return whole ? { ...reply, occluded: true, occludedBy: [NOTES] } : { ...reply, occluded: false }
+  }
+  const partial = await session.look(alice, { window: MAIL })
+  assert.deepEqual([partial.occluded, partial.occludedBy], [undefined, undefined])
+  const cut = await session.look(alice, { window: MAIL, crop: { x: 150, y: 150, width: 50, height: 50 } })
+  assert.deepEqual([cut.crop?.applied, cut.occluded, cut.occludedBy], [true, true, [NOTES, SETTINGS]])
+  whole = true
+  const full = await session.look(alice, { window: MAIL })
+  assert.deepEqual([full.occluded, full.occludedBy], [true, [NOTES]])
+  assert.ok(full.shot && full.path)
+  await session.close()
+})
+
 // Session: many agents
 
 test('two agents drive two windows at the same time without waiting for each other', async () => {

@@ -179,6 +179,9 @@ export interface LookOptions {
 }
 export interface LookResult {
   shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string
+  /** Other windows fully cover this image's region. Pixels may be stale even when AX is live. */
+  occluded?: boolean
+  occludedBy?: number[]
   /** Set when an edge was asked for: what came back, and whether it is smaller than asked (the helper's ceiling, or a window with fewer pixels). */
   edge?: { requested: number; longest: number; clamped: boolean; max?: number }
   /** Set when a crop was asked for. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
@@ -806,6 +809,11 @@ export class DesktopSession {
         ...(reply.windowFrame ? { windowFrame: reply.windowFrame } : {}), ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
       }
       result = { shot: id, path: reply.path, size: reply.size, scale: reply.scale, window: options.window, ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.ax ? { ax: reply.ax } : {}) }
+      if (reply.raw.occluded === true) {
+        result.occluded = true
+        const covers = reply.raw.occludedBy ?? reply.raw.occluded_by
+        if (Array.isArray(covers)) result.occludedBy = covers.filter(id => Number.isInteger(id) && id > 0 && id !== options.window)
+      }
     }
     if (options.edge) {
       const longest = Math.max(result.size.width, result.size.height)

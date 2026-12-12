@@ -452,6 +452,28 @@ test('a shot taken by one invocation resolves in the next through the shots file
   assert.equal(existsSync(join(scratch, 'shots.json')), false)
 })
 
+test('CLI and MCP look preserve occlusion alongside the image, including for a covered crop', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  for (const mode of ['partial', 'whole', 'crop']) {
+    const crop: Record<string, string> = mode === 'crop' ? { crop: '10,20,300,40' } : {}
+    const call = toolCall(['look'], { window: '11', ...crop })
+    const warning = mode === 'partial' ? {} : { occluded: true, occludedBy: [12] }
+    helper.capture = { ...warning, rect: call.args.crop }
+    const cli = await callTool(rt, call.name, call.args) as any
+    const response = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: call.name, arguments: call.args } })
+    const { isError, content, structuredContent } = response!.result as any
+    assert.equal(isError, false)
+    assert.equal(content[1].type, 'image')
+    for (const look of [cli, structuredContent, JSON.parse(content[0].text)]) {
+      assert.deepEqual([look.occluded, look.occludedBy], [warning.occluded, warning.occludedBy])
+      assert.equal(look.crop?.applied, mode === 'crop' ? true : undefined)
+      assert.ok(look.shot)
+    }
+  }
+  await rt.session.close()
+})
+
 test('look takes --edge and --crop, and the reply says what the helper did with them', async () => {
   assert.deepEqual(toolCall(['look'], { window: '11', edge: '3008', crop: '10,20,300,40', quality: '0.9' }), { name: 'desktop_look', args: { window: 11, edge: 3008, crop: { x: 10, y: 20, width: 300, height: 40 }, quality: 0.9 } })
   assert.deepEqual(toolCall(['look'], { window: '11', crop: '{"x":1,"y":2,"w":30,"h":4}' }).args.crop, { x: 1, y: 2, width: 30, height: 4 })
