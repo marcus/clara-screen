@@ -6,9 +6,14 @@ import PackageDescription
 let package = Package(
   name: "clara-screen",
   platforms: [.macOS(.v14)],
+  dependencies: [
+    .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0"),
+  ],
   targets: [
     .target(name: "ScreenCore"),
-    .executableTarget(name: "clara-screen", dependencies: ["ScreenCore"]),
+    .executableTarget(name: "clara-screen", dependencies: [
+      "ScreenCore", .product(name: "Sparkle", package: "Sparkle"),
+    ]),
     // The proof target: logs every event it receives (proof/README.md).
     .executableTarget(name: "clara-screen-test"),
     .testTarget(name: "ScreenCoreTests", dependencies: ["ScreenCore"]),
