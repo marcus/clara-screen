@@ -287,6 +287,12 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       message = "Open System Settings and choose Privacy & Security, then \(permission.title)."
       return
     }
+    let panel = permissionGuidePanel(permission)
+    guide = panel
+    followSettings(panel)
+  }
+
+  func permissionGuidePanel(_ permission: SetupPermission) -> NSPanel {
     let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled, .closable],
                         backing: .buffered, defer: false)
     panel.title = "Clara Screen"
@@ -296,10 +302,10 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     panel.delegate = self
     let content = NSHostingController(rootView: PermissionGuide(controller: self, permission: permission))
+    content.sizingOptions = [.minSize, .maxSize, .intrinsicContentSize]
     panel.contentViewController = content
     panel.setContentSize(content.view.fittingSize)
-    guide = panel
-    followSettings(panel)
+    return panel
   }
 
   /// Adapted from Hex's permission_guide.m. Match the frontmost PID so the
