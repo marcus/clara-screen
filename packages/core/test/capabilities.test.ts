@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:net'
 import type { AddressInfo, Server, Socket } from 'node:net'
@@ -760,9 +762,24 @@ test('a page is a VlaSurface: the cursor is drawn before each frame and pointer 
   assert.equal('clip' in socket.sent[0]!.params, false, 'the whole viewport unless a rect is set')
 })
 
-test('a page cut to a capture rect clips its screenshots, and the cursor and the mouse keep whole-page places', async () => {
+test('a page cut to a capture rect crops unclipped screenshots offscreen, and the cursor and mouse keep whole-page places', async () => {
   const socket = new FakeSocket()
-  socket.respond = m => m.method === 'Page.captureScreenshot' ? { data: 'AQID' } : {}
+  let nextWorld = 10
+  let failStaleOnce = false
+  socket.respond = m => {
+    if (m.method === 'Page.captureScreenshot') return { data: Buffer.from([1, 2, 3]).toString('base64') }
+    if (m.method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } }
+    if (m.method === 'Page.createIsolatedWorld') return { executionContextId: ++nextWorld }
+    if (m.method === 'Runtime.evaluate') {
+      if (failStaleOnce && m.params.contextId === 12) {
+        failStaleOnce = false
+        return { error: { code: -32000, message: 'Cannot find context with specified id' } }
+      }
+      if (String(m.params.expression).includes('OffscreenCanvas')) return { result: { value: Buffer.from([9, 8, 7]).toString('base64') } }
+      return { result: { value: undefined } }
+    }
+    return {}
+  }
   const cdp = page(socket)
   // An 850x500 page at scale 1, of which the pointer model wants 800x500 from 25 pixels in.
   const surface = new CdpVlaSurface(cdp, { width: 850, height: 500 })
@@ -770,26 +787,183 @@ test('a page cut to a capture rect clips its screenshots, and the cursor and the
   assert.deepEqual([surface.width, surface.height], [850, 500])
   await surface.applyMouse(825, 250, false, false, 0)
   socket.sent = []
-  await surface.captureJpeg()
+  assert.deepEqual([...await surface.captureJpeg()], [9, 8, 7])
   const shot = socket.sent.find(m => m.method === 'Page.captureScreenshot')!
-  assert.deepEqual(shot.params.clip, { x: 25, y: 0, width: 800, height: 500, scale: 1 })
-  // Drawn at 825,250 in the page, the cursor is at 800,250 in the clipped image: the page does the subtraction.
+  assert.equal('clip' in shot.params, false, 'Page.captureScreenshot must never receive clip so headed Chrome does not shift')
+  // Drawn at 825,250 in the page, the cursor lands at 800,250 after cropping off x=25.
   assert.match(socket.sent[0]!.params.expression, /\(825, 250\)$/)
+  const cropEval = socket.sent.find(m => m.method === 'Runtime.evaluate' && String(m.params.expression).includes('OffscreenCanvas'))!
+  assert.equal(cropEval.params.contextId, 11)
+  assert.match(cropEval.params.expression, /\("AQID", 25, 0, 800, 500, 0\.85\)$/)
+
+  // Reuses the cached isolated world on subsequent frames.
+  socket.sent = []
+  await surface.captureJpeg()
+  assert.equal(socket.sent.some(m => m.method === 'Page.createIsolatedWorld'), false)
+  assert.equal(socket.sent.find(m => m.method === 'Page.captureScreenshot')!.params.clip, undefined)
+
   socket.sent = []
   await surface.applyMouse(825, 250, true, false, 0)
   await surface.applyMouse(825, 250, false, false, 0)
   assert.deepEqual(socket.mouse(), ['mouseMoved@825,250:0', 'mousePressed@825,250:1', 'mouseMoved@825,250:1', 'mouseReleased@825,250:0'])
 
-  // At two device pixels per CSS pixel the rect is in frame pixels and the clip in CSS pixels.
+  // At two device pixels per CSS pixel, the unclipped screenshot is in frame pixels, so the crop uses frame pixels directly.
   const retina = new CdpVlaSurface(cdp, { width: 1000, height: 500, scale: 2 }, { drawCursor: false })
   retina.setCaptureRect({ x: 100, y: 50, w: 1800, h: 900 })
   socket.sent = []
-  await retina.captureJpeg()
-  assert.deepEqual(socket.sent[0]!.params.clip, { x: 50, y: 25, width: 900, height: 450, scale: 1 })
+  assert.deepEqual([...await retina.captureJpeg()], [9, 8, 7])
+  assert.equal('clip' in socket.sent[0]!.params, false, 'non-zero y capture rect still captures unclipped')
+  const retinaCrop = socket.sent.find(m => m.method === 'Runtime.evaluate')!
+  assert.equal(retinaCrop.params.contextId, 12)
+  assert.match(retinaCrop.params.expression, /\("AQID", 100, 50, 1800, 900, 0\.85\)$/)
+
+  // Navigation destroys the isolated world; the cropper recreates it once and succeeds.
+  failStaleOnce = true
+  socket.sent = []
+  assert.deepEqual([...await retina.captureJpeg()], [9, 8, 7])
+  assert.equal(socket.sent.filter(m => m.method === 'Page.createIsolatedWorld').length, 1)
+  assert.equal(socket.sent.filter(m => m.method === 'Runtime.evaluate').at(-1)!.params.contextId, 13)
+
+  // A capture rect matching the whole surface or cleared skips cropping altogether.
+  retina.setCaptureRect({ x: 0, y: 0, w: 2000, h: 1000 })
+  socket.sent = []
+  assert.deepEqual([...await retina.captureJpeg()], [1, 2, 3])
+  assert.deepEqual(socket.sent.map(m => m.method), ['Page.captureScreenshot'])
+  assert.equal('clip' in socket.sent[0]!.params, false)
+
   retina.setCaptureRect(undefined)
   socket.sent = []
-  await retina.captureJpeg()
+  assert.deepEqual([...await retina.captureJpeg()], [1, 2, 3])
+  assert.deepEqual(socket.sent.map(m => m.method), ['Page.captureScreenshot'])
   assert.equal('clip' in socket.sent[0]!.params, false)
+
+  // If isolated worlds are unavailable on a target, cropping falls back cleanly to the main world.
+  const noTreeSocket = new FakeSocket()
+  noTreeSocket.respond = m => {
+    if (m.method === 'Page.captureScreenshot') return { data: Buffer.from([1, 2, 3]).toString('base64') }
+    if (m.method === 'Runtime.evaluate') return { result: { value: Buffer.from([4, 5, 6]).toString('base64') } }
+    return {}
+  }
+  const fallback = new CdpVlaSurface(page(noTreeSocket), { width: 800, height: 600 }, { drawCursor: false })
+  fallback.setCaptureRect({ x: 0, y: 50, w: 800, h: 500 })
+  assert.deepEqual([...await fallback.captureJpeg()], [4, 5, 6])
+  const fallbackEval = noTreeSocket.sent.find(m => m.method === 'Runtime.evaluate')!
+  assert.equal('contextId' in fallbackEval.params, false)
+})
+
+const CHROME_PATHS = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+]
+const installedChrome = (): string | null => {
+  const wanted = process.env.CHROME_BIN
+  if (wanted) return existsSync(wanted) ? wanted : null
+  return CHROME_PATHS.find(p => existsSync(p)) ?? null
+}
+
+function jpegDimensions(jpeg: Uint8Array): [number, number] {
+  for (let i = 2; i + 9 < jpeg.length;) {
+    if (jpeg[i] !== 0xff) throw new Error('not a JPEG')
+    const marker = jpeg[i + 1]!
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return [(jpeg[i + 7]! << 8) | jpeg[i + 8]!, (jpeg[i + 5]! << 8) | jpeg[i + 6]!]
+    }
+    i += 2 + ((jpeg[i + 2]! << 8) | jpeg[i + 3]!)
+  }
+  throw new Error('no SOF header in JPEG')
+}
+
+test('CdpVlaSurface crops real Chrome Retina frames with non-zero y without sending clip or triggering viewport resize', { skip: installedChrome() ? false : 'no Chrome on this machine' }, async () => {
+  const profile = mkdtempSync(join(tmpdir(), 'clara-cdp-crop-'))
+  const proc = spawn(installedChrome()!, [
+    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--hide-scrollbars', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] })
+  let cdp: CdpBackend | undefined
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      let stderr = ''
+      const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${stderr}`)), 10_000)
+      proc.stderr.on('data', chunk => {
+        stderr += String(chunk)
+        const match = stderr.match(/DevTools listening on ws:\/\/[^:]+:(\d+)\//)
+        if (match) { clearTimeout(timer); resolve(Number(match[1])) }
+      })
+      proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)) })
+    })
+    cdp = await CdpBackend.discover(`http://127.0.0.1:${port}`)
+    const screenshotParams: Record<string, unknown>[] = []
+    const origSend = cdp.send.bind(cdp)
+    cdp.send = (async (method: string, params: Record<string, unknown> = {}) => {
+      if (method === 'Page.captureScreenshot') screenshotParams.push(params)
+      return origSend(method, params)
+    }) as typeof cdp.send
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 500, deviceScaleFactor: 2, mobile: false })
+    const bandedPage = `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+      <body style="margin:0;overflow:hidden">
+        <div style="height:100px;background:#ff0000"></div>
+        <div style="height:300px;background:#00ff00"></div>
+        <div style="height:100px;background:#0000ff"></div>
+      </body>`
+    await cdp.send('Page.navigate', { url: `data:text/html;base64,${Buffer.from(bandedPage).toString('base64')}` })
+    await new Promise(r => setTimeout(r, 150))
+
+    const surface = await CdpVlaSurface.open(cdp)
+    assert.deepEqual([surface.width, surface.height], [2000, 1000])
+    assert.deepEqual(jpegDimensions(await surface.captureJpeg()), [2000, 1000])
+
+    // Crop out top 200 frame px (red) and bottom 200 frame px (blue), plus 100px each side.
+    // Place the pointer at frame (500, 400): after cropping (100, 200), the drawn cursor lands at (400, 200).
+    await surface.applyMouse(500, 400, false, false, 0)
+    surface.setCaptureRect({ x: 100, y: 200, w: 1800, h: 600 })
+    const cropped = await surface.captureJpeg()
+    assert.deepEqual(jpegDimensions(cropped), [1800, 600])
+    assert.ok(screenshotParams.every(p => !('clip' in p)), 'never pass clip to Page.captureScreenshot')
+
+    // Sample corners and cursor place of the cropped JPEG to verify alignment and green-only bounds.
+    const samplePixel = async (jpeg: Uint8Array, px: number, py: number): Promise<number[]> => cdp!.evaluate<number[]>(`(async () => {
+      const bytes = typeof Uint8Array.fromBase64 === 'function'
+        ? Uint8Array.fromBase64(${JSON.stringify(Buffer.from(jpeg).toString('base64'))})
+        : Uint8Array.from(atob(${JSON.stringify(Buffer.from(jpeg).toString('base64'))}), c => c.charCodeAt(0));
+      const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+      const c = new OffscreenCanvas(bmp.width, bmp.height);
+      const ctx = c.getContext('2d');
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      return [...ctx.getImageData(${px}, ${py}, 1, 1).data];
+    })()`)
+    const topLeft = await samplePixel(cropped, 10, 10)
+    const bottomRight = await samplePixel(cropped, 1790, 590)
+    const cursorBody = await samplePixel(cropped, 406, 218)
+    assert.ok(topLeft[1]! > 220 && topLeft[0]! < 30 && topLeft[2]! < 30, `expected green at top-left, got ${topLeft}`)
+    assert.ok(bottomRight[1]! > 220 && bottomRight[0]! < 30 && bottomRight[2]! < 30, `expected green at bottom-right, got ${bottomRight}`)
+    assert.ok(cursorBody[1]! < 80, `expected dark cursor body near (406, 218) in cropped frame, got ${cursorBody}`)
+
+    // Navigate to a second page with a resize counter to verify isolated-world recovery and zero viewport resize.
+    const yellowPage = `<!doctype html><body style="margin:0;background:#ffff00;height:100vh"><script>window.__resizes=0;addEventListener('resize',()=>window.__resizes++)</script></body>`
+    await cdp.send('Page.navigate', { url: `data:text/html;base64,${Buffer.from(yellowPage).toString('base64')}` })
+    await new Promise(r => setTimeout(r, 150))
+
+    const afterNav = await surface.captureJpeg()
+    assert.deepEqual(jpegDimensions(afterNav), [1800, 600])
+    const yellowPx = await samplePixel(afterNav, 10, 10)
+    assert.ok(yellowPx[0]! > 220 && yellowPx[1]! > 220 && yellowPx[2]! < 30, `expected yellow after navigation, got ${yellowPx}`)
+    assert.equal(await cdp.evaluate('window.__resizes'), 0, 'cropped capture must not trigger viewport resize')
+    assert.ok(screenshotParams.every(p => !('clip' in p)), 'no screenshot call ever passed clip')
+    await surface.close()
+  } finally {
+    cdp?.close()
+    const gone = new Promise<void>(r => proc.once('exit', () => r()))
+    proc.kill('SIGTERM')
+    await Promise.race([gone, new Promise<void>(r => setTimeout(() => { proc.kill('SIGKILL'); r() }, 3000))])
+    rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
+  }
 })
 
 test('page targets are discovered from a browser\'s DevTools endpoint', async () => {

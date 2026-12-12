@@ -6,8 +6,9 @@ import SwiftUI
 /// launch job, and no setup timers or permission prompts during normal service.
 @MainActor
 final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, ObservableObject {
-  @Published private(set) var state = SetupDiagnostics.initial
+  @Published private(set) var state: OnboardingState
   @Published private(set) var testing = false
+  @Published private(set) var settingLogin = false
   @Published private(set) var message: String?
   @Published private(set) var stopped = false
   @Published private(set) var leasedWindowCount: Int?
@@ -15,6 +16,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   @Published private(set) var skillMessage: String?
   private(set) lazy var updater = UpdaterController()
   private let watch: GrantWatch
+  private let loginItem: LoginItem
   private let checkAtLaunch: Bool
   private let explicitSetup: Bool
   private var item: NSStatusItem?
@@ -30,8 +32,10 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
   private let resumeKey = "ReopenSetupAfterRestart"
 
-  init(watch: GrantWatch, checkAtLaunch: Bool, explicitSetup: Bool) {
+  init(watch: GrantWatch, checkAtLaunch: Bool, explicitSetup: Bool, loginItem: LoginItem = SetupDiagnostics.loginItem) {
     PreferencesState.register()
+    self.loginItem = loginItem
+    self.state = SetupDiagnostics.initial(loginStatus: loginItem.status)
     self.watch = watch
     self.checkAtLaunch = checkAtLaunch
     self.explicitSetup = explicitSetup
@@ -53,6 +57,10 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       if state.needsMove { show() }
       else { refresh(test: true, openIfNeeded: true) }
     }
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    refreshLogin()
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -103,6 +111,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
   private func present(_ pane: PreferencesTabs.Pane?) {
     guide?.close()
+    refreshLogin()
     if window == nil {
       let w: NSWindow
       if state.needsMove {
@@ -167,10 +176,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       var next = previous
       SetupDiagnostics.sample(running, into: &next, remember: true)
       if test { SetupDiagnostics.checkConnection(into: &next) }
-      else {
-        next.launchAtLogin = SetupDiagnostics.loginStatus
-        next.launchAgent = SetupDiagnostics.agentStatus
-      }
+      next.launchAgent = SetupDiagnostics.agentStatus
       let hello = try? Client.call(["op": "hello"], timeout: 2)
       next.helperConnected = hello?["pid"] as? Int == Int(getpid()) && hello?["protocol"] as? Int == protocolVersion
       let stopped = hello?["armed"] as? Bool == false
@@ -183,6 +189,9 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         self.sampling = false
         self.lastSample = Date()
         if test { self.lastConnectionTest = self.lastSample }
+        // A toggle or approval can finish while the CLI and MCP probes run.
+        var next = next
+        next.launchAtLogin = self.settingLogin ? self.state.launchAtLogin : self.loginItem.status
         if self.state != next { self.state = next }
         if self.stopped != stopped { self.stopped = stopped }
         if self.leasedWindowCount != count { self.leasedWindowCount = count }
@@ -255,11 +264,26 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     return "Skill up to date for " + results.compactMap { $0["harness"] as? String }.joined(separator: ", ") + "."
   }
 
+  private func refreshLogin() {
+    guard !settingLogin else { return }
+    let status = loginItem.status
+    if state.launchAtLogin != status { state.launchAtLogin = status }
+  }
+
   func setLogin(_ enabled: Bool) {
+    guard !settingLogin else { return }
     message = nil
-    do { try SetupDiagnostics.setLogin(enabled) }
-    catch { message = (error as? ScreenError)?.detail ?? error.localizedDescription }
-    state.launchAtLogin = SetupDiagnostics.loginStatus
+    settingLogin = true
+    DispatchQueue.global(qos: .userInitiated).async { [loginItem] in
+      let result = Result { try SetupDiagnostics.setLogin(enabled, loginItem: loginItem) }
+      DispatchQueue.main.async {
+        self.settingLogin = false
+        self.refreshLogin()
+        if case .failure(let error) = result {
+          self.message = (error as? ScreenError)?.detail ?? error.localizedDescription
+        }
+      }
+    }
   }
 
   func relaunch() {
@@ -287,6 +311,12 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       message = "Open System Settings and choose Privacy & Security, then \(permission.title)."
       return
     }
+    let panel = permissionGuidePanel(permission)
+    guide = panel
+    followSettings(panel)
+  }
+
+  func permissionGuidePanel(_ permission: SetupPermission) -> NSPanel {
     let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled, .closable],
                         backing: .buffered, defer: false)
     panel.title = "Clara Screen"
@@ -296,10 +326,10 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     panel.delegate = self
     let content = NSHostingController(rootView: PermissionGuide(controller: self, permission: permission))
+    content.sizingOptions = [.minSize, .maxSize, .intrinsicContentSize]
     panel.contentViewController = content
     panel.setContentSize(content.view.fittingSize)
-    guide = panel
-    followSettings(panel)
+    return panel
   }
 
   /// Adapted from Hex's permission_guide.m. Match the frontmost PID so the

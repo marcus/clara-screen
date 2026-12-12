@@ -4,36 +4,82 @@ import ScreenCore
 
 let managedByLaunchd = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == label
 
+protocol LoginService: Sendable {
+  var status: SMAppService.Status { get }
+  func register() throws
+  func unregister() throws
+}
+
+private struct MainAppLoginService: LoginService {
+  var status: SMAppService.Status { SMAppService.mainApp.status }
+  func register() throws { try SMAppService.mainApp.register() }
+  func unregister() throws { try SMAppService.mainApp.unregister() }
+}
+
+struct LoginItem: Sendable {
+  let service: LoginService
+  let bundle: URL
+  let agent: AgentStatus
+
+  var status: LoginStatus {
+    // A leftover plist does not own a standalone process. The bundled CLI is optional.
+    guard agent != .running else { return .managed }
+    guard bundle.pathExtension == "app", !OnboardingState.needsMove(bundle.path) else { return .unavailable }
+    switch service.status {
+    case .enabled: return .enabled
+    case .requiresApproval: return .requiresApproval
+    // A fresh app can report notFound before its first registration.
+    case .notRegistered, .notFound: return .disabled
+    @unknown default: return .unavailable
+    }
+  }
+
+  func setEnabled(_ enabled: Bool) throws {
+    switch status {
+    case .managed: throw ScreenError(.failed, "A LaunchAgent manages this app. Check its settings instead.")
+    case .unavailable:
+      throw ScreenError(.failed, OnboardingState.needsMove(bundle.path) ? OnboardingState.moveMessage : "Launch at Login requires the installed app.")
+    case .enabled, .requiresApproval:
+      if !enabled { try service.unregister() }
+    case .disabled:
+      guard enabled else { return }
+      do { try service.register() }
+      catch {
+        // macOS can deny launch but keep the registration pending approval.
+        let current = status
+        if current != .requiresApproval && current != .enabled { throw error }
+      }
+    }
+  }
+}
+
 enum SetupDiagnostics {
   static let bundle = Bundle.main.bundleURL
   static let launcher = bundle.appendingPathComponent("Contents/Resources/bin/clara-screen").path
   static let bundled = FileManager.default.isExecutableFile(atPath: launcher)
-  static let initial = OnboardingState(command: bundled ? launcher : "clara-screen", bundled: bundled, bundlePath: bundle.resolvingSymlinksInPath().path)
+  private static let resolvedBundle = bundle.resolvingSymlinksInPath()
+
+  static func initial(loginStatus: LoginStatus = loginStatus) -> OnboardingState {
+    OnboardingState(command: bundled ? launcher : "clara-screen", launchAgent: agentStatus,
+                    launchAtLogin: loginStatus, bundled: bundled, bundlePath: resolvedBundle.path)
+  }
 
   static var agentStatus: AgentStatus {
-    managedByLaunchd ? .running : (FileManager.default.fileExists(atPath: agentPlist) ? .inactive : .notInstalled)
+    if managedByLaunchd { return .running }
+    guard let job = try? NSDictionary(contentsOf: URL(fileURLWithPath: agentPlist), error: ()),
+          job["Label"] as? String == label,
+          let program = job["Program"] as? String ?? (job["ProgramArguments"] as? [String])?.first,
+          URL(fileURLWithPath: program).standardizedFileURL == Bundle.main.executableURL?.standardizedFileURL
+    else { return .notInstalled }
+    return .inactive
   }
 
-  static var loginStatus: LoginStatus {
-    guard agentStatus == .notInstalled else { return .managed }
-    guard bundled, !initial.needsMove else { return .unavailable }
-    switch SMAppService.mainApp.status {
-    case .enabled: return .enabled
-    case .requiresApproval: return .requiresApproval
-    case .notRegistered: return .disabled
-    default: return .unavailable
-    }
-  }
+  static let loginItem = LoginItem(service: MainAppLoginService(), bundle: resolvedBundle, agent: agentStatus)
 
-  static func setLogin(_ enabled: Bool) throws {
-    switch loginStatus {
-    case .managed: throw ScreenError(.failed, "A LaunchAgent manages this app. Check its settings instead.")
-    case .unavailable: throw ScreenError(.failed, initial.needsMove ? OnboardingState.moveMessage : "Launch at Login requires the installed app.")
-    case .enabled, .requiresApproval:
-      if !enabled { try SMAppService.mainApp.unregister() }
-    case .disabled:
-      if enabled { try SMAppService.mainApp.register() }
-    }
+  static var loginStatus: LoginStatus { loginItem.status }
+
+  static func setLogin(_ enabled: Bool, loginItem: LoginItem = loginItem) throws {
+    try loginItem.setEnabled(enabled)
   }
 
   @MainActor static func showConflict() -> Never {
@@ -66,8 +112,6 @@ enum SetupDiagnostics {
 
   /// Only probe the bundled launcher. Never execute a PATH lookup from the trusted app.
   static func checkConnection(into state: inout OnboardingState) {
-    state.launchAgent = agentStatus
-    state.launchAtLogin = loginStatus
     let hello = try? Client.call(["op": "hello"], timeout: 2)
     state.helperConnected = hello?["pid"] as? Int == Int(getpid()) && hello?["protocol"] as? Int == protocolVersion
     guard bundled, !state.needsMove else { return }
@@ -82,7 +126,7 @@ enum SetupDiagnostics {
   }
 
   static func report(watch: GrantWatch) -> JSON {
-    var state = initial
+    var state = initial()
     sample(watch.read(), into: &state)
     checkConnection(into: &state)
     var json = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as? JSON) ?? [:]
@@ -92,7 +136,7 @@ enum SetupDiagnostics {
   }
 
   static func request(headless: Bool) -> Never {
-    if initial.needsMove {
+    if OnboardingState.needsMove(resolvedBundle.path) {
       emit(["ok": false, "ready": false, "needsMove": true, "error": OnboardingState.moveMessage])
       exit(1)
     }

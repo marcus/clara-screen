@@ -2,7 +2,9 @@
 
 ## Install a release
 
-Download the DMG or ZIP and `SHA256SUMS` from the same GitHub Release.
+[Download the Apple silicon DMG](https://github.com/marcus/clara-screen/releases/latest/download/clara-screen-macos-arm64.dmg)
+or choose a ZIP from [GitHub Releases](https://github.com/marcus/clara-screen/releases).
+Get `SHA256SUMS` from the same release.
 Compare the output of `shasum -a 256` on the downloaded archive with its
 line in `SHA256SUMS`. Drag **Clara Screen.app** to Applications before opening
 it. For the ZIP, unpack it and move the app there.
@@ -67,8 +69,8 @@ example, `defaults write com.opentangle.clara-screen ClaraScreen.cursorLingerSec
 ## Build and verify
 
 Use an Apple silicon Mac, macOS 14 or newer, Xcode with Swift 5.10 or newer,
-and the official standalone Darwin arm64 Node 26 distribution with npm. Use a
-clean checkout at the release commit. The CLI source comes from Git HEAD.
+`uv`, and the official standalone Darwin arm64 Node 26 distribution with npm.
+Use a clean checkout at the release commit. The CLI source comes from Git HEAD.
 Run the following from the repository root.
 
 ```sh
@@ -78,11 +80,22 @@ packaging/macos/release.sh --dry-run
 packaging/macos/release.sh
 ```
 
-The default build uses ad hoc signing for development. The dry run prints
-JSON and writes no files. Each build creates a new directory such as
-`release-artifacts/clara-screen-0.1.0-macos-arm64/` containing the DMG, ZIP and
-`SHA256SUMS`. Use a fresh `DIST_DIR` for repeat builds. Run
-`shasum -a 256 -c SHA256SUMS` there to check both files.
+The default build uses ad hoc signing for development. Only Developer ID
+builds enable hardened runtime, since ad hoc signatures lack the team ID
+needed to load Sparkle under library validation. The dry run prints JSON
+without building or accessing signing keys. Each build creates a new
+directory such as `release-artifacts/clara-screen-0.1.0-macos-arm64/`.
+Use a fresh `DIST_DIR` for repeat builds. Run `shasum -a 256 -c SHA256SUMS`
+in the output directory to check the versioned ZIP, both DMG names and,
+for Developer ID builds, `appcast.xml`.
+
+The script combines the 660 × 400 and 1320 × 800 backgrounds with `tiffutil`.
+It runs `dmgbuild` 1.6.7 through `uv` to place the app and Applications link
+in Finder. After verification it copies the final DMG to
+`clara-screen-macos-arm64.dmg`. Keep both names on GitHub. The site and
+README use the stable name on the latest release. A universal build produces
+`clara-screen-macos-universal.dmg`, so include the arm64 asset before marking
+a release as latest.
 
 | Variable | Value |
 | --- | --- |
@@ -121,45 +134,46 @@ Sparkle’s XPC services, Autoupdate and Updater.app before the framework,
 preserving Downloader’s entitlements. It then signs Node with JIT and unsigned
 executable memory entitlements and signs the app with hardened runtime.
 It submits a temporary ZIP, staples and validates the app, and creates both
-downloads from that copy. It signs,
-notarizes and staples the DMG separately. It verifies the disk image, extracts
-and verifies the ZIP, runs CLI and MCP checks without opening the app, and
-hashes the final bytes. Signing requires both Apple variables. Draft upload
+downloads from that copy. It signs, notarizes and staples the DMG separately.
+It verifies the disk image, extracts and verifies the ZIP, runs CLI and MCP
+checks without opening the app, and hashes the final bytes. Developer ID
+signing requires both Apple variables. Draft upload
 refuses ad hoc builds. If notarization fails, the script keeps the submission
 report in the output directory and prints its path and any submission ID.
 Keep failed submission reports private.
 
 ## Sparkle updates
 
-The checked-in plist has no update feed or key. **Updates** shows the version
-and disables update controls in these builds. SwiftPM pins Sparkle for the
-menu app. Both packagers embed the framework, even when checks are disabled.
+SwiftPM pins Sparkle 2.10.1. Both packagers embed the framework. Ad hoc
+and development builds leave the update controls disabled. Developer ID
+builds enable automatic checks in the staged plist, require a signed feed
+and verify the ZIP before extraction. Users can change automatic checks
+and downloads in **Settings → Updates**.
 
-To enable updates for a Developer ID release, follow
-[Sparkle’s key setup](https://sparkle-project.org/documentation/). Run
-`generate_keys` once, keep the private EdDSA key in the signing account’s
-Keychain and back it up securely. Never put the private key in the plist,
-repository or command arguments. Use the tools from the pinned Sparkle
-distribution. After `swift build --package-path native`, they are under
-`native/.build/artifacts/sparkle/Sparkle/bin/`.
+| Variable | Developer ID default |
+| --- | --- |
+| `SPARKLE_FEED_URL` | `https://labs.opentangle.com/clara-screen/appcast.xml` |
+| `SPARKLE_PUBLIC_ED_KEY` | The public Ed25519 key in `release.sh` |
+| `SPARKLE_KEYCHAIN_ACCOUNT` | `com.opentangle.clara-screen` |
+| `SPARKLE_GENERATE_APPCAST` | `native/.build/artifacts/sparkle/Sparkle/bin/generate_appcast`, falling back to the release build’s SwiftPM artifacts |
 
-1. Set `SPARKLE_FEED_URL` to the permanent HTTPS URL of the appcast and
-   `SPARKLE_PUBLIC_ED_KEY` to the base64 public key. The script requires both
-   and writes `SUFeedURL` and `SUPublicEDKey` only to the staged plist.
-   Increase `BUILD_NUMBER` on every release. Use separate feeds for arm64
-   and universal releases to avoid sending arm64 builds to Intel Macs.
-2. Optionally set `SPARKLE_GENERATE_APPCAST` to the absolute path of
-   `generate_appcast`. The script uses the matching Keychain key and the
-   final notarized ZIP to create a single-release `appcast.xml`. It adds
-   the feed to the checksums and any GitHub draft. For a feed with history
-   or delta updates, omit this variable and use
-   [Sparkle’s publishing workflow](https://sparkle-project.org/documentation/publishing/).
-3. Run the dry run and signed build as above. Verify the enclosure URL and
-   signature. Upload the unchanged ZIP beside the feed before publishing
-   the XML at `SPARKLE_FEED_URL`. A GitHub draft does not publish the feed.
-4. On a test Mac with an older signed build, use **Check for Updates…**,
-   confirm the expected version, install and verify relaunch and permissions.
-   In **Updates**, enable automatic checks before enabling downloads.
+Keep the private key in the signing account’s Keychain and back it up
+securely. The script checks that the account’s public key matches the staged
+key before signing. If you override the tool path, keep `generate_keys` and
+`sign_update` beside `generate_appcast`. Increase `BUILD_NUMBER` on every
+release and use a separate feed for universal builds.
+
+1. Check that the Developer ID dry run lists `appcast.xml`. The signed build
+   creates a single-release feed from the final ZIP with no deltas. It checks
+   the enclosure URL and verifies both the feed and ZIP with `sign_update`.
+2. Publish the reviewed GitHub Release first. Confirm the versioned ZIP is
+   available at the exact URL in the enclosure under
+   `https://github.com/marcus/clara-screen/releases/download/vX.Y.Z/`.
+3. Publish the unchanged `appcast.xml` at `SPARKLE_FEED_URL`. A GitHub
+   draft includes the XML as an asset. Hosting the feed is a separate step.
+   Editing or reformatting the XML invalidates its signature.
+4. On a Mac with an older signed build, use **Check for Updates…**, confirm
+   the expected version, install and verify relaunch and permissions.
 
 ## Local development
 
