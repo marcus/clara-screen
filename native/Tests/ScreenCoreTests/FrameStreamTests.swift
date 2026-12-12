@@ -179,19 +179,26 @@ final class FrameStreamTests: XCTestCase {
     XCTAssertNil(roi.cursor(CGPoint(x: 2666, y: 495), pixels: pixels))
   }
 
-  func testGridAdaptedRegionUsesTheFullWindowNativeScaleOnlyForTheBaseline() throws {
-    let window = CGSize(width: 1058, height: 800)
+  func testToolbarPaddingPreservesSourceAndScaleAndDoesNotExposeExcludedControls() throws {
+    let window = CGSize(width: 1060, height: 800)
     let full = Shot.outputSize(points: window, scale: 1, edge: 1280)
-    XCTAssertEqual(full.width, 1058)
+    XCTAssertEqual(full.width, 1060)
     XCTAssertEqual(full.height, 800)
-    let height = 410.0 * 512 / 960
-    let request = Request(["roi": ["x": 90, "y": 492 - (height - 145) / 2, "width": 410, "height": height]])
+    let request = Request(["roi": ["x": 442, "y": 0, "width": 618, "height": 118]])
     let region = try XCTUnwrap(StreamRegion(request, window: window))
+    XCTAssertEqual(region.local, CGRect(x: 442, y: 0, width: 618, height: 118))
     let size = region.outputSize(edge: 1280)
-    XCTAssertEqual(size.width, 1280)
-    XCTAssertEqual(size.height, 683)
-    XCTAssertEqual(region.cursor(CGPoint(x: 295, y: 564.5), pixels: CGSize(width: size.width, height: size.height)),
-                   CGPoint(x: 640, y: 341))
+    let pixels = CGSize(width: size.width, height: size.height)
+    XCTAssertEqual(pixels, CGSize(width: 1280, height: 244))
+    XCTAssertEqual(region.cursor(CGPoint(x: 751, y: 59), pixels: pixels), CGPoint(x: 640, y: 122))
+    XCTAssertNil(region.cursor(CGPoint(x: 751, y: 118), pixels: pixels))
+    XCTAssertNil(region.cursor(CGPoint(x: 751, y: 183.87), pixels: pixels))
+    let crop = try FrameCrop.parse(["x": 0, "y": 0, "w": 1280, "h": 512])
+    // In the bottom-left drawing context the untouched margin is below the image.
+    XCTAssertEqual(FrameCrop.drawRect(image: pixels, crop: crop), CGRect(x: 0, y: 268, width: 1280, height: 244))
+    let tall = CGSize(width: 128, height: 1280)
+    XCTAssertEqual(FrameCrop.drawRect(image: tall, crop: CGRect(x: 0, y: 0, width: 800, height: 1280)),
+                   CGRect(origin: .zero, size: tall))
   }
 
   func testRegionClipsToWindowAndRejectsEmptyOrMalformedRequests() throws {

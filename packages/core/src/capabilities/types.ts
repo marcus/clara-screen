@@ -195,7 +195,35 @@ export function fitVlaDisplay(width: number, height: number): Size {
   return candidates.reduce((best, size) => size.width * size.height < best.width * best.height ? size : best)
 }
 
+// A server may accept a slightly different grid. For strips smaller than every
+// known grid, offer padding immediately. Otherwise try the natural size first.
+export function roiDisplay(width: number, height: number): Size {
+  return GRIDS.some(([w]) => width >= w) && GRIDS.some(([, h]) => height >= h)
+    ? { width, height } : fitVlaDisplay(width, height)
+}
+
 export interface MouseState { x: number; y: number; left: boolean; right: boolean }
+
+/**
+ * Test a down before clamping the pointer. A blocked button stays up through
+ * re-entry until the model lets go. An existing drag can still move and lift.
+ */
+export class RoiPressGuard {
+  private blocked = new Set<MouseButton>()
+  suppressed = 0
+
+  filter(mouse: Readonly<MouseState>, left: boolean, right: boolean, inside: boolean) {
+    const allow = (button: MouseButton, pressed: boolean) => {
+      if (!pressed) { this.blocked.delete(button); return false }
+      if (this.blocked.has(button)) return false
+      if (mouse[button] || inside) return true
+      this.blocked.add(button)
+      this.suppressed++
+      return false
+    }
+    return { left: allow('left', left), right: allow('right', right) }
+  }
+}
 
 /**
  * What a VLA pointer model drives: frames out, pointer state in. Coordinates are frame pixels, origin top left.
@@ -216,8 +244,8 @@ export interface VlaSurface {
   windowPoint?(x: number, y: number): Point
   /** A buffered surface can discard a held gesture before any delivery. */
   readonly bufferedMouse?: boolean
-  /** Release live input or discard a buffered gesture without committing it. */
-  cancelMouse?(): Promise<void>
+  /** Release live input or discard a buffered gesture. False means no physical button was lifted. */
+  cancelMouse?(): Promise<boolean | void>
   /**
    * What the surface's most recent input did, on a surface that can tell (a helper window reports the act's effect
    * and whether it took the foreground). A new object for every act, so a reader can tell a new act from an old one.

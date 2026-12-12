@@ -20,8 +20,8 @@
  */
 import { decode, encode } from '@msgpack/msgpack'
 import { ScreenRefusal } from '../types.ts'
-import type { Point, Size } from '../types.ts'
-import { clamp, fitVlaDisplay } from './types.ts'
+import type { Frame, Point, Size } from '../types.ts'
+import { clamp, fitVlaDisplay, roiDisplay, RoiPressGuard } from './types.ts'
 import type { ActEffect, ActResult, BackendHealth, CapabilityBackend, MouseButton, SurfaceTarget, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const VLA_PROTOCOL_VERSION = 106
@@ -441,6 +441,8 @@ class ProgressWindow {
 
 interface PartialDrag {
   partialDelivery: true
+  /** True only when cleanup lifted live input. Discarded buffered presses do not count. */
+  releasedByCleanup?: true
   dragStart: Point
   dragEnd: Point
   displacement: { dx: number; dy: number }
@@ -462,7 +464,19 @@ interface VlaRunView extends VlaSurfaceView {
   jpegSize: Size
   /** Model crop in surface pixels, including any padding beyond the window. */
   capture: VlaRect
+  /** Intersection of the surface and capture, relative to the JPEG's top left. */
+  contentInJpeg: Frame
+  padded: boolean
+  endJpeg: Point
   magnification: number
+}
+
+/** One half-open rectangle for both the press boundary and the receipt. */
+function jpegContent(surface: Size, capture: VlaRect): Frame {
+  const x = clamp(-capture.x, 0, capture.w), y = clamp(-capture.y, 0, capture.h)
+  const width = clamp(surface.width - capture.x, x, capture.w) - x
+  const height = clamp(surface.height - capture.y, y, capture.h) - y
+  return { x, y, width, height }
 }
 
 function runView(surface: VlaSurface, capture: VlaRect): VlaRunView {
@@ -471,10 +485,13 @@ function runView(surface: VlaSurface, capture: VlaRect): VlaRunView {
   const whole = { x: 0, y: 0, ...surfaceSize }
   const view = surface.view ?? { windowFrame: whole, requestedRoi: null, effectiveRoi: whole, fullStreamSize: surfaceSize }
   const longest = (size: Size) => Math.max(size.width, size.height)
-  // Cropping after scaling does not change the pixel density of the captured region.
+  // Use the source stream density. Neither a JPEG crop nor black padding rescales its pixels.
   const magnification = (longest(surfaceSize) / longest(view.effectiveRoi)) / (longest(view.fullStreamSize) / longest(view.windowFrame))
   const jpegSize = { width: capture.w, height: capture.h }
-  return { ...view, surfaceSize, capture, streamSize: jpegSize, jpegSize, magnification }
+  const contentInJpeg = jpegContent(surface, capture)
+  const padded = contentInJpeg.width !== capture.w || contentInJpeg.height !== capture.h
+  const endJpeg = { x: surface.mouse.x - capture.x, y: surface.mouse.y - capture.y }
+  return { ...view, surfaceSize, capture, streamSize: jpegSize, jpegSize, contentInJpeg, padded, endJpeg, magnification }
 }
 
 export interface VlaRunResult extends Partial<PartialDrag> {
@@ -482,7 +499,11 @@ export interface VlaRunResult extends Partial<PartialDrag> {
   telemetry: ReturnType<RunTiming['summary']>
   trace?: FrameTrace[]
   reason?: 'no_progress'
-  /** Final pointer in window points for helper surfaces. end remains in stream pixels. */
+  /** Final pointer relative to the JPEG origin. end remains in surface pixels. */
+  endJpeg: Point
+  /** Count of blocked button downs, once per suppressed gesture per button. */
+  suppressedOutOfRoiPresses?: number
+  /** Final pointer in window points for helper surfaces. */
   endWindow?: Point
   ok: boolean
   instruction: string
@@ -816,14 +837,17 @@ export class VlaBackend implements CapabilityBackend {
       transport.send(encodeVla({ type: 'view', display: rect, wanted: rect }))
       return this.next(transport, this.options.recvTimeoutMs ?? 20_000)
     }
-    let rect = { x: 0, y: 0, w: width, h: height }
+    // Keep the real pixels anchored at (0, 0). WindowStream draws black past
+    // those pixels. An unusual grid may need more room than the known grids.
+    const first = roi ? roiDisplay(width, height) : { width, height }
+    let rect = { x: 0, y: 0, w: first.width, h: first.height }
     let reply = await offer(rect)
-    // Very thin windows can run out of room to expand. Only add a black
-    // margin if the server needs it, before warmup or any pointer input.
     if (roi && reply.type === 'view_refused') {
       const fit = fitVlaDisplay(width, height)
-      if (fit.width > width || fit.height > height) {
-        rect = { x: 0, y: 0, w: fit.width, h: fit.height }
+      const fallback = fit.width !== rect.w || fit.height !== rect.h
+        ? fit : { width: Math.max(width, 1280), height: Math.max(height, 960) }
+      if (fallback.width !== rect.w || fallback.height !== rect.h) {
+        rect = { x: 0, y: 0, w: fallback.width, h: fallback.height }
         reply = await offer(rect)
       }
     }
@@ -852,6 +876,12 @@ export class VlaBackend implements CapabilityBackend {
     const scrollAt = config.play.scroll_threshold || 0.5
     const scrollGain = config.play.scroll_gain || 1
     const deadzone = config.play.cursor_deadzone || 0
+    const guard = surface.view?.requestedRoi ? new RoiPressGuard() : undefined
+    const content = jpegContent(surface, capture)
+    const inside = (u: number, v: number) => {
+      const x = u * capture.w, y = v * capture.h
+      return x >= content.x && x < content.x + content.width && y >= content.y && y < content.y + content.height
+    }
     const player = new VlaStepPlayer(config.image_schedule.request_stride, buttonAt)
     const timing = new RunTiming(options.trace)
     let progress = endRule === 'release' && options.noProgress !== false ? new ProgressWindow(options.noProgress) : undefined
@@ -931,12 +961,19 @@ export class VlaBackend implements CapabilityBackend {
           const ticks = Math.trunc(scrollAcc)
           scrollAcc -= ticks
           if (Math.abs(scroll) > Math.abs(unreportedScroll)) unreportedScroll = scroll
-          const left = row[2] >= buttonAt, right = row[3] >= buttonAt
+          let left = row[2] >= buttonAt, right = row[3] >= buttonAt
           // Release at the last held point, even if the release row wanders.
           const releasing = (surface.mouse.left && !left) || (surface.mouse.right && !right)
           if (!held || !releasing) {
             const dx = held ? row[0] - held[0] : 0, dy = held ? row[1] - held[1] : 0
             if (!held || deadzone === 0 || dx * dx + dy * dy >= deadzone * deadzone) held = [row[0], row[1]]
+          }
+          if (guard) {
+            // Check both the prediction and the deadzone-filtered target. Clamping
+            // first would turn a press on padding into a press on an edge control.
+            const buttons = guard.filter(surface.mouse, left, right, inside(row[0], row[1]) && inside(...held))
+            left = buttons.left
+            right = buttons.right
           }
           // Model fractions -> negotiated capture -> magnified stream. The surface converts
           // stream pixels to window points, exactly once, for both cursor and pointer.
@@ -953,7 +990,7 @@ export class VlaBackend implements CapabilityBackend {
           pointerStepMs = now() - before
           timing.pointer.push(pointerStepMs)
           noteAct()
-          noteDrag(left || right)
+          noteDrag(surface.mouse.left || surface.mouse.right)
           if (endRule === 'release' && released.size) { outcome = `released:${[...released].sort()[0]}`; break }
           if (progress?.stuck(surface.mouse, now(), calls) && !player.awaitingStep) { outcome = 'no_progress'; break }
           if (receiveError || ended() || now() >= stopAt) break
@@ -1004,6 +1041,7 @@ export class VlaBackend implements CapabilityBackend {
       if (ended()) outcome = `status:${status}`
     }
 
+    let releasedByCleanup = false
     try {
       let playError: unknown
       try { await playRows() } catch (error) { playError = error }
@@ -1016,8 +1054,9 @@ export class VlaBackend implements CapabilityBackend {
       // A buffered press is still reversible. Committing it here would create new input on timeout.
       if (surface.mouse.left || surface.mouse.right) {
         try {
-          if (surface.cancelMouse) await surface.cancelMouse()
-          else await surface.applyMouse(surface.mouse.x, surface.mouse.y, false, false, 0)
+          if (surface.cancelMouse) releasedByCleanup = (await surface.cancelMouse()) ?? !surface.bufferedMouse
+          else releasedByCleanup = (await surface.applyMouse(surface.mouse.x, surface.mouse.y, false, false, 0)).size > 0
+          if (partial && releasedByCleanup) partial.releasedByCleanup = true
         } catch (error) {
           // Preserve the original refusal (e.g. takeover) if the release also fails.
           playError ??= new SurfaceFailure(error)
@@ -1035,13 +1074,17 @@ export class VlaBackend implements CapabilityBackend {
     }
     const ok = outcome.startsWith('released') || outcome === 'status:complete'
     const done: ActResult | undefined = act
+    const view = runView(surface, capture)
     return {
-      ok, view: runView(surface, capture), telemetry: timing.summary(frames), ...(timing.trace ? { trace: timing.trace } : {}),
+      ok, view, endJpeg: view.endJpeg,
+      ...(guard?.suppressed ? { suppressedOutOfRoiPresses: guard.suppressed } : {}),
+      ...(releasedByCleanup ? { releasedByCleanup: true } : {}),
+      telemetry: timing.summary(frames), ...(timing.trace ? { trace: timing.trace } : {}),
       ...(outcome === 'no_progress' ? { reason: 'no_progress' as const } : {}),
       ...(!ok && partial ? partial : {}), ...(surface.windowPoint ? { endWindow: point() } : {}),
       instruction, outcome, elapsedMs: Math.round(now() - t0), queuedMs: link.queuedMs, frames, calls,
       ...(calls ? { inferenceMsAvg: Math.round(inferenceMs / calls * 10) / 10 } : {}),
-      end: { x: Math.round(surface.mouse.x * 10) / 10, y: Math.round(surface.mouse.y * 10) / 10 },
+      end: { x: surface.mouse.x, y: surface.mouse.y },
       endpoint: e.url, ...(e.model ? { model: e.model } : {}),
       warmed: link.warmed, ...(link.warmupMs !== undefined ? { warmupMs: link.warmupMs } : {}),
       ...(done?.effect ? { effect: done.effect } : {}),
