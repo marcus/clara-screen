@@ -29,6 +29,7 @@
     "dist/core/src/**/*.d.ts",
     "dist/cli/src/*.js",
     "dist/cli/src/*.d.ts",
+    "skills/clara-screen/SKILL.md",
     "docs/*.md",
     "!docs/oss-readiness.md",
     "SECURITY.md",

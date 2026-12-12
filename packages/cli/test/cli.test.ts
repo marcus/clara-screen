@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -10,11 +10,13 @@ import { createInterface } from 'node:readline'
 import { Readable, Writable } from 'node:stream'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
 import { OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { main, toolCall } from '../src/cli.ts'
+import { installSkill } from '../src/install-skill.ts'
 import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -29,7 +31,7 @@ writeFileSync(SHOT, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
 // Shot ids stay in memory unless a test names a file of its own: nothing here writes to the home folder.
 process.env.CLARA_SCREEN_SHOTS_FILE = 'off'
 // Nothing here may reach a real screen: the helper is off for every process we start.
-const ENV = { ...process.env, CLARA_SCREEN_SOCKET: 'off', CLARA_SCREEN_SHOTS_FILE: 'off', CLARA_SCREEN_POLICY: POLICY, CLARA_SCREEN_VLA_URLS: '', CLARA_SCREEN_CDP_URL: '', CLARA_SCREEN_CALLER: '', CLARA_SCREEN_AUDIT: '' }
+const ENV = { ...process.env, HOME: scratch, CLARA_SCREEN_SOCKET: 'off', CLARA_SCREEN_SHOTS_FILE: 'off', CLARA_SCREEN_POLICY: POLICY, CLARA_SCREEN_VLA_URLS: '', CLARA_SCREEN_CDP_URL: '', CLARA_SCREEN_CALLER: '', CLARA_SCREEN_AUDIT: '' }
 const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
 const OFF = ['--socket', 'off', '--policy', POLICY]
 
@@ -80,7 +82,7 @@ const runtime = async (extra: object = {}) => {
 test('help, version and tools need no helper, and a bad command line exits 2', async () => {
   const help = await run('help')
   assert.equal(help.code, 0)
-  for (const word of ['health', 'policy show|profiles|check', 'windows', 'look', 'ax', 'intent', 'vla-check', '--vla-url']) assert.ok(help.out.includes(word), word)
+  for (const word of ['install-skill', 'health', 'policy show|profiles|check', 'windows', 'look', 'ax', 'intent', 'vla-check', '--vla-url']) assert.ok(help.out.includes(word), word)
   assert.equal((await run('--help')).code, 0)
   assert.match((await run('version')).out, /^\d+\.\d+\.\d+$/)
   const tools = await run('tools', '--compact')
@@ -96,6 +98,94 @@ test('help, version and tools need no helper, and a bad command line exits 2', a
   assert.equal((await run(...OFF, 'look', '--window')).code, 2)
   assert.equal((await run(...OFF, 'look', '--window', 'eleven')).code, 2)
   assert.equal((await run(...OFF, 'call', 'desktop_windows', '--args', '{nope')).code, 2)
+})
+
+const skillPath = (home: string, harness: string) => join(home, '.' + harness, 'skills', 'clara-screen', 'SKILL.md')
+const skillSource = readFileSync(join(here, '../../../skills/clara-screen/SKILL.md'), 'utf8')
+
+test('install-skill lists all paths without writing and detects existing directories or falls back to agents', () => {
+  const home = mkdtempSync(join(scratch, 'skill home '))
+  const names = ['claude', 'codex', 'cursor', 'agents']
+  assert.deepEqual(installSkill({ home, list: true }).results,
+    names.map(harness => ({ harness, path: skillPath(home, harness), status: 'missing' })))
+  assert.deepEqual(installSkill({ home, dryRun: true }).results, [
+    { harness: 'agents', path: skillPath(home, 'agents'), status: 'would-install' },
+  ])
+  assert.deepEqual(readdirSync(home), [])
+  assert.equal(installSkill({ home }).results[0]!.status, 'installed')
+  assert.equal(readFileSync(skillPath(home, 'agents'), 'utf8'), skillSource)
+  mkdirSync(join(home, '.cursor'))
+  writeFileSync(join(home, '.claude'), 'ordinary file')
+  assert.deepEqual(installSkill({ home }).results.map(r => [r.harness, r.status]), [
+    ['cursor', 'installed'], ['agents', 'unchanged'],
+  ])
+  assert.equal(existsSync(join(home, '.codex')), false)
+})
+
+test('install-skill updates a previous managed version and preserves foreign files and links', () => {
+  const home = mkdtempSync(join(scratch, 'skill-'))
+  const old = skillPath(home, 'codex'), local = skillPath(home, 'cursor')
+  mkdirSync(dirname(old), { recursive: true })
+  mkdirSync(dirname(local), { recursive: true })
+  writeFileSync(old, 'older version')
+  writeFileSync(join(dirname(old), '.clara-screen.sha256'), createHash('sha256').update('older version').digest('hex'))
+  writeFileSync(local, 'my own skill')
+  symlinkSync(join(home, '.cursor'), join(home, '.claude'))
+  const link = skillPath(home, 'agents')
+  mkdirSync(dirname(link), { recursive: true })
+  symlinkSync(local, link)
+  assert.deepEqual(installSkill({ home, list: true }).results.map(r => r.status), ['skipped', 'outdated', 'modified', 'skipped'])
+  assert.deepEqual(installSkill({ home, all: true }).results.map(r => r.status), ['skipped', 'updated', 'skipped', 'skipped'])
+  assert.equal(readFileSync(old, 'utf8'), skillSource)
+  assert.equal(readFileSync(local, 'utf8'), 'my own skill')
+  assert.deepEqual(installSkill({ home, harnesses: ['claude', 'agents'], force: true }).results.map(r => r.status), ['skipped', 'skipped'])
+  assert.equal(readFileSync(local, 'utf8'), 'my own skill')
+})
+
+test('install-skill only adopts an identical unmanaged copy on a real install', () => {
+  const home = mkdtempSync(join(scratch, 'skill-'))
+  const path = skillPath(home, 'codex'), receipt = join(dirname(path), '.clara-screen.sha256')
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, skillSource)
+  assert.equal(installSkill({ home, dryRun: true }).results[0]!.status, 'unchanged')
+  assert.equal(existsSync(receipt), false)
+  assert.equal(installSkill({ home }).results[0]!.status, 'unchanged')
+  assert.equal(readFileSync(receipt, 'utf8').trim(), createHash('sha256').update(skillSource).digest('hex'))
+})
+
+test('install-skill rejects invalid requests before creating any directories', async () => {
+  const home = mkdtempSync(join(scratch, 'skill-'))
+  for (const args of [['--harness', 'claude,typo'], ['--harness', ''], ['--all', '--harness', 'agents'],
+    ['--list', '--dry-run'], ['--force=0'], ['--socket', '--dry-run'], ['--harnes', 'cursor'], ['cursor']]) {
+    const result = await run('install-skill', '--home', home, ...args)
+    assert.equal(result.code, 2, args.join(' '))
+  }
+  assert.deepEqual(readdirSync(home), [])
+})
+
+test('install-skill CLI previews, installs selected harnesses or all, and replaces edits only with --force', async () => {
+  const home = mkdtempSync(join(scratch, 'skill home '))
+  const invoke = async (...args: string[]) => {
+    const result = await shell(CLI, ['install-skill', '--home', home, '--compact', ...args])
+    assert.equal(result.code, 0, result.stderr)
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.ok, true)
+    return report.results.map((r: { harness: string; status: string }) => [r.harness, r.status])
+  }
+  const pair = ['--harness', 'claude,codex']
+  assert.deepEqual(await invoke(...pair, '--dry-run'), [['claude', 'would-install'], ['codex', 'would-install']])
+  assert.deepEqual(readdirSync(home), [])
+  assert.deepEqual(await invoke(...pair), [['claude', 'installed'], ['codex', 'installed']])
+  assert.deepEqual(await invoke('--list'), [['claude', 'current'], ['codex', 'current'], ['cursor', 'missing'], ['agents', 'missing']])
+  assert.deepEqual(await invoke('--all'), [['claude', 'unchanged'], ['codex', 'unchanged'], ['cursor', 'installed'], ['agents', 'installed']])
+  for (const name of ['claude', 'codex', 'cursor', 'agents']) assert.equal(readFileSync(skillPath(home, name), 'utf8'), skillSource)
+  const path = skillPath(home, 'claude')
+  writeFileSync(path, skillSource + 'Local edits\n')
+  assert.deepEqual(await invoke(...pair), [['claude', 'skipped'], ['codex', 'unchanged']])
+  assert.deepEqual(await invoke('--harness=claude', '--force', '--dry-run'), [['claude', 'would-update']])
+  assert.equal(readFileSync(path, 'utf8'), skillSource + 'Local edits\n')
+  assert.deepEqual(await invoke('--harness=claude', '--force'), [['claude', 'updated']])
+  assert.equal(readFileSync(path, 'utf8'), skillSource)
 })
 
 test('policy show, profiles and check print the engine\'s answers as JSON', async () => {
@@ -622,6 +712,21 @@ test('vla-check reports an unconfigured, an offline and a live pointer model, an
       assert.deepEqual([health.json.backends.vla.available, health.json.vla.endpoints[0].model], [true, 'Dexter-1-0.8B'])
     } finally { await server.close() }
   } finally { if (saved !== undefined) process.env.CLARA_SCREEN_VLA_URLS = saved }
+})
+
+test('CLI health exits naturally after probing VLA and CDP sockets', async t => {
+  const server = await pointerServer()
+  t.after(() => server.close())
+  // CDP health only needs a WebSocket handshake. Both probes must actually connect.
+  // beforeExit also guards against hiding a leaked handle by calling process.exit().
+  const hook = "process.once('beforeExit', () => process.stderr.write('natural exit'))"
+  const result = await promisify(execFile)(process.execPath, [
+    `--import=data:text/javascript,${encodeURIComponent(hook)}`,
+    CLI, 'health', '--vla-url', server.url, '--cdp-url', server.url,
+  ], { env: ENV, timeout: 1_200 })
+  assert.match(result.stderr, /natural exit/)
+  const { backends } = JSON.parse(result.stdout)
+  assert.deepEqual([backends.vla.available, backends.cdp.available], [true, true])
 })
 
 test('the files run under plain node, as the bin entries do', async () => {
