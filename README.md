@@ -43,7 +43,7 @@ The suite also tests a second display to the left of the main one (negative X), 
 
 ## Install and try it
 
-1. On macOS 14 or later, get the signed and notarized **.dmg** or **.zip** from [GitHub Releases](https://github.com/marcus/clara-screen/releases). Move Clara Screen.app to Applications and open it. If app downloads aren’t available, [build from source](docs/getting-started.md#build-from-source) and use the source CLI.
+1. On Apple silicon with macOS 14 or later, [download the signed and notarized DMG](https://github.com/marcus/clara-screen/releases/latest/download/clara-screen-macos-arm64.dmg). Open it, drag Clara Screen.app to Applications, then open the app. [All releases on GitHub](https://github.com/marcus/clara-screen/releases) · [Build from source](docs/getting-started.md#build-from-source)
 2. In **Settings → Permissions**, choose **Open Settings**. Grant **Accessibility** to read controls and send input, and **Screen & System Audio Recording** for captures. Choose **Relaunch to Apply** if prompted. The app runs in the menu bar.
 3. Open a blank TextEdit document. In Terminal, check the bundled CLI’s effective profile.
 

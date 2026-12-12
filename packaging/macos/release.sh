@@ -60,18 +60,25 @@ esac
 stem="clara-screen-$version-macos-$arch"
 zip="$stem.zip"
 dmg="$stem.dmg"
+stable_dmg="clara-screen-macos-$arch.dmg"
+downloads=("$dmg" "$stable_dmg" "$zip")
 mode=adhoc
-sign=(--force --sign "$identity" --options runtime)
+sign=(--force --sign "$identity")
 if [[ "$identity" != - ]]; then
   [[ "$identity" == "Developer ID Application: "* ]] || fail "use the full Developer ID Application identity"
   [[ -n "${APPLE_NOTARY_PROFILE:-}" ]] || fail "set APPLE_NOTARY_PROFILE to a notarytool keychain profile"
   mode=developer-id
-  sign+=(--timestamp)
-fi
-appcast=${SPARKLE_GENERATE_APPCAST:-}
-extra_artifact=""
-if [[ -n "${SPARKLE_FEED_URL:-}${SPARKLE_PUBLIC_ED_KEY:-}$appcast" ]]; then
-  [[ "$mode" == developer-id ]] || fail "Sparkle feeds require Developer ID signing"
+  # Ad hoc signatures have no team ID for hardened runtime library validation.
+  sign+=(--options runtime --timestamp)
+
+  export SPARKLE_FEED_URL=${SPARKLE_FEED_URL:-https://labs.opentangle.com/clara-screen/appcast.xml}
+  export SPARKLE_PUBLIC_ED_KEY=${SPARKLE_PUBLIC_ED_KEY:-yF99JaPOrvocc1DPXZjF1eAgNrpVSaNYoZYhJ3GVfNI=}
+  sparkle_account=${SPARKLE_KEYCHAIN_ACCOUNT:-com.opentangle.clara-screen}
+  appcast=${SPARKLE_GENERATE_APPCAST:-"$root/native/.build/artifacts/sparkle/Sparkle/bin/generate_appcast"}
+  if [[ -n "${SPARKLE_GENERATE_APPCAST:-}" ]]; then
+    [[ -x "$appcast" && -f "$appcast" ]] || fail "SPARKLE_GENERATE_APPCAST must name the generate_appcast executable"
+  fi
+  downloads+=(appcast.xml)
   node - <<'NODE' || fail "set SPARKLE_FEED_URL to an HTTPS URL and SPARKLE_PUBLIC_ED_KEY to a base64 Ed25519 public key"
 const { SPARKLE_FEED_URL: feed = "", SPARKLE_PUBLIC_ED_KEY: key = "" } = process.env
 const url = URL.parse(feed)
@@ -80,14 +87,14 @@ if (!/^https:\/\/[^/?#]/i.test(feed) || /[\s\\]|%(?![0-9a-f]{2})/i.test(feed) ||
     !url?.hostname || url.username || url.password || url.port === "0" ||
     bytes.length !== 32 || bytes.toString("base64") !== key) process.exit(1)
 NODE
-  if [[ -n "$appcast" ]]; then
-    [[ -x "$appcast" && -f "$appcast" ]] || fail "SPARKLE_GENERATE_APPCAST must name the generate_appcast executable"
-    extra_artifact=',"appcast.xml"'
-  fi
+elif [[ -n "${SPARKLE_FEED_URL:-}${SPARKLE_PUBLIC_ED_KEY:-}${SPARKLE_GENERATE_APPCAST:-}${SPARKLE_KEYCHAIN_ACCOUNT:-}" ]]; then
+  fail "Sparkle feeds require Developer ID signing"
 fi
 if [[ "${1:-}" == --dry-run ]]; then
-  printf '{"version":"%s","build":"%s","arch":"%s","bundleId":"%s","signing":"%s","artifacts":["%s","%s","SHA256SUMS"%s]}\n' \
-    "$version" "$build" "$arch" "$bundle_id" "$mode" "$dmg" "$zip" "$extra_artifact"
+  node - "$version" "$build" "$arch" "$bundle_id" "$mode" "${downloads[@]}" SHA256SUMS <<'NODE'
+const [version, build, arch, bundleId, signing, ...artifacts] = process.argv.slice(2)
+console.log(JSON.stringify({ version, build, arch, bundleId, signing, artifacts }))
+NODE
   exit 0
 fi
 if [[ "${1:-}" == --draft ]]; then
@@ -115,6 +122,18 @@ contents="$app/Contents"
 mkdir -p "$assets" "$contents/MacOS" "$contents/Resources"
 opts=(--package-path native --scratch-path "native/.build/public-$arch" -c release --product clara-screen "${arches[@]}" -Xswiftc -DPUBLIC_RELEASE)
 swift build "${opts[@]}"
+if [[ "$mode" == developer-id ]]; then
+  # On a fresh checkout only the architecture-specific scratch path exists.
+  if [[ -z "${SPARKLE_GENERATE_APPCAST:-}" && ! -x "$appcast" ]]; then
+    appcast="$root/native/.build/public-$arch/artifacts/sparkle/Sparkle/bin/generate_appcast"
+  fi
+  tools=$(dirname "$appcast")
+  for tool in "$appcast" "$tools/generate_keys" "$tools/sign_update"; do
+    [[ -f "$tool" && -x "$tool" ]] || fail "missing Sparkle tool: $tool"
+  done
+  [[ "$("$tools/generate_keys" --account "$sparkle_account" -p)" == "$SPARKLE_PUBLIC_ED_KEY" ]] ||
+    fail "Sparkle Keychain public key does not match SPARKLE_PUBLIC_ED_KEY"
+fi
 bindir=$(swift build "${opts[@]}" --show-bin-path)
 cp "$bindir/clara-screen" "$contents/MacOS/"
 # SwiftPM release binaries retain debug references to the build machine. Strip the staging copy before signing.
@@ -132,9 +151,12 @@ cp "$here/Info.plist" "$info"
 plutil -replace CFBundleIdentifier -string "$bundle_id" "$info"
 plutil -replace CFBundleVersion -string "$build" "$info"
 plutil -replace CFBundleShortVersionString -string "$version" "$info"
-if [[ -n "${SPARKLE_FEED_URL:-}" ]]; then
+if [[ "$mode" == developer-id ]]; then
   plutil -insert SUFeedURL -string "$SPARKLE_FEED_URL" "$info"
   plutil -insert SUPublicEDKey -string "$SPARKLE_PUBLIC_ED_KEY" "$info"
+  plutil -insert SUEnableAutomaticChecks -bool true "$info"
+  plutil -insert SUVerifyUpdateBeforeExtraction -bool true "$info"
+  plutil -insert SURequireSignedFeed -bool true "$info"
 fi
 plutil -lint "$info"
 scripts/package-cli.sh "$contents" "$arch"
@@ -163,18 +185,18 @@ if [[ "$mode" == developer-id ]]; then
 fi
 # Build both artifacts from the same stapled app. Finder never needs to run.
 ditto -c -k --sequesterRsrc --keepParent "$app" "$assets/$zip"
-ln -s /Applications "$stage/Applications"
-if diskutil image create from --help >/dev/null 2>&1; then
-  diskutil image create from --format UDZO --volumeName "Clara Screen" "$stage" "$assets/$dmg"
-else
-  hdiutil create -fs APFS -format UDZO -volname "Clara Screen" -srcfolder "$stage" "$assets/$dmg"
-fi
+tiffutil -cathidpicheck "$here/dmg-background.png" "$here/dmg-background@2x.png" -out "$work/installer.tiff"
+uv run --quiet --with dmgbuild==1.6.7 dmgbuild -s packaging/macos/dmg-layout.py \
+  -D app="$app" -D art="$work/installer.tiff" -D icon="$contents/Resources/AppIcon.icns" \
+  "Clara Screen" "$assets/$dmg"
 if [[ "$mode" == developer-id ]]; then
   codesign --force --timestamp --sign "$identity" "$assets/$dmg"
   notarize "$assets/$dmg" "$assets/$dmg"
   spctl --assess --type open --context context:primary-signature "$assets/$dmg"
+  codesign --verify --strict "$assets/$dmg"
 fi
 hdiutil verify "$assets/$dmg"
+cp "$assets/$dmg" "$assets/$stable_dmg"
 ditto -x -k "$assets/$zip" "$work/check"
 restored="$work/check/Clara Screen.app"
 codesign --verify --deep --strict "$restored"
@@ -186,14 +208,20 @@ cli="$restored/Contents/Resources/bin/clara-screen"
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release","version":"1"}}}' |
   "$cli" --socket off --shots-file off mcp |
   node -e 'if (JSON.parse(require("fs").readFileSync(0, "utf8")).result.serverInfo.name !== "clara-screen") process.exit(1)'
-downloads=("$dmg" "$zip")
-if [[ -n "$appcast" ]]; then
+if [[ "$mode" == developer-id ]]; then
   # Give generate_appcast only the final ZIP. It reads the private key from Keychain.
   mkdir "$work/feed"
   cp "$assets/$zip" "$work/feed/"
-  "$appcast" -o "$assets/appcast.xml" "$work/feed"
-  grep -q 'sparkle:edSignature=' "$assets/appcast.xml" || fail "missing Sparkle update signature"
-  downloads+=(appcast.xml)
+  prefix="https://github.com/marcus/clara-screen/releases/download/v$version/"
+  feed="$assets/appcast.xml"
+  "$appcast" --account "$sparkle_account" --download-url-prefix "$prefix" --maximum-deltas 0 \
+    -o "$feed" "$work/feed"
+  "$tools/sign_update" --account "$sparkle_account" --verify "$feed"
+  url=$(xmllint --xpath 'string(/rss/channel/item/enclosure/@url)' "$feed")
+  [[ "$url" == "$prefix$zip" ]] || fail "unexpected Sparkle update URL"
+  signature=$(xmllint --xpath 'string(/rss/channel/item/enclosure/@*[local-name()="edSignature"])' "$feed")
+  [[ -n "$signature" ]] || fail "missing Sparkle update signature"
+  "$tools/sign_update" --account "$sparkle_account" --verify "$assets/$zip" "$signature"
 fi
 (cd "$assets" && shasum -a 256 "${downloads[@]}" >SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 mv "$assets" "$out"
