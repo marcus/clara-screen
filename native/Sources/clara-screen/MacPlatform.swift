@@ -324,6 +324,17 @@ final class MacPlatform: Platform {
 
   // MARK: focus and pointer
 
+  func elementPid(_ e: El) -> Int32? {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(e.e, &pid) == .success, pid > 0, pid != selfPid,
+          !StatusItems.systemHosts.contains(Windows.bundle(pid)) else { return nil }
+    return pid
+  }
+  func isMenuBar(_ w: WindowInfo) -> Bool { StatusBar.isMenuBar(w, displays: Windows.displayFrames()) }
+  func appIdentity(pid: Int32) -> (app: String, bundle: String)? {
+    guard let app = NSRunningApplication(processIdentifier: pid), !hiddenApps.contains(app.bundleIdentifier ?? "") else { return nil }
+    return (app.localizedName ?? "", app.bundleIdentifier ?? "")
+  }
   func focusedPid() -> Int32? { Focus.focusedPid() }
   func frontmostWindow(pid: Int32) -> UInt32? { Windows.frontmostWindow(pid: pid) }
   func focusedWindow(pid: Int32) -> UInt32? {

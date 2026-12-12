@@ -272,6 +272,7 @@ export class IntentRouter {
       methodUsed: result.methodUsed,
       ...(result.acted ? { acted: result.acted } : {}),
       ...(result.tookFocus !== undefined ? { tookFocus: result.tookFocus } : {}),
+      ...(result.targetAlreadyFront ? { targetAlreadyFront: true } : {}),
       ...(result.tookFocus && result.methodUsed !== 'foreground' && result.focusRestored !== undefined ? { focusRestored: result.focusRestored } : {}),
       ...(result.effect ? { effect: result.effect } : {}),
       ...(result.chromeOpened ? { chromeOpened: result.chromeOpened } : {}),

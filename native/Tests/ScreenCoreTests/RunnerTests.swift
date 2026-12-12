@@ -112,6 +112,10 @@ final class FakeMac: Platform {
     posted.append(e); log.append(foreground ? "fg-event" : "event"); onPost?(e)
     if raiseOnPost { behindIt.formUnion(inFront); inFront = [] }
   }
+  var owners: [String: Int32] = [:]
+  func elementPid(_ e: String) -> Int32? { owners[e] }
+  var apps: [Int32: (app: String, bundle: String)] = [:]
+  func appIdentity(pid: Int32) -> (app: String, bundle: String)? { apps[pid] }
   func focusedPid() -> Int32? { front }
   var frontToBack: [UInt32] = []
   func frontmostWindow(pid: Int32) -> UInt32? {

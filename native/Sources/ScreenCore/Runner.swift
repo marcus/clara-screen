@@ -135,6 +135,10 @@ public protocol Platform: AnyObject {
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: Element, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)]
 
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool)
+  /// Status items and their menus can belong to a different process from the strip.
+  func elementPid(_ e: Element) -> Int32?
+  func isMenuBar(_ w: WindowInfo) -> Bool
+  func appIdentity(pid: Int32) -> (app: String, bundle: String)?
   func focusedPid() -> Int32?
   /// The app's own focused (key) window, which receives key events posted to the process; nil if unknown.
   func focusedWindow(pid: Int32) -> UInt32?
@@ -253,6 +257,9 @@ public extension Platform {
 
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>? { nil }
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
+  func elementPid(_ e: Element) -> Int32? { nil }
+  func isMenuBar(_ w: WindowInfo) -> Bool { StatusBar.isMenuBar(w, displays: []) }
+  func appIdentity(pid: Int32) -> (app: String, bundle: String)? { nil }
   func frontmostWindow(pid: Int32) -> UInt32? { nil }
   func finishCursor(agent: Agent, interrupted: Bool) {}
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
@@ -297,7 +304,17 @@ public final class Runner<P: Platform> {
   /// A line for the helper's log when a watch sees another app come forward.
   public var trace: (String) -> Void = { _ in }
   /// `front` is the app in front other than the watched one, the user's to begin with.
-  private struct FocusWatch { let id: Int; let window: WindowInfo; var front: Int32; let start: Date; let lease: Lease }
+  private struct FocusWatch {
+    let id: Int
+    let window: WindowInfo
+    /// Nil only for a Menubar action with no identifiable owner.
+    let watchPid: Int32?
+    var front: Int32
+    let start: Date
+    let lease: Lease
+
+    func matches(_ pid: Int32) -> Bool { watchPid.map { $0 == pid } ?? (pid != front) }
+  }
   private let watchLock = NSLock()
   private var watches: [Int: FocusWatch] = [:]   // one per recent action; actions on other windows run concurrently
   private var watchSeq = 0
@@ -472,11 +489,21 @@ public final class Runner<P: Platform> {
     }
     defer { if foreground { watchLock.withLock { foregroundActs -= 1 } } }
     let focusBefore = foreground ? nil : platform.focusedPid()
+    // Resolve before pressing. A menu item may disappear during AXPress.
+    let menuBar = w.systemChrome && platform.isMenuBar(w)
+    func owner(_ e: P.Element?) -> Int32? {
+      guard w.systemChrome else { return w.pid }
+      if let e, let pid = platform.elementPid(e), pid > 0, pid != w.pid { return pid }
+      return menuBar ? nil : w.pid
+    }
+    var watchPid = owner(element)
     // Whatever happens next, put the user's front app back if the action took it (Safari came forward on an AX focus).
     var focusReport: (took: Bool, restored: Bool) = (false, false)
     func restoreFocus() {
-      guard let focusBefore, let after = platform.focusedPid(), after != focusBefore, after == w.pid,
-            !leases.userClickedSince(start, window: a.window) else { return }
+      guard let focusBefore, let after = platform.focusedPid(), after != focusBefore,
+            watchPid == nil || after == watchPid,
+            !leases.userClickedSince(start, window: a.window),
+            leases.switchInput(since: start, front: focusBefore, target: after) == .none else { return }
       _ = platform.activate(pid: focusBefore)
       platform.pause(0.15)
       focusReport = (true, platform.focusedPid() == focusBefore)
@@ -484,8 +511,9 @@ public final class Runner<P: Platform> {
     var restored = false
     var sent = false   // input may have reached the app, so it may come forward later
     defer {
-      if !restored { restoreFocus() }
-      if sent, let focusBefore, !(focusReport.took && !focusReport.restored) { watchFocus(w, before: focusBefore, start: start, lease: lease) }
+      if menuBar && !d.left { sent = false }
+      if sent && !restored { restoreFocus() }
+      if sent, let focusBefore, !(focusReport.took && !focusReport.restored) { watchFocus(w, watchPid: watchPid, before: focusBefore, start: start, lease: lease) }
     }
     // A drag by point is judged too: a canvas that took the drag changes some pixels of the window.
     let probePoint = (a.op == .click || a.op == .press || a.op == .drag) ? globalPoint.map { WindowSpace.toLocal($0, frame: w.frame) } : nil
@@ -655,6 +683,7 @@ public final class Runner<P: Platform> {
       guard platform.setFocused(element!) else { throw ScreenError(.failed, "the element refused focus") }
       targeted = true
     case .axCancelMenu:
+      watchPid = owner(openMenu)
       d.left = true
       let r = platform.perform(openMenu!, action: "AXCancel", timeout: 2)
       if case .unsupported = r {
@@ -686,6 +715,7 @@ public final class Runner<P: Platform> {
       var webMenu = false
       if let (i, how) = AXTree.pick(cands.map { ($0.info, $0.selectable, $0.focusable) }, right: a.button == .right, showMenu: a.method == .ax) {
         let e = cands[i].element
+        watchPid = owner(e)
         handled = true
         switch how {
         case .press:
@@ -757,6 +787,8 @@ public final class Runner<P: Platform> {
       try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: true, d)
     }
 
+    // A Settings window can accept the user's typing even during the settle delay.
+    if w.systemChrome { restoreFocus() }
     platform.pause(a.settle)
 
     // Typing by events into a ref: if its value did not change, try AXSelectedText, then clipboard-preserving Edit > Paste
@@ -822,8 +854,12 @@ public final class Runner<P: Platform> {
       if menuItems.count > 1 { extra["menu_items"] = menuItems.map { $0 ?? NSNull() as Any } }
     }
     var reply: JSON = ["method_used": methodUsed, "generation": refs.generation(a.window)]
-    restoreFocus(); restored = true
+    if !focusReport.took || focusReport.restored { restoreFocus() }
+    restored = true
     reply["took_focus"] = focusReport.took
+    if let focusBefore, focusBefore == watchPid, leases.userRecentlyActive(now: now()) {
+      reply["target_already_front"] = true
+    }
     // Raised: a window that was in front of the target and still overlaps it is now behind it. Any background method
     // counts (an AX focus can order a window front too). The user's own input in the window explains a change itself.
     if !coveredBefore.isEmpty, !leases.userInputSince(start, window: a.window, foreground: false),
@@ -1216,10 +1252,10 @@ public final class Runner<P: Platform> {
 
   // MARK: late focus
 
-  private func watchFocus(_ w: WindowInfo, before: Int32, start: Date, lease: Lease) {
+  private func watchFocus(_ w: WindowInfo, watchPid: Int32?, before: Int32, start: Date, lease: Lease) {
     let watch: FocusWatch = watchLock.withLock {
       watchSeq += 1
-      let fw = FocusWatch(id: watchSeq, window: w, front: before, start: start, lease: lease)
+      let fw = FocusWatch(id: watchSeq, window: w, watchPid: watchPid, front: before, start: start, lease: lease)
       watches[fw.id] = fw
       return fw
     }
@@ -1243,24 +1279,26 @@ public final class Runner<P: Platform> {
       guard let f = platform.focusedPid() else { return false }
       // Another app in front (the user switching, or another watched action's app) is followed, not a reason to stop:
       // if this action's app comes forward later, focus goes back to whichever app was in front just before.
-      guard f == fw.window.pid else {
+      guard fw.matches(f) else {
         // Only after user input: an app that comes forward on its own (loginwindow, a helper process) is not
         // where the user was working.
-        if f != fw.front, !watches.values.contains(where: { $0.window.pid == f }),
-           leases.switchInput(since: fw.start, front: fw.front, target: fw.window.pid) != .none {
+        if f != fw.front, !watches.values.contains(where: { $0.watchPid == f }),
+           leases.switchInput(since: fw.start, front: fw.front, target: fw.watchPid ?? f) != .none {
           watches[id]?.front = f
           trace("focus watch \(id): pid \(f) is in front now, not \(fw.front)")
         }
         return false
       }
-      let same = watches.values.filter { $0.window.pid == f }
+      // A known owner takes precedence over a concurrent point click of unknown ownership.
+      let same = watches.values.filter { $0.matches(f) }
+      if fw.watchPid == nil, same.contains(where: { $0.watchPid == f }) { return false }
       let back = fw.front
       var userInput = leases.switchInput(since: same.map(\.start).min() ?? fw.start, front: back, target: f)
       if userInput == .pending { if !last { return false }; userInput = .could }
       // Watches for the same app end together; the latest action is named, since nothing tells them apart.
-      let named = same.max { $0.id < $1.id } ?? fw
+      let named = same.filter { $0.watchPid == fw.watchPid }.max { $0.id < $1.id } ?? fw
       for w in same { watches[w.id] = nil }
-      if back == f || userInput == .intoTarget { return true }
+      if back == f || userInput == .intoTarget || leases.userClickedSince(named.start, window: named.window.id) { return true }
       let possibleUserSwitch = userInput == .could
       var restored = false
       if !possibleUserSwitch {
@@ -1268,8 +1306,9 @@ public final class Runner<P: Platform> {
         platform.pause(0.15)
         restored = platform.focusedPid() == back
       }
-      var e: JSON = ["event": "took_focus", "late": true, "window": Int(named.window.id), "pid": Int(named.window.pid),
-                     "app": named.window.app, "bundle": named.window.bundle, "lease": named.lease.id, "agent": named.lease.agent.id,
+      let identity = f == named.window.pid ? (app: named.window.app, bundle: named.window.bundle) : platform.appIdentity(pid: f)
+      var e: JSON = ["event": "took_focus", "late": true, "window": Int(named.window.id), "pid": Int(f),
+                     "app": identity?.app ?? "", "bundle": identity?.bundle ?? "", "lease": named.lease.id, "agent": named.lease.agent.id,
                      "name": named.lease.agent.name, "restored": restored, "after_ms": Int(now().timeIntervalSince(named.start) * 1000)]
       if possibleUserSwitch { e["user_input"] = true }
       onLateFocus(e)

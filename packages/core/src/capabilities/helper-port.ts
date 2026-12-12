@@ -414,6 +414,7 @@ export class HelperClient {
       methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
+      ...(reply.target_already_front === true ? { targetAlreadyFront: true } : {}),
       ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),
       ...(typeof reply.focus_restored === 'boolean' ? { focusRestored: reply.focus_restored } : {}),
       ...(chromeOpened ? { chromeOpened } : {}),

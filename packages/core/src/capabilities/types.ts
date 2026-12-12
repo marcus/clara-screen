@@ -154,6 +154,8 @@ export interface ActResult {
   methodUsed: string
   generation?: number
   tookFocus?: boolean
+  /** A background action found the target already in front while the user was active. */
+  targetAlreadyFront?: boolean
   /**
    * What the act did, as far as the backend could tell: `changed`, `no_effect` (delivered, and nothing it watches
    * moved), or `unknown` (nothing to watch, as on a custom canvas). Delivery is `methodUsed`; this is the verdict.
