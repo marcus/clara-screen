@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, hash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { inflateSync } from 'node:zlib';
 
@@ -63,11 +63,41 @@ for (const flags of [[], ['-S']]) {
   });
 }
 
-test('Suite 2 public files exclude private identifiers and em dashes', () => {
+test('Suite 2 public files and baseline results exclude private identifiers and em dashes', () => {
+  // Keep private names out of the test itself. Match lowercase substrings, including names
+  // embedded in longer hostnames or bundle IDs. Each fingerprint is SHA-256 of a 5 to 9 byte name.
+  const privateNames = new Set([
+    '917c0a7b054bbbd3ef11f84df9f0ac6f0400e67debd5da7bbd5e59713abe02ab',
+    'e73b48f750be953532c1d1757b5ba081e8a6b0408ea8b4e65ef1e65631a7da06',
+    'd7ae9de750a5640adf6e724d72643767faa73bca2941781dae9d276ff2d4b4ca',
+    '27657b53aaca96d2def431c1d5111628cd2e198cbfc5c28cdbeaad41401b8671',
+    '5ead9efc8110599a4720ddebe98f01922cf706fa6d4bbe8d5e2c228b4a9ca166',
+    '467f6325e44a77a08a6b1e04ef73198d45613d3e4f1c8c035c22a4e992eba38e',
+    '4bff358ac1b68f22388784425d4ce100371675c13109da88472872d03f69094b',
+  ]);
+  const files = new Set<string>();
   for (const entry of readdirSync(suite, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
     const path = join(entry.parentPath, entry.name);
-    if (entry.isFile()) assert.doesNotMatch(entry.name + '\n' + readFileSync(path, 'utf8'),
-      /aerie|eagle|marcus|vorwaller|clara-ui|sleeper|bambu|\/Users\/|\u2014/i, entry.name);
+    const name = relative(suite, path);
+    files.add(name);
+    const raw = readFileSync(path, 'utf8');
+    const decoded = name.endsWith('.json') ? JSON.stringify(JSON.parse(raw)) : '';
+    const text = [name, raw, decoded].join('\n');
+    assert.doesNotMatch(text, /\/Users\/|\/private\/|wss?:\/\/|\u2014/i, name);
+    if (name.startsWith('results/')) {
+      assert.doesNotMatch(decoded, /"(host|endpoint|pid|window|title|token|proofs?|log|receipt)":/i, name);
+    }
+    for (const word of new Set(text.toLowerCase().match(/[a-z-]{5,}/g))) {
+      for (let start = 0; start <= word.length - 5; start++) {
+        for (let size = 5; size <= 9 && start + size <= word.length; size++) {
+          assert.ok(!privateNames.has(hash('sha256', word.slice(start, start + size))), name);
+        }
+      }
+    }
+  }
+  for (const file of ['README.md', 'baseline-arm-a.json', 'baseline-arm-b.json', 'baseline-suite1-comparison.json']) {
+    assert.ok(files.has(join('results', file)), `missing baseline file ${file}`);
   }
 });
 

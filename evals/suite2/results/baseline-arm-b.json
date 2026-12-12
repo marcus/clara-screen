@@ -1,0 +1,522 @@
+{
+  "suite": 2,
+  "arm": "B",
+  "run": 3,
+  "build": "930a54b",
+  "model": "dexter-1-0.8b",
+  "startUtc": "2026-12-12T05:32:05.711Z",
+  "lastRecordUtc": "2026-12-12T05:36:31.614Z",
+  "scores": {
+    "renderedHit": {
+      "first": {
+        "hits": 3,
+        "total": 4,
+        "rate": 0.75
+      },
+      "eventual": {
+        "hits": 3,
+        "total": 4,
+        "rate": 0.75
+      }
+    },
+    "roiQualifiedHit": {
+      "first": {
+        "hits": 3,
+        "total": 4,
+        "rate": 0.75
+      },
+      "eventual": {
+        "hits": 3,
+        "total": 4,
+        "rate": 0.75
+      }
+    },
+    "contentOnlyQualifiedHit": {
+      "first": {
+        "hits": 1,
+        "total": 4,
+        "rate": 0.25
+      },
+      "eventual": {
+        "hits": 1,
+        "total": 4,
+        "rate": 0.25
+      }
+    }
+  },
+  "gated": 0,
+  "coverage": {
+    "attempts": 5,
+    "verifiedRoi": 5,
+    "directJpeg": 5,
+    "contentOnly": 1,
+    "maxDirectErrorPt": 0,
+    "padded": 2,
+    "completeTraces": 5,
+    "reportedSuppressions": 0,
+    "cleanupReleases": 0,
+    "partialDeliveries": 0,
+    "tookFocus": 0
+  },
+  "performance": {
+    "elapsedMs": 4709,
+    "frames": 140,
+    "distinct": 134,
+    "reused": 6,
+    "deadlineMisses": 0,
+    "inferences": 36,
+    "fps": 29.730303673816096,
+    "distinctFps": 28.456147802081123,
+    "averageInferenceMs": 35.97777777777779,
+    "rangeFps": [
+      26.08695652173913,
+      29.909484454939
+    ],
+    "rangeDistinctFps": [
+      26.08695652173913,
+      28.846153846153847
+    ]
+  },
+  "firstAttemptPerformance": {
+    "elapsedMs": 2168,
+    "frames": 64,
+    "distinct": 61,
+    "reused": 3,
+    "deadlineMisses": 0,
+    "inferences": 17,
+    "fps": 29.52029520295203,
+    "distinctFps": 28.136531365313655,
+    "averageInferenceMs": 35.72941176470588,
+    "rangeFps": [
+      26.08695652173913,
+      29.807692307692307
+    ],
+    "rangeDistinctFps": [
+      26.08695652173913,
+      28.846153846153847
+    ]
+  },
+  "transport": {
+    "records": 102,
+    "list": 1,
+    "calls": 101,
+    "receipts": 102,
+    "noReply": 0,
+    "nonzeroExit": 0,
+    "errors": [
+      "S01-12",
+      "S01-18"
+    ],
+    "textBytes": 215498,
+    "wallMs": 53613,
+    "byCard": {
+      "preflight": {
+        "records": 4,
+        "wallMs": 507,
+        "textBytes": 28984,
+        "errors": []
+      },
+      "S01": {
+        "records": 21,
+        "wallMs": 9256,
+        "textBytes": 51459,
+        "errors": [
+          "S01-12",
+          "S01-18"
+        ]
+      },
+      "S07": {
+        "records": 19,
+        "wallMs": 9632,
+        "textBytes": 18920,
+        "errors": []
+      },
+      "S09": {
+        "records": 20,
+        "wallMs": 9011,
+        "textBytes": 64976,
+        "errors": []
+      },
+      "S10": {
+        "records": 38,
+        "wallMs": 25207,
+        "textBytes": 51159,
+        "errors": []
+      }
+    }
+  },
+  "cards": [
+    {
+      "cardId": "S01",
+      "app": "Preview",
+      "attempts": [
+        "S01-08",
+        "S01-12"
+      ],
+      "gated": false,
+      "firstRenderedHit": false,
+      "eventualRenderedHit": false,
+      "firstRoiQualifiedHit": false,
+      "eventualRoiQualifiedHit": false
+    },
+    {
+      "cardId": "S07",
+      "app": "Chrome",
+      "attempts": [
+        "S07-16"
+      ],
+      "gated": false,
+      "firstRenderedHit": true,
+      "eventualRenderedHit": true,
+      "firstRoiQualifiedHit": true,
+      "eventualRoiQualifiedHit": true
+    },
+    {
+      "cardId": "S09",
+      "app": "Font Book",
+      "attempts": [
+        "S09-09"
+      ],
+      "gated": false,
+      "firstRenderedHit": true,
+      "eventualRenderedHit": true,
+      "firstRoiQualifiedHit": true,
+      "eventualRoiQualifiedHit": true
+    },
+    {
+      "cardId": "S10",
+      "app": "Keynote",
+      "attempts": [
+        "S10-25"
+      ],
+      "gated": false,
+      "firstRenderedHit": true,
+      "eventualRenderedHit": true,
+      "firstRoiQualifiedHit": true,
+      "eventualRoiQualifiedHit": true
+    }
+  ],
+  "attempts": [
+    {
+      "cardId": "S01",
+      "callId": "S01-08",
+      "attempt": 1,
+      "outcome": "released:left",
+      "wallMs": 1595,
+      "textBytes": 10791,
+      "elapsedMs": 1040,
+      "queuedMs": 1,
+      "warmupMs": 69,
+      "frames": 31,
+      "calls": 8,
+      "inferenceMsAvg": 36,
+      "fps": 29.807692307692307,
+      "distinctFps": 28.846153846153847,
+      "telemetry": {
+        "observationsSent": 31,
+        "distinctSourceFrames": 30,
+        "reusedFrames": 1,
+        "untrackedFrames": 0,
+        "deadlineMisses": 0,
+        "pointerStepMs": {
+          "p50": 1.202,
+          "p95": 5.762
+        },
+        "streamFrameMs": {
+          "p50": 9.13,
+          "p95": 14.098
+        },
+        "ackRttMs": {
+          "p50": 8.108,
+          "p95": 11.814
+        },
+        "actionRttMs": {
+          "p50": 44.185,
+          "p95": 47.34
+        }
+      },
+      "tookFocus": false,
+      "focusRestored": null,
+      "roiVerified": true,
+      "renderedHit": false,
+      "roiQualifiedHit": false,
+      "contentOnlyQualifiedHit": false,
+      "directJpegErrorPt": 0,
+      "contentOnlyErrorPt": 1.5652265291661251,
+      "pressedFrames": 29,
+      "view": {
+        "requestedRoi": {
+          "x": 16,
+          "y": 337,
+          "width": 364,
+          "height": 270
+        },
+        "effectiveRoi": {
+          "x": 16,
+          "y": 337,
+          "width": 364,
+          "height": 270
+        },
+        "magnification": 3.159340659340659,
+        "padded": false
+      }
+    },
+    {
+      "cardId": "S01",
+      "callId": "S01-12",
+      "attempt": 2,
+      "outcome": "no_progress",
+      "reason": "no_progress",
+      "wallMs": 3049,
+      "textBytes": 24408,
+      "elapsedMs": 2541,
+      "queuedMs": 0,
+      "warmupMs": 52,
+      "frames": 76,
+      "calls": 19,
+      "inferenceMsAvg": 36.2,
+      "fps": 29.909484454939,
+      "distinctFps": 28.72884691066509,
+      "telemetry": {
+        "observationsSent": 76,
+        "distinctSourceFrames": 73,
+        "reusedFrames": 3,
+        "untrackedFrames": 0,
+        "deadlineMisses": 0,
+        "pointerStepMs": {
+          "p50": 2.368,
+          "p95": 7.063
+        },
+        "streamFrameMs": {
+          "p50": 10.718,
+          "p95": 14.095
+        },
+        "ackRttMs": {
+          "p50": 7.671,
+          "p95": 11.31
+        },
+        "actionRttMs": {
+          "p50": 43.295,
+          "p95": 54.841
+        }
+      },
+      "tookFocus": false,
+      "focusRestored": null,
+      "roiVerified": true,
+      "renderedHit": false,
+      "roiQualifiedHit": false,
+      "contentOnlyQualifiedHit": false,
+      "directJpegErrorPt": 0,
+      "contentOnlyErrorPt": 0.11954405605791862,
+      "pressedFrames": 0,
+      "view": {
+        "requestedRoi": {
+          "x": 92,
+          "y": 310,
+          "width": 296,
+          "height": 220
+        },
+        "effectiveRoi": {
+          "x": 92,
+          "y": 310,
+          "width": 296,
+          "height": 220
+        },
+        "magnification": 3.885135135135135,
+        "padded": false
+      }
+    },
+    {
+      "cardId": "S07",
+      "callId": "S07-16",
+      "attempt": 1,
+      "outcome": "released:left",
+      "wallMs": 1370,
+      "textBytes": 9489,
+      "elapsedMs": 906,
+      "queuedMs": 0,
+      "warmupMs": 59,
+      "frames": 27,
+      "calls": 7,
+      "inferenceMsAvg": 32,
+      "fps": 29.801324503311257,
+      "distinctFps": 27.59381898454746,
+      "telemetry": {
+        "observationsSent": 27,
+        "distinctSourceFrames": 25,
+        "reusedFrames": 2,
+        "untrackedFrames": 0,
+        "deadlineMisses": 0,
+        "pointerStepMs": {
+          "p50": 0.98,
+          "p95": 3.983
+        },
+        "streamFrameMs": {
+          "p50": 2.446,
+          "p95": 7.738
+        },
+        "ackRttMs": {
+          "p50": 6.173,
+          "p95": 7.962
+        },
+        "actionRttMs": {
+          "p50": 37.128,
+          "p95": 39.021
+        }
+      },
+      "tookFocus": false,
+      "focusRestored": null,
+      "roiVerified": true,
+      "renderedHit": true,
+      "roiQualifiedHit": true,
+      "contentOnlyQualifiedHit": false,
+      "directJpegErrorPt": 0,
+      "contentOnlyErrorPt": 35.68110437393187,
+      "pressedFrames": 21,
+      "view": {
+        "requestedRoi": {
+          "x": 40,
+          "y": 487,
+          "width": 544,
+          "height": 136
+        },
+        "effectiveRoi": {
+          "x": 40,
+          "y": 487,
+          "width": 544,
+          "height": 136
+        },
+        "magnification": 2.022058823529412,
+        "padded": true
+      }
+    },
+    {
+      "cardId": "S09",
+      "callId": "S09-09",
+      "attempt": 1,
+      "outcome": "released:left",
+      "wallMs": 578,
+      "textBytes": 2255,
+      "elapsedMs": 107,
+      "queuedMs": 1,
+      "warmupMs": 12,
+      "frames": 3,
+      "calls": 1,
+      "inferenceMsAvg": 42.5,
+      "fps": 28.037383177570092,
+      "distinctFps": 28.037383177570092,
+      "telemetry": {
+        "observationsSent": 3,
+        "distinctSourceFrames": 3,
+        "reusedFrames": 0,
+        "untrackedFrames": 0,
+        "deadlineMisses": 0,
+        "pointerStepMs": {
+          "p50": 0.809,
+          "p95": 10.06
+        },
+        "streamFrameMs": {
+          "p50": 1.934,
+          "p95": 2.219
+        },
+        "ackRttMs": {
+          "p50": 5.668,
+          "p95": 6.646
+        },
+        "actionRttMs": {
+          "p50": 48.187,
+          "p95": 48.187
+        }
+      },
+      "tookFocus": false,
+      "focusRestored": null,
+      "roiVerified": true,
+      "renderedHit": true,
+      "roiQualifiedHit": true,
+      "contentOnlyQualifiedHit": false,
+      "directJpegErrorPt": 0,
+      "contentOnlyErrorPt": 10.63608384430404,
+      "pressedFrames": 1,
+      "view": {
+        "requestedRoi": {
+          "x": 652,
+          "y": 0,
+          "width": 404,
+          "height": 52
+        },
+        "effectiveRoi": {
+          "x": 652,
+          "y": 0,
+          "width": 404,
+          "height": 52
+        },
+        "magnification": 3.094059405940594,
+        "padded": true
+      }
+    },
+    {
+      "cardId": "S10",
+      "callId": "S10-25",
+      "attempt": 1,
+      "outcome": "released:left",
+      "wallMs": 568,
+      "textBytes": 2332,
+      "elapsedMs": 115,
+      "queuedMs": 0,
+      "warmupMs": 23,
+      "frames": 3,
+      "calls": 1,
+      "inferenceMsAvg": 52.9,
+      "fps": 26.08695652173913,
+      "distinctFps": 26.08695652173913,
+      "telemetry": {
+        "observationsSent": 3,
+        "distinctSourceFrames": 3,
+        "reusedFrames": 0,
+        "untrackedFrames": 0,
+        "deadlineMisses": 0,
+        "pointerStepMs": {
+          "p50": 9.337,
+          "p95": 17.18
+        },
+        "streamFrameMs": {
+          "p50": 4.546,
+          "p95": 5.257
+        },
+        "ackRttMs": {
+          "p50": 7.151,
+          "p95": 7.645
+        },
+        "actionRttMs": {
+          "p50": 59.984,
+          "p95": 59.984
+        }
+      },
+      "tookFocus": false,
+      "focusRestored": null,
+      "roiVerified": true,
+      "renderedHit": true,
+      "roiQualifiedHit": true,
+      "contentOnlyQualifiedHit": true,
+      "directJpegErrorPt": 0,
+      "contentOnlyErrorPt": 0,
+      "pressedFrames": 1,
+      "view": {
+        "requestedRoi": {
+          "x": 1652,
+          "y": 382,
+          "width": 264,
+          "height": 198
+        },
+        "effectiveRoi": {
+          "x": 1652,
+          "y": 382,
+          "width": 264,
+          "height": 198
+        },
+        "magnification": 7.272727272727273,
+        "padded": false
+      }
+    }
+  ]
+}

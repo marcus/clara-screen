@@ -1,0 +1,405 @@
+{
+  "suite": 1,
+  "taskNames": {
+    "T1": "System Settings appearance",
+    "T2": "Dock, menu bar and Control Center",
+    "T3": "Numbers",
+    "T4": "Blender",
+    "T5": "Audacity",
+    "T6": "Amazon search",
+    "T6b": "GitHub search",
+    "T7": "NASA on Instagram or YouTube",
+    "T7b": "NASA on YouTube",
+    "T8": "Excalidraw",
+    "T9": "Freeform",
+    "T10": "TextEdit"
+  },
+  "runs": [
+    {
+      "tool": "clara-screen",
+      "round": 5,
+      "agentModel": "claude-sonnet-5-5",
+      "build": "170f84a",
+      "focus": {
+        "foregroundRequests": 18,
+        "actualTookFocusTrue": 9,
+        "unexpectedActivations": 2,
+        "focusRestoredCount": 9
+      },
+      "note": "During T6b cleanup the agent closed a browser window by mistake and reopened it.",
+      "counts": {
+        "pass": 10,
+        "fail": 0,
+        "gated": 0
+      },
+      "totals": {
+        "calls": 243,
+        "imagesViewed": 38,
+        "stdoutBytes": 116405,
+        "legacyFocusSteals": 20,
+        "summedTaskWallMs": 544974
+      },
+      "tasks": {
+        "T1": {
+          "verdict": "pass",
+          "wallMs": 24629,
+          "calls": 22,
+          "imagesViewed": 1,
+          "stdoutBytes": 8823,
+          "legacyFocusSteals": 0
+        },
+        "T2": {
+          "verdict": "pass",
+          "wallMs": 11562,
+          "calls": 12,
+          "imagesViewed": 1,
+          "stdoutBytes": 4640,
+          "legacyFocusSteals": 0
+        },
+        "T3": {
+          "verdict": "pass",
+          "wallMs": 92132,
+          "calls": 47,
+          "imagesViewed": 9,
+          "stdoutBytes": 18656,
+          "legacyFocusSteals": 1
+        },
+        "T4": {
+          "verdict": "pass",
+          "wallMs": 34013,
+          "calls": 15,
+          "imagesViewed": 5,
+          "stdoutBytes": 5479,
+          "legacyFocusSteals": 7
+        },
+        "T5": {
+          "verdict": "pass",
+          "wallMs": 38272,
+          "calls": 22,
+          "imagesViewed": 3,
+          "stdoutBytes": 8492,
+          "legacyFocusSteals": 1
+        },
+        "T6b": {
+          "verdict": "pass",
+          "wallMs": 96137,
+          "calls": 36,
+          "imagesViewed": 5,
+          "stdoutBytes": 30998,
+          "legacyFocusSteals": 2
+        },
+        "T7b": {
+          "verdict": "pass",
+          "wallMs": 46140,
+          "calls": 20,
+          "imagesViewed": 1,
+          "stdoutBytes": 10520,
+          "legacyFocusSteals": 1
+        },
+        "T8": {
+          "verdict": "pass",
+          "wallMs": 45372,
+          "calls": 19,
+          "imagesViewed": 4,
+          "stdoutBytes": 11714,
+          "legacyFocusSteals": 3
+        },
+        "T9": {
+          "verdict": "pass",
+          "wallMs": 41140,
+          "calls": 17,
+          "imagesViewed": 5,
+          "stdoutBytes": 6591,
+          "legacyFocusSteals": 4
+        },
+        "T10": {
+          "verdict": "pass",
+          "wallMs": 115577,
+          "calls": 33,
+          "imagesViewed": 4,
+          "stdoutBytes": 10492,
+          "legacyFocusSteals": 1
+        }
+      }
+    },
+    {
+      "tool": "clara-screen + Dexter",
+      "round": 5,
+      "agentModel": "gpt-6.2-sol",
+      "build": "170f84a",
+      "focus": {
+        "foregroundRequests": 22,
+        "actualTookFocusTrue": 9,
+        "unexpectedActivations": 1,
+        "focusRestoredCount": 5
+      },
+      "pointerModel": "dexter-1-0.8b",
+      "pointerPerformance": {
+        "timeouts": 6,
+        "cliMs": 47657,
+        "elapsedMs": 42682,
+        "frames": 1201,
+        "inferences": 296,
+        "elapsedWeightedFps": 28.14
+      },
+      "counts": {
+        "pass": 4,
+        "fail": 0,
+        "gated": 0
+      },
+      "totals": {
+        "calls": 86,
+        "imagesViewed": 32,
+        "stdoutBytes": 59360,
+        "legacyFocusSteals": 10,
+        "gestureHits": 3,
+        "gestureAttempts": 10,
+        "summedTaskWallMs": 272325
+      },
+      "tasks": {
+        "T3": {
+          "verdict": "pass",
+          "wallMs": 97816,
+          "calls": 30,
+          "imagesViewed": 11,
+          "stdoutBytes": 15095,
+          "legacyFocusSteals": 1,
+          "gestureHits": 1,
+          "gestureAttempts": 4
+        },
+        "T4": {
+          "verdict": "pass",
+          "wallMs": 56064,
+          "calls": 15,
+          "imagesViewed": 7,
+          "stdoutBytes": 7447,
+          "legacyFocusSteals": 5,
+          "gestureHits": 1,
+          "gestureAttempts": 3
+        },
+        "T8": {
+          "verdict": "pass",
+          "wallMs": 59613,
+          "calls": 21,
+          "imagesViewed": 6,
+          "stdoutBytes": 25735,
+          "legacyFocusSteals": 4,
+          "gestureHits": 1,
+          "gestureAttempts": 2
+        },
+        "T9": {
+          "verdict": "pass",
+          "wallMs": 58832,
+          "calls": 20,
+          "imagesViewed": 8,
+          "stdoutBytes": 11083,
+          "legacyFocusSteals": 0,
+          "gestureHits": 0,
+          "gestureAttempts": 1
+        }
+      }
+    },
+    {
+      "tool": "Vercel agent-desktop",
+      "round": 3,
+      "agentModel": "claude-sonnet-5-5",
+      "version": "1.4.1",
+      "note": "Per-task seconds and KB were rounded. Headed calls include pointer actions.",
+      "counts": {
+        "pass": 6,
+        "fail": 4,
+        "gated": 0
+      },
+      "totals": {
+        "calls": 423,
+        "imagesViewed": 46,
+        "stdoutKB": 4887,
+        "headedCallsSucceeded": 49,
+        "summedTaskWallMs": 1102200
+      },
+      "tasks": {
+        "T1": {
+          "verdict": "fail",
+          "wallMs": 115000,
+          "calls": 56,
+          "imagesViewed": 1,
+          "stdoutKB": 487,
+          "headedCallsSucceeded": 0
+        },
+        "T2": {
+          "verdict": "pass",
+          "wallMs": 29800,
+          "calls": 17,
+          "imagesViewed": 1,
+          "stdoutKB": 61,
+          "headedCallsSucceeded": 0
+        },
+        "T3": {
+          "verdict": "fail",
+          "wallMs": 181000,
+          "calls": 54,
+          "imagesViewed": 6,
+          "stdoutKB": 386,
+          "headedCallsSucceeded": 2
+        },
+        "T4": {
+          "verdict": "fail",
+          "wallMs": 168700,
+          "calls": 48,
+          "imagesViewed": 17,
+          "stdoutKB": 106,
+          "headedCallsSucceeded": 18
+        },
+        "T5": {
+          "verdict": "pass",
+          "wallMs": 142500,
+          "calls": 62,
+          "imagesViewed": 4,
+          "stdoutKB": 787,
+          "headedCallsSucceeded": 10
+        },
+        "T6b": {
+          "verdict": "pass",
+          "wallMs": 101200,
+          "calls": 33,
+          "imagesViewed": 1,
+          "stdoutKB": 1019,
+          "headedCallsSucceeded": 1
+        },
+        "T7b": {
+          "verdict": "pass",
+          "wallMs": 58200,
+          "calls": 23,
+          "imagesViewed": 2,
+          "stdoutKB": 589,
+          "headedCallsSucceeded": 0
+        },
+        "T8": {
+          "verdict": "fail",
+          "wallMs": 104600,
+          "calls": 36,
+          "imagesViewed": 6,
+          "stdoutKB": 670,
+          "headedCallsSucceeded": 6
+        },
+        "T9": {
+          "verdict": "pass",
+          "wallMs": 121000,
+          "calls": 49,
+          "imagesViewed": 6,
+          "stdoutKB": 287,
+          "headedCallsSucceeded": 10
+        },
+        "T10": {
+          "verdict": "pass",
+          "wallMs": 80200,
+          "calls": 45,
+          "imagesViewed": 2,
+          "stdoutKB": 495,
+          "headedCallsSucceeded": 2
+        }
+      }
+    },
+    {
+      "tool": "Codex native Computer Use",
+      "round": 2,
+      "agentModel": "gpt-6.2-sol",
+      "elapsedRunMs": 1148109,
+      "note": "T3 included late cleanup and overlapped other tasks. No global focus readback was available.",
+      "counts": {
+        "pass": 6,
+        "fail": 2,
+        "gated": 2
+      },
+      "totals": {
+        "calls": 114,
+        "imagesViewed": 25,
+        "textBytes": 222396,
+        "confirmedFocusChanges": 0,
+        "summedTaskWallMs": 2117163
+      },
+      "tasks": {
+        "T1": {
+          "verdict": "pass",
+          "wallMs": 13405,
+          "calls": 5,
+          "imagesViewed": 0,
+          "textBytes": 32491,
+          "confirmedFocusChanges": 0
+        },
+        "T2": {
+          "verdict": "fail",
+          "wallMs": 27197,
+          "calls": 3,
+          "imagesViewed": 0,
+          "textBytes": 1018,
+          "confirmedFocusChanges": 0
+        },
+        "T3": {
+          "verdict": "pass",
+          "wallMs": 1102975,
+          "calls": 29,
+          "imagesViewed": 2,
+          "textBytes": 44708,
+          "confirmedFocusChanges": 0
+        },
+        "T4": {
+          "verdict": "pass",
+          "wallMs": 712216,
+          "calls": 18,
+          "imagesViewed": 8,
+          "textBytes": 55149,
+          "confirmedFocusChanges": 0
+        },
+        "T5": {
+          "verdict": "pass",
+          "wallMs": 43569,
+          "calls": 13,
+          "imagesViewed": 3,
+          "textBytes": 3588,
+          "confirmedFocusChanges": 0
+        },
+        "T6": {
+          "verdict": "gated",
+          "wallMs": 37357,
+          "calls": 6,
+          "imagesViewed": 0,
+          "textBytes": 49862,
+          "confirmedFocusChanges": 0
+        },
+        "T7": {
+          "verdict": "gated",
+          "wallMs": 24925,
+          "calls": 6,
+          "imagesViewed": 1,
+          "textBytes": 13510,
+          "confirmedFocusChanges": 0
+        },
+        "T8": {
+          "verdict": "pass",
+          "wallMs": 49932,
+          "calls": 11,
+          "imagesViewed": 4,
+          "textBytes": 2999,
+          "confirmedFocusChanges": 0
+        },
+        "T9": {
+          "verdict": "fail",
+          "wallMs": 73707,
+          "calls": 15,
+          "imagesViewed": 4,
+          "textBytes": 10910,
+          "confirmedFocusChanges": 0
+        },
+        "T10": {
+          "verdict": "pass",
+          "wallMs": 31880,
+          "calls": 8,
+          "imagesViewed": 3,
+          "textBytes": 8161,
+          "confirmedFocusChanges": 0
+        }
+      }
+    }
+  ]
+}

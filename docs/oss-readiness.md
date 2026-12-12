@@ -18,9 +18,9 @@ No tailnet domain, private subnet address, private key or provider token was ide
 - Added MIT terms and preserved the [Peekaboo attribution](https://github.com/openclaw/Peekaboo/blob/main/LICENSE). Keep the separate Hex notice from the packaging integration and review bundled runtime and dependency notices.
 - Kept the root package private. Source development uses native Node 26 TypeScript. Only the package staging step emits JavaScript and declarations, since installed dependencies cannot rely on TypeScript stripping. The file list excludes app archives and this handoff. The landing page links to releases, source, setup, MCP, policy and licensing.
 
-## Source scrub complete
+## Source review
 
-The merged tree addresses all eight source findings. History and public release checks remain separate.
+The previous review addressed these eight source findings. See the remaining export checks below.
 
 | Location | Completed work |
 | --- | --- |
@@ -36,6 +36,14 @@ The merged tree addresses all eight source findings. History and public release 
 The tracked source check found no old host names, signing identifiers, personal checkout paths, named build volume or private bundle identifier. Repeat this check on each export, including generated files and the extracted app. Inspect any matches in third-party binaries in context. Node embeds Unicode character names and compiler metadata.
 
 The owner’s name in LICENSE and `marcus` in public GitHub links are intentional. `AGENTS.md` names the original host for context and describes local task tracking. It creates no runtime dependency. The disposable VM fixtures assume an `admin` guest with a home under `/Users/admin`, local SSH access without host verification and test-only TCC provisioning. Keep those scripts off personal desktops and out of release bundles. The web eval playground comes from Dexter separately.
+
+## Round 11 export checks
+
+The Suite 2 [baseline summaries](../evals/suite2/results/README.md) are intentional public data. The offline test checks the published fixtures and the summaries for private names and paths. Keep raw receipts, screenshots and trial logs private.
+
+The npm dry run included the compiled CLI, MCP server, library, types, skill, guides and notices. The only match for a private name in the package was the copyright attribution in `LICENSE`. The macOS dry run checks the artifact plan only. Signing, notarization and first launch still need verification.
+
+Before exporting the source, remove the private integration references in `AGENTS.md` and replace the named desktop app in the `Stacking.swift` example and the `RunnerTests.swift` and `StackingTests.swift` fixtures. Preserve coverage of app identity, titles and multiple processes. Repeat the scan after merging the documentation and packaging changes.
 
 ## History and release checks
 

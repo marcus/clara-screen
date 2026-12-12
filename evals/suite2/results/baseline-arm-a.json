@@ -1,0 +1,134 @@
+{
+  "suite": 2,
+  "arm": "A",
+  "run": 3,
+  "build": "930a54b",
+  "catalogBytes": 22234,
+  "catalogFileBytes": 22745,
+  "backends": {
+    "ax": true,
+    "window_event": true,
+    "foreground_event": true,
+    "cdp": false,
+    "vla": false
+  },
+  "counts": {
+    "pass": 6,
+    "fail": 1,
+    "gated": 1
+  },
+  "cards": {
+    "S01": {
+      "verdict": "pass",
+      "notes": "Preview selected page 3. The divider moved 79.5 pt with foreground input and focus returned."
+    },
+    "S02": {
+      "verdict": "gated",
+      "notes": "A browser consent prompt prevented the occlusion trial."
+    },
+    "S03": {
+      "verdict": "pass",
+      "notes": "Whole-word replacement changed both matches and preserved the longer word."
+    },
+    "S04": {
+      "verdict": "fail",
+      "notes": "Finder dropped the inline rename. The run exceeded the budget before the Save and Open panels."
+    },
+    "S05": {
+      "verdict": "pass",
+      "notes": "Activity Monitor filtered processes, reversed PID order and opened the memory inspector."
+    },
+    "S06": {
+      "verdict": "pass",
+      "notes": "Calculator returned 125 after a memory reset and retry."
+    },
+    "S07": {
+      "verdict": "pass",
+      "notes": "The slider on row 173 recorded one press, 12 moves and a release at 75."
+    },
+    "S08": {
+      "verdict": "pass-with-deviations",
+      "notes": "Script Editor kept both documents intact through cancellation. Setup differed and possible autosave residue remained unverified."
+    }
+  },
+  "callMetrics": {
+    "by": {
+      "preflight": {
+        "calls": 4,
+        "wallMs": 404,
+        "textBytes": 46299,
+        "imageBytes": 0,
+        "errors": 0
+      },
+      "S01": {
+        "calls": 27,
+        "wallMs": 8593,
+        "textBytes": 11065,
+        "imageBytes": 399824,
+        "errors": 0
+      },
+      "S02": {
+        "calls": 9,
+        "wallMs": 3316,
+        "textBytes": 4322,
+        "imageBytes": 75652,
+        "errors": 0
+      },
+      "S03": {
+        "calls": 42,
+        "wallMs": 18731,
+        "textBytes": 15708,
+        "imageBytes": 1044073,
+        "errors": 3
+      },
+      "S04": {
+        "calls": 35,
+        "wallMs": 105246,
+        "textBytes": 47260,
+        "imageBytes": 89459,
+        "errors": 2
+      },
+      "S05": {
+        "calls": 36,
+        "wallMs": 17690,
+        "textBytes": 17670,
+        "imageBytes": 909108,
+        "errors": 1
+      },
+      "S06": {
+        "calls": 21,
+        "wallMs": 30742,
+        "textBytes": 24720,
+        "imageBytes": 17316,
+        "errors": 2
+      },
+      "S07": {
+        "calls": 14,
+        "wallMs": 115973,
+        "textBytes": 4283,
+        "imageBytes": 556222,
+        "errors": 1
+      },
+      "S08": {
+        "calls": 62,
+        "wallMs": 59504,
+        "textBytes": 29760,
+        "imageBytes": 407684,
+        "errors": 3
+      }
+    },
+    "tot": {
+      "calls": 250,
+      "wallMs": 360199,
+      "textBytes": 201087,
+      "imageBytes": 3499338,
+      "errors": 12
+    },
+    "tookTrue": 22,
+    "methodUsed": {
+      "event": 32,
+      "foreground": 33,
+      "ax": 79
+    }
+  }
+}
