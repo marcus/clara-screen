@@ -179,6 +179,21 @@ final class FrameStreamTests: XCTestCase {
     XCTAssertNil(roi.cursor(CGPoint(x: 2666, y: 495), pixels: pixels))
   }
 
+  func testGridAdaptedRegionUsesTheFullWindowNativeScaleOnlyForTheBaseline() throws {
+    let window = CGSize(width: 1058, height: 800)
+    let full = Shot.outputSize(points: window, scale: 1, edge: 1280)
+    XCTAssertEqual(full.width, 1058)
+    XCTAssertEqual(full.height, 800)
+    let height = 410.0 * 512 / 960
+    let request = Request(["roi": ["x": 90, "y": 492 - (height - 145) / 2, "width": 410, "height": height]])
+    let region = try XCTUnwrap(StreamRegion(request, window: window))
+    let size = region.outputSize(edge: 1280)
+    XCTAssertEqual(size.width, 1280)
+    XCTAssertEqual(size.height, 683)
+    XCTAssertEqual(region.cursor(CGPoint(x: 295, y: 564.5), pixels: CGSize(width: size.width, height: size.height)),
+                   CGPoint(x: 640, y: 341))
+  }
+
   func testRegionClipsToWindowAndRejectsEmptyOrMalformedRequests() throws {
     let window = CGSize(width: 400, height: 300)
     XCTAssertNil(try StreamRegion(Request([:]), window: window))

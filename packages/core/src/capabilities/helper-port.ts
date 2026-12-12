@@ -9,10 +9,10 @@ import type { Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
-import type { Caller, DisplayInfo, Frame, ScreenErrorCode, WindowInfo } from '../types.ts'
-import { clamp } from './types.ts'
+import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
+import { clamp, fitVlaDisplay } from './types.ts'
 import { ACT_EFFECTS } from './types.ts'
-import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface } from './types.ts'
+import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -293,7 +293,7 @@ export interface PointerStepOptions {
   scrollDy?: number
 }
 export interface PointerStepReply { tookFocus?: boolean; effect?: ActEffect; raw: HelperReply }
-export interface StreamInfo { stream: string; window: number; frame: Frame; width: number; height: number; fps: number; roi?: Frame }
+export interface StreamInfo { stream: string; window: number; frame: Frame; width: number; height: number; fps: number; roi?: Frame; fullStreamSize?: Size }
 export interface StreamFrameOptions {
   afterSeq?: number
   timeoutMs?: number
@@ -439,7 +439,14 @@ export class HelperClient {
       await this.streamStop(String(reply.stream)).catch(() => {})
       throw new ScreenRefusal('unavailable', 'the helper did not confirm a stream ROI', { detail: { reason: 'roi_unsupported' } })
     }
-    return { stream: String(reply.stream), window: Number(reply.window ?? options.window), frame: frameOf(reply.frame), width: Number(reply.width), height: Number(reply.height), fps: Number(reply.fps ?? options.fps ?? 10), ...(roi ? { roi } : {}) }
+    const full = reply.full_stream_size
+    const fullStreamSize = full && Number.isSafeInteger(full.width) && full.width > 0 && Number.isSafeInteger(full.height) && full.height > 0
+      ? { width: full.width, height: full.height } : undefined
+    return {
+      stream: String(reply.stream), window: Number(reply.window ?? options.window), frame: frameOf(reply.frame),
+      width: Number(reply.width), height: Number(reply.height), fps: Number(reply.fps ?? options.fps ?? 10),
+      ...(roi ? { roi } : {}), ...(fullStreamSize ? { fullStreamSize } : {}),
+    }
   }
   async streamFrame(stream: string, options: StreamFrameOptions = {}): Promise<StreamFrame> {
     const timeoutMs = options.timeoutMs ?? 1_000
@@ -502,6 +509,35 @@ export interface HelperVlaSurfaceOptions {
   livePointer?: boolean
 }
 
+/** Clip first so an off-window request cannot expand into a different, valid region.
+ * Shift the entire expanded axis at a boundary instead of trimming its padding. */
+function fitRegion(request: Frame, edge: number, window?: Frame): Frame {
+  if (!request || ![request.x, request.y, request.width, request.height, request.x + request.width, request.y + request.height].every(Number.isFinite)) {
+    throw new ScreenRefusal('bad_request', 'roi needs finite window coordinates and dimensions')
+  }
+  const x = Math.max(0, request.x), y = Math.max(0, request.y)
+  const maxW = window?.width ?? Infinity, maxH = window?.height ?? Infinity
+  const width = Math.min(maxW - x, request.width - (x - request.x))
+  const height = Math.min(maxH - y, request.height - (y - request.y))
+  if (!(width >= 1 && height >= 1)) {
+    throw new ScreenRefusal('bad_request', 'roi must cover at least one window point per axis')
+  }
+  const scale = edge / Math.max(width, height)
+  const w = Math.round(width * scale), h = Math.round(height * scale)
+  const fit = fitVlaDisplay(w, h)
+  if (width >= height && h < fit.height) {
+    // A minimally fitting 1280x512 view is center-cut to 976x512. Preserve both
+    // ends of a wide drag by aiming for the widest served aspect when possible.
+    const padded = Math.min(maxH, Math.max(fit.height / scale, width * 512 / 960))
+    return { x, y: clamp(y - (padded - height) / 2, 0, maxH - padded), width, height: padded }
+  }
+  if (height > width && w < fit.width) {
+    const padded = Math.min(maxW, fit.width / scale)
+    return { x: clamp(x - (padded - width) / 2, 0, maxW - padded), y, width: padded, height }
+  }
+  return { x, y, width, height }
+}
+
 /**
  * A window stream plus helper input as a VlaSurface. The helper has whole gestures and no bare button events, so a
  * press is held here and sent at release: as a click when the pointer stayed put, as a drag along the path it took
@@ -518,6 +554,8 @@ export class HelperVlaSurface implements VlaSurface {
   private down?: { x: number; y: number; path: { x: number; y: number }[] }
   private last?: ActResult
   private focusTaken = false
+  private pendingFocus = false
+  private focusSinceRelease = false
   private captureRect?: CaptureRect
   private info: StreamInfo
   private helper: HelperClient
@@ -530,9 +568,38 @@ export class HelperVlaSurface implements VlaSurface {
   }
 
   static async open(helper: HelperClient, options: HelperVlaSurfaceOptions): Promise<HelperVlaSurface> {
-    const info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge: options.edge ?? 1280, quality: options.quality ?? 0.5, roi: options.roi })
+    const edge = options.edge ?? 1280
+    let info: StreamInfo
+    try {
+      let roi: Frame | undefined
+      if (options.roi !== undefined) {
+        const window = (await helper.hello()).capabilities?.window_info === true
+          ? (await helper.request('window_info', { window: options.window })).window : undefined
+        roi = fitRegion(options.roi, clamp(edge, 320, 1920), window?.frame && frameOf(window.frame))
+      }
+      info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge, quality: options.quality ?? 0.5, roi })
+    } catch (error) {
+      if (options.method !== 'foreground' || !(error instanceof ScreenRefusal)) throw error
+      throw new ScreenRefusal(error.code, error.message, {
+        retryable: error.retryable, detail: { tookFocus: false, focusRestored: null, ...error.detail },
+      })
+    }
     const live = (options.livePointer ?? helper.port.state().hello?.capabilities?.pointer_step === true) && options.method === 'foreground' && Boolean(options.foregroundLease)
     return new HelperVlaSurface(helper, info, options, live)
+  }
+
+  get foreground(): boolean { return this.options.method === 'foreground' }
+  get view(): VlaSurfaceView {
+    const { frame, width, height, roi, fullStreamSize } = this.info
+    const scale = clamp(this.options.edge ?? 1280, 320, 1920) / Math.max(frame.width, frame.height)
+    return {
+      windowFrame: { ...frame }, requestedRoi: this.options.roi ? { ...this.options.roi } : null,
+      effectiveRoi: roi ? { ...roi } : { x: 0, y: 0, width: frame.width, height: frame.height },
+      fullStreamSize: !roi ? { width, height } : fullStreamSize ?? {
+        width: Math.max(1, Math.round(frame.width * scale)), height: Math.max(1, Math.round(frame.height * scale)),
+      },
+      ...(roi && !fullStreamSize ? { fullStreamSizeEstimated: true } : {}),
+    }
   }
 
   get width(): number { return this.info.width }
@@ -540,8 +607,8 @@ export class HelperVlaSurface implements VlaSurface {
   get mouse(): Readonly<MouseState> { return this.state }
   /** The helper's reply to the most recent click, drag or scroll. */
   get lastAct(): ActResult | undefined { return this.last }
-  /** Whether any input sent through this surface took the foreground. */
-  get tookFocus(): boolean { return this.focusTaken }
+  /** A lost input reply leaves focus unknown unless a previous take was confirmed. */
+  get tookFocus(): boolean | null { return this.focusTaken || (this.pendingFocus ? null : false) }
 
   /** The helper cuts each frame to the rect after drawing the cursor, so the pointer keeps its whole-frame place. */
   setCaptureRect(rect: CaptureRect | undefined): void { this.captureRect = rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : undefined }
@@ -571,6 +638,10 @@ export class HelperVlaSurface implements VlaSurface {
       catch (error) { if (!(error instanceof ScreenRefusal && error.code === 'timeout')) throw error }
     }
     frame ??= await this.helper.streamFrame(this.info.stream, { afterSeq: 0, timeoutMs: 1_000, cursor, ...crop })
+    if ((frame.width && frame.width !== (this.captureRect?.w ?? this.width)) ||
+        (frame.height && frame.height !== (this.captureRect?.h ?? this.height))) {
+      throw new ScreenRefusal('unavailable', 'the helper returned a frame of the wrong size', { detail: { reason: 'stream_size_mismatch' } })
+    }
     this.acted = false
     this.lastSeq = frame.seq
     this.source = { sourceSeq: frame.sourceSeq, frameAgeMs: frame.frameAgeMs }
@@ -579,7 +650,9 @@ export class HelperVlaSurface implements VlaSurface {
 
   private async input(request: ActRequest): Promise<void> {
     this.acted = true
+    this.pendingFocus = true
     this.last = await this.helper.act(request)
+    this.pendingFocus = false
     if (this.last.tookFocus) this.focusTaken = true
   }
 
@@ -593,22 +666,25 @@ export class HelperVlaSurface implements VlaSurface {
     // Until the reply, either side of a transition may be held. Cleanup must release
     // even if the helper loses the acknowledgement of a down or rejects an up.
     s.left ||= left; s.right ||= right
+    this.pendingFocus = true
     const reply = await this.helper.pointerStep({
       window: this.options.window, lease: this.options.foregroundLease!, x: point.x, y: point.y, left, right,
       ...(scrollTicks !== 0 ? { scrollDy: -scrollTicks * (this.options.scrollLinesPerTick ?? 3) } : {}),
     })
     s.left = left; s.right = right
-    const newlyFocused = reply.tookFocus === true && !this.focusTaken
-    if (reply.tookFocus) this.focusTaken = true
+    this.pendingFocus = false
+    if (reply.tookFocus) this.focusTaken = this.focusSinceRelease = true
     if (releasedLeft) released.add('left')
     if (releasedRight) released.add('right')
-    // A new result only when something worth reporting happened, so a run reads a release or first focus as an act.
-    if (newlyFocused || released.size) {
+    // Another instruction in the same sequence may take focus again.
+    if (reply.tookFocus || released.size || typeof reply.raw.focus_restored === 'boolean') {
       this.last = {
-        methodUsed: 'foreground', tookFocus: this.focusTaken,
-        effect: released.size ? reply.effect ?? 'unknown' : this.last?.effect ?? 'unknown', raw: reply.raw,
+        methodUsed: 'foreground', tookFocus: this.focusSinceRelease,
+        ...(typeof reply.raw.focus_restored === 'boolean' ? { focusRestored: reply.raw.focus_restored } : {}),
+        effect: released.size ? reply.effect ?? 'unknown' : 'unknown', raw: reply.raw,
       }
     }
+    if (released.size) this.focusSinceRelease = false
     return released
   }
 
@@ -649,6 +725,7 @@ export class HelperVlaSurface implements VlaSurface {
   async cancelMouse(): Promise<void> {
     if (this.live) await this.helper.pointerRelease(this.options.foregroundLease!)
     this.down = undefined
+    this.focusSinceRelease = false
     this.state.left = this.state.right = false
   }
 

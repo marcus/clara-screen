@@ -20,9 +20,9 @@
  */
 import { decode, encode } from '@msgpack/msgpack'
 import { ScreenRefusal } from '../types.ts'
-import type { Point } from '../types.ts'
-import { clamp } from './types.ts'
-import type { ActEffect, ActResult, BackendHealth, CapabilityBackend, MouseButton, SurfaceTarget, VlaSurface } from './types.ts'
+import type { Point, Size } from '../types.ts'
+import { clamp, fitVlaDisplay } from './types.ts'
+import type { ActEffect, ActResult, BackendHealth, CapabilityBackend, MouseButton, SurfaceTarget, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const VLA_PROTOCOL_VERSION = 106
 export const VLA_PACKAGE_VERSION = '0.1.0'
@@ -454,7 +454,28 @@ class InterruptedDrag extends Error {
   }
 }
 
+interface VlaRunView extends VlaSurfaceView {
+  /** Pixels before view_set, then the exact JPEG dimensions sent to the model. */
+  surfaceSize: Size
+  streamSize: Size
+  /** Model crop in surface pixels, including any padding beyond the window. */
+  capture: VlaRect
+  magnification: number
+}
+
+function runView(surface: VlaSurface, capture: VlaRect): VlaRunView {
+  const surfaceSize = { width: surface.width, height: surface.height }
+  // A virtual surface has only its own pixel coordinate system.
+  const whole = { x: 0, y: 0, ...surfaceSize }
+  const view = surface.view ?? { windowFrame: whole, requestedRoi: null, effectiveRoi: whole, fullStreamSize: surfaceSize }
+  const longest = (size: Size) => Math.max(size.width, size.height)
+  // Cropping after scaling does not change the pixel density of the captured region.
+  const magnification = (longest(surfaceSize) / longest(view.effectiveRoi)) / (longest(view.fullStreamSize) / longest(view.windowFrame))
+  return { ...view, surfaceSize, capture, streamSize: { width: capture.w, height: capture.h }, magnification }
+}
+
 export interface VlaRunResult extends Partial<PartialDrag> {
+  view: VlaRunView
   telemetry: ReturnType<RunTiming['summary']>
   trace?: FrameTrace[]
   reason?: 'no_progress'
@@ -480,8 +501,8 @@ export interface VlaRunResult extends Partial<PartialDrag> {
   effect?: ActEffect
   /** Whether any act of this instruction took the foreground. */
   tookFocus?: boolean
-  /** Whether the window in front before that act is in front again. */
-  focusRestored?: boolean
+  /** Foreground restoration is only known after lease handback. Null until reported, or if no take. */
+  focusRestored?: boolean | null
 }
 
 /** One connection, past the handshake. */
@@ -692,6 +713,15 @@ export class VlaBackend implements CapabilityBackend {
         if (!result.ok) break
       }
       return results
+    }).catch(error => {
+      // Includes queue and handshake refusals, before a session or act exists.
+      // Lease handback can replace null with the helper's actual restoration result.
+      if (!surface.foreground || !(error instanceof ScreenRefusal)) throw error
+      const { tookFocus = surface.lastAct?.tookFocus ?? false } = surface
+      throw new ScreenRefusal(error.code, error.message, {
+        retryable: error.retryable,
+        detail: { tookFocus, focusRestored: surface.lastAct?.focusRestored ?? null, ...error.detail },
+      })
     })
   }
 
@@ -716,18 +746,16 @@ export class VlaBackend implements CapabilityBackend {
       let transport: VlaTransport | undefined
       let started = false
       let cut = false
+      let negotiated: VlaRect | undefined
       try {
         transport = await this.connector()(e.url, this.options.connectTimeoutMs ?? 3_000)
         const config = await this.hello(e, transport, this.options.recvTimeoutMs ?? 20_000)
-        const rect = { x: 0, y: 0, w: Math.round(surface.width), h: Math.round(surface.height) }
-        transport.send(encodeVla({ type: 'view', display: rect, wanted: rect }))
-        const view = await this.next(transport, this.options.recvTimeoutMs ?? 20_000)
-        if (view.type === 'view_refused') throw new ScreenRefusal('vla_unavailable', `the pointer model refused a ${rect.w}x${rect.h} view: ${view.reason}`, { detail: { endpoint: e.url, reason: 'view_refused' } })
-        if (view.type !== 'view_set') throw new Error(`expected view_set, got ${view.type}`)
-        const capture = view.capture
-        const whole = capture.x === 0 && capture.y === 0 && capture.w === rect.w && capture.h === rect.h
+        const width = Math.round(surface.width), height = Math.round(surface.height)
+        const capture = await this.negotiate(transport, e.url, width, height, Boolean(surface.view?.requestedRoi))
+        negotiated = capture
+        const whole = capture.x === 0 && capture.y === 0 && capture.w === width && capture.h === height
         if (!whole && !surface.setCaptureRect) {
-          throw new ScreenRefusal('vla_unavailable', `the pointer model wants a ${capture.w}x${capture.h} frame of a ${rect.w}x${rect.h} surface that cannot cut its frames`, { detail: { endpoint: e.url, reason: 'capture_unsupported', capture } })
+          throw new ScreenRefusal('vla_unavailable', `the pointer model wants a ${capture.w}x${capture.h} frame of a ${width}x${height} surface that cannot cut its frames`, { detail: { endpoint: e.url, reason: 'capture_unsupported', capture } })
         }
         surface.setCaptureRect?.(whole ? undefined : capture)
         cut = !whole
@@ -747,15 +775,19 @@ export class VlaBackend implements CapabilityBackend {
         return await body({ endpoint: e, transport, config, capture, queuedMs, warmed: warm, ...(warmupMs !== undefined ? { warmupMs } : {}) })
       } catch (failure) {
         const delivery = failure instanceof InterruptedDrag ? failure.delivery : undefined
+        const receipt = {
+          ...(negotiated && surface.view ? { view: runView(surface, negotiated) } : {}),
+          ...delivery,
+        }
         const error = failure instanceof InterruptedDrag ? failure.cause : failure
         // The window or page failed, not the server: the endpoint stays in service for the next caller.
         const refusal = error instanceof SurfaceFailure ? error.thrown : error
         if (refusal instanceof ScreenRefusal) {
-          if (!delivery) throw refusal
-          throw new ScreenRefusal(refusal.code, refusal.message, { retryable: false, detail: { ...refusal.detail, ...delivery } })
+          if (!Object.keys(receipt).length) throw refusal
+          throw new ScreenRefusal(refusal.code, refusal.message, { retryable: delivery ? false : refusal.retryable, detail: { ...refusal.detail, ...receipt } })
         }
         if (error instanceof SurfaceFailure) {
-          throw new ScreenRefusal('unavailable', `the surface the pointer model was driving failed: ${error.message}`, { retryable: !delivery, detail: { reason: 'surface_failed', endpoint: e.url, ...delivery } })
+          throw new ScreenRefusal('unavailable', `the surface the pointer model was driving failed: ${error.message}`, { retryable: !delivery, detail: { reason: 'surface_failed', endpoint: e.url, ...receipt } })
         }
         // Occupied is a passing state (a client that is just leaving), so it gets a moment before it counts.
         if (!started && error instanceof VlaClosed && error.code === VLA_CLOSE_REFUSED && busyTries++ < (this.options.busyRetries ?? 2)) {
@@ -767,13 +799,34 @@ export class VlaBackend implements CapabilityBackend {
         this.trip(e, error)
         // Nothing touched the surface yet, so another endpoint can take the instruction from the start.
         if (!started && this.endpoints.some(x => x !== e && !this.isOpen(x))) continue
-        throw unavailable(`the pointer model at ${e.url} failed: ${errorText(error)}`, { endpoint: e.url, reason: started ? 'failed_mid_run' : 'unreachable', ...delivery }, !delivery)
+        throw unavailable(`the pointer model at ${e.url} failed: ${errorText(error)}`, { endpoint: e.url, reason: started ? 'failed_mid_run' : 'unreachable', ...receipt }, !delivery)
       } finally {
         if (cut) { try { surface.setCaptureRect?.(undefined) } catch { /* the surface is gone */ } }
         try { await transport?.close() } catch { /* already closed */ }
         this.release(e)
       }
     }
+  }
+
+  private async negotiate(transport: VlaTransport, endpoint: string, width: number, height: number, roi: boolean): Promise<VlaRect> {
+    const offer = (rect: VlaRect) => {
+      transport.send(encodeVla({ type: 'view', display: rect, wanted: rect }))
+      return this.next(transport, this.options.recvTimeoutMs ?? 20_000)
+    }
+    let rect = { x: 0, y: 0, w: width, h: height }
+    let reply = await offer(rect)
+    // Very thin windows can run out of room to expand. Only add a black
+    // margin if the server needs it, before warmup or any pointer input.
+    if (roi && reply.type === 'view_refused') {
+      const fit = fitVlaDisplay(width, height)
+      if (fit.width > width || fit.height > height) {
+        rect = { x: 0, y: 0, w: fit.width, h: fit.height }
+        reply = await offer(rect)
+      }
+    }
+    if (reply.type === 'view_refused') throw new ScreenRefusal('vla_unavailable', `the pointer model refused a ${rect.w}x${rect.h} view: ${reply.reason}`, { detail: { endpoint, reason: 'view_refused' } })
+    if (reply.type !== 'view_set') throw new Error(`expected view_set, got ${reply.type}`)
+    return reply.capture
   }
 
   /** The next message that is not a keepalive. */
@@ -818,7 +871,7 @@ export class VlaBackend implements CapabilityBackend {
       seenAct = act = last
       if (last.tookFocus !== undefined) tookFocus = tookFocus || last.tookFocus
     }
-    const point = () => surface.windowPoint?.(surface.mouse.x, surface.mouse.y) ?? { x: surface.mouse.x, y: surface.mouse.y }
+    const point = (x = surface.mouse.x, y = surface.mouse.y) => surface.windowPoint?.(x, y) ?? { x, y }
     let down: Point | undefined, partial: PartialDrag | undefined, moved = false
     const noteDrag = (pressed: boolean) => {
       if (!down && pressed) { down = point(); moved = false }
@@ -886,6 +939,12 @@ export class VlaBackend implements CapabilityBackend {
           // stream pixels to window points, exactly once, for both cursor and pointer.
           const x = clamp(capture.x + clamp(held[0] * capture.w, 0, capture.w - 1), 0, surface.width - 1)
           const y = clamp(capture.y + clamp(held[1] * capture.h, 0, capture.h - 1), 0, surface.height - 1)
+          // A lost acknowledgement does not mean a live press was never delivered.
+          // Save the intended down point even on surfaces that update mouse only on reply.
+          if (!surface.bufferedMouse && !down && ((left && !surface.mouse.left) || (right && !surface.mouse.right))) {
+            down = point(x, y)
+            moved = false
+          }
           const before = now()
           const released: ReadonlySet<MouseButton> = await onSurface(() => surface.applyMouse(x, y, left, right, ticks))
           pointerStepMs = now() - before
@@ -974,7 +1033,7 @@ export class VlaBackend implements CapabilityBackend {
     const ok = outcome.startsWith('released') || outcome === 'status:complete'
     const done: ActResult | undefined = act
     return {
-      ok, telemetry: timing.summary(frames), ...(timing.trace ? { trace: timing.trace } : {}),
+      ok, view: runView(surface, capture), telemetry: timing.summary(frames), ...(timing.trace ? { trace: timing.trace } : {}),
       ...(outcome === 'no_progress' ? { reason: 'no_progress' as const } : {}),
       ...(!ok && partial ? partial : {}), ...(surface.windowPoint ? { endWindow: point() } : {}),
       instruction, outcome, elapsedMs: Math.round(now() - t0), queuedMs: link.queuedMs, frames, calls,
@@ -983,8 +1042,8 @@ export class VlaBackend implements CapabilityBackend {
       endpoint: e.url, ...(e.model ? { model: e.model } : {}),
       warmed: link.warmed, ...(link.warmupMs !== undefined ? { warmupMs: link.warmupMs } : {}),
       ...(done?.effect ? { effect: done.effect } : {}),
-      ...(tookFocus !== undefined ? { tookFocus } : {}),
-      ...(done?.focusRestored !== undefined ? { focusRestored: done.focusRestored } : {}),
+      ...(tookFocus !== undefined || surface.foreground ? { tookFocus: tookFocus ?? false } : {}),
+      ...(done?.focusRestored !== undefined || surface.foreground ? { focusRestored: done?.focusRestored ?? null } : {}),
     }
   }
 }
