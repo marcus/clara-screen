@@ -38,6 +38,35 @@ final class Round7WindowTests: XCTestCase {
     XCTAssertTrue(mac.log.isEmpty)
   }
 
+  func testPlacementUsesVisibleScreenInGlobalPointsWithBoundsFallback() throws {
+    let frames: [UInt32: CGRect] = [
+      1: CGRect(x: 0, y: 70, width: 1500, height: 800),
+      42: CGRect(x: -2950, y: -500, width: 2950, height: 1570)
+    ]
+    func origin(_ args: JSON, _ visible: [UInt32: CGRect]) throws -> CGPoint {
+      try request(args).requestedFrame(from: before, displays: displays, cocoaVisibleFrames: visible).origin
+    }
+    XCTAssertEqual(try origin(["y": 0], frames), CGPoint(x: 10, y: 30))
+    XCTAssertEqual(try origin(["display": "main", "y": 880], frames), CGPoint(x: 450, y: 430))
+    XCTAssertEqual(try origin(["display": "secondary", "x": -3008, "y": -200], frames), CGPoint(x: -2950, y: -170))
+    XCTAssertEqual(try origin(["display": "main", "y": 0], [:]), CGPoint(x: 450, y: 0))
+    XCTAssertEqual(try origin(["display": "main", "y": 0], [1: .zero]), CGPoint(x: 450, y: 0))
+  }
+
+  func testFractionalPlacementMatchesIntegerReadbackWithoutPolling() throws {
+    mac.onPause = { XCTFail("already at requested frame") }
+    let expected = CGRect(x: -1201, y: 51, width: 621, height: 401)
+    let reply = try runner.windowFrame(request(["x": -1200.7, "y": 50.5, "width": 621.4, "height": 400.7]), displays: displays) { _, write in
+      switch write {
+      case .size(let size): self.mac.windows[7]?.frame.size = size
+      case .position(let point): self.mac.windows[7]?.frame.origin = point
+      }
+    }
+    XCTAssertEqual(parseRect(reply["requested"]), expected)
+    XCTAssertEqual(parseRect(reply["after"]), expected)
+    XCTAssertEqual(reply["matched"] as? Bool, true)
+  }
+
   func testCombinedResizeAndMoveReadBackAfterSettling() throws {
     var changes: [FrameWrite] = []
     let target = CGRect(x: -2004, y: 400, width: 1000, height: 400)

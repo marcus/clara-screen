@@ -204,7 +204,7 @@ public enum FrameWrite: Equatable {
 }
 
 extension Request {
-  func requestedFrame(from before: CGRect, displays: DisplayMap) throws -> CGRect {
+  func requestedFrame(from before: CGRect, displays: DisplayMap, cocoaVisibleFrames: [UInt32: CGRect] = [:]) throws -> CGRect {
     let fields = ["x", "y", "width", "height", "display"]
     guard fields.contains(where: { raw[$0] != nil }) else {
       throw ScreenError(.badRequest, "window_frame needs x, y, width, height or display")
@@ -214,21 +214,40 @@ extension Request {
         throw ScreenError(.badRequest, "\(k) must be in display points, with positive dimensions")
       }
     }
-    var frame = CGRect(x: double("x") ?? before.minX, y: double("y") ?? before.minY,
-                       width: double("width") ?? before.width, height: double("height") ?? before.height)
-    guard raw["display"] != nil else { return frame }
-    let display: Display?
-    switch string("display") {
-    case "main": display = displays.main
-    case "secondary": display = displays.displays.first { !$0.main }
-    default: display = windowID("display").flatMap(displays.display(id:))
+    // AX places windows on whole points. Use the same target for writes and readback.
+    var frame = CGRect(x: double("x")?.rounded() ?? before.minX, y: double("y")?.rounded() ?? before.minY,
+                       width: double("width").map { max(1, $0.rounded()) } ?? before.width,
+                       height: double("height").map { max(1, $0.rounded()) } ?? before.height)
+    let explicit = raw["display"] != nil
+    let display: Display
+    if explicit {
+      let selected: Display?
+      switch string("display") {
+      case "main": selected = displays.main
+      case "secondary": selected = displays.displays.first { !$0.main }
+      default: selected = windowID("display").flatMap(displays.display(id:))
+      }
+      guard let selected else { throw ScreenError(.badRequest, "display must be main, secondary or an active numeric display id") }
+      display = selected
+    } else {
+      guard let containing = displays.displays.first(where: { $0.frame.contains(frame.origin) }) else { return frame }
+      display = containing
     }
-    guard let bounds = display?.frame else { throw ScreenError(.badRequest, "display must be main, secondary or an active numeric display id") }
+    var bounds = display.frame
+    if let visible = cocoaVisibleFrames[display.id] {
+      // The main-display y flip is its own inverse, including for screens above the main one.
+      let usable = displays.cocoa(visible).intersection(bounds)
+      if !usable.isEmpty { bounds = usable }
+    }
     // A move alone must not resize a window. Keep the title bar accessible even if it is larger than the display.
-    let x = double("x") ?? (bounds.midX - frame.width / 2).rounded()
-    let y = double("y") ?? (bounds.midY - frame.height / 2).rounded()
-    frame.origin = CGPoint(x: max(bounds.minX, min(x, bounds.maxX - frame.width)),
-                           y: max(bounds.minY, min(y, bounds.maxY - frame.height)))
+    if explicit || raw["x"] != nil {
+      let x = raw["x"] == nil ? (bounds.midX - frame.width / 2).rounded() : frame.minX
+      frame.origin.x = max(bounds.minX, min(x, bounds.maxX - frame.width))
+    }
+    if explicit || raw["y"] != nil {
+      let y = raw["y"] == nil ? (bounds.midY - frame.height / 2).rounded() : frame.minY
+      frame.origin.y = max(bounds.minY, min(y, bounds.maxY - frame.height))
+    }
     return frame
   }
 }

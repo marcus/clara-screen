@@ -22,6 +22,14 @@ final class HiddenApps {
 let hiddenApps = HiddenApps()
 
 enum Displays {
+  static func visibleFrames() -> [UInt32: CGRect] {
+    onMain {
+      Dictionary(NSScreen.screens.compactMap { screen in
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map { ($0.uint32Value, screen.visibleFrame) }
+      }, uniquingKeysWith: { first, _ in first })
+    }
+  }
+
   /// `offMain` takes each display's scale from its current mode (the window server) instead of NSScreen, which has
   /// to be read on the main thread: for callers, like hello, that must never wait on it.
   static func current(offMain: Bool = false) -> DisplayMap {

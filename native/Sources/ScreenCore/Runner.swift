@@ -313,7 +313,8 @@ public final class Runner<P: Platform> {
   }
 
   /// Serialize with acts in this app. Each write requires the same window lease and owner.
-  public func windowFrame(_ r: Request, displays: DisplayMap, write: (WindowInfo, FrameWrite) throws -> Void) throws -> JSON {
+  public func windowFrame(_ r: Request, displays: DisplayMap, cocoaVisibleFrames: [UInt32: CGRect] = [:],
+                          write: (WindowInfo, FrameWrite) throws -> Void) throws -> JSON {
     let id = try r.require(r.windowID("window"), "window")
     guard let initial = platform.window(id) else { throw ScreenError(.noWindow, "window \(id) is gone") }
     let l = lock(for: initial.pid); l.lock(); defer { l.unlock() }
@@ -334,7 +335,7 @@ public final class Runner<P: Platform> {
     }
     try checkLease()
     let w = try current(), before = w.frame
-    let target = try r.requestedFrame(from: before, displays: displays)
+    let target = try r.requestedFrame(from: before, displays: displays, cocoaVisibleFrames: cocoaVisibleFrames)
     refs.observe(id, size: before.size)
     let start = now(), front = platform.focusedPid()
     defer {

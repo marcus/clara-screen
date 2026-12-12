@@ -122,7 +122,7 @@ final class Helper {
       guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted") }
       let id = try r.require(r.windowID("window"), "window")
       defer { invalidate(id) }
-      return try runner.windowFrame(r, displays: Displays.current(offMain: true)) { w, change in
+      return try runner.windowFrame(r, displays: Displays.current(offMain: true), cocoaVisibleFrames: Displays.visibleFrames()) { w, change in
         guard let el = AX.window(pid: w.pid, id: w.id) else {
           throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(id)", extra: Self.pixelFallback(w))
         }
