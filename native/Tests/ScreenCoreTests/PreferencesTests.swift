@@ -21,6 +21,19 @@ final class PreferencesTests: XCTestCase {
     XCTAssertFalse(defaults.bool(forKey: PreferencesState.windowOutlinesVisible))
   }
 
+  func testChangingLingerRecalculatesFromTheLastActionWithoutRevivingAHiddenCursor() {
+    var cursor = CursorActivity()
+    cursor.begin()
+    cursor.park(at: 10)
+    XCTAssertEqual(cursor.advance(at: 12, linger: PreferencesState.defaultLinger), 13)
+    XCTAssertEqual(cursor.phase, .idle)
+    XCTAssertEqual(cursor.advance(at: 13, linger: 30), 27)
+    XCTAssertNil(cursor.advance(at: 13, linger: 1.5))
+    XCTAssertEqual(cursor.phase, .hidden)
+    XCTAssertNil(cursor.advance(at: 14, linger: 30))
+    XCTAssertEqual(cursor.phase, .hidden)
+  }
+
   private func config(_ path: String = "/Applications/Clara Screen.app",
                       feed: String? = "https://example.org/appcast.xml", key: String? = "public-key") -> SparkleConfig {
     SparkleConfig.evaluate(bundlePath: path, feedURL: feed, publicKey: key)

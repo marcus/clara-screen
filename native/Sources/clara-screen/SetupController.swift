@@ -111,10 +111,10 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       } else {
         let tabs = PreferencesTabs()
         let grants = watch.read()
-        let initial: PreferencesTabs.Pane = grants.ax && grants.screen ? .general : .permissions
-        tabs.configure(self, initial: pane ?? initial)
+        let initial = pane ?? (grants.ax && grants.screen ? .general : .permissions)
+        tabs.configure(self, initial: initial)
         w = NSWindow(contentViewController: tabs)
-        w.title = "Clara Screen Settings"
+        w.title = initial.title
         w.toolbarStyle = .preference
         w.toolbar?.displayMode = .iconAndLabel
         tabs.resize(w)

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 // packages/cli/src in a checkout or Resources/cli, dist/cli/src in an npm package.
 const bundle = new URL('../../../skills/clara-screen/SKILL.md', import.meta.url)
@@ -34,6 +34,22 @@ function save(path: string, data: Buffer | string, exists: boolean) {
 }
 
 function visit(target: ReturnType<typeof destination>, source: Buffer, options: Options) {
+  // Dotfile managers may link the harness itself. Use the checked physical
+  // directory for every operation below it, keeping the public path in reports.
+  if (inspect(target.root)?.isSymbolicLink()) {
+    let home: string, resolved: string
+    try {
+      home = realpathSync.native(resolve(options.home))
+      resolved = realpathSync.native(target.root)
+    } catch {
+      return { status: 'skipped', reason: 'Could not resolve the harness directory link' }
+    }
+    const rel = relative(home, resolved)
+    if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+      return { status: 'skipped', reason: 'Harness directory link must resolve inside home' }
+    }
+    target = destination(resolved)
+  }
   const { root, skills, dir, path, receipt } = target
   for (const folder of [root, skills, dir]) {
     const entry = inspect(folder)
@@ -67,7 +83,10 @@ function visit(target: ReturnType<typeof destination>, source: Buffer, options: 
 export function installSkill(options: Options) {
   const source = readFileSync(bundle)
   const root = (name: Harness) => resolve(options.home, `.${name}`)
-  const selected = options.harnesses ?? (options.all || options.list ? HARNESSES : HARNESSES.filter(name => inspect(root(name))?.isDirectory()))
+  const selected = options.harnesses ?? (options.all || options.list ? HARNESSES : HARNESSES.filter(name => {
+    const entry = inspect(root(name))
+    return entry?.isDirectory() || entry?.isSymbolicLink()
+  }))
   const targets = selected.length ? selected : ['agents'] as const
   const results = targets.map(harness => {
     const target = destination(root(harness))

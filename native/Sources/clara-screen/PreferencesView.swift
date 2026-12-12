@@ -40,6 +40,8 @@ final class PreferencesTabs: NSTabViewController {
     transitionOptions = []
     for pane in Pane.allCases {
       let host = NSHostingController(rootView: PreferencesView(controller: controller, pane: pane))
+      // AppKit propagates the selected controller's title to the window.
+      host.title = pane.title
       host.sizingOptions = []
       let item = NSTabViewItem(viewController: host)
       item.identifier = pane.title
@@ -107,6 +109,14 @@ private struct HelperStatus: View {
   }
 }
 
+private func preferenceSwitch(_ label: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
+  HStack {
+    Text(label).accessibilityHidden(true)
+    Spacer()
+    Toggle(label, isOn: isOn).labelsHidden()
+  }
+}
+
 private struct GeneralPreferences: View {
   @ObservedObject var controller: SetupController
   @AppStorage(PreferencesState.cursorVisible) private var cursorVisible = true
@@ -128,15 +138,17 @@ private struct GeneralPreferences: View {
       startup
       Divider()
       Text("Agent Cursor & Overlays").font(.headline)
-      Toggle("Show agent cursor and action pill", isOn: $cursorVisible)
-      LabeledContent("Keep cursor visible between actions") {
-        Picker("Cursor duration", selection: $linger) {
+      preferenceSwitch("Show agent cursor and action pill", isOn: $cursorVisible)
+      HStack {
+        Text("Keep cursor visible between actions").accessibilityHidden(true)
+        Spacer()
+        Picker("Keep cursor visible between actions", selection: $linger) {
           ForEach(PreferencesState.lingerOptions, id: \.self) { seconds in
             Text(seconds == PreferencesState.defaultLinger ? "15 s (Continuous)" : "\(seconds.formatted()) s").tag(seconds)
           }
         }.labelsHidden().fixedSize()
       }.disabled(!cursorVisible)
-      Toggle("Outline leased windows", isOn: $outlines)
+      preferenceSwitch("Outline leased windows", isOn: $outlines)
       Text("Press ⌃⌥⌘. (Control-Option-Command-Period) to stop all agents.")
         .font(.callout).foregroundStyle(.secondary)
     }
@@ -145,12 +157,15 @@ private struct GeneralPreferences: View {
   @ViewBuilder private var startup: some View {
     let login = controller.state.launchAtLogin
     switch login {
-    case .managed:
-      LabeledContent("Launch at Login", value: "Managed by a LaunchAgent")
-    case .unavailable:
-      LabeledContent("Launch at Login", value: "Unavailable in this build")
+    case .managed, .unavailable:
+      HStack {
+        Text("Launch at Login")
+        Spacer()
+        Text(login == .managed ? "Managed by a LaunchAgent" : "Unavailable in this build")
+          .foregroundStyle(.secondary)
+      }
     default:
-      Toggle("Launch at Login", isOn: Binding(
+      preferenceSwitch("Launch at Login", isOn: Binding(
         get: { login == .enabled || login == .requiresApproval }, set: controller.setLogin
       ))
       if login == .requiresApproval {
@@ -265,9 +280,9 @@ private struct UpdatePreferences: View {
       }
       Text(status).foregroundStyle(.secondary)
       Divider()
-      Toggle("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
+      preferenceSwitch("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
         .disabled(updater.disabledReason != nil)
-      Toggle("Automatically download updates", isOn: $updater.automaticallyDownloadsUpdates)
+      preferenceSwitch("Automatically download updates", isOn: $updater.automaticallyDownloadsUpdates)
         .disabled(!updater.allowsAutomaticUpdates)
     }
   }

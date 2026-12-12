@@ -131,13 +131,25 @@ final class HandoffView: NSView {
 }
 
 final class Overlay {
-  private var cursorVisible: Bool { UserDefaults.standard.object(forKey: "ClaraScreen.cursorVisible") as? Bool ?? true }
+  private var cursorVisible: Bool { UserDefaults.standard.object(forKey: PreferencesState.cursorVisible) as? Bool ?? true }
   private var lingerSeconds: TimeInterval {
-    CursorPath.lingerSeconds(UserDefaults.standard.object(forKey: "ClaraScreen.cursorLingerSeconds") as? Double)
+    CursorPath.lingerSeconds(UserDefaults.standard.object(forKey: PreferencesState.cursorLingerSeconds) as? Double)
   }
-  private var outlinesVisible: Bool { UserDefaults.standard.object(forKey: "ClaraScreen.windowOutlinesVisible") as? Bool ?? true }
+  private var outlinesVisible: Bool { UserDefaults.standard.object(forKey: PreferencesState.windowOutlinesVisible) as? Bool ?? true }
   private var lastLinger: TimeInterval?
   private var isStopped = false
+  private var preferencesObserver: NSObjectProtocol?
+
+  init() {
+    // A parked cursor can outlive its lease. Restack dispatches to the main queue.
+    preferencesObserver = NotificationCenter.default.addObserver(
+      forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: nil
+    ) { [weak self] _ in self?.restack() }
+  }
+
+  deinit {
+    if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }
+  }
 
   struct AgentViews { var cursor: NSPanel; var arrow: ArrowView; var pill: NSPanel; var pillView: PillView; var at: CGPoint; var token = 0
     /// When the cursor was last shown for an action; nil until it has a position worth remembering.

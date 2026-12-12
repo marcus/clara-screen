@@ -122,6 +122,46 @@ test('install-skill lists all paths without writing and detects existing directo
   assert.equal(existsSync(join(home, '.codex')), false)
 })
 
+test('install-skill discovers an in-home harness link and installs into its real directory', () => {
+  const home = mkdtempSync(join(scratch, 'skill-'))
+  const dotfiles = join(home, 'dotfiles')
+  mkdirSync(join(dotfiles, '.claude'), { recursive: true })
+  symlinkSync('dotfiles/.claude', join(home, '.claude'))
+  const path = skillPath(home, 'claude')
+  assert.deepEqual(installSkill({ home, dryRun: true }).results, [{ harness: 'claude', path, status: 'would-install' }])
+  assert.equal(existsSync(path), false)
+  assert.deepEqual(installSkill({ home }).results, [{ harness: 'claude', path, status: 'installed' }])
+  assert.equal(readFileSync(skillPath(dotfiles, 'claude'), 'utf8'), skillSource)
+  assert.equal(installSkill({ home, list: true }).results[0]!.status, 'current')
+  assert.equal(installSkill({ home }).results[0]!.status, 'unchanged')
+})
+
+test('install-skill skips harness links that escape home, even through another link or with --force', () => {
+  const home = mkdtempSync(join(scratch, 'skill-'))
+  const outside = home + '-outside'
+  mkdirSync(outside)
+  symlinkSync(outside, join(home, 'dotfiles'))
+  symlinkSync('dotfiles', join(home, '.claude'))
+  assert.deepEqual(installSkill({ home }).results.map(r => [r.harness, r.status]), [['claude', 'skipped']])
+  assert.equal(installSkill({ home, harnesses: ['claude'], force: true }).results[0]!.status, 'skipped')
+  assert.equal(installSkill({ home, list: true }).results[0]!.status, 'skipped')
+  assert.deepEqual(readdirSync(outside), [])
+})
+
+test('install-skill rejects linked receipts even under a valid harness link', () => {
+  const home = mkdtempSync(join(scratch, 'skill-'))
+  const path = skillPath(home, 'claude')
+  mkdirSync(join(home, 'config'))
+  symlinkSync('config', join(home, '.claude'))
+  mkdirSync(dirname(path), { recursive: true })
+  const local = join(home, 'checksum')
+  writeFileSync(local, 'local')
+  symlinkSync(local, join(dirname(path), '.clara-screen.sha256'))
+  assert.equal(installSkill({ home, force: true }).results[0]!.status, 'skipped')
+  assert.equal(existsSync(path), false)
+  assert.equal(readFileSync(local, 'utf8'), 'local')
+})
+
 test('install-skill updates a previous managed version and preserves foreign files and links', () => {
   const home = mkdtempSync(join(scratch, 'skill-'))
   const old = skillPath(home, 'codex'), local = skillPath(home, 'cursor')
@@ -130,7 +170,8 @@ test('install-skill updates a previous managed version and preserves foreign fil
   writeFileSync(old, 'older version')
   writeFileSync(join(dirname(old), '.clara-screen.sha256'), createHash('sha256').update('older version').digest('hex'))
   writeFileSync(local, 'my own skill')
-  symlinkSync(join(home, '.cursor'), join(home, '.claude'))
+  mkdirSync(join(home, '.claude'))
+  symlinkSync(join(home, '.cursor', 'skills'), join(home, '.claude', 'skills'))
   const link = skillPath(home, 'agents')
   mkdirSync(dirname(link), { recursive: true })
   symlinkSync(local, link)
