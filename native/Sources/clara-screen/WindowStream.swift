@@ -15,6 +15,7 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
   let config: FrameStreamConfig
   let window: WindowInfo
   let region: StreamRegion?
+  private(set) var fullSize = (width: 0, height: 0)
   private let state = NSCondition()
   private var capture: SCStream?
   private var started = false
@@ -53,7 +54,9 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     }
     let filter = SCContentFilter(desktopIndependentWindow: target)
     let c = SCStreamConfiguration()
-    let size = region?.outputSize(edge: config.maxEdge) ?? Shot.outputSize(points: window.frame.size, scale: CGFloat(filter.pointPixelScale), edge: config.maxEdge)
+    // A whole window is capped at its native resolution, even when an ROI is upscaled.
+    fullSize = Shot.outputSize(points: window.frame.size, scale: CGFloat(filter.pointPixelScale), edge: config.maxEdge)
+    let size = region?.outputSize(edge: config.maxEdge) ?? fullSize
     guard size.width > 0, size.height > 0 else { throw ScreenError(.noWindow, "window has no capture area") }
     switch Shot.windowFit(content: filter.contentRect, window: window.frame, scale: 1) {
     case .exact:
@@ -334,6 +337,7 @@ final class WindowStreams {
       var reply: JSON = ["stream": id, "window": Int(w.id), "frame": rectJSON(w.frame), "width": first.image.width,
               "height": first.image.height, "fps": config.fps]
       if let region {
+        reply["full_stream_size"] = ["width": stream.fullSize.width, "height": stream.fullSize.height]
         let rect = region.local
         reply["roi"] = ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
       }

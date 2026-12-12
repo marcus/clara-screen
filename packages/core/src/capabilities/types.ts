@@ -4,7 +4,7 @@
  * their own opinion.
  */
 import { ScreenRefusal } from '../types.ts'
-import type { Frame, Point, WindowInfo } from '../types.ts'
+import type { Frame, Point, Size, WindowInfo } from '../types.ts'
 
 /** Where input lands. Only `local-macos` shares a pointer with a person. */
 export type SurfaceTarget = 'local-macos' | 'headless-cdp' | 'tart-vm' | 'linux-wayland'
@@ -177,6 +177,24 @@ export interface ActResult {
 /** A rect of a surface in frame pixels, top left origin. */
 export interface CaptureRect { x: number; y: number; w: number; h: number }
 
+/** Stream geometry before the model selects a capture. Only windowFrame has a global origin. */
+export interface VlaSurfaceView {
+  windowFrame: Frame
+  requestedRoi: Frame | null
+  effectiveRoi: Frame
+  fullStreamSize: Size
+  /** Older helpers do not report the display's native pixel limit. */
+  fullStreamSizeEstimated?: true
+}
+
+// Dexter protocol 106 does not advertise its served grids in server_config.
+// Choose the smallest padded area containing both the stream and one complete grid.
+const GRIDS = [[800, 608], [864, 576], [896, 544], [960, 512]] as const
+export function fitVlaDisplay(width: number, height: number): Size {
+  const candidates = GRIDS.map(([w, h]) => ({ width: Math.max(width, w), height: Math.max(height, h) }))
+  return candidates.reduce((best, size) => size.width * size.height < best.width * best.height ? size : best)
+}
+
 export interface MouseState { x: number; y: number; left: boolean; right: boolean }
 
 /**
@@ -188,6 +206,10 @@ export interface VlaSurface {
   readonly width: number
   readonly height: number
   readonly mouse: Readonly<MouseState>
+  readonly view?: VlaSurfaceView
+  /** A foreground helper can report no focus change even when no act completed. */
+  readonly foreground?: boolean
+  readonly tookFocus?: boolean | null
   /** Source capture behind the last JPEG. Absent for surfaces without source identity. */
   readonly lastFrame?: { sourceSeq?: number; frameAgeMs?: number }
   /** Map surface pixels (including any model crop offset) to window-local points. */

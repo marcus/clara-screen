@@ -509,7 +509,12 @@ test('a refused view is reported without tripping the breaker', async () => {
   const mock = await mockVlaServer({ refuseView: 'view too large' })
   try {
     const vla = new VlaBackend({ endpoints: [mock.url] })
-    await assert.rejects(vla.run(new FakeSurface(), 'Click "Save"'), (e: unknown) => refusal('vla_unavailable')(e) && /view too large/.test((e as Error).message))
+    const surface = Object.assign(new FakeSurface(), { foreground: true, tookFocus: false })
+    await assert.rejects(vla.run(surface, 'Click "Save"'), (e: ScreenRefusal) => {
+      assert.deepEqual([e.code, e.detail?.reason, e.detail?.tookFocus, e.detail?.focusRestored], ['vla_unavailable', 'view_refused', false, null])
+      assert.match(e.message, /view too large/)
+      return true
+    })
     assert.equal(vla.status().endpoints[0]!.circuit, 'closed')
   } finally { await mock.close() }
 })
@@ -1030,4 +1035,19 @@ test('an interrupted drag keeps the original refusal, identifies the last delive
   })
   assert.deepEqual(surface.events, ['down 80,60', 'move 320,240', 'up 320,240'])
   assert.equal(vla.status().endpoints[0]!.circuit, 'closed')
+})
+
+test('a live press that throws before updating the mouse still blocks replay for either button', async () => {
+  for (const left of [true, false]) {
+    const { vla } = scriptedModel({ hz: 30, advanceClock: true, answer: () => ({ rows: [[0.25, 0.75, +left, +!left, 0]] }) })
+    const surface = new FakeSurface()
+    surface.failMouse = new Error('lost acknowledgement')
+    await assert.rejects(vla.run(surface, 'Press'), (e: ScreenRefusal) => {
+      assert.deepEqual([e.code, e.retryable, e.detail?.partialDelivery], ['unavailable', false, true])
+      assert.deepEqual(e.detail?.dragStart, { x: 200, y: 450 })
+      assert.deepEqual(e.detail?.dragEnd, e.detail?.dragStart)
+      return true
+    })
+    assert.deepEqual(surface.points, [])
+  }
 })

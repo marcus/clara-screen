@@ -11,7 +11,7 @@ import {
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
-import { IntentRouter } from '../src/router/index.ts'
+import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
 
@@ -297,7 +297,7 @@ test('a window stream is a VlaSurface: frames carry the cursor, a press and rele
 })
 
 /** A pointer model in memory: it answers every request with the rows that are left, as soon as it is asked. */
-function pointerModel(rows: VlaRow[] = [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]], capture?: CaptureRect) {
+function pointerModel(rows: VlaRow[] = [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]], capture?: CaptureRect, minimumHeight = 0) {
   const model = { instructions: [] as string[], observations: [] as VlaObs[] }
   const connect: VlaConnector = async () => {
     const inbox: Uint8Array[] = []
@@ -307,7 +307,8 @@ function pointerModel(rows: VlaRow[] = [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0]
       send(data) {
         const m = decodeVla(data)
         if (m.type === 'config') push({ type: 'server_config', protocol_version: 106, control_hz: 1000, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [] })
-        else if (m.type === 'view') push({ type: 'view_set', capture: capture ?? m.wanted })
+        else if (m.type === 'view') push(m.wanted.h < minimumHeight
+          ? { type: 'view_refused', reason: 'too short' } : { type: 'view_set', capture: capture ?? m.wanted })
         else if (m.type === 'warmup') push({ type: 'warmup_done' })
         else if (m.type === 'session_begin') push({ type: 'session_ready', session_id: m.session_id })
         else if (m.type === 'session_end') push({ type: 'session_ended', session_id: m.session_id })
@@ -359,16 +360,16 @@ test('a pointer model result carries what the helper said its act did: the effec
   assert.deepEqual(taken.map(r => [r.effect, r.tookFocus, r.focusRestored]), [['changed', true, true], ['changed', true, true]])
   assert.deepEqual([foreground.tookFocus, foreground.lastAct?.effect], [true, 'changed'])
 
-  // Any act that took the foreground counts, not only the last; and an instruction that sent nothing reports nothing,
-  // even on a surface whose earlier instruction did.
+  // Any act that took the foreground counts. An idle instruction explicitly reports
+  // no take even on a surface whose earlier instruction took focus.
   const mixed = streamingHelper((f, n) => n === 0 ? { method_used: f.method, effect: 'changed', took_focus: true, focus_restored: false } : { method_used: f.method, effect: 'unknown', took_focus: false })
   const scrolled = pointerModel([[0.5, 0.5, 0, 0, -1], [0.5, 0.5, 0, 0, -1], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]])
   const two = await scrolled.vla.run(await HelperVlaSurface.open(new HelperClient(mixed), { window: 11, method: 'foreground', repaintWaitMs: 1 }), 'Scroll down and click "Next"')
   assert.deepEqual(mixed.of('act').map(a => a.act), ['scroll', 'scroll', 'click'])
-  assert.deepEqual([two.effect, two.tookFocus, 'focusRestored' in two], ['unknown', true, false])
+  assert.deepEqual([two.effect, two.tookFocus, two.focusRestored], ['unknown', true, null])
   const still = pointerModel([[0.5, 0.5, 0, 0, 0]])
   const idle = await still.vla.runSequence(foreground, ['Look at the page'], { timeoutMs: 15 })
-  assert.deepEqual([idle[0]!.outcome, 'effect' in idle[0]!, 'tookFocus' in idle[0]!], ['timeout', false, false])
+  assert.deepEqual([idle[0]!.outcome, 'effect' in idle[0]!, idle[0]!.tookFocus, idle[0]!.focusRestored], ['timeout', false, false, null])
 })
 
 test('a pointer model that drags in a background window is refused as needs_foreground, and the endpoint stays in service', async () => {
@@ -1139,7 +1140,10 @@ test('a stream maps ROI pixels to window points on either display, using the con
     const surface = await HelperVlaSurface.open(new HelperClient(port), {
       window: 11, method: 'foreground', foregroundLease: 'fg', livePointer: true, roi: requested,
     })
-    assert.deepEqual(port.of('stream_start')[0]!.roi, requested)
+    const padded = 800 * 512 / 960
+    assert.deepEqual(port.of('stream_start')[0]!.roi, { ...requested, height: padded, y: 100 - (padded - 240) / 2 })
+    assert.deepEqual(surface.view.requestedRoi, requested)
+    assert.deepEqual(surface.view.effectiveRoi, roi)
     for (const [x, y, px, py] of [[0, 0, 240, 100], [640.5, 100.5, 560.25, 150.25], [-4, 500, 240, 339.5], [1280, -5, 879.5, 100]]) {
       await surface.applyMouse(x, y, false, false, 0)
       await surface.captureJpeg()
@@ -1176,6 +1180,12 @@ test('model crop and ROI compose in both directions, with source accounting acro
   })
   const { model, vla } = pointerModel([[-1, 2, 0, 0, 0], [0.5, 0.75, 1, 0, 0], [0.4, 0.4, 0, 0, 0]], crop)
   const result = await vla.run(surface, 'Click', { trace: true })
+  assert.deepEqual(result.view, {
+    windowFrame: { x: -3080, y: 100, width: 3008, height: 1662 }, requestedRoi: roi, effectiveRoi: roi,
+    fullStreamSize: { width: 1280, height: 707 }, fullStreamSizeEstimated: true,
+    surfaceSize: { width: 1280, height: 640 }, capture: crop, streamSize: { width: 1200, height: 560 },
+    magnification: 3008 / 320,
+  })
   assert.deepEqual(result.endWindow, { x: 2827, y: 525 })
   assert.deepEqual(port.of('pointer_step').map(step => [step.x, step.y, step.left]), [
     [2677, 559.75, false], [2827, 525, true], [2827, 525, false],
@@ -1244,5 +1254,180 @@ test('a refused live button-up still requests release and reports the last confi
   })
   assert.deepEqual(port.of('pointer_release'), [{ lease: 'fg' }])
   assert.equal(surface.mouse.left, false)
+  await surface.close()
+})
+
+test('VLA records the requested and effective region, actual JPEG and native full-window scale', async () => {
+  const frame = { x: -2090, y: 70, width: 1058, height: 800 }
+  const fullStreamSize = { width: 1058, height: 800 } // native 1x display, below the 1280 cap
+  const wide = { x: 90, y: 492, width: 410, height: 145 }
+  const padded = 410 * 512 / 960
+  const tall = { x: 600, y: 120, width: 40, height: 400 }
+  const fontBook = { x: 403, y: 0, width: 465, height: 255 }
+  for (const [requested, effective, size] of [
+    [wide, { ...wide, y: 492 - (padded - 145) / 2, height: padded }, { width: 1280, height: 683 }],
+    [{ ...wide, y: 0 }, { ...wide, y: 0, height: padded }, { width: 1280, height: 683 }],
+    [{ ...wide, y: 740 }, { ...wide, y: 800 - padded, height: padded }, { width: 1280, height: 683 }],
+    [tall, { ...tall, x: 495, width: 250 }, { width: 800, height: 1280 }],
+    [{ ...tall, x: -5 }, { ...tall, x: 0, width: 250 }, { width: 800, height: 1280 }],
+    [{ ...tall, x: 1040 }, { ...tall, x: 808, width: 250 }, { width: 800, height: 1280 }],
+    [fontBook, fontBook, { width: 1280, height: 702 }],
+    [undefined, undefined, fullStreamSize],
+  ] as const) {
+    const port = new MemoryHelper((op, fields) => {
+      if (op === 'window_info') return { window: { window: 11, frame } }
+      if (op === 'stream_start') {
+        assert.deepEqual(fields.roi, effective)
+        return { stream: 'R', frame, roi: fields.roi, ...size, full_stream_size: fullStreamSize }
+      }
+      if (op === 'stream_frame') return { seq: 1, ...size, jpeg_base64: 'AQ==' }
+      return {}
+    })
+    port.hello.capabilities = { window_info: true, pointer_step: true }
+    const surface = await HelperVlaSurface.open(new HelperClient(port), {
+      window: 11, method: 'foreground', foregroundLease: 'fg', roi: requested,
+    })
+    const { model, vla } = pointerModel([[0.25, 0.75, 1, 0, 0], [0.25, 0.75, 0, 0, 0]])
+    const run = await vla.run(surface, 'Click')
+    const rect = effective ?? { ...frame, x: 0, y: 0 }
+    assert.deepEqual(run.view, {
+      windowFrame: frame, requestedRoi: requested ?? null, effectiveRoi: rect, streamSize: size, fullStreamSize,
+      magnification: Math.max(size.width, size.height) / Math.max(rect.width, rect.height),
+      surfaceSize: size, capture: { x: 0, y: 0, w: size.width, h: size.height },
+    })
+    const expected = { x: rect.x + rect.width * 0.25, y: rect.y + rect.height * 0.75 }
+    assert.deepEqual(run.endWindow, expected)
+    assert.deepEqual(port.of('stream_frame').at(-1)!.cursor, expected)
+    assert.deepEqual(port.of('pointer_step').map(({ x, y }) => ({ x, y })), [expected, expected])
+    assert.deepEqual(model.observations.at(-1)!.state.slice(0, 2), [0.25, 0.75])
+    await surface.close()
+  }
+})
+
+test('a window thinner than a served grid fills the remaining JPEG with black and clamps input to real pixels', async () => {
+  const frame = { x: -1800, y: 80, width: 1280, height: 160 }
+  const port = new MemoryHelper((op, fields) => {
+    if (op === 'window_info') return { window: { frame } }
+    if (op === 'stream_start') return { stream: 'R', frame, roi: fields.roi, width: 1280, height: 160 }
+    if (op === 'stream_frame') return { seq: 1, width: fields.crop.w, height: fields.crop.h, jpeg_base64: 'AQ==' }
+    return {}
+  })
+  port.hello.capabilities = { window_info: true, pointer_step: true }
+  const surface = await HelperVlaSurface.open(new HelperClient(port), {
+    window: 11, method: 'foreground', foregroundLease: 'fg', roi: { x: 0, y: 50, width: 1280, height: 30 },
+  })
+  const { vla } = pointerModel([[0.25, 0.75, 1, 0, 0], [0.25, 0.75, 0, 0, 0]], undefined, 512)
+  const run = await vla.run(surface, 'Click')
+  assert.deepEqual(run.view.effectiveRoi, { x: 0, y: 0, width: 1280, height: 160 })
+  assert.deepEqual(run.view.streamSize, { width: 1280, height: 512 })
+  assert.deepEqual(port.of('stream_frame')[0]!.crop, { x: 0, y: 0, w: 1280, h: 512 })
+  assert.deepEqual(run.endWindow, { x: 320, y: 159 })
+  await surface.close()
+})
+
+test('foreground no_progress and timeout preserve a take and real lease handback, or explicitly report no take', async () => {
+  const caller = { id: 'agent-a', name: 'Agent A', colour: '#e55' }
+  for (const stalled of [true, false]) for (const restored of [true, false, undefined]) {
+    const port: MemoryHelper = new MemoryHelper(op => {
+      if (op === 'windows') return { windows: [mail] }
+      if (op === 'stream_start') return { stream: 'S', frame: mail.frame, width: 800, height: 600 }
+      if (op === 'stream_frame') return { seq: 1, jpeg_base64: 'AQ==' }
+      if (op === 'pointer_step') return { took_focus: restored !== undefined && port.of(op).length === 1 }
+      if (op === 'lease_clear') return { focus_restored: restored }
+      return {}
+    })
+    port.hello.capabilities = { pointer_step: true, foreground_restore: true }
+    const { connect } = pointerModel([[0.5, 0.5, 0, 0, 0]])
+    let now = 0
+    const vla = new VlaBackend({ endpoints: ['ws://test/ws'], connect, now: () => now,
+      sleep: async ms => { now += ms; await new Promise<void>(resolve => setImmediate(resolve)) } })
+    const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: port, vla }), userActive: () => false })
+    try {
+      const [run] = await session.vla(caller, { window: 11, instruction: 'Click', foreground: true, timeoutMs: 20,
+        noProgress: stalled ? { windowMs: 2, minCalls: 2 } : false })
+      assert.deepEqual([run.outcome, run.tookFocus, run.focusRestored], [stalled ? 'no_progress' : 'timeout', restored !== undefined, restored])
+      assert.equal(port.of('lease_clear').length, 1)
+    } finally { await session.close() }
+  }
+})
+
+test('a missing live press reply stops routing and preserves the first take and failed restoration', async () => {
+  const caller = { id: 'agent-a', name: 'Agent A', colour: '#e55' }
+  const port = new MemoryHelper((op, fields) => {
+    if (op === 'windows') return { windows: [mail] }
+    if (op === 'stream_start') return { stream: 'S', frame: mail.frame, width: 800, height: 600 }
+    if (op === 'stream_frame') return { seq: 1, jpeg_base64: 'AQ==' }
+    if (op === 'pointer_step') {
+      if (fields.left) throw new ScreenRefusal('timeout', 'Lost press reply', { retryable: true })
+      return { took_focus: true }
+    }
+    if (op === 'lease_clear') return { focus_restored: false }
+    return {}
+  })
+  port.hello.capabilities = { pointer_step: true, foreground_restore: true }
+  const { vla } = pointerModel([[0.5, 0.5, 0, 0, 0], [0.25, 0.75, 1, 0, 0]])
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: port, vla }), userActive: () => false })
+  try {
+    const routed = await session.intent(caller, { window: 11, verb: 'drag', from: { point: { x: 200, y: 450 } },
+      to: { point: { x: 600, y: 100 } }, hint: 'Drag card' })
+    assert.deepEqual([routed.ok, routed.triedBackends, routed.error?.retryable], [false, ['vla+foreground'], false])
+    const detail = routed.error!.detail!
+    assert.deepEqual([detail.partialDelivery, detail.tookFocus, detail.focusRestored], [true, true, false])
+    assert.deepEqual([detail.dragStart, detail.dragEnd, detail.displacement], [{ x: 200, y: 450 }, { x: 200, y: 450 }, { dx: 0, dy: 0 }])
+    assert.equal(port.of('act').length, 0)
+    assert.ok(port.of('pointer_release').length)
+    await assert.rejects(session.vla(caller, { window: 11, instruction: 'Drag', foreground: true }), (e: ScreenRefusal) => {
+      assert.deepEqual([e.code, e.detail?.partialDelivery, e.detail?.tookFocus, e.detail?.focusRestored], ['timeout', true, true, false])
+      return true
+    })
+  } finally { await session.close() }
+})
+
+test('foreground stream refusal, missing first reply and a later error preserve distinct focus evidence', async () => {
+  for (const failure of ['open', 'first', 'later']) {
+    let steps = 0
+    const port = new MemoryHelper(op => {
+      if (op === 'stream_start') {
+        if (failure === 'open') throw new ScreenRefusal('no_grant', 'Screen recording denied')
+        return { stream: 'S', frame: mail.frame, width: 800, height: 600 }
+      }
+      if (op === 'stream_frame') return { seq: 1, jpeg_base64: 'AQ==' }
+      if (op === 'pointer_step') {
+        if (++steps === 1 && failure === 'later') return { took_focus: true, focus_restored: false }
+        throw new ScreenRefusal('timeout', 'Missing reply')
+      }
+      return {}
+    })
+    const { vla } = pointerModel([[0.5, 0.5, 0, 0, 0], [0.25, 0.25, 0, 0, 0]])
+    await assert.rejects(async () => {
+      const surface = await HelperVlaSurface.open(new HelperClient(port), {
+        window: 11, method: 'foreground', foregroundLease: 'fg', livePointer: true,
+      })
+      try { await vla.run(surface, 'Click') } finally { await surface.close() }
+    }, (error: ScreenRefusal) => {
+      assert.equal(error.code, failure === 'open' ? 'no_grant' : 'timeout')
+      assert.deepEqual([error.detail?.tookFocus, error.detail?.focusRestored],
+        failure === 'open' ? [false, null] : failure === 'first' ? [null, null] : [true, false])
+      assert.equal(error.detail?.partialDelivery, undefined)
+      return true
+    })
+  }
+})
+
+test('grid fitting cannot bring an off-window region into view or certify mismatched JPEG sizes', async () => {
+  const port = new MemoryHelper(op => {
+    if (op === 'window_info') return { window: mail }
+    if (op === 'stream_start') return { stream: 'S', frame: mail.frame, width: 800, height: 600 }
+    if (op === 'stream_frame') return { seq: 1, width: 800, height: 601, jpeg_base64: 'AQ==' }
+    return {}
+  })
+  port.hello.capabilities = { window_info: true }
+  const helper = new HelperClient(port)
+  await assert.rejects(HelperVlaSurface.open(helper, {
+    window: 11, roi: { x: 0, y: 605, width: 600, height: 10 },
+  }), refusal('bad_request'))
+  assert.deepEqual(port.of('stream_start'), [])
+  const surface = await HelperVlaSurface.open(helper, { window: 11 })
+  await assert.rejects(surface.captureJpeg(), (e: ScreenRefusal) => e.detail?.reason === 'stream_size_mismatch')
   await surface.close()
 })
