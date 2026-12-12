@@ -136,7 +136,9 @@ final class FakeMac: Platform {
     let p = probes.removeFirst(); return (p, p)
   }
   var glides: [CGPoint?] = []
+  var cursorInterruptions: [Bool] = []
   func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)") }
+  func finishCursor(agent: Agent, interrupted: Bool) { cursorInterruptions.append(interrupted) }
   var onPause: (() -> Void)?
   func pause(_ seconds: Double) { onPause?() }
   /// Menu items by key equivalent; a hit is logged and its path returned.

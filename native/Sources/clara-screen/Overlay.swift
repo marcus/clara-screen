@@ -131,11 +131,33 @@ final class HandoffView: NSView {
 }
 
 final class Overlay {
+  private var cursorVisible: Bool { UserDefaults.standard.object(forKey: "ClaraScreen.cursorVisible") as? Bool ?? true }
+  private var lingerSeconds: TimeInterval {
+    CursorPath.lingerSeconds(UserDefaults.standard.object(forKey: "ClaraScreen.cursorLingerSeconds") as? Double)
+  }
+  private var outlinesVisible: Bool { UserDefaults.standard.object(forKey: "ClaraScreen.windowOutlinesVisible") as? Bool ?? true }
+  private var lastLinger: TimeInterval?
+  private var isStopped = false
+
   struct AgentViews { var cursor: NSPanel; var arrow: ArrowView; var pill: NSPanel; var pillView: PillView; var at: CGPoint; var token = 0
     /// When the cursor was last shown for an action; nil until it has a position worth remembering.
     var lastActiveAt: Date?
-    /// The pending hide after the linger; a new glide or cursor cancels it.
-    var hiding: DispatchWorkItem?
+    var name = ""
+    var activity = CursorActivity()
+    var transition: DispatchWorkItem?
+
+    mutating func begin(_ agent: Agent, label: String?) {
+      transition?.cancel(); transition = nil
+      lastActiveAt = Date()
+      activity.begin()
+      name = agent.name
+      setPill(label.map { "\(agent.name): \($0)" } ?? agent.name)
+    }
+
+    func setPill(_ text: String) {
+      let size = pillView.set(text)
+      pill.setContentSize(size); pillView.frame.size = size
+    }
   }
   private var agents: [String: AgentViews] = [:]
   private var outlines: [String: (panel: NSPanel, view: BorderView, window: UInt32)] = [:]
@@ -193,12 +215,6 @@ final class Overlay {
   /// Reduce Motion: the cursor jumps instead of gliding.
   static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-  /// Cancels a pending hide and marks the cursor active now. Main thread.
-  private func wake(_ v: inout AgentViews) {
-    v.hiding?.cancel(); v.hiding = nil
-    v.lastActiveAt = Date()
-  }
-
   private func plan(_ v: AgentViews, target: CGPoint?, window: WindowInfo) -> CursorPath.Move {
     CursorPath.plan(target: target, window: window.frame, last: v.lastActiveAt == nil ? nil : v.at,
                     age: v.lastActiveAt.map { Date().timeIntervalSince($0) }, visible: v.cursor.isVisible)
@@ -208,12 +224,11 @@ final class Overlay {
   /// target the cursor glides there along a curve from where it last was; with none (typing, keys) it stays parked.
   /// CursorPath decides the start, so a cursor hidden between calls carries on from its last place.
   func glide(agent: Agent, window: WindowInfo, to target: CGPoint?, label: String) -> Double {
-    DispatchQueue.main.sync {
+    onMain {
+      guard cursorVisible, !isStopped else { dismiss(agent.id); return 0 }
       var v = views(for: agent)
-      let size = v.pillView.set("\(agent.name): \(label)")
-      v.pill.setContentSize(size); v.pillView.frame.size = size
       let move = plan(v, target: target, window: window)
-      wake(&v)
+      v.begin(agent, label: label)
       v.token += 1
       let token = v.token
       v.at = move.to
@@ -238,43 +253,67 @@ final class Overlay {
 
   func cursor(agent: Agent, window: WindowInfo?, label: String?, visible: Bool) {
     DispatchQueue.main.async { [self] in
-      if !visible { hide(agent: agent.id); return }
+      guard visible, cursorVisible, !isStopped else { dismiss(agent.id); return }
       var v = views(for: agent)
-      if let label { let s = v.pillView.set("\(agent.name): \(label)"); v.pill.setContentSize(s); v.pillView.frame.size = s }
       if let window, !v.cursor.isVisible {
         v.token += 1   // ends a glide still running from before it was hidden
         v.at = plan(v, target: nil, window: window).to
       }
-      wake(&v)
+      v.begin(agent, label: label)
       agents[agent.id] = v
       place(v, at: v.at)
       v.cursor.orderFrontRegardless(); v.pill.orderFrontRegardless()
     }
   }
 
-  /// Hides the agent's cursor and pill. With `linger` they stay up for CursorPath.linger first, so calls in a row
-  /// (each ending its lease) do not blink the cursor; a glide or cursor meanwhile cancels the hide. Stop hides at once.
-  /// The position is kept either way, for CursorPath.memory.
-  func hide(agent id: String, linger: Bool = true) {
+  /// A read never creates views. The pending transition checks the updated
+  /// deadline when it fires, so high-rate pointer steps need no new timers.
+  func touch(agent id: String) {
     DispatchQueue.main.async { [self] in
-      guard var v = agents[id] else { return }
-      v.hiding?.cancel(); v.hiding = nil
-      if !linger || !v.cursor.isVisible {
-        v.token += 1
-        agents[id] = v
-        v.cursor.orderOut(nil); v.pill.orderOut(nil)
-        return
-      }
-      let work = DispatchWorkItem { [weak self] in
-        guard let self, var cur = self.agents[id], cur.hiding != nil else { return }
-        cur.hiding = nil; cur.token += 1
-        self.agents[id] = cur
-        cur.cursor.orderOut(nil); cur.pill.orderOut(nil)
-      }
-      v.hiding = work
+      guard var v = agents[id], v.cursor.isVisible else { return }
+      guard cursorVisible else { dismiss(id); return }
+      v.activity.touch(at: ProcessInfo.processInfo.systemUptime)
+      v.lastActiveAt = Date()
       agents[id] = v
-      DispatchQueue.main.asyncAfter(deadline: .now() + CursorPath.linger, execute: work)
     }
+  }
+
+  func hide(agent id: String, linger: Bool = true) {
+    if !linger && Thread.isMainThread { dismiss(id); return }
+    DispatchQueue.main.async { [self] in
+      guard linger, var v = agents[id], v.cursor.isVisible else { dismiss(id); return }
+      v.activity.park(at: ProcessInfo.processInfo.systemUptime)
+      agents[id] = v
+      updateCursor(id)
+    }
+  }
+
+  /// End any glide and pending transition, retaining only the remembered position.
+  private func dismiss(_ id: String) {
+    guard var v = agents[id] else { return }
+    v.transition?.cancel(); v.transition = nil
+    v.activity.stop(); v.token += 1
+    agents[id] = v
+    v.cursor.orderOut(nil); v.pill.orderOut(nil)
+  }
+
+  private func updateCursor(_ id: String) {
+    guard var v = agents[id] else { return }
+    guard cursorVisible else { dismiss(id); return }
+    v.transition?.cancel()
+    let previous = v.activity.phase
+    let delay = v.activity.advance(at: ProcessInfo.processInfo.systemUptime, linger: lingerSeconds)
+    if v.activity.phase == .hidden { dismiss(id); return }
+    if previous != v.activity.phase {
+      v.setPill(v.name)
+      place(v, at: v.at)
+    }
+    if let delay {
+      let work = DispatchWorkItem { [weak self] in self?.updateCursor(id) }
+      v.transition = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    agents[id] = v
   }
 
   var visibleAgents: [String] { onMain { agents.filter { $0.value.cursor.isVisible }.map(\.key) } }
@@ -283,6 +322,7 @@ final class Overlay {
 
   func outline(lease: String, agent: Agent, window: WindowInfo) {
     DispatchQueue.main.async { [self] in
+      guard !isStopped else { return }
       let rect = displays().cocoa(window.frame.insetBy(dx: -4, dy: -4))
       var o = outlines[lease]
       if o == nil {
@@ -295,7 +335,7 @@ final class Overlay {
       guard let o else { return }
       o.view.stroke = colour(agent.colour)
       o.panel.setFrame(rect, display: true)
-      if window.onscreen { o.panel.order(.above, relativeTo: Int(window.id)) } else { o.panel.orderOut(nil) }
+      if window.onscreen && outlinesVisible { o.panel.order(.above, relativeTo: Int(window.id)) } else { o.panel.orderOut(nil) }
       outlines[lease] = o
     }
   }
@@ -304,6 +344,18 @@ final class Overlay {
   /// macOS orders it front on a click), and an outline ordered once at lease time would end up hidden behind it.
   func restack() {
     DispatchQueue.main.async { [self] in
+      // Pick up settings changes even without another action from this agent.
+      let linger = lingerSeconds
+      if !cursorVisible {
+        for (id, v) in agents where v.cursor.isVisible { dismiss(id) }
+      } else if lastLinger != linger {
+        for (id, v) in agents where v.transition != nil { updateCursor(id) }
+      }
+      lastLinger = linger
+      guard outlinesVisible else {
+        for o in outlines.values where o.panel.isVisible { o.panel.orderOut(nil) }
+        return
+      }
       guard !outlines.isEmpty,
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
       let order = list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.intValue }
@@ -337,12 +389,9 @@ final class Overlay {
 
   func stopped(_ on: Bool) {
     DispatchQueue.main.async { [self] in
+      isStopped = on
       if !on { banner?.orderOut(nil); return }
-      for (id, var v) in agents {
-        v.hiding?.cancel(); v.hiding = nil; v.token += 1
-        agents[id] = v
-        v.cursor.orderOut(nil); v.pill.orderOut(nil)
-      }
+      for id in agents.keys { dismiss(id) }
       outlines.values.forEach { $0.panel.orderOut(nil) }; outlines = [:]
       fgBorders.forEach { $0.orderOut(nil) }; fgBorders = []
       let map = displays()

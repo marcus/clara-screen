@@ -49,6 +49,8 @@ final class Helper {
     }
     tap.onUser = { [unowned self] window, pid, kind in
       if leases.noteUserInput(window: window, now: Date(), kind: kind) {
+        let affected = leases.all.filter { $0.foreground || $0.window == window }
+        for id in Set(affected.map(\.agent.id)) { overlay.hide(agent: id, linger: false) }
         var e: JSON = ["event": "user_input", "kind": kind]
         e["window"] = window.map { Int($0) } ?? NSNull(); e["pid"] = pid.map { Int($0) } ?? NSNull()
         server.broadcast(e)
@@ -76,6 +78,18 @@ final class Helper {
 
   func handle(_ r: Request) throws -> JSON {
     if let bundles = r.strings("hidden_bundles") { streams.updateHidden(bundles) }
+    // ax and look use ax_tree and capture on the wire. Lease renewals use
+    // lease_set. A window number alone does not identify the calling agent.
+    switch r.op {
+    case "ax", "ax_tree", "look", "capture", "window_frame", "window_info", "windows",
+         "lease_set", "lease_renew", "stream_start", "stream_frame", "pointer_step", "act":
+      if let id = Agent.parse(r.raw["agent"])?.id {
+        overlay.touch(agent: id)
+      } else if let lease = r.string("lease"), let owner = leases.all.first(where: { $0.id == lease }) {
+        overlay.touch(agent: owner.agent.id)
+      }
+    default: break
+    }
     switch r.op {
     case "hello": return hello()
     case "setup":
@@ -510,9 +524,9 @@ final class Helper {
   func stop(reason: String) {
     FileManager.default.createFile(atPath: stoppedFlag, contents: Data(reason.utf8))
     let gone = leases.stop()
+    overlay.stopped(true)
     runner.foregroundStopped()
     streams.stopAll(ScreenError(.stopped, "screen control is stopped"))
-    overlay.stopped(true)
     trackLock.withLock { tracked = [:] }
     log("stopped (\(reason)); ended \(gone.count) leases")
     server.broadcast(["event": "stop_key", "reason": reason])
@@ -527,9 +541,9 @@ final class Helper {
 
   func stopAgent(_ id: String) {
     let gone = leases.clear(agent: id)
+    overlay.hide(agent: id, linger: false)
     runner.revokeForegroundGrant(agent: id)
     dropped(gone)
-    overlay.hide(agent: id, linger: false)
     server.broadcast(["event": "agent_stop", "agent": id, "leases": gone.map(\.id)])
   }
 

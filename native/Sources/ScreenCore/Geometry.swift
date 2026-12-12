@@ -206,7 +206,11 @@ public enum CursorPath {
   /// A hidden cursor's position is remembered this long.
   public static let memory: TimeInterval = 30
   /// The cursor stays up this long after its last lease ends, so one-shot calls in a row do not blink it.
-  public static let linger: TimeInterval = 1.5
+  public static let linger: TimeInterval = 15
+  public static func lingerSeconds(_ setting: Double?) -> TimeInterval {
+    guard let setting, !setting.isNaN else { return linger }
+    return min(120, max(0, setting))
+  }
   /// A parked cursor this close to the window still belongs to it.
   public static let nearWindow: CGFloat = 40
   /// A cursor with no remembered position appears this far up and left of its first target.
@@ -239,6 +243,48 @@ public enum CursorPath {
     if let known { return Move(from: known, to: target, duration: known == target ? 0 : Glide.duration(from: known, to: target)) }
     let from = CGPoint(x: target.x + entryOffset.x, y: target.y + entryOffset.y)
     return Move(from: from, to: target, duration: Glide.duration(from: from, to: target))
+  }
+}
+
+/// Per-agent cursor timing in monotonic seconds. A read extends the park
+/// without reviving a hidden cursor or extending the last action's label.
+public struct CursorActivity {
+  public enum Phase { case hidden, working, idle }
+  public private(set) var phase: Phase = .hidden
+  private var idleAt: TimeInterval?
+  private var lastTouch: TimeInterval?
+
+  public init() {}
+
+  public mutating func begin() {
+    self = CursorActivity()
+    phase = .working
+  }
+
+  public mutating func park(at now: TimeInterval) {
+    guard phase != .hidden else { return }
+    if phase == .working && idleAt == nil { idleAt = now + 1.5 }
+    lastTouch = now
+  }
+
+  public mutating func touch(at now: TimeInterval) {
+    if lastTouch != nil { lastTouch = now }
+  }
+
+  public mutating func stop() { self = CursorActivity() }
+
+  /// Apply all due changes, including when a timer fires late. Returns the
+  /// delay to the next transition, or nil while acting or hidden.
+  public mutating func advance(at now: TimeInterval, linger: TimeInterval) -> TimeInterval? {
+    guard let lastTouch else { return nil }
+    let hideAt = lastTouch + linger
+    if now >= hideAt { stop(); return nil }
+    if let idleAt {
+      if now < idleAt { return min(idleAt, hideAt) - now }
+      phase = .idle
+      self.idleAt = nil
+    }
+    return hideAt - now
   }
 }
 

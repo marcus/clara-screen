@@ -354,6 +354,10 @@ final class MacPlatform: Platform {
     if d > 0 { Thread.sleep(forTimeInterval: d) }
   }
 
+  func finishCursor(agent: Agent, interrupted: Bool) {
+    overlay.hide(agent: agent.id, linger: !interrupted)
+  }
+
   func pause(_ s: Double) { if s > 0 { Thread.sleep(forTimeInterval: s) } }
 
   func isFocusedSecure(pid: Int32) -> Bool { AX.focusedElement(pid: pid).map(AX.isSecure) ?? false }

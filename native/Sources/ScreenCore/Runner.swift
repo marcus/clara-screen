@@ -153,6 +153,7 @@ public protocol Platform: AnyObject {
   /// Shows the agent's cursor for an action. `global` nil is an action with no point (typing, keys): the cursor stays
   /// where it is rather than travelling to the window's middle.
   func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String)
+  func finishCursor(agent: Agent, interrupted: Bool)
   func pause(_ seconds: Double)
 
   /// True when the app's focused element is a password field, for stopping typing before it reaches one.
@@ -253,6 +254,7 @@ public extension Platform {
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>? { nil }
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
   func frontmostWindow(pid: Int32) -> UInt32? { nil }
+  func finishCursor(agent: Agent, interrupted: Bool) {}
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
@@ -455,7 +457,12 @@ public final class Runner<P: Platform> {
       throw ScreenError(.hiddenApp, "\(top.app) is over that point and hidden from agents")
     }
 
+    try checkCancelled(start, a, foreground)
     platform.glide(agent: lease.agent, window: w, to: globalPoint, label: describe(a, w, elementInfo))
+    defer {
+      let interrupted = !leases.armed || leases.userInputSince(start, window: a.window, foreground: foreground)
+      platform.finishCursor(agent: lease.agent, interrupted: interrupted)
+    }
     try checkCancelled(start, a, foreground)
 
     // A watch still running from an earlier action is checked once and ended, so focus is read as the user left it.
