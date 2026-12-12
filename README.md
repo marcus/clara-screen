@@ -1,112 +1,101 @@
 # Clara Screen
 
-Give an agent a window on your Mac while you keep working in another. Clara Screen reads controls, captures windows and sends input in the background, leaving your cursor and keyboard focus available. If an app needs the real pointer, a separate foreground lease governs the handoff.
+**Let your agent work in Numbers while you keep typing in your editor.** `clara-screen` drives apps on your own Mac through a CLI or a local stdio MCP server. Use it with Claude Code, Codex, Cursor or any stdio MCP client. You can switch agents and keep the same tools, app rules and window leases.
 
-Use the **CLI**, connect an agent over **stdio MCP**, or embed the **TypeScript core**. No model server is required. Add Dexter for 30 Hz visual control. On our [open macOS benchmark](#walk-into-a-bar-suite-2), it hit **3/4 visual targets on the first try**, including the tiny info button in Font Book.
+- **Keep your focus.** Clara Screen tries macOS Accessibility and window-targeted events in the background first. A lease gives one agent control of a window at a time. Using the real pointer requires a separate foreground lease. Clara Screen blocks password managers such as Passwords and 1Password by default. Press **⌃⌥⌘.** (Control + Option + Command + Period) to stop input immediately when the helper’s event tap is active.
+- **Save context.** On ten Mac tasks, `agent-desktop` returned **41× as much text** as Clara Screen (4.8 MB vs. 116 KB). Skip multi-megabyte DOM or Accessibility trees with bounded queries for specific controls and screenshots cropped to the toolbar you need.
+- **Drag by sight with [Dexter](docs/vla-dexter.md).** This optional open-weight vision-language-action (VLA) pointer model (`dexter-1-0.8b`) tracks sliders, canvas objects and tiny toolbar icons that Accessibility can miss. Run it locally at about 30 FPS. It adjusts the pointer with each frame, completing the [slider drag](#unseen-app-stress-suite) in 1–2 seconds with one call. Clara Screen magnifies your region of interest (ROI), fills the rest of the frame with black and blocks actions outside the region.
 
-[Get started](docs/getting-started.md) · [MCP setup](docs/mcp.md) · [Permissions](docs/security-and-policy.md) · [Architecture](docs/architecture.md) · [Evals](evals/README.md)
+[Install and try it](#install-and-try-it) · [Connect an agent](#connect-an-agent) · [Architecture](docs/architecture.md) · [Security and permissions](docs/security-and-policy.md)
 
-## First run
+## 10-App macOS Desktop Benchmark
 
-1. On macOS 14 or newer, look for the signed and notarized **.dmg** or **.zip** on [GitHub Releases](https://github.com/marcus/clara-screen/releases). Move Clara Screen.app to Applications and open it. If there are no release assets yet, [build from source](docs/getting-started.md#build-from-source).
-2. In **Settings → Permissions**, choose **Open Settings** for each permission. Grant **Accessibility** for controls and **Screen & System Audio Recording** for captures. Choose **Relaunch to Apply** if it appears. Once ready, Clara Screen starts in the menu bar.
-3. Open a blank TextEdit document. Use the bundled CLI in Terminal. If you built from source, use the [source CLI](docs/getting-started.md#build-from-source) instead.
+We tested System Settings, the Dock/menu bar/Control Center, Numbers, Blender, Audacity, Safari/GitHub, YouTube, Excalidraw, Freeform and TextEdit. With the same model, Clara Screen finished all ten tasks in less than half the time `agent-desktop` spent on the run.
+
+| Tool | Accuracy | Wall time | Tool output (~tokens) | Focus interruptions | Harness / surface |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`clara-screen`**<br>Sonnet 5.5, no VLA | **10 / 10 (100%)** | **9.1 min** (545 s) | **116 KB** (~29k) | **9 takes** (9/9 restored) | Any MCP client or CLI · Local Mac |
+| **`clara-screen` + Dexter**<br>4 visual tasks only | **4 / 4 (100%)** | **4.5 min** (272 s) | **59 KB** (~15k) | **10** | Any MCP client or CLI · Local Mac |
+| **Vercel `agent-desktop` 1.4.1**<br>Sonnet 5.5 | **6 / 10 (60%)** | **18.4 min** (1,102 s) | **4.8 MB** (~1.2M) | **49** headed/activate calls | Any CLI · Local Mac |
+| **Codex Computer Use**<br>`gpt-6.2-sol` | **6 / 8** ungated (2 gated, 2 failed) | **19.1 min** (1,148 s) | **222 KB** (~56k) | Unverified (no front-window readback) | Codex only · Local Mac |
+
+Dexter ran only Numbers, Blender, Excalidraw and Freeform at 28.1 FPS. Focus counts differ by tool. A headed or activation request may leave focus unchanged. A restored take still interrupts you.
+
+Token estimates use about 4 UTF-8 bytes per token of raw tool text. Separate screenshot counts were 38 for Clara Screen, 32 with Dexter, 46 for `agent-desktop` and 25 for Codex.
+
+## Unseen-App Stress Suite
+
+### One continuous slider drag inside nested iframes and a shadow DOM
+
+In Chrome, scroll a 240-row virtual list inside two nested frames and select row 173. Grab a 12 px thumb inside a shadow DOM and drag Gain from **20 to 75 ± 2** without letting go. The page records the value on release.
+
+| Tool | Result | Time | Tool calls | Where it ran |
+| --- | --- | ---: | ---: | --- |
+| **`clara-screen` + Dexter** | **Pass** (Gain 73) | **~1–2 s** drag at 29.7 FPS | **1** visual drag call | Local Mac · 30 Hz closed-loop control inside the ROI |
+| **`clara-screen`** (Sonnet 5.5, no VLA) | **Pass** (exact Gain 75) | **32 s** full task | **14** calls | Local Mac · Background scroll, foreground drag |
+| **Grok Bot** (cloud GUI agent) | **Pass** (Gain 74) | **~60 s** + ~60 s setup | **19** calls (9 actions + 10 screenshots) | Cloud VM only · Held drag across turns |
+
+Dexter started with row 173 already selected. Sonnet handled the full task on an idle Mac. Grok Bot kept the mouse down across several rounds of screenshots and pointer moves in its VM. Only the last two times include finding the row.
+
+The suite also tests a second display to the left of the main one (negative X), Finder inline rename, canceling a save with two Script Editor windows open, isolating Font Book’s toolbar with black padding and aligning text in Keynote. Clara Screen missed the Finder rename in this run, and Dexter missed a thin divider in Preview.
+
+**[Reproduce the slider run or benchmark your own agent](evals/suite2/README.md)** on a disposable Mac. Give a fresh agent one unseen task at a time. Use the same [time limits and independent checks](evals/suite2/tasks.md), then show us how you beat our results.
+
+## Install and try it
+
+1. On macOS 14 or later, get the signed and notarized **.dmg** or **.zip** from [GitHub Releases](https://github.com/marcus/clara-screen/releases). Move Clara Screen.app to Applications and open it. If app downloads aren’t available, [build from source](docs/getting-started.md#build-from-source) and use the source CLI.
+2. In **Settings → Permissions**, choose **Open Settings**. Grant **Accessibility** to read controls and send input, and **Screen & System Audio Recording** for captures. Choose **Relaunch to Apply** if prompted. The app runs in the menu bar.
+3. Open a blank TextEdit document. In Terminal, check the bundled CLI’s effective profile.
 
 ```sh
 cli="/Applications/Clara Screen.app/Contents/Resources/bin/clara-screen"
 "$cli" --profile readonly policy show
+```
+
+Confirm `profile.name` is `readonly` before continuing. Caller bindings can override the requested profile. The default `concurrent` profile allows background input. Even read-only queries can reveal private content.
+
+```sh
 "$cli" --profile readonly health
 "$cli" --profile readonly windows --app TextEdit
 ```
 
-Use the returned window number in place of `123` to inspect that window.
+Replace `123` with the returned `windows[].window` number to read a compact list of controls.
 
 ```sh
-"$cli" --profile readonly ax --window 123
+"$cli" --profile readonly ax --window 123 --skeleton
 ```
 
-To add the command to your shell, run `"$cli" install-cli` and add `~/.local/bin` to your PATH. Use `clara-screen setup` to reopen Permissions or `clara-screen setup --json` to check readiness without opening a window. See the [macOS release guide](packaging/macos/RELEASE.md) for verification and Launch at Login.
+To use the shorter command in your shell, run `"$cli" install-cli` and add `~/.local/bin` to your PATH. Run `clara-screen setup --json` to check readiness or `clara-screen setup` to open Settings.
 
-For MCP, the server command is `"$cli" mcp --profile readonly --caller mcp-client`. See [Claude Code, Codex, Cursor and generic clients](docs/mcp.md) for copyable settings.
+## Connect an agent
 
-### Teach your agent
+Use the bundled CLI as your MCP client’s stdio server. In the client configuration, replace `$cli` with its absolute path. The [MCP guide](docs/mcp.md) includes ready-to-use client configurations.
 
-Run `clara-screen install-skill` or click **Install Agent Skill…** in **Settings → Agents & MCP** in the bundled app. The [installer](docs/getting-started.md#install-the-agent-skill) detects Claude Code, Codex, Cursor and the shared `~/.agents/skills` destination. It leaves MCP configuration and macOS permissions alone.
+```sh
+"$cli" mcp --profile readonly --caller mcp-client
+```
 
-The native Settings window has four tabs. **General** controls the continuous agent cursor overlay, **Permissions** checks macOS access, **Agents & MCP** shows client setup, and **Updates** manages Sparkle 2 updates in builds with a configured feed.
+Ask the agent to check `desktop_policy`, run `desktop_health` and list TextEdit windows with `desktop_windows`. Review [profiles and app rules](docs/security-and-policy.md) before enabling input.
 
-**Check the effective profile first.** The default `concurrent` allows background input. Caller bindings take precedence over the default you select, and even read-only tools can return private content. Press **Control + Option + Command + Period** to stop helper input when its event tap is active.
+Run **`clara-screen install-skill`** or choose **Install Agent Skill…** in **Settings → Agents & MCP**. The [installer](docs/getting-started.md#install-the-agent-skill) detects Claude Code, Codex, Cursor and the shared `~/.agents/skills` directory. It leaves MCP settings and macOS grants unchanged.
 
-## Two ways to drive a window
+In Settings, **General** controls the agent cursor overlay, **Permissions** checks access, **Agents & MCP** shows client setup and **Updates** manages Sparkle 2 updates when the build has a configured feed. See the [macOS release guide](packaging/macos/RELEASE.md) for verification and Launch at Login.
 
-**Porcelain** describes the goal. **Plumbing** selects an individual action. For example, in a disposable window with a Next button, choose one of these alternatives after checking the window and its current refs.
+## How it works
+
+The [Swift helper](native/README.md) handles capture and input. The [TypeScript core](docs/architecture.md) shares routing and policy across the CLI and MCP. You can request a goal or choose a specific action. For example, with input enabled in a disposable window, use one of these commands after checking the current window and control references.
 
 ```sh
 "$cli" intent click --window 123 --target Next
 "$cli" act press --window 123 --target ref:e12 --method ax
 ```
 
-The first command can fall back to the foreground. The second requests Accessibility directly. Inspect the result and read the window again to check the outcome. Some apps activate themselves or ignore background input.
+The first command can fall back to the foreground. The second requests Accessibility directly. Some apps activate themselves or ignore background events. Read the window again to verify the result.
 
-## How it works
-
-- The [Swift helper](native/README.md) owns macOS permissions, window capture and input. It draws agent cursors and yields when you interact with a leased window.
-- The [session and policy engine](docs/security-and-policy.md) decide who can observe or act, using app rules, risk profiles, leases and optional approval and audit hooks.
-- The [router](docs/architecture.md) tries available backends for each intent. Attach Chrome DevTools Protocol for a browser target or [Dexter-1](docs/vla-dexter.md) for a visual pointer. The CLI and MCP share a tool table.
-
-## Walk into a Bar (Suite 2)
-
-Give a fresh agent one unseen task at a time. Can it use a Mac app, prove the result and leave your work alone? [Suite 2](evals/suite2/) covers **10 tasks**. Two appear in both arms. The operator records foreground requests, actual focus changes and restorations separately. The fully covered Chrome task requires **zero focus steals**, even if the agent puts Firefox back in front.
-
-### One slider, three first-try passes
-
-S07 puts a continuous slider inside a shadow DOM behind two nested iframes in Chrome. Drag Gain from **20 to 75 ± 2** and verify the value on release.
-
-| Agent and environment | Gain | Calls | Time measured |
-| --- | ---: | --- | --- |
-| Clara Screen + Dexter, local macOS | 73 | 1 `desktop_vla` | ~1–2 s for the drag at 29.73 FPS |
-| Clara Screen over MCP, Sonnet 5.5, local macOS | **75** | 14 | 32 s on an idle Mac |
-| Grok Bot cloud computer, VM | 74 | 19 (9 actions + 10 screenshots) | ~60 s for the GUI run plus ~60 s setup |
-
-The clocks cover different work. Dexter started with the row selected. The MCP agent scrolled in the background and made one foreground drag. Grok Bot adjusted the held mouse over several turns on a cloud VM without native background access to the local Mac.
-
-### Arm B · Visual pointer
-
-Thank you to the [Dexter team](https://github.com/Steelman-Labs/dexter) for `dexter-1-0.8b`. It makes 30 Hz closed-loop drags and tiny clicks possible on the local Mac desktop. Clara Screen streams a magnified region of interest (ROI) through ScreenCaptureKit, pads the rest of the frame with opaque black and enforces the action boundary. [Configure the optional model server](docs/vla-dexter.md).
-
-| Run | First-try hits | Eventual hits | Delivered FPS | Distinct FPS |
-| --- | ---: | ---: | ---: | ---: |
-| 1 · `899924b` | 0/4 | 0/4 | 23.7 | 22.1 |
-| 2 · `f54620b` | 0/4 | 2/4 | 29.49 | 28.41 |
-| 3 · `930a54b` | **3/4** | **3/4** | **29.73** | **28.46** |
-
-Hits require proof of the magnified model input. Run 1 showed one hit on screen but had 0/4 verified ROI receipts. Run 2 reached 4/4 ROI coverage and landed Chrome and Keynote on retry. It also exposed too much of Font Book outside the toolbar, prompting the padding and action guard.
-
-**Run 3 hit 75% on the first try.** Dexter released Chrome at 73, clicked the circled “i” in a 52-point-high Font Book toolbar crop with zero unintended downloads, and shifted the Keynote paragraph 811 points with one right-align click. It missed Preview’s 1-point divider.
-
-All **5/5 attempts** stayed inside the requested ROI and **5/5** mapped JPEG coordinates exactly to the window. Across 102 MCP calls there were **0 dropped replies** and **0 unintended actions**.
-
-### Arm A · Cold MCP agent
-
-At `930a54b`, Sonnet 5.5 used Clara Screen over MCP without a visual pointer model or Chrome DevTools Protocol. It passed **6/7 ungated cards** out of eight assigned. Firefox showed its first-run Terms screen, so the agent stopped before testing Chrome behind Firefox (S02).
-
-| Passed task | Time |
-| --- | ---: |
-| Preview on a secondary display at negative X | 9 s |
-| VS Code whole-word replacement | 19 s |
-| Activity Monitor PID sort in both directions and inspector | 18 s |
-| Calculator scientific memory recall | 31 s |
-| Chrome nested frames and shadow slider, exact Gain 75 in 14 calls | 32 s |
-| Script Editor canceled save with two windows | 60 s |
-
-The sole failure was S04, a Finder rename followed by native Save and Open panels. An `isFront()` check raised the window again during inline editing. A separate live check at `2fb2f18` renamed `Stage` to `Proof` in **1.2 s** without dropping a character. The original score stands.
-
-### Run it against us
-
-Clone the repo and follow the [reproduction guide](evals/suite2/README.md) on a disposable Mac. Read the [operator protocol](evals/suite2/tasks.md), generate fresh inputs with [stage.py](evals/suite2/stage.py), and use the local [bench.html](evals/suite2/bench.html) fixture for Chrome. Record Clara Screen calls with [mcp.mjs](evals/suite2/mcp.mjs) or bring your own harness. Keep the same cards, budgets and independent checks. Beat our numbers and show us what worked.
+Ordinary control needs no model server. You can attach Chrome DevTools Protocol for browser targets or [configure Dexter](docs/vla-dexter.md) for visual gestures. The [Dexter server](https://github.com/Steelman-Labs/dexter) receives frames and instructions, so choose a trusted endpoint.
 
 ## Development
 
-With Node.js 26 and a Swift toolchain, run `make check` after `npm ci`. The [eval suite](evals/README.md) measures task completion, time and focus changes separately from unit tests.
+With Node.js 26 and a Swift toolchain, run `npm ci` and `make check`. The [evaluation harness](evals/README.md) measures completion, time and focus separately from unit tests.
 
 [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE)
