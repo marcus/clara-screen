@@ -1,4 +1,5 @@
 import SwiftUI
+import ServiceManagement
 import ScreenCore
 
 /// Use the system Settings toolbar even on macOS 14, where a SwiftUI TabView
@@ -167,9 +168,13 @@ private struct GeneralPreferences: View {
     default:
       preferenceSwitch("Launch at Login", isOn: Binding(
         get: { login == .enabled || login == .requiresApproval }, set: controller.setLogin
-      ))
+      )).disabled(controller.settingLogin)
       if login == .requiresApproval {
-        Text("Allow Clara Screen in System Settings › Login Items.").font(.callout).foregroundStyle(.secondary)
+        HStack {
+          Text("Allow Clara Screen to launch at login.").foregroundStyle(.secondary)
+          Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+            .buttonStyle(.link)
+        }.font(.callout)
       }
     }
   }
