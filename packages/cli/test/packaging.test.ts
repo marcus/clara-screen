@@ -12,7 +12,9 @@ const mac = join(root, 'packaging/macos')
 const release = join(mac, 'release.sh')
 const launcher = join(mac, 'clara-screen')
 const env = { PATH: process.env.PATH, HOME: process.env.HOME, VERSION: '2.1.0', BUILD_NUMBER: '47' }
+const developerID = { APPLE_SIGNING_IDENTITY: 'Developer ID Application: Example', APPLE_NOTARY_PROFILE: 'test-profile' }
 const read = (path: string) => readFileSync(path, 'utf8')
+const dryRun = (opts: Record<string, string>) => JSON.parse(execFileSync(release, ['--dry-run'], { env: { ...env, ...opts }, encoding: 'utf8' }))
 
 test('release shell syntax, public identifiers and license attribution', () => {
   for (const file of [release, launcher, join(root, 'scripts/package-cli.sh')]) {
@@ -25,22 +27,39 @@ test('release shell syntax, public identifiers and license attribution', () => {
   assert.match(notices, /Permission is hereby granted/)
 })
 
-test('dry run describes both archives and never logs signing inputs', () => {
-  const run = (opts: Record<string, string>) => JSON.parse(execFileSync(release, ['--dry-run'], { env: { ...env, ...opts }, encoding: 'utf8' }))
-  assert.deepEqual(run({}), {
+test('dry run lists both DMG names and a signed-only appcast without logging signing inputs', () => {
+  assert.deepEqual(dryRun({}), {
     version: '2.1.0', build: '47', arch: 'arm64', bundleId: 'com.opentangle.clara-screen', signing: 'adhoc',
-    artifacts: ['clara-screen-2.1.0-macos-arm64.dmg', 'clara-screen-2.1.0-macos-arm64.zip', 'SHA256SUMS'],
+    artifacts: ['clara-screen-2.1.0-macos-arm64.dmg', 'clara-screen-macos-arm64.dmg', 'clara-screen-2.1.0-macos-arm64.zip', 'SHA256SUMS'],
   })
-  const signed = run({ ARCH: 'universal', CLARA_SCREEN_BUNDLE_ID: 'org.example.screen', APPLE_SIGNING_IDENTITY: 'Developer ID Application: Example', APPLE_NOTARY_PROFILE: 'test-profile' })
+  const signed = dryRun({ ...developerID, ARCH: 'universal', CLARA_SCREEN_BUNDLE_ID: 'org.example.screen' })
   assert.equal(signed.bundleId, 'org.example.screen')
   assert.equal(signed.signing, 'developer-id')
-  assert.match(signed.artifacts[0], /-universal\.dmg$/)
+  assert.deepEqual(signed.artifacts, ['clara-screen-2.1.0-macos-universal.dmg', 'clara-screen-macos-universal.dmg',
+    'clara-screen-2.1.0-macos-universal.zip', 'appcast.xml', 'SHA256SUMS'])
   assert.doesNotMatch(JSON.stringify(signed), /Example|test-profile/)
+})
+
+test('site and README link directly to the stable Apple silicon release asset', () => {
+  const { artifacts } = dryRun(developerID)
+  const releases = 'https://github.com/marcus/clara-screen/releases'
+  const dmg = 'clara-screen-macos-arm64.dmg'
+  assert.ok(artifacts.includes(dmg))
+  const download = `${releases}/latest/download/${dmg}`
+  const site = read(join(root, 'site/index.html'))
+  const readme = read(join(root, 'README.md'))
+  const cta = site.match(/<a\b[^>]*class="cta"[^>]*>/)?.[0]
+  assert.ok(cta?.includes(`href="${download}"`))
+  assert.ok(site.includes(`href="${releases}">All releases on GitHub`))
+  assert.ok(readme.includes(`](${download})`))
+  assert.ok(readme.includes(`[All releases on GitHub](${releases})`))
 })
 
 test('release rejects malformed metadata, incomplete credentials and ad hoc drafts before building', () => {
   for (const invalid of [{ VERSION: '../bad' }, { BUILD_NUMBER: '0' }, { ARCH: 'ppc' }, { CLARA_SCREEN_BUNDLE_ID: 'bad/id' },
-    { APPLE_SIGNING_IDENTITY: 'Apple Development: Example' }, { APPLE_SIGNING_IDENTITY: 'Developer ID Application: Example' }]) {
+    { APPLE_SIGNING_IDENTITY: 'Apple Development: Example' }, { APPLE_SIGNING_IDENTITY: 'Developer ID Application: Example' },
+    { SPARKLE_KEYCHAIN_ACCOUNT: 'adhoc' }, { ...developerID, SPARKLE_FEED_URL: 'http://example.org/appcast.xml' },
+    { ...developerID, SPARKLE_PUBLIC_ED_KEY: 'bad' }, { ...developerID, SPARKLE_GENERATE_APPCAST: 'missing-tool' }]) {
     assert.equal(spawnSync(release, ['--dry-run'], { env: { ...env, ...invalid } }).status, 2)
   }
   assert.equal(spawnSync(release, ['--draft'], { env }).status, 2)
