@@ -15,7 +15,7 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, ScreenRefusal,
   SocketHelperPort, VlaBackend, parsePolicyConfig,
 } from '../../core/src/index.ts'
-import { validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import { InitialFocusRefusal, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
 import type { Verification } from '../../core/src/router/session.ts'
 import type { ActionClass, AppLauncher, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
@@ -220,7 +220,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. When available, focusRestored reports the final handback. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
+    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
@@ -275,8 +275,11 @@ export interface BatchResult {
   stopped?: boolean
   /** Delivered acts and intents with no observed change, including unknown effects. */
   unverified?: number[]
+  /** The initial focus act changed focus, or null if the helper did not say. */
+  tookFocus?: boolean | null
   /** The foreground lease ended and the helper checked the original app. */
-  focusRestored?: boolean
+  focusRestored?: boolean | null
+  error?: BatchStepResult['error']
   verification?: Verification
   results: BatchStepResult[]
 }
@@ -368,12 +371,15 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   const unverified: number[] = []
   const results: BatchStepResult[] = []
   let failedAt: number | undefined
+  let tookFocus: boolean | null = null
+  let focusError: BatchResult['error']
   let focusRestored: boolean | undefined
   let verification: Verification | undefined
   let resolveOpened: Awaited<ReturnType<DesktopSession['watchOpened']>> | undefined
   // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
   // focus does not go back to the previous app (and close a context menu) between steps. Given back once at the end.
-  await runtime.session.withForegroundHold(runtime.caller, async beforeStep => {
+  await runtime.session.withForegroundHold(runtime.caller, async (beforeStep, taken) => {
+    tookFocus = taken
     for (const [i, call] of calls.entries()) {
       const t0 = Date.now()
       let entry: BatchStepResult
@@ -399,6 +405,11 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
         }
         const result = await callTool(runtime, call.tool, input)
+        if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
+            result.backendUsed === 'foreground' || result.backendUsed === 'vla+foreground' ||
+            (call.tool === 'desktop_vla' && input.foreground === true))) {
+          result.focusHeld = true
+        }
         entry = { tool: call.tool, ...(resolved !== undefined ? { window: resolved } : {}), ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
         if (i === lastAct && args.expect !== undefined && isObject(result)) verification = result.verification as Verification
         if (entry.ok && isMutation(call.tool)) {
@@ -421,11 +432,16 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       results.push(entry)
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
     }
-  }, restored => { focusRestored = restored }, focusWindow)
+  }, restored => { focusRestored = restored }, focusWindow).catch(error => {
+    if (!(error instanceof InitialFocusRefusal)) throw error
+    tookFocus = error.tookFocus
+    focusError = error.toJSON()
+  })
   return {
-    ...(focusRestored !== undefined ? { focusRestored } : {}),
+    ...(focusWindow !== undefined ? { tookFocus, focusRestored: focusRestored ?? null } : focusRestored !== undefined ? { focusRestored } : {}),
+    ...(focusError ? { error: focusError } : {}),
     ...(verification ? { verification } : {}),
-    ok: failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
+    ok: !focusError && failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
     ...(unverified.length ? { unverified } : {}),
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
   }

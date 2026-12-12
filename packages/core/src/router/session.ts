@@ -317,6 +317,19 @@ function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined,
 type LeaveForeground = () => Promise<boolean | undefined>
 interface ForegroundHold { depth: number; owned?: Lease }
 
+/** The helper answered the initial focus act but could not focus the target. */
+export class InitialFocusRefusal extends ScreenRefusal {
+  readonly tookFocus: boolean | null
+  constructor(window: number, result: SessionActResult) {
+    const rawError = result.raw?.error
+    const reason = result.error?.message ?? (isObject(rawError) ? rawError.message : rawError) ?? result.raw?.message
+    super(result.error?.code ?? 'no_effect', `Could not focus window ${window} before the first batch step${typeof reason === 'string' ? ': ' + reason : ''}`, {
+      detail: { window, ...(result.blockedBy ? { blockedBy: result.blockedBy } : {}) },
+    })
+    this.tookFocus = result.tookFocus ?? null
+  }
+}
+
 export class DesktopSession {
   readonly registry: CapabilityRegistry
   readonly policy: PolicyEngine
@@ -715,15 +728,16 @@ export class DesktopSession {
    * With focusWindow, authorize and focus before the first step, including a read. The outermost
    * hold releases only a lease it acquired, including on failure.
    */
-  async withForegroundHold<T>(caller: Caller, fn: (beforeStep: () => Promise<void>) => Promise<T>,
+  async withForegroundHold<T>(caller: Caller, fn: (beforeStep: () => Promise<void>, tookFocus: boolean | null) => Promise<T>,
                               onHandback?: (restored: boolean) => void, focusWindow?: number): Promise<T> {
     const hold: ForegroundHold = this.foregroundHolds.get(caller.id) ?? { depth: 0 }
     this.foregroundHolds.set(caller.id, hold)
     hold.depth += 1
     try {
-      if (focusWindow === undefined) return await fn(async () => {})
+      if (focusWindow === undefined) return await fn(async () => {}, null)
       if (!Number.isInteger(focusWindow) || focusWindow <= 0) throw new ScreenRefusal('bad_request', 'holdForeground needs a native window')
-      await this.act(caller, { window: focusWindow, act: 'focus', method: 'foreground', targetDescription: 'Keep window ' + focusWindow + ' focused during a batch' })
+      const focus = await this.act(caller, { window: focusWindow, act: 'focus', method: 'foreground', targetDescription: 'Keep window ' + focusWindow + ' focused during a batch' })
+      if (focus.ok === false || focus.raw.ok === false || focus.blockedBy) throw new InitialFocusRefusal(focusWindow, focus)
       const foreground = this.leases.get('foreground'), target = this.leases.get(focusWindow)
       return await fn(async () => {
         // Never resume an inline edit under a replacement lease after handback.
@@ -735,7 +749,7 @@ export class DesktopSession {
           await this.announce(lease)
           this.leases.touch(lease.key)
         }
-      })
+      }, focus.tookFocus ?? null)
     } finally {
       hold.depth -= 1
       if (hold.depth === 0) {

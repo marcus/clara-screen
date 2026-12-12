@@ -66,6 +66,8 @@ Commands
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
                                         --hold-foreground focuses the first target before step one for inline edits
+                                        tookFocus reports the initial change, focusHeld marks steps using the hold,
+                                        and focusRestored reports handback. A null means the helper did not report it
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         click or press before untargeted keys/type in that window stops on no_effect by default
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes

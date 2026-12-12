@@ -1388,6 +1388,24 @@ const foregroundLeases = (desktop: Desktop) => desktop.calls.filter(c => c.op ==
 const clears = (desktop: Desktop) => desktop.calls.filter(c => c.op === 'lease_clear').length
 const settle = () => new Promise(r => setTimeout(r, 5))
 
+test('a foreground hold reports only the initial focus change and stops on a refused or intercepted focus', async () => {
+  const { desktop, session } = sessionFor()
+  for (const taken of [true, false, undefined]) {
+    desktop.onAct = () => ({ took_focus: taken })
+    await session.withForegroundHold(alice, async (check, actual) => {
+      await check()
+      assert.equal(actual, taken ?? null)
+    }, undefined, MAIL)
+  }
+  for (const reply of [{ ok: false }, { blocked_by: { window: NOTES } }]) {
+    desktop.onAct = () => reply
+    await assert.rejects(session.withForegroundHold(alice, async () => assert.fail('ran before focus'), undefined, MAIL), /Could not focus/)
+    assert.equal(session.leases.holds('foreground', alice.id), false)
+  }
+  assert.equal(clears(desktop), 5)
+  await session.close()
+})
+
 test('a foreground hold takes the foreground lease once for many steps and gives it back once', async () => {
   const { desktop, session } = sessionFor()
   const fg = (window = MAIL) => session.act(alice, { act: 'click', window, target: { point: { x: 1, y: 1 } }, method: 'foreground' })

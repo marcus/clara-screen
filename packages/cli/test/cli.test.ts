@@ -1408,6 +1408,7 @@ test('holdForeground focuses before AX, keeps keys and type together and hands b
     helper.request = async (op, fields) => {
       const reply = await original(op, fields)
       if (op === 'act' && fields?.act === 'type' && fail) throw new ScreenRefusal('user_active', 'interrupted')
+      if (op === 'act') return { ...reply, took_focus: fields?.act === 'focus' }
       return op === 'lease_clear' ? { focus_restored: true } : reply
     }
     const ax = { tool: 'desktop_ax', args: { window: 11 } }
@@ -1417,7 +1418,9 @@ test('holdForeground focuses before AX, keeps keys and type together and hands b
     const call = toolCall(['batch'], { 'hold-foreground': true, steps: JSON.stringify(steps) })
     assert.equal(call.args.holdForeground, true)
     const batch = await callTool(rt, call.name, call.args) as any
-    assert.deepEqual([batch.ok, batch.focusRestored, batch.results.length], [!fail, true, fail ? 4 : 5])
+    assert.deepEqual([batch.ok, batch.tookFocus, batch.focusRestored, batch.results.length], [!fail, true, true, fail ? 4 : 5])
+    assert.equal(batch.results[0].result.focusHeld, undefined)
+    assert.deepEqual([batch.results[1].result.focusHeld, batch.results[1].result.tookFocus], [true, false])
     const sequence = helper.calls.filter(c => ['lease_set', 'act', 'lease_clear', 'ax_tree'].includes(c.op))
     assert.deepEqual(sequence.map(c => c.fields.act ?? c.op),
       ['lease_set', 'lease_set', 'focus', 'ax_tree', 'keys', 'ax_tree', 'type', ...fail ? [] : ['keys'], 'lease_clear'])
@@ -1426,6 +1429,32 @@ test('holdForeground focuses before AX, keeps keys and type together and hands b
     assert.ok(helper.of('act').every(f => f.method === 'foreground' && f.lease === window!.lease))
     assert.deepEqual(helper.of('lease_clear').map(c => c.lease), [foreground!.lease])
     assert.equal(rt.session.leases.get('foreground'), undefined)
+    await rt.session.close()
+  }
+})
+
+test('MCP distinguishes an already focused window from a refused initial focus even with continueOnError', async () => {
+  for (const ok of [true, false]) {
+    const { helper, rt } = await runtime()
+    const original = helper.request.bind(helper)
+    helper.request = async (op, fields) => {
+      const reply = await original(op, fields)
+      if (op === 'act') return { ...reply, ok, took_focus: false, ...(!ok ? { error: { message: 'dialog open' } } : {}) }
+      return reply
+    }
+    const steps = [{ tool: 'desktop_act', args: { act: 'keys', keys: ['tab'], window: 11 } }]
+    const response = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+      name: 'desktop_batch', arguments: { holdForeground: true, continueOnError: true, compact: true, steps },
+    } })
+    const { isError, structuredContent: batch } = response!.result as any
+    assert.deepEqual([isError, batch.ok, batch.tookFocus, batch.focusRestored], [!ok, ok, false, null])
+    if (ok) assert.equal(batch.results[0].result.focusHeld, true)
+    else {
+      assert.deepEqual([batch.stopped, batch.completed, batch.results], [true, 0, []])
+      assert.match(batch.error.message, /focus.*dialog open/)
+    }
+    assert.deepEqual(helper.of('act').map(a => a.act), ok ? ['focus', 'keys'] : ['focus'])
+    assert.equal(helper.of('lease_clear').length, 1)
     await rt.session.close()
   }
 })
