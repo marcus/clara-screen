@@ -713,17 +713,46 @@ export class McpServer {
   }
 }
 
+export async function closeRuntime({ session, registry }: Runtime): Promise<void> {
+  try { await session.close() } finally {
+    for (const window of registry.cdpWindows()) registry.detachCdp(window)
+    registry.helper?.port.close?.()
+  }
+}
+
+function writeLine(output: NodeJS.WritableStream, text: string): Promise<void> {
+  // The callback covers both buffered writes and writes accepted without backpressure.
+  return new Promise((resolve, reject) => output.write(text + '\n', error => error ? reject(error) : resolve()))
+}
+
 /** Serves until stdin closes. Requests run concurrently; each answer is written whole on its own line. */
-export function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout): Promise<void> {
+export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout): Promise<void> {
   const server = new McpServer(runtime)
   const lines = createInterface({ input, crlfDelay: Infinity })
   const running = new Set<Promise<void>>()
-  lines.on('line', line => {
-    if (!line.trim()) return
-    const job: Promise<void> = server.handleLine(line).then(out => { if (out) output.write(out + '\n') }, error => { process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`) }).finally(() => running.delete(job))
-    running.add(job)
-  })
-  return new Promise(resolve => lines.on('close', () => { void Promise.allSettled([...running]).then(() => runtime.session.close()).then(resolve) }))
+  let writes = Promise.resolve()
+  let failure: Error | undefined
+  const fail = (error: Error) => { failure ??= error; lines.close() }
+  output.on('error', fail)
+  try {
+    await new Promise<void>(resolve => {
+      lines.once('close', resolve)
+      lines.on('line', line => {
+        if (!line.trim() || failure) return
+        const job = server.handleLine(line).then(out => {
+          if (out) writes = writes.then(() => failure ? undefined : writeLine(output, out)).catch(fail)
+        }, error => { process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`) })
+          .finally(() => running.delete(job))
+        running.add(job)
+      })
+    })
+    await Promise.all(running)
+    await writes
+    if (failure) throw failure
+  } finally {
+    output.off('error', fail)
+    await closeRuntime(runtime)
+  }
 }
 
 /** `--name value` and `--name=value` flags for the server's own command line. */
@@ -758,8 +787,8 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
 
 if (import.meta.main) {
   process.title = 'clara-screen-mcp'
-  createRuntime(runtimeOptionsFromArgv(process.argv.slice(2))).then(runtime => serveStdio(runtime)).then(() => process.exit(0), error => {
+  createRuntime(runtimeOptionsFromArgv(process.argv.slice(2))).then(runtime => serveStdio(runtime)).catch(error => {
     process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`)
-    process.exit(1)
+    process.exitCode = 1
   })
 }

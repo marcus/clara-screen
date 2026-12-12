@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { TOOLS, VERSION, actTargetOf, callTool, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -293,7 +293,7 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       const result = await callTool(runtime, call.name, call.args)
       print(result)
       return toolFailed(call.name, result) ? 1 : 0
-    } finally { await runtime.session.close() }
+    } finally { await closeRuntime(runtime) }
   } catch (error) {
     if (error instanceof UsageError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
     print({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
@@ -303,5 +303,8 @@ export async function main(argv: readonly string[], out: (line: string) => void 
 
 if (import.meta.main) {
   process.title = 'clara-screen'
-  main(process.argv.slice(2)).then(code => process.exit(code), error => { process.stderr.write(`clara-screen: ${error instanceof Error ? error.stack : String(error)}\n`); process.exit(1) })
+  main(process.argv.slice(2)).then(code => { process.exitCode = code }, error => {
+    process.stderr.write(`clara-screen: ${error instanceof Error ? error.stack : String(error)}\n`)
+    process.exitCode = 1
+  })
 }

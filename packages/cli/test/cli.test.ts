@@ -715,6 +715,24 @@ test('malformed and unknown requests get JSON-RPC errors', async () => {
   assert.equal(await server.handleLine(JSON.stringify([{ jsonrpc: '2.0', method: 'notifications/initialized' }])), undefined)
 })
 
+test('both MCP entry points drain large replies after immediate stdin EOF', async () => {
+  const batch = Array.from({ length: 32 }, (_, id) => ({ jsonrpc: '2.0', id, method: 'tools/list' }))
+  for (const args of [[CLI, 'mcp'], [MCP]]) {
+    const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = execFile(process.execPath, args, { env: ENV, timeout: 20_000, maxBuffer: 8 * 1024 * 1024 },
+        (error, stdout, stderr) => error ? reject(error) : resolve({ stdout, stderr }))
+      child.stdin!.end(JSON.stringify(batch) + '\n' + JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'ping' }) + '\n')
+    })
+    assert.equal(stderr, '')
+    assert.ok(Buffer.byteLength(stdout) > 256 * 1024)
+    assert.ok(stdout.endsWith('\n'))
+    const lines = stdout.trimEnd().split('\n').map(line => JSON.parse(line))
+    assert.equal(lines.length, 2)
+    assert.deepEqual(lines.find(Array.isArray), batch.map(({ id }) => ({ jsonrpc: '2.0', id, result: { tools: TOOLS } })))
+    assert.deepEqual(lines.find(reply => !Array.isArray(reply)), { jsonrpc: '2.0', id: 99, result: {} })
+  }
+})
+
 test('the server speaks MCP over real stdio and exits when stdin closes', async () => {
   const child = spawn(process.execPath, [MCP], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] })
   const replies = new Map<number, any>()
