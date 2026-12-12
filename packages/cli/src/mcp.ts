@@ -177,7 +177,7 @@ export const TOOLS: readonly ToolDef[] = [
       width: { type: 'number', exclusiveMinimum: 0, description: 'New width in points. Omit to keep current width.' },
       height: { type: 'number', exclusiveMinimum: 0, description: 'New height in points. Omit to keep current height.' },
       display: { anyOf: [{ type: 'string', enum: ['main', 'secondary'] }, { type: 'integer', minimum: 1 }],
-        description: 'Main display, first secondary display or numeric display id. Centers omitted coordinates and clamps the origin to fit. Oversized windows align to the top or left.' },
+        description: 'Main display, first secondary display or numeric display id. Centers omitted coordinates and clamps the origin to the usable area, excluding the menu bar and Dock. Oversized windows align to the top or left.' },
     } },
   },
   {

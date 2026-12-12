@@ -231,10 +231,13 @@ enum AX {
   static func sortSample(_ rows: [AXUIElement]) -> [[String]]? {
     let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute]
     let attrs = names as CFArray
+    let deadline = DispatchTime.now() + 0.15
     func sample(_ item: AXUIElement, depth: Int) throws -> [String] {
+      guard DispatchTime.now() < deadline else { throw ReadError.unresponsive }
       let v = try copyAttributesResult(item, names, attrs).get()
       guard let role = v[0] as? String, !NodeInfo.isSecure(role: role, subrole: v[1] as? String ?? "") else { return [] }
-      var parts = [v[2] as? String, value(item, role: role, secure: false)].compactMap { $0.map { String($0.prefix(128)) } }
+      let text = [v[2] as? String, value(item, role: role, secure: false)]
+      var parts = text.compactMap { $0 }.map { String($0.prefix(128)) }
       if depth < 2, let children = values(item, kAXChildrenAttribute, from: 0, maxCount: depth == 0 ? 3 : 2) {
         for child in children { parts += try sample(child, depth: depth + 1) }
       }
@@ -366,8 +369,9 @@ enum AX {
   /// in its tree, and its open menu. An app window counts only when its own id or the id of the window its sheet
   /// chain hangs from is `window.id`; a popover or sheet counts when it is found inside this window's own tree, or
   /// that same id check passes. Another window's sheet, or a free-standing alert of the same app, is never listed.
-  static func openSurfaces(window: WindowInfo) -> [AXUIElement] {
-    guard let root = AX.window(window) else { return openMenu(window: window).map { [$0] } ?? [] }
+  static func openSurfaces(window: WindowInfo, sheetDeadline: DispatchTime? = nil) -> [AXUIElement] {
+    guard let root = AX.window(window) else { return sheetDeadline == nil ? openMenu(window: window).map { [$0] } ?? [] : [] }
+    if let sheetDeadline, DispatchTime.now() >= sheetDeadline { return [] }
     var out: [AXUIElement] = []
     var seen: Set<El> = [El(e: root)]
     func add(_ e: AXUIElement) { if seen.insert(El(e: e)).inserted { out.append(e) } }
@@ -389,6 +393,7 @@ enum AX {
     var queue: [(AXUIElement, Int)] = [(root, 0)]
     var visited = 0
     while !queue.isEmpty, visited < 200 {
+      if let sheetDeadline, DispatchTime.now() >= sheetDeadline { return [] }
       let (e, d) = queue.removeFirst(); visited += 1
       if !CFEqual(e, root), isOverlay(e) {
         let wid = windowID(e)
@@ -400,6 +405,7 @@ enum AX {
       if r == "AXWebArea" || r == kAXMenuRole || d >= 6 { continue }
       for c in children(e) { queue.append((c, d + 1)) }
     }
+    if sheetDeadline != nil { return out }
     if let m = openMenu(window: window) { add(m) }
     // Menus the app lists in AXMenus, and a menu-bar menu: the AXMenu under a selected AXMenuBarItem, counted only
     // for the app's focused window. Follows vercel-labs/agent-desktop (Apache-2.0), tree/app_menu.rs.
@@ -425,8 +431,8 @@ enum AX {
       guard r.pid == w.pid, r.id != w.id, r.alpha > 0, Windows.isAppWindow(r, displays: displays) else { return nil }
       return WindowInfo(id: r.id, pid: r.pid, bundle: w.bundle, app: r.app, title: r.title, frame: r.frame)
     }
-    return sheetLookup.parent(of: w, among: siblings) { candidate in
-      openSurfaces(window: candidate).filter { attr($0, kAXRoleAttribute) as? String == kAXSheetRole }.map { frame($0) }
+    return sheetLookup.parent(of: w, among: siblings) { candidate, deadline in
+      openSurfaces(window: candidate, sheetDeadline: deadline).filter { attr($0, kAXRoleAttribute) as? String == kAXSheetRole }.map { frame($0) }
     }
   }
 
@@ -749,8 +755,8 @@ extension MacPlatform {
   func columnHeader(_ e: El) -> ColumnHeaderState<El>? {
     func direction(_ item: AXUIElement) -> String? { AX.attr(item, kAXSortDirectionAttribute) as? String }
     if let sort = direction(e.e) { return ColumnHeaderState(direction: sort) }
-    var isHeader = AX.attr(e.e, kAXSubroleAttribute) as? String == kAXSortButtonSubrole ||
-      AX.attr(e.e, kAXRoleAttribute) as? String == "AXColumnHeader"
+    let subrole = AX.attr(e.e, kAXSubroleAttribute) as? String
+    var isHeader = subrole == kAXSortButtonSubrole || subrole == "AXColumnHeader" || AX.attr(e.e, kAXRoleAttribute) as? String == "AXColumnHeader"
     var path = Set([e]), current = e
     for _ in 0..<5 {
       guard let p = parent(current), let role = AX.attr(p.e, kAXRoleAttribute) as? String else { break }
@@ -765,7 +771,7 @@ extension MacPlatform {
           }
         }
       }
-      guard role == kAXGroupRole || role == kAXColumnRole || role == "AXTableHeader" else { break }
+      guard role == kAXGroupRole || role == kAXColumnRole || role == "AXTableHeader" || role == "AXColumnHeader" else { break }
       guard path.insert(p).inserted else { break }
       current = p
     }

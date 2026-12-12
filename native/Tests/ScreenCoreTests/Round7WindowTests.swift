@@ -117,15 +117,26 @@ extension Round7WindowTests {
     var parent = target, distant = target
     parent.id = 8
     distant.id = 9; distant.frame.origin.x = 2000
-    XCTAssertNil(lookup.parent(of: target, among: [target, distant]) { _ in XCTFail(); return [] })
-    XCTAssertEqual(lookup.parent(of: target, among: [parent, distant]) { _ in [target.frame] }, 8)
+    XCTAssertNil(lookup.parent(of: target, among: [target, distant]) { _, _ in XCTFail(); return [] })
+    XCTAssertEqual(lookup.parent(of: target, among: [parent, distant]) { _, _ in [target.frame] }, 8)
     let gate = DispatchSemaphore(value: 0)
     defer { gate.signal() }
-    XCTAssertNil(lookup.parent(of: target, among: [parent]) { _ in
+    XCTAssertNil(lookup.parent(of: target, among: [parent]) { _, _ in
       _ = gate.wait(timeout: .now() + 2)
       return [target.frame]
     })
-    XCTAssertNil(lookup.parent(of: target, among: [parent]) { _ in XCTFail("second scan while first is blocked"); return [] })
+    XCTAssertNil(lookup.parent(of: target, among: [parent]) { _, _ in XCTFail("second scan while first is blocked"); return [] })
+  }
+
+  func testLeaseLossDuringRowSamplingCancelsThePress() throws {
+    mac.nodes["header"] = NodeInfo(role: "AXButton", label: "Name", actions: ["AXPress"])
+    mac.headers["header"] = ColumnHeaderState(rows: ["row0"], rowText: [["A"]])
+    mac.onHeaderRead = { [unowned self] in _ = self.leases.clear("L") }
+    var action = ActRequest(op: .press, window: 7)
+    action.lease = "L"; action.method = .ax
+    action.target = .ref(runner.refs.ref(for: "header", window: 7))
+    XCTAssertThrowsError(try runner.act(action)) { XCTAssertEqual(($0 as? ScreenError)?.code, .notLeased) }
+    XCTAssertFalse(mac.log.contains("perform header AXPress"))
   }
 
   func testHeaderRecognizesReorderedCellValuesWhenAXReusesRows() throws {

@@ -132,7 +132,7 @@ public final class SheetParentLookup {
   public init() {}
 
   public func parent(of target: WindowInfo, among windows: [WindowInfo], timeout: TimeInterval = 0.15,
-                     sheets: @escaping (WindowInfo) -> [CGRect?]) -> UInt32? {
+                     sheets: @escaping (WindowInfo, DispatchTime) -> [CGRect?]) -> UInt32? {
     let siblings = windows.filter { $0.pid == target.pid && $0.id != target.id && $0.onscreen &&
       !$0.minimized && !$0.systemChrome && $0.frame.intersects(target.frame) }
     guard !target.systemChrome, !siblings.isEmpty, lock.withLock({ scanning.insert(target.pid).inserted }) else { return nil }
@@ -141,7 +141,7 @@ public final class SheetParentLookup {
     let work = DispatchWorkItem { [self] in
       defer { _ = lock.withLock { scanning.remove(target.pid) } }
       parent = WindowMatch.sheetParent(of: target, among: siblings) { sibling in
-        DispatchTime.now() < deadline ? sheets(sibling) : []
+        DispatchTime.now() < deadline ? sheets(sibling, deadline) : []
       }
     }
     DispatchQueue.global(qos: .userInitiated).async(execute: work)

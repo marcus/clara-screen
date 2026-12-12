@@ -23,7 +23,8 @@ Commands
   windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
-                                        --display centers omitted axes and clamps placement to that display
+                                        --display centers omitted axes and fits placement inside the usable display area
+                                        requested coordinates and dimensions round to whole points
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened

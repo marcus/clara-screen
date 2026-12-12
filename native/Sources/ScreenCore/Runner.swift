@@ -503,8 +503,11 @@ public final class Runner<P: Platform> {
 
     // An accessibility action on a ref reads the element's state before and after, for its effect.
     var header: (element: P.Element, before: ColumnHeaderState<P.Element>)?
-    func checkHeader(_ e: P.Element, _ info: NodeInfo) {
-      if info.role == "AXButton" || info.role == "AXColumnHeader", let sort = platform.columnHeader(e) { header = (e, sort) }
+    func checkHeader(_ e: P.Element, _ info: NodeInfo) throws {
+      if info.role == "AXButton" || info.role == "AXColumnHeader", let sort = platform.columnHeader(e) {
+        header = (e, sort)
+        try checkCancelled(start, a, foreground)
+      }
     }
     var stateBefore: AXState?
     var axEffect: Effect?
@@ -558,7 +561,7 @@ public final class Runner<P: Platform> {
         }
         raw = r
       }
-      if raw == "AXPress", let element, let elementInfo { checkHeader(element, elementInfo) }
+      if raw == "AXPress", let element, let elementInfo { try checkHeader(element, elementInfo) }
       if plan == .axPress {
         d.left = true
         let r = platform.perform(element!, action: raw, timeout: 2)
@@ -675,8 +678,8 @@ public final class Runner<P: Platform> {
         switch how {
         case .press:
           // A press the element certainly did not take goes as events instead; an uncertain one is never sent again.
+          try checkHeader(e, cands[i].info)
           d.left = true
-          checkHeader(e, cands[i].info)
           let r = platform.perform(e, action: "AXPress", timeout: 2)
           if case .unsupported = r, a.method != .ax { handled = false } else { try check(r, "AXPress") }
         case .showMenu:

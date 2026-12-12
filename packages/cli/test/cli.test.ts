@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { Readable, Writable } from 'node:stream'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { rmSync } from 'node:fs'
@@ -14,7 +15,7 @@ import { pointerModel } from '../../core/test/pointer-model.ts'
 import { OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { main, toolCall } from '../src/cli.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, toolFailed } from '../src/mcp.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -735,6 +736,24 @@ test('malformed and unknown requests get JSON-RPC errors', async () => {
   const batch = JSON.parse((await server.handleLine(JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', method: 'notifications/initialized' }, { jsonrpc: '2.0', id: 2, method: 'tools/list' }])))!)
   assert.deepEqual(batch.map((r: { id: number }) => r.id), [1, 2])
   assert.equal(await server.handleLine(JSON.stringify([{ jsonrpc: '2.0', method: 'notifications/initialized' }])), undefined)
+})
+
+test('serveStdio serializes backpressured writes and waits for their callbacks after EOF', async () => {
+  const { rt } = await runtime()
+  const input = Readable.from([1, 2].map(id => JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' }) + '\n'))
+  const completed: number[] = []
+  const output = new Writable({
+    highWaterMark: 1,
+    write(chunk, _encoding, done) {
+      setImmediate(() => {
+        assert.equal(output.writableLength, chunk.length, 'one response buffered at a time')
+        completed.push(JSON.parse(chunk.toString()).id)
+        done()
+      })
+    },
+  })
+  await serveStdio(rt, input, output)
+  assert.deepEqual(completed, [1, 2])
 })
 
 test('both MCP entry points drain large replies after immediate stdin EOF', async () => {
