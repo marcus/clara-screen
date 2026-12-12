@@ -1,6 +1,41 @@
 #!/bin/bash
 # Local build by default. A signed build always notarizes both containers.
 # --draft uploads only the signed assets for an existing tag on GitHub.
+
+# Shared by both packagers. The executable links Sparkle even with no feed.
+# Call with the SwiftPM products directory, staged Contents and codesign options.
+embed_sparkle() {
+  local source="$1/Sparkle.framework" contents="$2"
+  shift 2
+  local framework="$contents/Frameworks/Sparkle.framework" exe="$contents/MacOS/clara-screen"
+  local version="$framework/Versions/Current" rpath bundled=0
+  local -a edits=()
+  [[ -d "$source" ]] || { echo "Missing SwiftPM product $source" >&2; return 1; }
+  mkdir -p "$contents/Frameworks"
+  ditto "$source" "$framework"
+  # SwiftPM can include absolute build/toolchain paths. Edit only the staged
+  # executable and apply each change once, even in a universal Mach-O.
+  while IFS= read -r rpath; do
+    case "$rpath" in
+      @executable_path/../Frameworks) bundled=1 ;;
+      /usr/lib/*|/System/*) ;;
+      /*) edits+=(-delete_rpath "$rpath") ;;
+    esac
+  done < <(otool -l "$exe" | awk '/cmd LC_RPATH/ {getline; getline; sub(/^ *path /,""); sub(/ \(offset .*$/,""); print}' | sort -u)
+  if [[ "$bundled" == 0 ]]; then edits+=(-add_rpath '@executable_path/../Frameworks'); fi
+  if (( ${#edits[@]} )); then install_name_tool "${edits[@]}" "$exe"; fi
+
+  # Sign each nested bundle with its executable. Only Downloader inherits
+  # the entitlements shipped by Sparkle. Reserve --deep for verification.
+  codesign "$@" "$version/XPCServices/Installer.xpc"
+  codesign "$@" --preserve-metadata=entitlements "$version/XPCServices/Downloader.xpc"
+  codesign "$@" "$version/Autoupdate"
+  codesign "$@" "$version/Updater.app"
+  codesign "$@" "$framework"
+}
+
+# Sourcing this file makes only the embedding function available.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../.." && pwd -P)
@@ -33,9 +68,26 @@ if [[ "$identity" != - ]]; then
   mode=developer-id
   sign+=(--timestamp)
 fi
+appcast=${SPARKLE_GENERATE_APPCAST:-}
+extra_artifact=""
+if [[ -n "${SPARKLE_FEED_URL:-}${SPARKLE_PUBLIC_ED_KEY:-}$appcast" ]]; then
+  [[ "$mode" == developer-id ]] || fail "Sparkle feeds require Developer ID signing"
+  node - <<'NODE' || fail "set SPARKLE_FEED_URL to an HTTPS URL and SPARKLE_PUBLIC_ED_KEY to a base64 Ed25519 public key"
+const { SPARKLE_FEED_URL: feed = "", SPARKLE_PUBLIC_ED_KEY: key = "" } = process.env
+const url = URL.parse(feed)
+const bytes = Buffer.from(key, "base64")
+if (!/^https:\/\/[^/?#]/i.test(feed) || /[\s\\]|%(?![0-9a-f]{2})/i.test(feed) ||
+    !url?.hostname || url.username || url.password || url.port === "0" ||
+    bytes.length !== 32 || bytes.toString("base64") !== key) process.exit(1)
+NODE
+  if [[ -n "$appcast" ]]; then
+    [[ -x "$appcast" && -f "$appcast" ]] || fail "SPARKLE_GENERATE_APPCAST must name the generate_appcast executable"
+    extra_artifact=',"appcast.xml"'
+  fi
+fi
 if [[ "${1:-}" == --dry-run ]]; then
-  printf '{"version":"%s","build":"%s","arch":"%s","bundleId":"%s","signing":"%s","artifacts":["%s","%s","SHA256SUMS"]}\n' \
-    "$version" "$build" "$arch" "$bundle_id" "$mode" "$dmg" "$zip"
+  printf '{"version":"%s","build":"%s","arch":"%s","bundleId":"%s","signing":"%s","artifacts":["%s","%s","SHA256SUMS"%s]}\n' \
+    "$version" "$build" "$arch" "$bundle_id" "$mode" "$dmg" "$zip" "$extra_artifact"
   exit 0
 fi
 if [[ "${1:-}" == --draft ]]; then
@@ -67,6 +119,7 @@ bindir=$(swift build "${opts[@]}" --show-bin-path)
 cp "$bindir/clara-screen" "$contents/MacOS/"
 # SwiftPM release binaries retain debug references to the build machine. Strip the staging copy before signing.
 strip -S "$contents/MacOS/clara-screen"
+embed_sparkle "$bindir" "$contents" "${sign[@]}"
 if LC_ALL=C grep -aFq "$root/" "$contents/MacOS/clara-screen"; then
   fail "the staged helper still contains a local checkout path"
 fi
@@ -79,6 +132,10 @@ cp "$here/Info.plist" "$info"
 plutil -replace CFBundleIdentifier -string "$bundle_id" "$info"
 plutil -replace CFBundleVersion -string "$build" "$info"
 plutil -replace CFBundleShortVersionString -string "$version" "$info"
+if [[ -n "${SPARKLE_FEED_URL:-}" ]]; then
+  plutil -insert SUFeedURL -string "$SPARKLE_FEED_URL" "$info"
+  plutil -insert SUPublicEDKey -string "$SPARKLE_PUBLIC_ED_KEY" "$info"
+fi
 plutil -lint "$info"
 scripts/package-cli.sh "$contents" "$arch"
 codesign "${sign[@]}" --identifier "$bundle_id.node" --entitlements "$here/node.entitlements.plist" "$contents/Helpers/clara-screen-node"
@@ -129,10 +186,19 @@ cli="$restored/Contents/Resources/bin/clara-screen"
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release","version":"1"}}}' |
   "$cli" --socket off --shots-file off mcp |
   node -e 'if (JSON.parse(require("fs").readFileSync(0, "utf8")).result.serverInfo.name !== "clara-screen") process.exit(1)'
-(cd "$assets" && shasum -a 256 "$dmg" "$zip" >SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+downloads=("$dmg" "$zip")
+if [[ -n "$appcast" ]]; then
+  # Give generate_appcast only the final ZIP. It reads the private key from Keychain.
+  mkdir "$work/feed"
+  cp "$assets/$zip" "$work/feed/"
+  "$appcast" -o "$assets/appcast.xml" "$work/feed"
+  grep -q 'sparkle:edSignature=' "$assets/appcast.xml" || fail "missing Sparkle update signature"
+  downloads+=(appcast.xml)
+fi
+(cd "$assets" && shasum -a 256 "${downloads[@]}" >SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 mv "$assets" "$out"
 echo "Verified $out"
 if [[ "${1:-}" == --draft ]]; then
   gh release create "v$version" --verify-tag --draft --generate-notes --title "Clara Screen $version" \
-    "$out/$dmg" "$out/$zip" "$out/SHA256SUMS"
+    "${downloads[@]/#/$out/}" "$out/SHA256SUMS"
 fi
