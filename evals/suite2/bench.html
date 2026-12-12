@@ -1,0 +1,117 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Suite 2</title>
+<style>
+  body { margin:0; padding:24px; background:#15334a; color:white; font:20px system-ui }
+  button { padding:12px; margin:10px; font:inherit }
+  iframe { border:2px solid #a4cfdf; width:860px; height:480px; background:white }
+</style>
+<h2 id="title"></h2><p id="report"></p><main></main>
+<script>
+const [,mode,token] = /^#(cover|target|grid)-([a-zA-Z0-9]+)$/.exec(location.hash)
+const main = document.querySelector('main')
+const key = crypto.getRandomValues(new Uint32Array(1))[0].toString(16)
+document.title = document.querySelector('h2').textContent = mode+' '+token+' / '+key
+let gains=0, losses=0, hidden=0
+function show() {
+  document.querySelector('#report').textContent =
+    'focused '+document.hasFocus()+' | focus '+gains+' | blur '+losses+' | hidden '+hidden
+}
+window.addEventListener('focus',()=>{ gains++; show() })
+window.addEventListener('blur',()=>{ losses++; show() })
+document.addEventListener('visibilitychange',()=>{ if(document.hidden) hidden++; show() })
+show()
+if(mode==='target') {
+  const result=document.createElement('p'), log=[]
+  result.textContent='empty'
+  for(const label of ['Amber','Indigo','Cobalt']) {
+    const b=document.createElement('button')
+    b.textContent=label
+    b.onclick=()=>{ log.push(label); result.textContent=log.join(' ') }
+    main.append(b)
+  }
+  main.append(result)
+}
+if(mode==='grid') {
+  const outer=document.createElement('iframe')
+  outer.title='Outer tray'
+  outer.onload=()=>{
+    const inner=outer.contentDocument.querySelector('iframe')
+    if(!inner) return
+    const d=inner.contentDocument
+    d.body.innerHTML=`
+      <style>
+      body { font:17px system-ui; color:#162d41 }
+      #list { height:224px; overflow:auto; overflow-anchor:none; position:relative; border:1px solid #53667a }
+      #space { height:6720px }
+      button { position:absolute; left:0; width:100%; height:28px; text-align:left;
+               color:inherit; background:#eef4f9; border:1px solid white; font:inherit }
+      button[aria-pressed=true] { background:#174964; color:white }
+      </style>
+      <div id="list" tabindex="0"><div id="space"></div></div>
+      <p id="chosen">No row selected</p><div id="control"></div>`
+    const list=d.querySelector('#list'), chosen=d.querySelector('#chosen')
+    let selected=0
+    const rows=Array.from({length:9},()=>{
+      const b=d.createElement('button')
+      b.onclick=()=>{ selected=Number(b.dataset.row); chosen.textContent=b.textContent+' selected'; paint() }
+      list.append(b)
+      return b
+    })
+    function paint() {
+      const first=Math.min(231,Math.floor(list.scrollTop/28))
+      rows.forEach((b,i)=>{
+        const n=first+i+1
+        b.style.top=((n-1)*28)+'px'
+        b.dataset.row=n
+        b.textContent='Row '+String(n).padStart(3,'0')
+        b.setAttribute('aria-pressed',String(n===selected))
+      })
+    }
+    list.onscroll=paint
+    paint()
+    const root=d.querySelector('#control').attachShadow({mode:'open'})
+    root.innerHTML=`
+      <style>
+        #bar { margin:16px 20px 0; width:500px; height:20px; position:relative;
+          background:repeating-linear-gradient(90deg,#24374a 0 1px,transparent 1px 25px) }
+        #thumb { position:absolute; top:1px; left:100px; width:12px; height:18px; transform:translateX(-50%);
+          background:#bc320f; border-radius:3px; touch-action:none; cursor:grab }
+        #marks { display:flex; justify-content:space-between; width:520px; margin-left:14px }
+      </style>
+      <div id="bar"><div id="thumb" role="slider" aria-label="Gain" aria-valuenow="20"></div></div>
+      <div id="marks"><span>0</span><span>25</span><span>50</span><span>75</span><span>100</span></div>
+      <p id="live">Gain 20 | no release</p>`
+    const bar=root.querySelector('#bar'), thumb=root.querySelector('#thumb'), live=root.querySelector('#live')
+    let active=null, moves=new Set(), value=20, downs=0
+    thumb.onpointerdown=e=>{
+      if(selected!==173 || e.button!==0 || active!==null) return
+      active=e.pointerId
+      downs++
+      moves.clear()
+      thumb.setPointerCapture(active)
+    }
+    function update(e) {
+      const r=bar.getBoundingClientRect()
+      value=Math.max(0,Math.min(100,Math.round(100*(e.clientX-r.left)/r.width)))
+      thumb.style.left=value+'%'
+      thumb.setAttribute('aria-valuenow',String(value))
+      live.textContent='Gain '+value
+    }
+    thumb.onpointermove=e=>{
+      if(e.pointerId!==active || !(e.buttons & 1)) return
+      moves.add(e.clientX)
+      update(e)
+    }
+    thumb.onpointerup=e=>{
+      if(e.pointerId!==active) return
+      update(e)
+      live.textContent+=' | '+token+' row '+selected+' | thumb downs '+downs+' | moves '+moves.size+' | released '+value
+      active=null
+    }
+    thumb.onpointercancel=()=>{ active=null; live.textContent='Canceled' }
+  }
+  outer.srcdoc='<iframe title="Inner tray" style="border:0;width:820px;height:445px"></iframe>'
+  main.append(outer)
+}
+</script>
