@@ -37,3 +37,44 @@ public enum StatusBar {
     return opened.isEmpty && closed.isEmpty ? nil : (opened, closed)
   }
 }
+
+/// Cache negative AXExtrasMenuBar results only for processes we actually asked.
+/// A scan can outlive its caller's deadline and finish after a newer scan.
+public struct StatusItemCache {
+  public struct Scan {
+    public let pids: [pid_t]
+    fileprivate let running: Set<pid_t>
+    fileprivate let full: Bool
+    fileprivate let started: Date
+  }
+
+  private var scanned = Set<pid_t>()
+  private var withItems = Set<pid_t>()
+  private var lastFull: Date?
+  private var latest: Date?
+
+  public init() {}
+
+  public func select(running: [pid_t], systemHosts: Set<pid_t>, now: Date) -> Scan {
+    let full = lastFull.map { now.timeIntervalSince($0) >= 30 } ?? true
+    let pids = running.filter(systemHosts.contains) + running.filter {
+      !systemHosts.contains($0) && (full || withItems.contains($0) || !scanned.contains($0))
+    }
+    return Scan(pids: pids, running: Set(running), full: full, started: now)
+  }
+
+  public mutating func record(_ scan: Scan, found: Set<pid_t>, launching: Set<pid_t> = []) {
+    if let latest, latest > scan.started { return }
+    latest = scan.started
+    if scan.full {
+      lastFull = scan.started
+      withItems = found
+    } else {
+      // Keep checking known hosts through transient misses until the next full scan.
+      withItems.formIntersection(scan.running)
+      withItems.formUnion(found)
+    }
+    // A process still starting up may not have registered its first item yet.
+    scanned = scan.running.subtracting(launching)
+  }
+}

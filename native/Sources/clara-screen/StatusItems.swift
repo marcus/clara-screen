@@ -13,7 +13,7 @@ enum StatusItems {
   static let hostTimeout: Float = 0.25
 
   private static let lock = NSLock()
-  private static var known: (pids: Set<pid_t>, at: Date)?
+  private static var cache = StatusItemCache()
 
   struct Read {
     var items: [(element: AXUIElement, frame: CGRect)] = []
@@ -34,20 +34,19 @@ enum StatusItems {
   /// Every status item on the menu bar, left to right. Hosts are asked in parallel, each with a short messaging
   /// timeout, and the read returns at `budget` with what has answered: a slow or hung app never holds it. Which
   /// processes have status items is remembered for 30 s (by the scan itself, even when it finishes after the
-  /// reply), so the next read asks only those and the system's own. Hidden apps' items are never read.
+  /// reply). Each read also asks new processes and the system's own hosts. Hidden apps' items are never read.
   static func read() -> Read {
     let t0 = Date()
-    let apps: [(pid: pid_t, bundle: String)] = onMain {
+    let apps: [(pid: pid_t, bundle: String, launching: Bool)] = onMain {
       NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited && !$0.isTerminated }
-        .map { ($0.processIdentifier, $0.bundleIdentifier ?? "") }
+        .map { ($0.processIdentifier, $0.bundleIdentifier ?? "", !$0.isFinishedLaunching) }
     }.filter { $0.pid != selfPid && !hiddenApps.contains($0.bundle) }
     let listed = Date()
-    let cached = lock.withLock { known.flatMap { Date().timeIntervalSince($0.at) < 30 ? $0.pids : nil } }
-    // The system's hosts lead, so they are asked first whatever else is running.
-    let hosts = apps.filter { systemHosts.contains($0.bundle) }
-      + apps.filter { !systemHosts.contains($0.bundle) && (cached?.contains($0.pid) ?? true) }
+    let system = Set(apps.filter { systemHosts.contains($0.bundle) }.map(\.pid))
+    let launching = Set(apps.filter(\.launching).map(\.pid))
+    let selection = lock.withLock { cache.select(running: apps.map(\.pid), systemHosts: system, now: listed) }
     let scan = Scan(), done = DispatchSemaphore(value: 0)
-    let pids = hosts.map(\.pid), whole = cached == nil
+    let pids = selection.pids
     DispatchQueue.global(qos: .userInitiated).async {
       DispatchQueue.concurrentPerform(iterations: pids.count) { i in
         let found = items(pid: pids[i])
@@ -56,8 +55,7 @@ enum StatusItems {
           if !found.isEmpty { scan.items += found; scan.withItems.insert(pids[i]) }
         }
       }
-      // Only a whole scan says which processes have items.
-      if whole { lock.withLock { known = (scan.lock.withLock { scan.withItems }, Date()) } }
+      lock.withLock { cache.record(selection, found: scan.withItems, launching: launching) }
       done.signal()
     }
     _ = done.wait(timeout: .now() + budget)

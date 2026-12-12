@@ -258,7 +258,8 @@ final class Helper {
     // The menu bar's own window has no app menus behind it: asked for a menu bar, it gives its status items, as a
     // plain read of it does.
     let wantsMenubar = r.bool("menubar") ?? false
-    let menubar = wantsMenubar && !StatusBar.isMenuBar(w, displays: Windows.displayFrames())
+    let statusBar = w.systemChrome && StatusBar.isMenuBar(w, displays: Windows.displayFrames())
+    let menubar = wantsMenubar && !statusBar
     let maxBytes = axBytes(r)
     let inline = r.bool("inline") == true
     let maxDepth = min(80, max(1, r.int("max_depth") ?? 40))
@@ -272,7 +273,9 @@ final class Helper {
     let gen = refs.observe(wid, size: w.frame.size).generation
     // Filtered and scoped reads are cached apart from full ones. The window number leads, for invalidate.
     let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
-    if exactName == nil, r.bool("fresh") != true, let c = cacheLock.withLock({ axCache[key] }), Date().timeIntervalSince(c.at) < 3 {
+    // Even a three-second cached tree can miss a newly launched status item or its open menu.
+    let cacheTree = exactName == nil && !statusBar
+    if cacheTree, r.bool("fresh") != true, let c = cacheLock.withLock({ axCache[key] }), Date().timeIntervalSince(c.at) < 3 {
       var reply: JSON = ["text": c.text, "refs": c.refs, "generation": gen, "truncated": c.truncated, "cached": true, "window": Int(wid)]
       if let e = c.element { reply["element"] = e }
       if c.omitted > 0 { reply["omitted"] = c.omitted }
@@ -297,7 +300,7 @@ final class Helper {
     // read from the processes that own them (StatusItems), and each app's menus through that app.
     var status: StatusItems.Read?
     var statusShift: CGVector?
-    if root == nil, ref == nil, !menubar, StatusBar.isMenuBar(w, displays: Windows.displayFrames()) {
+    if root == nil, ref == nil, statusBar {
       let read = StatusItems.read()
       if !read.items.isEmpty, let shift = StatusBar.shift(items: read.items.map(\.frame), menubar: w.frame, displays: Windows.displayFrames()) {
         status = read; statusShift = shift
@@ -331,7 +334,8 @@ final class Helper {
     let menu = open.first { (AX.attr($0, kAXRoleAttribute) as? String) == kAXMenuRole }
     let surface = ref == nil && !menubar && status == nil ? (exactName == nil ? menu : AX.openMenu(window: w)).map(El.init) : nil
     // An auto-hidden Dock's AXList sits just beyond the display edge, so skip frame clipping for off-screen chrome.
-    let clip: CGRect? = (menubar || (w.systemChrome && !w.onscreen)) ? nil : w.frame
+    // A status item's open menu extends below the strip. Its ref already scopes this read.
+    let clip: CGRect? = (menubar || (statusBar && ref != nil) || (w.systemChrome && !w.onscreen)) ? nil : w.frame
     let res: AXTree.Result
     if let status, let statusShift {
       // A made-up root (never listed, so it gets no ref) holds every process's items.
@@ -359,7 +363,7 @@ final class Helper {
     let checkParent = res.refs == 0 && ref == nil && !menubar && role == nil && query == nil && exactName == nil && !skeleton
     let parent = checkParent && !res.timedOut ? AX.sheetParent(of: w) : nil
     // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own.
-    if exactName == nil {
+    if cacheTree {
       cacheLock.withLock {
         axCache[key] = !checkParent && res.cacheable && (status?.skipped ?? 0) == 0
           ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, element: element, at: Date()) : nil
