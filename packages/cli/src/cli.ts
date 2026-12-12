@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * clara-screen on the command line. Every command prints JSON and is a thin name over the same tool table the MCP
+ * clara-screen on the command line. Desktop commands print JSON over the same tool table the MCP
  * server exposes (`call <tool>` reaches any of them directly). Exit status: 0 done, 1 refused or failed (the JSON
  * says why), 2 the command line itself was wrong.
  */
@@ -9,6 +9,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { HARNESSES, installSkill } from './install-skill.ts'
 import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
@@ -17,6 +18,10 @@ Usage: clara-screen [options] <command> [arguments]
 
 Commands
   setup [--json]                        open macOS setup, or check permissions and the bundled CLI/MCP without opening a window
+  install-skill [--harness <names> | --all] [--list | --dry-run] [--force] [--home <dir>]
+                                        install SKILL.md for detected harnesses, or agents if none are present
+                                        choose comma-separated names from ${HARNESSES.join(', ')}
+                                        --list checks all by default. --dry-run previews. --force replaces local edits
   launch-at-login [status|on|off]       check or change the installed menu app’s login setting
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
@@ -103,8 +108,8 @@ Options
   --compact               one-line JSON
 `
 
-const BOOLEAN = new Set(['json', 'force', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
-const REPEATED = new Set(['vla-url'])
+const BOOLEAN = new Set(['json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const REPEATED = new Set(['vla-url', 'harness'])
 
 class UsageError extends Error {}
 
@@ -117,7 +122,11 @@ function parse(argv: readonly string[]): Parsed {
     if (!arg.startsWith('--') || arg === '--') { positional.push(arg); continue }
     const eq = arg.indexOf('=')
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
-    if (BOOLEAN.has(name)) { flags[name] = eq > 0 ? arg.slice(eq + 1) !== 'false' : true; continue }
+    if (BOOLEAN.has(name)) {
+      if (name === 'force' && eq > 0 && !['true', 'false'].includes(arg.slice(eq + 1))) throw new UsageError('--force expects true or false')
+      flags[name] = eq > 0 ? arg.slice(eq + 1) !== 'false' : true
+      continue
+    }
     const value = eq > 0 ? arg.slice(eq + 1) : argv[++i]
     if (value === undefined) throw new UsageError(`--${name} needs a value`)
     flags[name] = REPEATED.has(name) && typeof flags[name] === 'string' ? `${flags[name]},${value}` : value
@@ -126,6 +135,27 @@ function parse(argv: readonly string[]): Parsed {
 }
 
 const text = (flags: Parsed['flags'], name: string): string | undefined => typeof flags[name] === 'string' ? flags[name] : undefined
+
+function installOptions({ positional, flags }: Parsed) {
+  if (positional.length !== 1) throw new UsageError('install-skill takes options only')
+  for (const name of Object.keys(flags)) {
+    if (!['home', 'harness', 'all', 'list', 'dry-run', 'force', 'compact', 'json', 'socket'].includes(name)) {
+      throw new UsageError(`unknown install-skill option --${name}`)
+    }
+  }
+  const home = text(flags, 'home') ?? homedir()
+  if (!home.trim() || home.startsWith('--')) throw new UsageError('--home needs a directory')
+  if (text(flags, 'socket')?.startsWith('--')) throw new UsageError('--socket needs a path or off')
+  const harnesses = text(flags, 'harness')?.split(',').map(value => {
+    const harness = HARNESSES.find(name => name === value.trim())
+    if (!harness) throw new UsageError(`--harness expects names from ${HARNESSES.join(', ')}`)
+    return harness
+  })
+  if (harnesses && flags.all) throw new UsageError('choose --harness or --all')
+  if (flags.list && flags['dry-run']) throw new UsageError('choose --list or --dry-run')
+  return { home, harnesses: harnesses && [...new Set(harnesses)], all: !!flags.all, list: !!flags.list, dryRun: !!flags['dry-run'], force: !!flags.force }
+}
+
 const number = (flags: Parsed['flags'], name: string): number | undefined => {
   const v = text(flags, name)
   if (v === undefined) return undefined
@@ -282,8 +312,13 @@ export async function main(argv: readonly string[], out: (line: string) => void 
   if (command === 'version') { out(VERSION); return 0 }
   if (command === 'tools') { print({ tools: TOOLS }); return 0 }
 
-  const options = runtimeOptionsFromArgv(argv)
   try {
+    if (command === 'install-skill') {
+      const report = installSkill(installOptions(parsed))
+      print(report)
+      return report.ok ? 0 : 1
+    }
+    const options = runtimeOptionsFromArgv(argv)
     if (command === 'vla-check') {
       const urls = options.vlaUrls ?? (process.env.CLARA_SCREEN_VLA_URLS ?? '').split(',').map(s => s.trim()).filter(Boolean)
       const { report, available } = await vlaCheck(urls)

@@ -29,5 +29,5 @@ cp "$license" "$resources/Node-LICENSE.txt"
 cp "$root/packaging/macos/clara-screen" "$resources/bin/"
 cp "$root/package.json" "$root/package-lock.json" "$cli/"
 # A release must not sweep ignored files from the checkout into the app.
-git -C "$root" archive HEAD packages/cli/src packages/core/src | tar -xf - -C "$cli"
+git -C "$root" archive HEAD packages/cli/src packages/core/src skills/clara-screen/SKILL.md | tar -xf - -C "$cli"
 (cd "$cli" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
