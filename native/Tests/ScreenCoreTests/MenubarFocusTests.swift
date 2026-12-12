@@ -120,4 +120,92 @@ extension RunnerTests {
     XCTAssertNil(reply["focus_restored"])
     XCTAssertEqual(mac.front, 200)
   }
+
+  func testMenuStealDuringPanelAnimationAppearsInTheActionReceipt() throws {
+    setupMenuBar()
+    mac.onPause = { [unowned self] in
+      if mac.chromeReads == 2 && mac.chrome.isEmpty {
+        mac.chrome.insert(31)
+        mac.front = 200
+      }
+    }
+    let reply = try act(.press, ref("item"))
+    XCTAssertEqual(reply["took_focus"] as? Bool, true)
+    XCTAssertEqual(reply["focus_restored"] as? Bool, true)
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testActionOnAnotherAppDoesNotCancelPendingMenuActivation() throws {
+    setupMenuBar()
+    _ = try act(.press, ref("item"))
+    mac.windows[8] = WindowInfo(id: 8, pid: 300, bundle: "com.example.other", app: "Other",
+                                frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    try leases.set(Lease(id: "other", agent: Agent(name: "test", colour: ""), window: 8, expires: t0.addingTimeInterval(60)))
+    var click = ActRequest(op: .click, window: 8)
+    click.lease = "other"
+    click.target = .point(CGPoint(x: 20, y: 20))
+    _ = try runner.act(click)
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.first?["pid"] as? Int, 200)
+  }
+
+  func testMenuOwnerThatCannotBeRestoredReportsTheFailure() throws {
+    setupMenuBar()
+    mac.activateWorks = false
+    mac.onPerform = { [unowned self] _ in mac.front = 200 }
+    let reply = try act(.press, ref("item"))
+    XCTAssertEqual(reply["took_focus"] as? Bool, true)
+    XCTAssertEqual(reply["focus_restored"] as? Bool, false)
+    XCTAssertEqual(mac.log.filter { $0 == "activate 100" }.count, 1)
+    XCTAssertTrue(held.isEmpty)
+  }
+
+  // MARK: background launches
+
+  private func watchTimerLaunch() {
+    holdWatches()
+    mac.apps[200] = ("Timer", "com.example.timer")
+    runner.watchLaunch(bundle: "com.example.timer", token: "request", agent: Agent(name: "test", colour: ""))
+  }
+
+  func testBackgroundLaunchWithoutWindowRestoresBeforeTheFirstPoll() {
+    watchTimerLaunch()
+    mac.front = 200
+    runner.checkLaunch(token: "request", cancel: false)
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.first?["launch"] as? String, "request")
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    held.removeFirst()()
+    XCTAssertEqual(late.count, 1)
+  }
+
+  func testBackgroundLaunchIgnoresOtherAppsAndCatchesDelayedActivation() {
+    watchTimerLaunch()
+    mac.front = 300
+    runner.checkLaunch(token: "request", cancel: false)
+    XCTAssertEqual(mac.front, 300)
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.first?["pid"] as? Int, 200)
+  }
+
+  func testBackgroundLaunchYieldsToTheUserAndCancellation() {
+    watchTimerLaunch()
+    runner.checkLaunch(token: "request", cancel: true)
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 200)
+    mac.front = 100
+    watchTimerLaunch()
+    let click = t0.addingTimeInterval(0.1)
+    leases.noteSwitchInput(now: click, click: true)
+    leases.placeSwitchInput(at: click, pid: 200)
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertTrue(late.isEmpty)
+  }
 }

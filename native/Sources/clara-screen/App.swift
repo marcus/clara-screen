@@ -109,6 +109,15 @@ final class Helper {
     case "stream_frame": return try streams.frame(r, leases: leases)
     case "stream_stop": streams.stop(try r.streamID()); return ["stopped": true]
     case "ax_tree": return try axTree(r)
+    case "watch_launch":
+      let token = try r.require(r.string("launch"), "launch")
+      if let bundle = r.string("bundle") {
+        let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
+        runner.watchLaunch(bundle: bundle, token: token, agent: agent)
+      } else {
+        runner.checkLaunch(token: token, cancel: try r.flag("cancel", default: false))
+      }
+      return [:]
     case "act":
       let a = try ActRequest.parse(r)
       invalidate(a.window)
@@ -166,7 +175,8 @@ final class Helper {
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
-                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "pointer_step": true, "foreground_restore": true]]
+                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "pointer_step": true, "foreground_restore": true,
+                             "watch_launch": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a

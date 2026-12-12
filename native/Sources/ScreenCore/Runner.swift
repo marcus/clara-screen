@@ -303,17 +303,31 @@ public final class Runner<P: Platform> {
   public var onLateFocus: (JSON) -> Void = { _ in }
   /// A line for the helper's log when a watch sees another app come forward.
   public var trace: (String) -> Void = { _ in }
-  /// `front` is the app in front other than the watched one, the user's to begin with.
+  private enum FocusSource {
+    // Nil PID only for a Menubar action with no identifiable owner.
+    case action(WindowInfo, Int32?, Lease)
+    // A background launch has no lease, PID or window yet.
+    case launch(bundle: String, token: String, agent: Agent)
+  }
+
   private struct FocusWatch {
     let id: Int
-    let window: WindowInfo
-    /// Nil only for a Menubar action with no identifiable owner.
-    let watchPid: Int32?
+    let source: FocusSource
     var front: Int32
     let start: Date
-    let lease: Lease
 
-    func matches(_ pid: Int32) -> Bool { watchPid.map { $0 == pid } ?? (pid != front) }
+    var unknownOwner: Bool {
+      if case .action(_, nil, _) = source { return true }
+      return false
+    }
+
+    func matches(_ pid: Int32, platform: P) -> Bool {
+      switch source {
+      case .action(_, let watchPid, _): return watchPid.map { $0 == pid } ?? (pid != front)
+      case .launch(let bundle, _, _):
+        return pid != front && platform.appIdentity(pid: pid)?.bundle.caseInsensitiveCompare(bundle) == .orderedSame
+      }
+    }
   }
   private let watchLock = NSLock()
   private var watches: [Int: FocusWatch] = [:]   // one per recent action; actions on other windows run concurrently
@@ -482,13 +496,6 @@ public final class Runner<P: Platform> {
     }
     try checkCancelled(start, a, foreground)
 
-    // A watch still running from an earlier action is checked once and ended, so focus is read as the user left it.
-    settleWatches()
-    if foreground {
-      watchLock.withLock { foregroundActs += 1; watches = [:] }
-    }
-    defer { if foreground { watchLock.withLock { foregroundActs -= 1 } } }
-    let focusBefore = foreground ? nil : platform.focusedPid()
     // Resolve before pressing. A menu item may disappear during AXPress.
     let menuBar = w.systemChrome && platform.isMenuBar(w)
     func owner(_ e: P.Element?) -> Int32? {
@@ -497,23 +504,34 @@ public final class Runner<P: Platform> {
       return menuBar ? nil : w.pid
     }
     var watchPid = owner(element)
+    // Check for a previous steal before taking this action's baseline.
+    settleWatches(replacing: watchPid)
+    if foreground {
+      watchLock.withLock { foregroundActs += 1; watches = [:] }
+    }
+    defer { if foreground { watchLock.withLock { foregroundActs -= 1 } } }
+    let focusBefore = foreground ? nil : platform.focusedPid()
     // Whatever happens next, put the user's front app back if the action took it (Safari came forward on an AX focus).
     var focusReport: (took: Bool, restored: Bool) = (false, false)
     func restoreFocus() {
-      guard let focusBefore, let after = platform.focusedPid(), after != focusBefore,
-            watchPid == nil || after == watchPid,
+      guard let focusBefore, !focusReport.took || focusReport.restored,
+            let after = platform.focusedPid(), after != focusBefore, watchPid == nil || after == watchPid,
+            leases.armed, leases.foregroundLease == nil, !platform.isLocked(),
             !leases.userClickedSince(start, window: a.window),
             leases.switchInput(since: start, front: focusBefore, target: after) == .none else { return }
       _ = platform.activate(pid: focusBefore)
       platform.pause(0.15)
       focusReport = (true, platform.focusedPid() == focusBefore)
     }
-    var restored = false
+    var checked = false
     var sent = false   // input may have reached the app, so it may come forward later
     defer {
-      if menuBar && !d.left { sent = false }
-      if sent && !restored { restoreFocus() }
-      if sent, let focusBefore, !(focusReport.took && !focusReport.restored) { watchFocus(w, watchPid: watchPid, before: focusBefore, start: start, lease: lease) }
+      if sent && (!menuBar || d.left) {
+        if !checked { restoreFocus() }
+        if let focusBefore, !focusReport.took || focusReport.restored {
+          watchFocus(.action(w, watchPid, lease), before: focusBefore, start: start)
+        }
+      }
     }
     // A drag by point is judged too: a canvas that took the drag changes some pixels of the window.
     let probePoint = (a.op == .click || a.op == .press || a.op == .drag) ? globalPoint.map { WindowSpace.toLocal($0, frame: w.frame) } : nil
@@ -788,8 +806,18 @@ public final class Runner<P: Platform> {
     }
 
     // A Settings window can accept the user's typing even during the settle delay.
-    if w.systemChrome { restoreFocus() }
-    platform.pause(a.settle)
+    if menuBar, !foreground {
+      restoreFocus()
+      var remaining = a.settle
+      while remaining > lateFocusPoll {
+        platform.pause(lateFocusPoll)
+        remaining -= lateFocusPoll
+        restoreFocus()
+      }
+      platform.pause(remaining)
+    } else {
+      platform.pause(a.settle)
+    }
 
     // Typing by events into a ref: if its value did not change, try AXSelectedText, then clipboard-preserving Edit > Paste
     // (never for secure fields), and report the read-back effect rather than leaving it unknown.
@@ -854,9 +882,8 @@ public final class Runner<P: Platform> {
       if menuItems.count > 1 { extra["menu_items"] = menuItems.map { $0 ?? NSNull() as Any } }
     }
     var reply: JSON = ["method_used": methodUsed, "generation": refs.generation(a.window)]
-    if !focusReport.took || focusReport.restored { restoreFocus() }
-    restored = true
-    reply["took_focus"] = focusReport.took
+    restoreFocus()
+    checked = true
     if let focusBefore, focusBefore == watchPid, leases.userRecentlyActive(now: now()) {
       reply["target_already_front"] = true
     }
@@ -866,8 +893,6 @@ public final class Runner<P: Platform> {
        let now = platform.window(w.id), !platform.overlapping(now, behind: true).isDisjoint(with: coveredBefore) {
       reply["raised"] = true
     }
-    // Foreground focus belongs to the lease. Only foregroundEnded can report its handback.
-    if !foreground && focusReport.took { reply["focus_restored"] = focusReport.restored }
     if let acted { reply["acted"] = ["role": AXTree.shortRole(acted.role), "label": AXTree.displayLabel(acted)] }
     if let after = platform.window(w.id), after.title != w.title { reply["window_title"] = after.title }
 
@@ -895,7 +920,12 @@ public final class Runner<P: Platform> {
       // the action is called ineffective. A context menu is quicker, and only a context click waits for one.
       if after == chromeBefore, effect != .changed {
         let (looks, gap) = w.systemChrome ? (8, 0.05) : (contextClick ? (4, 0.03) : (0, 0))
-        for _ in 0..<looks { platform.pause(gap); after = platform.chromeWindows(); if after != chromeBefore { break } }
+        for _ in 0..<looks {
+          platform.pause(gap)
+          if menuBar { restoreFocus() }
+          after = platform.chromeWindows()
+          if after != chromeBefore { break }
+        }
       }
       if let c = StatusBar.changes(before: chromeBefore, after: after) {
         effect = .changed
@@ -929,6 +959,9 @@ public final class Runner<P: Platform> {
         reply["blocked_by"] = b.json
       }
     }
+    reply["took_focus"] = focusReport.took
+    // Foreground focus belongs to the lease. Only foregroundEnded can report its handback.
+    if !foreground && focusReport.took { reply["focus_restored"] = focusReport.restored }
     for (k, v) in extra { reply[k] = v }
     return reply
   }
@@ -1252,10 +1285,30 @@ public final class Runner<P: Platform> {
 
   // MARK: late focus
 
-  private func watchFocus(_ w: WindowInfo, watchPid: Int32?, before: Int32, start: Date, lease: Lease) {
+  /// Arm before Launch Services starts the app. The caller cannot specify which app gets focus back.
+  public func watchLaunch(bundle: String, token: String, agent: Agent) {
+    guard leases.armed, leases.foregroundLease == nil, !platform.isLocked(), !platform.isHidden(bundle: bundle),
+          let before = platform.focusedPid() else { return }
+    watchFocus(.launch(bundle: bundle, token: token, agent: agent), before: before, start: now())
+  }
+
+  /// Sample before replying to open, even if the first async poll has not run yet.
+  public func checkLaunch(token: String, cancel: Bool) {
+    let id = watchLock.withLock {
+      watches.values.first {
+        if case .launch(_, let key, _) = $0.source { return key == token }
+        return false
+      }?.id
+    }
+    guard let id else { return }
+    if cancel { watchLock.withLock { watches[id] = nil } }
+    else { _ = checkWatch(id) }
+  }
+
+  private func watchFocus(_ source: FocusSource, before: Int32, start: Date) {
     let watch: FocusWatch = watchLock.withLock {
       watchSeq += 1
-      let fw = FocusWatch(id: watchSeq, window: w, watchPid: watchPid, front: before, start: start, lease: lease)
+      let fw = FocusWatch(id: watchSeq, source: source, front: before, start: start)
       watches[fw.id] = fw
       return fw
     }
@@ -1275,30 +1328,31 @@ public final class Runner<P: Platform> {
   private func checkWatch(_ id: Int, last: Bool = false) -> Bool {
     watchLock.withLock {
       guard let fw = watches[id] else { return true }
-      if foregroundActs > 0 { watches[id] = nil; return true }
+      if foregroundActs > 0 || !leases.armed || leases.foregroundLease != nil || platform.isLocked() { watches[id] = nil; return true }
       guard let f = platform.focusedPid() else { return false }
       // Another app in front (the user switching, or another watched action's app) is followed, not a reason to stop:
       // if this action's app comes forward later, focus goes back to whichever app was in front just before.
-      guard fw.matches(f) else {
+      guard fw.matches(f, platform: platform) else {
         // Only after user input: an app that comes forward on its own (loginwindow, a helper process) is not
         // where the user was working.
-        if f != fw.front, !watches.values.contains(where: { $0.watchPid == f }),
-           leases.switchInput(since: fw.start, front: fw.front, target: fw.watchPid ?? f) != .none {
+        if f != fw.front, !watches.values.contains(where: { !$0.unknownOwner && $0.matches(f, platform: platform) }),
+           leases.switchInput(since: fw.start, front: fw.front, target: f) != .none {
           watches[id]?.front = f
           trace("focus watch \(id): pid \(f) is in front now, not \(fw.front)")
         }
         return false
       }
       // A known owner takes precedence over a concurrent point click of unknown ownership.
-      let same = watches.values.filter { $0.matches(f) }
-      if fw.watchPid == nil, same.contains(where: { $0.watchPid == f }) { return false }
+      let same = watches.values.filter { $0.matches(f, platform: platform) }
+      if fw.unknownOwner, same.contains(where: { !$0.unknownOwner }) { return false }
       let back = fw.front
       var userInput = leases.switchInput(since: same.map(\.start).min() ?? fw.start, front: back, target: f)
       if userInput == .pending { if !last { return false }; userInput = .could }
       // Watches for the same app end together; the latest action is named, since nothing tells them apart.
-      let named = same.filter { $0.watchPid == fw.watchPid }.max { $0.id < $1.id } ?? fw
+      let named = same.filter { $0.unknownOwner == fw.unknownOwner }.max { $0.id < $1.id } ?? fw
       for w in same { watches[w.id] = nil }
-      if back == f || userInput == .intoTarget || leases.userClickedSince(named.start, window: named.window.id) { return true }
+      if back == f || userInput == .intoTarget { return true }
+      if case .action(let w, _, _) = named.source, leases.userClickedSince(named.start, window: w.id) { return true }
       let possibleUserSwitch = userInput == .could
       var restored = false
       if !possibleUserSwitch {
@@ -1306,10 +1360,19 @@ public final class Runner<P: Platform> {
         platform.pause(0.15)
         restored = platform.focusedPid() == back
       }
-      let identity = f == named.window.pid ? (app: named.window.app, bundle: named.window.bundle) : platform.appIdentity(pid: f)
-      var e: JSON = ["event": "took_focus", "late": true, "window": Int(named.window.id), "pid": Int(f),
-                     "app": identity?.app ?? "", "bundle": identity?.bundle ?? "", "lease": named.lease.id, "agent": named.lease.agent.id,
-                     "name": named.lease.agent.name, "restored": restored, "after_ms": Int(now().timeIntervalSince(named.start) * 1000)]
+      var e: JSON = ["event": "took_focus", "late": true, "pid": Int(f), "restored": restored,
+                     "after_ms": Int(now().timeIntervalSince(named.start) * 1000)]
+      let identity: (app: String, bundle: String)?
+      switch named.source {
+      case .action(let w, _, let lease):
+        identity = f == w.pid ? (w.app, w.bundle) : platform.appIdentity(pid: f)
+        e["window"] = Int(w.id); e["lease"] = lease.id
+        e["agent"] = lease.agent.id; e["name"] = lease.agent.name
+      case .launch(_, let token, let agent):
+        identity = platform.appIdentity(pid: f)
+        e["launch"] = token; e["agent"] = agent.id; e["name"] = agent.name
+      }
+      e["app"] = identity?.app ?? ""; e["bundle"] = identity?.bundle ?? ""
       if possibleUserSwitch { e["user_input"] = true }
       onLateFocus(e)
       return true
@@ -1320,11 +1383,15 @@ public final class Runner<P: Platform> {
   /// (screen_open with foreground: true launches under it).
   public func endWatches() { watchLock.withLock { watches = [:] } }
 
-  /// Ends every running watch after one last look, before a new action reads focus.
-  private func settleWatches() {
-    let ids = watchLock.withLock { Array(watches.keys).sorted() }
-    for id in ids { _ = checkWatch(id, last: true) }
-    watchLock.withLock { for id in ids { watches[id] = nil } }
+  /// A new action takes over its own app's watch. A previous Menubar point click with
+  /// no owner cannot be distinguished from this action, but other known owners stay watched.
+  private func settleWatches(replacing pid: Int32?) {
+    let active = watchLock.withLock { watches.values.sorted { $0.id < $1.id } }
+    for watch in active {
+      let replace = watch.unknownOwner || pid.map { watch.matches($0, platform: platform) } == true
+      _ = checkWatch(watch.id, last: replace)
+      if replace { watchLock.withLock { watches[watch.id] = nil } }
+    }
   }
 
   // MARK: pieces

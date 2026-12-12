@@ -221,6 +221,8 @@ export interface OpenResult {
   /** Whether one of the app's windows is the frontmost one now, from the window list. True with `activated: false` means the app or macOS brought it forward by itself. Missing when the list does not say. */
   front?: boolean
   unexpectedActivation?: true
+  tookFocus?: boolean
+  focusRestored?: boolean
   windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
   /** Set with `timedOut` when the launcher can say: whether the app's process runs. True with no window means it started cold and shows none yet (Numbers wants `activate`). */
   running?: boolean
@@ -575,11 +577,13 @@ export class DesktopSession {
     const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app)
     // Only an app with no window yet can be showing a splash screen next.
     const fresh = !(await matching()).length
+    using watch = activate ? undefined : await this.registry.helper?.watchLaunch(bundle, caller)
     let leave: LeaveForeground | undefined
     try {
       if (activate) leave = await this.enterForeground(caller, `open ${app}`)
       await launcher.launch(app, { activate })
     } catch (error) {
+      await watch?.cancel()
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
       throw error
     } finally { await leave?.() }
@@ -600,9 +604,15 @@ export class DesktopSession {
       windows = await matching()
     }
     const running = windows.length || !launcher.isRunning ? undefined : await launcher.isRunning(bundle).catch(() => undefined)
+    const restored = await watch?.check()
+    if (restored && windows.some(w => w.front)) windows = await matching()
     const changed = first !== undefined && (first.length !== windows.length || windows.some(w => !first.includes(w.window)))
     const front = windows.some(w => typeof w.front === 'boolean') ? windows.some(w => w.front === true) : undefined
-    const activation = { ...(front !== undefined ? { front } : {}), ...(!activate && front ? { unexpectedActivation: true as const } : {}) }
+    const activation = {
+      ...(front !== undefined ? { front } : {}),
+      ...(!activate && (front || restored !== undefined) ? { unexpectedActivation: true as const } : {}),
+      ...(restored !== undefined ? { tookFocus: true, focusRestored: restored } : {}),
+    }
     this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...activation } })
     return {
       app, bundle, activated: activate, ...activation, windows, waitedMs: this.now() - started,

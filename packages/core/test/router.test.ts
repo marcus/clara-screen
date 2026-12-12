@@ -2044,3 +2044,43 @@ test('boolean AX expectations understand binary AX strings without coercing lite
   }
   await session.close()
 })
+
+test('background open watches the authorized bundle even without windows and reports only its own activation', async () => {
+  const agent = { id: 'test', name: 'Test' }
+  const bundle = 'com.example.timer'
+  const { session, desktop } = sessionFor({ launcher: {
+    bundleOf: async () => bundle,
+    isRunning: async () => true,
+    launch: async (_, { activate }) => {
+      if (activate) return
+      const [watch] = desktop.of('watch_launch')
+      assert.equal(watch?.bundle, bundle)
+      desktop.emit({ event: 'took_focus', launch: watch!.launch, restored: true })
+      desktop.emit({ event: 'took_focus', launch: 'unrelated', restored: false })
+    },
+  } })
+  desktop.hello.capabilities = { watch_launch: true }
+  const opened = await session.open(agent, { app: 'Timer', timeoutMs: 0 })
+  assert.deepEqual([opened.running, opened.windows, opened.unexpectedActivation, opened.tookFocus, opened.focusRestored], [true, [], true, true, true])
+  await session.open(agent, { app: 'Timer', timeoutMs: 0, activate: true })
+  assert.equal(desktop.of('watch_launch').length, 1)
+})
+
+test('a failed launch cancels its focus watch', async () => {
+  const { session, desktop } = sessionFor({ launcher: {
+    bundleOf: async () => 'com.example.timer',
+    launch: async () => { throw new Error('launch failed') },
+  } })
+  desktop.hello.capabilities = { watch_launch: true }
+  await assert.rejects(session.open({ id: 'test', name: 'Test' }, { app: 'Timer' }), /launch failed/)
+  const [watch, cancel] = desktop.of('watch_launch')
+  assert.ok(watch?.launch)
+  assert.deepEqual([cancel?.launch, cancel?.cancel], [watch.launch, true])
+})
+
+test('a background act reports an already-front target without claiming a new steal', async () => {
+  const { session, desktop } = sessionFor()
+  desktop.onAct = () => ({ method_used: 'ax', took_focus: false, target_already_front: true })
+  const reply = await session.act({ id: 'test', name: 'Test' }, { window: MAIL, act: 'press', target: { ref: 'e3' } })
+  assert.deepEqual([reply.targetAlreadyFront, reply.tookFocus, reply.focusRestored], [true, false, undefined])
+})

@@ -4,6 +4,7 @@
  * implementation, and `HelperClient` gives the ops names and types. A call already written to the socket is never
  * sent twice.
  */
+import { randomUUID } from 'node:crypto'
 import { createConnection } from 'node:net'
 import type { Socket } from 'node:net'
 import { homedir } from 'node:os'
@@ -359,6 +360,28 @@ export class HelperClient {
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
     const reply = await this.request('windows', defined({ app: options.app, owner_bundle: options.ownerBundle, on_screen_only: options.onScreenOnly, agent }))
     return (Array.isArray(reply.windows) ? reply.windows : []).map(windowFromHelper)
+  }
+
+  /** A menu-only app may activate without ever appearing in the window list. */
+  async watchLaunch(bundle: string, caller: Caller) {
+    if (this.port.state().hello?.capabilities?.watch_launch !== true) return
+    const launch = randomUUID()
+    await this.request('watch_launch', { launch, bundle, agent: { id: caller.id, name: caller.name } })
+    let focusRestored: boolean | undefined
+    const unsubscribe = this.port.onEvent(event => {
+      if (event.event === 'took_focus' && event.launch === launch && !event.user_input && typeof event.restored === 'boolean') {
+        focusRestored = event.restored
+      }
+    })
+    return {
+      // Events go out before the reply. Keep the helper's bounded watch running after a fast open.
+      check: async () => {
+        if (focusRestored === undefined) await this.request('watch_launch', { launch })
+        return focusRestored
+      },
+      cancel: () => this.request('watch_launch', { launch, cancel: true }).catch(() => undefined),
+      [Symbol.dispose]: unsubscribe,
+    }
   }
 
   async displays(): Promise<DisplayInfo[]> {
