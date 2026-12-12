@@ -16,7 +16,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Clara Screen">
   <meta property="og:title" content="Clara Screen">
-  <meta property="og:description" content="Background automation for macOS with a local helper, CLI and MCP server.">
+  <meta property="og:description" content="Let your agent work in one Mac window while you type in another. Compare CLI and MCP results across ten Mac apps.">
   <meta property="og:url" content="https://labs.opentangle.com/clara-screen/">
   <meta property="og:image" content="https://labs.opentangle.com/clara-screen/og.png">
   <meta property="og:image:width" content="1200">
@@ -25,7 +25,7 @@
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Clara Screen">
-  <meta name="twitter:description" content="Background automation for macOS with a local helper, CLI and MCP server.">
+  <meta name="twitter:description" content="Let your agent work in one Mac window while you type in another. Compare CLI and MCP results across ten Mac apps.">
   <meta name="twitter:image" content="https://labs.opentangle.com/clara-screen/og.png">
   <link rel="image_src" href="./og.png">
 
@@ -112,41 +112,31 @@
       font-size: 16px;
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      overflow-x: clip;
+      overflow-wrap: anywhere;
     }
 
     .page {
-      width: 100%;
-      max-width: 720px;
-      min-height: 100dvh;
-      padding:
-        max(40px, calc(env(safe-area-inset-top) + 24px))
-        24px
-        max(22px, calc(env(safe-area-inset-bottom) + 16px));
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      gap: 40px;
+      max-width: 70rem;
+      margin: 0 auto;
+      padding: max(40px, env(safe-area-inset-top)) max(min(5%, 3.5rem), env(safe-area-inset-right))
+        max(24px, env(safe-area-inset-bottom)) max(min(5%, 3.5rem), env(safe-area-inset-left));
     }
 
-    main {
-      margin: auto 0;
+    header, .brand, nav, footer {
       display: flex;
-      flex-direction: column;
       align-items: center;
+      justify-content: center;
+    }
+
+    header {
+      flex-direction: column;
+      gap: 20px;
       text-align: center;
-      gap: 24px;
-      animation: rise-in 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
     }
 
     .brand {
-      display: flex;
       flex-direction: column;
-      align-items: center;
-      gap: 20px;
+      gap: 12px;
     }
 
     /* Tactile app icon: tilts toward the pointer, presses on click */
@@ -238,133 +228,119 @@
       100% { opacity: 0; transform: translate(-50%, -48px) scale(0.96); }
     }
 
-    h1, h2 {
-      margin: 0;
-      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", system-ui, sans-serif;
-      font-size: clamp(2rem, 7.6vw, 3.375rem);
-      font-weight: 700;
-      line-height: 1.08;
-      letter-spacing: -0.035em;
+    h1, h2, h3, p { margin: 0; }
+
+    h1, h2, h3 {
       text-wrap: balance;
+      letter-spacing: -0.035em;
+      line-height: 1.1;
     }
 
+    h1 {
+      font: 750 clamp(2rem, 6vw, 4rem)/1.05 ui-rounded, system-ui, sans-serif;
+      max-width: 14em;
+    }
+
+    h2 { font-size: clamp(1.65rem, 4vw, 2.25rem); }
+    h3 { font-size: 1.25rem; letter-spacing: -0.02em; }
+    p, li { text-wrap: pretty; }
+
     .product, .eyebrow {
-      margin: 0;
       font-weight: 650;
       color: var(--amber-ink);
     }
 
-    .product {
-      font-size: 1.25rem;
-    }
-
+    .product { font-size: 1.2rem; }
+    .eyebrow { margin-bottom: 8px; }
     .about {
-      margin: 0;
-      max-width: 52ch;
-      font-size: 1.125rem;
-      line-height: 1.55;
-      color: var(--text-primary);
+      font-size: clamp(1.0625rem, 2vw, 1.3rem);
+      line-height: 1.45;
+      max-width: 58ch;
       text-wrap: balance;
     }
 
+    nav, footer {
+      flex-wrap: wrap;
+      gap: 4px 24px;
+    }
+
+    nav a, footer a { padding-block: 10px; }
+    nav a { font-weight: 550; text-decoration: none; }
+    nav a:hover { text-decoration: underline; }
+
     .highlights {
-      margin: 0;
-      padding: 0;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px 4%;
       list-style: none;
-      font-size: 0.9375rem;
-      line-height: 1.6;
+      padding: 0;
+      margin: 48px auto 0;
       color: var(--text-secondary);
     }
 
-    section {
-      width: 100%;
+    .highlights strong {
+      display: block;
+      margin-bottom: 6px;
+      color: var(--text-primary);
+      letter-spacing: -0.02em;
+      font-size: 1.125rem;
+    }
+
+    kbd { font: 600 1em system-ui, sans-serif; white-space: nowrap; }
+    section, footer {
+      margin-top: 44px;
+      padding-top: 40px;
       border-top: 1px solid var(--divider);
-      padding-top: 36px;
-      margin-top: 12px;
-      text-align: left;
-      text-wrap: pretty;
-      overflow-wrap: anywhere;
-      scroll-margin-top: 16px;
     }
 
-    .eyebrow {
-      font-size: 0.9375rem;
-      margin-bottom: 10px;
-    }
+    section p:not(.eyebrow), pre { margin: 12px 0 0; }
+    section p { max-width: 84ch; }
+    section p.note { max-width: none; }
+    section h3 { margin-top: 32px; }
 
-    h2 {
-      font-size: clamp(1.625rem, 5vw, 2.25rem);
+    code, pre { font: 0.92em/1.6 ui-monospace, "SF Mono", monospace; }
+    pre {
+      padding-block: 12px;
+      white-space: pre-wrap;
+      color: var(--text-primary);
     }
-
-    h3 {
-      margin: 1.75rem 0 0;
-      letter-spacing: -0.015em;
-    }
-
-    section p {
-      margin: 12px 0 0;
-    }
-
-    section a {
-      color: var(--focus);
-    }
-
-    code {
-      font: 0.9em ui-monospace, "SF Mono", monospace;
-    }
+    pre code { font: inherit; }
+    pre span { white-space: nowrap; }
+    .setup { max-width: 76ch; margin-inline: auto; }
 
     table {
-      margin: 20px 0 0;
+      margin-top: 24px;
       width: 100%;
       border-collapse: collapse;
       font-variant-numeric: tabular-nums;
     }
 
     th, td {
-      padding: 12px 0;
+      padding: 16px 8px;
       border-bottom: 1px solid var(--divider);
       text-align: right;
+      vertical-align: top;
+      line-height: 1.35;
     }
 
-    th:first-child {
-      text-align: left;
-      width: 45%;
-    }
-
-    th span {
+    th:first-child { padding-left: 0; text-align: left; }
+    tr > :last-child { padding-right: 0; text-align: left; padding-left: 24px; }
+    th { font-weight: 600; }
+    td { font-weight: 550; }
+    thead th { padding-block: 10px; }
+    tbody small {
       display: block;
       font-weight: 400;
+      margin-top: 3px;
     }
 
-    thead, th span, .note {
+    thead, small, .note, footer {
       font-size: 0.9rem;
       color: var(--text-secondary);
     }
-
-    summary {
-      padding: 12px 0;
-      cursor: pointer;
-      color: var(--focus);
-      font-weight: 600;
-    }
-
-    summary:focus-visible {
-      outline: 3px solid var(--focus);
-      outline-offset: 2px;
-    }
-
-    details p {
-      margin: 0 0 12px;
-    }
-
-    .cta-block {
-      width: 100%;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 12px;
-      margin-top: 6px;
-    }
+    .label { display: none; }
+    .featured th, .featured td { color: var(--amber-ink); font-weight: 650; }
+    footer { padding-top: 16px; }
 
     .cta {
       position: relative;
@@ -415,7 +391,7 @@
     }
 
     a {
-      color: inherit;
+      color: var(--focus);
       text-underline-offset: 0.22em;
     }
 
@@ -428,189 +404,250 @@
       text-decoration: none;
     }
 
-    nav {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      gap: 0 20px;
-      color: var(--text-secondary);
-      font-size: 0.9375rem;
+    @media (min-width: 58.01rem) {
+      #benchmarks tr > :nth-child(3) { white-space: nowrap; }
     }
 
-    nav a {
-      padding: 10px 0;
-    }
-
-    nav a:hover {
-      color: var(--text-primary);
-    }
-
-    footer {
-      width: 100%;
-      padding-top: 18px;
-      border-top: 1px solid var(--divider);
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      flex-direction: column;
-      gap: 2px;
-      font-size: 0.875rem;
-      color: var(--text-secondary);
-    }
-
-    .dot {
-      display: none;
-      opacity: 0.45;
-      user-select: none;
-    }
-
-    @keyframes rise-in {
-      from { opacity: 0; transform: translateY(10px); }
-      to   { opacity: 1; transform: translateY(0); }
-    }
-
-    @media (max-width: 560px) {
-      nav a:first-child { flex-basis: 100%; }
-    }
-
-    @media (max-width: 480px) {
-      .page { padding-inline: 18px; }
-      .about { font-size: 1.0625rem; }
-      table, thead, th span { font-size: 0.875rem; }
-      th:first-child { width: 37%; }
-      td { padding-inline-start: 6px; }
-    }
-
-    @media (min-width: 780px) {
-      footer {
-        flex-direction: row;
-        gap: 12px;
+    @media (max-width: 58rem) {
+      /* Keep column headers available to assistive technology when rows stack. */
+      thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        clip-path: inset(50%);
+        overflow: hidden;
+        white-space: nowrap;
       }
-
-      .dot {
-        display: inline;
+      table, tbody, tbody th { display: block; }
+      tbody tr {
+        display: grid;
+        gap: 8px;
+        padding-block: 20px;
+        border-bottom: 1px solid var(--divider);
       }
-
-      .logo {
-        width: 128px;
-        height: 128px;
+      tbody tr:first-child { padding-top: 0; }
+      tbody th, tbody td, tbody tr > :last-child {
+        padding: 0;
+        border: 0;
+        text-align: right;
       }
-
-      .highlights {
-        display: flex;
+      tbody th:first-child { font-size: 1.125rem; margin-bottom: 4px; }
+      tbody td {
+        display: grid;
+        grid-template-columns: 38% minmax(0, 1fr);
+        column-gap: 8px;
         align-items: baseline;
       }
-
-      .highlights li + li::before {
-        content: "\00B7";
-        margin: 0 12px;
-        opacity: 0.45;
+      .label {
+        display: block;
+        text-align: left;
+        font-weight: 400;
+        color: var(--text-secondary);
+        font-size: 0.9rem;
       }
+      tbody small { display: inline; }
+      tbody small::before { content: " · "; }
+    }
+
+    @media (max-width: 48rem) {
+      .highlights { grid-template-columns: 1fr; max-width: 58ch; margin-top: 32px; }
+      .highlights strong { margin-bottom: 2px; }
+      section { margin-top: 32px; padding-top: 28px; }
+      .logo { height: 84px; width: 84px; }
+      nav { gap: 4px 16px; }
+      .cta { min-height: 44px; padding: 10px 18px; font-size: 1rem; }
+    }
+
+    @media (max-width: 30rem) {
+      .page { padding-top: max(24px, env(safe-area-inset-top)); }
+      header { gap: 16px; }
+      tbody small { display: block; }
+      tbody small::before { content: none; }
+      pre { font-size: 0.835rem; }
+      nav { font-size: 0.9375rem; gap: 4px 12px; }
+      footer { gap: 0 16px; }
     }
 
     @media (prefers-reduced-motion: reduce) {
-      main, .action-pop {
-        animation: none;
-      }
-      .logo, .cta, .cta::after {
-        transition: none;
-      }
+      .action-pop { animation: none; }
+      .logo, .cta, .cta::after { transition: none; }
     }
   </style>
 </head>
 <body>
   <div class="page">
-    <main>
+    <header>
       <div class="brand">
         <button id="logo-btn" class="logo-btn" type="button" aria-label="Show an example action">
           <img class="logo" src="./logo.png" width="128" height="128" alt="Clara Screen app icon: a white cursor beside a glowing amber glass cursor">
         </button>
         <p class="product">Clara Screen</p>
-        <h1>The Best Damn Screen Use Tool in the World</h1>
       </div>
+      <h1>The Best Damn Screen Use Tool in the World</h1>
 
-      <p class="about">
-        Keep typing while your agent works in another Mac window. Clara Screen runs locally on macOS and uses window leases for background input. The goal is zero focus steals. Taking the foreground requires a separate lease.
-      </p>
+      <p class="about">Let your agent work in Numbers while you keep typing in your editor. Clara Screen drives apps on your own Mac from Claude Code, Codex, Cursor or any stdio MCP client. It also works from the CLI.</p>
 
+      <nav aria-label="Get started">
+        <a class="cta" href="#install">Get started</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="https://github.com/marcus/clara-screen">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
       <ul class="highlights">
-        <li>30 Hz closed-loop visual control</li>
-        <li>Native Settings</li>
-        <li>Sparkle 2 updates</li>
+        <li>
+          <strong>Keep your focus</strong>
+          Accessibility and window-targeted events let agents work in the background. Each agent leases a window. Taking the foreground needs a separate lease. Clara Screen blocks password managers like 1Password by default. Press <kbd aria-label="Control Option Command Period">⌃⌥⌘.</kbd> to stop input instantly when the event tap is active.
+        </li>
+        <li>
+          <strong>41× less tool text</strong>
+          On ten Mac tasks, Clara Screen returned 116 KB of text to the agent. Vercel’s <code>agent-desktop</code> returned 4.8 MB. Skip multi-megabyte DOM or Accessibility trees with bounded queries for specific controls and cropped screenshots.
+        </li>
+        <li>
+          <strong>Drag by sight at 30 FPS</strong>
+          <a href="https://github.com/marcus/clara-screen/blob/main/docs/vla-dexter.md">Dexter</a> is an optional open-weight vision-language-action (VLA) pointer model. Run <code>dexter-1-0.8b</code> locally for canvas and toolbar icons that Accessibility can miss. It tracks live frames within a black-padded region and finished our slider drag in 1–2 seconds.
+        </li>
       </ul>
 
-      <div class="cta-block">
-        <a class="cta" href="https://github.com/marcus/clara-screen/releases">View macOS releases</a>
-        <nav aria-label="Project links">
-          <a href="#suite2">Open, reproducible benchmarks</a>
-          <a href="https://github.com/marcus/clara-screen">GitHub</a>
-          <a href="https://github.com/marcus/clara-screen/blob/main/docs/getting-started.md">Get started</a>
-          <a href="https://github.com/marcus/clara-screen/blob/main/docs/mcp.md">MCP setup</a>
-        </nav>
-      </div>
-
-      <section id="suite2" aria-labelledby="comparison">
-        <p class="eyebrow">Walk into a Bar · Suite 2</p>
-        <h2 id="comparison">One slider, three first-try passes</h2>
-        <p>In Chrome, drag Gain from <strong>20 to 75&nbsp;±&nbsp;2</strong>. The thumb sits inside a shadow DOM behind two nested iframes. Here’s where each agent let go on task S07.</p>
-        <table aria-labelledby="comparison">
+      <section id="benchmarks" aria-labelledby="desktop">
+        <p class="eyebrow">10-App macOS Desktop Benchmark</p>
+        <h2 id="desktop">Ten real Mac tasks, side by side</h2>
+        <p>We tested System Settings, the Dock/menu bar/Control Center, Numbers, Blender, Audacity, Safari/GitHub, YouTube, Excalidraw, Freeform and TextEdit.</p>
+        <table aria-labelledby="desktop">
           <thead>
-            <tr><th scope="col">Agent</th><th scope="col">Gain</th><th scope="col">Calls</th><th scope="col">Time</th></tr>
+            <tr>
+              <th scope="col">Tool</th>
+              <th scope="col">Accuracy</th>
+              <th scope="col">Wall time</th>
+              <th scope="col">Tool output<br>(~tokens)</th>
+              <th scope="col">Focus interruptions</th>
+              <th scope="col">Harness / surface</th>
+            </tr>
           </thead>
           <tbody>
-            <tr>
-              <th scope="row">Clara Screen + Dexter<span>Local macOS</span></th>
-              <td>73</td><td>1</td><td>~1–2 s<br>drag</td>
+            <tr class="featured">
+              <th scope="row">clara-screen<small>Sonnet 5.5, no VLA</small></th>
+              <td><span class="label" aria-hidden="true">Accuracy</span><span>10 / 10<small>100%</small></span></td>
+              <td><span class="label" aria-hidden="true">Wall time</span><span>9.1 min<small>545 s</small></span></td>
+              <td><span class="label" aria-hidden="true">Tool output</span><span>116 KB<small>~29k tokens</small></span></td>
+              <td><span class="label" aria-hidden="true">Focus</span><span>9 takes<small>9/9 restored</small></span></td>
+              <td><span class="label" aria-hidden="true">Harness</span><span>Any MCP / CLI<small>Local Mac</small></span></td>
             </tr>
             <tr>
-              <th scope="row">Clara Screen via MCP<span>Sonnet 5.5 · Local macOS</span></th>
-              <td><strong>75</strong></td><td>14</td><td>32 s<br>task</td>
+              <th scope="row">clara-screen + Dexter<small>4 visual tasks at 28.1 FPS</small></th>
+              <td><span class="label" aria-hidden="true">Accuracy</span><span>4 / 4<small>100%</small></span></td>
+              <td><span class="label" aria-hidden="true">Wall time</span><span>4.5 min<small>272 s</small></span></td>
+              <td><span class="label" aria-hidden="true">Tool output</span><span>59 KB<small>~15k tokens</small></span></td>
+              <td><span class="label" aria-hidden="true">Focus</span><span>10</span></td>
+              <td><span class="label" aria-hidden="true">Harness</span><span>Any MCP / CLI<small>Local Mac</small></span></td>
             </tr>
             <tr>
-              <th scope="row">Grok Bot<span>Cloud computer · VM</span></th>
-              <td>74</td><td>19</td><td>~60 s<br>GUI run</td>
+              <th scope="row">Vercel agent-desktop 1.4.1<small>Sonnet 5.5</small></th>
+              <td><span class="label" aria-hidden="true">Accuracy</span><span>6 / 10<small>60%</small></span></td>
+              <td><span class="label" aria-hidden="true">Wall time</span><span>18.4 min<small>1,102 s</small></span></td>
+              <td><span class="label" aria-hidden="true">Tool output</span><span>4.8 MB<small>~1.2M tokens</small></span></td>
+              <td><span class="label" aria-hidden="true">Focus</span><span>49 calls<small>headed/activate</small></span></td>
+              <td><span class="label" aria-hidden="true">Harness</span><span>Any CLI<small>Local Mac</small></span></td>
+            </tr>
+            <tr>
+              <th scope="row">Codex Computer Use<small>gpt-6.2-sol</small></th>
+              <td><span class="label" aria-hidden="true">Accuracy</span><span>6 / 8 ungated<small>2 gated, 2 failed</small></span></td>
+              <td><span class="label" aria-hidden="true">Wall time</span><span>19.1 min<small>1,148 s</small></span></td>
+              <td><span class="label" aria-hidden="true">Tool output</span><span>222 KB<small>~56k tokens</small></span></td>
+              <td><span class="label" aria-hidden="true">Focus</span><span>Unverified<small>No front-window readback</small></span></td>
+              <td><span class="label" aria-hidden="true">Harness</span><span>Codex only<small>Local Mac</small></span></td>
             </tr>
           </tbody>
         </table>
-        <p class="note">Timing starts at different points. Dexter needed one <code>desktop_vla</code> call with the row already selected. On an idle Mac, Sonnet scrolled in the background and made one foreground drag. After ~60 s of setup, Grok Bot held the mouse across turns (9 actions and 10 screenshots). Its VM had no native background access to the local Mac.</p>
-
-        <h3>3/4 visual targets on the first try</h3>
-        <p>Thanks to <a href="https://github.com/Steelman-Labs/dexter">Dexter</a> for making 30 Hz closed-loop drags and tiny clicks possible on the local Mac desktop. Clara Screen streams a magnified region of interest (ROI) to <a href="https://github.com/marcus/clara-screen/blob/main/docs/vla-dexter.md"><code>dexter-1-0.8b</code></a> with ScreenCaptureKit. Opaque black padding hides everything outside the crop, and a hard boundary keeps actions inside.</p>
-        <p>In Run 3 (<code>930a54b</code>), Dexter hit the Chrome slider, clicked the circled “i” in a 52-point-high Font Book toolbar with zero unintended downloads, and shifted a Keynote paragraph 811 points with one right-align click. It missed Preview’s 1-point divider.</p>
-        <p><strong>29.73 delivered FPS · 28.46 distinct FPS</strong><br>All 5/5 attempts stayed inside the ROI and 5/5 mapped JPEG coordinates exactly to the window. Across 102 MCP calls there were 0 dropped replies and 0 unintended actions.</p>
-        <details>
-          <summary>How Arm B went from 0/4 to 75%</summary>
-          <p><strong>Run 1 · <code>899924b</code></strong> One hit appeared on screen. With 0/4 verified ROI receipts, 0/4 qualified. The stream delivered 23.7 FPS with 22.1 distinct FPS.</p>
-          <p><strong>Run 2 · <code>f54620b</code></strong> With 4/4 ROI coverage, Dexter went from 0/4 first tries to 2/4 on retry (Chrome and Keynote). The stream delivered 29.49 FPS with 28.41 distinct FPS. A crop that exposed too much of Font Book led us to add black padding and enforce the action boundary.</p>
-          <p><strong>Run 3 · <code>930a54b</code></strong> 3/4 ROI-qualified hits on the first try and 3/4 after retries.</p>
-        </details>
-
-        <h3>6/7 ungated tasks with MCP alone</h3>
-        <p>In Arm A, a fresh Sonnet 5.5 agent used Clara Screen without a visual pointer model or Chrome DevTools Protocol. Of the eight tasks in Run 3, one hit a gate. The agent stopped at Firefox’s first-run Terms screen before testing Chrome behind Firefox. That task requires zero focus steals, even if focus returns.</p>
-        <details>
-          <summary>Six passes, a gate and a Finder miss</summary>
-          <p>At <code>930a54b</code>, the agent passed Preview on a negative-X display (9 s), VS Code whole-word replacement (19 s), Activity Monitor PID sorting in both directions and inspection (18 s), Calculator scientific memory (31 s), the Chrome slider (32 s) and a canceled save across two Script Editor windows (60 s).</p>
-          <p>The Finder task includes native Save and Open panels. An <code>isFront()</code> check raised the window again during inline rename. A separate live check at <code>2fb2f18</code> renamed <code>Stage</code> to <code>Proof</code> in 1.2 s with no dropped characters. The original score stands.</p>
-        </details>
-
-        <h3><a href="https://github.com/marcus/clara-screen/tree/main/evals/suite2/">Run the open benchmark</a></h3>
-        <p>Clone the repo and try all 10 unseen macOS tasks on a disposable Mac. Follow <code>evals/suite2/tasks.md</code>, stage fresh inputs with <code>stage.py</code> and use <code>bench.html</code> for Chrome. Record Clara Screen calls with <code>mcp.mjs</code> or bring your own harness. Keep the same budgets and checks, then show us how you beat our scores.</p>
+        <p class="note">Dexter ran only Numbers, Blender, Excalidraw and Freeform. A headed or activation request may leave focus unchanged. A restored take still interrupts you.</p>
+        <p class="note">Token estimates use about 4 UTF-8 bytes per token of raw tool text. Separate screenshot counts were 38 for Clara Screen, 32 with Dexter, 46 for <code>agent-desktop</code> and 25 for Codex.</p>
       </section>
 
-      <section aria-labelledby="skill">
-        <p class="eyebrow">The Mac app</p>
-        <h2 id="skill">Teach your agent in one click</h2>
-        <p>Choose <strong>Install Agent Skill…</strong> in <strong>Settings → Agents &amp; MCP</strong> or run <a href="https://github.com/marcus/clara-screen/blob/main/docs/getting-started.md#install-the-agent-skill"><code>clara-screen install-skill</code></a>. The bundled skill supports Claude Code, Codex, Cursor and the shared <code>~/.agents/skills</code> directory.</p>
-        <p>In the four native Settings tabs, use <strong>General</strong> to adjust the continuous agent cursor overlay, <strong>Permissions</strong> to check macOS access, <strong>Agents &amp; MCP</strong> to connect clients and <strong>Updates</strong> for Sparkle 2 updates in builds with a configured feed.</p>
+      <section id="suite2" aria-labelledby="comparison">
+        <p class="eyebrow">Unseen-App Stress Suite</p>
+        <h2 id="comparison">One continuous drag inside two nested frames</h2>
+        <p>In Chrome, scroll a 240-row virtual list inside two nested iframes and select row 173. Grab a 12 px slider thumb inside a shadow DOM. Drag Gain from <strong>20 to 75&nbsp;±&nbsp;2</strong> without letting go.</p>
+        <table aria-labelledby="comparison">
+          <thead>
+            <tr>
+              <th scope="col">Tool</th>
+              <th scope="col">Result</th>
+              <th scope="col">Time</th>
+              <th scope="col">Tool calls</th>
+              <th scope="col">Where it ran</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="featured">
+              <th scope="row">clara-screen + Dexter</th>
+              <td><span class="label" aria-hidden="true">Result</span><span>Pass<small>Gain 73</small></span></td>
+              <td><span class="label" aria-hidden="true">Time</span><span>~1–2 s drag<small>29.7 FPS</small></span></td>
+              <td><span class="label" aria-hidden="true">Tool calls</span><span>1 visual drag call</span></td>
+              <td><span class="label" aria-hidden="true">Where it ran</span><span>Local Mac<small>30 Hz closed-loop ROI</small></span></td>
+            </tr>
+            <tr>
+              <th scope="row">clara-screen<small>Sonnet 5.5, no VLA</small></th>
+              <td><span class="label" aria-hidden="true">Result</span><span>Pass<small>Exact Gain 75</small></span></td>
+              <td><span class="label" aria-hidden="true">Time</span><span>32 s<small>Full task</small></span></td>
+              <td><span class="label" aria-hidden="true">Tool calls</span><span>14 calls</span></td>
+              <td><span class="label" aria-hidden="true">Where it ran</span><span>Local Mac<small>Background scroll, foreground drag</small></span></td>
+            </tr>
+            <tr>
+              <th scope="row">Grok Bot<small>Cloud GUI agent</small></th>
+              <td><span class="label" aria-hidden="true">Result</span><span>Pass<small>Gain 74</small></span></td>
+              <td><span class="label" aria-hidden="true">Time</span><span>~60 s<small>+ ~60 s setup</small></span></td>
+              <td><span class="label" aria-hidden="true">Tool calls</span><span>19 calls<small>9 actions + 10 screenshots</small></span></td>
+              <td><span class="label" aria-hidden="true">Where it ran</span><span>Cloud VM only<small>Held drag across turns</small></span></td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="note">Dexter started with row 173 already selected. Sonnet handled the full task on an idle Mac. Grok Bot kept the mouse down across several rounds of screenshots and pointer moves in its VM.</p>
+        <p>For that one call, <a href="https://github.com/Steelman-Labs/dexter">Dexter</a> saw a magnified region of interest (ROI) around the slider. Clara Screen pads everything outside the region with opaque black and blocks actions beyond its edges.</p>
+
+        <h3>Try your own agent</h3>
+        <p>The suite also tests a second display at negative X, Finder inline rename, canceling a save across two Script Editor windows, isolating Font Book’s toolbar with black padding and aligning text in Keynote. Clara Screen missed the Finder rename, and Dexter missed a thin divider in Preview.</p>
+        <p><a href="https://github.com/marcus/clara-screen/blob/main/evals/suite2/README.md">Reproduce the slider run or benchmark your agent</a> on a disposable Mac. Keep the same <a href="https://github.com/marcus/clara-screen/blob/main/evals/suite2/tasks.md">time limits and independent checks</a>, then show us how you beat our results.</p>
+      </section>
+
+      <section id="install" aria-labelledby="quickstart">
+        <div class="setup">
+          <p class="eyebrow">macOS 14 or later</p>
+          <h2 id="quickstart">Try it with a blank document</h2>
+          <p>Get the signed and notarized .dmg or .zip from <a href="https://github.com/marcus/clara-screen/releases">GitHub Releases</a>. Move Clara Screen.app to Applications and open it. If app downloads aren’t available, <a href="https://github.com/marcus/clara-screen/blob/main/docs/getting-started.md#build-from-source">build from source</a> and use the source CLI.</p>
+          <p>In <strong>Settings → Permissions</strong>, choose <strong>Open Settings</strong>. Grant Accessibility for controls and Screen &amp; System Audio Recording for captures. Choose <strong>Relaunch to Apply</strong> if prompted.</p>
+
+          <h3>Check your access</h3>
+          <p>Open a blank document in TextEdit. In Terminal, check the bundled CLI’s effective profile.</p>
+          <pre><code>cli="/Applications/Clara Screen.app/Contents/Resources/bin/clara-screen"
+"$cli" <span>--profile</span> readonly policy show</code></pre>
+          <p>Confirm <code>profile.name</code> is <code>readonly</code>. Caller bindings can override the requested profile. The default <code>concurrent</code> profile allows background input. Even read-only queries can reveal private content.</p>
+          <pre><code>"$cli" <span>--profile</span> readonly health
+"$cli" <span>--profile</span> readonly windows <span>--app</span> TextEdit</code></pre>
+          <p>Replace <code>123</code> with the returned window number to read a compact list of controls.</p>
+          <pre><code>"$cli" <span>--profile</span> readonly ax <span>--window</span> 123 <span>--skeleton</span></code></pre>
+
+          <h3 id="mcp">Connect an agent over MCP</h3>
+          <p>Use the bundled CLI as your MCP client’s stdio server. Replace <code>$cli</code> with its absolute path in the client configuration. The <a href="https://github.com/marcus/clara-screen/blob/main/docs/mcp.md">MCP guide</a> includes copyable settings for Claude Code, Codex and Cursor.</p>
+          <pre><code>"$cli" mcp <span>--profile</span> readonly <span>--caller</span> mcp-client</code></pre>
+          <p>Ask your agent to check <code>desktop_policy</code> and <code>desktop_health</code>, then list TextEdit windows with <code>desktop_windows</code>. Review <a href="https://github.com/marcus/clara-screen/blob/main/docs/security-and-policy.md">profiles and app rules</a> before enabling input.</p>
+
+          <h3 id="skill">Install the agent skill</h3>
+          <p>Choose <strong>Install Agent Skill…</strong> in <strong>Settings → Agents &amp; MCP</strong>. To use the terminal instead, link the bundled CLI and run the <a href="https://github.com/marcus/clara-screen/blob/main/docs/getting-started.md#install-the-agent-skill">skill installer</a>.</p>
+          <pre><code>"$cli" install-cli
+export PATH="$HOME/.local/bin:$PATH"
+clara-screen install-skill</code></pre>
+          <p>The installer detects supported clients and the shared <code>~/.agents/skills</code> directory. It leaves MCP settings and macOS grants unchanged.</p>
+          <p>Open Settings from the menu bar. <strong>General</strong> controls the agent cursor overlay, <strong>Permissions</strong> checks access, <strong>Agents &amp; MCP</strong> shows client setup and <strong>Updates</strong> manages Sparkle 2 updates when the build has a configured feed.</p>
+        </div>
       </section>
     </main>
 
     <footer>
-      <span>macOS 14+</span>
-      <span class="dot" aria-hidden="true">&middot;</span>
-      <a href="https://github.com/marcus/clara-screen/blob/main/LICENSE">MIT license</a>
-      <span class="dot" aria-hidden="true">&middot;</span>
+      <a href="https://github.com/marcus/clara-screen">GitHub</a>
+      <a href="https://github.com/marcus/clara-screen/blob/main/docs/architecture.md">Architecture</a>
       <a href="https://github.com/marcus/clara-screen/blob/main/docs/security-and-policy.md">Security and permissions</a>
+      <a href="https://github.com/marcus/clara-screen/blob/main/LICENSE">MIT license</a>
     </footer>
   </div>
 
