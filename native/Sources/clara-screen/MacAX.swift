@@ -497,28 +497,7 @@ enum AX {
       guard pb.types?.contains(.string) != true,
             MenuShortcuts.find(root: El(e: bar), source: AnyMenuAX(), combo: cmdV) != nil else { return nil }
     }
-    return pasteLock.withLock {
-      let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
-        item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
-      }.filter { !$0.isEmpty }
-      pb.clearContents()
-      pb.setString(text, forType: .string)
-      pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-      let written = pb.changeCount
-      var pasted = false
-      defer {
-        if pasted { Thread.sleep(forTimeInterval: 0.12) }
-        // Nothing saved is nothing to restore: clearing would only wipe what may be an unreadable clipboard.
-        if pb.changeCount == written, !saved.isEmpty {
-          pb.clearContents()
-          let items: [NSPasteboardItem] = saved.map { pairs in
-            let item = NSPasteboardItem()
-            for (t, d) in pairs { item.setData(d, forType: t) }
-            return item
-          }
-          pb.writeObjects(items)
-        }
-      }
+    return pasteText(text, on: pb) {
       if hit == nil {
         hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV)
       }
@@ -526,12 +505,35 @@ enum AX {
       let outcome = perform(target.element.e, kAXPressAction, timeout: 2)
       if outcome.isDenied { return nil }
       switch outcome {
-      case .ok, .stillRunning, .failed:
-        pasted = true
-        return target.path
-      case .unsupported:
-        return nil
+      case .ok, .stillRunning, .failed: return target.path
+      case .unsupported: return nil
       }
+    }
+  }
+
+  /// Give the application time to read the temporary text after a delivered or uncertain press.
+  static func pasteText(_ text: String, on pb: NSPasteboard, pressPaste: () -> String?) -> String? {
+    pasteLock.withLock {
+      let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
+        item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
+      }.filter { !$0.isEmpty }
+      pb.clearContents()
+      pb.setString(text, forType: .string)
+      pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+      let written = pb.changeCount
+      let path = pressPaste()
+      if path != nil { Thread.sleep(forTimeInterval: 0.12) }
+      // Remove our temporary text even if Paste stayed disabled or the clipboard started empty.
+      if pb.changeCount == written {
+        pb.clearContents()
+        let items: [NSPasteboardItem] = saved.map { pairs in
+          let item = NSPasteboardItem()
+          for (t, d) in pairs { item.setData(d, forType: t) }
+          return item
+        }
+        if !items.isEmpty { pb.writeObjects(items) }
+      }
+      return path
     }
   }
 

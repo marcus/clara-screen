@@ -555,7 +555,7 @@ public final class Runner<P: Platform> {
 
     var methodUsed = "ax"
     var extra: JSON = [:]
-    var typeTarget: (element: P.Element, info: NodeInfo, before: String?)?
+    var typeTarget: (element: P.Element, before: String?)?
     var pastedType = false
     var attemptedTypePaste = false
     var menuItems: [String?] = []   // per key combination: the menu item it pressed, or nil when sent as events
@@ -905,7 +905,7 @@ public final class Runner<P: Platform> {
     // when empty or failing honestly with value_mismatch.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
     if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
-       !text.contains(where: Self.movesFocus), let target = typeTarget, !target.info.secure, let before = target.before {
+       !text.contains(where: Self.movesFocus), let target = typeTarget, let before = target.before {
       let stillSameTarget = element != nil || platform.focusedElement(pid: w.pid) == target.element
       if stillSameTarget {
         var after = platform.value(target.element)
@@ -921,7 +921,7 @@ public final class Runner<P: Platform> {
             after = platform.value(element)
           }
         }
-        if (methodUsed == "event" || methodUsed == "foreground"), AXTree.textRoles.contains(target.info.role),
+        if (methodUsed == "event" || methodUsed == "foreground"),
            let current = after, !unchanged(),
            Self.isCorruptedTypeReadback(before: before, text: text, after: current) {
           if before.isEmpty, a.method != .event,
@@ -1651,33 +1651,29 @@ public final class Runner<P: Platform> {
     return nil
   }
 
-  /// Whether `e` is a non-secure text field or web editing surface where atomic Edit > Paste avoids macOS Text
-  /// Replacement expansion without risking pasting onto a non-text canvas or into a password field.
-  private func isPasteableTextTarget(_ e: P.Element, info: NodeInfo) -> Bool {
-    guard !info.secure else { return false }
-    return AXTree.textRoles.contains(info.role) || info.role == "AXWebArea" || platform.isInsideWebArea(e)
-  }
-
-  /// Resolves the text target for `type`, refusing a focused password field before any paste or event leaves.
-  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> (element: P.Element, info: NodeInfo, before: String?)? {
-    if let element, let info {
-      return (element, info, info.secure ? nil : platform.value(element))
+  /// Only text controls support paste and readback. Browsers can enable Paste even when a page or canvas
+  /// has keyboard focus and expects individual keystrokes.
+  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> (element: P.Element, before: String?)? {
+    func textControl(_ e: P.Element, _ info: NodeInfo) -> (element: P.Element, before: String?)? {
+      guard info.enabled, !info.secure, AXTree.textRoles.contains(info.role) else { return nil }
+      return (e, platform.value(e))
     }
+    if let element, let info { return textControl(element, info) }
     if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
     guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused) else { return nil }
     if info.secure { throw secureFocus(d) }
-    let before = AXTree.textRoles.contains(info.role) ? platform.value(focused) : nil
-    return (focused, info, before)
+    return textControl(focused, info)
   }
 
-  /// Attempts atomic Edit > Paste for multi-character non-secure text without focus-moving keys.
+  /// Reserve proactive paste for likely replacement triggers and non-ASCII input. Ordinary typing should
+  /// leave clipboard history alone and avoid bracketed paste in terminals.
   /// Returns `pasted: true` when paste was delivered (either confirmed changed, replaced an identical selection,
   /// or unreadable so events must not double-send), or `pasted: false` when events should run instead.
-  private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: (element: P.Element, info: NodeInfo, before: String?)?,
+  private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: (element: P.Element, before: String?)?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
-    guard a.op == .type, a.method != .event, !w.systemChrome,
+    guard a.op == .type, a.method != .event, !w.systemChrome, let target,
           let text = a.text, text.count > 1, !text.contains(where: Self.movesFocus),
-          let target, isPasteableTextTarget(target.element, info: target.info) else {
+          text.contains(where: { $0 == "@" || !$0.isASCII }) else {
       return (false, false, nil, nil)
     }
     if !foreground { try checkKeyWindow(w) }

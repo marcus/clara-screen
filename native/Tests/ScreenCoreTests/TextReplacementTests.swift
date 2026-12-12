@@ -141,7 +141,8 @@ final class TextReplacementTests: XCTestCase {
   }
 
   func testSetValuePastePartialMismatchDoesNotAppendEventsAndFailsHonestly() throws {
-    let synthetic = "abc@example.test"
+    // Even plain ASCII should get the atomic fallback for a whole-field replacement.
+    let synthetic = "sample"
     mac.values["field"] = "old"
     mac.ignoreSetValue = true
     mac.menu = [(MenuShortcut(char: "A"), "Edit > Select All")]
@@ -162,7 +163,7 @@ final class TextReplacementTests: XCTestCase {
 
   // MARK: background and foreground type
 
-  func testBackgroundTypeRefPrefersAtomicPasteForMultiCharText() throws {
+  func testBackgroundTypeRefPrefersAtomicPasteForReplacementTrigger() throws {
     let synthetic = "abc@example.test"
     mac.values["field"] = ""
     simulateTextReplacement(in: "field", trigger: "abc@", expansion: synthetic)
@@ -180,7 +181,7 @@ final class TextReplacementTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
-  func testForegroundUntargetedTypePrefersAtomicPasteInFocusedTextFieldAndWebArea() throws {
+  func testForegroundUntargetedTypePrefersAtomicPasteInFocusedTextField() throws {
     let synthetic = "abc@example.test"
     try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil,
                          expires: t0.addingTimeInterval(60)))
@@ -199,16 +200,55 @@ final class TextReplacementTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertEqual(mac.values["field"], synthetic)
     XCTAssertTrue(mac.posted.isEmpty)
+  }
 
-    // Also works when browser focus is on AXWebArea (unreadable AXValue).
-    mac.focused = "web"
-    var pastedWeb: String?
-    mac.onPaste = { text in pastedWeb = text; return "Edit > Paste" }
-    let w = try act(.type, nil) { $0.method = .foreground; $0.text = synthetic }
-    XCTAssertEqual(w["method_used"] as? String, "foreground")
-    XCTAssertEqual(w["fallback"] as? String, "paste")
-    XCTAssertEqual(w["menu_item"] as? String, "Edit > Paste")
-    XCTAssertEqual(pastedWeb, synthetic)
+  func testUntargetedWebKeystrokesSurviveEnabledPasteMenu() throws {
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil,
+                         expires: t0.addingTimeInterval(60)))
+    mac.nodes["canvas"] = NodeInfo(role: "AXGroup")
+    mac.webArea.insert("canvas")
+    mac.onPaste = { _ in XCTFail("web shortcuts must reach the page as keys"); return "Edit > Paste" }
+    for focused in ["web", "canvas"] {
+      mac.focused = focused
+      for foreground in [false, true] {
+        mac.posted = []
+        let result = try act(.type, nil) { $0.method = foreground ? .foreground : .auto; $0.text = "g@" }
+        XCTAssertEqual(result["method_used"] as? String, foreground ? "foreground" : "event")
+        XCTAssertNil(result["fallback"])
+        XCTAssertNil(result["menu_item"])
+        let keys = mac.posted.compactMap { event -> String? in
+          guard case .key(let key) = event, key.down else { return nil }
+          return key.unicode
+        }
+        XCTAssertEqual(keys.joined(), "g@")
+      }
+    }
+  }
+
+  func testOrdinaryTypingUsesEventsInFieldsAndTextAreas() throws {
+    mac.nodes["area"] = NodeInfo(role: "AXTextArea")
+    mac.onPaste = { _ in XCTFail("ordinary typing must skip the clipboard"); return "Edit > Paste" }
+    for field in ["field", "area"] {
+      mac.values[field] = ""
+      mac.onPost = { [unowned self] event in
+        if case .key(let key) = event, key.down, let s = key.unicode { self.mac.values[field, default: ""] += s }
+      }
+      let result = try act(.type, ref(field)) { $0.text = "echo test" }
+      XCTAssertEqual(result["method_used"] as? String, "event")
+      XCTAssertNil(result["fallback"])
+      XCTAssertEqual(mac.values[field], "echo test")
+    }
+  }
+
+  func testNonASCIITypePrefersAtomicPasteInTextField() throws {
+    mac.values["field"] = ""
+    mac.onPaste = { [unowned self] text in
+      self.mac.values["field"] = text
+      return "Edit > Paste"
+    }
+    let result = try act(.type, ref("field")) { $0.text = "café" }
+    XCTAssertEqual(result["fallback"] as? String, "paste")
+    XCTAssertEqual(mac.values["field"], "café")
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
@@ -258,14 +298,14 @@ final class TextReplacementTests: XCTestCase {
     mac.values["field"] = ""
 
     // 1. Single character never uses paste proactively.
-    _ = try act(.type, ref("field")) { $0.text = "a" }
+    _ = try act(.type, ref("field")) { $0.text = "@" }
     XCTAssertTrue(pasted.isEmpty, "single-char type should not paste proactively when events change or are followed by insert")
     XCTAssertFalse(mac.posted.isEmpty)
 
     // 2. Focus-moving keys (Tab/Return) never use paste.
     mac.posted = []
     pasted = []
-    _ = try act(.type, ref("field")) { $0.text = "abc\tdef" }
+    _ = try act(.type, ref("field")) { $0.text = "abc@\tdef" }
     XCTAssertTrue(pasted.isEmpty)
     XCTAssertFalse(mac.posted.isEmpty)
 
@@ -284,11 +324,11 @@ final class TextReplacementTests: XCTestCase {
     // 4. Secure fields never touch the pasteboard (targeted or untargeted).
     mac.posted = []
     pasted = []
-    _ = try act(.type, ref("pw")) { $0.text = "synthetic-secret" }
+    _ = try act(.type, ref("pw")) { $0.text = "abc@example.test" }
     XCTAssertTrue(pasted.isEmpty)
 
     mac.focused = "pw"
-    let secErr = error { try self.act(.type, nil) { $0.text = "synthetic-secret" } }
+    let secErr = error { try self.act(.type, nil) { $0.text = "abc@example.test" } }
     XCTAssertEqual(secErr?.extra["reason"] as? String, "secure_field")
     XCTAssertTrue(pasted.isEmpty)
 
@@ -296,7 +336,7 @@ final class TextReplacementTests: XCTestCase {
     mac.focused = "outline"
     mac.posted = []
     pasted = []
-    _ = try act(.type, nil) { $0.text = "docs" }
+    _ = try act(.type, nil) { $0.text = "docs@" }
     XCTAssertTrue(pasted.isEmpty)
     XCTAssertFalse(mac.posted.isEmpty)
 
@@ -304,10 +344,10 @@ final class TextReplacementTests: XCTestCase {
     mac.focused = nil
     mac.posted = []
     pasted = []
-    mac.values["field"] = "hello"
+    mac.values["field"] = "abc@example.test"
     mac.onPaste = { text in pasted.append(text); return "Edit > Paste" }
-    let same = try act(.type, ref("field")) { $0.text = "hello" }
-    XCTAssertEqual(pasted, ["hello"])
+    let same = try act(.type, ref("field")) { $0.text = "abc@example.test" }
+    XCTAssertEqual(pasted, ["abc@example.test"])
     XCTAssertTrue(mac.posted.isEmpty, "replacing an identical selection must never double-type via events")
     XCTAssertEqual(same["effect"] as? String, "no_effect")
   }

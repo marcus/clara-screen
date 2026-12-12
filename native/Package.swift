@@ -17,5 +17,6 @@ let package = Package(
     // The proof target: logs every event it receives (proof/README.md).
     .executableTarget(name: "clara-screen-test"),
     .testTarget(name: "ScreenCoreTests", dependencies: ["ScreenCore"]),
+    .testTarget(name: "MacAXTests", dependencies: ["clara-screen"]),
   ]
 )
