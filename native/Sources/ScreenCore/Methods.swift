@@ -240,13 +240,14 @@ extension Request {
       if !usable.isEmpty { bounds = usable }
     }
     // A move alone must not resize a window. Keep the title bar accessible even if it is larger than the display.
-    if explicit || raw["x"] != nil {
+    if explicit {
       let x = raw["x"] == nil ? (bounds.midX - frame.width / 2).rounded() : frame.minX
-      frame.origin.x = max(bounds.minX, min(x, bounds.maxX - frame.width))
-    }
-    if explicit || raw["y"] != nil {
       let y = raw["y"] == nil ? (bounds.midY - frame.height / 2).rounded() : frame.minY
+      frame.origin.x = max(bounds.minX, min(x, bounds.maxX - frame.width))
       frame.origin.y = max(bounds.minY, min(y, bounds.maxY - frame.height))
+    } else if raw["y"] != nil {
+      // Without --display, honor explicit global coordinates (including cross-display spans) and only clear the menu bar.
+      frame.origin.y = max(bounds.minY, frame.minY)
     }
     return frame
   }

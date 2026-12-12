@@ -47,6 +47,8 @@ final class Round7WindowTests: XCTestCase {
       try request(args).requestedFrame(from: before, displays: displays, cocoaVisibleFrames: visible).origin
     }
     XCTAssertEqual(try origin(["y": 0], frames), CGPoint(x: 10, y: 30))
+    XCTAssertEqual(try origin(["x": 1400], frames), CGPoint(x: 1400, y: 120))
+    XCTAssertEqual(try origin(["x": -300, "y": 880], frames), CGPoint(x: -300, y: 880))
     XCTAssertEqual(try origin(["display": "main", "y": 880], frames), CGPoint(x: 450, y: 430))
     XCTAssertEqual(try origin(["display": "secondary", "x": -3008, "y": -200], frames), CGPoint(x: -2950, y: -170))
     XCTAssertEqual(try origin(["display": "main", "y": 0], [:]), CGPoint(x: 450, y: 0))
