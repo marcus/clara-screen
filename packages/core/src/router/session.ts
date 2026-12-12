@@ -440,7 +440,7 @@ export class DesktopSession {
 
   // Windows
 
-  private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean }): Promise<WindowInfo[]> {
+  private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }): Promise<WindowInfo[]> {
     const helper = this.registry.helper
     const pages = await this.registry.virtualWindows()
     let real: WindowInfo[] = []
@@ -509,7 +509,7 @@ export class DesktopSession {
     const app = options.app?.trim() ? fold(options.app.trim()) : undefined
     // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
     const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app))
-    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}) })
+    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller })
     return windows.filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
   }
@@ -800,7 +800,7 @@ export class DesktopSession {
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
-      const reply = await helper.capture({ window: options.window, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(options.crop ? { rect: options.crop } : {}) })
+      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(options.crop ? { rect: options.crop } : {}) })
       if (reply.edge !== undefined) edgeMax = reply.edge
       if (reply.clamped !== undefined) clamped = reply.clamped
       if (reply.rect) cropped = reply.rect
@@ -828,9 +828,10 @@ export class DesktopSession {
   /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
   async ax(caller: Caller, options: AxOptions): Promise<AxResult> {
     const { waitMs, ...query } = options
+    const readQuery: AxTreeOptions = { ...query, agent: caller }
     if (waitMs === undefined) {
       await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
-      return this.readAx(query)
+      return this.readAx(readQuery)
     }
     waitBudget(waitMs)
     const filters = [query.query, query.exactName, query.role].filter(v => v !== undefined)
@@ -853,7 +854,7 @@ export class DesktopSession {
           throw new ScreenRefusal('no_window', 'The target window changed during the AX wait.')
         }
       }
-      const result = await this.readAx({ ...query, fresh: true })
+      const result = await this.readAx({ ...readQuery, fresh: true })
       reads++
       if (result.sheetInParentWindow) throw new ScreenRefusal('no_window', 'Read the sheet in its parent window.', {
         detail: { window: query.window, sheetInParentWindow: result.sheetInParentWindow },

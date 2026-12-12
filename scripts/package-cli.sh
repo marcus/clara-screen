@@ -16,7 +16,8 @@ mkdir -p "$contents/Helpers" "$resources/bin" "$cli/packages/cli" "$cli/packages
 if [[ "$arch" == universal ]]; then
   : "${NODE_X64_BINARY:?set NODE_X64_BINARY to the matching Darwin x64 Node 26 binary}"
   lipo -create "$node_bin" "$NODE_X64_BINARY" -output "$runtime"
-  lipo -verify_arch arm64 x86_64 "$runtime"
+  lipo -verify_arch arm64 "$runtime"
+  lipo -verify_arch x86_64 "$runtime"
 else
   cp "$node_bin" "$runtime"
   lipo -verify_arch arm64 "$runtime"

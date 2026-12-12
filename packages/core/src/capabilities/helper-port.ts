@@ -236,6 +236,8 @@ export interface CaptureOptions {
   window?: number; display?: number; out?: string; edge?: number; quality?: number; annotate?: boolean; maxBytes?: number
   /** Only this part of the window, in window points from its top left. A helper that cannot crop sends the whole window, and its reply says so by its frame. */
   rect?: Frame
+  /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
+  agent?: { id: string; name: string; colour?: string }
 }
 export interface CaptureReply {
   path: string
@@ -267,6 +269,8 @@ export interface AxTreeOptions {
   fresh?: boolean
   maxBytes?: number
   maxDepth?: number
+  /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
+  agent?: { id: string; name: string; colour?: string }
 }
 export interface AxTreeReply { text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number; raw: HelperReply }
 export interface LeaseSetOptions {
@@ -351,8 +355,9 @@ export class HelperClient {
     return helperHello(await this.port.request('hello', { version: HELPER_PROTOCOL_VERSION }, 5_000))
   }
 
-  async windows(options: { app?: string; ownerBundle?: string; onScreenOnly?: boolean } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
-    const reply = await this.request('windows', defined({ app: options.app, owner_bundle: options.ownerBundle, on_screen_only: options.onScreenOnly }))
+  async windows(options: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: { id: string; name: string; colour?: string } } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
+    const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
+    const reply = await this.request('windows', defined({ app: options.app, owner_bundle: options.ownerBundle, on_screen_only: options.onScreenOnly, agent }))
     return (Array.isArray(reply.windows) ? reply.windows : []).map(windowFromHelper)
   }
 
@@ -365,7 +370,8 @@ export class HelperClient {
 
   async capture(options: CaptureOptions): Promise<CaptureReply> {
     const target = options.window !== undefined ? { window: options.window } : { display: options.display ?? 0 }
-    const reply = await this.request('capture', defined({ target, out: options.out, edge: options.edge, quality: options.quality, annotate: options.annotate, max_bytes: options.maxBytes, rect: options.rect }))
+    const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
+    const reply = await this.request('capture', defined({ target, out: options.out, edge: options.edge, quality: options.quality, annotate: options.annotate, max_bytes: options.maxBytes, rect: options.rect, agent }))
     return {
       path: String(reply.path), size: { width: Number(reply.size?.width ?? 0), height: Number(reply.size?.height ?? 0) }, scale: Number(reply.scale ?? 1),
       frame: frameOf(reply.frame),
@@ -382,9 +388,10 @@ export class HelperClient {
   }
 
   async axTree(options: AxTreeOptions): Promise<AxTreeReply> {
+    const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
     const reply = await this.request('ax_tree', defined({
       window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
-      skeleton: options.skeleton, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth,
+      skeleton: options.skeleton, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
     }))
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
