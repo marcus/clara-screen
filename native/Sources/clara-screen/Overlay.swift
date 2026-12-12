@@ -136,15 +136,18 @@ final class Overlay {
     CursorPath.lingerSeconds(UserDefaults.standard.object(forKey: PreferencesState.cursorLingerSeconds) as? Double)
   }
   private var outlinesVisible: Bool { UserDefaults.standard.object(forKey: PreferencesState.windowOutlinesVisible) as? Bool ?? true }
-  private var lastLinger: TimeInterval?
+  private typealias Preferences = (cursorVisible: Bool, lingerSeconds: TimeInterval, outlinesVisible: Bool)
+  private var preferences: Preferences { (cursorVisible, lingerSeconds, outlinesVisible) }
+  private var lastPreferences: Preferences?
   private var isStopped = false
   private var preferencesObserver: NSObjectProtocol?
 
   init() {
-    // A parked cursor can outlive its lease. Restack dispatches to the main queue.
+    // A parked cursor can outlive its lease. Compare subsequent changes on the main queue.
+    lastPreferences = preferences
     preferencesObserver = NotificationCenter.default.addObserver(
       forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: nil
-    ) { [weak self] _ in self?.restack() }
+    ) { [weak self] _ in self?.restack(ifPreferencesChanged: true) }
   }
 
   deinit {
@@ -354,17 +357,19 @@ final class Overlay {
 
   /// Keep each outline directly above its window. Its window can change places without moving (the user clicks it, or
   /// macOS orders it front on a click), and an outline ordered once at lease time would end up hidden behind it.
-  func restack() {
+  func restack(ifPreferencesChanged preferencesOnly: Bool = false) {
     DispatchQueue.main.async { [self] in
-      // Pick up settings changes even without another action from this agent.
-      let linger = lingerSeconds
-      if !cursorVisible {
+      // Defaults notifications include unrelated writes. Lease ticks still check window order.
+      let current = preferences
+      if preferencesOnly, let lastPreferences, current == lastPreferences { return }
+      let lingerChanged = lastPreferences?.lingerSeconds != current.lingerSeconds
+      lastPreferences = current
+      if !current.cursorVisible {
         for (id, v) in agents where v.cursor.isVisible { dismiss(id) }
-      } else if lastLinger != linger {
+      } else if lingerChanged {
         for (id, v) in agents where v.transition != nil { updateCursor(id) }
       }
-      lastLinger = linger
-      guard outlinesVisible else {
+      guard current.outlinesVisible else {
         for o in outlines.values where o.panel.isVisible { o.panel.orderOut(nil) }
         return
       }
