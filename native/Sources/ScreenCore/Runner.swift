@@ -89,6 +89,8 @@ public struct ColumnHeaderState<Element: Hashable>: Equatable {
   }
 
   func effect(after: Self) -> Effect {
+    // Some headers expose neither a sort attribute nor any sample to compare.
+    if direction == nil && rows.isEmpty && (rowText?.isEmpty ?? true) { return .unknown }
     if direction != nil || after.direction != nil { return direction == after.direction ? .noEffect : .changed }
     if rows.isEmpty != after.rows.isEmpty { return .unknown }
     if rows != after.rows { return .changed }
@@ -136,6 +138,8 @@ public protocol Platform: AnyObject {
   func focusedPid() -> Int32?
   /// The app's own focused (key) window, which receives key events posted to the process; nil if unknown.
   func focusedWindow(pid: Int32) -> UInt32?
+  /// The process's first visible app window in window-server order, independent of AX focus.
+  func frontmostWindow(pid: Int32) -> UInt32?
   /// True when the app's focused window is `w` itself or an attached sheet owned by `w`.
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool
   func activate(pid: Int32) -> Bool
@@ -248,6 +252,7 @@ public extension Platform {
 
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>? { nil }
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
+  func frontmostWindow(pid: Int32) -> UInt32? { nil }
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
@@ -895,7 +900,11 @@ public final class Runner<P: Platform> {
     if w.systemChrome { return true }
     guard platform.overlapping(w, behind: false).isEmpty else { return false }
     if w.bundle == Stacking.openSavePanelBundle { return !keyboard || platform.keyboardFocusPid() == w.pid }
-    return platform.focusedPid() == w.pid && (platform.focusedWindow(pid: w.pid) == w.id || platform.ownsFocusedWindow(w))
+    guard platform.focusedPid() == w.pid else { return false }
+    if let key = platform.focusedWindow(pid: w.pid) { return key == w.id || platform.ownsFocusedWindow(w) }
+    // No known key sibling. Raising Finder here dismisses inline rename, but a
+    // non-overlapping sibling can still be ahead of us on another display.
+    return w.onscreen && !w.minimized && platform.frontmostWindow(pid: w.pid) == w.id
   }
 
   /// The app's key window, when it is known and is neither `w` nor a sheet of it: keys would go there.

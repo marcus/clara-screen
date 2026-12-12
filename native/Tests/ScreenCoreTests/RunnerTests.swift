@@ -113,6 +113,10 @@ final class FakeMac: Platform {
     if raiseOnPost { behindIt.formUnion(inFront); inFront = [] }
   }
   func focusedPid() -> Int32? { front }
+  var frontToBack: [UInt32] = []
+  func frontmostWindow(pid: Int32) -> UInt32? {
+    frontToBack.compactMap { windows[$0] }.first { $0.pid == pid && $0.onscreen && !$0.minimized }?.id
+  }
   var keyWindow: UInt32? = 7
   var ownsFocused = false
   func focusedWindow(pid: Int32) -> UInt32? { keyWindow }

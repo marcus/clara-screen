@@ -22,13 +22,26 @@ final class HiddenApps {
 let hiddenApps = HiddenApps()
 
 enum Displays {
-  static func visibleFrames() -> [UInt32: CGRect] {
-    onMain {
-      Dictionary(NSScreen.screens.compactMap { screen in
-        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map { ($0.uint32Value, screen.visibleFrame) }
-      }, uniquingKeysWith: { first, _ in first })
-    }
+  private static let frameLock = NSLock()
+  private static var frames: [UInt32: CGRect] = [:]
+
+  /// Seed before serving requests. AppKit reads happen outside the lock so a
+  /// busy main thread can never delay window_frame's snapshot.
+  static func watchVisibleFrames() {
+    refreshVisibleFrames()
+    _ = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                object: nil, queue: .main) { _ in refreshVisibleFrames() }
   }
+
+  private static func refreshVisibleFrames() {
+    precondition(Thread.isMainThread)
+    let snapshot = Dictionary(NSScreen.screens.compactMap { screen in
+      (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map { ($0.uint32Value, screen.visibleFrame) }
+    }, uniquingKeysWith: { first, _ in first })
+    frameLock.withLock { frames = snapshot }
+  }
+
+  static func visibleFrames() -> [UInt32: CGRect] { frameLock.withLock { frames } }
 
   /// `offMain` takes each display's scale from its current mode (the window server) instead of NSScreen, which has
   /// to be read on the main thread: for callers, like hello, that must never wait on it.
@@ -211,6 +224,14 @@ enum Windows {
   static func isFront(_ id: UInt32) -> Bool {
     let reads = Reads()
     return frontWindow(raw([.optionOnScreenOnly, .excludeDesktopElements]), displays: displayFrames(), bundle: reads.bundle) == id
+  }
+
+  static func frontmostWindow(pid: pid_t) -> UInt32? {
+    let displays = displayFrames()
+    return raw([.optionOnScreenOnly, .excludeDesktopElements]).first {
+      $0.pid == pid && $0.onscreen && $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40 &&
+        isAppWindow($0, displays: displays)
+    }?.id
   }
 
   /// The window in front among on-screen windows (front to back), as Stacking.frontWindow has it. System chrome is

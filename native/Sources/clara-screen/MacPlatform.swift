@@ -325,6 +325,7 @@ final class MacPlatform: Platform {
   // MARK: focus and pointer
 
   func focusedPid() -> Int32? { Focus.focusedPid() }
+  func frontmostWindow(pid: Int32) -> UInt32? { Windows.frontmostWindow(pid: pid) }
   func focusedWindow(pid: Int32) -> UInt32? {
     guard let fw = AX.attr(AX.app(pid), kAXFocusedWindowAttribute), CFGetTypeID(fw) == AXUIElementGetTypeID() else { return nil }
     return AX.windowID(fw as! AXUIElement)

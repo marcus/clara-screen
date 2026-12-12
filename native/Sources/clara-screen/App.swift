@@ -31,6 +31,7 @@ final class Helper {
       server.broadcast(["event": locked ? "locked" : "unlocked"])
     }
     Session.shared.start()
+    Displays.watchVisibleFrames()
     server.serve(fd: fd)
     overlay.onStopAgent = { [unowned self] name in stopAgent(name) }
     overlay.onRearm = { [unowned self] in arm() }
