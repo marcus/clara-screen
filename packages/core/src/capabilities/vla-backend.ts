@@ -455,9 +455,11 @@ class InterruptedDrag extends Error {
 }
 
 interface VlaRunView extends VlaSurfaceView {
-  /** Pixels before view_set, then the exact JPEG dimensions sent to the model. */
+  /** Pixels before view_set. */
   surfaceSize: Size
+  /** Negotiated model stream dimensions, also named explicitly for JPEG consumers. */
   streamSize: Size
+  jpegSize: Size
   /** Model crop in surface pixels, including any padding beyond the window. */
   capture: VlaRect
   magnification: number
@@ -471,7 +473,8 @@ function runView(surface: VlaSurface, capture: VlaRect): VlaRunView {
   const longest = (size: Size) => Math.max(size.width, size.height)
   // Cropping after scaling does not change the pixel density of the captured region.
   const magnification = (longest(surfaceSize) / longest(view.effectiveRoi)) / (longest(view.fullStreamSize) / longest(view.windowFrame))
-  return { ...view, surfaceSize, capture, streamSize: { width: capture.w, height: capture.h }, magnification }
+  const jpegSize = { width: capture.w, height: capture.h }
+  return { ...view, surfaceSize, capture, streamSize: jpegSize, jpegSize, magnification }
 }
 
 export interface VlaRunResult extends Partial<PartialDrag> {

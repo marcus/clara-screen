@@ -1235,11 +1235,22 @@ test('CLI health prints the running helper build and version from hello', async 
   assert.deepEqual(health.json.backends.ax.detail, { helperVersion: '1.0.0', buildVersion: 'a123def' })
 })
 
-test('CLI vla and intent send ROI and trace through to the stream and model, rejecting malformed regions as usage errors', async t => {
+const modelCrop = { x: 40, y: 30, w: 720, h: 540 }
+const roiView = {
+  windowFrame: { x: 0, y: 0, width: 800, height: 600 },
+  requestedRoi: { x: 100, y: 40, width: 300, height: 200 },
+  effectiveRoi: { x: 100, y: 40, width: 300, height: 200 },
+  surfaceSize: { width: 800, height: 600 }, capture: modelCrop,
+  streamSize: { width: 720, height: 540 }, jpegSize: { width: 720, height: 540 },
+  fullStreamSize: { width: 1280, height: 960 }, fullStreamSizeEstimated: true,
+  magnification: (800 / 300) / (1280 / 800),
+}
+
+test('CLI vla and intent return the full negotiated ROI view and trace, rejecting malformed regions as usage errors', async t => {
   const helper = new MemoryHelper()
   helper.allowEvents = true
   t.mock.method(OffHelperPort.prototype, 'request', helper.request.bind(helper))
-  const { vla } = pointerModel()
+  const { vla } = pointerModel({ capture: modelCrop })
   t.mock.method(VlaBackend.prototype, 'health', vla.health.bind(vla))
   const runs = t.mock.method(VlaBackend.prototype, 'runSequence', vla.runSequence.bind(vla))
   const roi = { x: 100, y: 40, width: 300, height: 200 }
@@ -1251,6 +1262,7 @@ test('CLI vla and intent send ROI and trace through to the stream and model, rej
       '--no-progress-ms', '1500', '--no-progress-calls', '8')
     assert.equal(result.code, 0, result.err + result.out)
     const runResult = result.json.results?.[0] ?? result.json.detail.vla[0]
+    assert.deepEqual(runResult.view, roiView)
     assert.deepEqual(runResult.endWindow, { x: 250, y: 140 })
     assert.ok(runResult.trace.length > 0)
     assert.equal(runResult.trace.length, runResult.telemetry.observationsSent)
@@ -1267,10 +1279,10 @@ test('CLI vla and intent send ROI and trace through to the stream and model, rej
   assert.deepEqual(helper.of('stream_start').map(f => f.roi), [roi, roi])
 })
 
-test('MCP discovers, validates and runs both Dexter tools with ROI and trace individually and in batches', async () => {
+test('MCP returns the full negotiated ROI view and trace for both Dexter tools individually and in batches', async () => {
   const { helper, rt } = await runtime()
   helper.allowEvents = true
-  rt.registry.vla = pointerModel().vla
+  rt.registry.vla = pointerModel({ capture: modelCrop }).vla
   const server = new McpServer(rt)
   const rpc = async (method: string, params?: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method, params }))!.result as any
   const call = (name: string, args: object) => rpc('tools/call', { name, arguments: args })
@@ -1282,6 +1294,7 @@ test('MCP discovers, validates and runs both Dexter tools with ROI and trace ind
   ]
   const check = (result: any) => {
     const run = result.results?.[0] ?? result.detail.vla[0]
+    assert.deepEqual(run.view, roiView)
     assert.deepEqual(run.endWindow, { x: 250, y: 140 })
     assert.ok(run.trace.length > 0)
     assert.equal(run.trace.length, run.telemetry.observationsSent)
@@ -1295,6 +1308,7 @@ test('MCP discovers, validates and runs both Dexter tools with ROI and trace ind
     const reply = await call(tool, args)
     assert.equal(reply.isError, false)
     check(reply.structuredContent)
+    check(JSON.parse(reply.content[0].text))
     for (const bad of [{ roi: '1,2,,4' }, { roi: { ...roi, height: 0 } }, { trace: 'false' }, { noProgress: { minCalls: 1 } }]) {
       const invalid = await call(tool, { ...args, ...bad })
       assert.deepEqual([invalid.isError, invalid.structuredContent.error.code], [true, 'bad_request'])
@@ -1304,6 +1318,25 @@ test('MCP discovers, validates and runs both Dexter tools with ROI and trace ind
   assert.equal(batch.isError, false)
   for (const entry of batch.structuredContent.results) check(entry.result)
   assert.deepEqual(helper.of('stream_start').map(f => f.roi), [roi, roi, roi, roi])
+  await rt.session.close()
+})
+
+test('MCP foreground model summaries and runs report null when no focus was taken', async () => {
+  const { rt } = await runtime()
+  rt.registry.vla = pointerModel({ status: 'impossible' }).vla
+  const server = new McpServer(rt)
+  for (const [name, args] of [
+    ['desktop_vla', { window: 11, instruction: 'Drag', foreground: true }],
+    ['desktop_intent', { window: 11, verb: 'drag', from: 'A', to: 'B', strategy: 'vla' }],
+  ] as const) {
+    const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+    const { isError, structuredContent } = reply!.result as any
+    assert.equal(isError, true)
+    const summary = name === 'desktop_vla' ? structuredContent : structuredContent.error.detail
+    const [run] = summary.results ?? summary.vla
+    assert.deepEqual([run.outcome, run.tookFocus, run.focusRestored], ['status:impossible', false, null])
+    assert.deepEqual([summary.tookFocus, summary.focusRestored], [false, null])
+  }
   await rt.session.close()
 })
 

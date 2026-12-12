@@ -303,11 +303,15 @@ const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
 
-function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined): void {
-  for (const result of results) {
-    if (result.tookFocus && restored !== undefined) result.focusRestored = restored
-    else delete result.focusRestored
-  }
+function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined, detail?: Record<string, unknown>): void {
+  // Either boolean from lease_clear confirms a take, even if the pointer reply was lost.
+  // A held lease or no take leaves the surface's explicit null or earlier evidence intact.
+  if (restored === undefined) return
+  const focus = { tookFocus: true, focusRestored: restored }
+  if (detail) Object.assign(detail, focus)
+  const taken = results.filter(result => result.tookFocus)
+  if (!taken.length && results.length) taken.push(results.at(-1)!)
+  for (const result of taken) Object.assign(result, focus)
 }
 
 type LeaveForeground = () => Promise<boolean | undefined>
@@ -1207,7 +1211,7 @@ export class DesktopSession {
     let foregroundLease: string | undefined
     const leave = foreground ? await this.enterForeground(caller, `pointer model in ${info.app ?? info.title ?? `window ${request.window}`}`, held => { foregroundLease = held.id }) : undefined
     let surface: VlaSurface | undefined
-    let interrupted: Record<string, unknown> | undefined
+    let refusal: Record<string, unknown> | undefined
     let results: VlaRunResult[] = []
     try {
       // Opened inside the try: a stream the helper refuses must still give the foreground back.
@@ -1220,13 +1224,15 @@ export class DesktopSession {
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
     } catch (error) {
-      if (error instanceof ScreenRefusal && error.detail?.partialDelivery === true) interrupted = error.detail
+      if (foreground && error instanceof ScreenRefusal) {
+        refusal = { tookFocus: false, focusRestored: null, ...error.detail }
+        throw new ScreenRefusal(error.code, error.message, { retryable: error.retryable, detail: refusal })
+      }
       throw error
     } finally {
       try { await surface?.close?.() } catch { /* the stream ends on its own when idle */ }
       const restored = await leave?.()
-      if (foreground) noteVlaHandback(results, restored)
-      if (interrupted && restored !== undefined) interrupted.focusRestored = restored
+      if (foreground) noteVlaHandback(results, restored, refusal)
     }
   }
 
@@ -1264,7 +1270,6 @@ export class DesktopSession {
       return result
     }
     const describe = describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
-    let restored: boolean | undefined
     const ctx: CheckedRoute = {
       verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       gate: async step => {
@@ -1276,18 +1281,19 @@ export class DesktopSession {
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
         const leave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
-        return async () => { ctx.foregroundLease = undefined; restored = await leave() }
+        return async receipt => {
+          ctx.foregroundLease = undefined
+          const restored = await leave()
+          if (step === 'vla+foreground') {
+            receipt.detail ??= { tookFocus: false, focusRestored: null }
+            noteVlaHandback(receipt.detail.vla ?? [], restored, receipt.detail)
+          } else if (restored !== undefined) {
+            receipt.detail = { ...receipt.detail, focusRestored: restored }
+          }
+        }
       },
     }
     const result = await this.router.run(routed, ctx)
-    const last = result.attempts.at(-1)?.backend
-    if (last && isForegroundStep(last)) {
-      const receipt = result.backendUsed ? result : result.error
-      if (receipt) {
-        if (Array.isArray(receipt.detail?.vla)) noteVlaHandback(receipt.detail.vla, restored)
-        if (restored !== undefined) receipt.detail = { ...receipt.detail, focusRestored: restored }
-      }
-    }
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
       const blocker = await this.blockerNow(intent.window)

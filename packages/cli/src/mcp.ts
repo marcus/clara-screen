@@ -16,6 +16,7 @@ import {
   SocketHelperPort, VlaBackend, parsePolicyConfig,
 } from '../../core/src/index.ts'
 import { validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import { vlaFocus } from '../../core/src/router/router.ts'
 import type { Verification } from '../../core/src/router/session.ts'
 import type { ActionClass, AppLauncher, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
@@ -117,7 +118,7 @@ const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
 const BOOL = { type: 'boolean' }
 const VLA_CONTROLS = {
   roi: {
-    description: 'Magnify a sub-region of a native window for Dexter. Give x, y, width, height in window points from the top-left corner, as {"x":100,"y":40,"width":300,"height":200} or "100,40,300,200". Include both ends of a drag. Unsupported on CDP pages.',
+    description: 'Magnify a sub-region of a native window for Dexter. Give x, y, width, height in window points from the top-left corner, as {"x":100,"y":40,"width":300,"height":200} or "100,40,300,200". Include both ends of a drag. Each run reports view.effectiveRoi, view.jpegSize and view.magnification. Unsupported on CDP pages.',
     anyOf: [
       { type: 'object', required: ['x', 'y', 'width', 'height'], properties: {
         x: { type: 'number', minimum: 0 }, y: { type: 'number', minimum: 0 },
@@ -595,9 +596,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     case 'desktop_vla': {
       const results = await session.vla(caller, { window: windowOf(args), ...vlaControls(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
-      const focusRestored = results.find(r => r.tookFocus)?.focusRestored
-      return { results, ...(results.some(r => r.tookFocus !== undefined) ? { tookFocus: results.some(r => r.tookFocus) } : {}),
-        ...(focusRestored !== undefined ? { focusRestored } : {}) }
+      return { results, ...vlaFocus(results) }
     }
     case 'desktop_open': {
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')

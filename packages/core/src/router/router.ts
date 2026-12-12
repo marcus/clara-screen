@@ -26,6 +26,15 @@ import type {
 
 export const CDP_ROI_ERROR = 'ROI is unsupported on CDP pages. Use a native helper window or omit roi.'
 
+/** A sequence may have taken focus before the last instruction. Keep an explicit null when no handback was reported. */
+export function vlaFocus(results: VlaRunResult[]) {
+  const restored = results.findLast(r => typeof r.focusRestored === 'boolean') ?? results.find(r => r.focusRestored === null)
+  return {
+    ...(results.some(r => r.tookFocus !== undefined) ? { tookFocus: results.some(r => r.tookFocus) } : {}),
+    ...(restored ? { focusRestored: restored.focusRestored } : {}),
+  }
+}
+
 export interface RouterOptions {
   now?(): number
   sleep?(ms: number): Promise<void>
@@ -179,10 +188,11 @@ export class IntentRouter {
       }
       // Keep each trace once, even when another backend takes over the result.
       if (error?.detail?.vla) attempts.at(-1)!.vla = error.detail.vla
+      else if (error?.detail && attempts.at(-1)?.backend === 'vla+foreground') attempts.at(-1)!.detail = error.detail
       const t0 = this.now()
       let outcome: Outcome
       let attempted = false
-      let after: void | (() => void | Promise<void>) = undefined
+      let after: void | ((receipt: Outcome) => void | Promise<void>) = undefined
       try {
         after = await ctx.gate?.(step, intent)
         attempted = true
@@ -199,17 +209,16 @@ export class IntentRouter {
         if (ctx.verify && attempted && possiblyDelivered(outcome)) {
           verification = await ctx.verify()
           if (!outcome.ok) outcome = { ...outcome, terminal: true, retryable: false }
-          else if (verification.outcome !== 'verified') {
-            attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
-            return finish({ ok: false, backendUsed: step, detail: outcome.detail,
-              error: { code: 'no_effect', retryable: false, message: `Postcondition ${verification.outcome}. Inspect the result before sending more input.` } })
-          }
         }
       } finally {
-        try { await after?.() } catch { /* a cleanup must not hide the outcome */ }
+        try { await after?.(outcome) } catch { /* a cleanup must not hide the outcome */ }
       }
       if (outcome.ok) {
         attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
+        if (verification && verification.outcome !== 'verified') {
+          return finish({ ok: false, backendUsed: step, detail: outcome.detail,
+            error: { code: 'no_effect', retryable: false, message: `Postcondition ${verification.outcome}. Inspect the result before sending more input.` } })
+        }
         return finish({ ok: true, backendUsed: step, ...(outcome.detail ? { detail: outcome.detail } : {}) })
       }
       attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message })
@@ -314,8 +323,7 @@ export class IntentRouter {
   private vlaOutcome(run: { results: VlaRunResult[]; done: boolean }): Outcome {
     const last = run.results.at(-1)
     // What the surface said the model's last act did, where it can tell (a helper window).
-    const focus = run.results.some(r => r.tookFocus !== undefined) ? { tookFocus: run.results.some(r => r.tookFocus) } : {}
-    const detail = { vla: run.results, ...(last?.effect ? { effect: last.effect } : {}), ...focus, ...(last?.reason ? { reason: last.reason } : {}) }
+    const detail = { vla: run.results, ...(last?.effect ? { effect: last.effect } : {}), ...vlaFocus(run.results), ...(last?.reason ? { reason: last.reason } : {}) }
     const partial = run.results.find(r => r.partialDelivery)
     if (partial) {
       const { partialDelivery, dragStart, dragEnd, displacement } = partial

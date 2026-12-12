@@ -70,7 +70,7 @@ export interface ScrollUntilIntent extends IntentBase {
 export type Intent = ClickIntent | DragIntent | SetFieldIntent | MenuIntent | ScrollUntilIntent
 
 export type RouteErrorCode = ScreenErrorCode | 'not_found' | 'no_route' | 'blocked' | 'failed'
-type RouteDetail = Record<string, unknown> & Partial<Pick<VlaRunResult, 'partialDelivery' | 'dragStart' | 'dragEnd' | 'displacement'>> & {
+type RouteDetail = Record<string, unknown> & Partial<Pick<VlaRunResult, 'view' | 'partialDelivery' | 'dragStart' | 'dragEnd' | 'displacement'>> & {
   /** Per-instruction telemetry and optional observation traces, in execution order. */
   vla?: VlaRunResult[]
   reason?: string
@@ -80,6 +80,8 @@ export interface RouteAttempt {
   backend: RouteStep; ok: boolean; ms: number; code?: RouteErrorCode; message?: string
   /** Model runs from a failed route when another attempt owns the final receipt. */
   vla?: VlaRunResult[]
+  /** A foreground model refusal before it could return runs, retained across fallback. */
+  detail?: RouteDetail
 }
 export interface RouteSkip { backend: RouteStep; reason: string }
 
@@ -112,6 +114,6 @@ export interface RouteContext {
   lease?: string
   /** The helper lease on the real pointer, while a foreground route is being attempted. The gate sets and clears it. */
   foregroundLease?: string
-  /** Runs before a route is attempted. Throw a ScreenRefusal to forbid it; return a function to run afterwards. */
-  gate?(step: RouteStep, intent: Intent): Promise<void | (() => void | Promise<void>)>
+  /** Throw to forbid the attempt, or return a cleanup that can finish its receipt before fallback. */
+  gate?(step: RouteStep, intent: Intent): Promise<void | ((receipt: { detail?: RouteDetail }) => void | Promise<void>)>
 }

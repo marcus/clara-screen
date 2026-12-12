@@ -59,6 +59,7 @@ Commands
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
   vla and intent accept --roi x,y,w,h or JSON '{"x":100,"y":40,"width":300,"height":200}' in window points
          to magnify a region for Dexter (native windows only). --trace adds timing and pointer state per observation.
+         Each run's view reports effectiveRoi, jpegSize and magnification. A null focusRestored means no handback was reported.
          --no-progress-ms 2200 and --no-progress-calls 10 set the stall thresholds for release tasks.
          Use intent --strategy vla to require the pointer model.
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers

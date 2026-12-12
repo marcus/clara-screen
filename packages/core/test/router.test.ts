@@ -1859,6 +1859,77 @@ test('CDP ROI fails before any model probe, page input or fallback, including at
   await session.close()
 })
 
+test('foreground view refusal keeps the reason and explicit no-take receipt through lease clear', async () => {
+  const { session, desktop } = sessionFor({ vla: pointerModel({ refuseView: true }).vla })
+  const expected = { endpoint: 'ws://pointer/ws', reason: 'view_refused', tookFocus: false, focusRestored: null }
+  await assert.rejects(session.vla(alice, { window: MAIL, foreground: true, instruction: 'Click Save' }), (error: ScreenRefusal) => {
+    assert.equal(error.code, 'vla_unavailable')
+    assert.deepEqual(error.detail, expected)
+    return true
+  })
+  const routed = await session.intent(alice, { window: MAIL, verb: 'drag', from: 'A', to: 'B', strategy: 'vla' })
+  assert.deepEqual(routed.error?.detail, expected)
+  assert.deepEqual([desktop.of('lease_clear').length, desktop.of('stream_frame').length], [2, 0])
+  await session.close()
+})
+
+test('a lost first pointer reply keeps its view and takes focus evidence from handback, even before a press', async () => {
+  for (const press of [false, true]) for (const restored of [true, false, undefined]) {
+    const { vla } = pointerModel({ rows: () => [[0.5, 0.5, press ? 1 : 0, 0, 0]] })
+    const { session, desktop } = sessionFor({ vla })
+    desktop.hello.capabilities = { pointer_step: true, foreground_restore: true }
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      if (op === 'pointer_step') throw new ScreenRefusal('timeout', 'Lost first reply', { retryable: true, detail: { reason: 'lost_reply' } })
+      if (op === 'lease_clear') return { focus_restored: restored }
+      return reply
+    }
+    const roi = { x: 120, y: 50, width: 400, height: 200 }
+    const check = (detail: Record<string, unknown>) => {
+      assert.deepEqual([detail.reason, detail.partialDelivery, detail.tookFocus, detail.focusRestored],
+        ['lost_reply', press || undefined, restored === undefined ? null : true, restored ?? null])
+      assert.deepEqual((detail.view as { requestedRoi: unknown }).requestedRoi, roi)
+    }
+    await assert.rejects(session.vla(alice, { window: MAIL, foreground: true, instruction: 'Drag', roi }), (error: ScreenRefusal) => {
+      assert.deepEqual([error.code, error.retryable], ['timeout', !press])
+      check(error.detail!)
+      return true
+    })
+    const drag = { window: MAIL, verb: 'drag', from: { point: { x: 200, y: 100 } }, to: { point: { x: 300, y: 200 } }, hint: 'Drag', roi } as const
+    const routed = await session.intent(alice, { ...drag, strategy: 'vla' })
+    assert.deepEqual([routed.error?.code, routed.error?.retryable], ['timeout', !press])
+    check(routed.error!.detail!)
+    if (!press) {
+      const fallback = await session.intent(alice, drag)
+      assert.equal(fallback.backendUsed, 'foreground')
+      check(fallback.attempts[0].detail!)
+    }
+    assert.equal(session.leases.get('foreground'), undefined)
+    await session.close()
+  }
+})
+
+test('a stalled model keeps its own handback when a second foreground attempt takes over', async () => {
+  const { connect } = pointerModel({ rows: () => [[0.5, 0.5, 0, 0, 0]] })
+  let now = 0
+  const vla = new VlaBackend({ endpoints: ['ws://test/ws'], connect, now: () => now,
+    sleep: async ms => { now += ms; await new Promise<void>(resolve => setImmediate(resolve)) } })
+  const { session, desktop } = sessionFor({ vla })
+  desktop.hello.capabilities = { pointer_step: true, foreground_restore: true }
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    return op === 'lease_clear' ? { focus_restored: desktop.of(op).length === 2 } : reply
+  }
+  const result = await session.intent(alice, { window: MAIL, verb: 'drag', hint: 'Drag card',
+    from: { point: { x: 100, y: 100 } }, to: { point: { x: 200, y: 100 } }, timeoutMs: 50, noProgress: { windowMs: 4, minCalls: 2 } })
+  const run = result.attempts[0].vla![0]
+  assert.deepEqual([run.outcome, run.tookFocus, run.focusRestored], ['no_progress', true, false])
+  assert.deepEqual([result.backendUsed, result.detail?.focusRestored], ['foreground', true])
+  await session.close()
+})
+
 test('interrupted live drags stop automatic routing, release first and report real focus handback', async () => {
   const roi = { x: 120, y: 50, width: 400, height: 200 }
   const { connect } = pointerModel({ rows: () => [[0.25, 0.75, 1, 0, 0], [0.75, 0.25, 1, 0, 0], [0.75, 0.25, 0, 0, 0]] })

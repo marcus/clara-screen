@@ -1183,7 +1183,7 @@ test('model crop and ROI compose in both directions, with source accounting acro
   assert.deepEqual(result.view, {
     windowFrame: { x: -3080, y: 100, width: 3008, height: 1662 }, requestedRoi: roi, effectiveRoi: roi,
     fullStreamSize: { width: 1280, height: 707 }, fullStreamSizeEstimated: true,
-    surfaceSize: { width: 1280, height: 640 }, capture: crop, streamSize: { width: 1200, height: 560 },
+    surfaceSize: { width: 1280, height: 640 }, capture: crop, streamSize: { width: 1200, height: 560 }, jpegSize: { width: 1200, height: 560 },
     magnification: 3008 / 320,
   })
   assert.deepEqual(result.endWindow, { x: 2827, y: 525 })
@@ -1291,7 +1291,7 @@ test('VLA records the requested and effective region, actual JPEG and native ful
     const run = await vla.run(surface, 'Click')
     const rect = effective ?? { ...frame, x: 0, y: 0 }
     assert.deepEqual(run.view, {
-      windowFrame: frame, requestedRoi: requested ?? null, effectiveRoi: rect, streamSize: size, fullStreamSize,
+      windowFrame: frame, requestedRoi: requested ?? null, effectiveRoi: rect, streamSize: size, jpegSize: size, fullStreamSize,
       magnification: Math.max(size.width, size.height) / Math.max(rect.width, rect.height),
       surfaceSize: size, capture: { x: 0, y: 0, w: size.width, h: size.height },
     })
@@ -1345,7 +1345,7 @@ test('foreground no_progress and timeout preserve a take and real lease handback
     try {
       const [run] = await session.vla(caller, { window: 11, instruction: 'Click', foreground: true, timeoutMs: 20,
         noProgress: stalled ? { windowMs: 2, minCalls: 2 } : false })
-      assert.deepEqual([run.outcome, run.tookFocus, run.focusRestored], [stalled ? 'no_progress' : 'timeout', restored !== undefined, restored])
+      assert.deepEqual([run.outcome, run.tookFocus, run.focusRestored], [stalled ? 'no_progress' : 'timeout', restored !== undefined, restored ?? null])
       assert.equal(port.of('lease_clear').length, 1)
     } finally { await session.close() }
   }

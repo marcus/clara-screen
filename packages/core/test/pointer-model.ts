@@ -1,8 +1,8 @@
 import { VlaBackend, decodeVla, encodeVla } from '../src/capabilities/index.ts'
-import type { VlaConnector, VlaMessage, VlaRow } from '../src/capabilities/index.ts'
+import type { VlaConnector, VlaMessage, VlaRect, VlaRow } from '../src/capabilities/index.ts'
 
 /** A pointer model server in memory: one client at a time, scripted rows per instruction. */
-export function pointerModel(options: { rows?: (text: string) => VlaRow[]; status?: 'complete' | 'impossible'; down?: boolean; delayMs?: number } = {}) {
+export function pointerModel(options: { rows?: (text: string) => VlaRow[]; status?: 'complete' | 'impossible'; down?: boolean; delayMs?: number; capture?: VlaRect; refuseView?: boolean } = {}) {
   const model = { connections: 0, attempts: 0, warmups: 0, instructions: [] as string[], occupied: 0, maxOccupancy: 0, down: options.down ?? false }
   const connect: VlaConnector = async () => {
     model.attempts += 1
@@ -20,7 +20,7 @@ export function pointerModel(options: { rows?: (text: string) => VlaRow[]; statu
       send(data) {
         const m = decodeVla(data)
         if (m.type === 'config') push({ type: 'server_config', protocol_version: 106, control_hz: 1000, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [], model: 'memory-pointer' })
-        else if (m.type === 'view') push({ type: 'view_set', capture: m.wanted })
+        else if (m.type === 'view') push(options.refuseView ? { type: 'view_refused', reason: 'unsupported size' } : { type: 'view_set', capture: options.capture ?? m.wanted })
         else if (m.type === 'warmup') { model.warmups += 1; push({ type: 'warmup_done' }) }
         else if (m.type === 'session_begin') push({ type: 'session_ready', session_id: m.session_id })
         else if (m.type === 'session_end') push({ type: 'session_ended', session_id: m.session_id })
