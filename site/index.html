@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Clara Screen · Background automation for macOS</title>
-  <meta name="description" content="Give agents background access to Mac apps with a local helper, command line and MCP server.">
+  <meta name="description" content="Keep typing while agents work in other Mac windows. Explore Clara Screen’s CLI, MCP server, 30 Hz visual control and open macOS benchmarks.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#F6F7F9" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#121418" media="(prefers-color-scheme: dark)">
@@ -43,7 +43,7 @@
       --navy: #14264F;
       --navy-hover: #1B3166;
       --amber: #FFB35C;
-      --amber-ink: #B4610E;
+      --amber-ink: #A4580B;
       --focus: #2658B8;
 
       --logo-shadow: drop-shadow(0 10px 22px rgba(16, 28, 62, 0.26));
@@ -120,7 +120,7 @@
 
     .page {
       width: 100%;
-      max-width: 520px;
+      max-width: 720px;
       min-height: 100dvh;
       padding:
         max(40px, calc(env(safe-area-inset-top) + 24px))
@@ -138,7 +138,7 @@
       flex-direction: column;
       align-items: center;
       text-align: center;
-      gap: 30px;
+      gap: 24px;
       animation: rise-in 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
     }
 
@@ -238,19 +238,30 @@
       100% { opacity: 0; transform: translate(-50%, -48px) scale(0.96); }
     }
 
-    h1 {
+    h1, h2 {
       margin: 0;
       font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", system-ui, sans-serif;
-      font-size: clamp(2.25rem, 7vw, 2.875rem);
+      font-size: clamp(2rem, 7.6vw, 3.375rem);
       font-weight: 700;
       line-height: 1.08;
-      letter-spacing: -0.025em;
+      letter-spacing: -0.035em;
+      text-wrap: balance;
+    }
+
+    .product, .eyebrow {
+      margin: 0;
+      font-weight: 650;
+      color: var(--amber-ink);
+    }
+
+    .product {
+      font-size: 1.25rem;
     }
 
     .about {
       margin: 0;
-      max-width: 40ch;
-      font-size: 1.0625rem;
+      max-width: 52ch;
+      font-size: 1.125rem;
       line-height: 1.55;
       color: var(--text-primary);
       text-wrap: balance;
@@ -260,13 +271,90 @@
       margin: 0;
       padding: 0;
       list-style: none;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 6px;
       font-size: 0.9375rem;
-      line-height: 1.4;
+      line-height: 1.6;
       color: var(--text-secondary);
+    }
+
+    section {
+      width: 100%;
+      border-top: 1px solid var(--divider);
+      padding-top: 36px;
+      margin-top: 12px;
+      text-align: left;
+      text-wrap: pretty;
+      overflow-wrap: anywhere;
+      scroll-margin-top: 16px;
+    }
+
+    .eyebrow {
+      font-size: 0.9375rem;
+      margin-bottom: 10px;
+    }
+
+    h2 {
+      font-size: clamp(1.625rem, 5vw, 2.25rem);
+    }
+
+    h3 {
+      margin: 1.75rem 0 0;
+      letter-spacing: -0.015em;
+    }
+
+    section p {
+      margin: 12px 0 0;
+    }
+
+    section a {
+      color: var(--focus);
+    }
+
+    code {
+      font: 0.9em ui-monospace, "SF Mono", monospace;
+    }
+
+    table {
+      margin: 20px 0 0;
+      width: 100%;
+      border-collapse: collapse;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      padding: 12px 0;
+      border-bottom: 1px solid var(--divider);
+      text-align: right;
+    }
+
+    th:first-child {
+      text-align: left;
+      width: 45%;
+    }
+
+    th span {
+      display: block;
+      font-weight: 400;
+    }
+
+    thead, th span, .note {
+      font-size: 0.9rem;
+      color: var(--text-secondary);
+    }
+
+    summary {
+      padding: 12px 0;
+      cursor: pointer;
+      color: var(--focus);
+      font-weight: 600;
+    }
+
+    summary:focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    details p {
+      margin: 0 0 12px;
     }
 
     .cta-block {
@@ -381,11 +469,19 @@
       to   { opacity: 1; transform: translateY(0); }
     }
 
-    @media (min-width: 780px) {
-      .page {
-        max-width: 720px;
-      }
+    @media (max-width: 560px) {
+      nav a:first-child { flex-basis: 100%; }
+    }
 
+    @media (max-width: 480px) {
+      .page { padding-inline: 18px; }
+      .about { font-size: 1.0625rem; }
+      table, thead, th span { font-size: 0.875rem; }
+      th:first-child { width: 37%; }
+      td { padding-inline-start: 6px; }
+    }
+
+    @media (min-width: 780px) {
       footer {
         flex-direction: row;
         gap: 12px;
@@ -401,9 +497,8 @@
       }
 
       .highlights {
-        flex-direction: row;
-        gap: 0;
-        white-space: nowrap;
+        display: flex;
+        align-items: baseline;
       }
 
       .highlights li + li::before {
@@ -430,27 +525,84 @@
         <button id="logo-btn" class="logo-btn" type="button" aria-label="Show an example action">
           <img class="logo" src="./logo.png" width="128" height="128" alt="Clara Screen app icon: a white cursor beside a glowing amber glass cursor">
         </button>
-        <h1>Clara Screen</h1>
+        <p class="product">Clara Screen</p>
+        <h1>The Best Damn Screen Use Tool in the World</h1>
       </div>
 
       <p class="about">
-        Let an agent work in one Mac window while you type in another. Clara Screen can read controls, click buttons and fill fields without moving your pointer.
+        Keep typing while your agent works in another Mac window. Clara Screen runs locally on macOS and uses window leases for background input. The goal is zero focus steals. Taking the foreground requires a separate lease.
       </p>
 
       <ul class="highlights">
-        <li>Per-window control</li>
-        <li>Permission profiles</li>
-        <li>CLI and MCP</li>
+        <li>30 Hz closed-loop visual control</li>
+        <li>Native Settings</li>
+        <li>Sparkle 2 updates</li>
       </ul>
 
       <div class="cta-block">
         <a class="cta" href="https://github.com/marcus/clara-screen/releases">View macOS releases</a>
         <nav aria-label="Project links">
+          <a href="#suite2">Open, reproducible benchmarks</a>
           <a href="https://github.com/marcus/clara-screen">GitHub</a>
           <a href="https://github.com/marcus/clara-screen/blob/main/docs/getting-started.md">Get started</a>
           <a href="https://github.com/marcus/clara-screen/blob/main/docs/mcp.md">MCP setup</a>
         </nav>
       </div>
+
+      <section id="suite2" aria-labelledby="comparison">
+        <p class="eyebrow">Walk into a Bar · Suite 2</p>
+        <h2 id="comparison">One slider, three first-try passes</h2>
+        <p>In Chrome, drag Gain from <strong>20 to 75&nbsp;±&nbsp;2</strong>. The thumb sits inside a shadow DOM behind two nested iframes. Here’s where each agent let go on task S07.</p>
+        <table aria-labelledby="comparison">
+          <thead>
+            <tr><th scope="col">Agent</th><th scope="col">Gain</th><th scope="col">Calls</th><th scope="col">Time</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Clara Screen + Dexter<span>Local macOS</span></th>
+              <td>73</td><td>1</td><td>~1–2 s<br>drag</td>
+            </tr>
+            <tr>
+              <th scope="row">Clara Screen via MCP<span>Sonnet 5.5 · Local macOS</span></th>
+              <td><strong>75</strong></td><td>14</td><td>32 s<br>task</td>
+            </tr>
+            <tr>
+              <th scope="row">Grok Bot<span>Cloud computer · VM</span></th>
+              <td>74</td><td>19</td><td>~60 s<br>GUI run</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="note">Timing starts at different points. Dexter needed one <code>desktop_vla</code> call with the row already selected. On an idle Mac, Sonnet scrolled in the background and made one foreground drag. After ~60 s of setup, Grok Bot held the mouse across turns (9 actions and 10 screenshots). Its VM had no native background access to the local Mac.</p>
+
+        <h3>3/4 visual targets on the first try</h3>
+        <p>Thanks to <a href="https://github.com/Steelman-Labs/dexter">Dexter</a> for making 30 Hz closed-loop drags and tiny clicks possible on the local Mac desktop. Clara Screen streams a magnified region of interest (ROI) to <a href="https://github.com/marcus/clara-screen/blob/main/docs/vla-dexter.md"><code>dexter-1-0.8b</code></a> with ScreenCaptureKit. Opaque black padding hides everything outside the crop, and a hard boundary keeps actions inside.</p>
+        <p>In Run 3 (<code>930a54b</code>), Dexter hit the Chrome slider, clicked the circled “i” in a 52-point-high Font Book toolbar with zero unintended downloads, and shifted a Keynote paragraph 811 points with one right-align click. It missed Preview’s 1-point divider.</p>
+        <p><strong>29.73 delivered FPS · 28.46 distinct FPS</strong><br>All 5/5 attempts stayed inside the ROI and 5/5 mapped JPEG coordinates exactly to the window. Across 102 MCP calls there were 0 dropped replies and 0 unintended actions.</p>
+        <details>
+          <summary>How Arm B went from 0/4 to 75%</summary>
+          <p><strong>Run 1 · <code>899924b</code></strong> One hit appeared on screen. With 0/4 verified ROI receipts, 0/4 qualified. The stream delivered 23.7 FPS with 22.1 distinct FPS.</p>
+          <p><strong>Run 2 · <code>f54620b</code></strong> With 4/4 ROI coverage, Dexter went from 0/4 first tries to 2/4 on retry (Chrome and Keynote). The stream delivered 29.49 FPS with 28.41 distinct FPS. A crop that exposed too much of Font Book led us to add black padding and enforce the action boundary.</p>
+          <p><strong>Run 3 · <code>930a54b</code></strong> 3/4 ROI-qualified hits on the first try and 3/4 after retries.</p>
+        </details>
+
+        <h3>6/7 ungated tasks with MCP alone</h3>
+        <p>In Arm A, a fresh Sonnet 5.5 agent used Clara Screen without a visual pointer model or Chrome DevTools Protocol. Of the eight tasks in Run 3, one hit a gate. The agent stopped at Firefox’s first-run Terms screen before testing Chrome behind Firefox. That task requires zero focus steals, even if focus returns.</p>
+        <details>
+          <summary>Six passes, a gate and a Finder miss</summary>
+          <p>At <code>930a54b</code>, the agent passed Preview on a negative-X display (9 s), VS Code whole-word replacement (19 s), Activity Monitor PID sorting in both directions and inspection (18 s), Calculator scientific memory (31 s), the Chrome slider (32 s) and a canceled save across two Script Editor windows (60 s).</p>
+          <p>The Finder task includes native Save and Open panels. An <code>isFront()</code> check raised the window again during inline rename. A separate live check at <code>2fb2f18</code> renamed <code>Stage</code> to <code>Proof</code> in 1.2 s with no dropped characters. The original score stands.</p>
+        </details>
+
+        <h3><a href="https://github.com/marcus/clara-screen/tree/main/evals/suite2/">Run the open benchmark</a></h3>
+        <p>Clone the repo and try all 10 unseen macOS tasks on a disposable Mac. Follow <code>evals/suite2/tasks.md</code>, stage fresh inputs with <code>stage.py</code> and use <code>bench.html</code> for Chrome. Record Clara Screen calls with <code>mcp.mjs</code> or bring your own harness. Keep the same budgets and checks, then show us how you beat our scores.</p>
+      </section>
+
+      <section aria-labelledby="skill">
+        <p class="eyebrow">The Mac app</p>
+        <h2 id="skill">Teach your agent in one click</h2>
+        <p>Choose <strong>Install Agent Skill…</strong> in <strong>Settings → Agents &amp; MCP</strong> or run <a href="https://github.com/marcus/clara-screen/blob/main/docs/getting-started.md#install-the-agent-skill"><code>clara-screen install-skill</code></a>. The bundled skill supports Claude Code, Codex, Cursor and the shared <code>~/.agents/skills</code> directory.</p>
+        <p>In the four native Settings tabs, use <strong>General</strong> to adjust the continuous agent cursor overlay, <strong>Permissions</strong> to check macOS access, <strong>Agents &amp; MCP</strong> to connect clients and <strong>Updates</strong> for Sparkle 2 updates in builds with a configured feed.</p>
+      </section>
     </main>
 
     <footer>
