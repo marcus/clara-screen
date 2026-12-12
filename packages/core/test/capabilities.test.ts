@@ -298,7 +298,7 @@ test('a window stream is a VlaSurface: frames carry the cursor, a press and rele
 
 /** A pointer model in memory: it answers every request with the rows that are left, as soon as it is asked. */
 function pointerModel(rows: VlaRow[] = [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0], [0.5, 0.5, 0, 0, 0]], capture?: CaptureRect, minimumHeight = 0) {
-  const model = { instructions: [] as string[], observations: [] as VlaObs[] }
+  const model = { instructions: [] as string[], observations: [] as VlaObs[], views: [] as CaptureRect[] }
   const connect: VlaConnector = async () => {
     const inbox: Uint8Array[] = []
     let waiter: ((data: Uint8Array) => void) | undefined
@@ -307,8 +307,11 @@ function pointerModel(rows: VlaRow[] = [[0.5, 0.5, 0, 0, 0], [0.5, 0.5, 1, 0, 0]
       send(data) {
         const m = decodeVla(data)
         if (m.type === 'config') push({ type: 'server_config', protocol_version: 106, control_hz: 1000, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: true }, play: { button_threshold: 0.5, cursor_deadzone: 0, scroll_threshold: 0.5, scroll_gain: 1 }, combine: { name: 'replace', numbers: {} }, allowed_features: [] })
-        else if (m.type === 'view') push(m.wanted.h < minimumHeight
-          ? { type: 'view_refused', reason: 'too short' } : { type: 'view_set', capture: capture ?? m.wanted })
+        else if (m.type === 'view') {
+          model.views.push(m.wanted)
+          push(m.wanted.h < minimumHeight
+            ? { type: 'view_refused', reason: 'too short' } : { type: 'view_set', capture: capture ?? m.wanted })
+        }
         else if (m.type === 'warmup') push({ type: 'warmup_done' })
         else if (m.type === 'session_begin') push({ type: 'session_ready', session_id: m.session_id })
         else if (m.type === 'session_end') push({ type: 'session_ended', session_id: m.session_id })
@@ -1140,8 +1143,7 @@ test('a stream maps ROI pixels to window points on either display, using the con
     const surface = await HelperVlaSurface.open(new HelperClient(port), {
       window: 11, method: 'foreground', foregroundLease: 'fg', livePointer: true, roi: requested,
     })
-    const padded = 800 * 512 / 960
-    assert.deepEqual(port.of('stream_start')[0]!.roi, { ...requested, height: padded, y: 100 - (padded - 240) / 2 })
+    assert.deepEqual(port.of('stream_start')[0]!.roi, requested)
     assert.deepEqual(surface.view.requestedRoi, requested)
     assert.deepEqual(surface.view.effectiveRoi, roi)
     for (const [x, y, px, py] of [[0, 0, 240, 100], [640.5, 100.5, 560.25, 150.25], [-4, 500, 240, 339.5], [1280, -5, 879.5, 100]]) {
@@ -1184,8 +1186,12 @@ test('model crop and ROI compose in both directions, with source accounting acro
     windowFrame: { x: -3080, y: 100, width: 3008, height: 1662 }, requestedRoi: roi, effectiveRoi: roi,
     fullStreamSize: { width: 1280, height: 707 }, fullStreamSizeEstimated: true,
     surfaceSize: { width: 1280, height: 640 }, capture: crop, streamSize: { width: 1200, height: 560 }, jpegSize: { width: 1200, height: 560 },
+    contentInJpeg: { x: 0, y: 0, width: 1200, height: 560 }, padded: false, endJpeg: { x: 600, y: 420 },
     magnification: 3008 / 320,
   })
+  assert.deepEqual(result.endJpeg, result.view.endJpeg)
+  assert.deepEqual(result.end, { x: 640, y: 440 })
+  assert.equal(result.releasedByCleanup, undefined)
   assert.deepEqual(result.endWindow, { x: 2827, y: 525 })
   assert.deepEqual(port.of('pointer_step').map(step => [step.x, step.y, step.left]), [
     [2677, 559.75, false], [2827, 525, true], [2827, 525, false],
@@ -1202,8 +1208,9 @@ test('model crop and ROI compose in both directions, with source accounting acro
 
 test('drag timeout releases live input and reports window displacement, while buffered gestures are discarded', async () => {
   const roi = { x: 120, y: 50, width: 400, height: 200 }
-  for (const livePointer of [true, false]) {
+  for (const [livePointer, held] of [[true, true], [true, false], [false, false]]) {
     const port = new MemoryHelper(op => {
+      if (op === 'pointer_release') return { released: true, left: held, right: false }
       if (op === 'stream_start') return { stream: 'R', frame: { x: -1500, y: -100, width: 900, height: 600 }, width: 800, height: 400, roi }
       if (op === 'stream_frame') return { seq: 5, jpeg_base64: 'AQ==' }
       return {}
@@ -1211,7 +1218,8 @@ test('drag timeout releases live input and reports window displacement, while bu
     const surface = await HelperVlaSurface.open(new HelperClient(port), {
       window: 11, method: 'foreground', foregroundLease: 'fg', livePointer, roi,
     })
-    const { connect } = pointerModel([[0.25, 0.75, 1, 0, 0], [0.875, 0.25, 1, 0, 0], [0.75, 0.25, 1, 0, 0]])
+    // Both axes of the 800x400 stream are expressed as fractions of an 800x608 JPEG.
+    const { connect } = pointerModel([[0.25, 300 / 608, 1, 0, 0], [0.75, 100 / 608, 1, 0, 0], [0.75, 100 / 608, 1, 0, 0]])
     let now = 0
     const vla = new VlaBackend({
       endpoints: ['ws://test/ws'], connect, now: () => now,
@@ -1219,6 +1227,7 @@ test('drag timeout releases live input and reports window displacement, while bu
     })
     const result = await vla.run(surface, 'Drag', { timeoutMs: 4 })
     assert.deepEqual([result.ok, result.outcome, surface.mouse.left], [false, 'timeout', false])
+    assert.equal(result.releasedByCleanup, held || undefined)
     assert.deepEqual(port.of('act'), [])
     assert.deepEqual([result.telemetry.distinctSourceFrames, result.telemetry.reusedFrames], [1, 3], 'legacy seq is still source identity')
     if (livePointer) {
@@ -1248,6 +1257,7 @@ test('a refused live button-up still requests release and reports the last confi
   const { vla } = pointerModel([[0.25, 0.25, 1, 0, 0], [0.75, 0.5, 1, 0, 0], [0.9, 0.5, 0, 0, 0]])
   await assert.rejects(vla.run(surface, 'Drag'), (e: ScreenRefusal) => {
     assert.deepEqual([e.code, e.retryable, e.detail?.partialDelivery], ['user_active', false, true])
+    assert.equal(e.detail?.releasedByCleanup, true)
     assert.deepEqual(e.detail?.dragEnd, { x: 480, y: 200 })
     assert.deepEqual(e.detail?.displacement, { dx: 320, dy: 100 })
     return true
@@ -1261,68 +1271,185 @@ test('VLA records the requested and effective region, actual JPEG and native ful
   const frame = { x: -2090, y: 70, width: 1058, height: 800 }
   const fullStreamSize = { width: 1058, height: 800 } // native 1x display, below the 1280 cap
   const wide = { x: 90, y: 492, width: 410, height: 145 }
-  const padded = 410 * 512 / 960
   const tall = { x: 600, y: 120, width: 40, height: 400 }
-  const fontBook = { x: 403, y: 0, width: 465, height: 255 }
-  for (const [requested, effective, size] of [
-    [wide, { ...wide, y: 492 - (padded - 145) / 2, height: padded }, { width: 1280, height: 683 }],
-    [{ ...wide, y: 0 }, { ...wide, y: 0, height: padded }, { width: 1280, height: 683 }],
-    [{ ...wide, y: 740 }, { ...wide, y: 800 - padded, height: padded }, { width: 1280, height: 683 }],
-    [tall, { ...tall, x: 495, width: 250 }, { width: 800, height: 1280 }],
-    [{ ...tall, x: -5 }, { ...tall, x: 0, width: 250 }, { width: 800, height: 1280 }],
-    [{ ...tall, x: 1040 }, { ...tall, x: 808, width: 250 }, { width: 800, height: 1280 }],
-    [fontBook, fontBook, { width: 1280, height: 702 }],
-    [undefined, undefined, fullStreamSize],
+  const ordinary = { x: 403, y: 0, width: 465, height: 255 }
+  for (const [requested, effective, width, height, w, h] of [
+    [wide, wide, 1280, 453, 1280, 512],
+    [{ ...wide, y: 0 }, { ...wide, y: 0 }, 1280, 453, 1280, 512],
+    [{ ...wide, y: 740 }, { ...wide, y: 740, height: 60 }, 1280, 187, 1280, 512],
+    [tall, tall, 128, 1280, 800, 1280],
+    [{ ...tall, x: -5 }, { ...tall, x: 0, width: 35 }, 112, 1280, 800, 1280],
+    [{ ...tall, x: 1040 }, { ...tall, x: 1040, width: 18 }, 58, 1280, 800, 1280],
+    [ordinary, ordinary, 1280, 702, 1280, 702],
+    [undefined, undefined, 1058, 800, 1058, 800],
   ] as const) {
     const port = new MemoryHelper((op, fields) => {
       if (op === 'window_info') return { window: { window: 11, frame } }
       if (op === 'stream_start') {
         assert.deepEqual(fields.roi, effective)
-        return { stream: 'R', frame, roi: fields.roi, ...size, full_stream_size: fullStreamSize }
+        return { stream: 'R', frame, roi: fields.roi, width, height, full_stream_size: fullStreamSize }
       }
-      if (op === 'stream_frame') return { seq: 1, ...size, jpeg_base64: 'AQ==' }
+      if (op === 'stream_frame') return { seq: 1, width: fields.crop?.w ?? width, height: fields.crop?.h ?? height, jpeg_base64: 'AQ==' }
       return {}
     })
     port.hello.capabilities = { window_info: true, pointer_step: true }
-    const surface = await HelperVlaSurface.open(new HelperClient(port), {
+    const helper = new HelperClient(port)
+    helper.hello = async () => assert.fail('open should use the connected port hello')
+    const surface = await HelperVlaSurface.open(helper, {
       window: 11, method: 'foreground', foregroundLease: 'fg', roi: requested,
     })
-    const { model, vla } = pointerModel([[0.25, 0.75, 1, 0, 0], [0.25, 0.75, 0, 0, 0]])
-    const run = await vla.run(surface, 'Click')
+    const u = width * 0.25 / w, v = height * 0.75 / h
+    const { model, vla } = pointerModel([[u, v, 1, 0, 0], [u, v, 0, 0, 0]])
+    const run = await vla.run(surface, 'Click', { timeoutMs: 500 })
     const rect = effective ?? { ...frame, x: 0, y: 0 }
+    const jpegSize = { width: w, height: h }
+    const capture = { x: 0, y: 0, w, h }
+    assert.deepEqual(model.views, [capture])
     assert.deepEqual(run.view, {
-      windowFrame: frame, requestedRoi: requested ?? null, effectiveRoi: rect, streamSize: size, jpegSize: size, fullStreamSize,
-      magnification: Math.max(size.width, size.height) / Math.max(rect.width, rect.height),
-      surfaceSize: size, capture: { x: 0, y: 0, w: size.width, h: size.height },
+      windowFrame: frame, requestedRoi: requested ?? null, effectiveRoi: rect, streamSize: jpegSize, jpegSize, fullStreamSize,
+      magnification: Math.max(width, height) / Math.max(rect.width, rect.height),
+      surfaceSize: { width, height }, capture, contentInJpeg: { x: 0, y: 0, width, height },
+      padded: width !== w || height !== h, endJpeg: { x: u * w, y: v * h },
     })
-    const expected = { x: rect.x + rect.width * 0.25, y: rect.y + rect.height * 0.75 }
-    assert.deepEqual(run.endWindow, expected)
+    const expected = run.endWindow!
+    assert.ok(Math.abs(expected.x - (rect.x + rect.width * 0.25)) < 1e-9)
+    assert.ok(Math.abs(expected.y - (rect.y + rect.height * 0.75)) < 1e-9)
     assert.deepEqual(port.of('stream_frame').at(-1)!.cursor, expected)
     assert.deepEqual(port.of('pointer_step').map(({ x, y }) => ({ x, y })), [expected, expected])
-    assert.deepEqual(model.observations.at(-1)!.state.slice(0, 2), [0.25, 0.75])
+    const state = model.observations.at(-1)!.state
+    assert.ok(Math.abs(state[0] - u) < 1e-9 && Math.abs(state[1] - v) < 1e-9)
     await surface.close()
   }
 })
 
-test('a window thinner than a served grid fills the remaining JPEG with black and clamps input to real pixels', async () => {
-  const frame = { x: -1800, y: 80, width: 1280, height: 160 }
+const toolbar = { x: 442, y: 0, width: 618, height: 118 }
+
+async function toolbarSurface(livePointer: boolean) {
+  const frame = { x: -1800, y: 80, width: 1280, height: 800 }
   const port = new MemoryHelper((op, fields) => {
     if (op === 'window_info') return { window: { frame } }
-    if (op === 'stream_start') return { stream: 'R', frame, roi: fields.roi, width: 1280, height: 160 }
+    if (op === 'stream_start') return { stream: 'R', frame, roi: fields.roi, width: 1280, height: 244 }
     if (op === 'stream_frame') return { seq: 1, width: fields.crop.w, height: fields.crop.h, jpeg_base64: 'AQ==' }
     return {}
   })
   port.hello.capabilities = { window_info: true, pointer_step: true }
   const surface = await HelperVlaSurface.open(new HelperClient(port), {
-    window: 11, method: 'foreground', foregroundLease: 'fg', roi: { x: 0, y: 50, width: 1280, height: 30 },
+    window: 11, method: 'foreground', foregroundLease: 'fg', roi: toolbar, livePointer,
   })
-  const { vla } = pointerModel([[0.25, 0.75, 1, 0, 0], [0.25, 0.75, 0, 0, 0]], undefined, 512)
-  const run = await vla.run(surface, 'Click')
-  assert.deepEqual(run.view.effectiveRoi, { x: 0, y: 0, width: 1280, height: 160 })
-  assert.deepEqual(run.view.streamSize, { width: 1280, height: 512 })
-  assert.deepEqual(port.of('stream_frame')[0]!.crop, { x: 0, y: 0, w: 1280, h: 512 })
-  assert.deepEqual(run.endWindow, { x: 320, y: 159 })
+  assert.deepEqual(port.of('stream_start')[0]!.roi, toolbar)
+  return { port, surface }
+}
+
+test('toolbar padding never becomes a left or right press, even on re-entry while held', async () => {
+  for (const live of [true, false]) {
+    const { port, surface } = await toolbarSurface(live)
+    const { connect } = pointerModel([
+      [0.25, 0.75, 1, 0, 0], [0.25, 0.125, 1, 0, 0], [0.25, 0.125, 0, 0, 0],
+      [0.5, 244 / 512, 0, 1, 0], [0.5, 0.125, 0, 1, 0], [0.5, 0.125, 0, 0, 0],
+    ])
+    let now = 0
+    const vla = new VlaBackend({ endpoints: ['ws://test/ws'], connect, now: () => now,
+      sleep: async ms => { now += ms; await new Promise<void>(resolve => setImmediate(resolve)) } })
+    const run = await vla.run(surface, 'Click', { timeoutMs: 10, trace: true })
+    assert.deepEqual([run.outcome, run.suppressedOutOfRoiPresses, run.partialDelivery, run.releasedByCleanup],
+      ['timeout', 2, undefined, undefined])
+    assert.deepEqual(run.view.effectiveRoi, toolbar)
+    assert.deepEqual(run.view.contentInJpeg, { x: 0, y: 0, width: 1280, height: 244 })
+    assert.equal(run.view.padded, true)
+    assert.deepEqual(port.of('stream_frame')[0]!.crop, { x: 0, y: 0, w: 1280, h: 512 })
+    assert.deepEqual(port.of('act'), [])
+    assert.ok(run.trace!.every(({ pointer }) => !pointer.left && !pointer.right && pointer.y < 118))
+    assert.ok(port.of('pointer_step').every(p => !p.left && !p.right && p.y < 118))
+    await surface.close()
+  }
+})
+
+test('direct helper input blocks outside downs on every side and confines drag moves and releases', async () => {
+  for (const live of [true, false]) {
+    const { port, surface } = await toolbarSurface(live)
+    for (const [x, y] of [[0, -1], [-1, 0], [1280, 0], [0, 244]]) {
+      await surface.applyMouse(x, y, true, true, 0)
+      await surface.applyMouse(0, 0, true, true, 0)
+      assert.equal((await surface.applyMouse(0, 0, false, false, 0)).size, 0)
+    }
+    assert.deepEqual(port.of('act'), [])
+    assert.ok(port.of('pointer_step').every(p => !p.left && !p.right))
+    await surface.applyMouse(0, 0, true, false, 0)
+    await surface.applyMouse(1400, 400, true, true, 0)
+    assert.deepEqual([...await surface.applyMouse(1400, 400, false, false, 0)], ['left'])
+    const end = { x: 442 + 1279 * 618 / 1280, y: 243 * 118 / 244 }
+    if (live) {
+      assert.deepEqual(port.of('pointer_step').slice(-3).map(p => [p.x, p.y, p.left, p.right]),
+        [[442, 0, true, false], [end.x, end.y, true, false], [end.x, end.y, false, false]])
+    } else {
+      assert.deepEqual(port.of('act').map(a => [a.act, a.target.point, a.path.map((p: any) => p.point)]),
+        [['drag', { x: 442, y: 0 }, [end, end]]])
+    }
+    await surface.close()
+  }
+})
+
+test('a center crop of a padded toolbar keeps the horizontal offset and blocks the bottom margin', async () => {
+  const { port, surface } = await toolbarSurface(false)
+  const crop = { x: 152, y: 0, w: 976, h: 512 }
+  const { vla } = pointerModel([
+    [0.5, 0.75, 0, 1, 0], [0.5, 0.75, 0, 0, 0],
+    [0.5, 122 / 512, 0, 1, 0], [0.5, 122 / 512, 0, 0, 0],
+  ], crop)
+  const run = await vla.run(surface, 'Right click', { timeoutMs: 500 })
+  assert.equal(run.suppressedOutOfRoiPresses, 1)
+  assert.equal(run.outcome, 'released:right')
+  assert.deepEqual(run.view.contentInJpeg, { x: 0, y: 0, width: 976, height: 244 })
+  assert.equal(run.view.padded, true)
+  assert.equal(run.view.magnification, 1280 / 618)
+  assert.deepEqual(run.endJpeg, { x: 488, y: 122 })
+  assert.deepEqual(run.end, { x: 640, y: 122 })
+  assert.deepEqual(run.endWindow, { x: 751, y: 59 })
+  assert.deepEqual(port.of('act').map(a => [a.act, a.button, a.target.point]), [['click', 'right', run.endWindow]])
   await surface.close()
+})
+
+test('an unusual grid gets another padded offer with the same source after view_refused', async () => {
+  const { port, surface } = await toolbarSurface(true)
+  const { model, vla } = pointerModel([[0.25, 0.125, 1, 0, 0], [0.25, 0.125, 0, 0, 0]], undefined, 640)
+  const run = await vla.run(surface, 'Click', { timeoutMs: 500 })
+  assert.deepEqual(model.views.map(v => v.h), [512, 960])
+  assert.deepEqual(run.view.effectiveRoi, toolbar)
+  assert.deepEqual(run.view.jpegSize, { width: 1280, height: 960 })
+  assert.deepEqual(run.endWindow, { x: 442 + 618 / 4, y: 120 * 118 / 244 })
+  assert.equal(port.of('stream_start').length, 1)
+  await surface.close()
+})
+
+test('an offset JPEG maps the exact final pixel through the surface to window points', async () => {
+  const frame = { x: -3080, y: 70, width: 3008, height: 2221 }
+  const crop = { x: 9, y: 0, w: 1261, h: 945 }
+  const port = new MemoryHelper(op => {
+    if (op === 'stream_start') return { stream: 'R', frame, width: 1280, height: 945 }
+    if (op === 'stream_frame') return { seq: 1, width: crop.w, height: crop.h, jpeg_base64: 'AQ==' }
+    return {}
+  })
+  const surface = await HelperVlaSurface.open(new HelperClient(port), { window: 11 })
+  const { vla } = pointerModel([[1216.349 / 1261, 582.449 / 945, 1, 0, 0], [0, 0, 0, 0, 0]], crop)
+  const run = await vla.run(surface, 'Click')
+  assert.deepEqual(run.view.contentInJpeg, { x: 0, y: 0, width: 1261, height: 945 })
+  assert.equal(run.view.padded, false)
+  assert.deepEqual(run.endJpeg, { x: run.end.x - 9, y: run.end.y })
+  assert.deepEqual(run.view.endJpeg, run.endJpeg)
+  const point = port.of('act')[0]!.target.point
+  assert.deepEqual(run.endWindow, point)
+  assert.ok(Math.abs(point.x - (run.endJpeg.x + crop.x) * frame.width / 1280) < 0.1)
+  assert.ok(Math.abs(point.y - run.endJpeg.y * frame.height / 945) < 0.1)
+  await surface.close()
+})
+
+test('a helper that widens the toolbar is stopped before sending a single frame', async () => {
+  const port = new MemoryHelper(op => op === 'stream_start' ? {
+    stream: 'R', frame: { width: 1280, height: 800 }, roi: { ...toolbar, height: 329.6 }, width: 1280, height: 683,
+  } : {})
+  await assert.rejects(HelperVlaSurface.open(new HelperClient(port), { window: 11, roi: toolbar }),
+    (e: ScreenRefusal) => e.detail?.reason === 'roi_unsupported')
+  assert.deepEqual(port.calls.map(c => c.op), ['stream_start', 'stream_stop'])
 })
 
 test('foreground no_progress and timeout preserve a take and real lease handback, or explicitly report no take', async () => {

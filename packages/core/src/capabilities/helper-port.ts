@@ -10,8 +10,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
-import { clamp, fitVlaDisplay } from './types.ts'
-import { ACT_EFFECTS } from './types.ts'
+import { ACT_EFFECTS, clamp, RoiPressGuard } from './types.ts'
 import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
@@ -434,8 +433,13 @@ export class HelperClient {
   async streamStart(options: StreamStartOptions): Promise<StreamInfo> {
     const reply = await this.request('stream_start', defined({ window: options.window, fps: options.fps, edge: options.edge, quality: options.quality, idle_ms: options.idleMs, roi: options.roi }))
     const roi = reply.roi ? frameOf(reply.roi) : undefined
-    // Older helpers silently ignore unknown fields. Never send a whole window or act on the wrong pixels.
-    if (options.roi !== undefined && (!roi || ![roi.x, roi.y, roi.width, roi.height].every(Number.isFinite) || roi.width < 1 || roi.height < 1)) {
+    const frame = frameOf(reply.frame)
+    // Older helpers may ignore the request. Check both boundaries before exposing any pixels.
+    if (options.roi !== undefined && (!roi || ![roi.x, roi.y, roi.width, roi.height, frame.width, frame.height].every(Number.isFinite) ||
+        roi.width < 1 || roi.height < 1 || roi.x < Math.max(0, options.roi.x) || roi.y < Math.max(0, options.roi.y) ||
+        roi.x + roi.width > Math.min(frame.width, options.roi.x + options.roi.width) ||
+        roi.y + roi.height > Math.min(frame.height, options.roi.y + options.roi.height) ||
+        !Number.isSafeInteger(reply.width) || reply.width < 1 || !Number.isSafeInteger(reply.height) || reply.height < 1)) {
       await this.streamStop(String(reply.stream)).catch(() => {})
       throw new ScreenRefusal('unavailable', 'the helper did not confirm a stream ROI', { detail: { reason: 'roi_unsupported' } })
     }
@@ -443,7 +447,7 @@ export class HelperClient {
     const fullStreamSize = full && Number.isSafeInteger(full.width) && full.width > 0 && Number.isSafeInteger(full.height) && full.height > 0
       ? { width: full.width, height: full.height } : undefined
     return {
-      stream: String(reply.stream), window: Number(reply.window ?? options.window), frame: frameOf(reply.frame),
+      stream: String(reply.stream), window: Number(reply.window ?? options.window), frame,
       width: Number(reply.width), height: Number(reply.height), fps: Number(reply.fps ?? options.fps ?? 10),
       ...(roi ? { roi } : {}), ...(fullStreamSize ? { fullStreamSize } : {}),
     }
@@ -474,7 +478,13 @@ export class HelperClient {
     }
   }
   /** Lifts every button a live pointer holds for this foreground lease. Safe to send when none is held. */
-  async pointerRelease(lease: string): Promise<void> { await this.request('pointer_release', { lease }) }
+  async pointerRelease(lease: string): Promise<boolean | undefined> {
+    const reply = await this.request('pointer_release', { lease })
+    // A pointer session can exist with both buttons up.
+    if (reply.released === false) return false
+    if (typeof reply.left === 'boolean' || typeof reply.right === 'boolean') return reply.left === true || reply.right === true
+    return reply.released
+  }
   async streamStop(stream: string): Promise<void> { await this.request('stream_stop', { stream }) }
 }
 
@@ -509,9 +519,8 @@ export interface HelperVlaSurfaceOptions {
   livePointer?: boolean
 }
 
-/** Clip first so an off-window request cannot expand into a different, valid region.
- * Shift the entire expanded axis at a boundary instead of trimming its padding. */
-function fitRegion(request: Frame, edge: number, window?: Frame): Frame {
+/** Only window bounds may change the source region. Grid padding happens after capture. */
+function clipRegion(request: Frame, window?: Frame): Frame {
   if (!request || ![request.x, request.y, request.width, request.height, request.x + request.width, request.y + request.height].every(Number.isFinite)) {
     throw new ScreenRefusal('bad_request', 'roi needs finite window coordinates and dimensions')
   }
@@ -521,19 +530,6 @@ function fitRegion(request: Frame, edge: number, window?: Frame): Frame {
   const height = Math.min(maxH - y, request.height - (y - request.y))
   if (!(width >= 1 && height >= 1)) {
     throw new ScreenRefusal('bad_request', 'roi must cover at least one window point per axis')
-  }
-  const scale = edge / Math.max(width, height)
-  const w = Math.round(width * scale), h = Math.round(height * scale)
-  const fit = fitVlaDisplay(w, h)
-  if (width >= height && h < fit.height) {
-    // A minimally fitting 1280x512 view is center-cut to 976x512. Preserve both
-    // ends of a wide drag by aiming for the widest served aspect when possible.
-    const padded = Math.min(maxH, Math.max(fit.height / scale, width * 512 / 960))
-    return { x, y: clamp(y - (padded - height) / 2, 0, maxH - padded), width, height: padded }
-  }
-  if (height > width && w < fit.width) {
-    const padded = Math.min(maxW, fit.width / scale)
-    return { x: clamp(x - (padded - width) / 2, 0, maxW - padded), y, width: padded, height }
   }
   return { x, y, width, height }
 }
@@ -561,9 +557,11 @@ export class HelperVlaSurface implements VlaSurface {
   private helper: HelperClient
   private options: HelperVlaSurfaceOptions
 
+  private guard?: RoiPressGuard
   private live: boolean
   private constructor(helper: HelperClient, info: StreamInfo, options: HelperVlaSurfaceOptions, live = false) {
     this.helper = helper; this.info = info; this.options = options; this.live = live
+    if (info.roi) this.guard = new RoiPressGuard()
     this.state = { x: info.width / 2, y: info.height / 2, left: false, right: false }
   }
 
@@ -573,9 +571,11 @@ export class HelperVlaSurface implements VlaSurface {
     try {
       let roi: Frame | undefined
       if (options.roi !== undefined) {
-        const window = (await helper.hello()).capabilities?.window_info === true
+        const state = helper.port.state()
+        const hello = state.connected && state.hello ? state.hello : await helper.hello()
+        const window = hello.capabilities?.window_info === true
           ? (await helper.request('window_info', { window: options.window })).window : undefined
-        roi = fitRegion(options.roi, clamp(edge, 320, 1920), window?.frame && frameOf(window.frame))
+        roi = clipRegion(options.roi, window?.frame && frameOf(window.frame))
       }
       info = await helper.streamStart({ window: options.window, fps: options.fps ?? 30, edge, quality: options.quality ?? 0.5, roi })
     } catch (error) {
@@ -689,6 +689,12 @@ export class HelperVlaSurface implements VlaSurface {
   }
 
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
+    if (this.guard) {
+      const inside = x >= 0 && x < this.width && y >= 0 && y < this.height
+      const buttons = this.guard.filter(this.state, left, right, inside)
+      left = buttons.left
+      right = buttons.right
+    }
     if (this.live) return this.liveStep(x, y, left, right, scrollTicks)
     const released = new Set<MouseButton>()
     const s = this.state
@@ -722,11 +728,14 @@ export class HelperVlaSurface implements VlaSurface {
     return released
   }
 
-  async cancelMouse(): Promise<void> {
-    if (this.live) await this.helper.pointerRelease(this.options.foregroundLease!)
+  async cancelMouse(): Promise<boolean> {
+    const held = this.state.left || this.state.right
+    const released = this.live ? await this.helper.pointerRelease(this.options.foregroundLease!) : false
+    if (this.guard) this.guard = new RoiPressGuard()
     this.down = undefined
     this.focusSinceRelease = false
     this.state.left = this.state.right = false
+    return released ?? held
   }
 
   async close(): Promise<void> {

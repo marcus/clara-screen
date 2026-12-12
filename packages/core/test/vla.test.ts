@@ -1022,6 +1022,23 @@ test('no progress requires sustained evidence across inferences, and excludes sl
   assert.equal((await waiting.run(new FakeSurface(), 'Wait', { endRule: 'status', timeoutMs: 3000 })).outcome, 'timeout')
 })
 
+test('a deadzone cannot hide a down on padding, and a fresh drag stays within the strip', async () => {
+  const roi = { x: 442, y: 0, width: 618, height: 118 }
+  const surface = Object.assign(new FakeSurface(1280, 244), { view: {
+    requestedRoi: roi, effectiveRoi: roi, windowFrame: { x: 0, y: 0, width: 1280, height: 800 },
+    fullStreamSize: { width: 1280, height: 800 },
+  } })
+  const { vla } = scriptedModel({ advanceClock: true, play: { cursor_deadzone: 0.05 }, answer: () => ({ rows: [
+    move(0.5, 240 / 512), [0.5, 245 / 512, 1, 0, 0], move(0.5, 240 / 512),
+    [0.25, 0.125, 1, 0, 0], [0.75, 0.75, 1, 0, 0], move(0.5),
+  ] }) })
+  const result = await vla.run(surface, 'Drag', { timeoutMs: 20 })
+  assert.deepEqual(surface.events, ['down 320,64', 'move 960,243', 'up 960,243'])
+  assert.equal(result.suppressedOutOfRoiPresses, 1)
+  assert.equal(result.outcome, 'released:left')
+  assert.equal(result.releasedByCleanup, undefined)
+})
+
 test('an interrupted drag keeps the original refusal, identifies the last delivered move and releases', async () => {
   const { vla } = scriptedModel({ hz: 30, advanceClock: true, answer: () => DRAG('') })
   const surface = new FakeSurface()
@@ -1029,7 +1046,7 @@ test('an interrupted drag keeps the original refusal, identifies the last delive
   await assert.rejects(vla.run(surface, 'Drag', { warmup: false }), (e: ScreenRefusal) => {
     assert.deepEqual([e.code, e.retryable], ['user_active', false])
     assert.deepEqual(e.detail, {
-      window: 4, partialDelivery: true, dragStart: { x: 80, y: 60 }, dragEnd: { x: 320, y: 240 }, displacement: { dx: 240, dy: 180 },
+      window: 4, partialDelivery: true, releasedByCleanup: true, dragStart: { x: 80, y: 60 }, dragEnd: { x: 320, y: 240 }, displacement: { dx: 240, dy: 180 },
     })
     return true
   })
