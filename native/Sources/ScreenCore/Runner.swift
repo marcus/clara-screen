@@ -178,9 +178,11 @@ public protocol Platform: AnyObject {
   /// The window an element says it is in (through any sheet to its owner); nil when it cannot say, or sits in a menu
   /// or popover with a window of its own.
   func elementWindowID(_ e: Element) -> UInt32?
-  /// Every window number the element answers to: a sheet's own and the window it is attached to, so a ref read on
+  /// The window numbers the element reports directly: a sheet's own and the window it is attached to, so a ref read on
   /// either is live on both. Empty when it cannot say.
   func elementWindowIDs(_ e: Element) -> Set<UInt32>
+  /// A separate visible host for an offscreen sheet. Only needed if the normal window IDs disagree.
+  func sheetHost(_ e: Element) -> UInt32?
   /// The app's focused element, for telling whether a click by point moved the keyboard focus; nil when unknown.
   func focusedElement(pid: Int32) -> Element?
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
@@ -268,6 +270,7 @@ public extension Platform {
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome { .unsupported("no selection write") }
   func elementWindowID(_ e: Element) -> UInt32? { nil }
   func elementWindowIDs(_ e: Element) -> Set<UInt32> { elementWindowID(e).map { [$0] } ?? [] }
+  func sheetHost(_ e: Element) -> UInt32? { nil }
   func focusedElement(pid: Int32) -> Element? { nil }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
@@ -1534,7 +1537,7 @@ public final class Runner<P: Platform> {
     // System chrome's elements sit in no accessibility window of their own, so the check has nothing to say there.
     // A sheet's element answers to the sheet's own window and to the window it is attached to: either is this ref's.
     let wids = w.systemChrome ? [] : platform.elementWindowIDs(entry.element)
-    if !wids.isEmpty, !wids.contains(w.id) {
+    if !wids.isEmpty, !wids.contains(w.id), platform.sheetHost(entry.element) != w.id {
       refs.drop(r, window: w.id)
       throw ScreenError(.staleRef, "\(r) is no longer in window \(w.id); read it again")
     }

@@ -287,6 +287,18 @@ final class SheetRefTests: XCTestCase {
     XCTAssertEqual(mac.log.filter { $0 == "perform done AXPress" }.count, 2)
   }
 
+  func testHostLookupOnlyRunsWhenNormalWindowNumbersDoNotMatch() throws {
+    _ = try press("done", window: 55, lease: "B")
+    _ = try press("done", window: 7, lease: "A")
+    XCTAssertEqual(mac.sheetHostReads, 0)
+    mac.sheetHostID = 8
+    _ = try press("done", window: 8, lease: "C")
+    XCTAssertEqual(mac.sheetHostReads, 1)
+    mac.sheetHostID = nil
+    XCTAssertEqual(code { try self.press("done", window: 8, lease: "C") }, .staleRef)
+    XCTAssertEqual(mac.sheetHostReads, 2)
+  }
+
   func testAnElementOfAnUnrelatedWindowIsStillStale() throws {
     XCTAssertEqual(code { try self.press("done", window: 8, lease: "C") }, .staleRef)
     XCTAssertFalse(mac.log.contains("perform done AXPress"))

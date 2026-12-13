@@ -9,29 +9,46 @@ public enum WindowMatch {
     role == "AXWindow" || AXTree.dialogRoles.contains(role) || AXTree.dialogRoles.contains(subrole)
   }
 
-  /// AppKit can expose a sheet only in AXChildren, including the first sheet below a window.
-  /// Follow both edges at every level, without descending into document or web content.
+  /// Search AXSheets first. Liveness checks stop there. A read can also follow AXChildren
+  /// because AppKit sometimes exposes an attached sheet only as a child of its parent.
   public static func hierarchy<E: Hashable>(roots: [E], target: UInt32, number: (E) -> UInt32?,
-                                             sheets: (E) -> [E], children: (E) -> [E],
-                                             isWindow: (E) -> Bool) -> (exact: E?, candidates: [E]) {
+                                             sheets: (E) -> [E], children: (E) -> [E], isWindow: (E) -> Bool,
+                                             scanChildren: Bool = true, applicationWindows: () -> [E] = { [] })
+    -> (exact: E?, candidates: [E]) {
     var seen = Set<E>()
-    var queue = roots.filter { seen.insert($0).inserted }
-    var start = 0
-    for depth in 0...6 {
-      let end = queue.count
-      if start == end { break }
-      for e in queue[start..<end] {
-        if number(e) == target { return (e, queue) }
-      }
-      guard depth < 6, queue.count < 96 else { break }
-      for e in queue[start..<end] {
-        for sheet in sheets(e).prefix(8) where seen.insert(sheet).inserted { queue.append(sheet) }
-        for c in children(e).prefix(48) where !seen.contains(c) && isWindow(c) { seen.insert(c); queue.append(c) }
-        if queue.count >= 96 { break }
-      }
-      start = end
+    var queue: [(element: E, depth: Int)] = []
+    var exact: E?
+    func add(_ e: E, depth: Int) {
+      guard exact == nil, queue.count < 96, seen.insert(e).inserted else { return }
+      queue.append((e, depth))
+      if number(e) == target { exact = e }
     }
-    return (nil, queue)
+    for root in roots { add(root, depth: 0) }
+    // Each new window's sheets take priority over more child scans. Each edge list is read once.
+    var nextSheet = 0, nextChild = 0
+    var checkedApplication = false
+    while exact == nil && queue.count < 96 {
+      if nextSheet < queue.count {
+        let (e, depth) = queue[nextSheet]; nextSheet += 1
+        guard depth < 6 else { continue }
+        for sheet in sheets(e).prefix(8) { add(sheet, depth: depth + 1) }
+      } else if !scanChildren {
+        break
+      } else if !checkedApplication {
+        checkedApplication = true
+        for root in applicationWindows() { add(root, depth: 0) }
+      } else if nextChild < queue.count {
+        let (e, depth) = queue[nextChild]; nextChild += 1
+        guard depth < 6 else { continue }
+        for c in children(e).prefix(48) where !seen.contains(c) && isWindow(c) {
+          add(c, depth: depth + 1)
+          if exact != nil { break }
+        }
+      } else {
+        break
+      }
+    }
+    return (exact, queue.map(\.element))
   }
 
   /// AppKit can keep the AXSheet's backing window offscreen and draw it in a separate window

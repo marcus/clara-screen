@@ -74,6 +74,19 @@ final class WindowMatchTests: XCTestCase {
   let dialog = CGRect(x: 800, y: 400, width: 420, height: 160)
   typealias C = WindowMatch.Candidate
 
+  func testSheetHitsAndLivenessMissesNeverReadGeneralChildren() {
+    let numbers: [String: UInt32] = ["main": 1, "sheet": 2, "alert": 3]
+    for scan in [false, true] {
+      let result = WindowMatch.hierarchy(roots: ["main"], target: scan ? 3 : 99,
+        number: { numbers[$0] }, sheets: { ["main": ["sheet"], "sheet": ["alert"]][$0] ?? [] },
+        children: { _ in XCTFail("unexpected AXChildren read"); return [] },
+        isWindow: { _ in XCTFail("unexpected role read"); return false }, scanChildren: scan,
+        applicationWindows: { XCTFail("unexpected application scan"); return [] })
+      XCTAssertEqual(result.exact, scan ? "alert" : nil)
+      XCTAssertEqual(result.candidates, ["main", "sheet", "alert"])
+    }
+  }
+
   func testNestedAlertIsTheRootForReadsAndExactButtonLookup() throws {
     // Neither sheet appears in AXWindows or AXSheets. Both occur in AXChildren.
     let frame = CGRect(x: 200, y: 200, width: 280, height: 180)

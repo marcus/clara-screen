@@ -184,6 +184,9 @@ final class FakeMac: Platform {
   func elementWindowID(_ e: String) -> UInt32? { elementWindows[e] }
   /// A sheet's element answers to two windows: its own and the one it is attached to.
   var elementWindowSets: [String: Set<UInt32>] = [:]
+  var sheetHostID: UInt32?
+  var sheetHostReads = 0
+  func sheetHost(_ e: String) -> UInt32? { sheetHostReads += 1; return sheetHostID }
   func elementWindowIDs(_ e: String) -> Set<UInt32> { elementWindowSets[e] ?? elementWindows[e].map { [$0] } ?? [] }
   /// The app's focused element; nil when it cannot be read.
   var focused: String?

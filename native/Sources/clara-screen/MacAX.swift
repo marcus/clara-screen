@@ -610,12 +610,11 @@ enum AX {
     // Follows vercel-labs/agent-desktop (Apache-2.0), tree/application_windows.rs.
     let extra = [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { element(attr(a, $0)) }
     if let direct = extra.first(where: { windowID($0) == id }) { return direct }
-    var roots = (extra + wins.prefix(32)).map(El.init)
-    // Some dialogs hang directly off the application without appearing in AXWindows.
-    if w != nil { roots += children(a).prefix(48).map(El.init).filter(isWindow) }
+    let roots = (extra + wins.prefix(32)).map(El.init)
     let search = WindowMatch.hierarchy(roots: roots, target: id, number: { windowID($0.e) },
-      sheets: { (attr($0.e, "AXSheets") as? [AXUIElement] ?? []).map(El.init) },
-      children: { children($0.e).map(El.init) }, isWindow: isWindow)
+      sheets: { (attr($0.e, "AXSheets") as? [AXUIElement] ?? []).prefix(8).map(El.init) },
+      children: { children($0.e).prefix(48).map(El.init) }, isWindow: isWindow, scanChildren: w != nil,
+      applicationWindows: { children(a).prefix(48).map(El.init).filter(isWindow) })
     if let direct = search.exact { return direct.e }
     guard let w, !search.candidates.isEmpty else { return nil }
     let found = search.candidates.map(\.e)

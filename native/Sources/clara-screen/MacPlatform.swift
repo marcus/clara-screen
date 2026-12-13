@@ -140,12 +140,16 @@ final class MacPlatform: Platform {
     let found: [UInt32?]
     switch surface(of: e) {
     case .floating: found = []
-    case .element(let s): found = [AX.windowID(s), AX.owningWindowID(s), AX.sheetHost(s)]
+    case .element(let s): found = [AX.windowID(s), AX.owningWindowID(s)]
     case .unknown:
       let win = AX.element(AX.attr(e.e, kAXWindowAttribute))
       found = [win.flatMap(AX.windowID), win.flatMap(AX.owningWindowID), AX.windowID(e.e), win == nil ? AX.owningWindowID(e.e) : nil]
     }
     return Set(found.compactMap { $0 })
+  }
+  func sheetHost(_ e: El) -> UInt32? {
+    guard case .element(let surface) = surface(of: e) else { return nil }
+    return AX.sheetHost(surface)
   }
   func focusedElement(pid: Int32) -> El? { AX.focusedElement(pid: pid).map(El.init) }
 
