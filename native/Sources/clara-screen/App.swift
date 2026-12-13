@@ -225,7 +225,7 @@ final class Helper {
       _ = refs.observe(wid, size: w.frame.size)
       // Each ref records the role and label drawn, for the live identity check before an act.
       let source = RecordingSource(LiveAX(focused: AX.focusedElement(pid: w.pid)))
-      let res = AXTree.render(root: El(e: root), source: source, clip: w.frame, maxBytes: axBytes(r), maxDepth: 40,
+      let res = AXTree.render(root: El(e: root), source: source, clip: w.frame, maxBytes: AXTree.byteBudget(r.int("max_bytes")), maxDepth: 40,
                               options: AXTree.Options(inline: true)) { self.refs.ref(for: $0, window: wid, info: source.last($0)) }
       let targets = res.marks.filter { $0.frame.intersects(shot.frame) }
         .map { (ref: $0.ref, rect: Marks.toPixels($0.frame, frame: shot.frame, scale: shot.scale)) }
@@ -254,10 +254,6 @@ final class Helper {
     return reply
   }
 
-  private func axBytes(_ r: Request) -> Int {
-    min(64 * 1024, max(512, r.int("max_bytes") ?? AXTree.defaultMaxBytes))
-  }
-
   func axTree(_ r: Request) throws -> JSON {
     if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
     guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted; run clara-screen doctor") }
@@ -270,11 +266,11 @@ final class Helper {
     let wantsMenubar = r.bool("menubar") ?? false
     let statusBar = w.systemChrome && StatusBar.isMenuBar(w, displays: Windows.displayFrames())
     let menubar = wantsMenubar && !statusBar
-    let maxBytes = axBytes(r)
     let inline = r.bool("inline") == true
     let maxDepth = min(80, max(1, r.int("max_depth") ?? 40))
     func nonEmpty(_ k: String) -> String? { r.string(k).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } }
     let ref = nonEmpty("ref"), query = nonEmpty("query"), role = nonEmpty("role")
+    let maxBytes = AXTree.byteBudget(r.int("max_bytes"), scoped: ref != nil)
     let exactName = nonEmpty("exact_name")
     let skeleton = r.bool("skeleton") ?? false
     if r.raw["exact_name"] != nil, exactName == nil || ref != nil || query != nil || wantsMenubar {

@@ -24,6 +24,19 @@ final class AXTreeUpgradesTests: XCTestCase {
     XCTAssertEqual(result.refs, 1)
   }
 
+  func testSmallExplicitRefBudgetIsNotRaisedToTheTreeMinimum() {
+    let src = app()
+    XCTAssertEqual(AXTree.byteBudget(80), 512)
+    XCTAssertEqual(AXTree.byteBudget(80, scoped: true), 80)
+    for skeleton in [false, true] {
+      let opts = AXTree.Options(includeRoot: true, skeleton: skeleton)
+      let result = render(src, root: "find", max: AXTree.byteBudget(8, scoped: true), opts)
+      XCTAssertTrue(result.truncated)
+      XCTAssertEqual(result.refs, 0)
+      XCTAssertEqual(result.text, "")
+    }
+  }
+
   func testRefLimitsValueInUTF8BytesAndKeepsBounds() {
     var src = app()
     let value = String(repeating: "🍊", count: 300)

@@ -57,6 +57,11 @@ public enum AXTree {
   public static let defaultMaxBytes = 8192
   public static let maxNodes = 6000
 
+  /// A full outline needs space for its navigation hints. A ref may have a smaller explicit limit.
+  public static func byteBudget(_ requested: Int?, scoped: Bool = false) -> Int {
+    min(64 * 1024, max(scoped ? 0 : 512, requested ?? defaultMaxBytes))
+  }
+
   static let ignoredActions: Set<String> = ["AXScrollToVisible", "AXShowDefaultUI", "AXShowAlternateUI"]
   static let windowButtons: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
   static let chromeRoles: Set<String> = ["AXToolbar", "AXMenuBar", "AXSplitter", "AXGrowArea"]
@@ -735,6 +740,7 @@ public enum AXTree {
       let (l, clipped) = line(r, en.info, indent: en.level, window: options.windowFrame, counts: (en.total, en.actionable),
                               refBytes: options.includeRoot && en.level == 0 ? maxBytes : nil)
       if clipped { truncated = true }
+      if options.includeRoot && l.utf8.count > maxBytes { left = 1; truncated = true; continue }
       if out.utf8.count + l.utf8.count + 80 > maxBytes, out.utf8.count > 0 { left = 1; truncated = true; continue }
       out += l; refs += 1
       if let f = en.info.frame { marks.append((r, f)) }
@@ -743,12 +749,13 @@ public enum AXTree {
     if left > 0 { out += "… \(left) more container\(left == 1 ? "" : "s"); read one by ref or raise maxBytes\n" }
     if flags.timedOut { out += "… counts are partial: the walk stopped at the time budget\n" }
     else if flags.stopped { out += "… counts are partial: the walk stopped at the \(maxNodes)-element limit\n" }
-    if options.includeRoot && out.utf8.count > maxBytes { out = bounded(body, bytes: maxBytes); truncated = true }
+    if options.includeRoot && out.utf8.count > maxBytes { out = body; truncated = true }
     return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut)
   }
 
   /// Keep whole characters, even when a ref's byte limit falls inside a multi-byte value.
   public static func bounded(_ s: String, bytes: Int) -> String {
+    guard bytes > 0 else { return "" }
     if s.utf8.count <= bytes { return s }
     var remaining = bytes
     return String(s.prefix { ch in
