@@ -29,6 +29,8 @@ def outline(reply):
 
 
 def one(rows, target):
+    if target in (OPTION, DECOY, PORTS):
+        need(sum(row[2] == target[1] for row in rows) == 1)
     matches = [(ref, tail) for ref, role, label, tail in rows if (role, label) == target]
     need(len(matches) == 1 and " disabled" not in matches[0][1])
     return matches[0]

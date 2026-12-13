@@ -1,5 +1,6 @@
 """Synthetic AX transport checks and deliberate failures for the frozen judge."""
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +28,10 @@ class Control(unittest.TestCase):
 
     def test_option(self):
         self.assertEqual(self.option(), "e5")
+        duplicate = tree((1, actor.AREA), (2, actor.FIELD), *self.candidates,
+                         (6, ("AXGroup", actor.OPTION[1])))
+        with patch.dict(self.full, duplicate):
+            self.assertRaises(actor.Missing, self.option)
         for field, value in [("enabled", False), ("actions", []), ("secure", True),
                              ("valueTruncated", True), ("ref", "e9")]:
             with patch.dict(self.scopes["e5"]["element"], {field: value}):
@@ -70,6 +75,20 @@ class Control(unittest.TestCase):
         self.assertRaises(actor.Missing, next, actor.actions("day", lambda: cold))
         self.assertEqual(sleep.call_count, 3)
         self.assertRaises(actor.Missing, next, actor.actions("day", lambda: ambiguous))
+
+    def test_covered_witness_and_conflicting_lease(self):
+        from run import BUNDLE, Stop, preview, windows
+        ready = dict(pid=2, window=8, target=3)
+        witness = dict(pid=2, window=8, front=True, onscreen=True, bundle="witness")
+        view = dict(pid=3, window=9, front=False, onscreen=True, bundle=BUNDLE, title="Skerry", held_by="mine")
+        with patch.object(preview, "call", return_value=({"windows": [witness, view]}, (0, 1))) as call:
+            rows = windows("mine", 9)
+            call.assert_called_once_with("windows", system_chrome=False, on_screen_only=True)
+            args = rows, ready, BUNDLE, Path("Skerry"), 2
+            self.assertEqual(preview.owned(*args), 9)
+            witness["front"] = False
+            self.assertRaisesRegex(Stop, "sentinel", preview.owned, *args)
+            self.assertRaisesRegex(Stop, "leaseConflict", windows, "other", 9)
 
     def test_verifier(self):
         before = judge.initial("", 1)

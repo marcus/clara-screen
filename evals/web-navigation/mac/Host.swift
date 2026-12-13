@@ -119,6 +119,9 @@ final class Sentinel: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         self.window = NSWindow(contentRect: NSRect(x: 160, y: 180, width: 420, height: 100),
                                styleMask: [.titled], backing: .buffered, defer: false)
+        // A late normal-level WebKit window can cover an active, key witness.
+        // Keep the typing field visible regardless of which launch finishes first.
+        self.window.level = .floating
         self.field.frame = NSRect(x: 10, y: 30, width: 395, height: 28)
         self.window.contentView?.addSubview(self.field)
         self.window.makeKeyAndOrderFront(nil)
@@ -166,7 +169,7 @@ final class View: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let route = try! String(contentsOf: root.appendingPathComponent("route"), encoding: .utf8)
         if !route.isEmpty { parts.fragment = String(route.dropFirst()) }
         page.loadFileURL(parts.url!, allowingReadAccessTo: site)
-        window.orderFrontRegardless()
+        window.orderFront(nil)
         record("window", window.windowNumber)
         RunLoop.main.add(Timer(timeInterval: 0.025, repeats: true) { _ in
             safe()

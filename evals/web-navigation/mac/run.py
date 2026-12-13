@@ -44,7 +44,8 @@ def idle_helper(pid):
 
 
 def windows(lease=None, target=None):
-    rows = preview.call("windows", system_chrome=False, on_screen_only=False)[0]["windows"]
+    # Avoid off-screen enumeration, which can trigger AX reads in other apps.
+    rows = preview.call("windows", system_chrome=False, on_screen_only=True)[0]["windows"]
     held = [(w["window"], w["held_by"]) for w in rows if "held_by" in w]
     require(held == ([(target, lease)] if lease else []), "leaseConflict")
     if target is None:
@@ -103,6 +104,7 @@ def exercise(folder, card, helper, pid, ready, events, seen):
     for key, value in dict(window=w, pid=ready["target"], epoch=before["epoch"]).items():
         require((key, value) not in seen, "reuse")
         seen.add((key, value))
+    mark("initial", card=card["id"], stableSeconds=gap, state=before)
     lease = "skerry-" + uuid.uuid4().hex
     for name, process in [("C03", pid), ("View", ready["target"])]:
         require(os.path.samefile(run("ps", "-p", str(process), "-o", "comm="),
@@ -113,7 +115,13 @@ def exercise(folder, card, helper, pid, ready, events, seen):
     def guard(token):
         preview.preflight(helper)
         rows = windows(token, w)
-        require(preview.owned(rows, ready, BUNDLE, Path("Skerry"), pid) == w, "ownership")
+        try:
+            require(preview.owned(rows, ready, BUNDLE, Path("Skerry"), pid) == w, "ownership")
+        except Stop:
+            witness = [x for x in rows if x["pid"] == pid and x["window"] == ready["window"]]
+            mark("ownershipFailure", pidMatches=ready["pid"] == pid, matches=len(witness),
+                 front=any(x["front"] for x in witness), onscreen=any(x["onscreen"] for x in witness))
+            raise
         info = preview.call("window_info", window=w, system_chrome=False)[0]["window"]
         require(info["pid"] == ready["target"] and info["window"] == w and info["front"] is False
                 and info["onscreen"] and info.get("held_by") == token, "identity")
@@ -150,7 +158,6 @@ def exercise(folder, card, helper, pid, ready, events, seen):
     guard(None)
     outcome = "finished"
     previous = before
-    mark("ready", card=card["id"], stableSeconds=gap, fresh=True)
     with preview.leased(w, lease):
         flag = folder / "run"
         flag.touch()
