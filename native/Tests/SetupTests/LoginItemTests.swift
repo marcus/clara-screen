@@ -25,7 +25,7 @@ private final class TestService: LoginService, @unchecked Sendable {
 
 final class LoginItemTests: XCTestCase {
   private let service = TestService()
-  private let app = URL(fileURLWithPath: "Clara Screen.app", isDirectory: true)
+  private let app = URL(fileURLWithPath: "/Applications/Clara Screen.app", isDirectory: true)
 
   func testStandaloneWithoutCLIOrActiveAgentRegistersOnce() throws {
     let login = LoginItem(service: service, bundle: app, agent: .inactive)
