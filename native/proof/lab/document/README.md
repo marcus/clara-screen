@@ -1,6 +1,6 @@
 # Reading later pages of a PDF
 
-**Status: unqualified for desktop evaluation.** The one live attempt in [the plan](PLAN.md) stopped on a recorder failure. Page one appeared in a scoped read. There is no post-action page observation. Keep this workload out of scored runs until a separate authorized proof verifies the printed lines and safety checks through cleanup.
+**Strict qualification withheld.** A separate run verified all three printed lines and cleanup. The operator accepted a nonzero starting position outside the written plan. Keep this workload out of scoring. The original diagnostic remains invalid.
 
 ## Reproduce the file check
 
@@ -13,9 +13,25 @@ python3 -B pages.py
 
 Both commands run without a desktop. The second prints a JSON receipt for a fresh in-memory Letter PDF. It checks every page against the ordered lines, including page boundaries. With Poppler 26.12.0 the three pages matched in one 107,888 µs subprocess call including startup and transfer. The PDF SHA-256 was `c3d6006ee47a8beea4669340af27f6e9dab4b2934d0e923edb472679a5d5d16f`. This capability needs authorized file bytes and a text layer. It says nothing about navigation, image-only scans or the file currently displayed by an app. Keep file access separate from desktop observations and never use it as a silent fallback.
 
-## What the live probe established
+## Independent run at 85b275b
 
-The signed build 145 helper received the same synthetic document in a fresh, isolated Preview process. The full outline had only the first marker, one scrollbar, two scroll areas and no exact Next Page button. A separate role query returned one scrollbar. Its scoped read showed an enabled vertical control with a numeric zero beside the document.
+One fresh Letter PDF used the same geometry and three new markers. Poppler verified the ordered pages in 117.614 ms before launch. The SHA-256 was `38a8c95c50ef60dda947f486b053119b38c30c8e0b319f93e427149ff0ed406f`. The private registration manifest hashed to `014b13b74bcb1d0a57fdb56a5d23b748d3fd86015b6086176dd490f3d1bb5604`. The operator used signed build 145, one isolated Preview window, a background lease and only explicit AX scrollbar writes. It rechecked identity and file bytes before each measured call, queried and scoped the unique scrollbar before each write and waited 500 ms after each write. Each new outline contained only the expected marker. Each scoped static text label matched the full printed line.
+
+| Printed line | Outline ms | Scoped text ms | Bar query ms | Scoped bar ms | Following write ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Station 1 CEDAR538 | 136.010 | 13.294 | 97.616 | 17.514 | 300.783 |
+| Station 2 RIDGE271 | 85.500 | 13.066 | 81.893 | 21.135 | 254.480 |
+| Station 3 MARBLE963 | 83.225 | 11.868 | | | |
+
+Both raw responses reported `method_used=ax`, role `scrollBar`, changed effect and no focus transfer. The writes requested 0.5 and 1. Generation stayed at 1. The 6 ms sentinel verified 510 local keys with 2 to 46 overlapping each of the 12 measured calls. Maximum heartbeat gap was 32.82 ms. Bytes matched after lease release, Preview exited, prior foreground returned, no listed leases remained and the temporary directory was absent. The supervisor finished in 5.812 s, 6.213 s including transport with the sentinel prebuilt.
+
+**Deviation.** The inherited operator used an absolute tolerance below 0.02. It proceeded from 0.01226276049579129 despite the written zero requirement. The second position was exactly 0.5. This demonstrates later-page access on one layout. It cannot establish strict compliance, transfer across zoom levels, or a general mapping from fractions to page numbers. No replay.
+
+For a future authorized operator, call `check_scrollbar(window, generation, page, printed, query, scoped)` after verifying the printed page. Supply raw scoped text, role query and scoped bar replies. The pure check requires exactly zero before the first write and exactly 0.5 before the second. It rejects the observed starting value. It performs no desktop actions. Keep isolation, guard checks and cleanup in the private operator.
+
+## Original diagnostic
+
+The signed build 145 helper received the same synthetic document in a fresh, isolated Preview process. The full outline had only the first marker, one scrollbar, two scroll areas and no exact Next Page button. A separate role query returned one scrollbar. Its scoped read showed an enabled vertical control within the operator's zero tolerance beside the document.
 
 | Call in order | Round trip (ms) | Overlapping local keys |
 | --- | ---: | ---: |
@@ -34,4 +50,4 @@ The source review used 048fec0. See [native AX rendering](../../../Sources/clara
 * For an ordinary window the renderer clips even filtered and ref-scoped subtrees to the window. A larger budget does not remove clipping. The AX branch of `scroll_until` needs a matching ref before it can ask for `AXScrollToVisible`. Generic scroll uses events. Selection may try a parent or press and does not prove that a page was read.
 * Under the isolation gates in the plan, bind a fresh whole-window outline and scoped page one to the same lease, window and generation. Query role `AXScrollBar`, confirm the document bar by scoped ref and reject ambiguity. [MacPlatform](../../../Sources/clara-screen/MacPlatform.swift) checks AXValue writability and uses the current type for coercion. Use only an explicit AX write to this ref, with the expected generation and lease. Fractions in this probe are hypotheses for this fixture. They are not a page index.
 * [evidence.py](evidence.py) provides pure checks for a future operator. Pass raw native replies to `check_action(reply, generation, "scrollBar")`. The client can fill a missing method from the request, so checking the normalized method alone loses evidence. Check each page separately with `check_page(page, window, generation, outline, scoped, previous)`. Use one-based pages and the preceding full outline for later pages. The operator remains responsible for chronology, binding the sent ref, safety checks, exact overlapping keys, unchanged bytes and cleanup. The checks have only synthetic unit coverage.
-* A fresh authorized probe should first test this existing route with the corrected recorder. If the control changes without revealing the printed text, the smallest product experiment is a scoped AX action on the document scroll area. Resolve its own AXVerticalScrollBar, check ownership, orientation, numeric range and writability, move by one bounded increment, then return before and after values. Refuse unsupported providers without event fallback. Require independent fresh text checks after each move. This avoids assuming an absolute fraction maps to a page. It remains a proposal pending evidence of a product gap.
+* After a write, discard old refs. If the generation advances, revalidate the same leased PID and window, pass the independently recorded prior generation as `previous_generation` to `check_page`, then bind the new outline, printed text and controls within the new generation. Reject regressions and changes within a page. Generation changes were simulated only.
