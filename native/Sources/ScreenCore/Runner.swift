@@ -607,6 +607,17 @@ public final class Runner<P: Platform> {
       if !foreground, elementInfo?.actions.contains("AXConfirm") != true { try checkKeyWindow(w) }
       d.left = true
       guard platform.setFocused(element) else { throw ScreenError(.failed, "the field refused focus for submission") }
+    } else if plan == .axSetValue, let element, let info = elementInfo,
+              stateBefore?.focused != true, stateBefore?.value != a.text,
+              isToolbarSearch(element, info, window: w) {
+      // SwiftUI .searchable accepts AXValue outside an editing session but only updates its binding
+      // through the field editor. Focus the field once before the write, without submitting the search.
+      if !foreground { try checkKeyWindow(w) }
+      try checkCancelled(start, a, foreground)
+      d.left = true
+      guard platform.setFocused(element), platform.state(element)?.focused == true else {
+        throw ScreenError(.failed, "the search field did not enter editing mode")
+      }
     }
     switch plan {
     case .axAction where semantic != nil:
@@ -1539,6 +1550,21 @@ public final class Runner<P: Platform> {
       throw ScreenError(.staleRef, "\(r) changed since it was read: \(changed.joined(separator: "; ")); read it again")
     }
     return (entry.element, info)
+  }
+
+  /// A native toolbar can wrap its search field in groups. Stop at any other container, including
+  /// web content. Safari's address field has its own editing and confirmation behavior.
+  private func isToolbarSearch(_ e: P.Element, _ info: NodeInfo, window: WindowInfo) -> Bool {
+    guard !info.secure, !window.bundle.lowercased().hasPrefix("com.apple.safari"),
+          info.role == "AXSearchField" || (info.role == "AXTextField" && info.subrole == "AXSearchField") else { return false }
+    var current = e
+    for _ in 0..<6 {
+      guard let parent = platform.parent(current), let role = platform.info(parent)?.role else { return false }
+      if role == "AXToolbar" { return true }
+      guard role == "AXGroup" else { return false }
+      current = parent
+    }
+    return false
   }
 
   /// Refuses a click whose point is on a password field: nothing is clicked or typed there blind.

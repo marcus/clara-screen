@@ -104,7 +104,8 @@ final class FakeMac: Platform {
   }
   var openMenuElement: String?
   func openMenu(window: WindowInfo) -> String? { log.append("open-menu?"); return openMenuElement }
-  func setFocused(_ e: String) -> Bool { log.append("focus \(e)"); if stealFocusOnFocus { front = 200 }; return true }
+  var onFocus: ((String) -> Void)?
+  func setFocused(_ e: String) -> Bool { log.append("focus \(e)"); onFocus?(e); if stealFocusOnFocus { front = 200 }; return true }
   func setSelected(_ e: String) -> Bool { log.append("select \(e)"); return true }
   func value(_ e: String) -> String? { nodes[e]?.secure == true ? nil : values[e] }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
@@ -231,6 +232,53 @@ final class RunnerTests: XCTestCase {
     runner.refs.observe(7, size: mac.windows[7]!.frame.size)
     return .ref(runner.refs.ref(for: e, window: 7))
   }
+  private func toolbarSearch() {
+    mac.nodes["field"]!.subrole = "AXSearchField"
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    mac.nodes["group"] = NodeInfo(role: "AXGroup")
+    mac.nodes["toolbar"] = NodeInfo(role: "AXToolbar")
+    mac.parents = ["field": "group", "group": "toolbar"]
+    mac.onFocus = { [unowned self] e in mac.states[e] = AXState(focused: true) }
+  }
+
+  func testToolbarSearchBeginsEditingBeforeWritingWithoutSubmitting() throws {
+    toolbarSearch()
+    let result = try act(.setValue, ref("field")) { $0.text = "find" }
+    XCTAssertEqual(result["effect"] as? String, "changed")
+    XCTAssertEqual(result["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.log.filter { $0.contains("field") }, ["focus field", "set field find"])
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 100)
+    _ = try act(.setValue, ref("field")) { $0.text = ""; $0.method = .ax }
+    XCTAssertEqual(mac.log.filter { $0 == "focus field" }.count, 1, "already editing")
+  }
+
+  func testToolbarSearchWillNotFocusAcrossWindowsOrWriteIntoAnInactiveEditor() {
+    toolbarSearch()
+    mac.nodes["field"]!.role = "AXSearchField"
+    mac.keyWindow = 8
+    XCTAssertEqual(code { try self.act(.setValue, self.ref("field")) { $0.text = "find" } }, .needsForeground)
+    XCTAssertFalse(mac.log.contains("focus field"))
+    mac.keyWindow = 7
+    mac.onFocus = nil
+    XCTAssertEqual(code { try self.act(.setValue, self.ref("field")) { $0.text = "find" } }, .failed)
+    XCTAssertNil(mac.values["field"])
+  }
+
+  func testOrdinaryToolbarFieldsWebSearchAndSafariKeepDirectWrites() throws {
+    toolbarSearch()
+    mac.nodes["field"]!.subrole = ""
+    _ = try act(.setValue, ref("field")) { $0.text = "ordinary" }
+    mac.nodes["field"]!.subrole = "AXSearchField"
+    mac.nodes["group"]!.role = "AXWebArea"
+    _ = try act(.setValue, ref("field")) { $0.text = "web" }
+    mac.nodes["group"]!.role = "AXGroup"
+    mac.windows[7]!.bundle = "com.apple.Safari"
+    _ = try act(.setValue, ref("field")) { $0.text = "address" }
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(mac.values["field"], "address")
+  }
+
   func code(_ f: () throws -> Any) -> ErrorCode? {
     do { _ = try f(); return nil } catch { return (error as? ScreenError)?.code }
   }
