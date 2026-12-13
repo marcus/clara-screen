@@ -601,13 +601,11 @@ final class PagedCollectionTests: XCTestCase {
   }
 
   func testRecordingSourceKeepsTheRowCountForAnnotations() {
-    enum Handle: Hashable, AXRowProvider {
-      case table, row
-      func visibleRowPage() -> AXRowPage<Handle>? {
-        self == .table ? AXRowPage(rows: [.row], header: nil, firstIndex: 0, total: 1) : nil
-      }
-    }
+    enum Handle: Hashable { case table, row }
     struct Source: AXSource {
+      func visibleRowPage(_ e: Handle) -> AXRowPage<Handle>? {
+        e == .table ? AXRowPage(rows: [.row], header: nil, firstIndex: 0, total: 1) : nil
+      }
       func info(_ e: Handle) -> NodeInfo { NodeInfo(role: e == .table ? "AXTable" : "AXRow", label: "Item") }
       func children(_ e: Handle) -> [Handle] { [] }
       func childCount(_ e: Handle) -> Int? { e == .table ? 2 : nil }
@@ -631,7 +629,7 @@ final class PagedCollectionTests: XCTestCase {
       XCTAssertEqual(res.omitted, 1)
       XCTAssertTrue(res.omittedAtLeast)
       let search = AXTree.Options(exactName: "file0.txt")
-      XCTAssertNil(render(src, search).uniqueRef)
+      XCTAssertEqual(render(src, search).omitted, 1)
       src.visible["table"]!.append("row10")
       XCTAssertEqual(render(src).omitted, 0)
       XCTAssertEqual(render(src, search).uniqueRef, "row0")
@@ -682,6 +680,16 @@ final class PagedCollectionTests: XCTestCase {
     XCTAssertFalse(res.text.contains("\"file0.txt\""))
     XCTAssertEqual(res.omitted, 5000 - 26)
     XCTAssertTrue(res.omittedAtLeast)
+  }
+
+  func testExactNameOutsideAScrolledTableKeepsItsVisibleMatch() {
+    let src = bigTable()
+    src.visible["table"] = (0..<26).map { "row\($0)" }
+    src.rowCount = 5000
+    let result = render(src, AXTree.Options(exactName: "Done"))
+    XCTAssertEqual(result.omitted, 4974)
+    XCTAssertFalse(result.truncated)
+    XCTAssertEqual(result.uniqueRef, "done")
   }
 
   func testASearchPagesOnUntilItFindsAMatch() {

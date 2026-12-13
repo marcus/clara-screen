@@ -4,8 +4,7 @@ import ApplicationServices
 import ScreenCore
 
 /// An AXUIElement compared by CFEqual, so the same live element gets the same ref across reads.
-struct El: Hashable, AXRowProvider {
-  func visibleRowPage() -> AXRowPage<El>? { AX.visibleRows(e) }
+struct El: Hashable {
   let e: AXUIElement
   static func == (a: El, b: El) -> Bool { CFEqual(a.e, b.e) }
   func hash(into h: inout Hasher) { h.combine(CFHash(e)) }
@@ -762,6 +761,7 @@ struct LiveAX: AXSource {
   }
   func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
   // Collections are read a page at a time. Follows vercel-labs/agent-desktop (Apache-2.0), tree/query/child_read.rs.
+  func visibleRowPage(_ e: El) -> AXRowPage<El>? { AX.visibleRows(e.e) }
   func childCount(_ e: El) -> Int? { AX.childSource(e.e)?.count }
   func children(_ e: El, from index: Int, maxCount: Int) -> [El]? {
     guard let src = AX.childSource(e.e) else { return nil }

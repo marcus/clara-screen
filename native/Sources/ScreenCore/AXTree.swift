@@ -44,12 +44,6 @@ public struct AXRowPage<Element: Hashable> {
   }
 }
 
-/// Self-contained collection handles can supply the same page through source decorators.
-public protocol AXRowProvider<Element> {
-  associatedtype Element: Hashable
-  func visibleRowPage() -> AXRowPage<Element>?
-}
-
 public protocol AXSource {
   associatedtype Element: Hashable
   func info(_ e: Element) -> NodeInfo
@@ -69,7 +63,6 @@ public extension AXSource {
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]? { nil }
   func visibleRows(_ e: Element) -> [Element]? { nil }
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>? {
-    if let provider = e as? any AXRowProvider<Element> { return provider.visibleRowPage() }
     return visibleRows(e).map { AXRowPage(rows: $0, header: nil, firstIndex: 0, total: nil) }
   }
 }
@@ -658,11 +651,12 @@ public enum AXTree {
     }
     seen.insert(root)
     // An open menu first, so a long window cannot crowd it out; it is listed after the window.
-    var menuText = "", menuTruncated = false, menuVisited = 0, menuOmitted = 0
+    var menuText = "", menuTruncated = false, menuAtLeast = false, menuVisited = 0, menuOmitted = 0
     if let surface, seen.insert(surface).inserted {
       let menuInfo = source.info(surface)
       clip = nil; budget = budget / 2; nodeLimit = maxNodes / 2
       walk(surface, menuInfo, depth: 1, raw: 1, indent: 0, limit: budget, parentLabel: nil, context: contextName(menuInfo))
+      menuAtLeast = (counting && stopped) || unreadRows
       menuTruncated = truncated; menuVisited = visited; menuOmitted = omitted
       if !out.isEmpty {
         menuText = "open menu:\n" + out + (menuTruncated ? "… menu truncated; raise maxBytes\n" : "")
@@ -676,7 +670,7 @@ public enum AXTree {
     // The root's own line (a ref-scoped read) is not placed in itself; what is under it is.
     walk(root, rootInfo, depth: 0, raw: 0, indent: 0, limit: budget, parentLabel: nil, context: nil)
     // Interrupted counts and unread rows give only a lower bound.
-    let atLeast = (counting && stopped) || unreadRows || menuOmitted > 0 || incompleteRows
+    let atLeast = (counting && stopped) || unreadRows || menuAtLeast || incompleteRows
     let notice: String
     if incompleteRows && !truncated {
       notice = "… incomplete collection read; row coverage unknown\n"
@@ -716,7 +710,8 @@ public enum AXTree {
     }
     out = head + out + menuText + tail
     truncated = truncated || valueClipped
-    let uniqueRef = refs == 1 && !truncated && !menuTruncated && !atLeast ? matchRef : nil
+    // Offscreen rows do not compete with visible matches. Failed reads set truncated.
+    let uniqueRef = refs == 1 && !truncated && !menuTruncated ? matchRef : nil
     return Result(text: out, refs: refs, truncated: truncated || menuTruncated, visited: visited + menuVisited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList)
   }
