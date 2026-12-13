@@ -43,7 +43,8 @@ def results(lines):
     body = [line["text"].lower() for line in lines if line["y"] > .1]
     return (page(lines) and "to saffron reach" in body and "across the sound" not in body
             and any("june 17, 2030" in text for text in body)
-            and any("08:40" in text and "09:15" in text for text in body))
+            and all(any(start in text and end in text for text in body)
+                    for start, end in (("08:10", "09:05"), ("08:40", "09:15"))))
 
 
 def navigate(view, report):
