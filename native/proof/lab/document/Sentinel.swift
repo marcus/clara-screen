@@ -1,4 +1,4 @@
-// Adapted from C01 Personal.swift. Local key events go directly to this window.
+// Local key events go directly to this window.
 import Cocoa
 import IOKit
 

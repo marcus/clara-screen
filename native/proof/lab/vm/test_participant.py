@@ -2,6 +2,8 @@
 from contextlib import contextmanager
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -55,6 +57,24 @@ class Workflow(unittest.TestCase):
                 result = run(root / "slot", task, reply, task.verify)
             self.assertTrue(result["cleanup_ok"])
             return result
+
+    def test_library_errors_never_reach_participant(self):
+        code = """
+import participant, logging, warnings, os
+def disconnect(args, notices, logs):
+    logging.getLogger('twisted').error('Unhandled error in Deferred')
+    os.write(2, b'private native error')
+    warnings.warn("library warning")
+    assert logs.count == 1 and len(notices) == 1
+    print('{"ok":true}')
+participant.play = disconnect
+participant.main()
+"""
+        proc = subprocess.run([sys.executable, "-B", "-c", code, "--run", "test"],
+                              cwd=Path(__file__).parent, capture_output=True, timeout=5)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stderr, b"")
+        self.assertEqual(proc.stdout.strip(), b'{"ok":true}')
 
     def test_persist_and_reopen(self):
         self.assertEqual(self.exercise("garden")["status"], "passed")

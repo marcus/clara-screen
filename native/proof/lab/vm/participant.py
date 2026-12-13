@@ -2,6 +2,8 @@
 import argparse
 from contextlib import ExitStack
 import json
+import logging
+import os
 from pathlib import Path
 import secrets
 import signal
@@ -69,12 +71,23 @@ def main():
     parser.add_argument("--run", action="store_true", required=True)
     parser.add_argument("journal", type=Path)
     args = parser.parse_args()
-    # A PTY merges stderr and stdout. Keep library warnings off the JSON stream.
+    # Dedicated process. The PTY can merge library stderr with the protocol.
+    with open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), 2)
+    logs = LogCounter()
+    logging.basicConfig(handlers=[logs], force=True)
     with warnings.catch_warnings(record=True) as notices:
-        play(args, notices)
+        play(args, notices, logs)
 
 
-def play(args, notices):
+class LogCounter(logging.Handler):
+    count = 0
+
+    def emit(self, record):
+        self.count += 1
+
+
+def play(args, notices, logs):
     from vncdotool import api
     signal.signal(signal.SIGTERM, vm.interrupt)
     signal.signal(signal.SIGHUP, vm.interrupt)
@@ -82,11 +95,11 @@ def play(args, notices):
     try:
         terminal(args.journal, adapter, adapter.verify,
                  Limits(actor=75, operation=270, cleanup=120, total=900))
-        adapter.report["warningCount"] = len(notices)
-        with (args.journal / "guest.json").open("x") as stream:
-            json.dump(adapter.report, stream)
     finally:
         api.shutdown()
+    adapter.report.update(warningCount=len(notices), logCount=logs.count)
+    with (args.journal / "guest.json").open("x") as stream:
+        json.dump(adapter.report, stream)
 
 
 if __name__ == "__main__":
