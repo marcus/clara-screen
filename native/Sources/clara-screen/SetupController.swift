@@ -70,10 +70,12 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
   private func addAppCommands(to menu: NSMenu) {
     menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
-    let check = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
-    check.target = self
-    check.toolTip = updater.disabledReason
-    check.isEnabled = updater.canCheckForUpdates
+    if updater.configuration != .localSource && updater.configuration != .standalone {
+      let check = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+      check.target = self
+      check.toolTip = updater.disabledReason
+      check.isEnabled = updater.canCheckForUpdates
+    }
     if !managedByLaunchd {
       menu.addItem(.separator())
       menu.addItem(withTitle: "Quit Clara Screen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
