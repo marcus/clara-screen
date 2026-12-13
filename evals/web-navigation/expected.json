@@ -1,0 +1,26 @@
+{
+  "port": {
+    "query":"Wisp Quay", "port":"WQ", "date":"", "view":"home",
+    "events":[["route",""],["port","WQ"]]
+  },
+  "day": {
+    "query":"", "port":"", "date":"2030-06-28", "view":"home",
+    "events":[["route",""],["date","2030-06-28"]]
+  },
+  "details": {
+    "query":"Wisp Quay", "port":"WQ", "date":"2030-06-28", "view":"expanded",
+    "events":[["route","#/WQ/2030-06-28"],["details","H7",true]]
+  },
+  "choose": {
+    "query":"Wisp Quay", "port":"WQ", "date":"2030-06-28", "view":"direct",
+    "events":[["route","#/WQ/2030-06-28"],["choose","H7"],["route","#/WQ/2030-06-28/H7"]]
+  },
+  "journey": {
+    "query":"Wisp Quay", "port":"WQ", "date":"2030-06-28", "view":"direct",
+    "events":[["route",""],["port","WQ"],["date","2030-06-28"],["search",{"port":"WQ","date":"2030-06-28"}],["route","#/WQ/2030-06-28"],["choose","H7"],["route","#/WQ/2030-06-28/H7"]]
+  },
+  "arrival": {
+    "query":"Saffron Reach", "port":"SR", "date":"2030-06-29", "view":"late",
+    "events":[["route","#/SR/2030-06-29/M4"]]
+  }
+}

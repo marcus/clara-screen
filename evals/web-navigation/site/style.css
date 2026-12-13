@@ -1,0 +1,52 @@
+* { box-sizing: border-box }
+body {
+  margin: auto; padding: 0 4vw; max-width: 1130px;
+  color: #103941; background: #f6f8f4; font: 16px/1.45 system-ui;
+  font-variant-numeric: tabular-nums;
+}
+header, .row { display: flex; align-items: center; gap: 16px }
+header { padding: 20px 0; justify-content: space-between; border-bottom: 1px solid #bbd1cd }
+header b { font: bold 26px Georgia; letter-spacing: -1px }
+main { display: grid; grid-template-columns: 316px 1fr; gap: 6%; margin: 32px 0 }
+h1, h2 { margin: 0 0 16px; letter-spacing: -.04em; font-size: 29px }
+label, caption { font-weight: 650; text-align: left }
+.field { position: relative; margin-top: 5px }
+input, button { font: inherit; color: inherit; border-radius: 9px }
+input { width: 100%; border: 1px solid #799592; padding: 10px }
+ul {
+  position: absolute; inset: 100% 0 auto; margin: 4px 0; padding: 6px;
+  list-style: none; background: #ffffffef; backdrop-filter: blur(14px);
+  box-shadow: 0 10px 30px #1236; border-radius: 12px;
+}
+li { padding: 10px; cursor: pointer }
+li:hover, li[aria-selected=true], td button:enabled:hover { background: #c4ede3; color: #103941 }
+output, footer, header span, small, th { font-size: 14px; color: #466465 }
+output { display: block; min-height: 36px; padding-top: 4px }
+table { width: 100%; margin-bottom: 16px }
+th { font-weight: 500; padding: 6px 0 }
+td { padding: 0 }
+button { cursor: pointer; background: #006d63; color: white; padding: 10px 16px; border: none; font-weight: 600 }
+button:hover { background: #104448 }
+form button { width: 100% }
+td button, button[aria-controls] { color: #006d63; background: transparent; padding: 7px 0 }
+td button:disabled { color: #97a6a5; cursor: default }
+td[aria-selected=true] button { background: #006d63; color: white }
+:focus-visible { outline: 3px solid #cf5924; outline-offset: 1px }
+[role=alert] { color: #9e3812 }
+.row { border-top: 1px solid #bbd1cd; padding: 18px 0 }
+.row strong { font-size: 20px; display: block }
+.row div { margin-right: auto }
+button[aria-controls]:hover { text-decoration: underline }
+article p { margin-top: 0 }
+a { color: #006d63 }
+.sea {
+  height: 178px; margin: 28px 0;
+  background: radial-gradient(circle at 72% 33%, #ffac65 0 29px, transparent 30px),
+    linear-gradient(155deg, transparent 49%, #23716a 49% 56%, transparent 56%) 0 100% / 55% 65% no-repeat,
+    linear-gradient(#dbefeb 60%, #8bd2c9 60% 70%, #57aca8 70% 83%, #26787d 83%);
+}
+@media (max-width: 880px) {
+  main { grid-template-columns: 1fr; gap: 12px }
+  form { max-width: 340px }
+  .row { flex-wrap: wrap }
+}
