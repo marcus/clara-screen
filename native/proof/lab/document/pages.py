@@ -8,13 +8,13 @@ import time
 LINES = ("Station 1 LARCH694", "Station 2 INLET382", "Station 3 QUARTZ517")
 
 
-def fixture():
+def fixture(lines=LINES):
     objects = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>",
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
-    for line, y in zip(LINES, (702, 396, 90), strict=True):
+    for line, y in zip(lines, (702, 396, 90), strict=True):
         stream = f"BT /F1 16 Tf 72 {y} Td ({line}) Tj ET\n"
         objects.extend([
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
@@ -34,15 +34,15 @@ def fixture():
     return (pdf + f"trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").encode("ascii")
 
 
-def verify(text):
+def verify(text, lines=LINES):
     pages = text.split("\f")
     if pages[-1] == "":
         pages.pop()
-    return tuple(page.strip() for page in pages) == LINES
+    return tuple(page.strip() for page in pages) == lines
 
 
-def offline():
-    pdf = fixture()
+def offline(lines=LINES):
+    pdf = fixture(lines)
     start = time.monotonic_ns()
     result = subprocess.run(
         ["pdftotext", "-enc", "UTF-8", "-", "-"], input=pdf,
@@ -50,7 +50,7 @@ def offline():
     )
     elapsed = time.monotonic_ns() - start
     text = result.stdout.decode("utf-8")
-    if not verify(text):
+    if not verify(text, lines):
         raise ValueError("missing or incorrect printed page")
     return dict(capability="offline-text", sha256=hashlib.sha256(pdf).hexdigest(),
                 pages=3, extractionMicros=elapsed // 1000)
