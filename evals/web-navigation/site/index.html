@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skerry Loop | Timetable</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="app.js"></script>
+<header><b>Skerry Loop</b><span>Island ferries &nbsp; / &nbsp; Summer 2030</span></header>
+<main>
+  <form autocomplete="off">
+    <h1>From Lumen Pier</h1>
+    <label for="query">Destination</label>
+    <div class="field">
+      <input id="query" role="combobox" aria-autocomplete="list" aria-controls="ports"
+        aria-expanded="false" placeholder="Search ports" spellcheck="false">
+      <input type="hidden" name="port">
+      <ul role="listbox" aria-label="Ports" id="ports" hidden></ul>
+    </div>
+    <output id="selection" for="query"></output>
+    <input type="hidden" name="date">
+    <table role="grid">
+      <caption>June 2030</caption>
+      <thead><tr><th>Mon<th>Tue<th>Wed<th>Thu<th>Fri<th>Sat<th>Sun</thead>
+      <tbody></tbody>
+    </table>
+    <button type="submit">Find sailings</button>
+    <p role="alert"></p>
+  </form>
+  <section aria-live="polite" aria-labelledby="heading"></section>
+</main>
+<footer>Practice timetable · Fictional ports and services · No tickets issued</footer>
+</html>

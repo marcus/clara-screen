@@ -1,0 +1,8 @@
+[
+  {"id":"port","start":"","steps":["Select Wisp Quay from the suggestions once. Leave the date empty."]},
+  {"id":"day","start":"","steps":["Select June 28, 2030 once. Leave the destination empty."]},
+  {"id":"details","start":"#/WQ/2030-06-28","steps":["Expand details for H7 once. Stay on the list."]},
+  {"id":"choose","start":"#/WQ/2030-06-28","steps":["Choose the 08:40 sailing once without expanding details."]},
+  {"id":"journey","start":"","steps":["Select Wisp Quay from the suggestions.","Select June 28, 2030.","Find sailings.","Choose the direct sailing without expanding details. Perform each action once."]},
+  {"id":"arrival","start":"#/SR/2030-06-29/M4","steps":["Leave the linked service open without changing anything."]}
+]
