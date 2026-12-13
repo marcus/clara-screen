@@ -1,4 +1,5 @@
 """Run one foreground-only differential calibration. No host desktop input."""
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -99,12 +100,13 @@ def navigate(view, report, expected):
     report["apps"]["TextEdit"] = "observed"
 
 
-def trial(root, reader, output, editing):
-    report = dict(phase="edit" if editing else "reopen", checks=[],
+@contextmanager
+def opened(root, reader, output, phase, expected):
+    """Expose only a verified synthetic document on a single disposable guest."""
+    report = dict(phase=phase, checks=[],
                   apps={"Finder": "unknown", "TextEdit": "unknown"})
     output["trials"].append(report)
     doc = root / "ledger" / "sample.txt"
-    expected = SEED if editing else TARGET
     start = time.monotonic()
     try:
         with guest(root, report) as client:
@@ -116,27 +118,59 @@ def trial(root, reader, output, editing):
             if not matches(doc, expected):
                 raise ValueError()
             report["checks"].append("before")
-            if editing:
-                report["stage"] = "replace"
-                view.replace(TARGET)
-                wait(view, report, "edited", lambda lines: document(lines, TARGET)
-                     and not find(lines, SEED))
-                report["stage"] = "save"
-                view.save()
-                for _ in range(20):
-                    time.sleep(.25)
-                    if matches(doc, TARGET):
-                        break
-                else:
-                    raise TimeoutError()
-                report["checks"].append("save")
+            yield view, doc, report
             report["stage"] = "cleanup"
-        if not report["deleted"] or not report["baseStopped"] or not matches(doc, TARGET):
+        if not report["deleted"] or not report["baseStopped"]:
             raise RuntimeError()
-        report["checks"].append("persisted")
         report["stage"] = "done"
     finally:
         report["seconds"] = round(time.monotonic() - start, 2)
+
+
+def replace(view, report, target):
+    report["stage"] = "replace"
+    view.replace(target)
+    wait(view, report, "edited", lambda lines: document(lines, target) and not find(lines, SEED))
+
+
+def save(view, doc, report, target):
+    report["stage"] = "save"
+    view.save()
+    for _ in range(20):
+        time.sleep(.25)
+        if matches(doc, target):
+            report["checks"].append("save")
+            return
+    raise TimeoutError()
+
+
+def persisted(doc, report, target):
+    if not matches(doc, target):
+        raise ValueError()
+    report["checks"].append("persisted")
+
+
+def trial(root, reader, output, editing):
+    phase, expected = ("edit", SEED) if editing else ("reopen", TARGET)
+    with opened(root, reader, output, phase, expected) as (view, doc, report):
+        if editing:
+            replace(view, report, TARGET)
+            save(view, doc, report, TARGET)
+    persisted(doc, report, TARGET)
+
+
+@contextmanager
+def workspace():
+    with tempfile.TemporaryDirectory() as work:
+        reader = Path(work) / "read"
+        subprocess.run(["swiftc", Path(__file__).with_name("read.swift"), "-o", reader],
+                       timeout=120, capture_output=True, check=True)
+        root = (Path(work) / "exchange").resolve()
+        if ":" in str(root):
+            raise ValueError()
+        (root / "ledger").mkdir(parents=True)
+        (root / "ledger" / "sample.txt").write_text(SEED)
+        yield root, reader
 
 
 def interrupt(*_):
@@ -153,15 +187,7 @@ def main():
     try:
         from vncdotool import api
         try:
-            with tempfile.TemporaryDirectory() as work:
-                reader = Path(work) / "read"
-                subprocess.run(["swiftc", Path(__file__).with_name("read.swift"), "-o", reader],
-                               timeout=120, capture_output=True, check=True)
-                root = (Path(work) / "exchange").resolve()
-                if ":" in str(root):
-                    raise ValueError()
-                (root / "ledger").mkdir(parents=True)
-                (root / "ledger" / "sample.txt").write_text(SEED)
+            with workspace() as (root, reader):
                 trial(root, reader, output, True)
                 trial(root, reader, output, False)
         finally:

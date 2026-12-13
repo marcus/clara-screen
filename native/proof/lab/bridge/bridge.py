@@ -241,6 +241,12 @@ def main():
     args = vars(parser.parse_args())
     journal = args.pop("journal")
     limits = Limits(**args)
+    task = Synthetic()
+    terminal(journal, task, task.verify, limits)
+
+
+def terminal(journal: Path, task: Adapter, verify: Verifier, limits: Limits):
+    """Use the same terminal protocol with an operator-selected adapter."""
     require(os.isatty(0) and os.isatty(1) and os.ttyname(0) == os.ttyname(1))
     saved = termios.tcgetattr(0)
     mode = termios.tcgetattr(0)
@@ -248,10 +254,9 @@ def main():
     mode[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG | termios.IEXTEN)
     mode[6][termios.VMIN] = 1
     mode[6][termios.VTIME] = 0
-    task = Synthetic()
     try:
         termios.tcsetattr(0, termios.TCSANOW, mode)
-        run(journal, task, exchange, task.verify, limits)
+        return run(journal, task, exchange, verify, limits)
     finally:
         termios.tcsetattr(0, termios.TCSAFLUSH, saved)
 

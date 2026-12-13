@@ -40,3 +40,24 @@ guarantee detection of every dialog. No actions dismiss dialogs or grant access.
 observed item, replacement and save. A future actor can replace those actions
 while retaining the independent file and frame checks. This is a fixed
 calibration workload. Repetition measures consistency on these two apps only.
+
+## Agent-directed editing
+
+For a fresh participant, start this once in a dedicated PTY with a new private
+journal path. Supply the [participant instructions](../bridge/README.md#participant-instructions).
+The first prompt and the save confirmation each require a guest boot. Wait
+for the JSON line before replying. Allow up to 270 seconds for each operation
+and 75 seconds for each decision. The total limit is 900 seconds with a 120
+second cleanup reserve. Do not reuse a journal.
+
+```sh
+python -B participant.py --run "$slot"
+```
+
+Finder navigation is scripted. The participant chooses one of two edits
+and whether to save. Both inputs require fresh visual checks. The expected
+word is randomly selected before launch. The second guest must display
+the saved word, and the answer must match the requested edit. Only the
+operator reads receipt.json and guest.json. Check both journals, including
+both guest cleanup receipts for a completed trial. The same foreground-only
+scope applies as for the scripted calibration.
