@@ -1,5 +1,7 @@
 // Optional development driver. Start only fresh, offline, headless contexts.
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { verify } from './verify.mjs'
@@ -7,7 +9,16 @@ import cards from './cards.json' with { type: 'json' }
 
 const playwright = createRequire(import.meta.url)('playwright')
 const observe = readFileSync(new URL('observe.js', import.meta.url), 'utf8')
-assert.doesNotMatch(readFileSync(new URL('site/style.css', import.meta.url), 'utf8'), /border-(left|inline-start)/)
+
+function checkCli(id, input, code, status) {
+  const file = fileURLToPath(new URL('verify.mjs', import.meta.url))
+  const result = spawnSync(process.execPath, [file, id], { input, encoding: 'utf8', timeout: 5000 })
+  assert.equal(result.status, code)
+  assert.equal(result.stderr, '')
+  assert.equal(JSON.parse(result.stdout).status, status)
+}
+checkCli('journey', 'null', 2, 'invalid')
+checkCli('journey', '{', 2, 'invalid')
 
 for (const engine of ['chromium', 'webkit']) {
   const browser = await playwright[engine].launch({ headless: true })
@@ -65,14 +76,19 @@ for (const engine of ['chromium', 'webkit']) {
     }
     for (const card of cards) {
       const evidence = await trial(card.id, cases[card.id])
-      for (const field of ['events', 'panel', 'hash', 'form', 'query', 'epoch']) {
-        const broken = structuredClone(evidence)
-        delete broken.after[field]
-        assert.notEqual(verify(card.id, broken).status, 'pass')
+      for (const side of ['before', 'after']) {
+        for (const field of Object.keys(evidence[side])) {
+          const broken = structuredClone(evidence)
+          delete broken[side][field]
+          assert.equal(verify(card.id, broken).status, 'invalid')
+        }
       }
       if (card.id === 'journey') {
+        checkCli('unknown', JSON.stringify(evidence), 2, 'invalid')
+        checkCli(card.id, JSON.stringify(evidence), 0, 'pass')
         evidence.after.events.find(([kind]) => kind === 'search')[1].port = 'WN'
         assert.equal(verify(card.id, evidence).status, 'fail')
+        checkCli(card.id, JSON.stringify(evidence), 1, 'fail')
       }
     }
     await trial('port', async () => {

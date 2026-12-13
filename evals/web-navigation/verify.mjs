@@ -10,12 +10,21 @@ const panels = {
   late: 'To Saffron Reach June 29, 2030 · Lumen Pier Service M4 10:10 to 11:05 · Via Mossbell All sailings'
 }
 
-export function verify(id, { before, after }) {
-  if (!Object.hasOwn(expected, id)) throw Error('Unknown card')
+function observed(snapshot) {
+  if (!Number.isFinite(snapshot?.epoch)) return false
+  const { title, hash, query, closed, form, selection, days, panel, expanded, error, events } = snapshot
+  return [title, hash, form?.port, form?.date, error].every(v => typeof v === 'string') &&
+    (query === null || typeof query === 'string') && typeof closed === 'boolean' &&
+    [selection, days, panel, expanded].every(v => Array.isArray(v) && v.every(t => typeof t === 'string')) &&
+    Array.isArray(events) && events.every(event => Array.isArray(event) && typeof event[0] === 'string')
+}
+
+export function verify(id, evidence) {
+  const { before, after } = evidence ?? {}
+  if (!Object.hasOwn(expected, id) || !observed(before) || !observed(after)) return { status: 'invalid' }
   const { query, port, date, view, events } = expected[id]
-  if (!Number.isFinite(before?.epoch) || before.epoch !== after?.epoch ||
-      !isDeepStrictEqual(before.events, events.slice(0, 1)) || before.hash !== events[0][1] ||
-      !Array.isArray(after.events)) return { status: 'invalid' }
+  if (before.epoch !== after.epoch || before.title !== 'Skerry Loop | Timetable' ||
+      !isDeepStrictEqual(before.events, events.slice(0, 1)) || before.hash !== events[0][1]) return { status: 'invalid' }
   const want = {
     title: 'Skerry Loop | Timetable',
     hash: events.filter(([kind]) => kind === 'route').at(-1)[1],
@@ -27,12 +36,16 @@ export function verify(id, { before, after }) {
     error: '', events
   }
   const mismatches = Object.keys(want).filter(key => !isDeepStrictEqual(after[key], want[key]))
-  if (before.title !== want.title) mismatches.push('initialTitle')
   return { status: mismatches.length ? 'fail' : 'pass', mismatches }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const result = verify(process.argv[2], JSON.parse(readFileSync(0, 'utf8')))
+  let result
+  try {
+    result = verify(process.argv[2], JSON.parse(readFileSync(0, 'utf8')))
+  } catch {
+    result = { status: 'invalid' }
+  }
   console.log(JSON.stringify(result))
   process.exitCode = { pass: 0, fail: 1, invalid: 2 }[result.status]
 }
