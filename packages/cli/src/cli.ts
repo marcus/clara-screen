@@ -345,6 +345,10 @@ export async function main(argv: readonly string[], out: (line: string) => void 
 
 if (import.meta.main) {
   process.title = 'clara-screen'
+  // A reader such as head can finish first. Let main close the runtime and keep its exit status.
+  process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') throw error
+  })
   main(process.argv.slice(2)).then(code => { process.exitCode = code }, error => {
     process.stderr.write(`clara-screen: ${error instanceof Error ? error.stack : String(error)}\n`)
     process.exitCode = 1

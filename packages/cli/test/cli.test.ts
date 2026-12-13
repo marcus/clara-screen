@@ -50,6 +50,20 @@ function shell(file: string, args: string[]): Promise<{ code: number; stdout: st
   return new Promise(resolve => execFile(process.execPath, [file, ...args], { env: ENV, timeout: 20_000 }, (error, stdout, stderr) => resolve({ code: error ? Number((error as { code?: number }).code ?? 1) : 0, stdout, stderr })))
 }
 
+test('the CLI exits cleanly when the stdout reader closes early', async () => {
+  const child = spawn(process.execPath, [CLI, 'tools'], { env: ENV, timeout: 20_000 })
+  // Close before the first write, even when the entire response fits in the pipe buffer.
+  child.stdout.destroy()
+  let stderr = ''
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', resolve)
+  })
+  assert.equal(stderr, '')
+  assert.equal(code, 0)
+})
+
 class MemoryHelper implements HelperPort {
   allowEvents = false
   calls: { op: string; fields: Record<string, any> }[] = []
