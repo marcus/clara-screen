@@ -27,6 +27,29 @@ public struct NodeInfo {
   }
 }
 
+/// A contiguous slice of AXRows. The optional header is outside the row index space.
+public struct AXRowPage<Element: Hashable> {
+  public let elements: [Element]
+  let total: Int
+  let incomplete: Bool
+
+  public init(rows: [Element], header: Element?, firstIndex: Int, total: Int?, headerKnown: Bool = true) {
+    elements = (header.map { [$0] } ?? []) + rows
+    // AX indices and counts come from another process. Reject impossible values before arithmetic.
+    let start = (0...Int(Int32.max)).contains(firstIndex) ? firstIndex : 0
+    let end = start + rows.count
+    let known = total.flatMap { (0...Int(Int32.max)).contains($0) ? $0 : nil } ?? 0
+    incomplete = !headerKnown || start != firstIndex || known != total || known < end || Set(elements).count != elements.count
+    self.total = max(known, end) + (header == nil ? 0 : 1)
+  }
+}
+
+/// Self-contained collection handles can supply the same page through source decorators.
+public protocol AXRowProvider<Element> {
+  associatedtype Element: Hashable
+  func visibleRowPage() -> AXRowPage<Element>?
+}
+
 public protocol AXSource {
   associatedtype Element: Hashable
   func info(_ e: Element) -> NodeInfo
@@ -37,6 +60,7 @@ public protocol AXSource {
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]?
   /// A table's or outline's rows on screen, in order, when they are a contiguous run; nil otherwise.
   func visibleRows(_ e: Element) -> [Element]?
+  func visibleRowPage(_ e: Element) -> AXRowPage<Element>?
 }
 
 /// Sources that read every child at once (test fakes, menus) leave these out; collections are then read whole.
@@ -44,10 +68,14 @@ public extension AXSource {
   func childCount(_ e: Element) -> Int? { nil }
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]? { nil }
   func visibleRows(_ e: Element) -> [Element]? { nil }
+  func visibleRowPage(_ e: Element) -> AXRowPage<Element>? {
+    if let provider = e as? any AXRowProvider<Element> { return provider.visibleRowPage() }
+    return visibleRows(e).map { AXRowPage(rows: $0, header: nil, firstIndex: 0, total: nil) }
+  }
 }
 
 /// Why a skeleton walk stopped, set inside its recursive walk.
-final class SkeletonFlags { var stopped = false; var timedOut = false }
+final class SkeletonFlags { var stopped = false; var timedOut = false; var incompleteRows = false }
 
 struct SkeletonEntry<E> {
   var element: E; var info: NodeInfo; var level: Int; var total = 0; var actionable = 0
@@ -461,6 +489,7 @@ public enum AXTree {
     var truncated = false, stopped = false, counting = false, timedOut = false, nodeHit = false
     var valueClipped = false
     var omitted = 0
+    var incompleteRows = false
     var unreadRows = false   // a paged collection left children unread: `omitted` is a floor
     var matchRef: String?
     var capHit = false   // a capped collection's share ran out; the collection notes what it left out
@@ -566,7 +595,10 @@ public enum AXTree {
     }
     /// A collection's children as its visible rows, or as a count to read in pages; nil reads them all at once.
     func pagedSource(_ e: S.Element) -> (rows: [S.Element]?, total: Int)? {
-      if let rows = source.visibleRows(e) { return (rows, max(source.childCount(e) ?? rows.count, rows.count)) }
+      if let page = source.visibleRowPage(e) {
+        if page.incomplete { incompleteRows = true; unreadRows = true }
+        return (page.elements, page.total)
+      }
       if let n = source.childCount(e) { return (nil, n) }
       return nil
     }
@@ -616,7 +648,7 @@ public enum AXTree {
       guard unread > 0 else { return }
       omitted += unread; unreadRows = true
       // A failed page leaves the search incomplete, so no match can be called unique.
-      if failed { truncated = true }
+      if failed { incompleteRows = true }
       if !filtering, !counting, !stopped {
         let how = failed ? "could not be read" : "not read"
         let note = String(repeating: "  ", count: min(indent, 16)) + "… \(unread) more rows \(how); scroll"
@@ -644,9 +676,12 @@ public enum AXTree {
     // The root's own line (a ref-scoped read) is not placed in itself; what is under it is.
     walk(root, rootInfo, depth: 0, raw: 0, indent: 0, limit: budget, parentLabel: nil, context: nil)
     // Interrupted counts and unread rows give only a lower bound.
-    let atLeast = (counting && stopped) || unreadRows
+    let atLeast = (counting && stopped) || unreadRows || menuOmitted > 0 || incompleteRows
     let notice: String
-    if counting || (truncated && !timedOut && !nodeHit) {
+    if incompleteRows && !truncated {
+      notice = "… incomplete collection read; row coverage unknown\n"
+      truncated = true
+    } else if counting || (truncated && !timedOut && !nodeHit) {
       notice = "… truncated at \(maxBytes) bytes; use query, role, ref, or raise maxBytes\n"
     } else if nodeHit {
       notice = "… truncated at the \(maxNodes)-element walk limit; use query, role, ref, or skeleton\n"
@@ -681,7 +716,7 @@ public enum AXTree {
     }
     out = head + out + menuText + tail
     truncated = truncated || valueClipped
-    let uniqueRef = refs == 1 && !truncated && !menuTruncated ? matchRef : nil
+    let uniqueRef = refs == 1 && !truncated && !menuTruncated && !atLeast ? matchRef : nil
     return Result(text: out, refs: refs, truncated: truncated || menuTruncated, visited: visited + menuVisited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList)
   }
@@ -705,11 +740,12 @@ public enum AXTree {
       // reading every row's AXInfo up front; unread rows still count toward the container's total.
       let children: [S.Element]
       var unreadRows = 0
-      if collectionRoles.contains(info.role), let count = source.childCount(e), count > pageSize {
-        if let visible = source.visibleRows(e) {
-          children = visible
-          unreadRows = max(0, count - visible.count)
-        } else if let page = source.children(e, from: 0, maxCount: pageSize) {
+      if collectionRoles.contains(info.role), let visible = source.visibleRowPage(e) {
+        children = visible.elements
+        unreadRows = visible.total - children.count
+        if visible.incomplete { flags.incompleteRows = true }
+      } else if collectionRoles.contains(info.role), let count = source.childCount(e), count > pageSize {
+        if let page = source.children(e, from: 0, maxCount: pageSize) {
           children = page
           unreadRows = max(0, count - page.count)
         } else {
@@ -777,6 +813,7 @@ public enum AXTree {
     if left > 0 { out += "… \(left) more container\(left == 1 ? "" : "s"); read one by ref or raise maxBytes\n" }
     if flags.timedOut { out += "… counts are partial: the walk stopped at the time budget\n" }
     else if flags.stopped { out += "… counts are partial: the walk stopped at the \(maxNodes)-element limit\n" }
+    if flags.incompleteRows { truncated = true; out += "… counts are partial: row coverage unknown\n" }
     if options.includeRoot && out.utf8.count > maxBytes { out = body; truncated = true }
     return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut)
   }

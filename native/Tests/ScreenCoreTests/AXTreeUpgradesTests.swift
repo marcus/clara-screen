@@ -486,6 +486,14 @@ private final class PagedAX: AXSource {
   var nodes: [String: (NodeInfo, [String])]
   var paged: Set<String>
   var visible: [String: [String]] = [:]
+  var rowCount: Int?
+  var firstIndex = 0
+  var header: String?
+  var headerKnown = true
+  func visibleRowPage(_ e: String) -> AXRowPage<String>? {
+    guard let rows = visible[e] else { return nil }
+    return AXRowPage(rows: rows, header: header, firstIndex: firstIndex, total: rowCount, headerKnown: headerKnown)
+  }
   var infoReads = 0
   var wholeReads: [String] = []
   var pages: [(node: String, from: Int, count: Int)] = []
@@ -574,9 +582,98 @@ final class PagedCollectionTests: XCTestCase {
     XCTAssertTrue(res.text.contains("Done"), "the cap leaves room for what follows")
   }
 
+  func testTenVisibleRowsAndAColumnHaveNoUnreadRows() {
+    let src = bigTable(rows: 10)
+    src.visible["table"] = src.nodes["table"]!.1
+    src.rowCount = 10
+    src.nodes["column"] = (NodeInfo(role: "AXColumn"), [])
+    src.nodes["table"]!.1.append("column")
+    for budget in [AXTree.defaultMaxBytes, 65536] {
+      let res = render(src, max: budget)
+      for i in 0..<10 { XCTAssertTrue(res.text.contains("file\(i).txt")) }
+      XCTAssertFalse(res.truncated)
+      XCTAssertEqual(res.omitted, 0)
+      XCTAssertFalse(res.omittedAtLeast)
+      XCTAssertFalse(res.text.contains("more rows"))
+    }
+    XCTAssertTrue(src.pages.isEmpty)
+    XCTAssertFalse(src.wholeReads.contains("table"))
+  }
+
+  func testRecordingSourceKeepsTheRowCountForAnnotations() {
+    enum Handle: Hashable, AXRowProvider {
+      case table, row
+      func visibleRowPage() -> AXRowPage<Handle>? {
+        self == .table ? AXRowPage(rows: [.row], header: nil, firstIndex: 0, total: 1) : nil
+      }
+    }
+    struct Source: AXSource {
+      func info(_ e: Handle) -> NodeInfo { NodeInfo(role: e == .table ? "AXTable" : "AXRow", label: "Item") }
+      func children(_ e: Handle) -> [Handle] { [] }
+      func childCount(_ e: Handle) -> Int? { e == .table ? 2 : nil }
+    }
+    let src = RecordingSource(Source())
+    let res = AXTree.render(root: .table, source: src, clip: win, maxBytes: 8192, maxDepth: 40) { _ in "item" }
+    XCTAssertNotNil(src.last(.row))
+    XCTAssertEqual(res.omitted, 0)
+    XCTAssertFalse(res.truncated)
+  }
+
+  func testHeaderDoesNotHideAnOffscreenRowOrCountAsOne() {
+    for role in ["AXTable", "AXOutline"] {
+      let src = bigTable(rows: 11, role: role)
+      src.visible["table"] = Array(src.nodes["table"]!.1.dropLast())
+      src.header = "header"
+      src.nodes["header"] = (NodeInfo(role: "AXButton", label: "Sort"), [])
+      src.rowCount = 11
+      let res = render(src)
+      XCTAssertTrue(res.text.contains("Sort"))
+      XCTAssertEqual(res.omitted, 1)
+      XCTAssertTrue(res.omittedAtLeast)
+      let search = AXTree.Options(exactName: "file0.txt")
+      XCTAssertNil(render(src, search).uniqueRef)
+      src.visible["table"]!.append("row10")
+      XCTAssertEqual(render(src).omitted, 0)
+      XCTAssertEqual(render(src, search).uniqueRef, "row0")
+    }
+  }
+
+  func testFailedHeaderReadAndDuplicateRowsCannotCertifyAUniqueResult() {
+    let src = bigTable(rows: 2)
+    src.visible["table"] = ["row0", "row1"]
+    src.rowCount = 2
+    src.headerKnown = false
+    let search = AXTree.Options(exactName: "file0.txt")
+    XCTAssertNil(render(src, search).uniqueRef)
+    src.headerKnown = true
+    src.visible["table"] = ["row0", "row0"]
+    XCTAssertNil(render(src, search).uniqueRef)
+  }
+
+  func testMissingOrContradictoryRowCountDoesNotCertifyCoverage() {
+    let src = bigTable(rows: 12)
+    src.visible["table"] = Array(src.nodes["table"]!.1.dropFirst(2))
+    src.firstIndex = 2
+    for count in [nil, 10, 11] {
+      src.rowCount = count
+      let res = render(src, AXTree.Options(exactName: "file2.txt"))
+      XCTAssertEqual(res.refs, 1)
+      XCTAssertNil(res.uniqueRef)
+      XCTAssertTrue(res.truncated)
+      XCTAssertTrue(res.omittedAtLeast)
+      XCTAssertEqual(res.omitted, 2)
+      XCTAssertTrue(res.text.contains("row coverage unknown"))
+      XCTAssertTrue(render(src, AXTree.Options(skeleton: true)).truncated)
+    }
+    XCTAssertTrue(src.pages.isEmpty)
+    XCTAssertFalse(src.wholeReads.contains("table"))
+  }
+
   func testVisibleRowsAreReadInsteadOfPagingFromTheTop() {
     // Scrolled to row 3000: the on-screen rows are 3000…3025.
     let src = bigTable(rowFrame: { i in CGRect(x: 0, y: 40 + CGFloat(i - 3000) * 20, width: 800, height: 20) })
+    src.firstIndex = 3000
+    src.rowCount = 5000
     src.visible["table"] = (3000..<3026).map { "row\($0)" }
     let res = render(src)
     XCTAssertTrue(src.pages.isEmpty, "no page is read when visible rows answer")

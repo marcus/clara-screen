@@ -4,7 +4,8 @@ import ApplicationServices
 import ScreenCore
 
 /// An AXUIElement compared by CFEqual, so the same live element gets the same ref across reads.
-struct El: Hashable {
+struct El: Hashable, AXRowProvider {
+  func visibleRowPage() -> AXRowPage<El>? { AX.visibleRows(e) }
   let e: AXUIElement
   static func == (a: El, b: El) -> Bool { CFEqual(a.e, b.e) }
   func hash(into h: inout Hasher) { h.combine(CFHash(e)) }
@@ -75,15 +76,22 @@ enum AX {
   /// A table's or outline's on-screen rows, with its header first, when their AXIndex values run contiguously;
   /// nil otherwise, so the caller pages through AXChildren instead. Follows vercel-labs/agent-desktop (Apache-2.0),
   /// tree/query/visible_rows.rs.
-  static func visibleRows(_ e: AXUIElement) -> [AXUIElement]? {
+  static func visibleRows(_ e: AXUIElement) -> AXRowPage<El>? {
     let role = attr(e, kAXRoleAttribute) as? String
     guard role == kAXTableRole || role == kAXOutlineRole,
           let rows = attr(e, kAXVisibleRowsAttribute) as? [AXUIElement], let first = rows.first, let last = rows.last,
           let i0 = (attr(first, kAXIndexAttribute) as? NSNumber)?.intValue,
           let i1 = (attr(last, kAXIndexAttribute) as? NSNumber)?.intValue,
-          i1 - i0 + 1 == rows.count else { return nil }
-    if let h = attr(e, kAXHeaderAttribute), CFGetTypeID(h) == AXUIElementGetTypeID() { return [h as! AXUIElement] + rows }
-    return rows
+          i0 >= 0, i1 >= i0, i1 - i0 == rows.count - 1 else { return nil }
+    // AXChildren can include columns even on a headerless table. Count AXRows without fetching them.
+    var count: CFIndex = 0
+    let result = AXUIElementGetAttributeValueCount(e, kAXRowsAttribute as CFString, &count)
+    var headerValue: AnyObject?
+    let status = AXUIElementCopyAttributeValue(e, kAXHeaderAttribute as CFString, &headerValue)
+    let header = element(headerValue).map(El.init)
+    let headerKnown = header != nil || status == .noValue || status == .attributeUnsupported
+    return AXRowPage(rows: rows.map(El.init), header: header, firstIndex: i0,
+                     total: result == .success ? count : nil, headerKnown: headerKnown)
   }
   static func actions(_ e: AXUIElement) -> [String] {
     var a: CFArray?
@@ -759,7 +767,6 @@ struct LiveAX: AXSource {
     guard let src = AX.childSource(e.e) else { return nil }
     return AX.values(e.e, src.attribute, from: index, maxCount: maxCount)?.map(El.init)
   }
-  func visibleRows(_ e: El) -> [El]? { AX.visibleRows(e.e)?.map(El.init) }
 }
 
 /// A light view of menus for the shortcut search: role, title, enabled and key equivalent in one round trip per item.
