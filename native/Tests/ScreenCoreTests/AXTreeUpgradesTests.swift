@@ -11,6 +11,16 @@ private final class StepClock {
 }
 
 final class AXTreeUpgradesTests: XCTestCase {
+  func testLineSeparatorsStayInsideOneOutlineLine() {
+    let value = "one\ntwo\rthree\r\nfour\u{2028}five\u{2029}six"
+    let flat = "one two three four five six"
+    XCTAssertEqual(AXTree.clean(value, 60), flat)
+    var src = app()
+    src.nodes["find"]!.0.value = value
+    let result = render(src, root: "find", AXTree.Options(includeRoot: true))
+    XCTAssertEqual(result.text, "find AXTextField \"Find\" value=\"\(flat)\"\n")
+  }
+
   func testRefShowsFullValueOnlyOnRequestedElement() {
     var src = app()
     let path = String(repeating: "folder/", count: 20) + "report.txt"

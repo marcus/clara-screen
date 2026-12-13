@@ -765,7 +765,8 @@ public enum AXTree {
   }
 
   static func flattened(_ s: String) -> String {
-    s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'")
+    s.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).joined(separator: " ")
+      .replacingOccurrences(of: "\"", with: "'")
   }
 
   public static func clean(_ s: String, _ n: Int) -> String {

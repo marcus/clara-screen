@@ -1863,6 +1863,24 @@ test('postconditions can inspect the original ref, use full values and reject a 
   await session.close()
 })
 
+test('ref postconditions compare the original multiline value, not its single-line outline', async () => {
+  const { session, desktop } = sessionFor()
+  const request = desktop.request.bind(desktop)
+  const value = 'paragraph '.repeat(8) + 'one\ntwo\rthree\u2028four\u2029five'
+  const flat = value.replace(/[\n\r\u2028\u2029]/g, ' ')
+  desktop.request = async (op, fields) => {
+    if (op !== 'ax_tree') return request(op, fields)
+    assert.equal(fields?.ref, 'e5')
+    return { text: `e5 AXTextArea "Notes" value="${flat}"`, refs: 1, generation: 1,
+      element: { ref: 'e5', value, valueTruncated: false } }
+  }
+  const check = (expected: string) => session.act(alice, { window: MAIL, act: 'type', text: value, target: { ref: 'e5' },
+    expect: { ax: { value: expected }, waitMs: 0 } })
+  assert.equal((await check(value)).verification?.outcome, 'verified')
+  assert.equal((await check(flat)).verification?.outcome, 'failed')
+  await session.close()
+})
+
 test('an AX value cut at the byte budget cannot prove an exact match', async () => {
   const { session, desktop } = sessionFor()
   const request = desktop.request.bind(desktop)

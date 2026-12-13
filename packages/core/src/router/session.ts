@@ -996,9 +996,11 @@ export class DesktopSession {
     let value = node.value
     let focused = flags.includes('focused') || flags.includes('focused=true')
     let selected = flags.includes('selected') || flags.includes('selected=true') ? true : flags.includes('selected=false') ? false : undefined
-    // The outline omits empty values and shortens long ones. Use the live ref when the text is lossy.
+    // Even a complete ref line flattens line breaks. Prefer the original value from the same read.
+    const hasRefValue = ref && isObject(tree.raw.element) && 'value' in tree.raw.element
     const needsValue = query.value !== undefined || query.valueChanged !== undefined
-    if ((needsValue && (value === undefined || /[…']/.test(value))) || (query.selected !== undefined && selected === undefined && value === undefined)) {
+    if ((needsValue && (hasRefValue || value === undefined || /[…']/.test(value))) ||
+        (query.selected !== undefined && selected === undefined && value === undefined)) {
       const full = ref ? tree : await ax.tree({ window: info.window, ref: node.ref, fresh: true, maxDepth: 1, maxBytes: 65536 })
       const element = full.raw.element
       if (full.raw.cached || full.raw.timed_out || full.generation !== tree.generation || full.window !== info.window) return undefined
