@@ -1863,6 +1863,20 @@ test('postconditions can inspect the original ref, use full values and reject a 
   await session.close()
 })
 
+test('an AX value cut at the byte budget cannot prove an exact match', async () => {
+  const { session, desktop } = sessionFor()
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    if (op !== 'ax_tree') return request(op, fields)
+    return { text: 'e5 AXTextField "Subject" value="prefix…"', refs: 1, generation: 1,
+      element: { ref: 'e5', value: 'prefix', valueTruncated: true } }
+  }
+  const result = await session.act(alice, { window: MAIL, act: 'type', text: 'prefix', target: { ref: 'e5' },
+    expect: { ax: { value: 'prefix' }, waitMs: 0 } })
+  assert.equal(result.verification?.outcome, 'inconclusive')
+  await session.close()
+})
+
 test('owner-linked panels require a fresh generation and cannot change identity after the first read', async () => {
   const { session, desktop } = sessionFor()
   const resolve = await session.watchOpened(alice, MAIL)

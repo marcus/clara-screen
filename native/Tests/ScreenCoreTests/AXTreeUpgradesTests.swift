@@ -11,6 +11,36 @@ private final class StepClock {
 }
 
 final class AXTreeUpgradesTests: XCTestCase {
+  func testRefShowsFullValueOnlyOnRequestedElement() {
+    var src = app()
+    let path = String(repeating: "folder/", count: 20) + "report.txt"
+    src.nodes["find"]!.0.value = path
+    let preview = "value=\"" + String(path.prefix(60)) + "…\""
+    XCTAssertTrue(render(src).text.contains(preview))
+    XCTAssertTrue(render(src, root: "tb", AXTree.Options(includeRoot: true)).text.contains(preview))
+    let result = render(src, root: "find", AXTree.Options(includeRoot: true))
+    XCTAssertTrue(result.text.contains("value=\"\(path)\""))
+    XCTAssertFalse(result.truncated)
+    XCTAssertEqual(result.refs, 1)
+  }
+
+  func testRefLimitsValueInUTF8BytesAndKeepsBounds() {
+    var src = app()
+    let value = String(repeating: "🍊", count: 300)
+    src.nodes["find"]!.0.value = value
+    let opts = AXTree.Options(includeRoot: true, windowFrame: win)
+    let full = render(src, root: "find", opts)
+    XCTAssertEqual(render(src, root: "find", max: full.text.utf8.count, opts).text, full.text)
+    for limit in 512...515 {
+      let result = render(src, root: "find", max: limit, opts)
+      XCTAssertTrue(result.truncated)
+      XCTAssertEqual(result.refs, 1)
+      XCTAssertLessThanOrEqual(result.text.utf8.count, limit)
+      XCTAssertTrue(result.text.contains("🍊…\" @60,10 120×20"))
+      XCTAssertFalse(result.text.contains("�"))
+    }
+  }
+
   func testTransientReadsAreNeverCacheHits() {
     XCTAssertTrue(render(app()).cacheable)
     XCTAssertFalse(render(app(), AXTree.Options(query: "missing item")).cacheable)

@@ -539,7 +539,7 @@ enum AX {
   }
 
   /// One element in full for a ref-scoped read: untruncated value (capped), selected text and both frames.
-  static func elementJSON(_ e: AXUIElement, ref: String, window: CGRect, focused: AXUIElement?) -> JSON? {
+  static func elementJSON(_ e: AXUIElement, ref: String, window: CGRect, focused: AXUIElement?, maxBytes: Int) -> JSON? {
     guard var i = info(e) else { return nil }
     if let focused { i.focused = CFEqual(e, focused) }
     var j: JSON = ["ref": ref, "role": i.role, "subrole": i.subrole, "label": AXTree.displayLabel(i),
@@ -550,8 +550,11 @@ enum AX {
       j["secure"] = true
     } else {
       let full = string(attr(e, kAXValueAttribute)) ?? ""
-      j["value"] = full.count > 32768 ? String(full.prefix(32768)) : full
-      if let sel = attr(e, kAXSelectedTextAttribute) as? String, !sel.isEmpty { j["selectedText"] = sel.count > 32768 ? String(sel.prefix(32768)) : sel }
+      j["value"] = AXTree.bounded(full, bytes: maxBytes)
+      j["valueTruncated"] = full.utf8.count > maxBytes
+      if let sel = attr(e, kAXSelectedTextAttribute) as? String, !sel.isEmpty {
+        j["selectedText"] = AXTree.bounded(sel, bytes: maxBytes)
+      }
     }
     if let f = i.frame {
       j["frame"] = rectJSON(f)

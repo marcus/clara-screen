@@ -369,7 +369,7 @@ final class Helper {
       }
       return j
     }
-    let element = ref.flatMap { r in root.flatMap { AX.elementJSON($0, ref: r, window: w.frame, focused: focused) } }
+    let element = ref.flatMap { r in root.flatMap { AX.elementJSON($0, ref: r, window: w.frame, focused: focused, maxBytes: maxBytes) } }
     let checkParent = res.refs == 0 && ref == nil && !menubar && role == nil && query == nil && exactName == nil && !skeleton
     let parent = checkParent && !res.timedOut ? AX.sheetParent(of: w) : nil
     // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own.

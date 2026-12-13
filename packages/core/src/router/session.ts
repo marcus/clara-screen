@@ -999,12 +999,13 @@ export class DesktopSession {
     // The outline omits empty values and shortens long ones. Use the live ref when the text is lossy.
     const needsValue = query.value !== undefined || query.valueChanged !== undefined
     if ((needsValue && (value === undefined || /[…']/.test(value))) || (query.selected !== undefined && selected === undefined && value === undefined)) {
-      const full = ref ? tree : await ax.tree({ window: info.window, ref: node.ref, fresh: true, maxDepth: 1 })
+      const full = ref ? tree : await ax.tree({ window: info.window, ref: node.ref, fresh: true, maxDepth: 1, maxBytes: 65536 })
       const element = full.raw.element
       if (full.raw.cached || full.raw.timed_out || full.generation !== tree.generation || full.window !== info.window) return undefined
       if (isObject(element) && element.ref === node.ref && !element.secure) {
         value = typeof element.value === 'boolean' ? String(element.value)
-          : typeof element.value === 'string' && element.value.length < 32768 ? element.value : undefined
+          : typeof element.value === 'string' && (element.valueTruncated === false ||
+            (element.valueTruncated === undefined && element.value.length < 32768)) ? element.value : undefined
         if (typeof element.selected === 'boolean') selected = element.selected
         if (typeof element.focused === 'boolean') focused = element.focused
       } else if (needsValue) value = undefined

@@ -1698,6 +1698,20 @@ test('compact is only JSON formatting and compact-steps independently drops succ
   await rt.session.close()
 })
 
+test('ax --ref forwards the byte budget and keeps a long value intact', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const value = 'folder/'.repeat(20) + 'report.txt'
+  const text = `e3 AXTextField "Path" value="${value}"`
+  helper.tree = () => ({ text, refs: 1, truncated: false })
+  const call = toolCall(['ax'], { window: '11', ref: 'e3', fresh: true, 'max-bytes': '1024' })
+  const reply = await callTool(rt, call.name, call.args) as { text: string }
+  const request = helper.of('ax_tree')[0]!
+  assert.deepEqual([request.ref, request.fresh, request.max_bytes], ['e3', true, 1024])
+  assert.equal(reply.text, text)
+  await rt.session.close()
+})
+
 test('desktop_ax surfaces a sheet parent without reusing its refs or claiming absence', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

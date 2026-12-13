@@ -300,18 +300,33 @@ public enum AXTree {
 
   /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused`.
   static func line(_ r: String, _ info: NodeInfo, indent: Int, window: CGRect? = nil, counts: (total: Int, actionable: Int)? = nil,
-                   context: String? = nil) -> String {
+                   context: String? = nil, refBytes: Int? = nil) -> (text: String, clipped: Bool) {
     let acts = info.actions.filter { !ignoredActions.contains($0) }
-    var line = String(repeating: "  ", count: min(indent, 16)) + r + " " + info.role + " \"" + clean(displayLabel(info), 80) + "\""
-    if let v = info.value, !v.isEmpty, v != info.label { line += " value=\"" + clean(v, 60) + "\"" }
-    if let s = info.shortcut, info.role == "AXMenuItem" { line += " [" + s.display + "]" }
-    if !acts.isEmpty { line += " " + acts.map(shortAction).joined(separator: ",") }
-    if !info.enabled { line += " disabled" }
-    if info.focused { line += " focused" }
-    if let window, let f = info.frame, !f.isEmpty, hasBounds(info) { line += " " + localBounds(f, in: window) }
-    if let counts { line += " (\(counts.total) elements, \(counts.actionable) actionable)" }
-    if let context { line += " in " + context }
-    return line + "\n"
+    var head = String(repeating: "  ", count: min(indent, 16)) + r + " " + info.role + " \"" + clean(displayLabel(info), 80) + "\""
+    var tail = ""
+    if let s = info.shortcut, info.role == "AXMenuItem" { tail += " [" + s.display + "]" }
+    if !acts.isEmpty { tail += " " + acts.map(shortAction).joined(separator: ",") }
+    if !info.enabled { tail += " disabled" }
+    if info.focused { tail += " focused" }
+    if let window, let f = info.frame, !f.isEmpty, hasBounds(info) { tail += " " + localBounds(f, in: window) }
+    if let counts { tail += " (\(counts.total) elements, \(counts.actionable) actionable)" }
+    if let context { tail += " in " + context }
+    tail += "\n"
+    var clipped = false
+    if let v = info.value, !v.isEmpty, v != info.label || refBytes != nil {
+      head += " value=\""
+      if let refBytes {
+        // Reserve the closing quote and all actions, state and bounds before spending bytes on the value.
+        let room = refBytes - head.utf8.count - tail.utf8.count - 1
+        clipped = v.utf8.count > room
+        let prefix = bounded(v, bytes: clipped ? room - "…".utf8.count : room)
+        head += flattened(prefix) + (clipped && room >= "…".utf8.count ? "…" : "")
+      } else {
+        head += clean(v, 60)
+      }
+      head += "\""
+    }
+    return (head + tail, clipped)
   }
 
   /// Window-local bounds in whole points: `@x,y w×h`.
@@ -423,7 +438,7 @@ public enum AXTree {
         let i = source.info(s)
         let r = ref(s, i)
         surfaceList.append((r, i))
-        let l = line(r, i, indent: 0, window: options.windowFrame)
+        let l = line(r, i, indent: 0, window: options.windowFrame).text
         if 16 + lines.utf8.count + l.utf8.count <= maxBytes / 4 { lines += l }
       }
       if !lines.isEmpty { head = "open surfaces:\n" + lines }
@@ -439,6 +454,7 @@ public enum AXTree {
     // `stopped` ends the walk (node limit, deadline, an incomplete exact-name search); `counting` follows the byte
     // limit: nothing more is listed, but showable elements are still counted so the footer says how many were left.
     var truncated = false, stopped = false, counting = false, timedOut = false, nodeHit = false
+    var valueClipped = false
     var omitted = 0
     var unreadRows = false   // a paged collection left children unread: `omitted` is a floor
     var matchRef: String?
@@ -469,8 +485,9 @@ public enum AXTree {
         omitted += 1
       } else if show {
         let r = ref(e, info)
-        let l = line(r, info, indent: filtering ? 0 : indent, window: options.windowFrame,
-                     context: options.showsContext ? context : nil)
+        let (l, clipped) = line(r, info, indent: filtering ? 0 : indent, window: options.windowFrame,
+                                context: options.showsContext ? context : nil, refBytes: raw == 0 && options.includeRoot ? limit : nil)
+        if clipped { valueClipped = true }
         if out.utf8.count + l.utf8.count > limit {
           if limit < budget { capHit = true; return }
           // The byte limit: list nothing more, but keep walking to count what is left.
@@ -614,6 +631,7 @@ public enum AXTree {
     // The root's own line (a ref-scoped read) is not placed in itself; what is under it is.
     walk(root, rootInfo, depth: 0, raw: 0, indent: 0, limit: budget, parentLabel: nil, context: nil)
     out = head + out + menuText
+    let body = out
     // Counting ran into the node limit or deadline: the count is a floor.
     // So does a paged collection's unread rows: each may hold more than one element.
     let atLeast = (counting && stopped) || unreadRows
@@ -627,6 +645,9 @@ public enum AXTree {
     if counting { out += "… truncated at \(maxBytes) bytes; use query, role, ref, or raise maxBytes\n" }
     else if nodeHit { out += "… truncated at the \(maxNodes)-element walk limit; use query, role, ref, or skeleton\n" }
     else if truncated && !timedOut { out += "… truncated at \(maxBytes) bytes; use query, role, ref, or raise maxBytes\n" }
+    // Scoped reads may use the last byte for the requested value. Never displace it with a footer.
+    if options.includeRoot && out.utf8.count > maxBytes { out = body }
+    truncated = truncated || valueClipped
     let uniqueRef = refs == 1 && !truncated && !menuTruncated ? matchRef : nil
     return Result(text: out, refs: refs, truncated: truncated || menuTruncated, visited: visited + menuVisited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList)
@@ -711,19 +732,37 @@ public enum AXTree {
     for en in listedEntries {
       if left > 0 { left += 1; continue }
       let r = ref(en.element, en.info)
-      let l = line(r, en.info, indent: en.level, window: options.windowFrame, counts: (en.total, en.actionable))
+      let (l, clipped) = line(r, en.info, indent: en.level, window: options.windowFrame, counts: (en.total, en.actionable),
+                              refBytes: options.includeRoot && en.level == 0 ? maxBytes : nil)
+      if clipped { truncated = true }
       if out.utf8.count + l.utf8.count + 80 > maxBytes, out.utf8.count > 0 { left = 1; truncated = true; continue }
       out += l; refs += 1
       if let f = en.info.frame { marks.append((r, f)) }
     }
+    let body = out
     if left > 0 { out += "… \(left) more container\(left == 1 ? "" : "s"); read one by ref or raise maxBytes\n" }
     if flags.timedOut { out += "… counts are partial: the walk stopped at the time budget\n" }
     else if flags.stopped { out += "… counts are partial: the walk stopped at the \(maxNodes)-element limit\n" }
+    if options.includeRoot && out.utf8.count > maxBytes { out = bounded(body, bytes: maxBytes); truncated = true }
     return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut)
   }
 
+  /// Keep whole characters, even when a ref's byte limit falls inside a multi-byte value.
+  public static func bounded(_ s: String, bytes: Int) -> String {
+    if s.utf8.count <= bytes { return s }
+    var remaining = bytes
+    return String(s.prefix { ch in
+      remaining -= ch.utf8.count
+      return remaining >= 0
+    })
+  }
+
+  static func flattened(_ s: String) -> String {
+    s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'")
+  }
+
   public static func clean(_ s: String, _ n: Int) -> String {
-    let flat = s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'")
+    let flat = flattened(s)
     return flat.count > n ? String(flat.prefix(n)) + "…" : flat
   }
 
