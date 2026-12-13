@@ -1,5 +1,9 @@
 # Reading later pages of a PDF
 
+Start with the [forward navigation workflow](NAVIGATION.md) and its
+[successful three-page run](NAVIGATION-RESULT.md). The older experiment below
+required the scrollbar to start at exactly zero.
+
 **Strict qualification withheld.** A separate run verified all three printed lines and cleanup. The operator accepted a nonzero starting position outside the written plan. Keep this workload out of scoring. The original diagnostic remains invalid.
 
 ## Reproduce the file check

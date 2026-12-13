@@ -2,6 +2,13 @@
 
 These opt-in checks drive real windows. For the ordinary test suite, use `make check` from the repository root.
 
+## Workflow lab
+
+The [workflow lab](lab/README.md) has a fresh-agent timing check, a disposable
+Finder and TextEdit editing benchmark, and a separate signed-helper Preview
+navigation check. Run `make lab-test` for their offline controls. The lab does
+not use the legacy VM grant scripts.
+
 ## Disposable macOS guest
 
 Use an isolated Tart guest with no personal accounts. The harness expects a local image named `golden` in `TART_HOME` (default `~/.tart`), a logged-in `admin` GUI session, SSH and passwordless sudo in the guest. Set `CLARA_SCREEN_VM_GOLDEN` for another image name. The image is not distributed here.

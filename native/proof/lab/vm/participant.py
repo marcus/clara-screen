@@ -6,6 +6,7 @@ from pathlib import Path
 import secrets
 import signal
 import sys
+import warnings
 
 import run as vm
 
@@ -68,6 +69,12 @@ def main():
     parser.add_argument("--run", action="store_true", required=True)
     parser.add_argument("journal", type=Path)
     args = parser.parse_args()
+    # A PTY merges stderr and stdout. Keep library warnings off the JSON stream.
+    with warnings.catch_warnings(record=True) as notices:
+        play(args, notices)
+
+
+def play(args, notices):
     from vncdotool import api
     signal.signal(signal.SIGTERM, vm.interrupt)
     signal.signal(signal.SIGHUP, vm.interrupt)
@@ -75,6 +82,7 @@ def main():
     try:
         terminal(args.journal, adapter, adapter.verify,
                  Limits(actor=75, operation=270, cleanup=120, total=900))
+        adapter.report["warningCount"] = len(notices)
         with (args.journal / "guest.json").open("x") as stream:
             json.dump(adapter.report, stream)
     finally:
