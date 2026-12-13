@@ -27,7 +27,47 @@ test lost observations and a wrong submitted ID. This qualifies the fixture
 only. These public cases share one implementation and are unsuitable as a
 held-out measure of transfer.
 
-## Next signed Mac proof
+## Signed Mac control
+
+From this directory, Python 3.10+ and Node 26 run the deterministic checks
+without opening any apps. The second command repeats them first and opts in
+to one serial run on an authorized, isolated, unused Mac laptop.
+
+```sh
+python3 -I -B mac/run.py
+python3 -I -B mac/run.py --authorized-isolated-mac
+```
+
+Use a trusted checkout, installed Swift tools and the already running signed
+Clara Screen 0.1.4 build 145 with existing AX and screen grants. Keep the
+console unlocked on AC with the lid open, load below five and no activity
+for over a minute. No other clients, leases, prompts, accounts or personal
+windows. Leave the machine alone during the run. Do not grant permissions
+or dismiss prompts to get a score.
+
+Each card launches a temporary foreground typing witness and a separate
+background 1060 × 760 nonpersistent WKWebView. The witness sends local
+keys only to its own field and checks exact input across every measured
+call. The host loads the pinned local site only. No network, capture,
+clipboard, global input or foreground lease. This uses the document lab's
+monitor and guards with an adapted Swift witness for the owned WebKit child.
+
+The fixed AX actor gets up to three fresh reads for a cold web area.
+Each action requires a fresh unique scoped binding. One write of Wisp
+requires the same focused, empty field. The exact pressable Wisp Quay WQ
+text and distinct Wisp North WN must agree in the full tree and Ports list.
+The passive observer can stop a plan and never selects the next action.
+Unknown effects require independent evidence. No action is replayed.
+
+Stdout is JSON lines. Each `result` includes the synthetic evidence pair,
+stable sampling intervals, actor outcome and verifier verdict. Check the
+final `complete` record for the whole run including cleanup. Exit 0 means
+the requested checks passed, 1 means an incomplete or failed card and 2
+means invalid evidence or a guard stop. Keep partial results separate.
+Use only for development of these controls. Safari and other sites remain
+untested by this command.
+
+## Independent participant protocol
 
 1. Pin the fixture commit, signed helper build, OS, browser, default driver,
    deadline and viewport (try 1060 × 760). Use an isolated test environment
