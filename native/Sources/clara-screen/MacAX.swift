@@ -100,7 +100,7 @@ enum AX {
   }
 
   /// Roles and subroles of what opens over a window and belongs to it.
-  private static let ownedOverlays: Set<String> = [kAXSheetRole, "AXPopover", "AXDialog", "AXSystemDialog", "AXAlert"]
+  private static let ownedOverlays = AXTree.dialogRoles.union(["AXPopover"])
 
   /// The window number of `e`, walking out through any attached sheet, popover, dialog or alert to the top-level
   /// window that owns it: first through its AXWindow attribute, then up its parents to a window or sheet. A focused
@@ -310,7 +310,7 @@ enum AX {
   /// keyboard-focus ancestors, and the target window's own AX tree (AppKit attaches context menus to views like
   /// AXTextArea with a 0×0 AXMenu frame while its AXMenuItem children carry on-screen frames). Scoped to the leased
   /// window so an agent leasing one window never sees or cancels a menu open in another.
-  static func openMenu(window: WindowInfo) -> AXUIElement? {
+  static func openMenu(window: WindowInfo, root: AXUIElement? = nil) -> AXUIElement? {
     let a = app(window.pid)
     let windowFocused = isFocusedWindow(window, app: a)
     func shown(_ m: AXUIElement, checkWindow: Bool) -> Bool { menuShown(m, window: window, windowFocused: windowFocused, checkWindow: checkWindow) }
@@ -325,7 +325,7 @@ enum AX {
       el = (p as! AXUIElement)
     }
     // AppKit context menu inside the window's own AX tree (e.g. under AXTextArea).
-    if let win = AX.window(window) {
+    if let win = root ?? AX.window(window) {
       var queue: [(AXUIElement, Int)] = [(win, 0)]
       var visited = 0
       while !queue.isEmpty, visited < 120 {
@@ -370,8 +370,8 @@ enum AX {
   /// in its tree, and its open menu. An app window counts only when its own id or the id of the window its sheet
   /// chain hangs from is `window.id`; a popover or sheet counts when it is found inside this window's own tree, or
   /// that same id check passes. Another window's sheet, or a free-standing alert of the same app, is never listed.
-  static func openSurfaces(window: WindowInfo, sheetDeadline: DispatchTime? = nil) -> [AXUIElement] {
-    guard let root = AX.window(window) else { return sheetDeadline == nil ? openMenu(window: window).map { [$0] } ?? [] : [] }
+  static func openSurfaces(window: WindowInfo, root knownRoot: AXUIElement? = nil, sheetDeadline: DispatchTime? = nil) -> [AXUIElement] {
+    guard let root = knownRoot ?? AX.window(window) else { return sheetDeadline == nil ? openMenu(window: window).map { [$0] } ?? [] : [] }
     if let sheetDeadline, DispatchTime.now() >= sheetDeadline { return [] }
     var out: [AXUIElement] = []
     var seen: Set<El> = [El(e: root)]
@@ -381,7 +381,7 @@ enum AX {
     }
     func isOverlay(_ e: AXUIElement) -> Bool {
       let (r, s) = surfaceInfo(e)
-      return r == kAXSheetRole || r == "AXDialog" || r == "AXPopover" || s == "AXDialog" || s == "AXSystemDialog" || s == "AXSheet"
+      return ownedOverlays.contains(r) || ownedOverlays.contains(s)
     }
     func owned(_ e: AXUIElement) -> Bool {
       if CFEqual(e, root) { return false }
@@ -407,7 +407,7 @@ enum AX {
       for c in children(e) { queue.append((c, d + 1)) }
     }
     if sheetDeadline != nil { return out }
-    if let m = openMenu(window: window) { add(m) }
+    if let m = openMenu(window: window, root: root) { add(m) }
     // Menus the app lists in AXMenus, and a menu-bar menu: the AXMenu under a selected AXMenuBarItem, counted only
     // for the app's focused window. Follows vercel-labs/agent-desktop (Apache-2.0), tree/app_menu.rs.
     let a = app(window.pid)
@@ -570,62 +570,65 @@ enum AX {
     return a
   }
 
-  /// The AX window (or attached sheet) element for a window number.
+  /// Liveness checks require an exact window number. Reads may also accept a unique frame or title.
   static func window(pid: pid_t, id: UInt32) -> AXUIElement? {
-    let wins = attr(app(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []
-    if let direct = wins.first(where: { windowID($0) == id }) { return direct }
-    // A window on another Space or in full screen can be missing from AXWindows but still be main or focused.
-    // Follows vercel-labs/agent-desktop (Apache-2.0), tree/application_windows.rs.
-    for a in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
-      if let w = element(attr(app(pid), a)), windowID(w) == id { return w }
-    }
-    var visited = Set(wins.map(El.init))
-    var queue: [(AXUIElement, Int)] = wins.map { ($0, 0) }
-    while !queue.isEmpty {
-      let (el, depth) = queue.removeFirst()
-      guard depth < 6 else { continue }
-      var next = attr(el, "AXSheets") as? [AXUIElement] ?? []
-      if (attr(el, kAXRoleAttribute) as? String) == kAXSheetRole {
-        for c in children(el).prefix(32) where (attr(c, kAXRoleAttribute) as? String) == kAXSheetRole {
-          next.append(c)
-        }
-      }
-      for s in next {
-        if windowID(s) == id { return s }
-        if visited.insert(El(e: s)).inserted { queue.append((s, depth + 1)) }
-      }
-    }
-    return nil
+    findWindow(pid: pid, id: id, matching: nil)
   }
 
-  /// The AX window for `w`: by its window number, else the app's one window, sheet or dialog that is certainly it by
-  /// frame or title (WindowMatch). wxWidgets dialogs (Audacity's discard prompt) are listed by the window server
-  /// while _AXUIElementGetWindow fails for their accessibility element. Never used for liveness checks: those ask
-  /// for the exact number.
   static func window(_ w: WindowInfo) -> AXUIElement? {
-    if let direct = window(pid: w.pid, id: w.id) { return direct }
-    if w.systemChrome { return nil }
-    return matchedWindow(w)
+    findWindow(pid: w.pid, id: w.id, matching: w.systemChrome ? nil : w)
   }
 
-  private static func matchedWindow(_ w: WindowInfo) -> AXUIElement? {
-    let a = app(w.pid)
-    var seen = Set<El>(), found: [AXUIElement] = []
-    func add(_ e: AXUIElement?) { if let e, found.count < 48, seen.insert(El(e: e)).inserted { found.append(e) } }
-    let wins = attr(a, kAXWindowsAttribute) as? [AXUIElement] ?? []
-    for e in wins.prefix(32) { add(e) }
-    add(element(attr(a, kAXFocusedWindowAttribute)))
-    add(element(attr(a, kAXMainWindowAttribute)))
-    // A dialog the app hangs off its application element without listing it as a window.
-    let windowish: Set<String> = [kAXWindowRole, kAXSheetRole, "AXDialog", "AXSystemDialog"]
-    for c in children(a).prefix(48) {
-      let role = attr(c, kAXRoleAttribute) as? String ?? ""
-      if windowish.contains(role) || windowish.contains(attr(c, kAXSubroleAttribute) as? String ?? "") { add(c) }
+  private static let roleAttrs = [kAXRoleAttribute, kAXSubroleAttribute]
+  private static let roleNames = roleAttrs as CFArray
+  private static func isWindow(_ e: El) -> Bool {
+    guard let values = copyAttributes(e.e, roleAttrs, roleNames) else { return false }
+    return WindowMatch.isWindow(role: values[0] as? String ?? "", subrole: values[1] as? String ?? "")
+  }
+
+  /// Resolve the visible host again before using a ref. A previous observation cannot establish
+  /// that the same alert is still attached or that its host window is still on screen.
+  static func sheetHost(_ e: AXUIElement, windows: [Windows.Raw]? = nil) -> UInt32? {
+    guard attr(e, kAXRoleAttribute) as? String == kAXSheetRole,
+          let backing = windowID(e), let parent = element(attr(e, kAXParentAttribute)).flatMap(windowID),
+          let frame = frame(e) else { return nil }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(e, &pid) == .success else { return nil }
+    let all = windows ?? Windows.raw([.optionAll, .excludeDesktopElements])
+    let siblings = all.compactMap { w -> WindowInfo? in
+      guard w.pid == pid, w.layer == 0, w.alpha > 0 else { return nil }
+      return WindowInfo(id: w.id, pid: pid, bundle: "", app: w.app, frame: w.frame, onscreen: w.onscreen)
     }
-    for e in found { for sheet in (attr(e, "AXSheets") as? [AXUIElement] ?? []).prefix(8) { add(sheet) } }
-    guard !found.isEmpty else { return nil }
+    return WindowMatch.sheetHost(backing: backing, parent: parent, frame: frame, windows: siblings)
+  }
+
+  private static func findWindow(pid: pid_t, id: UInt32, matching w: WindowInfo?) -> AXUIElement? {
+    let a = app(pid)
+    let wins = attr(a, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    if let direct = wins.first(where: { windowID($0) == id }) { return direct }
+    // Main and focused windows can be absent from AXWindows on another Space or in full screen.
+    // Follows vercel-labs/agent-desktop (Apache-2.0), tree/application_windows.rs.
+    let extra = [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { element(attr(a, $0)) }
+    if let direct = extra.first(where: { windowID($0) == id }) { return direct }
+    var roots = (extra + wins.prefix(32)).map(El.init)
+    // Some dialogs hang directly off the application without appearing in AXWindows.
+    if w != nil { roots += children(a).prefix(48).map(El.init).filter(isWindow) }
+    let search = WindowMatch.hierarchy(roots: roots, target: id, number: { windowID($0.e) },
+      sheets: { (attr($0.e, "AXSheets") as? [AXUIElement] ?? []).map(El.init) },
+      children: { children($0.e).map(El.init) }, isWindow: isWindow)
+    if let direct = search.exact { return direct.e }
+    guard let w, !search.candidates.isEmpty else { return nil }
+    let found = search.candidates.map(\.e)
     // The app's other windows the window server knows: an element that says it is one of those is not this one.
-    let others = Set(Windows.raw([.optionAll, .excludeDesktopElements]).filter { $0.pid == w.pid && $0.id != w.id }.map(\.id))
+    let siblings = Windows.raw([.optionAll, .excludeDesktopElements]).filter { $0.pid == w.pid }
+    let offscreen = Set(siblings.filter { !$0.onscreen }.map(\.id))
+    if w.onscreen, !offscreen.isEmpty {
+      let sheets = found.filter { e in
+        windowID(e).map(offscreen.contains) == true && sheetHost(e, windows: siblings) == id
+      }
+      if !sheets.isEmpty { return sheets.count == 1 ? sheets[0] : nil }
+    }
+    let others = Set(siblings.filter { $0.id != w.id }.map(\.id))
     let candidates = found.map { e -> WindowMatch.Candidate in
       let id = windowID(e)
       return WindowMatch.Candidate(frame: frame(e), title: attr(e, kAXTitleAttribute) as? String ?? "", windowID: id,

@@ -74,6 +74,71 @@ final class WindowMatchTests: XCTestCase {
   let dialog = CGRect(x: 800, y: 400, width: 420, height: 160)
   typealias C = WindowMatch.Candidate
 
+  func testNestedAlertIsTheRootForReadsAndExactButtonLookup() throws {
+    // Neither sheet appears in AXWindows or AXSheets. Both occur in AXChildren.
+    let frame = CGRect(x: 200, y: 200, width: 280, height: 180)
+    let numbers: [String: UInt32] = ["main": 1, "sheet": 2, "alert": 3]
+    for (role, subrole) in [("AXSheet", ""), ("AXAlert", ""), ("AXWindow", "AXSystemDialog"), ("AXGroup", "AXAlert")] {
+      let src = FakeAX(nodes: [
+        "main": (NodeInfo(role: "AXWindow"), ["web", "sheet"]),
+        "web": (NodeInfo(role: "AXWebArea"), ["unrelated"]),
+        "sheet": (NodeInfo(role: "AXSheet"), ["alert", "other"]),
+        "alert": (NodeInfo(role: role, subrole: subrole, frame: frame), ["cancel", "ok"]),
+        "other": (NodeInfo(role: "AXButton", label: "Allow", actions: ["AXPress"]), []),
+        "cancel": (NodeInfo(role: "AXButton", label: "Cancel", actions: ["AXPress"]), []),
+        "ok": (NodeInfo(role: "AXButton", label: "Allow", actions: ["AXPress"]), [])
+      ])
+      let result = WindowMatch.hierarchy(roots: ["main"], target: 3, number: { numbers[$0] },
+        sheets: { _ in [] }, children: src.children, isWindow: { e in
+          let i = src.info(e)
+          return WindowMatch.isWindow(role: i.role, subrole: i.subrole)
+        })
+      let root = try XCTUnwrap(result.exact)
+      XCTAssertEqual(root, "alert")
+      let read = AXTree.render(root: root, source: src, clip: frame, maxBytes: 12000, maxDepth: 40) { $0 }
+      XCTAssertFalse(read.truncated)
+      XCTAssertEqual(read.refs, 2)
+      XCTAssertTrue(read.text.contains("Cancel"))
+      let hit = AXTree.render(root: root, source: src, clip: frame, maxBytes: 12000, maxDepth: 40,
+                              options: AXTree.Options(role: "button", exactName: "Allow")) { $0 }
+      XCTAssertEqual(hit.uniqueRef, "ok")
+    }
+  }
+
+  func testAlertDrawnWithAPaddedHostOverASheet() {
+    let backing = WindowInfo(id: 3, pid: 7, bundle: "", app: "Test", frame: dialog, onscreen: false)
+    let parent = WindowInfo(id: 2, pid: 7, bundle: "", app: "Test", frame: dialog.insetBy(dx: -150, dy: -160))
+    let host = WindowInfo(id: 4, pid: 7, bundle: "", app: "Test", frame: dialog.insetBy(dx: -75, dy: -75))
+    func match(_ windows: [WindowInfo]) -> UInt32? {
+      WindowMatch.sheetHost(backing: 3, parent: 2, frame: dialog, windows: windows)
+    }
+    XCTAssertEqual(match([parent, backing, host]), 4)
+    var sibling = host
+    sibling.id = 5
+    XCTAssertNil(match([parent, backing, host, sibling]), "ambiguous")
+    sibling.pid = 8
+    XCTAssertNil(match([parent, backing, sibling]), "other process")
+    XCTAssertNil(match([backing, host]), "no visible parent")
+    var unrelated = host
+    unrelated.frame.origin.x += 3
+    XCTAssertNil(match([parent, backing, unrelated]), "an off-center window is not the host")
+    var live = backing
+    live.onscreen = true
+    XCTAssertNil(match([parent, live, host]), "a real visible sheet keeps its own number")
+  }
+
+  func testNestedFrameFallbackFollowsBothEdgesOnceAndRejectsOtherWindows() {
+    let tree = WindowMatch.hierarchy(roots: ["main", "main"], target: 3, number: { _ in nil },
+      sheets: { $0 == "main" ? ["sheet"] : [] },
+      children: { $0 == "sheet" ? ["alert"] : ["main"] }, isWindow: { _ in true })
+    XCTAssertNil(tree.exact)
+    XCTAssertEqual(tree.candidates, ["main", "sheet", "alert"])
+    var candidates = tree.candidates.map { C(frame: $0 == "alert" ? dialog : nil) }
+    XCTAssertEqual(WindowMatch.pick(frame: dialog, title: "", candidates: candidates), 2)
+    candidates[2].claimedElsewhere = true
+    XCTAssertNil(WindowMatch.pick(frame: dialog, title: "", candidates: candidates))
+  }
+
   func testADialogThatCannotSayItsNumberIsMatchedByItsFrame() {
     let main = C(frame: CGRect(x: 100, y: 80, width: 1400, height: 900), title: "Audacity", windowID: 61021, claimedElsewhere: true)
     let alert = C(frame: dialog.insetBy(dx: 1, dy: 1), title: "", windowID: nil)

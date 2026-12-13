@@ -340,9 +340,10 @@ final class Helper {
                                  collapseAppleMenu: menubar, deadline: Date().addingTimeInterval(6))
     // What is open over a whole window (sheets, dialogs, popovers, a menu) leads the text. A context or pop-up menu is
     // not in the window's tree, so it is also read in full after the window.
-    let open = ref == nil && !menubar && exactName == nil && status == nil ? AX.openSurfaces(window: w) : []
+    let windowRoot = w.systemChrome ? nil : root
+    let open = ref == nil && !menubar && exactName == nil && status == nil ? AX.openSurfaces(window: w, root: windowRoot) : []
     let menu = open.first { (AX.attr($0, kAXRoleAttribute) as? String) == kAXMenuRole }
-    let surface = ref == nil && !menubar && status == nil ? (exactName == nil ? menu : AX.openMenu(window: w)).map(El.init) : nil
+    let surface = ref == nil && !menubar && status == nil ? (exactName == nil ? menu : AX.openMenu(window: w, root: windowRoot)).map(El.init) : nil
     // An auto-hidden Dock's AXList sits just beyond the display edge, so skip frame clipping for off-screen chrome.
     // A status item's open menu extends below the strip. Its ref already scopes this read.
     let clip: CGRect? = (menubar || (statusBar && ref != nil) || (w.systemChrome && !w.onscreen)) ? nil : w.frame

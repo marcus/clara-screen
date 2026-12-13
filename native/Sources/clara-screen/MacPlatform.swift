@@ -115,7 +115,7 @@ final class MacPlatform: Platform {
       let role = AX.attr(el, kAXRoleAttribute) as? String ?? ""
       let subrole = AX.attr(el, kAXSubroleAttribute) as? String ?? ""
       if role == kAXMenuRole || role == kAXMenuItemRole || role == kAXMenuBarRole || role == "AXPopover" { return .floating }
-      if role == kAXSheetRole || subrole == "AXSheet" || subrole == "AXDialog" || role == kAXWindowRole { return .element(el) }
+      if role == kAXWindowRole || AXTree.dialogRoles.contains(role) || AXTree.dialogRoles.contains(subrole) { return .element(el) }
       if role == kAXApplicationRole { break }
       guard let p = AX.attr(el, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
       cur = (p as! AXUIElement)
@@ -140,7 +140,7 @@ final class MacPlatform: Platform {
     let found: [UInt32?]
     switch surface(of: e) {
     case .floating: found = []
-    case .element(let s): found = [AX.windowID(s), AX.owningWindowID(s)]
+    case .element(let s): found = [AX.windowID(s), AX.owningWindowID(s), AX.sheetHost(s)]
     case .unknown:
       let win = AX.element(AX.attr(e.e, kAXWindowAttribute))
       found = [win.flatMap(AX.windowID), win.flatMap(AX.owningWindowID), AX.windowID(e.e), win == nil ? AX.owningWindowID(e.e) : nil]

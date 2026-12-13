@@ -342,30 +342,30 @@ public enum AXTree {
   /// Elements whose line carries bounds: what can be acted on, open surfaces and skeleton containers.
   static func hasBounds(_ i: NodeInfo) -> Bool { isActionable(i) || isSurface(i) || isSkeletonContainer(i) }
 
-  static let dialogSubroles: Set<String> = ["AXDialog", "AXSystemDialog"]
+  public static let dialogRoles: Set<String> = ["AXSheet", "AXDialog", "AXSystemDialog", "AXAlert"]
   /// What can open over a window: a sheet, dialog, popover or menu.
-  public static let surfaceRoles: Set<String> = ["AXSheet", "AXDialog", "AXPopover", "AXMenu"]
-  public static func isSurface(_ i: NodeInfo) -> Bool { surfaceRoles.contains(i.role) || dialogSubroles.contains(i.subrole) }
+  public static let surfaceRoles: Set<String> = dialogRoles.union(["AXPopover", "AXMenu"])
+  public static func isSurface(_ i: NodeInfo) -> Bool { surfaceRoles.contains(i.role) || dialogRoles.contains(i.subrole) }
 
   /// The most elements a window with no containers may hold for its skeleton to be listed as an ordinary read.
   public static let compactSkeleton = 80
   /// The containers a skeleton lists.
   public static let skeletonRoles: Set<String> = [
-    "AXWindow", "AXSheet", "AXDialog", "AXPopover", "AXToolbar", "AXSplitGroup", "AXScrollArea", "AXTable", "AXOutline",
+    "AXWindow", "AXSheet", "AXDialog", "AXSystemDialog", "AXAlert", "AXPopover", "AXToolbar", "AXSplitGroup", "AXScrollArea", "AXTable", "AXOutline",
     "AXList", "AXTabGroup", "AXWebArea",
   ]
   public static func isSkeletonContainer(_ i: NodeInfo) -> Bool {
-    skeletonRoles.contains(i.role) || dialogSubroles.contains(i.subrole) || (i.role == "AXGroup" && !displayLabel(i).isEmpty)
+    skeletonRoles.contains(i.role) || dialogRoles.contains(i.subrole) || (i.role == "AXGroup" && !displayLabel(i).isEmpty)
   }
 
-  static let contextRoles: Set<String> = ["AXToolbar", "AXSheet", "AXDialog", "AXPopover", "AXTabGroup", "AXOutline", "AXTable",
+  static let contextRoles: Set<String> = ["AXToolbar", "AXSheet", "AXDialog", "AXSystemDialog", "AXAlert", "AXPopover", "AXTabGroup", "AXOutline", "AXTable",
                                           "AXList", "AXWebArea", "AXMenu"]
   /// How a search result names the container it is in: `Toolbar`, `Dialog "Save"`, `Sidebar`. Nil for anything that
   /// does not place an element: plain windows, anonymous groups and scroll areas.
   public static func contextName(_ i: NodeInfo) -> String? {
     let kind: String
     let label = displayLabel(i)
-    if dialogSubroles.contains(i.subrole) { kind = "Dialog" }
+    if dialogRoles.contains(i.subrole) { kind = "Dialog" }
     else if i.subrole == "AXSourceList" { kind = "Sidebar" }
     else if contextRoles.contains(i.role) { kind = String(i.role.dropFirst(2)) }
     else if (i.role == "AXGroup" || i.role == "AXScrollArea"), !label.isEmpty { kind = String(i.role.dropFirst(2)) }

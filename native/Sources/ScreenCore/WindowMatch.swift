@@ -5,6 +5,52 @@ import CoreGraphics
 import Foundation
 
 public enum WindowMatch {
+  public static func isWindow(role: String, subrole: String) -> Bool {
+    role == "AXWindow" || AXTree.dialogRoles.contains(role) || AXTree.dialogRoles.contains(subrole)
+  }
+
+  /// AppKit can expose a sheet only in AXChildren, including the first sheet below a window.
+  /// Follow both edges at every level, without descending into document or web content.
+  public static func hierarchy<E: Hashable>(roots: [E], target: UInt32, number: (E) -> UInt32?,
+                                             sheets: (E) -> [E], children: (E) -> [E],
+                                             isWindow: (E) -> Bool) -> (exact: E?, candidates: [E]) {
+    var seen = Set<E>()
+    var queue = roots.filter { seen.insert($0).inserted }
+    var start = 0
+    for depth in 0...6 {
+      let end = queue.count
+      if start == end { break }
+      for e in queue[start..<end] {
+        if number(e) == target { return (e, queue) }
+      }
+      guard depth < 6, queue.count < 96 else { break }
+      for e in queue[start..<end] {
+        for sheet in sheets(e).prefix(8) where seen.insert(sheet).inserted { queue.append(sheet) }
+        for c in children(e).prefix(48) where !seen.contains(c) && isWindow(c) { seen.insert(c); queue.append(c) }
+        if queue.count >= 96 { break }
+      }
+      start = end
+    }
+    return (nil, queue)
+  }
+
+  /// AppKit can keep the AXSheet's backing window offscreen and draw it in a separate window
+  /// with a uniform transparent border. Only a unique host of the same app can stand in for it.
+  public static func sheetHost(backing: UInt32, parent: UInt32, frame: CGRect, windows: [WindowInfo]) -> UInt32? {
+    guard !frame.isEmpty, let sheet = windows.first(where: { $0.id == backing }), !sheet.onscreen,
+          abs(sheet.frame.minX - frame.minX) <= 1, abs(sheet.frame.minY - frame.minY) <= 1,
+          abs(sheet.frame.maxX - frame.maxX) <= 1, abs(sheet.frame.maxY - frame.maxY) <= 1,
+          windows.contains(where: { $0.id == parent && $0.pid == sheet.pid && $0.onscreen && $0.frame.intersects(frame) })
+    else { return nil }
+    let hosts = windows.filter { w in
+      guard w.pid == sheet.pid, w.onscreen, w.id != parent, w.frame.contains(frame) else { return false }
+      let pad = frame.minX - w.frame.minX
+      return pad > tolerance && pad <= 100 && abs(frame.minY - w.frame.minY - pad) <= 1
+        && abs(w.frame.maxX - frame.maxX - pad) <= 1 && abs(w.frame.maxY - frame.maxY - pad) <= 1
+    }
+    return hosts.count == 1 ? hosts.first?.id : nil
+  }
+
   /// Some visible dialog numbers have no AX root. Only suggest a visible sibling with a sheet,
   /// never borrow its refs. If several have sheets, only a matching sheet frame can disambiguate.
   public static func sheetParent(of target: WindowInfo, among windows: [WindowInfo],
