@@ -30,34 +30,46 @@ def check_read(reply, window, generation):
     )
 
 
-def check_page(page, window, generation, outline, scoped, previous=None, *, previous_generation=None):
+def check_page(page, window, generation, outline, scoped, previous=None, *, previous_generation=None,
+               lines=LINES, trim=False):
     """Bind a new exact marker to a unique static text ref and a fresh scoped read."""
-    if type(page) is not int or not 1 <= page <= len(LINES):
+    if type(page) is not int or not 1 <= page <= len(lines):
         return False
     if not all(check_read(r, window, generation) for r in (outline, scoped)):
         return False
-    line = LINES[page - 1]
+    line = lines[page - 1]
     if page == 1:
-        if any(other.split()[-1] in outline["text"] for other in LINES[1:]):
+        if any(other.split()[-1] in outline["text"] for other in lines[1:]):
             return False
     else:
         prior = generation if previous_generation is None else previous_generation
         if (type(prior) is not int or prior > generation or not previous
                 or not check_read(previous, window, prior) or line.split()[-1] in previous["text"]):
             return False
-    pattern = rf'^ *(e[0-9]+) AXStaticText (?:"{re.escape(line)}"|"[^"]*" value="{re.escape(line)}")(?= |$)'
+    token = rf" *{re.escape(line)} *" if trim else re.escape(line)
+    pattern = rf'^ *(e[0-9]+) AXStaticText (?:"{token}"|"[^"]*" value="{token}")(?= |$)'
     refs = re.findall(pattern, outline["text"], re.MULTILINE)
     e = scoped.get("element")
     return (
         len(refs) == 1 and isinstance(e, dict) and e.get("ref") == refs[0]
         and e.get("role") == "AXStaticText" and not e.get("secure")
         and e.get("valueTruncated") is False
-        and line in (e.get("label"), e.get("value"))
+        and any(isinstance(v, str) and (v.strip() if trim else v) == line
+                for v in (e.get("label"), e.get("value")))
     )
 
 
 def check_scrollbar(window, generation, page, printed, query, scoped):
     """Strict pre-write check for this fixture. Caller must first verify the page."""
+    return _scrollbar(window, generation, page, printed, query, scoped, forward=False)
+
+
+def forward_scrollbar(window, generation, page, printed, query, scoped):
+    """Navigation only. The first verified page may begin below the very top."""
+    return _scrollbar(window, generation, page, printed, query, scoped, forward=True)
+
+
+def _scrollbar(window, generation, page, printed, query, scoped, *, forward):
     if type(page) is not int or page not in (1, 2):
         return False
     if not all(check_read(r, window, generation) for r in (printed, query, scoped)):
@@ -75,6 +87,8 @@ def check_scrollbar(window, generation, page, printed, query, scoped):
         return False
     # Compare the decimal string exactly. Preview may begin slightly below the top.
     expected = r"0(?:\.0+)?" if page == 1 else r"0\.50*"
+    if forward and page == 1:
+        expected = r"0(?:\.[0-4][0-9]*)?"
     if not isinstance(bar.get("value"), str) or not re.fullmatch(expected, bar["value"]):
         return False
     frame, line = bar.get("localFrame"), text.get("localFrame")
