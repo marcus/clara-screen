@@ -94,6 +94,8 @@ public struct ColumnHeaderState<Element: Hashable>: Equatable {
     if direction != after.direction { return .changed }
     // Equal unknown indicators can still hide a row reorder.
     if let direction, direction != "AXUnknownSortDirection" { return .noEffect }
+    // A header with no observable sort state gives no reason to repeat the press.
+    if rows.isEmpty && (rowText?.isEmpty ?? true) { return .unknown }
     if rows.isEmpty != after.rows.isEmpty { return .unknown }
     if rows != after.rows { return .changed }
     guard let rowText, let other = after.rowText else { return rowText == after.rowText ? .noEffect : .unknown }

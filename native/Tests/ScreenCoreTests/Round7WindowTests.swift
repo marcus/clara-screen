@@ -162,9 +162,12 @@ extension Round7WindowTests {
   func testUnknownHeaderDirectionPreservesSortAndRowEvidence() {
     let unknown = "AXUnknownSortDirection"
     let header = ColumnHeaderState<String>(direction: unknown)
-    XCTAssertEqual(header.effect(after: header), .noEffect)
+    XCTAssertEqual(header.effect(after: header), .unknown)
+    let empty = ColumnHeaderState<String>(direction: unknown, rowText: [])
+    XCTAssertEqual(empty.effect(after: empty), .unknown)
     XCTAssertEqual(header.effect(after: .init(direction: "AXAscendingSortDirection")), .changed)
     let sampled = ColumnHeaderState(direction: unknown, rows: ["a", "b"])
+    XCTAssertEqual(sampled.effect(after: sampled), .noEffect)
     XCTAssertEqual(sampled.effect(after: header), .unknown)
     XCTAssertEqual(sampled.effect(after: .init(direction: unknown, rows: ["b", "a"])), .changed)
   }
@@ -177,6 +180,10 @@ extension Round7WindowTests {
     var a = ActRequest(op: .press, window: 7)
     a.lease = "L"; a.target = .ref(ref); a.method = .ax
     XCTAssertEqual(try runner.act(a)["effect"] as? String, "unknown", "ordinary button")
+    mac.headers["header"] = ColumnHeaderState(direction: "AXUnknownSortDirection")
+    let unobservable = try runner.act(a)
+    XCTAssertEqual(unobservable["column_header"] as? Bool, true)
+    XCTAssertEqual(unobservable["effect"] as? String, "unknown")
     mac.headers["header"] = ColumnHeaderState(direction: "AXAscendingSortDirection")
     XCTAssertEqual(try runner.act(a)["effect"] as? String, "no_effect")
     mac.onPress = { [unowned self] e in self.mac.headers[e] = ColumnHeaderState(direction: "AXDescendingSortDirection") }
