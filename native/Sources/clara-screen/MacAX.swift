@@ -291,18 +291,19 @@ enum AX {
     NodeInfo.isSecure(role: attr(e, kAXRoleAttribute) as? String ?? "", subrole: attr(e, kAXSubroleAttribute) as? String ?? "")
   }
 
-  private static let stateAttrList = [kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedAttribute, "AXDisclosing", kAXExpandedAttribute, kAXFocusedAttribute]
+  private static let stateAttrList = [kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedAttribute, "AXDisclosing", kAXExpandedAttribute,
+                                      kAXFocusedAttribute, kAXEnabledAttribute]
   private static let stateAttrs = stateAttrList as CFArray
 
   /// The light state an action is checked against. A secure field's value is never read.
   static func state(_ e: AXUIElement) -> AXState? {
-    guard let v = copyAttributes(e, stateAttrList, stateAttrs), v.count == 6 else { return nil }
+    guard let v = copyAttributes(e, stateAttrList, stateAttrs), v.count == stateAttrList.count else { return nil }
     let role = v[0] as? String ?? "", subrole = v[1] as? String ?? ""
     let secure = NodeInfo.isSecure(role: role, subrole: subrole)
     let value = value(e, role: role, secure: secure)
     var expanded = (v[3] as? Bool) ?? (v[4] as? Bool)
     if expanded == nil, role == "AXDisclosureTriangle", let value { expanded = value != "0" }
-    return AXState(value: value, selected: v[2] as? Bool, expanded: expanded, focused: v[5] as? Bool, secure: secure)
+    return AXState(value: value, selected: v[2] as? Bool, expanded: expanded, focused: v[5] as? Bool, enabled: v[6] as? Bool, secure: secure)
   }
 
   /// The menu the app has open for `window` (a context menu or pop-up button's menu). Checks app-level menus,

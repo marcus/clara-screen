@@ -172,6 +172,17 @@ final class AXBorrowTreeTests: XCTestCase {
     XCTAssertEqual(ValueCoercion.coerce("42", role: "AXTextField", current: .number), .string("42"), "a text field keeps text")
   }
 
+  func testToggleDisabledPendingPermission() {
+    let off = AXState(value: "0", enabled: true)
+    let pending = AXState(value: "0", enabled: false)
+    XCTAssertEqual(Effect.ax(before: off, after: pending, targeted: true), .changed)
+    XCTAssertEqual(Effect.ax(before: off, after: off, targeted: true), .noEffect)
+    XCTAssertEqual(Effect.ax(before: off, after: AXState(value: "0"), targeted: true), .noEffect)
+    let button = AXState(enabled: true)
+    XCTAssertEqual(Effect.ax(before: button, after: button, targeted: false), .unknown)
+    XCTAssertEqual(Effect.ax(before: button, after: AXState(enabled: false), targeted: false), .changed)
+  }
+
   func testEffectFromState() {
     let off = AXState(value: "0"), on = AXState(value: "1")
     XCTAssertEqual(Effect.ax(before: off, after: on, targeted: true), .changed)

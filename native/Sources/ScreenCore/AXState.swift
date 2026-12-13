@@ -77,9 +77,12 @@ public struct AXState: Equatable {
   public var selected: Bool?
   public var expanded: Bool?
   public var focused: Bool?
+  public var enabled: Bool?
   public var secure = false
-  public init(value: String? = nil, selected: Bool? = nil, expanded: Bool? = nil, focused: Bool? = nil, secure: Bool = false) {
-    self.value = secure ? nil : value; self.selected = selected; self.expanded = expanded; self.focused = focused; self.secure = secure
+  public init(value: String? = nil, selected: Bool? = nil, expanded: Bool? = nil, focused: Bool? = nil,
+              enabled: Bool? = nil, secure: Bool = false) {
+    self.value = secure ? nil : value; self.selected = selected; self.expanded = expanded; self.focused = focused
+    self.enabled = enabled; self.secure = secure
   }
   /// Checked: a checkbox, radio button or switch's value is 1 (2 is mixed).
   public var checked: Bool? { value.flatMap { ValueCoercion.flag($0) } }
@@ -92,6 +95,8 @@ extension Effect {
   /// nothing to compare, or one gone after the action is unknown.
   public static func ax(before: AXState?, after: AXState?, targeted: Bool, focus: Bool = false) -> Effect {
     guard let b = before, let a = after, !b.secure, !a.secure else { return .unknown }
+    // A toggle may disable itself while waiting for permission, before its value changes.
+    if let before = b.enabled, let after = a.enabled, before != after { return .changed }
     let fb = focus ? b.focused : nil, fa = focus ? a.focused : nil
     let measured = b.value != nil || b.selected != nil || b.expanded != nil || fb != nil
     guard measured || a.value != nil || a.selected != nil || a.expanded != nil || fa != nil else { return .unknown }
