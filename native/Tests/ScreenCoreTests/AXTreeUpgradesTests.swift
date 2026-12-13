@@ -352,6 +352,28 @@ final class AXTreeUpgradesTests: XCTestCase {
     return FakeAX(nodes: n)
   }
 
+  func testRefContainerKeepsItsTruncationFooterInsideTheBudget() {
+    var src = bigList(300)
+    src.nodes["list"]!.0.role = "AXGroup"
+    let opts = AXTree.Options(includeRoot: true)
+    for limit in [600, 1000, 2000] {
+      let result = render(src, root: "list", max: limit, opts)
+      XCTAssertTrue(result.truncated)
+      XCTAssertLessThanOrEqual(result.text.utf8.count, limit)
+      let listed = lines(result).filter { $0.contains("AXButton") }.count
+      XCTAssertGreaterThan(listed, 0)
+      XCTAssertEqual(result.refs, listed + 1)
+      XCTAssertEqual(result.marks.count, result.refs)
+      XCTAssertEqual(result.omitted, 300 - listed)
+      XCTAssertTrue(result.text.hasSuffix("… \(result.omitted) more elements not listed; try skeleton\n"
+                                        + "… truncated at \(limit) bytes; use query, role, ref, or raise maxBytes\n"))
+    }
+    let full = render(src, root: "list", max: 16000, opts)
+    let exact = render(src, root: "list", max: full.text.utf8.count, opts)
+    XCTAssertFalse(exact.truncated)
+    XCTAssertEqual(exact.text, full.text)
+  }
+
   func testTruncationCountsWhatIsLeft() {
     var o = AXTree.Options(); o.capCollections = false
     let res = render(bigList(300), max: 2000, o)

@@ -470,6 +470,13 @@ public enum AXTree {
     var clip = clip
     var budget = max(0, maxBytes - head.utf8.count)   // the whole walk's byte limit: a cap below it is a collection's
     let filtering = options.filtering
+    // Reserve whole-line boundaries for a scoped footer. Spend those bytes on descendants if
+    // the complete read fits. Never remove the requested root to make room for a notice.
+    var removable: [(start: String.Index, refs: Int, marks: Int)] = []
+    func appendLine(_ line: String, root: Bool = false) {
+      if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count)) }
+      out += line
+    }
     func walk(_ e: S.Element, _ info: NodeInfo, depth: Int, raw: Int, indent: Int, limit: Int, parentLabel: String?, context: String?) {
       if stopped || capHit { return }
       visited += 1
@@ -498,7 +505,7 @@ public enum AXTree {
           // The byte limit: list nothing more, but keep walking to count what is left.
           truncated = true; counting = true; omitted += 1
         } else {
-          out += l; refs += 1; nextIndent += filtering ? 0 : 1; listed = r
+          appendLine(l, root: raw == 0); refs += 1; nextIndent += filtering ? 0 : 1; listed = r
           if options.exactName != nil { matchRef = r }
           if let f = info.frame { marks.append((r, f)) }
         }
@@ -508,7 +515,7 @@ public enum AXTree {
       if options.collapseAppleMenu, !filtering, raw > 0, isAppleMenu(info) {
         if let listed, !counting {
           let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… Apple menu not expanded; read it with ref \(listed) or a query\n"
-          if out.utf8.count + note.utf8.count <= limit { out += note }
+          if out.utf8.count + note.utf8.count <= limit { appendLine(note) }
         }
         return
       }
@@ -519,7 +526,7 @@ public enum AXTree {
         if n > 0, options.exactName != nil { truncated = true; stopped = true; return }
         if n > 0, let listed, !filtering, !counting {
           let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… \(n) children at depth limit; read with ref \(listed)\n"
-          if out.utf8.count + note.utf8.count <= limit { out += note }
+          if out.utf8.count + note.utf8.count <= limit { appendLine(note) }
         }
         return
       }
@@ -552,7 +559,7 @@ public enum AXTree {
             truncated = true; counting = true
             return
           }
-          out += note
+          appendLine(note)
           return
         }
       }
@@ -601,7 +608,7 @@ public enum AXTree {
             truncated = true; counting = true
             return
           }
-          out += note
+          appendLine(note)
           return
         }
       }
@@ -614,7 +621,7 @@ public enum AXTree {
         let how = failed ? "could not be read" : "not read"
         let note = String(repeating: "  ", count: min(indent, 16)) + "… \(unread) more rows \(how); scroll"
           + (listed.map { " or read with ref " + $0 } ?? "") + "\n"
-        if out.utf8.count + note.utf8.count <= limit { out += note }
+        if out.utf8.count + note.utf8.count <= limit { appendLine(note) }
       }
     }
     seen.insert(root)
@@ -629,29 +636,50 @@ public enum AXTree {
         menuText = "open menu:\n" + out + (menuTruncated ? "… menu truncated; raise maxBytes\n" : "")
       }
       out = ""; truncated = false; stopped = false; counting = false; capHit = false; visited = 0; omitted = 0; unreadRows = false
+      removable.removeAll()
       nodeLimit = maxNodes; clip = windowClip
       budget = max(0, maxBytes - head.utf8.count - menuText.utf8.count)
     }
     let rootInfo = source.info(root)
     // The root's own line (a ref-scoped read) is not placed in itself; what is under it is.
     walk(root, rootInfo, depth: 0, raw: 0, indent: 0, limit: budget, parentLabel: nil, context: nil)
-    out = head + out + menuText
-    let body = out
-    // Counting ran into the node limit or deadline: the count is a floor.
-    // So does a paged collection's unread rows: each may hold more than one element.
+    // Interrupted counts and unread rows give only a lower bound.
     let atLeast = (counting && stopped) || unreadRows
-    if omitted > 0 {
-      out += "… \(atLeast ? "at least " : "")\(omitted) more element\(omitted == 1 ? "" : "s") not listed; \(counting ? "try skeleton" : "scroll, or use query or ref")\n"
+    let notice: String
+    if counting || (truncated && !timedOut && !nodeHit) {
+      notice = "… truncated at \(maxBytes) bytes; use query, role, ref, or raise maxBytes\n"
+    } else if nodeHit {
+      notice = "… truncated at the \(maxNodes)-element walk limit; use query, role, ref, or skeleton\n"
+    } else if timedOut {
+      notice = "… walk stopped at the time budget; use query, role, ref, or skeleton\n"
+    } else {
+      notice = ""
     }
-    if timedOut {
-      out += counting ? "… the count stopped at the time budget\n"
-                      : "… walk stopped at the time budget; use query, role, ref, or skeleton\n"
+    func footer() -> String {
+      var text = ""
+      if omitted > 0 {
+        text += "… \(atLeast ? "at least " : "")\(omitted) more element\(omitted == 1 ? "" : "s") not listed; \(counting ? "try skeleton" : "scroll, or use query or ref")\n"
+      }
+      if timedOut && counting { text += "… the count stopped at the time budget\n" }
+      return text + notice
     }
-    if counting { out += "… truncated at \(maxBytes) bytes; use query, role, ref, or raise maxBytes\n" }
-    else if nodeHit { out += "… truncated at the \(maxNodes)-element walk limit; use query, role, ref, or skeleton\n" }
-    else if truncated && !timedOut { out += "… truncated at \(maxBytes) bytes; use query, role, ref, or raise maxBytes\n" }
-    // Scoped reads may use the last byte for the requested value. Never displace it with a footer.
-    if options.includeRoot && out.utf8.count > maxBytes { out = body }
+    var tail = footer()
+    if options.includeRoot {
+      while truncated, out.utf8.count + tail.utf8.count > budget, let last = removable.popLast() {
+        out.removeSubrange(last.start...)
+        omitted += refs - last.refs
+        refs = last.refs
+        marks.removeLast(marks.count - last.marks)
+        tail = footer()
+      }
+      // Only the root remains. Keep the reason when the detailed count will not fit.
+      let room = budget - out.utf8.count
+      if tail.utf8.count > room {
+        tail = truncated && !out.isEmpty && !valueClipped
+          ? [notice, "… truncated\n", "…\n"].first { $0.utf8.count <= room } ?? "" : ""
+      }
+    }
+    out = head + out + menuText + tail
     truncated = truncated || valueClipped
     let uniqueRef = refs == 1 && !truncated && !menuTruncated ? matchRef : nil
     return Result(text: out, refs: refs, truncated: truncated || menuTruncated, visited: visited + menuVisited, uniqueRef: uniqueRef,
