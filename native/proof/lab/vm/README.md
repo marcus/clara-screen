@@ -61,3 +61,16 @@ the saved word, and the answer must match the requested edit. Only the
 operator reads receipt.json and guest.json. Check both journals, including
 both guest cleanup receipts for a completed trial. The same foreground-only
 scope applies as for the scripted calibration.
+
+## Safari timetable
+
+With the same prerequisites and exclusive lab access, run
+`python -B safari.py --run` for one disposable foreground VNC trial.
+The guest must open local HTML files in Safari by default. The trial opens
+the offline timetable through Finder, selects Saffron Reach and June 17,
+and checks the results for the destination, date and two sailing times.
+A single service detail page cannot pass. Exit 0 requires the results,
+clone deletion and a stopped base. On failure, inspect the JSON
+`stage`, `checks`, `markers`, `deleted` and `baseStopped` fields.
+An OCR timeout leaves that step unverified. This trial does not exercise
+Clara Screen or measure background input.
