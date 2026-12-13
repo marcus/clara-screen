@@ -25,7 +25,7 @@ import { clamp, fitVlaDisplay, roiDisplay, RoiPressGuard } from './types.ts'
 import type { ActEffect, ActResult, BackendHealth, CapabilityBackend, MouseButton, SurfaceTarget, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const VLA_PROTOCOL_VERSION = 106
-export const VLA_PACKAGE_VERSION = '0.1.3'
+export const VLA_PACKAGE_VERSION = '0.1.4'
 const ROW_WIDTH = 5
 const SESSION_ID = /^[A-Za-z0-9_-]{1,64}$/
 /** dexter-server closes with this when it already has a client. */
