@@ -24,13 +24,35 @@ enum Capture {
     catch { throw ScreenError(.noGrant, "Screen Recording is not usable (\(error.localizedDescription)); run clara-screen doctor") }
   }
 
-  static func image(_ filter: SCContentFilter, width: Int, height: Int, source: CGRect? = nil) throws -> CGImage {
+  /// A desktop-independent filter can report exactly the sheet frame but still composite the
+  /// entire parent into it. Keep child windows in ordinary parent shots, including menus.
+  private static func isSheet(_ w: WindowInfo, content: SCShareableContent) -> Bool {
+    guard !w.systemChrome, content.windows.contains(where: {
+      $0.windowID != w.id && $0.owningApplication?.processID == w.pid && $0.frame.intersects(w.frame)
+    }) else { return false }
+    let behind = Windows.raw([.optionOnScreenBelowWindow, .excludeDesktopElements], w.id).compactMap { r in
+      r.pid == w.pid && r.layer == 0 && r.alpha > 0 && r.frame.intersects(w.frame) ? r.frame : nil
+    }
+    return ScreenCore.Shot.isolateSheet(window: w, behind: behind) {
+      guard AXIsProcessTrusted() else { return nil }
+      // The short listing timeout keeps an unresponsive app from holding up screenshots.
+      return Windows.AXWindows(pid: w.pid).isSheet(w.id)
+    }
+  }
+
+  static func configuration(width: Int, height: Int, source: CGRect?, isolate: Bool) -> SCStreamConfiguration {
     let c = SCStreamConfiguration()
     c.width = width; c.height = height
     c.showsCursor = false
     c.ignoreShadowsSingleWindow = true
     c.captureResolution = .best
     if let source { c.sourceRect = source }
+    if isolate, #available(macOS 14.2, *) { c.includeChildWindows = false }
+    return c
+  }
+
+  static func image(_ filter: SCContentFilter, width: Int, height: Int, source: CGRect? = nil, isolate: Bool = false) throws -> CGImage {
+    let c = configuration(width: width, height: height, source: source, isolate: isolate)
     do { return try blocking { try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: c) } }
     catch {
       let ns = error as NSError
@@ -107,7 +129,8 @@ enum Capture {
       // own shape so nothing is squeezed, then the window is cropped out of it, or, when the content's place is
       // unknown, the window's screen region is captured instead, so pixels always map through info.frame.
       let filter = SCContentFilter(desktopIndependentWindow: w)
-      let cr = filter.contentRect
+      let sheet = isSheet(info, content: content)
+      let cr = sheet ? info.frame : filter.contentRect
       let contentSize = cr.isEmpty ? w.frame.size : cr.size
       // The edge is settled from the window's own size, so a popup widening the content does not change the answer.
       resolve(info.frame.size, scale)
@@ -115,8 +138,18 @@ enum Capture {
       let s = CGFloat(out.width) / max(1, contentSize.width)
       switch ScreenCore.Shot.windowFit(content: cr, window: info.frame, scale: s) {
       case .exact:
-        let out = ScreenCore.Shot.outputSize(points: w.frame.size, scale: scale, edge: edge)
-        let img = try image(filter, width: out.width, height: out.height)
+        let out = ScreenCore.Shot.outputSize(points: info.frame.size, scale: scale, edge: edge)
+        let img: CGImage
+        if #unavailable(macOS 14.2), sheet {
+          // Before includeChildWindows, restrict the display filter to the sheet alone.
+          guard let d, d.frame.contains(info.frame), let display = content.displays.first(where: { $0.displayID == d.id }) else {
+            throw ScreenError(.failed, "the sheet is not on a single display")
+          }
+          img = try image(SCContentFilter(display: display, including: [w]), width: out.width, height: out.height,
+                          source: info.frame.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY))
+        } else {
+          img = try image(filter, width: out.width, height: out.height, isolate: sheet)
+        }
         return Shot(image: img, frame: info.frame, scale: ScreenCore.Shot.scale(points: info.frame.size, output: out), display: d?.id, window: wid)
       case .crop(let r):
         let img = try image(filter, width: out.width, height: out.height)
@@ -235,7 +268,8 @@ enum Capture {
   static func probe(window w: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? {
     guard let content = try? content(), let scw = content.windows.first(where: { $0.windowID == w.id }) else { return nil }
     let out = ScreenCore.Shot.outputSize(points: w.frame.size, scale: 1, edge: probeEdge)
-    guard let img = try? image(SCContentFilter(desktopIndependentWindow: scw), width: out.width, height: out.height) else { return nil }
+    guard let img = try? image(SCContentFilter(desktopIndependentWindow: scw), width: out.width, height: out.height,
+                               isolate: isSheet(w, content: content)) else { return nil }
     let s = CGFloat(out.width) / w.frame.width
     let thumb = gray(img, crop: nil, size: (96, max(1, Int(96 * CGFloat(out.height) / CGFloat(out.width)))))
     let half = probeBox / 2

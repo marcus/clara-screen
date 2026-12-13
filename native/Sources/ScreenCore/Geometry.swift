@@ -139,6 +139,16 @@ public enum Shot {
     return (max(1, Int((pw * s).rounded())), max(1, Int((ph * s).rounded())))
   }
 
+  /// A sheet sits over another window of its app. With no accessibility answer, only infer the
+  /// attachment for an untitled panel centered over its parent, never for the parent itself.
+  public static func isolateSheet(window: WindowInfo, behind: [CGRect], isSheet: () -> Bool?) -> Bool {
+    guard !window.systemChrome, !behind.isEmpty else { return false }
+    if let known = isSheet() { return known }
+    return window.title.isEmpty && behind.contains { parent in
+      abs(parent.midX - window.frame.midX) <= 1 && parent.contains(window.frame)
+    }
+  }
+
   /// How a single-window capture's content lines up with the window. ScreenCaptureKit can widen a window filter's
   /// content (SCContentFilter.contentRect) past the window, for an attached popup or menu; sizing the output from the
   /// window then squeezes that content into the window's shape and skews every pixel coordinate.

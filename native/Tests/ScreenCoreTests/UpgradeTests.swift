@@ -442,6 +442,27 @@ final class MarksTests: XCTestCase {
     XCTAssertEqual(r, CGRect(x: 100, y: 40, width: 40, height: 20))
   }
 
+  func testAttachedSheetUsesItsOwnPixelsEvenWithAnExactFilterRect() throws {
+    let parent = CGRect(x: -1200, y: 100, width: 1060, height: 740)
+    let frame = CGRect(x: -954, y: 239, width: 568, height: 462)
+    let sheet = WindowInfo(id: 2, pid: 7, bundle: "", app: "Test", frame: frame)
+    XCTAssertEqual(Shot.windowFit(content: frame, window: frame, scale: 2), .exact)
+    XCTAssertTrue(Shot.isolateSheet(window: sheet, behind: [parent]) { true })
+    XCTAssertTrue(Shot.isolateSheet(window: sheet, behind: [parent]) { nil })
+    XCTAssertFalse(Shot.isolateSheet(window: sheet, behind: [parent]) { false })
+    XCTAssertFalse(Shot.isolateSheet(window: sheet, behind: []) { XCTFail(); return nil })
+    XCTAssertFalse(Shot.isolateSheet(window: sheet, behind: [parent.offsetBy(dx: 80, dy: 0)]) { nil })
+    let out = Shot.outputSize(points: frame.size, scale: 2, edge: 800)
+    XCTAssertEqual(out.width, 800)
+    XCTAssertEqual(out.height, 651)
+    XCTAssertEqual(Shot.scale(points: frame.size, output: out), 800.0 / 568, accuracy: 0.0001)
+    let local = CGRect(x: 45, y: 375, width: 300, height: 80)
+    let crop = try XCTUnwrap(Shot.cropPlan(rect: local, window: frame, captured: frame, imageSize: out))
+    XCTAssertEqual(crop.global, local.offsetBy(dx: frame.minX, dy: frame.minY))
+    XCTAssertGreaterThan(crop.pixels.maxY, 559)
+    XCTAssertLessThanOrEqual(crop.pixels.maxY, 651)
+  }
+
   func testWindowCaptureFit() {
     let win = CGRect(x: 200, y: 100, width: 600, height: 400)
     XCTAssertEqual(Shot.windowFit(content: CGRect(x: 0, y: 0, width: 600, height: 400), window: win, scale: 2), .exact)

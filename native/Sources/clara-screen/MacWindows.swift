@@ -142,6 +142,12 @@ enum Windows {
     }
 
     func has(_ id: UInt32) -> Bool { byID[id] != nil }
+    func isSheet(_ id: UInt32) -> Bool? {
+      guard let w = byID[id] else { return nil }
+      AXUIElementSetMessagingTimeout(w, Self.timeout)
+      guard let role = AX.attr(w, kAXRoleAttribute) as? String else { return nil }
+      return role == kAXSheetRole || AX.attr(w, kAXSubroleAttribute) as? String == kAXSheetRole
+    }
     func isMinimized(_ id: UInt32) -> Bool {
       guard let w = byID[id] else { return false }
       // The timeout is per element: one set on the application does not carry to its windows.
