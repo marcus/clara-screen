@@ -792,8 +792,22 @@ extension MacPlatform {
   /// AppKit exposes sort direction on the header button or its column. Otherwise
   /// continue up to the table, since the column itself may have no visible rows.
   func columnHeader(_ e: El) -> ColumnHeaderState<El>? {
-    func direction(_ item: AXUIElement) -> String? { AX.attr(item, kAXSortDirectionAttribute) as? String }
-    if let sort = direction(e.e) { return ColumnHeaderState(direction: sort) }
+    Self.classifyHeader(direction: AX.attr(e.e, kAXSortDirectionAttribute) as? String) { structuralHeader(e) }
+  }
+
+  // WebKit exposes AXUnknownSortDirection even on ordinary form buttons.
+  static func classifyHeader<Element>(
+    direction: String?, structural: () -> ColumnHeaderState<Element>?
+  ) -> ColumnHeaderState<Element>? {
+    if direction == kAXAscendingSortDirectionValue || direction == kAXDescendingSortDirectionValue {
+      return ColumnHeaderState(direction: direction)
+    }
+    guard let header = structural() else { return nil }
+    return ColumnHeaderState(direction: header.direction ?? direction, rows: header.rows, rowText: header.rowText)
+  }
+
+  private func structuralHeader(_ e: El) -> ColumnHeaderState<El>? {
+    var columnDirection: String?
     let subrole = AX.attr(e.e, kAXSubroleAttribute) as? String
     var isHeader = subrole == kAXSortButtonSubrole || subrole == "AXColumnHeader" || AX.attr(e.e, kAXRoleAttribute) as? String == "AXColumnHeader"
     var path = Set([e]), current = e
@@ -804,9 +818,12 @@ extension MacPlatform {
         let buttons = AX.attr(p.e, kAXColumnHeaderUIElementsAttribute) as? [AXUIElement] ?? []
         if isHeader || header.map(path.contains) == true || buttons.contains(where: { CFEqual($0, e.e) }) {
           isHeader = true
-          if role == kAXColumnRole, let sort = direction(p.e) { return ColumnHeaderState(direction: sort) }
+          if role == kAXColumnRole, let sort = AX.attr(p.e, kAXSortDirectionAttribute) as? String {
+            if sort != kAXUnknownSortDirectionValue { return ColumnHeaderState(direction: sort) }
+            columnDirection = sort
+          }
           if let rows = AX.values(p.e, kAXVisibleRowsAttribute, from: 0, maxCount: 12), !rows.isEmpty {
-            return ColumnHeaderState(rows: rows.map(El.init), rowText: AX.sortSample(rows))
+            return ColumnHeaderState(direction: columnDirection, rows: rows.map(El.init), rowText: AX.sortSample(rows))
           }
         }
       }
@@ -814,6 +831,6 @@ extension MacPlatform {
       guard path.insert(p).inserted else { break }
       current = p
     }
-    return isHeader ? ColumnHeaderState() : nil
+    return isHeader ? ColumnHeaderState(direction: columnDirection) : nil
   }
 }

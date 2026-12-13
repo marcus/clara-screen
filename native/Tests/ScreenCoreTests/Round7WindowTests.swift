@@ -159,6 +159,16 @@ extension Round7WindowTests {
     XCTAssertEqual(try runner.act(action)["effect"] as? String, "unknown")
   }
 
+  func testUnknownHeaderDirectionPreservesSortAndRowEvidence() {
+    let unknown = "AXUnknownSortDirection"
+    let header = ColumnHeaderState<String>(direction: unknown)
+    XCTAssertEqual(header.effect(after: header), .noEffect)
+    XCTAssertEqual(header.effect(after: .init(direction: "AXAscendingSortDirection")), .changed)
+    let sampled = ColumnHeaderState(direction: unknown, rows: ["a", "b"])
+    XCTAssertEqual(sampled.effect(after: header), .unknown)
+    XCTAssertEqual(sampled.effect(after: .init(direction: unknown, rows: ["b", "a"])), .changed)
+  }
+
   func testHeaderChecksActualSortIndicatorForRefActionAndPoint() throws {
     let button = NodeInfo(role: "AXButton", label: "Size", actions: ["AXPress"], frame: CGRect(x: 20, y: 130, width: 90, height: 24))
     mac.nodes["header"] = button

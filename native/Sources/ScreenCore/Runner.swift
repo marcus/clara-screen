@@ -91,7 +91,9 @@ public struct ColumnHeaderState<Element: Hashable>: Equatable {
   func effect(after: Self) -> Effect {
     // Some headers expose neither a sort attribute nor any sample to compare.
     if direction == nil && rows.isEmpty && (rowText?.isEmpty ?? true) { return .unknown }
-    if direction != nil || after.direction != nil { return direction == after.direction ? .noEffect : .changed }
+    if direction != after.direction { return .changed }
+    // Equal unknown indicators can still hide a row reorder.
+    if let direction, direction != "AXUnknownSortDirection" { return .noEffect }
     if rows.isEmpty != after.rows.isEmpty { return .unknown }
     if rows != after.rows { return .changed }
     guard let rowText, let other = after.rowText else { return rowText == after.rowText ? .noEffect : .unknown }
