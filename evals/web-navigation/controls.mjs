@@ -9,6 +9,7 @@ import cards from './cards.json' with { type: 'json' }
 
 const playwright = createRequire(import.meta.url)('playwright')
 const observe = readFileSync(new URL('observe.js', import.meta.url), 'utf8')
+assert.doesNotMatch(readFileSync(new URL('site/style.css', import.meta.url), 'utf8'), /border-(left|inline-start)/)
 
 function checkCli(id, input, code, status) {
   const file = fileURLToPath(new URL('verify.mjs', import.meta.url))
