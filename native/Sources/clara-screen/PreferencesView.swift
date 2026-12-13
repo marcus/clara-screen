@@ -68,9 +68,8 @@ final class PreferencesTabs: NSTabViewController {
 }
 
 private var version: String {
-  let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? reportedVersion
-  let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev"
-  return "Version \(short) (\(build))"
+  let build = HelperBuild.current
+  return "Version \(build.version) (\(build.build))"
 }
 
 private struct PreferencesView: View {
@@ -277,18 +276,26 @@ private struct UpdatePreferences: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      HStack {
+      if updater.configuration == .localSource || updater.configuration == .standalone {
         Text(version).font(.headline)
-        Spacer()
-        Button("Check for Updates…") { updater.checkForUpdates() }
-          .disabled(!updater.canCheckForUpdates)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(updater.configuration == .localSource ? "Local source build" : "Standalone executable")
+          Text(status).foregroundStyle(.secondary)
+        }
+      } else {
+        HStack {
+          Text(version).font(.headline)
+          Spacer()
+          Button("Check for Updates…") { updater.checkForUpdates() }
+            .disabled(!updater.canCheckForUpdates)
+        }
+        Text(status).foregroundStyle(.secondary)
+        Divider()
+        preferenceSwitch("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
+          .disabled(updater.disabledReason != nil)
+        preferenceSwitch("Automatically download updates", isOn: $updater.automaticallyDownloadsUpdates)
+          .disabled(!updater.allowsAutomaticUpdates)
       }
-      Text(status).foregroundStyle(.secondary)
-      Divider()
-      preferenceSwitch("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
-        .disabled(updater.disabledReason != nil)
-      preferenceSwitch("Automatically download updates", isOn: $updater.automaticallyDownloadsUpdates)
-        .disabled(!updater.allowsAutomaticUpdates)
     }
   }
 }

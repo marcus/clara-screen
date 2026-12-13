@@ -10,12 +10,7 @@ final class UpdaterController: ObservableObject {
   private var observations = Set<AnyCancellable>()
 
   init() {
-    let bundle = Bundle.main
-    configuration = SparkleConfig.evaluate(
-      bundlePath: bundle.bundlePath,
-      feedURL: bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String,
-      publicKey: bundle.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
-    )
+    configuration = HelperBuild.current.updates
     guard configuration == .configured else {
       controller = nil
       return
@@ -38,8 +33,12 @@ final class UpdaterController: ObservableObject {
   }
 
   var disabledReason: String? {
-    if case .unconfigured(let reason) = configuration { return reason }
-    return nil
+    switch configuration {
+    case .localSource: "The local installer updates this build."
+    case .standalone: "In-app updates are unavailable for a standalone executable."
+    case .unconfigured(let reason): reason
+    case .configured: nil
+    }
   }
 
   var canCheckForUpdates: Bool { controller?.updater.canCheckForUpdates ?? false }

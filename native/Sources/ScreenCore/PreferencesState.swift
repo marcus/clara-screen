@@ -19,6 +19,8 @@ public enum PreferencesState {
 /// Sparkle reads these values directly from the main bundle. Never start it
 /// on a bare executable or a partial configuration, even for a manual check.
 public enum SparkleConfig: Equatable, Sendable {
+  case localSource
+  case standalone
   case configured
   case unconfigured(reason: String)
 
@@ -32,5 +34,43 @@ public enum SparkleConfig: Equatable, Sendable {
       return .unconfigured(reason: "Automatic updates require a signed release build with a feed URL.")
     }
     return .configured
+  }
+}
+
+/// Read once at startup so Settings and off-main hello replies describe the same build.
+public struct HelperBuild: Sendable {
+  public static let current = HelperBuild(bundlePath: Bundle.main.bundlePath, info: Bundle.main.infoDictionary ?? [:])
+
+  public let version: String
+  public let build: String
+  public let updates: SparkleConfig
+
+  public init(bundlePath: String, info: [String: Any]) {
+    guard (bundlePath as NSString).pathExtension.lowercased() == "app" else {
+      version = helperVersion
+      build = "dev"
+      updates = .standalone
+      return
+    }
+    let short = info["CFBundleShortVersionString"] as? String ?? ""
+    let revision = info["CFBundleVersion"] as? String ?? ""
+    version = short.wholeMatch(of: #/[0-9]+(\.[0-9]+){1,2}/#) != nil ? short : helperVersion
+    build = revision.wholeMatch(of: #/[a-fA-F0-9]+/#) != nil ? revision : "dev"
+    if info["ClaraScreenUpdateChannel"] as? String == "local",
+       info["SUFeedURL"] == nil, info["SUPublicEDKey"] == nil {
+      updates = .localSource
+    } else {
+      updates = SparkleConfig.evaluate(bundlePath: bundlePath, feedURL: info["SUFeedURL"] as? String,
+                                       publicKey: info["SUPublicEDKey"] as? String)
+    }
+  }
+
+  public var updateChannel: String {
+    switch updates {
+    case .localSource: "local"
+    case .standalone: "standalone"
+    case .configured: "sparkle"
+    case .unconfigured: "unconfigured"
+    }
   }
 }

@@ -8,11 +8,7 @@
 import AppKit
 import ScreenCore
 
-#if PUBLIC_RELEASE
-let reportedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? helperVersion
-#else
-let reportedVersion = helperVersion
-#endif
+let reportedVersion = HelperBuild.current.version
 
 signal(SIGPIPE, SIG_IGN)
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -127,7 +123,7 @@ case "events":
   }
 
 case "version":
-  print("clara-screen \(reportedVersion) (protocol \(protocolVersion))")
+  print("clara-screen \(reportedVersion) (protocol \(protocolVersion)) build \(HelperBuild.current.build), updates: \(HelperBuild.current.updateChannel)")
 
 default:
   print("usage: clara-screen setup [--json] | launch-at-login [status|on|off] | serve | doctor [--json] [--no-restart] [--no-fix] | call '<json>' | events | version")

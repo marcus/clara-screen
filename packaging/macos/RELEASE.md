@@ -144,9 +144,15 @@ Keep failed submission reports private.
 
 ## Sparkle updates
 
-SwiftPM pins Sparkle 2.10.1. Both packagers embed the framework. Ad hoc
-and development builds leave the update controls disabled. Developer ID
-builds enable automatic checks in the staged plist, require a signed feed
+SwiftPM pins Sparkle 2.10.1. Both packagers embed the framework.
+`native/install` marks the helper as a local source build. Settings shows
+the package version and Git revision and explains that the local installer
+handles updates. The native `version` command and the helper’s `hello` reply
+report the same build. The `update_channel` field is `local` for source
+installs, `standalone` for a bare executable, `sparkle` for a configured
+feed and `unconfigured` for other bundles, including ad hoc release builds.
+
+Developer ID builds enable automatic checks in the staged plist, require a signed feed
 and verify the ZIP before extraction. Users can change automatic checks
 and downloads in **Settings → Updates**.
 

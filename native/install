@@ -59,6 +59,15 @@ if [ -z "$bundles" ] && [ "$test_app" = 0 ] && [ "$migrate" = 0 ]; then
     fi
   fi
 fi
+# Match the public packager's numeric X.Y.Z format before staging any app.
+if [ "$test_app" = 0 ]; then
+  # Validate before command substitution strips trailing newlines.
+  short_version=$(plutil -extract version raw -expect string "$here/../package.json" |
+    awk 'NR != 1 || !/^[0-9]+[.][0-9]+[.][0-9]+$/ { exit 1 } { print } END { if (!NR) exit 1 }') || {
+    echo "install: expected version X.Y.Z in package.json" >&2
+    exit 2
+  }
+fi
 version=$(git -C "$here" rev-parse --short HEAD 2>/dev/null || echo dev)
 
 swift build -c release --package-path "$here" >&2
@@ -66,7 +75,8 @@ bindir="$(swift build -c release --package-path "$here" --show-bin-path)"
 
 # bundle DEST EXECUTABLE IDENTIFIER NAME UIELEMENT: assemble and sign one app bundle at DEST.
 bundle() {
-  local dest=$1 exe=$2 ident=$3 name=$4 ui=$5
+  local dest=$1 exe=$2 ident=$3 name=$4 ui=$5 short=1.0
+  if [ "$exe" = clara-screen ]; then short=$short_version; fi
   rm -rf "$dest"
   mkdir -p "$dest/Contents/MacOS" "$dest/Contents/Resources"
   cat > "$dest/Contents/Info.plist" <<PL
@@ -78,7 +88,7 @@ bundle() {
   <key>CFBundleExecutable</key><string>$exe</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>$short</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSUIElement</key><$ui/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
@@ -88,6 +98,7 @@ PL
   cp "$bindir/$exe" "$dest/Contents/MacOS/$exe"
   [ -f "$here/Resources/AppIcon.icns" ] && cp "$here/Resources/AppIcon.icns" "$dest/Contents/Resources/AppIcon.icns"
   if [ "$exe" = clara-screen ]; then
+    plutil -insert ClaraScreenUpdateChannel -string local "$dest/Contents/Info.plist"
     cp "$here/../THIRD_PARTY_NOTICES.md" "$dest/Contents/Resources/"
     embed_sparkle "$bindir" "$dest/Contents" --force --sign "$id" --options runtime
   fi

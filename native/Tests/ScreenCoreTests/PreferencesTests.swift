@@ -41,6 +41,39 @@ final class PreferencesTests: XCTestCase {
 
   private let disabled = SparkleConfig.unconfigured(reason: "Automatic updates require a signed release build with a feed URL.")
 
+  func testLocalSourceVersionAndChannel() {
+    let info = ["CFBundleShortVersionString": "2.3.4", "CFBundleVersion": "abcdef1", "ClaraScreenUpdateChannel": "local"]
+    let source = HelperBuild(bundlePath: "Test.app", info: info)
+    XCTAssertEqual(source.version, "2.3.4")
+    XCTAssertEqual(source.build, "abcdef1")
+    XCTAssertEqual(source.updates, .localSource)
+    XCTAssertEqual(source.updateChannel, "local")
+
+    let bare = HelperBuild(bundlePath: "tool", info: info)
+    XCTAssertEqual(bare.version, helperVersion)
+    XCTAssertEqual(bare.build, "dev")
+    XCTAssertEqual(bare.updateChannel, "standalone")
+  }
+
+  func testReleaseWithoutFeedDoesNotLookLocal() {
+    var info = ["CFBundleShortVersionString": "2.3.4", "CFBundleVersion": "123"]
+    XCTAssertEqual(HelperBuild(bundlePath: "Test.app", info: info).updates, disabled)
+    info["SUFeedURL"] = "https://example.org/feed"
+    XCTAssertEqual(HelperBuild(bundlePath: "Test.app", info: info).updateChannel, "unconfigured")
+    info["SUPublicEDKey"] = "public-key"
+    let release = HelperBuild(bundlePath: "Test.app", info: info)
+    XCTAssertEqual(release.updateChannel, "sparkle")
+    XCTAssertEqual(release.version, "2.3.4")
+    XCTAssertEqual(release.build, "123")
+  }
+
+  func testInvalidBuildMetadataFallsBack() {
+    let build = HelperBuild(bundlePath: "Test.app", info: ["CFBundleShortVersionString": "bad", "CFBundleVersion": 123])
+    XCTAssertEqual(build.version, helperVersion)
+    XCTAssertEqual(build.build, "dev")
+    XCTAssertEqual(build.updates, disabled)
+  }
+
   func testConfiguredApp() {
     XCTAssertEqual(config(), .configured)
     XCTAssertEqual(config("/Applications/Test.app/", feed: "HTTPS://example.org:8443/mac/feed?arch=arm64"), .configured)
