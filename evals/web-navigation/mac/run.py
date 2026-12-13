@@ -249,10 +249,16 @@ if __name__ == "__main__":
             for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
                 signal.signal(sig, preview.deadline)
             signal.alarm(300)
-            with tempfile.TemporaryDirectory(prefix="skerry-") as tmp:
-                passed = live(Path(tmp).resolve(), data)
-            signal.alarm(0)
-            mark("complete", passed=passed, filesRemoved=not Path(tmp).exists())
+            tmp = None
+            try:
+                with tempfile.TemporaryDirectory(prefix="skerry-") as tmp:
+                    passed = live(Path(tmp).resolve(), data)
+            finally:
+                signal.alarm(0)
+                removed = tmp is not None and not Path(tmp).exists()
+                mark("staging", filesRemoved=removed)
+            require(removed, "staging")
+            mark("complete", passed=passed, filesRemoved=removed)
             sys.exit(0 if passed else 1)
     except Exception as exc:
         mark("aborted", reason=str(exc) if isinstance(exc, Stop) else type(exc).__name__)

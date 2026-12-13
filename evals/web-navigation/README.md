@@ -42,11 +42,15 @@ Use a trusted checkout, installed Swift tools and the already running signed
 Clara Screen 0.1.4 build 145 with existing AX and screen grants. Keep the
 console unlocked on AC with the lid open, load below five and no activity
 for over a minute. No other clients, leases, prompts, accounts or personal
-windows. Leave the machine alone during the run. Do not grant permissions
+windows. The runner checks leases on visible windows only. The operator
+must ensure there are no leases on minimized windows or other Spaces.
+Leave the machine alone during the run. Do not grant permissions
 or dismiss prompts to get a score.
 
 Each card launches a temporary foreground typing witness and a separate
-background 1060 × 760 nonpersistent WKWebView. The witness sends local
+background 1060 × 760 nonpersistent WKWebView. Both windows use the normal level.
+The witness comes forward after WebKit opens so a later raise of the
+target can cover the witness and invalidate the run. The witness sends local
 keys only to its own field and checks exact input across every measured
 call. The host loads the pinned local site only. No network, capture,
 clipboard, global input or foreground lease. This uses the document lab's
@@ -61,7 +65,8 @@ Unknown effects require independent evidence. No action is replayed.
 
 Stdout is JSON lines. Each `result` includes the synthetic evidence pair,
 stable sampling intervals, actor outcome and verifier verdict. Check the
-final `complete` record for the whole run including cleanup. Exit 0 means
+final `complete` record for the whole run including cleanup. On abort,
+check `staging.filesRemoved` separately from window cleanup. Exit 0 means
 the requested checks passed, 1 means an incomplete or failed card and 2
 means invalid evidence or a guard stop. Keep partial results separate.
 Use only for development of these controls. Safari and other sites remain

@@ -64,6 +64,22 @@ final class Sentinel: NSObject, NSApplicationDelegate {
     var last = ProcessInfo.processInfo.systemUptime
     var startedTyping = false
 
+    func showWitness() {
+        // View writes its first observation only after ordering its window.
+        // Stay at normal level so a later raise can cover the witness.
+        guard prior?.isActive == true else { finish("front", restore: false) }
+        guard let bytes = try? Data(contentsOf: root.appendingPathComponent("observations")),
+              bytes.contains(10) else { return }
+        NSApp.setActivationPolicy(.regular)
+        self.window = NSWindow(contentRect: NSRect(x: 160, y: 180, width: 420, height: 100),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        self.field.frame = NSRect(x: 10, y: 30, width: 395, height: 28)
+        self.window.contentView?.addSubview(self.field)
+        self.window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        self.window.makeFirstResponder(self.field)
+    }
+
     func tick() {
         if ended { return }
         safe()
@@ -75,6 +91,10 @@ final class Sentinel: NSObject, NSApplicationDelegate {
         }
         guard let target = owned else { return }
         if !target.isRunning { finish("targetExit", restore: true) }
+        if window == nil {
+            showWitness()
+            return
+        }
         let front = workspace.frontmostApplication?.processIdentifier == getpid()
         guard front, NSApp.isActive, window.isKeyWindow,
               let editor = field.currentEditor(), editor === window.firstResponder else {
@@ -116,17 +136,6 @@ final class Sentinel: NSObject, NSApplicationDelegate {
         do { try child.run() } catch { finish("launch", restore: false) }
         owned = child
         safe()
-        NSApp.setActivationPolicy(.regular)
-        self.window = NSWindow(contentRect: NSRect(x: 160, y: 180, width: 420, height: 100),
-                               styleMask: [.titled], backing: .buffered, defer: false)
-        // A late normal-level WebKit window can cover an active, key witness.
-        // Keep the typing field visible regardless of which launch finishes first.
-        self.window.level = .floating
-        self.field.frame = NSRect(x: 10, y: 30, width: 395, height: 28)
-        self.window.contentView?.addSubview(self.field)
-        self.window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        self.window.makeFirstResponder(self.field)
         NSEvent.addLocalMonitorForEvents(matching: [.keyDown,.leftMouseDown,.rightMouseDown,.scrollWheel]) { _ in
             finish("unexpectedInput", restore: false)
         }
