@@ -1258,7 +1258,9 @@ public final class Runner<P: Platform> {
         throw ScreenError(unseen.code, "nothing was submitted: \(unseen.detail)", retryable: unseen.retryable, extra: unseen.extra)
       }
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
-        throw ScreenError(.failed, "the field did not accept the text; nothing was submitted")
+        throw Self.notSubmitted(info, before: stateBefore?.value, now: info.secure ? nil : platform.value(element), wanted: a.text ?? "",
+                                keysWent: d.typed > 0 || pastedType || extra["fallback"] as? String == "paste",
+                                pressed: extra["focus_press"] != nil, clicked: extra["focus_click"] != nil)
       }
       // The window's title as the confirm goes out (`title_at_confirm`). A caller that looks for a new title after a
       // submit compares with this one and not with a title from before the act: the write can change a title too, as
