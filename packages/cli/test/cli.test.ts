@@ -1521,7 +1521,8 @@ test('a state verb step that read back the other state does not pass requireEffe
         const batch = await callTool(rt, 'desktop_batch', { steps: [{ ...verb(name), requireEffect }, type] }) as any
         assert.deepEqual([batch.ok, batch.failedAt, batch.results.length, typed() - before], [false, 0, 1, 0], label)
         const error = batch.results[0].error
-        assert.deepEqual([error.code, error.retryable, error.detail.step, error.detail.effect, error.detail[field]], ['no_effect', true, 0, effect, !want], label)
+        // Sent, and seen not to do it: not the same call again.
+        assert.deepEqual([error.code, error.retryable, error.detail.step, error.detail.effect, error.detail[field]], ['no_effect', false, 0, effect, !want], label)
         assert.match(error.message, new RegExp(`^steps\\[0\\] ran ${name} and read back ${field}: ${!want}\\.`), label)
       }
       // With no gate the batch goes on and lists the step, also when something changed.
