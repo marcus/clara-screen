@@ -14,7 +14,7 @@ final class PermissionGuideTests: XCTestCase {
     XCTAssertEqual(writer as URL, bundle)
     XCTAssertEqual(item.draggingFrame.midX, 50)
     XCTAssertEqual(item.draggingFrame.midY, 40)
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = NSPasteboard.ofThisProcess()
     defer { pasteboard.releaseGlobally() }
     XCTAssertTrue(writer.writableTypes(for: pasteboard).contains(.fileURL))
     XCTAssertEqual(writer.pasteboardPropertyList(forType: .fileURL) as? String, bundle.absoluteString)
