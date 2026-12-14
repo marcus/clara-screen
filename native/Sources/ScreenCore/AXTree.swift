@@ -371,7 +371,34 @@ public enum AXTree {
   public static let dialogRoles: Set<String> = ["AXSheet", "AXDialog", "AXSystemDialog", "AXAlert"]
   /// What can open over a window: a sheet, dialog, popover or menu.
   public static let surfaceRoles: Set<String> = dialogRoles.union(["AXPopover", "AXMenu"])
-  public static func isSurface(_ i: NodeInfo) -> Bool { surfaceRoles.contains(i.role) || dialogRoles.contains(i.subrole) }
+  public static func isSurface(_ i: NodeInfo) -> Bool { surfaceRoles.contains(i.role) || dialogRoles.contains(i.subrole) || i.subrole == "AXPopover" }
+
+  /// A popover attached to this tree may extend beyond its host. Only that branch
+  /// gets the popover's own viewport. Coordinates still use the requested window.
+  private static func childClip(_ info: NodeInfo, in clip: CGRect?) -> CGRect? {
+    guard let clip, info.role == "AXPopover" || info.subrole == "AXPopover",
+          let frame = info.frame, !frame.isEmpty, frame.intersects(clip) else { return clip }
+    return frame
+  }
+
+  /// A ref can start below the popover. Recover the nearest attached viewport
+  /// without walking another window's tree or trusting a previous observation.
+  public static func scopedClip<E: Hashable>(root: E, window: WindowInfo, parent: (E) -> E?,
+      role: (E) -> (String, String)?, frame: (E) -> CGRect?, belongs: (E) -> Bool) -> CGRect {
+    var current = root
+    var seen: Set<E> = [root]
+    for _ in 0..<32 {
+      guard let p = parent(current), seen.insert(p).inserted else { break }
+      guard let (r, s) = role(p) else { break }
+      if r == "AXPopover" || s == "AXPopover" {
+        guard belongs(p) else { break }
+        return childClip(NodeInfo(role: r, subrole: s, frame: frame(p)), in: window.frame) ?? window.frame
+      }
+      if r == "AXWindow" || r == "AXApplication" || isSurface(NodeInfo(role: r, subrole: s)) { break }
+      current = p
+    }
+    return window.frame
+  }
 
   /// The most elements a window with no containers may hold for its skeleton to be listed as an ordinary read.
   public static let compactSkeleton = 80
@@ -381,7 +408,7 @@ public enum AXTree {
     "AXList", "AXTabGroup", "AXWebArea",
   ]
   public static func isSkeletonContainer(_ i: NodeInfo) -> Bool {
-    skeletonRoles.contains(i.role) || dialogRoles.contains(i.subrole) || (i.role == "AXGroup" && !displayLabel(i).isEmpty)
+    skeletonRoles.contains(i.role) || dialogRoles.contains(i.subrole) || i.subrole == "AXPopover" || (i.role == "AXGroup" && !displayLabel(i).isEmpty)
   }
 
   static let contextRoles: Set<String> = ["AXToolbar", "AXSheet", "AXDialog", "AXSystemDialog", "AXAlert", "AXPopover", "AXTabGroup", "AXOutline", "AXTable",
@@ -507,6 +534,9 @@ public enum AXTree {
       if depth > maxDepth || raw > maxRawDepth { return }
       if let f = info.frame, let clip, f.width > 0, f.height > 0, !f.intersects(clip) { return }
       if isSeparator(info) { return }
+      let inheritedClip = clip
+      clip = childClip(info, in: inheritedClip)
+      defer { clip = inheritedClip }
       let zero = !options.allowZeroFrame && (info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
       let show: Bool
       if zero { show = false }
@@ -728,7 +758,8 @@ public enum AXTree {
     var visited = 1
     let flags = SkeletonFlags()
     var seen: Set<S.Element> = [root]
-    func walk(_ e: S.Element, _ info: NodeInfo, raw: Int, level: Int, parentLabel: String?) -> (Int, Int) {
+    func walk(_ e: S.Element, _ info: NodeInfo, raw: Int, level: Int, parentLabel: String?, inheritedClip: CGRect?) -> (Int, Int) {
+      let clip = childClip(info, in: inheritedClip)
       var total = 0, actionable = 0
       if raw + 1 > maxRawDepth || info.secure || flags.stopped { return (0, 0) }
       // Large collections (e.g. a 5,000-row table) are sampled lazily through visibleRows or one page instead of
@@ -777,7 +808,7 @@ public enum AXTree {
         var index: Int?
         if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1)) }
         let (t, a) = walk(c, ci, raw: raw + 1, level: container ? level + 1 : level,
-                          parentLabel: nextParentLabel(ci, shown: shown, parentLabel: parentLabel))
+                          parentLabel: nextParentLabel(ci, shown: shown, parentLabel: parentLabel), inheritedClip: clip)
         if let index { entries[index].total = t; entries[index].actionable = a }
         total += t; actionable += a
       }
@@ -788,7 +819,7 @@ public enum AXTree {
     }
     let rootInfo = source.info(root)
     entries.append(Entry(element: root, info: rootInfo, level: 0))
-    let (t, a) = walk(root, rootInfo, raw: 0, level: 0, parentLabel: nil)
+    let (t, a) = walk(root, rootInfo, raw: 0, level: 0, parentLabel: nil, inheritedClip: clip)
     entries[0].total = t; entries[0].actionable = a
     var out = "", refs = 0, marks: [(ref: String, frame: CGRect)] = [], left = 0, truncated = flags.stopped
     let listedEntries = entries.enumerated().filter { $0.offset == 0 || $0.element.total > 0 }.map(\.element)

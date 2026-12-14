@@ -353,7 +353,8 @@ final class Helper {
       }
     } else {
       let root = root!
-      res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: clip,
+      let viewport = ref != nil && !w.systemChrome ? AX.scopedClip(root, window: w, deadline: options.deadline) : clip
+      res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: viewport,
                           maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface, surfaces: open.map(El.init)) {
         self.refs.ref(for: $0, window: wid, info: $1)
       }
@@ -368,8 +369,9 @@ final class Helper {
       return j
     }
     let element = ref.flatMap { r in root.flatMap { AX.elementJSON($0, ref: r, window: w.frame, focused: focused, maxBytes: maxBytes) } }
-    let checkParent = res.refs == 0 && ref == nil && !menubar && role == nil && query == nil && exactName == nil && !skeleton
-    let parent = checkParent && !res.timedOut ? AX.sheetParent(of: w) : nil
+    let fullRead = role == nil && query == nil && exactName == nil && !skeleton
+    let checkParent = res.refs == 0 && ref == nil && !menubar && (fullRead || res.truncated || res.visited == 1)
+    let parent = checkParent && !res.timedOut ? AX.sheetParent(of: w, popoverOnly: !fullRead) : nil
     // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own.
     if cacheTree {
       cacheLock.withLock {
@@ -379,7 +381,7 @@ final class Helper {
     }
     var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "cached": false,
                        "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
-    if let parent { reply["sheet_in_parent_window"] = Int(parent) }
+    if let parent { reply["sheet_in_parent_window"] = Int(parent); reply["truncated"] = true }
     if let element { reply["element"] = element }
     if let uniqueRef = res.uniqueRef { reply["unique_ref"] = uniqueRef }
     if !surfaces.isEmpty { reply["surfaces"] = surfaces }
