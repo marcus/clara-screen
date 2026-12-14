@@ -384,6 +384,17 @@ extension Runner {
     return key != w.id && !platform.ownsFocusedWindow(w)
   }
 
+  /// The refusal for a window that is still not the app's key window after the click that was sent to make it so.
+  /// No key went. A click is input, so the refusal says that one went (`focus_click`) and is not retryable. When
+  /// the app names another window, the click was seen to change nothing, so another way may be tried. When it no
+  /// longer says which window has its keyboard, what the click did is not known.
+  func stillNotKey(_ w: WindowInfo, _ still: ScreenError) -> ScreenError {
+    var after = still.extra
+    after["focus_click"] = true
+    if after["reason"] == nil { after["reason"] = keysGoToAnotherWindow(w) ? "focus_elsewhere" : "delivery_unknown" }
+    return ScreenError(.needsForeground, "\(still.detail); the field was clicked once, so read the window first", retryable: false, extra: after)
+  }
+
   /// A look during input that was not answered: the app did not say where its keyboard is. That is not a keyboard
   /// that moved, so the reply does not say it did. It says how far the input got, and nothing more is sent.
   static func lookUnanswered(_ w: WindowInfo, _ d: Delivery) -> ScreenError {

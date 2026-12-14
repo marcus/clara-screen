@@ -732,6 +732,40 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(mac.values["other"], "Ada")
   }
 
+  func testAnAppThatDoesNotSayWhichWindowHasItsKeyboardGetsNoClickForAValueByKeys() {
+    mac.values["field"] = "Ferry ticket"
+    mac.focused = "field"
+    mac.keyWindow = nil   // the read fails, and nothing else says which window the keys reach
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]   // the field could be clicked
+    selectAllInTheMenu()
+    keysLand { "field" }
+    let e = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.retryable, true, "nothing was sent")
+    XCTAssertNil(e?.extra["focus_click"])
+    XCTAssertTrue(mac.posted.isEmpty, "no click and no key")
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(mac.values["field"], "Ferry ticket")
+  }
+
+  func testAClickForAValueByKeysThatLeavesTheWindowNotKeyIsSaidInTheRefusal() {
+    mac.values["field"] = "Ferry ticket"
+    mac.focused = "field"
+    mac.keyWindow = 8   // the app names another window, and the click does not change that
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    selectAllInTheMenu()
+    keysLand { "field" }
+    let e = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.retryable, false, "a click is input: the same call is not one to send again unread")
+    XCTAssertEqual(e?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere", "the click was seen to change nothing")
+    XCTAssertTrue(e?.detail.hasSuffix("; the field was clicked once, so read the window first") == true, e?.detail ?? "")
+    XCTAssertEqual(keysPosted, "")
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
+    XCTAssertEqual(mac.values["field"], "Ferry ticket")
+  }
+
   func testARepairThatCannotStartSaysTheWriteWasIgnoredAndCanBeSentAgain() {
     mac.ignoreSetValue = true
     mac.values["field"] = "Ferry ticket"

@@ -821,10 +821,10 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertTrue(e?.detail.hasSuffix("; the field was clicked once, so read the window first") ?? false, e?.detail ?? "")
     XCTAssertEqual(clicks, 1)
     XCTAssertEqual(keysPosted, "")
-    // An app that does not say which window has its keyboard, before the click or after it: what the click did is
-    // not known.
+    // An app that named another window and, after the click, does not say which window has its keyboard: what the
+    // click did is not known.
     mac.posted = []
-    mac.keyWindow = nil
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.keyWindow = nil } }
     let unsaid = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
     XCTAssertEqual(unsaid?.code, .needsForeground)
     XCTAssertEqual(unsaid?.extra["focus_click"] as? Bool, true)
@@ -835,12 +835,35 @@ final class TypeArrivesTests: XCTestCase {
     // With nothing safe to click the refusal is the one it was, and says nothing of a click.
     mac.keyWindow = 8
     mac.posted = []
+    mac.onPost = nil
     mac.candidates = []
     let untouched = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
     XCTAssertEqual(untouched?.code, .needsForeground)
     XCTAssertNil(untouched?.extra["focus_click"])
     XCTAssertEqual(untouched?.retryable, true)
     XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// The click is for a window the app says is not its key one. An app that does not say which window has its
+  /// keyboard gets no focus write and no click: nothing read after them would tell where the keys go.
+  func testAnAppThatDoesNotSayWhichWindowHasItsKeyboardGetsNoFocusWriteAndNoClick() {
+    for answersNone in [false, true] {   // the read fails, or the app answers "none" all round and has two windows
+      setUp()
+      mac.values["field"] = ""
+      mac.keyWindow = nil
+      if answersNone { mac.keyFocusReply = KeyFocus(element: .none, focused: .none, main: .none, onScreen: [7, 8]) }
+      mac.focused = "field"
+      mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]   // the field could be clicked
+      keysLand { "field" }
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+      XCTAssertEqual(e?.code, .needsForeground, "\(answersNone)")
+      XCTAssertEqual(e?.retryable, true, "nothing was sent: \(answersNone)")
+      XCTAssertNil(e?.extra["focus_click"], "\(answersNone)")
+      XCTAssertEqual(e?.detail, "Target does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground")
+      XCTAssertFalse(mac.log.contains("focus field"), "no focus write: \(answersNone)")
+      XCTAssertEqual(clicks, 0, "\(answersNone)")
+      XCTAssertEqual(keysPosted, "", "\(answersNone)")
+    }
   }
 
   // MARK: 5. what the field says afterwards (pure)

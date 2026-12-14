@@ -962,17 +962,13 @@ public final class Runner<P: Platform> {
       } catch let refused as ScreenError where refused.code == .needsForeground {
         // Typing by ref into a window that is not the app's key window: accessibility focus alone leaves the keyboard
         // where it was, so the middle of the field gets a window-targeted click, then the key window is read again.
-        guard a.op == .type, let element, let info = elementInfo,
+        // Only where the app names another window as the one with its keyboard. One that does not say which window
+        // has it gets no focus write and no click: nothing read after them would tell where the keys go, so the
+        // refusal stays the one that sent nothing.
+        guard a.op == .type, let element, let info = elementInfo, keysGoToAnotherWindow(w),
               try focusFieldByClick(a, w, element, info, start: start, d) else { throw refused }
-        // The click went. A window that is still not key gets no key, and the refusal says that a click did go. When
-        // the app names another window, the click was seen to change nothing, so another way may be tried. When it
-        // does not say which window has its keyboard, what the click did is not known.
-        do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground {
-          var after = still.extra
-          after["focus_click"] = true
-          if after["reason"] == nil { after["reason"] = keysGoToAnotherWindow(w) ? "focus_elsewhere" : "delivery_unknown" }
-          throw ScreenError(.needsForeground, "\(still.detail); the field was clicked once, so read the window first", retryable: false, extra: after)
-        }
+        // The click went. A window that is still not key gets no key, and the refusal says that a click did go.
+        do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground { throw stillNotKey(w, still) }
         extra["focus_click"] = true
       }
       d.left = true
@@ -2418,9 +2414,12 @@ public final class Runner<P: Platform> {
           else {
             do { try checkKeyWindow(w) } catch let refused as ScreenError where refused.code == .needsForeground {
               // As for a type by ref, a click in the field can make its window the key one. Only where the caller
-              // asked for the keys: a repair does not reach into a window that is not key.
-              guard !repair, try focusFieldByClick(a, w, e, info, start: start, d), (try? checkKeyWindow(w)) != nil else { throw refused }
+              // asked for the keys (a repair does not reach into a window that is not key), and only where the app
+              // names another window as the one with its keyboard: one that does not say gets no click.
+              guard !repair, keysGoToAnotherWindow(w), try focusFieldByClick(a, w, e, info, start: start, d) else { throw refused }
               extra["focus_click"] = true
+              // The click went. A window that is still not key gets no key, and the refusal says that a click did go.
+              do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground { throw stillNotKey(w, still) }
             }
           }
           d.left = true
