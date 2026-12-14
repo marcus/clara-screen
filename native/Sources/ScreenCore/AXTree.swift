@@ -693,11 +693,62 @@ public enum AXTree {
     dialogRoles.contains(i.role) || dialogRoles.contains(i.subrole) || webDialogSubroles.contains(i.subrole)
   }
 
-  /// Whether an element lies wholly outside the viewport a walk is clipped to. One with no frame, or an empty one,
-  /// is not placed anywhere, so it is not outside.
-  static func isOutside(_ info: NodeInfo, _ clip: CGRect?) -> Bool {
-    guard let f = info.frame, let clip else { return false }
-    return f.width > 0 && f.height > 0 && !f.intersects(clip)
+  /// A parent as the test for "in view" sees it: its role and its frame. `role` is nil for one that could not be read.
+  public struct Above {
+    public var role: String?
+    public var frame: CGRect?
+    public init(role: String?, frame: CGRect?) { self.role = role; self.frame = frame }
+    /// An element a walk has read: a popover known by its subrole is one all the same.
+    init(_ info: NodeInfo) { self.init(role: info.subrole == "AXPopover" ? "AXPopover" : info.role, frame: info.frame) }
+  }
+
+  /// Whether an element is in view: the one test a read and an act share. A read leaves out, or marks `offscreen`,
+  /// what this calls out of view, and `scroll_to` says `visible` by it.
+  ///
+  /// `above` is the element's parents, nearest first, as far as they are known. The walk up them ends at a window,
+  /// an application, or what else an element is shown in (a sheet, a dialog, a popover, a menu), and at most 64 are
+  /// looked at. `viewport` is the frame of the window. A popover the walk ends at takes its place where it has a
+  /// frame that meets it: a popover hangs over the edge of its window, and what is in it shows there. A sheet lies
+  /// on its window and can be wider than it, so what is in a sheet shows in the sheet's frame as well as in the
+  /// window's.
+  ///
+  ///   false  out of view: the frame misses the viewport, or a scroll area above it (a row its list hides, a page
+  ///          scrolled under a toolbar), or that scroll area has no extent
+  ///   true   in view: it meets the viewport and every parent up to the window
+  ///   nil    the frames cannot say. The element has no frame or an empty one, so it is not placed anywhere. Or one
+  ///          of the parents could not be read, or they end before a window. Or the frame misses a parent that is
+  ///          not a scroll area (a box on a page that clips its rows and one that lets them show past its edge read
+  ///          the same). Or it is a point thick or thinner, which is what a browser that clips its own frames
+  ///          reports for an element its list hides, and what a rule across a page is.
+  ///
+  /// Only `false` is out of view. A read lists what is `nil` as it lists what is `true`.
+  public static func inView<S: Sequence>(_ frame: CGRect?, viewport: CGRect, above: S) -> Bool? where S.Element == Above {
+    guard let f = frame, f.width > 0, f.height > 0 else { return nil }
+    var shownIn = viewport
+    var sheet: CGRect?   // the frame of the sheet the element is in, where that says more than the window's
+    var sure = min(f.width, f.height) > 1
+    var top = false   // the walk reached the window, or what else the element is shown in
+    var looked = 0
+    for parent in above {
+      looked += 1
+      if looked > 64 { break }
+      guard let role = parent.role else { sure = false; continue }
+      if role == "AXWindow" || role == "AXApplication" || surfaceRoles.contains(role) {
+        top = true
+        if let pf = parent.frame, !pf.isEmpty, pf.intersects(viewport) {
+          if role == "AXPopover" { shownIn = pf } else if role == "AXSheet" { sheet = pf }
+        }
+        break
+      }
+      guard let pf = parent.frame else { sure = false; continue }
+      if role == "AXScrollArea" {
+        if pf.isEmpty || !f.intersects(pf) { return false }
+      } else if !pf.isEmpty, !f.intersects(pf) {
+        sure = false
+      }
+    }
+    guard f.intersects(shownIn) || (sheet.map { f.intersects($0) } ?? false) else { return false }
+    return sure && top ? true : nil
   }
 
   /// A popover attached to this tree may extend beyond its host. Only that branch
@@ -800,22 +851,24 @@ public enum AXTree {
   }
 
   /// Walks from `root`, giving each listed element a ref through `ref`. `clip` is the window's frame in global points;
-  /// elements entirely outside it are skipped with their subtree and counted (`Result.offscreen`), or with
-  /// `Options.offscreen` listed with the mark `offscreen` on their line. `surface` is an open menu the app shows outside the
+  /// elements out of view (`inView`: outside it, or outside a scroll area above them) are skipped with their subtree
+  /// and counted (`Result.offscreen`), or with `Options.offscreen` listed with the mark `offscreen` on their line.
+  /// `above` is the parents of `root`, nearest first, for a read that starts below the window: what hides the root
+  /// hides it in a read by its ref too. `surface` is an open menu the app shows outside the
   /// window's tree (a context menu hangs off the application): it is read first, unclipped, with up to half the bytes,
   /// and listed after the window under an `open menu:` line. `surfaces` are what is open over the window (sheets,
   /// dialogs, popovers, menus): they lead the text under an `open surfaces:` line, so a modal overlay is never missed.
   public static func render<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, maxDepth: Int,
                                          options: Options = Options(), surface: S.Element? = nil, surfaces: [S.Element] = [],
-                                         ref: (S.Element) -> String) -> Result {
+                                         above: [Above] = [], ref: (S.Element) -> String) -> Result {
     render(root: root, source: source, clip: clip, maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface,
-           surfaces: surfaces) { e, _ in ref(e) }
+           surfaces: surfaces, above: above) { e, _ in ref(e) }
   }
 
   /// As above, with each listed element's info passed to `ref`, so a ref table can record its role and label.
   public static func render<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, maxDepth: Int,
                                          options: Options = Options(), surface: S.Element? = nil, surfaces: [S.Element] = [],
-                                         ref: (S.Element, NodeInfo) -> String) -> Result {
+                                         above: [Above] = [], ref: (S.Element, NodeInfo) -> String) -> Result {
     let scoped = options.includeRoot
     // Open surfaces first: a few short lines, at most a quarter of the bytes.
     var head = "", surfaceList: [(ref: String, info: NodeInfo)] = []
@@ -853,7 +906,7 @@ public enum AXTree {
     // A skeleton with nothing but its root line falls through to the ordinary read below.
     var skeletonCuts: [CutLine] = []
     if options.skeleton, var res = renderSkeleton(root: root, source: source, clip: clip, maxBytes: max(0, maxBytes - head.utf8.count),
-                                                  options: options, cuts: &skeletonCuts, ref: ref) {
+                                                  options: options, above: above, cuts: &skeletonCuts, ref: ref) {
       // Its own notes are part of its text already, after its lines.
       let all = headCuts + skeletonCuts.map { var l = $0; l.start += head.utf8.count; return l }
       (res.text, res.clipped, _) = finish(head + res.text, all, tail: "")
@@ -896,14 +949,26 @@ public enum AXTree {
       if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count, cuts.count)) }
       out += line
     }
+    // The elements the walk is under, the root's first: with `above`, the parents of the one it is looking at.
+    var under: [Above] = []
+    /// Out of view, by the one test for it. A walk with no clip (a menu bar, an open menu) has no view to be out of.
+    func isAway(_ info: NodeInfo) -> Bool {
+      guard let clip else { return false }
+      let parents = sequence(state: 0) { (i: inout Int) -> Above? in
+        defer { i += 1 }
+        if i < under.count { return under[under.count - 1 - i] }
+        return i - under.count < above.count ? above[i - under.count] : nil
+      }
+      return inView(info.frame, viewport: clip, above: parents) == false
+    }
     func walk(_ e: S.Element, _ info: NodeInfo, depth: Int, raw: Int, indent: Int, limit: Int, parentLabel: String?, context: String?) {
       if stopped || capHit { return }
       visited += 1
       if visited > nodeLimit { truncated = true; stopped = true; nodeHit = true; return }
       if options.expired() { truncated = true; stopped = true; timedOut = true; return }
       if depth > maxDepth || raw > maxRawDepth { return }
-      // Outside the viewport: a clipped walk counts it and goes no further, an offscreen one marks its line.
-      let away = isOutside(info, clip)
+      // Out of view: a clipped walk counts it and goes no further, an offscreen one marks its line.
+      let away = isAway(info)
       if away, !options.offscreen {
         // A page that is out of view is a page all the same: counted, and the window is not said to have none.
         let page = info.role == "AXWebArea"
@@ -912,6 +977,8 @@ public enum AXTree {
         return
       }
       if isSeparator(info) { return }
+      under.append(Above(info))
+      defer { under.removeLast() }
       let inheritedClip = clip
       clip = childClip(info, in: inheritedClip)
       defer { clip = inheritedClip }
@@ -1234,17 +1301,30 @@ public enum AXTree {
   /// where a count alone gives nothing to act on and the ordinary read fits. No ref is given out then.
   /// `cuts` gets the lines that cut a text; the caller counts them and says so after this text (`render`).
   static func renderSkeleton<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, options: Options,
-                                          cuts: inout [CutLine], ref: (S.Element, NodeInfo) -> String) -> Result? {
+                                          above: [Above] = [], cuts: inout [CutLine], ref: (S.Element, NodeInfo) -> String) -> Result? {
     typealias Entry = SkeletonEntry<S.Element>
     let unansweredBefore = source.unanswered
     var entries: [Entry] = []
     var visited = 1
     let flags = SkeletonFlags()
     var seen: Set<S.Element> = [root]
+    // As in `render`: the elements the walk is under, and the one test for what is out of view.
+    var under: [Above] = []
+    func isAway(_ info: NodeInfo, _ clip: CGRect?) -> Bool {
+      guard let clip else { return false }
+      let parents = sequence(state: 0) { (i: inout Int) -> Above? in
+        defer { i += 1 }
+        if i < under.count { return under[under.count - 1 - i] }
+        return i - under.count < above.count ? above[i - under.count] : nil
+      }
+      return inView(info.frame, viewport: clip, above: parents) == false
+    }
     func walk(_ e: S.Element, _ info: NodeInfo, raw: Int, level: Int, parentLabel: String?, inheritedClip: CGRect?) -> (Int, Int) {
       let clip = childClip(info, in: inheritedClip)
       var total = 0, actionable = 0
       if raw + 1 > maxRawDepth || info.secure || flags.stopped { return (0, 0) }
+      under.append(Above(info))
+      defer { under.removeLast() }
       // Large collections (e.g. a 5,000-row table) are sampled lazily through visibleRows or one page instead of
       // reading every row's AXInfo up front; unread rows still count toward the container's total.
       let children: [S.Element]
@@ -1282,7 +1362,7 @@ public enum AXTree {
         visited += 1
         if visited > maxNodes { flags.stopped = true; break }
         if options.expired() { flags.stopped = true; flags.timedOut = true; break }
-        let away = isOutside(ci, clip)
+        let away = isAway(ci, clip)
         if away, !options.offscreen { flags.outside += 1; continue }
         if isSeparator(ci) { continue }
         let zero = !options.allowZeroFrame && (ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)

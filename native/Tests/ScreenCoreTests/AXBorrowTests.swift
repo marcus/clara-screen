@@ -1208,6 +1208,34 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertLessThan(pauses, 10)
   }
 
+  func testScrollToTakesAPopoverAsTheViewOfWhatIsInIt() throws {
+    // A popover hangs over the edge of its window (x 100 to 700): a row in it past that edge is on screen, and a
+    // read lists it as in view. One test for both.
+    let over = CGRect(x: 720, y: 200, width: 60, height: 30)
+    listed(over, list: NodeInfo(role: "AXPopover", frame: CGRect(x: 600, y: 150, width: 300, height: 200)))
+    var r = try verb("item", "scroll_to")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    // A list inside the popover hides what it hides.
+    mac.nodes["inner"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 600, y: 150, width: 100, height: 200))
+    mac.parents["item"] = "inner"; mac.parents["inner"] = "list"
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, false)
+    // A popover that does not meet the window is not one of its own, and outside the window is out of view.
+    listed(over, list: NodeInfo(role: "AXPopover", frame: CGRect(x: 710, y: 150, width: 300, height: 200)))
+    r = try verb("item", "scroll_to")
+    XCTAssertEqual(r["visible"] as? Bool, false)
+  }
+
+  func testScrollToTakesASheetAsTheViewOfWhatIsInItToo() throws {
+    // A sheet wider than its window (x 100 to 700): a row in it past that edge is where the sheet shows it.
+    let over = CGRect(x: 720, y: 200, width: 60, height: 30)
+    listed(over, list: NodeInfo(role: "AXSheet", frame: CGRect(x: 50, y: 150, width: 800, height: 200)))
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, true)
+    // A menu is held to the window, as it was.
+    listed(over, list: NodeInfo(role: "AXMenu", frame: CGRect(x: 50, y: 150, width: 800, height: 200)))
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, false)
+  }
+
   // MARK: 5. choose: a dropdown brought to an option by its text
 
   private let slot = CGRect(x: 150, y: 150, width: 120, height: 24)
