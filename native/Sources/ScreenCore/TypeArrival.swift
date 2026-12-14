@@ -80,24 +80,57 @@ public enum TypingWatch {
 
 // MARK: focus on the field
 
+/// What an app answers when it is asked for its focused element.
+public enum FocusReading<E: Equatable>: Equatable {
+  case named(E)   // it names this element
+  case nothing    // it answers that it has no focused element
+  case unread     // the read failed or was not answered: nothing is known about where the keyboard is
+
+  /// What one accessibility read of the focused element says. `code` is the AXError of the read. Only an app that
+  /// answers that it has no value counts as naming nothing. A timeout or any other failure is unread, so an app
+  /// that is busy or hung never reads as an app with nothing focused.
+  public static func read(code: Int32, element: E?) -> FocusReading<E> {
+    switch code {
+    case AXCode.success: return element.map(FocusReading.named) ?? .unread
+    case AXCode.noValue, AXCode.attributeUnsupported: return .nothing
+    default: return .unread
+    }
+  }
+}
+
 /// Where an app's keyboard focus is, set against the field a `type` names.
 public enum FieldFocus: Equatable {
   case onField     // the app names the field, or something inside it, as its focused element
   case around      // it names something the field is inside (a window, a web area, a group): not where in it
   case elsewhere   // it names another element: keys would go there
-  case unknown     // it names no focused element
+  case nothing     // it answers that it has no focused element
+  case unread      // it did not answer: where the keyboard is could not be told
 
-  /// `focused` is the app's focused element, `above` the elements it is inside and `under` the elements the field
-  /// is inside, each nearest first. Only an element off the field's own branch of the tree is evidence that keys
-  /// would go somewhere else: an address bar, another input, a list. An app that names the window or the page the
-  /// field is in has not said the field lacks the keyboard, and some apps never name anything finer. A field's own
-  /// AXFocused is not asked: a web field reports the page's focus while the address bar has the keyboard, and an Open
-  /// panel reports it on dozens of cells.
-  public static func judge<E: Equatable>(field: E, focused: E?, above: [E], under: [E]) -> FieldFocus {
-    guard let focused else { return .unknown }
-    if focused == field || above.contains(field) { return .onField }
-    return under.contains(focused) ? .around : .elsewhere
+  /// `focused` is the app's answer for its focused element, `above` the elements that one is inside and `under` the
+  /// elements the field is inside, each nearest first. Only an element off the field's own branch of the tree is
+  /// evidence that keys would go somewhere else: an address bar, another input, a list. An app that names the
+  /// window or the page the field is in has not said the field lacks the keyboard, and some apps never name
+  /// anything finer. A read that failed is not an answer of any kind. A field's own AXFocused is not asked: a web
+  /// field reports the page's focus while the address bar has the keyboard, and an Open panel reports it on dozens
+  /// of cells.
+  public static func judge<E: Equatable>(field: E, focused: FocusReading<E>, above: [E], under: [E]) -> FieldFocus {
+    switch focused {
+    case .unread: return .unread
+    case .nothing: return .nothing
+    case .named(let focused):
+      if focused == field || above.contains(field) { return .onField }
+      return under.contains(focused) ? .around : .elsewhere
+    }
   }
+}
+
+/// What the looks of one act have learned about a field and the app's focus.
+struct FieldWatch<E> {
+  /// What the field is inside, nearest first. Read once, and only when the app names something that is neither the
+  /// field nor inside it.
+  var under: [E]?
+  /// The other element the app named as its focus at some look, if it named one.
+  var other: E?
 }
 
 /// One step toward typing into a named field.
@@ -105,19 +138,29 @@ public enum FocusStep: Equatable {
   case type      // send the text
   case axFocus   // write AXFocused on the field
   case click     // click the middle of the field
-  case refuse    // the keyboard is somewhere else and nothing more can bring it here: nothing is typed
+  case refuse    // nothing shows the keyboard on the field and nothing more can bring it there: nothing is typed
 
   /// What to do next. `wrote` is nil until AXFocused has been written, then whether the field took it; `clicked` is
-  /// whether the field has been clicked for focus. A field the app already names as its focus is typed into with
-  /// nothing written. One that refuses the write, or takes it while the app goes on naming another element, is
-  /// clicked once. After that, an app that still names another element gets no keys. An app that names no focused
-  /// element, or only something the field is inside, cannot confirm anything, so the write it took, or the click,
-  /// stands.
-  public static func next(_ focus: FieldFocus, wrote: Bool?, clicked: Bool) -> FocusStep {
-    if focus == .onField { return .type }
-    guard let wrote else { return .axFocus }
-    if !clicked, focus == .elsewhere || !wrote { return .click }
-    return focus == .elsewhere ? .refuse : .type
+  /// whether the field has been clicked for focus; `namedOther` is whether the app has named another element as
+  /// its focus at any look of this act.
+  ///
+  /// A field the app already names as its focus is typed into with nothing written. One that refuses the write, or
+  /// takes it while the app goes on naming another element, is clicked once. After that, an app that still names
+  /// another element gets no keys. An app that names only something the field is inside cannot confirm anything,
+  /// so the write it took, or the click, stands. So it does for an app that says it has no focused element, unless
+  /// it named another element earlier: then the keyboard was known to be somewhere else, and silence does not show
+  /// that it moved. An app that did not answer is never typed into: a failed read is "could not tell", not "nothing
+  /// is focused", and no write or click is sent on it either.
+  public static func next(_ focus: FieldFocus, wrote: Bool?, clicked: Bool, namedOther: Bool = false) -> FocusStep {
+    switch focus {
+    case .onField: return .type
+    case .unread: return .refuse
+    case .elsewhere, .around, .nothing:
+      guard let wrote else { return .axFocus }
+      let against = focus == .elsewhere || (focus == .nothing && namedOther)
+      if !clicked, against || !wrote { return .click }
+      return against ? .refuse : .type
+    }
   }
 }
 
@@ -193,23 +236,34 @@ extension Runner {
     return out
   }
 
-  /// Where the app's keyboard focus is, set against `field`. `under` is what the field is inside, read once an act
-  /// and only when the app names something that is neither the field nor inside it.
-  func fieldFocus(_ field: P.Element, pid: Int32, under: inout [P.Element]?) -> FieldFocus {
-    guard let focused = platform.focusedElement(pid: pid) else { return .unknown }
+  /// Where the app's keyboard focus is, set against `field`: one look. What the looks of an act learn is kept in
+  /// `watch`, so that a later look knows the app named another element at an earlier one.
+  func fieldFocus(_ field: P.Element, pid: Int32, _ watch: inout FieldWatch<P.Element>) -> FieldFocus {
+    let reading = platform.focusReading(pid: pid)
+    guard case .named(let focused) = reading else { return FieldFocus.judge(field: field, focused: reading, above: [], under: []) }
     if focused == field { return .onField }
     let above = holders(of: focused, upTo: 8)
-    if !above.contains(field), under == nil { under = holders(of: field, upTo: 64) }
-    return FieldFocus.judge(field: field, focused: focused, above: above, under: under ?? [])
+    if !above.contains(field), watch.under == nil { watch.under = holders(of: field, upTo: 64) }
+    let focus = FieldFocus.judge(field: field, focused: reading, above: above, under: watch.under ?? [])
+    if focus == .elsewhere { watch.other = focused }
+    return focus
   }
 
-  /// The same, read again for up to 0.3 s while the app names something that is not the field: a focus write or a
-  /// click can take a moment to show. An app that names no focused element is not waited for.
-  func settledFieldFocus(_ field: P.Element, pid: Int32, under: inout [P.Element]?) -> FieldFocus {
-    var focus = fieldFocus(field, pid: pid, under: &under), looks = 6
-    while focus == .elsewhere || focus == .around, looks > 0 {
+  /// The same, read again for up to 0.3 s while the answer is not one to act on: the app names something that is not
+  /// the field (a focus write or a click can take a moment to show), or it names nothing after naming another
+  /// element. An app that only ever says it has no focused element is not waited for. One that does not answer is
+  /// asked once more and no further: a read that times out takes seconds.
+  func settledFieldFocus(_ field: P.Element, pid: Int32, _ watch: inout FieldWatch<P.Element>) -> FieldFocus {
+    var focus = fieldFocus(field, pid: pid, &watch), looks = 6, unanswered = 0
+    while looks > 0 {
+      if focus == .unread {
+        unanswered += 1
+        if unanswered > 1 { break }
+      } else if !(focus == .elsewhere || focus == .around || (focus == .nothing && watch.other != nil)) {
+        break
+      }
       platform.pause(0.05)
-      focus = fieldFocus(field, pid: pid, under: &under)
+      focus = fieldFocus(field, pid: pid, &watch)
       looks -= 1
     }
     return focus
@@ -221,24 +275,42 @@ extension Runner {
     TypedReadback.mirrors(role: (known ?? platform.info(e))?.role ?? "")
   }
 
+  /// An element by role and label, never by what is in it. A password field is only ever called that.
+  static func called(_ i: NodeInfo) -> String {
+    if i.secure { return "a password field" }
+    let label = AXTree.displayLabel(i)
+    return AXTree.shortRole(i.role) + (label.isEmpty ? "" : " \"\(AXTree.clean(label, 40))\"")
+  }
+
   /// The refusal for a field the keyboard would not come to. No key went, so the same call is safe to send again;
   /// `focus_click` says a click at the field did go. In the background it is needs_foreground: a real click can move
   /// the focus where a click sent to the window is ignored. Typing without a target is not offered as the way out,
   /// since those keys go to whatever the app does name. The element that kept the focus is named by role and label,
-  /// never by what is in it.
-  func focusElsewhere(_ w: WindowInfo, _ field: NodeInfo, foreground: Bool, clicked: Bool) -> ScreenError {
-    func name(_ i: NodeInfo) -> String {
-      if i.secure { return "a password field" }
-      let label = AXTree.displayLabel(i)
-      return AXTree.shortRole(i.role) + (label.isEmpty ? "" : " \"\(AXTree.clean(label, 40))\"")
-    }
-    let held = platform.focusedElement(pid: w.pid).flatMap { platform.info($0) }.map(name) ?? "another element"
+  /// never by what is in it. `other` is the element the app named at an earlier look, for an app that names nothing
+  /// now: the keyboard was there, and nothing shows that it moved.
+  func focusElsewhere(_ w: WindowInfo, _ field: NodeInfo, other: P.Element? = nil, foreground: Bool, clicked: Bool) -> ScreenError {
+    let now = platform.focusedElement(pid: w.pid)
+    let held = (now ?? other).flatMap { platform.info($0) }.map(Self.called) ?? "another element"
+    let what = now == nil && other != nil
+      ? "\(w.app) had its keyboard focus on \(held) and does not say that it moved to \(Self.called(field))"
+      : "\(w.app) kept its keyboard focus on \(held), not on \(Self.called(field))"
     let next = foreground ? "read the window before typing again" : "retry with method foreground"
     var extra: JSON = ["reason": "focus_elsewhere"]
     if clicked { extra["focus_click"] = true }
-    return ScreenError(foreground ? .failed : .needsForeground,
-                       "\(w.app) kept its keyboard focus on \(held), not on \(name(field)), so nothing was typed; \(next)",
-                       retryable: true, extra: extra)
+    return ScreenError(foreground ? .failed : .needsForeground, "\(what), so nothing was typed; \(next)", retryable: true, extra: extra)
+  }
+
+  /// The refusal for an app that did not answer when it was asked which element has its keyboard focus. A read that
+  /// failed is not an app with nothing focused: where the keys would go could not be told, so none went. With no
+  /// click sent the same call is safe to send again (at most a focus write went, which the same call repeats).
+  /// `focus_click` says a click at the field had gone before the app stopped answering, and then it is not: the
+  /// window has to be read first.
+  func focusUnread(_ w: WindowInfo, _ field: NodeInfo, clicked: Bool) -> ScreenError {
+    var extra: JSON = ["reason": "focus_unknown"]
+    if clicked { extra["focus_click"] = true }
+    let next = clicked ? "the field was clicked once, so read the window before typing again" : "it may be busy, so send the call again"
+    return ScreenError(.failed, "\(w.app) did not answer which element has its keyboard focus, so nothing was typed into \(Self.called(field)); \(next)",
+                       retryable: !clicked, extra: extra)
   }
 
   /// Text that went out and does not show in the one-line field it was meant for. It may have happened somewhere,

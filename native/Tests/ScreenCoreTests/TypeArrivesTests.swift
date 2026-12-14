@@ -195,15 +195,28 @@ final class TypeArrivesTests: XCTestCase {
 
   func testFocusIsOnTheFieldWhenTheAppNamesItOrSomethingInsideIt() {
     let under = ["form", "web", "window"]   // what the field is inside, nearest first
-    XCTAssertEqual(FieldFocus.judge(field: "field", focused: "field", above: [], under: under), .onField)
-    XCTAssertEqual(FieldFocus.judge(field: "field", focused: "editor", above: ["group", "field", "form"], under: under), .onField, "a combo box's own text")
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("field"), above: [], under: under), .onField)
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("editor"), above: ["group", "field", "form"], under: under), .onField, "a combo box's own text")
     // Another element, off the field's branch of the tree (an address bar, another input): keys would go there.
-    XCTAssertEqual(FieldFocus.judge(field: "field", focused: "other", above: ["toolbar", "window"], under: under), .elsewhere)
-    XCTAssertEqual(FieldFocus.judge(field: "field", focused: "other", above: ["form", "web", "window"], under: under), .elsewhere, "a neighbour in the same form")
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("other"), above: ["toolbar", "window"], under: under), .elsewhere)
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("other"), above: ["form", "web", "window"], under: under), .elsewhere, "a neighbour in the same form")
     // The page or the window the field is in: the app has not said where in it the keyboard is.
-    XCTAssertEqual(FieldFocus.judge(field: "field", focused: "web", above: ["window"], under: under), .around)
-    XCTAssertEqual(FieldFocus.judge(field: "field", focused: "window", above: [], under: under), .around)
-    XCTAssertEqual(FieldFocus.judge(field: "field", focused: nil as String?, above: [], under: under), .unknown)
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("web"), above: ["window"], under: under), .around)
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("window"), above: [], under: under), .around)
+    // An app that says it has no focused element, and one that did not answer, are two different things.
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: FocusReading<String>.nothing, above: [], under: under), .nothing)
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: FocusReading<String>.unread, above: [], under: under), .unread)
+  }
+
+  func testOnlyAnAppThatAnswersItHasNoneCountsAsNamingNoFocusedElement() {
+    XCTAssertEqual(FocusReading.read(code: AXCode.success, element: "field"), .named("field"))
+    XCTAssertEqual(FocusReading<String>.read(code: AXCode.noValue, element: nil), .nothing)
+    XCTAssertEqual(FocusReading<String>.read(code: AXCode.attributeUnsupported, element: nil), .nothing)
+    // A timeout, a hung app, a lost grant, an element that is gone: nothing is known, and that is not "nothing".
+    for code in [AXCode.cannotComplete, AXCode.failure, AXCode.invalidUIElement, AXCode.apiDisabled, AXCode.notImplemented, AXCode.illegalArgument] {
+      XCTAssertEqual(FocusReading<String>.read(code: code, element: nil), .unread, "\(code)")
+    }
+    XCTAssertEqual(FocusReading<String>.read(code: AXCode.success, element: nil), .unread, "a success with nothing usable in it")
   }
 
   func testTheNextStepTowardTyping() {
@@ -213,11 +226,11 @@ final class TypeArrivesTests: XCTestCase {
     }
     // Not on it and nothing tried: the accessibility focus write goes first.
     XCTAssertEqual(FocusStep.next(.elsewhere, wrote: nil, clicked: false), .axFocus)
-    XCTAssertEqual(FocusStep.next(.unknown, wrote: nil, clicked: false), .axFocus)
+    XCTAssertEqual(FocusStep.next(.nothing, wrote: nil, clicked: false), .axFocus)
     XCTAssertEqual(FocusStep.next(.around, wrote: nil, clicked: false), .axFocus)
-    XCTAssertEqual(FocusStep.next(.unknown, wrote: nil, clicked: true), .axFocus, "a click that made the window key says nothing of the field")
+    XCTAssertEqual(FocusStep.next(.nothing, wrote: nil, clicked: true), .axFocus, "a click that made the window key says nothing of the field")
     // The field refused the write: click it, once.
-    XCTAssertEqual(FocusStep.next(.unknown, wrote: false, clicked: false), .click)
+    XCTAssertEqual(FocusStep.next(.nothing, wrote: false, clicked: false), .click)
     XCTAssertEqual(FocusStep.next(.elsewhere, wrote: false, clicked: false), .click)
     XCTAssertEqual(FocusStep.next(.around, wrote: false, clicked: false), .click)
     // It took the write and the app goes on naming another element: click it, once.
@@ -225,12 +238,28 @@ final class TypeArrivesTests: XCTestCase {
     // After the click, an app that still names another element gets no keys.
     XCTAssertEqual(FocusStep.next(.elsewhere, wrote: true, clicked: true), .refuse)
     XCTAssertEqual(FocusStep.next(.elsewhere, wrote: false, clicked: true), .refuse)
-    // An app that names no focused element, or only something the field is inside, confirms nothing and denies
-    // nothing: the write it took, or the click, stands.
-    for vague in [FieldFocus.unknown, .around] {
+    // An app that says it has no focused element, or names only something the field is inside, confirms nothing
+    // and denies nothing: the write it took, or the click, stands.
+    for vague in [FieldFocus.nothing, .around] {
       XCTAssertEqual(FocusStep.next(vague, wrote: true, clicked: false), .type)
       XCTAssertEqual(FocusStep.next(vague, wrote: true, clicked: true), .type)
       XCTAssertEqual(FocusStep.next(vague, wrote: false, clicked: true), .type)
+    }
+    // Unless it named another element earlier in the act. Then the keyboard was known to be somewhere else, and
+    // an app that names nothing now has not said that it moved: one click, and after it no key.
+    XCTAssertEqual(FocusStep.next(.nothing, wrote: true, clicked: false, namedOther: true), .click)
+    XCTAssertEqual(FocusStep.next(.nothing, wrote: true, clicked: true, namedOther: true), .refuse)
+    XCTAssertEqual(FocusStep.next(.nothing, wrote: false, clicked: true, namedOther: true), .refuse)
+    // The page the field is in, named after another element was: the keyboard left that element for the field's page.
+    XCTAssertEqual(FocusStep.next(.around, wrote: true, clicked: true, namedOther: true), .type)
+    XCTAssertEqual(FocusStep.next(.onField, wrote: true, clicked: true, namedOther: true), .type)
+    // An app that did not answer: nothing is typed, written or clicked on it, at any point.
+    for wrote in [nil, true, false] as [Bool?] {
+      for clicked in [false, true] {
+        for namedOther in [false, true] {
+          XCTAssertEqual(FocusStep.next(.unread, wrote: wrote, clicked: clicked, namedOther: namedOther), .refuse)
+        }
+      }
     }
   }
 
@@ -309,6 +338,92 @@ final class TypeArrivesTests: XCTestCase {
     let secure = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
     XCTAssertTrue(secure?.detail.contains("kept its keyboard focus on a password field, not on") ?? false)
     XCTAssertFalse(secure?.detail.contains("Passphrase") ?? true)
+  }
+
+  func testAnAppThatDoesNotAnswerWhereItsFocusIsGetsNoKeyAndNothingElse() throws {
+    mac.values["field"] = ""; mac.values["other"] = "harbour"
+    mac.focused = "other"     // where the keyboard is, for all the app says about it
+    mac.focusUnread = true    // and it does not answer: a busy app, a timeout
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    keysLand { "other" }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(e?.retryable, true, "nothing was sent, so the same call is safe to send again")
+    XCTAssertEqual(e?.detail, "Target did not answer which element has its keyboard focus, so nothing was typed into textField \"Cabin note\"; it may be busy, so send the call again")
+    XCTAssertNil(e?.extra["focus_click"])
+    XCTAssertNil(e?.extra["typed_chars"])
+    XCTAssertEqual(keysPosted, "")
+    XCTAssertEqual(clicks, 0, "a read that failed is not a reason to click")
+    XCTAssertFalse(mac.log.contains("focus field"), "nor to write the focus")
+    XCTAssertEqual(mac.values["other"], "harbour")
+    // The same in the foreground, where the window is in front and the element is still not known.
+    try foregroundLease()
+    let front = error { try self.act(.type, self.ref("field")) { $0.text = "hi"; $0.method = .foreground } }
+    XCTAssertEqual(front?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(keysPosted, "")
+  }
+
+  func testAReadThatFailsOnceIsAskedAgain() throws {
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.focusUnread = true
+    mac.onPause = { [unowned self] in self.mac.focusUnread = false }   // the app answers a moment later
+    keysLand { [unowned self] in self.mac.focused }
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(mac.values["field"], "hi")
+    XCTAssertNil(r["focus_confirmed"], "it named the field once it answered")
+    XCTAssertFalse(mac.log.contains("focus field"))
+  }
+
+  /// The case that sent keys to the element the app had just named: the app names another element, the field is
+  /// clicked, and the next read of its focus fails. A failed read is not an app that names nothing.
+  func testAReadThatFailsAfterTheClickIsNotTakenForAnAppThatNamesNothing() throws {
+    for target in ["field", "area"] {
+      setUp()
+      mac.values[target] = ""; mac.values["other"] = "harbour"
+      mac.focused = "other"
+      mac.candidates = [(target, mac.nodes[target]!, false, true, 7)]
+      mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.focusUnread = true } }
+      keysLand { "other" }   // the keyboard never left the other element
+      let e = error { try self.act(.type, self.ref(target)) { $0.text = "hi" } }
+      XCTAssertEqual(e?.code, .failed, target)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown", target)
+      XCTAssertEqual(e?.extra["focus_click"] as? Bool, true, "the refusal says a click went out")
+      XCTAssertEqual(e?.retryable, false, "a click went, so the window is read before anything is sent again")
+      XCTAssertTrue(e?.detail.hasSuffix("the field was clicked once, so read the window before typing again") ?? false, e?.detail ?? "")
+      XCTAssertEqual(keysPosted, "", target)
+      XCTAssertEqual(clicks, 1, target)
+      XCTAssertEqual(mac.values["other"], "harbour", "nothing reached the element the app had named")
+    }
+  }
+
+  func testAnAppThatNamedAnotherElementAndThenNamesNothingGetsNoKey() throws {
+    mac.values["field"] = ""; mac.values["other"] = "harbour"
+    mac.focused = "other"
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onFocus = { [unowned self] _ in self.mac.focused = nil }   // after the write it says it has no focused element
+    keysLand { "other" }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertEqual(e?.extra["focus_click"] as? Bool, true, "the field was clicked once before giving up")
+    XCTAssertEqual(e?.detail, "Target had its keyboard focus on textField \"Search\" and does not say that it moved to textField \"Cabin note\", so nothing was typed; retry with method foreground")
+    XCTAssertEqual(keysPosted, "")
+    XCTAssertEqual(clicks, 1)
+    XCTAssertEqual(mac.values["other"], "harbour")
+    // The same app naming the field after the click is typed into.
+    setUp()
+    mac.values["field"] = ""
+    mac.focused = "other"
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onFocus = { [unowned self] _ in self.mac.focused = nil }
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.focused = "field" } }
+    keysLand { [unowned self] in self.mac.focused }
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["focus_click"] as? Bool, true)
+    XCTAssertNil(r["focus_confirmed"])
+    XCTAssertEqual(mac.values["field"], "hi")
   }
 
   func testAFieldTheAppAlreadyNamesIsTypedIntoWithNothingWritten() throws {

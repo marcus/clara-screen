@@ -180,6 +180,13 @@ final class MacPlatform: Platform {
     return AX.sheetHost(surface)
   }
   func focusedElement(pid: Int32) -> El? { AX.focusedElement(pid: pid).map(El.init) }
+  /// The same read with its error kept: only an app that answers that it has no focused element names nothing, and
+  /// a timeout or any other failure is unread (FocusReading.read).
+  func focusReading(pid: Int32) -> FocusReading<El> {
+    var value: AnyObject?
+    let code = AXUIElementCopyAttributeValue(AX.app(pid), kAXFocusedUIElementAttribute as CFString, &value).rawValue
+    return FocusReading.read(code: code, element: AX.element(value).map(El.init))
+  }
 
   func setFocused(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success }
   func setSelected(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success }

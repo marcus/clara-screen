@@ -204,7 +204,10 @@ final class FakeMac: Platform {
   func elementWindowIDs(_ e: String) -> Set<UInt32> { elementWindowSets[e] ?? elementWindows[e].map { [$0] } ?? [] }
   /// The app's focused element; nil when it cannot be read.
   var focused: String?
-  func focusedElement(pid: Int32) -> String? { focused }
+  /// The app does not answer when asked for its focused element (a busy app, a timeout): every such read fails.
+  var focusUnread = false
+  func focusedElement(pid: Int32) -> String? { focusUnread ? nil : focused }
+  func focusReading(pid: Int32) -> FocusReading<String> { focusUnread ? .unread : focused.map(FocusReading.named) ?? .nothing }
   /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
   var blockerList: [Blocker] = []
   func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); return blockerList }

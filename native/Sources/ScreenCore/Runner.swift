@@ -197,6 +197,9 @@ public protocol Platform: AnyObject {
   func sheetHost(_ e: Element) -> UInt32?
   /// The app's focused element, for telling whether a click by point moved the keyboard focus; nil when unknown.
   func focusedElement(pid: Int32) -> Element?
+  /// The app's answer for its focused element, with a read that failed kept apart from an app that says it has
+  /// none (FocusReading.read): typing into a named field is decided on it.
+  func focusReading(pid: Int32) -> FocusReading<Element>
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
@@ -294,6 +297,7 @@ public extension Platform {
   func elementWindowIDs(_ e: Element) -> Set<UInt32> { elementWindowID(e).map { [$0] } ?? [] }
   func sheetHost(_ e: Element) -> UInt32? { nil }
   func focusedElement(pid: Int32) -> Element? { nil }
+  func focusReading(pid: Int32) -> FocusReading<Element> { focusedElement(pid: pid).map(FocusReading.named) ?? .nothing }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
@@ -1640,9 +1644,11 @@ public final class Runner<P: Platform> {
   /// there. The app's own answer decides (FocusStep.next). A field it already names as its focus is typed into with
   /// nothing written, since Safari comes forward for a moment on every AXFocused write to a web field. Otherwise the
   /// field is focused through accessibility, and clicked at its middle when it refuses that or the app goes on
-  /// naming another element. An app that still names another element gets no keys. `focus_confirmed: false` in the
-  /// reply means the app did not name the field (it named nothing, or only something the field is inside), so the
-  /// keys went on the strength of the write or the click alone.
+  /// naming another element. An app that still names another element gets no keys, and neither does one that named
+  /// another element and then names nothing. An app that does not answer where its focus is gets no key at any
+  /// point: a read that failed is not an app with nothing focused. `focus_confirmed: false` in the reply means the
+  /// app did not name the field (it said it has no focused element, or named only something the field is inside),
+  /// so the keys went on the strength of the write or the click alone.
   /// Anything else keeps the old rule (`confirmsFocus`): focus it, and fail if it refuses.
   private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
                             foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
@@ -1652,31 +1658,35 @@ public final class Runner<P: Platform> {
     }
     var wrote: Bool?
     var clicked = extra["focus_click"] != nil
-    var under: [P.Element]?
-    var focus = fieldFocus(e, pid: w.pid, under: &under)
+    var watch = FieldWatch<P.Element>()
+    var focus = fieldFocus(e, pid: w.pid, &watch)
+    // An app that did not answer is asked again for a moment before anything is decided on it.
+    if focus == .unread { focus = settledFieldFocus(e, pid: w.pid, &watch) }
     while true {
-      switch FocusStep.next(focus, wrote: wrote, clicked: clicked) {
+      switch FocusStep.next(focus, wrote: wrote, clicked: clicked, namedOther: watch.other != nil) {
       case .type:
         if focus != .onField {
           extra["focus_confirmed"] = false
           // An app that names nothing was not waited for: give the write a moment to land.
-          if focus == .unknown, wrote == true, !clicked { platform.pause(0.05) }
+          if focus == .nothing, wrote == true, !clicked { platform.pause(0.05) }
         }
         return
       case .axFocus:
         let took = platform.setFocused(e)
         wrote = took
-        focus = took ? settledFieldFocus(e, pid: w.pid, under: &under) : fieldFocus(e, pid: w.pid, under: &under)
+        focus = took ? settledFieldFocus(e, pid: w.pid, &watch) : fieldFocus(e, pid: w.pid, &watch)
+        if focus == .unread, !took { focus = settledFieldFocus(e, pid: w.pid, &watch) }
       case .click:
         guard try focusFieldByClick(a, w, e, info, start: start, foreground: foreground, d) else {
           if wrote == false { throw ScreenError(.failed, "the element refused focus") }
-          throw focusElsewhere(w, info, foreground: foreground, clicked: clicked)
+          throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
         }
         clicked = true
         extra["focus_click"] = true
-        focus = settledFieldFocus(e, pid: w.pid, under: &under)
+        focus = settledFieldFocus(e, pid: w.pid, &watch)
       case .refuse:
-        throw focusElsewhere(w, info, foreground: foreground, clicked: clicked)
+        if focus == .unread { throw focusUnread(w, info, clicked: clicked) }
+        throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
       }
     }
   }
