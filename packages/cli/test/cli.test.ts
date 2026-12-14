@@ -45,6 +45,17 @@ async function run(...argv: string[]): Promise<{ code: number; out: string; err:
   return { code, out: text, err: err.join('\n'), json }
 }
 
+/**
+ * Runs a command line that must be refused as it is read, where it can do nothing should that refusal ever be lost:
+ * no installed app for `setup` or `launch-at-login` to start, and a surface on which `open` and `quit` have no
+ * launcher. On this surface's default they would ask the real one for the app that was named.
+ */
+async function runRefused(...argv: string[]): Promise<{ code: number; out: string; err: string }> {
+  const out: string[] = [], err: string[] = [], nowhere = join(scratch, 'no-apps')
+  const code = await main([...OFF, '--surface', 'headless-cdp', ...argv], line => out.push(line), line => err.push(line), { system: nowhere, user: nowhere })
+  return { code, out: out.join('\n'), err: err.join('\n') }
+}
+
 /** Runs the real file with node, the way a person or an agent would. */
 function shell(file: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => execFile(process.execPath, [file, ...args], { env: ENV, timeout: 20_000 }, (error, stdout, stderr) => resolve({ code: error ? Number((error as { code?: number }).code ?? 1) : 0, stdout, stderr })))
@@ -2001,7 +2012,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
 })
 
 test('a command refuses an option it does not take, with the nearest it does, and exits 2', async () => {
-  const stray = async (...argv: string[]) => { const result = await run(...OFF, ...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err }
+  const stray = async (...argv: string[]) => { const result = await runRefused(...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err }
   assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --on-screen-only and the options every command does\nRun clara-screen help for the commands.')
   assert.match(await stray('ax', '--window', '11', '--exact_name', 'Save'), /ax does not take --exact_name \(did you mean --exact-name\?\)\. It takes --window, --query, /)
   assert.match(await stray('ax', '--window', '11', '--exactName', 'Save', '--refresh', '1'), /--exactName \(did you mean --exact-name\?\), --refresh \(did you mean --fresh\?\)/)
