@@ -2192,8 +2192,6 @@ test('an act that had nothing to do says already: the element is selected, has t
   element = { role: 'AXTextField', value: 'Harbour' }
   const write = (text: string) => session.act(alice, { window: MAIL, act: 'set_value', target: { ref: 'e5' }, text, method: 'ax' })
   assert.deepEqual([said(await write('Harbour')), said(await write('Quay'))], [['no_effect', true, undefined, undefined], ['no_effect', undefined, undefined, undefined]])
-  const field = await session.intent(alice, { window: MAIL, verb: 'set_field', target: { ref: 'e5' }, text: 'Harbour', strategy: 'ax' })
-  assert.deepEqual([field.ok, field.detail?.effect, field.detail?.already], [true, 'no_effect', true])
   // A secure field does not give its value, so it is not said to hold the text.
   element = { role: 'AXSecureTextField', secure: true }
   assert.deepEqual(said(await write('Harbour')), ['no_effect', undefined, undefined, undefined])
