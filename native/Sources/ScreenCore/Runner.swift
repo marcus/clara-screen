@@ -942,7 +942,9 @@ public final class Runner<P: Platform> {
         }
         throw ScreenError(.failed, "\(top.app) is still in front of the target after raising it", retryable: true)
       }
-      if let element, a.op == .type || a.op == .keys { _ = platform.setFocused(element) }
+      // A type into a text field gets its focus from the ladder below, which writes nothing to a field the app
+      // already names. Everything else keeps the write.
+      if let element, a.op == .type || a.op == .keys, !Self.confirmsFocus(a, elementInfo) { _ = platform.setFocused(element) }
       // Put the pointer back, unless the user has taken the mouse meanwhile.
       defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
       if let element, Self.confirmsFocus(a, elementInfo) {

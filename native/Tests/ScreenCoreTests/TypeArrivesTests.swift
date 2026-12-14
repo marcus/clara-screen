@@ -650,6 +650,20 @@ final class TypeArrivesTests: XCTestCase {
     keysLand { "field" }
     _ = try act(.type, ref("field")) { $0.text = "!" }
     XCTAssertFalse(mac.log.contains("focus field"))
+    // In the foreground too: the window comes forward, and the field the app names is left as it is.
+    setUp()
+    try foregroundLease()
+    mac.values["field"] = ""
+    mac.focused = "field"
+    keysLand { "field" }
+    let front = try act(.type, ref("field")) { $0.text = "hi"; $0.method = .foreground }
+    XCTAssertEqual(front["method_used"] as? String, "foreground")
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(mac.values["field"], "hi")
+    // Keys aimed at a ref in the foreground keep the write they had.
+    mac.log = []
+    _ = try act(.keys, ref("field")) { $0.keys = try! Keys.parseSequence("a"); $0.method = .foreground }
+    XCTAssertTrue(mac.log.contains("focus field"))
   }
 
   func testFocusThatShowsAMomentAfterTheWriteIsWaitedFor() throws {
