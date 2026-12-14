@@ -40,6 +40,8 @@ The CLI and MCP read `~/.config/clara-screen/policy.json` on startup if present.
 - A caller binding wins over a trust-tier binding, then the default applies. `--profile` changes only the default. The CLI accepts `--caller` or `CLARA_SCREEN_CALLER`. A caller name is a label supplied by the client. Embedders should derive identities and trust tiers from a trusted host.
 - The helper shares hidden-bundle state across clients. Use consistent exclusions for all clients on a Mac. A hidden app’s content can still appear in another app, a notification or a browser tab.
 
+Each of `bundles`, `callers`, `trustTiers`, `profiles` and the legacy `apps` is an object, and so is the file. Given as anything else, such as a list of apps to hide, it stops the CLI and the MCP server with `bad_config`: read as empty, the list would hide none of them.
+
 Inspect the actual binding and preview a decision from a checkout without opening a window.
 
 ```sh
@@ -48,6 +50,8 @@ node packages/cli/src/cli.ts --socket off --profile readonly policy check --clas
 ```
 
 The preview evaluates rules without requesting approval or acquiring a lease. Check warnings after edits. Restart long-running clients to reload configuration.
+
+A key the file or one of its profiles does not take, such as a misspelt `defaultProfile`, stops the CLI and the MCP server with `bad_config`. A misspelt rule has no stricter reading to fall to: left unread, it is the default instead of the rule that was meant. The error names the key and the one it plainly meant. A key that begins with `$` or `_`, such as `$schema`, `$comment` or `_comment`, is yours: the file and a profile in it may carry them, and they are passed over.
 
 The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.
 

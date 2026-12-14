@@ -273,7 +273,23 @@ test('an empty or missing config parses to the defaults', () => {
   for (const input of [undefined, null, {}, '{}']) {
     assert.deepEqual(parsePolicyConfig(input), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
   }
-  assert.equal(parsePolicyConfig([1]).warnings.length, 1)
+  // A file that holds something else has no rules to fall back on.
+  assert.throws(() => parsePolicyConfig([1]), badConfig)
+})
+
+test('a section that is not an object, or a file that is not one, stops it: read as empty, a list of apps to hide hid none', () => {
+  const said = (input: unknown): string => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); return (error as ScreenRefusal).message } return assert.fail(`read: ${JSON.stringify(input)}`) }
+  const effects = BUILTIN_PROFILES.concurrent.effects
+  assert.equal(said({ bundles: ['com.example.ledger'] }), 'bundles in the policy file is an object, not ["com.example.ledger"]')
+  assert.equal(said('{"callers":"readonly"}'), 'callers in the policy file is an object, not "readonly"')
+  assert.equal(said({ trustTiers: 3 }), 'trustTiers in the policy file is an object, not 3')
+  assert.equal(said({ profiles: [{ name: 'careful', effects }] }), 'profiles in the policy file is an object, not [{"name":"careful","effects":{"observe.m...')
+  assert.equal(said({ apps: ['com.example.ledger'] }), 'apps in the policy file is an object, not ["com.example.ledger"]')
+  // And a file that is not an object at all: as text, or as what an embedder parsed from it.
+  for (const text of ['[]', '["readonly"]', '"readonly"', '7', 'true']) assert.equal(said(text), `the policy file is an object, not ${text}`)
+  for (const parsed of [[], ['readonly'], 7, true]) assert.equal(said(parsed), `the policy file is an object, not ${JSON.stringify(parsed)}`)
+  // Left out or null, a section has no rules, as before.
+  assert.deepEqual(parsePolicyConfig({ bundles: null, callers: null, trustTiers: null, profiles: null, apps: null }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
 })
 
 test('a full config round-trips through serialize and parse', () => {
@@ -313,7 +329,7 @@ test('a legacy screen-control.json migrates its app rules', () => {
 
 test('invalid legacy entries are dropped, and bundles win over apps', () => {
   assert.deepEqual(parsePolicyConfig({ apps: { 'not a bundle': 'look', 'com.example.A': 'look' } }).config.bundles, { 'com.example.A': 'look' })
-  assert.deepEqual(parsePolicyConfig({ apps: 'nope' }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
+  assert.throws(() => parsePolicyConfig({ apps: 'nope' }), badConfig)
   const both = parsePolicyConfig({ version: 1, apps: { 'com.example.A': 'look' }, bundles: { 'com.example.A': 'drive' } })
   assert.deepEqual(both.config.bundles, { 'com.example.A': 'drive' })
   assert.equal(both.migrated, false)
@@ -336,10 +352,12 @@ test('entries that cannot be understood fall to the stricter reading, with a war
     bundles: { 'com.example.A': 'hidden', 'com.example.B': 'look' },
     callers: { 'agent-1': 'readonly', 'agent-2': 'half' },
     trustTiers: { trusted: 'readonly' },
-    profiles: { half: { name: 'half', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny' } } },
+    profiles: { half: { name: 'half', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny' }, idleOnlyForeground: true } },
     systemChrome: true,
   })
-  assert.equal(warnings.length, 12)
+  assert.equal(warnings.length, 13)
+  // A restriction that is there and cannot be read is kept: "yes" was read as off, and said nothing.
+  assert.ok(warnings.includes('profile half: idleOnlyForeground is true or false, not "yes"; keeping the foreground for when the user is idle'))
   assert.ok(warnings.includes('app com.example.A has unknown access hiden; hiding it'))
   assert.ok(warnings.includes('profile readonly dropped: built-in profiles cannot be redefined'))
   // Whatever the parser returns, the engine accepts, and the real readonly is untouched.
@@ -349,6 +367,40 @@ test('entries that cannot be understood fall to the stricter reading, with a war
 
 test('text that is not JSON is refused rather than read as an empty policy', () => {
   assert.throws(() => parsePolicyConfig('{ apps: '), badConfig)
+})
+
+test('a key the file does not take stops it: a misspelt rule has no stricter reading, only the default', () => {
+  /** The refusal the file is stopped with. */
+  const refused = (input: unknown): ScreenRefusal => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); return error as ScreenRefusal } return assert.fail(`read: ${JSON.stringify(input)}`) }
+  const takes = 'It takes version, defaultProfile, systemChrome, bundles, callers, trustTiers, profiles, apps'
+  // Read loosely, each of these was the concurrent profile with nothing hidden and no warning.
+  assert.deepEqual(refused({ defaultProfle: 'readonly' }).toJSON(), {
+    code: 'bad_config', message: `the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`,
+    detail: { unknown: ['defaultProfle'], suggestions: { defaultProfle: 'defaultProfile' } },
+  })
+  assert.equal(refused('{"version":1,"bundels":{"com.example.ledger":"hidden"},"caller":{"agent-7":"readonly"}}').message, `the policy file does not take bundels (did you mean bundles?), caller (did you mean callers?). ${takes}`)
+  assert.equal(refused({ default_profile: 'readonly', SystemChrome: false, trusttiers: {} }).message, `the policy file does not take default_profile (did you mean defaultProfile?), SystemChrome (did you mean systemChrome?), trusttiers (did you mean trustTiers?). ${takes}`)
+  assert.equal(refused({ version: 1, notes: 'agents may not open the ledger' }).message, `the policy file does not take notes. ${takes}`)
+  // Inside a profile of the file's own, a misspelt restriction was no restriction.
+  const effects = BUILTIN_PROFILES.concurrent.effects
+  assert.equal(refused({ profiles: { careful: { effects, idleOnlyForground: true } } }).message, 'profile careful does not take idleOnlyForground (did you mean idleOnlyForeground?). It takes name, description, effects, idleOnlyForeground')
+  assert.equal(refused({ profiles: { careful: { effects, idle_only_foreground: true, Description: 'slow' } } }).message, 'profile careful does not take idle_only_foreground (did you mean idleOnlyForeground?), Description (did you mean description?). It takes name, description, effects, idleOnlyForeground')
+  // A key that begins with $ or _ is the writer's own and no rule that was meant: a note, an editor's schema, a rule
+  // set aside. It is passed over in the file and in a profile, and the rules beside it are read.
+  const noted = parsePolicyConfig({ $schema: 'https://policy.example/schema.json', $comment: 'reviewed in spring', _comment: 'agents may not open the ledger', _bundles: { 'com.example.till': 'hidden' }, version: 1, defaultProfile: 'careful', bundles: { 'com.example.ledger': 'hidden' }, profiles: { careful: { _why: 'slow on purpose', $comment: 'x', effects, idleOnlyForeground: true } } })
+  assert.deepEqual(noted, { config: { defaultProfile: 'careful', systemChrome: true, bundles: { 'com.example.ledger': 'hidden' }, callers: {}, trustTiers: {}, profiles: { careful: { name: 'careful', effects, idleOnlyForeground: true } } }, warnings: [], migrated: false })
+  // Beside one, a key that is neither is still what stops the file, and only it is named.
+  assert.deepEqual(refused({ _comment: 'the default', $schema: 'x', defaultProfle: 'readonly' }).detail, { unknown: ['defaultProfle'], suggestions: { defaultProfle: 'defaultProfile' } })
+  assert.equal(refused({ profiles: { careful: { _why: 'slow', effects, idleOnlyForground: true } } }).detail?.unknown?.toString(), 'idleOnlyForground')
+  // Only the first character makes a key the writer's: a name that merely holds one is a key like any other.
+  for (const key of ['comment_', 'schema', 'comment$', '-comment', 'x_comment']) assert.equal(refused({ [key]: 'the default' }).message, `the policy file does not take ${key}. ${takes}`)
+  // Every key the file does take is still read, in the current format and the legacy one.
+  const whole = { version: 1, defaultProfile: 'careful', systemChrome: false, bundles: { [MAIL]: 'look' }, callers: { 'agent-7': 'readonly' }, trustTiers: { local: 'careful' }, profiles: { careful: { name: 'careful', description: 'slow', effects, idleOnlyForeground: true } }, apps: { 'com.example.ledger': 'hidden' } }
+  assert.deepEqual(parsePolicyConfig(whole), {
+    config: { defaultProfile: 'careful', systemChrome: false, bundles: { 'com.example.ledger': 'hidden', [MAIL]: 'look' }, callers: { 'agent-7': 'readonly' }, trustTiers: { local: 'careful' }, profiles: { careful: { name: 'careful', description: 'slow', effects, idleOnlyForeground: true } } },
+    warnings: [], migrated: false,
+  })
+  assert.deepEqual(parsePolicyConfig(JSON.parse(serializePolicyConfig(parsePolicyConfig(whole).config))).warnings, [])
 })
 
 // Preferences
@@ -391,4 +443,14 @@ test('concurrent defers idleOnlyForeground to the helper handoff prompt when for
   assert.equal(concurrent.evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true }).code, 'user_active')
   assert.equal(withProfile('readonly').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).code, 'policy_denied')
   assert.equal(withProfile('supervised').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).effect, 'prompt')
+})
+
+test('idleOnlyForeground that is there and cannot be read keeps the restriction, with a warning', () => {
+  const effects = BUILTIN_PROFILES.concurrent.effects
+  // Plain, it is what it says. Left out or null, the profile has none. Anything else was read as off, and said nothing.
+  for (const [given, read, warned] of [[true, true, 0], [false, undefined, 0], [undefined, undefined, 0], [null, undefined, 0], ['true', true, 1], ['yes', true, 1], ['false', true, 1], [1, true, 1], [0, true, 1]] as const) {
+    const { config, warnings } = parsePolicyConfig({ profiles: { careful: { effects, ...(given !== undefined ? { idleOnlyForeground: given } : {}) } } })
+    assert.deepEqual([config.profiles.careful!.idleOnlyForeground, warnings.length], [read, warned], JSON.stringify(given))
+  }
+  assert.deepEqual(parsePolicyConfig({ profiles: { careful: { effects, idleOnlyForeground: 'false' } } }).warnings, ['profile careful: idleOnlyForeground is true or false, not "false"; keeping the foreground for when the user is idle'])
 })
