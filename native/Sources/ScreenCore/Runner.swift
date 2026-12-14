@@ -749,7 +749,7 @@ public final class Runner<P: Platform> {
     // A queued action and the cursor glide can both outlast the original observation.
     if let expected = a.expectedFacts {
       let current = try describe(a, expectedPid: Int(w.pid), expectedBundle: w.bundle)
-      guard NSDictionary(dictionary: current).isEqual(to: expected) else {
+      guard Self.unchanged(current, since: expected) else {
         throw ScreenError(.staleRef, "target changed after classification")
       }
       try checkCancelled(start, a, foreground)
@@ -3152,10 +3152,12 @@ public final class Runner<P: Platform> {
   }
 
   /// An element's parents, nearest first, each read as it is asked for: the walk up them for `AXTree.inView` stops
-  /// at the window, so nothing above it costs a round trip.
-  func parents(of e: P.Element) -> AnySequence<AXTree.Above> {
+  /// at the window, so nothing above it costs a round trip. Past `until` no more are read, and the test then says
+  /// what it can of the ones it has.
+  func parents(of e: P.Element, until: Date? = nil, now: @escaping () -> Date = Date.init) -> AnySequence<AXTree.Above> {
     var x = e
     return AnySequence(AnyIterator { [platform] in
+      if let until, now() >= until { return nil }
       guard let p = platform.parent(x) else { return nil }
       x = p
       guard let b = platform.box(p) else { return AXTree.Above(role: nil, frame: nil) }

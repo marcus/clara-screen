@@ -33,7 +33,7 @@ import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
-import { actAudit, actRefusal, refusalAudit } from './act-audit.ts'
+import { actAudit, actRefusal, awayAudit, refusalAudit } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, revealAndTrack, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
@@ -3042,6 +3042,10 @@ export class DesktopSession {
     let found: Pick<SessionActResult, 'offscreen' | 'scrolledIntoView'> | undefined
     // Whether the act has been handed to the helper or the page. Until then nothing of it can have gone out.
     let handed = false
+    // What the helper said of the target when it was described for a person or a classifier: out of view, or not.
+    let unseen: { offscreen?: true; destinationOffscreen?: true } = {}
+    // Where the element was, for the trail: found out of view by its name, or described so.
+    const away = () => ({ ...unseen, ...found })
     try {
       // A person may have been asked, and the lease may have been waited for. After an answer the window is read
       // again whatever was read before. Else a reading that is still fresh is used as it is.
@@ -3105,6 +3109,7 @@ export class DesktopSession {
       // A postcondition may have read the window first, too.
       if (!guarded) stillGood()
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
+        unseen = { ...(facts.offscreen ? { offscreen: true } : {}), ...(facts.destination?.offscreen ? { destinationOffscreen: true } : {}) }
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
         // A picture that went stale while a person was asked is refused before the foreground is asked for.
         stillGood()
@@ -3166,11 +3171,11 @@ export class DesktopSession {
       const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...focusAudit(result) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result) } })
       return result
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...awayAudit(away()), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined) } })
       // Refused before anything went out, and nothing was scrolled into view for it: the window is as it was.
       if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease)
       throw await this.withBlocker(error, request.window)
@@ -3513,7 +3518,12 @@ export class DesktopSession {
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',
       ...(result.error ? { reason: guarded ? result.error.code : refusalAudit(result.error, intent) } : {}),
-      detail: { verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs, ...(result.blocker ? { blocker: result.blocker.kind } : {}) },
+      detail: {
+        verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs,
+        ...(result.blocker ? { blocker: result.blocker.kind } : {}),
+        // A target found outside the visible part of the window, and whether it came into view before the act.
+        ...(result.detail?.offscreen === true ? { offscreen: true, scrolledIntoView: result.detail.scrolledIntoView === true } : {}),
+      },
     })
     return result
   }

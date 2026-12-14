@@ -48,8 +48,14 @@ function names(value: unknown): readonly string[] {
   return Object.freeze(value.map(field))
 }
 
+/**
+ * An element as the helper described it. `offscreen` is kept as the helper said it, yes or no, because the helper
+ * holds the act to it (see `unchanged`); a host is told the yes alone (`told`).
+ */
+type Described = Omit<ElementFacts, 'offscreen'> & { offscreen?: boolean }
+
 // Rebuild from an allowlist. Helper envelopes, AX values and raw URLs never cross this boundary.
-function element(raw: HelperReply, target?: ActTarget): ElementFacts {
+function element(raw: HelperReply, target?: ActTarget): Described {
   if (!raw || typeof raw !== 'object') unavailable()
   if (target && 'ref' in target && raw.ref !== target.ref) unavailable()
   if (target || raw.role !== undefined) {
@@ -63,7 +69,32 @@ function element(raw: HelperReply, target?: ActTarget): ElementFacts {
     ...(raw.ref !== undefined ? { ref: field(raw.ref) } : {}),
     ...(raw.pointLabels !== undefined ? { pointLabels: names(raw.pointLabels) } : {}),
     ...(raw.menuPath !== undefined ? { menuPath: names(raw.menuPath) } : {}),
+    ...(typeof raw.offscreen === 'boolean' ? { offscreen: raw.offscreen } : {}),
   })
+}
+
+/** What a host is told of an element: out of view is said, and in view is what saying nothing means. */
+function told<T extends Described>(facts: T): Omit<T, 'offscreen'> & { offscreen?: true } {
+  const { offscreen, ...rest } = facts
+  return { ...rest, ...(offscreen === true ? { offscreen: true as const } : {}) }
+}
+
+/**
+ * Whether the target is still the one that was approved: the facts read now against the facts the host was shown,
+ * equal but for `offscreen`, which is held one way. Approved in view, the act is not sent to an element that has
+ * since left the view, since nobody was told. Approved out of view, it goes wherever the element is now: a person
+ * who scrolled to look at it before answering has not undone the answer. The helper holds the act the same way
+ * (Runner.unchanged).
+ */
+function unchanged(now: Described & { destination?: Described }, then: Described & { destination?: Described }): boolean {
+  const left = (a: Described | undefined, b: Described | undefined): boolean => a?.offscreen === true && b?.offscreen === false
+  if (left(now, then) || left(now.destination, then.destination)) return false
+  const bare = ({ offscreen, ...rest }: Described & { destination?: Described }): unknown => {
+    if (!rest.destination) return rest
+    const { offscreen: _, ...end } = rest.destination
+    return { ...rest, destination: end }
+  }
+  return JSON.stringify(bare(now)) === JSON.stringify(bare(then))
 }
 
 async function read(helper: HelperClient, info: WindowInfo, request: ActRequest) {
@@ -106,9 +137,9 @@ export async function pinAction(helper: HelperClient, info: WindowInfo, request:
   // What a dropdown is brought to is the act, the way a menu path is: the host sees it, and nothing is read for a request without one.
   const option = chooses(request) ? optionText(text) : undefined
   const before = await read(helper, info, request)
-  const { pid, ...target } = before
+  const { pid, destination, ...target } = before
   await authorize(Object.freeze({
-    ...target, act, method: method ?? 'auto',
+    ...told(target), ...(destination ? { destination: Object.freeze(told(destination)) } : {}), act, method: method ?? 'auto',
     ...(act === 'action' ? { action: field(name) } : {}),
     ...(option !== undefined ? { option } : {}),
     ...(act === 'type' || act === 'set_value' ? {
@@ -117,7 +148,7 @@ export async function pinAction(helper: HelperClient, info: WindowInfo, request:
   }))
   const after = await read(helper, info, request)
   if (before.generation !== after.generation) throw new ScreenRefusal('stale_generation', 'Window changed during approval')
-  if (JSON.stringify(before) !== JSON.stringify(after)) throw new ScreenRefusal('stale_ref', 'Target changed during approval')
+  if (!unchanged(after, before)) throw new ScreenRefusal('stale_ref', 'Target changed during approval')
   return { generation: before.generation, expected_facts: before }
 }
 

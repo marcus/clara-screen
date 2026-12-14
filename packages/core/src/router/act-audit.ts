@@ -14,7 +14,8 @@
  *   keys it could not read or repeat what a page or its dialog said. The sentence is kept where it is core's own
  *   (OWN_WORDS).
  * - A guarded session (one with a target classifier, docs/target-policy.md) keeps screen metadata out of its
- *   audit. There the line holds no label, role or name: only refs, points, lengths and key names.
+ *   audit. There the line holds no label, role or name: only refs, points, lengths and key names, and whether
+ *   the element was out of view (awayAudit).
  */
 import type { ActResult } from '../capabilities/types.ts'
 import { ScreenRefusal } from '../types.ts'
@@ -274,6 +275,19 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
       ...(keys ? { keys } : {}),
     }
   } catch { return base }
+}
+
+/**
+ * Where the element of an act was, for its line: `offscreen` for one outside the visible part of the window
+ * (`destinationOffscreen` for where a drag ends), and for a target a name found there, `scrolledIntoView`, whether
+ * it came into view before the act. Each is a yes or a no that names nothing on the screen, so the line of a
+ * guarded session has them too, and so has the line of an act that was refused.
+ */
+export function awayAudit(away: { offscreen?: boolean; scrolledIntoView?: boolean; destinationOffscreen?: boolean }): Record<string, unknown> {
+  return {
+    ...(away.offscreen === true ? { offscreen: true, ...(typeof away.scrolledIntoView === 'boolean' ? { scrolledIntoView: away.scrolledIntoView } : {}) } : {}),
+    ...(away.destinationOffscreen === true ? { destinationOffscreen: true } : {}),
+  }
 }
 
 /** What the caller wrote that a refusal may quote back: the refs and shot ids of its targets, and an action's name. */

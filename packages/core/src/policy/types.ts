@@ -54,7 +54,10 @@ export interface PolicyConfig {
   systemChrome?: boolean
 }
 
-/** Ephemeral, untrusted screen metadata for a trusted host. Never persist it in audit. */
+/**
+ * Ephemeral, untrusted screen metadata for a trusted host. Never persist it in audit, `offscreen` apart: that one
+ * names nothing on the screen, and the trail keeps it.
+ */
 export interface ElementFacts {
   role?: string
   label?: string
@@ -62,6 +65,13 @@ export interface ElementFacts {
   ref?: string
   pointLabels?: readonly string[]
   menuPath?: readonly string[]
+  /**
+   * The element is outside the visible part of its window, by the test a read marks a line `offscreen` by: whoever
+   * is asked to approve the act cannot look at what it goes to. Absent for an element in view, for one the frames
+   * do not place, for a menu and a point, and from a helper that does not say. An approval that did not say it is
+   * not used on an element that has left the view since (docs/target-policy.md).
+   */
+  offscreen?: true
 }
 
 export interface TargetFacts extends ElementFacts {
