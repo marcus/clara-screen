@@ -273,6 +273,32 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("set pw") })
   }
 
+  /// A read-only field: macOS says its value is not settable, so the write is never sent.
+  func testAValueThatIsNotSettableSaysSoAndIsSafeToSendAgain() {
+    mac.setResult = .notSettable("AXValue")
+    mac.attrResults["AXValue"] = .notSettable("AXValue")
+    mac.insertResult = .unsupported("AXError -25205")
+    func refused(_ what: String, _ e: ScreenError?) {
+      XCTAssertEqual(e?.code, .failed, what)
+      XCTAssertEqual(e?.extra["reason"] as? String, "not_settable", what)
+      XCTAssertEqual(e?.retryable, true, "\(what): nothing was written, so the same call is safe to send again")
+      XCTAssertTrue(e?.detail.hasSuffix("(AXValue is not settable); nothing was written") == true, e?.detail ?? what)
+      XCTAssertFalse(e?.detail.contains("private") == true, "\(what): what was to be typed never goes in an error")
+    }
+    refused("set_value", error { try self.act(.setValue, "field") { $0.text = "private words" } })
+    refused("type", error { try self.act(.type, "field") { $0.text = "private words"; $0.method = .ax } })
+    refused("clear", error { try self.verb("field", "clear") })
+    refused("clear a password field", error { try self.verb("pw", "clear") })
+    XCTAssertEqual(mac.values["field"], "abc", "the field keeps its text")
+    XCTAssertTrue(mac.posted.isEmpty, "no keys went in its place")
+    // Any other refused write keeps its own words, with no reason, and is not called safe to repeat.
+    mac.setResult = .unsupported("AXError -25205")
+    let other = error { try self.act(.setValue, "field") { $0.text = "x" } }
+    XCTAssertEqual(other?.detail, "the element refused the value (AXError -25205)")
+    XCTAssertNil(other?.extra["reason"])
+    XCTAssertEqual(other?.retryable, false)
+  }
+
   func testSetValueReadsBackItsEffect() throws {
     XCTAssertEqual(try act(.setValue, "field") { $0.text = "new" }["effect"] as? String, "changed")
     XCTAssertEqual(try act(.setValue, "field") { $0.text = "new" }["effect"] as? String, "no_effect")

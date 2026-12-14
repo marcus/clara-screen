@@ -122,8 +122,9 @@ test('the socket port says hello, answers out of order by id, and turns refusals
       const r = e as ScreenRefusal
       return refusal('needs_foreground')(e) && r.message === 'the window is covered' && r.retryable === true && (r.detail?.blockedBy as { window: number }).window === 7
     })
-    // The helper's own `failed` has no core code: it arrives as unavailable and keeps its name.
-    await assert.rejects(port.request('weird'), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).detail?.helperCode === 'failed' && (e as ScreenRefusal).detail?.reason === 'secure_field')
+    // The helper's own `failed` has no core code: it arrives as unavailable, keeps its name and says its reason first.
+    await assert.rejects(port.request('weird'), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).detail?.helperCode === 'failed' && (e as ScreenRefusal).detail?.reason === 'secure_field'
+      && (e as ScreenRefusal).message === 'secure_field: no effect')
     await assert.rejects(port.request('nope'), refusal('bad_request'))
   } finally { port.close(); await helper.close() }
 })
@@ -174,6 +175,16 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   await assert.rejects(off.request(), refusal('unavailable'))
   assert.equal(off.state().connected, false)
   assert.equal(refusalFromHelper({ error: 'locked', detail: 'the screen is locked or asleep' }).code, 'locked')
+  // `unavailable` alone reads as an outage, so the reason of a helper `failed` leads its sentence and its detail.
+  const readOnly = refusalFromHelper({ error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written', retryable: true, reason: 'not_settable' })
+  assert.deepEqual([readOnly.code, readOnly.message, readOnly.retryable, Object.keys(readOnly.detail!)[0], readOnly.detail?.helperCode],
+    ['unavailable', 'not_settable: the element refused the value (AXValue is not settable); nothing was written', true, 'reason', 'failed'])
+  assert.match(JSON.stringify({ error: readOnly.toJSON() }), /^\{"error":\{"code":"unavailable","message":"not_settable: .*"retryable":true,"detail":\{"reason":"not_settable","helper":true/)
+  // A code that says what happened keeps the helper's sentence, and so does a failure that gave no reason.
+  const dimmed = refusalFromHelper({ error: 'needs_foreground', detail: 'Menu item File > Print is disabled.', reason: 'disabled' })
+  assert.deepEqual([dimmed.code, dimmed.message, Object.keys(dimmed.detail!)[0]], ['needs_foreground', 'Menu item File > Print is disabled.', 'reason'])
+  const plain = refusalFromHelper({ error: 'failed', detail: 'the element refused focus' })
+  assert.deepEqual([plain.code, plain.message, Object.keys(plain.detail!)], ['unavailable', 'the element refused focus', ['helper', 'helperCode']])
   const noWin = refusalFromHelper({ error: 'no_window', detail: 'no ax', window: 42, frame: { x: 10, y: 20, width: 300, height: 200 }, app: 'Audacity', title: 'Export', fallback: 'look', system_chrome: false })
   assert.deepEqual([noWin.code, noWin.detail?.window, noWin.detail?.frame, noWin.detail?.app, noWin.detail?.title, noWin.detail?.fallback, noWin.detail?.systemChrome],
     ['no_window', 42, { x: 10, y: 20, width: 300, height: 200 }, 'Audacity', 'Export', 'look', false])

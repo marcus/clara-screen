@@ -32,6 +32,15 @@ public extension AXOutcome {
   static let deniedReason = "AXError -25211: accessibility is not granted"
   static let denied = AXOutcome.failed(deniedReason)
   var isDenied: Bool { self == .denied }
+
+  /// The element says the attribute cannot be written, so the write was never sent. Carried as a certain refusal,
+  /// so every caller that does not ask `isNotSettable` still falls back as before; the runner gives it a reason.
+  static let notSettableEnding = " is not settable"
+  static func notSettable(_ attribute: String) -> AXOutcome { .unsupported(attribute + notSettableEnding) }
+  var isNotSettable: Bool {
+    if case .unsupported(let why) = self { return why.hasSuffix(Self.notSettableEnding) }
+    return false
+  }
 }
 
 /// A typed attribute value for a write.

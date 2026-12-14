@@ -1580,6 +1580,22 @@ test('partial typing, a secure field and takeover refusals never fall through to
   }
 })
 
+test('a read-only value refused before anything was written lets set_field go on to typing under a postcondition', async () => {
+  const verified = { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} }
+  // The helper now answers retryable: true for it. With false, as before, the intent stopped at the first route.
+  for (const [retryable, ok, acts] of [[true, true, ['set_value:ax', 'type:event']], [false, false, ['set_value:ax']]] as const) {
+    const { router, desktop } = setup()
+    desktop.onAct = f => {
+      if (f.act !== 'set_value') return { method_used: f.method }
+      throw new ScreenRefusal('unavailable', 'not_settable: the element refused the value (AXValue is not settable); nothing was written',
+        { retryable, detail: { reason: 'not_settable', helper: true, helperCode: 'failed' } })
+    }
+    let checks = 0
+    const result = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello' }, { verify: async () => { checks++; return verified } })
+    assert.deepEqual([result.ok, result.error?.detail?.reason, desktop.acts(), checks], [ok, ok ? undefined : 'not_settable', acts, 1])
+  }
+})
+
 test('waits and exact-name acts require AX permission even when driving the window is allowed', async () => {
   const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'deny' as const }
   const { desktop, session } = sessionFor({ config: { profiles: { blind: { name: 'blind', description: 'No AX', effects } }, defaultProfile: 'blind' } })

@@ -154,7 +154,7 @@ public enum Methods {
       if a.method == .foreground { return .foreground }
       // Phase 0: background drags never dragged in any app (press and release arrive, moves do not).
       if a.method == .event { return .events }
-      throw ScreenError(.needsForeground, "drags only work in the foreground; retry with foreground: true")
+      throw ScreenError(.needsForeground, "drags only work in the foreground; retry with method foreground")
     case .scroll:
       if a.method == .foreground { return .foreground }
       if a.method == .ax { throw ScreenError(.badRequest, "scroll has no accessibility form") }

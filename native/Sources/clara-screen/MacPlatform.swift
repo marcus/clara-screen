@@ -97,7 +97,7 @@ final class MacPlatform: Platform {
   /// Only an attribute the element says is settable is written: Chromium crashes on some writes it never offered.
   /// Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state.rs and chain_disclosure_steps.rs.
   func setAttribute(_ e: El, _ name: String, _ v: AXAttrValue) -> AXOutcome {
-    guard AX.settable(e.e, name) else { return .unsupported("\(name) is not settable") }
+    guard AX.settable(e.e, name) else { return .notSettable(name) }
     let value: CFTypeRef = switch v {
     case .bool(let b): b ? kCFBooleanTrue : kCFBooleanFalse
     case .int(let i): NSNumber(value: i)
