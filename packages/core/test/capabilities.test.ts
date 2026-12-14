@@ -18,7 +18,7 @@ import { identifyBrowser, localProbe, machineProbe } from '../src/capabilities/c
 import { CONNECTION_LOST, neverWritten } from '../src/capabilities/helper-port.ts'
 import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
-import { AX_CANDIDATES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
+import { AX_CANDIDATES, AX_CHOICE_ROLES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
 import { matchMenuItems } from '../src/capabilities/ax-backend.ts'
@@ -4097,6 +4097,93 @@ test("a name that only the title bar's button has in view is looked for past it,
   // A read past the view that was cut before the title bar lists nothing of that name. What is in view stands.
   const e = rig([], 5, false)
   assert.deepEqual([await e.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(e.port)], [{ ref: 'e3', line: own }, [false, true]])
+})
+
+test("letters inside a title bar button's label are no name for it: it gives way to whatever else matches", async () => {
+  const close = 'e7 AXButton "close" press titlebar @8,8 14×14', minimize = 'e8 AXButton "minimize" press titlebar @28,8 14×14', zoom = 'e9 AXButton "zoom" press titlebar @48,8 14×14'
+  const full = 'e6 AXButton "full screen" press titlebar @68,8 14×14', bar = [close, minimize, zoom].join('\n')
+  // A fares table with a column for the lowest fare and one for the highest. `Min` is in `minimize`, and a button
+  // is a control where a text is none: by the order alone the press would minimize the window.
+  assert.deepEqual(best(`e1 AXStaticText "Min"\ne2 AXStaticText "Max"\n${bar}`, { name: 'Min' }), ['e1'])
+  assert.deepEqual(best(`${bar}\ne1 AXCell "Min"`, { name: 'min' }), ['e1'], 'wherever the read lists the title bar')
+  // `OS` is in `close`: a column in a table of check-in kiosks, and the window stays open.
+  assert.deepEqual(best(`e1 AXCell "OS"\n${bar}`, { name: 'OS' }), ['e1'])
+  // What only holds the letters sets the button aside as well, a text or a heading: it is no less of a name for them.
+  assert.deepEqual(best(`e1 AXStaticText "Harbour zoo"\n${bar}`, { name: 'zoo' }), ['e1'])
+  assert.deepEqual(best(`e1 AXHeading "Full"\n${full}`, { name: 'full' }), ['e1'])
+  // Two rows that hold them are two, and the window does not go to full screen in their place.
+  assert.deepEqual(best(`e1 AXRow "Departures screen"\ne2 AXRow "Arrivals screen"\n${full}`, { name: 'Screen' }), ['e1', 'e2'])
+  // The order itself lists no title bar button among such matches.
+  assert.deepEqual(matchAxNodes(parseAxText(`e1 AXStaticText "Min"\n${bar}`), { name: 'Min' }).map(n => n.ref), ['e1'])
+  // Where nothing else holds the letters the button is still the match: a part of a label fits it as it fits any label.
+  assert.deepEqual(best(`e1 AXStaticText "Sailings today"\n${bar}`, { name: 'Min' }), ['e8'])
+  // The whole label is the button's name, and there nothing changes: it is the window's own button beside a text of
+  // that name, beside a row or a cell of that name, which are structure as a text is, and beside what holds the word.
+  assert.deepEqual(best(`e1 AXStaticText "Minimize"\n${bar}`, { name: 'Minimize' }), ['e8'])
+  assert.deepEqual([best(`e1 AXRow "Zoom"\n${bar}`, { name: 'Zoom' }), best(`e1 AXCell "Close"\n${bar}`, { name: 'Close' })], [['e9'], ['e7']])
+  assert.deepEqual(best(`e1 AXStaticText "Zoom level"\n${bar}`, { name: 'Zoom' }), ['e9'])
+  // The cell is reached by its role, as by its ref or its exact name.
+  assert.deepEqual(best(`e1 AXCell "Close"\n${bar}`, { name: 'Close', role: 'AXCell' }), ['e1'])
+  // Only the helper's mark makes a title bar button. Without it a button that holds the letters is matched as any is.
+  assert.deepEqual(best(`e1 AXStaticText "Min"\n${bar}`.replaceAll(' titlebar', ''), { name: 'Min' }), ['e8'])
+
+  // Below the fold it is the same as for any element in view that only holds the words: an element of that very
+  // name there is what they mean, a heading too, and one that only holds them stays where it is.
+  const rig = (view: string[], past: string[]) => {
+    const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...view] : view
+    const port = new MemoryHelper((op, f) => op !== 'ax_tree' ? { method_used: 'ax' } : { text: lines(f).join('\n'), refs: lines(f).length, truncated: false, window: 11, ...(f.offscreen ? {} : { offscreen: past.length }) })
+    port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    return new AxBackend(new HelperClient(port))
+  }
+  const heading = 'e1 AXHeading "Full" offscreen @20,1650 200×24', notice = 'e1 AXStaticText "Full on Sundays" offscreen @20,1650 200×18'
+  assert.deepEqual(await rig([full], [heading]).only(11, { name: 'full' }, { offscreen: true }), { ref: 'e1', line: heading, offscreen: true })
+  assert.deepEqual(await rig([full], [notice]).only(11, { name: 'full' }, { offscreen: true }), { ref: 'e6', line: full })
+})
+
+test("a write by a name the title bar has is aimed at a field or a dropdown that holds the name, and not at the window's own button", async () => {
+  const zoom = 'e9 AXButton "zoom" press titlebar @48,8 14×14', close = 'e7 AXButton "close" press titlebar @8,8 14×14'
+  const level = 'e1 AXTextField "Zoom level" value="100"', step = 'e2 AXTextField "Zoom step" value="5"'
+  // The window's zoom button takes no value. A field that holds the name is what a value is written to, though the
+  // button has the name whole.
+  assert.deepEqual(best(`${level}\n${zoom}`, { name: 'Zoom' }, { prefer: FIELDS }), ['e1'])
+  assert.deepEqual(best(`${zoom}\n${level}`, { name: 'zoom' }, { prefer: FIELDS }), ['e1'], 'wherever the read lists the title bar')
+  assert.deepEqual(best(`e1 AXTextField "Close date" value=""\n${close}`, { name: 'Close' }, { prefer: FIELDS }), ['e1'])
+  // Nor does it hold options: a pop-up that holds the name is what an option is chosen from.
+  assert.deepEqual(best(`e1 AXPopUpButton "Zoom level" value="100%" press\n${zoom}`, { name: 'Zoom' }, { prefer: [...AX_CHOICE_ROLES] }), ['e1'])
+  // Two fields that hold the name are two, and the button is not written to in their place.
+  assert.deepEqual(best(`${level}\n${step}\n${zoom}`, { name: 'Zoom' }, { prefer: FIELDS }), ['e1', 'e2'])
+  // A field of that very name is the one, as it was, beside one that only holds it.
+  assert.deepEqual(best(`e3 AXTextField "Zoom" value="100"\n${level}\n${zoom}`, { name: 'Zoom' }, { prefer: FIELDS }), ['e3'])
+  // A press is no write: `Zoom` beside the field is the window's own button, as it was.
+  assert.deepEqual(best(`${level}\n${zoom}`, { name: 'Zoom' }), ['e9'])
+  // A write that finds no field is still aimed at the best match there is, and the helper refuses what takes no value.
+  assert.deepEqual(best(`e1 AXStaticText "Zoom level"\n${zoom}`, { name: 'Zoom' }, { prefer: FIELDS }), ['e9'])
+  // Only the title bar's buttons give way so. A control of that very name in the window keeps its place beside a
+  // field that holds the name: a slider takes a value too.
+  assert.deepEqual(best('e1 AXSlider "Volume" value="40"\ne2 AXTextField "Volume level" value="40"', { name: 'Volume' }, { prefer: FIELDS }), ['e1'])
+  // The order is told what the write means. It is the order that leaves out what only holds the words beside an
+  // exact match, so without that the field would be gone before anything looked for one.
+  const refs = (options: { prefer?: readonly string[] }) => matchAxNodes(parseAxText(`${level}\n${zoom}`), { name: 'Zoom' }, options).map(n => n.ref)
+  assert.deepEqual([refs({ prefer: FIELDS }), refs({})], [['e1'], ['e9']])
+
+  // The same through a lookup, which reads the window in view and, where only the title bar matched there, past it.
+  const rig = (view: string[], past: string[] = []) => {
+    const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...view] : view
+    const port = new MemoryHelper((op, f) => op !== 'ax_tree' ? { method_used: 'ax' } : { text: lines(f).join('\n'), refs: lines(f).length, truncated: false, window: 11, ...(f.offscreen || !past.length ? {} : { offscreen: past.length }) })
+    port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    return new AxBackend(new HelperClient(port))
+  }
+  assert.deepEqual(await rig([level, zoom]).only(11, { name: 'Zoom' }, { offscreen: true, prefer: FIELDS }), { ref: 'e1', line: level })
+  // A field below the fold that holds the name: the button is all that matched in view, and it is not what is written to.
+  const below = 'e1 AXTextField "Zoom level" value="100" offscreen @140,1650 80×24', twin = 'e2 AXTextField "Zoom step" value="5" offscreen @140,1690 80×24'
+  assert.deepEqual(await rig([zoom], [below]).only(11, { name: 'Zoom' }, { offscreen: true, prefer: FIELDS }), { ref: 'e1', line: below, offscreen: true })
+  // Two of them there are two.
+  const two = await rig([zoom], [below, twin]).only(11, { name: 'Zoom' }, { offscreen: true, prefer: FIELDS })
+  assert.deepEqual(two && 'detail' in two ? [two.message, two.detail.matches, two.detail.candidates, two.detail.offscreen] : two, ['2 AXTextField elements match "Zoom". Aim at one by its ref.', 2, [below, twin], true])
+  // A press on that name with the same field below the fold stays with the button in view.
+  assert.deepEqual(await rig([zoom], [below]).only(11, { name: 'Zoom' }, { offscreen: true }), { ref: 'e9', line: zoom })
+  // A field in view that holds the name stands as it did: one below the fold that only holds it too does not join it.
+  assert.deepEqual(await rig([level, zoom], [twin]).only(11, { name: 'Zoom' }, { offscreen: true, prefer: FIELDS }), { ref: 'e1', line: level })
 })
 
 test('scroll areas asked for by role alone are panes, and the biggest of them is the one, when one is', () => {

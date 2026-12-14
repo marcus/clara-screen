@@ -514,6 +514,70 @@ test("a press on a name goes to the title bar's own button of that very name, an
   assert.equal((await older.router.click(MAIL, 'Close')).detail?.ref, 'e3')
 })
 
+test("letters inside a title bar label press what has them in the window, and never the window's own button", async () => {
+  const titleBar = ['e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14']
+  const sent = (desktop: Desktop) => desktop.of('act').map(f => [f.act, f.target.ref])
+  // A fares table: a column for the lowest fare and one for the highest, and a column that says what a kiosk runs.
+  // `Min` is in `minimize` and `OS` in `close`. The press goes to the text and to the cell, and the window is
+  // neither minimized nor closed.
+  const fares = setup()
+  fares.desktop.tree = ['e1 AXStaticText "Min" @40,80 60×18', 'e2 AXStaticText "Max" @120,80 60×18', 'e6 AXCell "OS" @200,80 60×18', ...titleBar].join('\n')
+  const min = await fares.router.click(MAIL, 'Min'), os = await fares.router.click(MAIL, 'OS')
+  assert.deepEqual([min.ok, min.backendUsed, min.detail?.ref, os.ok, os.detail?.ref], [true, 'ax', 'e1', true, 'e6'])
+  assert.deepEqual(sent(fares.desktop), [['press', 'e1'], ['press', 'e6']])
+  // Two rows that hold the letters of `full screen` are two: neither is pressed, and nothing of the title bar's is.
+  const boards = setup()
+  const rows = ['e1 AXRow "Departures screen"', 'e2 AXRow "Arrivals screen"']
+  boards.desktop.tree = [...rows, 'e6 AXButton "full screen" press titlebar @68,8 14×14'].join('\n')
+  const two = await boards.router.click(MAIL, 'Screen')
+  assert.deepEqual([two.ok, two.error?.code, two.error?.message, two.error?.detail?.candidates, sent(boards.desktop)], [false, 'not_found', '2 AXRow elements match "Screen". Aim at one by its ref.', rows, []])
+  // Where nothing else in the window holds the letters, the button is still what they fit, as a part of any label is.
+  boards.desktop.tree = ['e1 AXStaticText "Sailings today"', 'e6 AXButton "full screen" press titlebar @68,8 14×14'].join('\n')
+  assert.deepEqual([(await boards.router.click(MAIL, 'Screen')).detail?.ref, sent(boards.desktop)], ['e6', [['press', 'e6']]])
+  // The whole label is the button's name, as it was, beside a text that holds it.
+  fares.desktop.calls = []
+  fares.desktop.tree = ['e1 AXStaticText "Minimize delays" @40,80 160×18', ...titleBar].join('\n')
+  assert.deepEqual([(await fares.router.click(MAIL, 'Minimize')).detail?.ref, sent(fares.desktop)], ['e4', [['press', 'e4']]])
+})
+
+test("set_field and choose by a name the title bar has go to the field and the pop-up that hold it, in view and below the fold", async () => {
+  const titleBar = ['e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14']
+  const sent = (desktop: Desktop) => desktop.of('act').map(f => [f.act, f.name, f.target.ref])
+  // A reader's window: a field for the zoom level, a pop-up of presets beside it, and the title bar's own three.
+  const reader = ['e1 AXTextField "Zoom level" value="100" @140,40 80×24', 'e2 AXPopUpButton "Zoom preset" value="Fit width" press @240,40 120×24', ...titleBar]
+  const a = setup()
+  a.desktop.tree = reader.join('\n')
+  a.desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'changed' })
+  // The window's zoom button has the name whole and takes no value: the text is written to the field.
+  const typed = await a.router.setField(MAIL, 'Zoom', '150')
+  assert.deepEqual([typed.ok, typed.backendUsed, sent(a.desktop)], [true, 'ax', [['set_value', undefined, 'e1']]])
+  // It holds no options either: the option is chosen from the pop-up.
+  a.desktop.calls = []
+  a.desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', took_focus: false, chosen: 'Fit page', value_after: 'Fit page', verified: true, delivery: 'ax_press' })
+  const chosen = await a.router.choose(MAIL, 'Zoom', 'Fit page')
+  assert.deepEqual([chosen.ok, chosen.detail?.ref, sent(a.desktop)], [true, 'e2', [['action', 'choose', 'e2']]])
+  // A press is no write: the same name is the window's own zoom button, as it was.
+  a.desktop.calls = []
+  a.desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+  assert.deepEqual([(await a.router.click(MAIL, 'Zoom')).detail?.ref, sent(a.desktop)], ['e5', [['press', undefined, 'e5']]])
+  // Two fields that hold the name are two, and nothing is written, to them or to the button.
+  a.desktop.calls = []
+  a.desktop.tree = [reader[0], 'e7 AXTextField "Zoom step" value="5" @140,70 80×24', ...titleBar].join('\n')
+  const two = await a.router.setField(MAIL, 'Zoom', '150')
+  assert.deepEqual([two.ok, two.error?.code, two.error?.detail?.matches, two.error?.detail?.candidates, sent(a.desktop)], [false, 'not_found', 2, [reader[0], 'e7 AXTextField "Zoom step" value="5" @140,70 80×24'], []])
+
+  // The same field below the fold of a long page: the title bar's button is all that matched in view, and the
+  // field is found past it, brought into view and written to.
+  const long = setup()
+  const below = 'e1 AXTextField "Zoom level" value="100" offscreen @140,1650 80×24'
+  long.desktop.tree = (_window, f) => (f.offscreen ? [below, ...titleBar] : titleBar).join('\n')
+  long.desktop.outside = 5
+  long.desktop.hello = { ...long.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  long.desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'changed', ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+  const far = await long.router.setField(MAIL, 'Zoom', '150')
+  assert.deepEqual([far.ok, sent(long.desktop)], [true, [['action', 'scroll_to', 'e1'], ['set_value', undefined, 'e1']]])
+})
+
 test('a scroll aimed at the scroll area goes to the biggest pane, and two panes of one size are refused', async () => {
   const { desktop, router } = setup()
   // A sidebar and the content beside it, sidebar first: the order is not what decides.
