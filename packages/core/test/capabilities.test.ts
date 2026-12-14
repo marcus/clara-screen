@@ -1212,9 +1212,9 @@ test('the registry finds a page inside its window from the tree\'s web area that
   await assert.rejects(windowWithPage([toolbar], { title: 'Bakery order form' }).registry.pageFrame(42), (error: unknown) => lostAs('page_not_found')(error) && /has the page's title/.test((error as Error).message))
   assert.deepEqual(await windowWithPage(['e1 AXWebArea "" menu @0,121 1240×469 in Group " - Browser"'], { title: '' }).registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
 
-  // Nothing is placed on a guess: a background tab, a pinch zoom, no web area of that size, a title that only looks like bounds.
-  await assert.rejects(windowWithPage([toolbar], { visibility: 'hidden' }).registry.pageFrame(42), lostAs('page_hidden'))
-  await assert.rejects(windowWithPage([toolbar], { scale: 2 }).registry.pageFrame(42), lostAs('pinch_zoom'))
+  // Nothing is placed on a guess: a page that is not showing, a scaled page, no web area of that size, a title that only looks like bounds.
+  await assert.rejects(windowWithPage([toolbar], { visibility: 'hidden' }).registry.pageFrame(42), (error: unknown) => lostAs('page_hidden')(error) && /background tab/.test((error as Error).message) && /covered/.test((error as Error).message))
+  await assert.rejects(windowWithPage([toolbar], { scale: 2 }).registry.pageFrame(42), (error: unknown) => lostAs('page_scaled')(error) && /pinch/.test((error as Error).message) && /emulated/.test((error as Error).message))
   await assert.rejects(windowWithPage([toolbar], { inner: [390, 844] }).registry.pageFrame(42), lostAs('page_not_found'))
   await assert.rejects(windowWithPage(['e1 AXWebArea "@0,0 1240×469" menu in Group "@0,0 1240×469"']).registry.pageFrame(42), lostAs('page_not_found'))
   await assert.rejects(windowWithPage([]).registry.pageFrame(42), (error: unknown) => lostAs('page_not_found')(error) && /1240x469/.test((error as Error).message) && /method event/.test((error as Error).message))

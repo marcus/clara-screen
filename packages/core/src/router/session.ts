@@ -1305,7 +1305,7 @@ export class DesktopSession {
    * window's accessibility tree, so the caller must be allowed to read that, as for any other read of it.
    */
   private async pageFrame(caller: Caller, info: WindowInfo): Promise<PageFrame | undefined> {
-    if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info)
+    if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info, `Find where the page shows in ${info.app ?? info.title ?? `window ${info.window}`}, to place a point in it`)
     return this.registry.pageFrame(info.window, info.frame)
   }
 

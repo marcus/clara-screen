@@ -1100,9 +1100,9 @@ test('a page is placed by what is measured: its zoom, a taller toolbar, and noth
   const split = (left: string) => `e8 AXWebArea "${left}" menu @0,80 400×520\ne9 AXWebArea "Board" menu @400,80 400×520`
   assert.deepEqual(await click({ width: 400 }, split('Ferry timetable'), { x: 500, y: 200 }), ['click 100,120'])
   assert.equal(await click({ width: 400 }, split('Board'), { x: 500, y: 200 }), 'bad_point:ambiguous')
-  // A background tab, a pinch zoom, a page whose size is nowhere in the tree (device emulation), a tree with no web area.
+  // A page that is not showing, a scaled page, a page whose size is nowhere in the tree (device emulation), a tree with no web area.
   assert.equal(await click({ visible: false }, WEB_AREA), 'bad_point:page_hidden')
-  assert.equal(await click({ scale: 2 }, WEB_AREA), 'bad_point:pinch_zoom')
+  assert.equal(await click({ scale: 2 }, WEB_AREA), 'bad_point:page_scaled')
   assert.equal(await click({ width: 390, height: 844 }, WEB_AREA), 'bad_point:page_not_found')
   assert.equal(await click({}, 'e9 AXGroup "Board"'), 'bad_point:page_not_found')
 })
@@ -1212,6 +1212,15 @@ test('where the page is comes from the window\'s tree, so a caller that may not 
   const named = await session.intent(alice, { verb: 'click', window: MAIL, target: { selector: '#save', ...at } })
   assert.deepEqual([named.ok, named.backendUsed, desktop.of('ax_tree').length], [true, 'cdp', 0])
   await session.close()
+
+  // A caller whose reads of the tree are asked about first: the person asked is told what this one is for.
+  const asked: { actionClass: string; targetDescription?: string }[] = []
+  const prompts = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'prompt' as const }
+  const careful = sessionFor({ page: fakePage().cdp, policy: new PolicyEngine({ profiles: { careful: { name: 'careful', description: 'Asks before a read', effects: prompts } }, defaultProfile: 'careful' }, { approvals: { requestApproval: async r => { asked.push(r); return { approved: true } } } }) })
+  careful.desktop.tree = `${TREE}\n${WEB_AREA}`
+  await careful.session.act(alice, { act: 'click', window: MAIL, target: at, method: 'cdp' })
+  assert.deepEqual(asked.map(r => [r.actionClass, r.targetDescription]), [['observe.ax', 'Find where the page shows in Mail, to place a point in it']])
+  await careful.session.close()
 })
 
 // Refusals that end an intent, the foreground handoff, and blockers that are always named

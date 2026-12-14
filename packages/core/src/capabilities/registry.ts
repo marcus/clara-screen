@@ -116,7 +116,7 @@ export class CapabilityRegistry {
    * The place is measured each time, not assumed: it is the web area in the window's accessibility tree that has
    * the size the page gives for its own viewport at its own zoom, and the page's title. So it stays right when the
    * page is scrolled or zoomed, and when a bookmarks bar, an infobar, a side panel or docked DevTools moves the
-   * page. A page that cannot be placed for certain (a background tab, a pinch zoom, a tree with no such web area,
+   * page. A page that cannot be placed for certain (a background tab, a scaled page, a tree with no such web area,
    * or one cut short where another page could be) is refused as `bad_point` before anything is sent, so the point
    * can go by window events instead. `size` is how large the caller last saw the window, for a helper that cannot
    * be asked for one window.
@@ -130,8 +130,8 @@ export class CapabilityRegistry {
     if (!this.ax) return lost('no_accessibility', 'there is no accessibility backend to say where the page is')
     for (let settled = false; ; settled = true) {
       const view = await page.layout()
-      if (!view.visible) return lost('page_hidden', 'the page is not the one showing there (a background tab, or a window that is minimized or not displayed)')
-      if (Math.abs(view.scale - 1) > 0.01) return lost('pinch_zoom', 'the page is pinch-zoomed')
+      if (!view.visible) return lost('page_hidden', 'the page is not showing there (a background tab, or a window that is minimized, fully covered or on another desktop)')
+      if (Math.abs(view.scale - 1) > 0.01) return lost('page_scaled', 'the page is shown at a scale of its own (a pinch zoom, or a device emulated with one)')
       const placed = await this.place(window, view, size)
       if ('zoom' in placed) return placed
       if (settled || !placed.settle) return lost(placed.reason, placed.why)
