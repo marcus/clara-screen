@@ -50,7 +50,7 @@ export interface RuntimeOptions {
    * a test never writes to the home folder.
    */
   shotsPath?: string
-  /** How long desktop_open watches a just-started app's first window (see SessionOptions.openSettleMs). */
+  /** How long a window that has just opened is watched before desktop_open or "$new" answers with it (see SessionOptions.openSettleMs). */
   openSettleMs?: number
 }
 
@@ -152,7 +152,8 @@ const STEP = {
   type: 'object', additionalProperties: false, required: ['tool'],
   properties: {
     tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' },
-    args: { type: 'object' }, waitMs: WAIT, expect: EXPECT,
+    args: { type: 'object', description: 'window "$new" is the new window that stays (one that closes again first is passed over), kept for later steps. Several that stay are refused with their numbers and titles.' },
+    waitMs: WAIT, expect: EXPECT,
     requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: REQUIRE_EFFECT },
     expectChanged: { description: 'Alias for requireEffect.', anyOf: REQUIRE_EFFECT },
   },

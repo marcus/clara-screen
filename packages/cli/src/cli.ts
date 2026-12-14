@@ -86,7 +86,8 @@ Commands
                                         ok covers delivery and checks. unverified lists steps without observed changes
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent
-                                        window "$new" or "$opened" waits for one new same-owner window after an act or intent
+                                        window "$new" or "$opened" waits for the one new same-owner window that stays after an act or intent
+                                        one that closes again first is passed over; several that stay are refused with numbers and titles
                                         waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
                                         --compact-steps omits raw data from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"

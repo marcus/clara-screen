@@ -745,6 +745,13 @@ test('open waits out a splash screen and says what is in front, apart from what 
   // And when none ever comes, that is a timeout, not a dead window number.
   const dead = await scripted(desktop => { desktop.windows = desktop.windows.filter(w => w.window !== 70) }).session.open(alice, { app: 'Audacity', timeoutMs: 200 })
   assert.deepEqual([dead.windows, dead.timedOut], [[], true])
+  // The main window joins a splash that is still up. The look that first shows it is not the answer either: it is
+  // looked at again, and by then the splash has gone.
+  const joined = await scripted(desktop => {
+    desktop.windows.push({ ...main, front: false })
+    setTimeout(() => { desktop.windows = desktop.windows.filter(w => w.window !== 70) }, 80)
+  }).session.open(alice, { app: 'Audacity' })
+  assert.deepEqual([joined.windows.map(w => w.window), joined.settled], [[71], true])
 
   // A window that stays is returned unchanged, and an app that already had one is not waited on.
   const steady = scripted(() => {})
@@ -1907,6 +1914,108 @@ test('owner-linked panels require a fresh generation and cannot change identity 
   await assert.rejects(resolve(0), refusal('no_window'))
   await session.release(alice, MAIL)
   await assert.rejects(resolve(0), refusal('not_held'))
+  await session.close()
+})
+
+// A window of the app that owns MAIL, as an act in MAIL would open it.
+const opened = (window: number, title: string, width = 480, height = 320) => ({ window, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title, frame: { x: 40, y: 60, width, height }, onscreen: true })
+const without = (desktop: Desktop, window: number): void => { desktop.windows = desktop.windows.filter(w => w.window !== window) }
+
+test('a new window is bound when it stays: one that went is passed over, and one still growing is waited for', async () => {
+  // A menu on its way out is listed first and the sheet a moment later: the sheet is the window that stays.
+  const menu = sessionFor({ openSettleMs: 40 })
+  const afterMenu = await menu.session.watchOpened(alice, MAIL)
+  menu.desktop.windows.push(opened(70, ''))
+  setTimeout(() => { without(menu.desktop, 70); menu.desktop.windows.push(opened(71, 'Save')) }, 15)
+  const sheet = await afterMenu(500)
+  assert.deepEqual([sheet.window, menu.session.leases.holds(71, alice.id), menu.session.leases.get(70)], [71, true, undefined])
+  assert.deepEqual(menu.desktop.of('lease_set').map(l => l.window), [MAIL, 71], 'the window that went was never held')
+  await menu.session.close()
+
+  // A panel that is still growing when it is first listed is bound at the size it stops at, not refused as stale.
+  const growing = sessionFor({ openSettleMs: 40 })
+  const afterPress = await growing.session.watchOpened(alice, MAIL)
+  const panel = opened(72, 'Fares', 120, 40)
+  growing.desktop.windows.push(panel)
+  setTimeout(() => { panel.frame = { ...panel.frame, width: 440, height: 260 } }, 15)
+  const grown = await afterPress(500)
+  assert.deepEqual([grown.window, grown.frame.width, grown.frame.height], [72, 440, 260])
+  await growing.session.close()
+
+  // With no settle time the first window listed is the answer, as before.
+  const hasty = sessionFor({ openSettleMs: 0 })
+  const atOnce = await hasty.session.watchOpened(alice, MAIL)
+  hasty.desktop.windows.push(opened(70, ''))
+  const lists = hasty.desktop.of('windows').length
+  assert.equal((await atOnce(0)).window, 70)
+  assert.equal(hasty.desktop.of('windows').length, lists + 2, 'one list that finds the window and one once it is held')
+  await hasty.session.close()
+})
+
+test('new windows that do not stay, or are still changing when the wait ends, are a timeout that says which', async () => {
+  const { session, desktop } = sessionFor({ openSettleMs: 40 })
+  const resolve = await session.watchOpened(alice, MAIL)
+  // Nothing was listed at all: the refusal is the one it always was.
+  await assert.rejects(resolve(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message, error.detail], ['timeout', 'No new window appeared for the owner.', { matches: 0, windows: [], waitedMs: error.detail?.waitedMs }])
+    return true
+  })
+  // A tooltip came and went and nothing followed it.
+  desktop.windows.push(opened(77, ''))
+  setTimeout(() => without(desktop, 77), 15)
+  await assert.rejects(resolve(150), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message, error.detail?.gone, error.detail?.matches], ['timeout', 'No new window stayed for the owner: 77 showed and went.', [77], 0])
+    assert.ok(Number(error.detail?.waitedMs) >= 150)
+    return true
+  })
+  // A window that is a different size at every look has not settled: binding it would hand back a stale size.
+  const flux = opened(78, 'Export', 200, 100)
+  desktop.windows.push(flux)
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    if (op === 'windows') flux.frame = { ...flux.frame, height: flux.frame.height + 10 }
+    return request(op, fields)
+  }
+  await assert.rejects(resolve(0), (error: ScreenRefusal) => {
+    assert.equal(error.code, 'timeout')
+    assert.match(error.message, /^New windows were still changing when the wait ended: 78 "Export" 200×\d+\. Use a window number once they settle\.$/)
+    assert.deepEqual([error.detail?.settling, error.detail?.windows, (error.detail?.candidates as { title: string }[])[0]!.title], [true, [78], 'Export'])
+    return true
+  })
+  assert.deepEqual(desktop.of('lease_set').map(l => l.window), [MAIL], 'nothing that did not stay was held')
+  await session.close()
+})
+
+test('two new windows that stay are refused with their numbers, titles and sizes, and a bound window stays the answer', async () => {
+  const { session, desktop } = sessionFor({ openSettleMs: 40 })
+  const both = await session.watchOpened(alice, MAIL)
+  desktop.windows.push(opened(73, 'Routes', 230, 380), opened(74, '', 260, 400))
+  await assert.rejects(both(0), (error: ScreenRefusal) => {
+    assert.equal(error.code, 'stale_ref')
+    assert.equal(error.message, '2 new windows stayed where one was expected: 73 "Routes" 230×380, 74 (no title) 260×400. Use the number of the one you mean.')
+    assert.deepEqual([error.detail?.matches, error.detail?.windows, error.detail?.candidates], [2, [73, 74],
+      [{ window: 73, title: 'Routes', width: 230, height: 380 }, { window: 74, title: '', width: 260, height: 400 }]])
+    return true
+  })
+  assert.deepEqual([session.leases.get(73), session.leases.get(74)], [undefined, undefined])
+  // One of the two closes: the other is the one window that stays.
+  without(desktop, 74)
+  assert.equal((await both(0)).window, 73)
+  // A window that opens beside the bound one later (the menu of a pop-up in it) does not unbind it.
+  desktop.windows.push(opened(76, ''))
+  const looks = desktop.of('windows').length
+  const again = await both(0)
+  assert.deepEqual([again.window, session.leases.holds(73, alice.id), session.leases.get(76)], [73, true, undefined])
+  assert.equal(desktop.of('windows').length, looks + 2, 'a bound window is found and checked, not settled again')
+  // When the bound window closes, the refusal names it and what is new beside it.
+  without(desktop, 73)
+  await assert.rejects(both(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message], ['no_window', 'The new window bound before (73) is gone. New since: 76 (no title) 480×320.'])
+    assert.deepEqual([error.detail?.window, error.detail?.candidates], [73, [{ window: 76, title: '', width: 480, height: 320 }]])
+    return true
+  })
+  without(desktop, 76)
+  await assert.rejects(both(0), (error: ScreenRefusal) => error.code === 'no_window' && error.message === 'The new window bound before (73) is gone.' && error.detail?.candidates === undefined)
   await session.close()
 })
 

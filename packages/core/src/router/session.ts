@@ -62,8 +62,9 @@ export interface SessionOptions {
    */
   shotsPath?: string
   /**
-   * How long `open` watches a just-started app's first window before it answers, so a splash screen that is about
-   * to close is not handed back as the app's window. Default 350; 0 answers with the first window listed.
+   * How long a window that has just opened is watched before it is the answer: the first window of an app `open`
+   * started, and the window a batch binds to `"$new"`. A splash screen or a menu that is about to close is not
+   * handed back, and a window still growing is looked at again. Default 350; 0 answers with the first window listed.
    */
   openSettleMs?: number
   /** Where page screenshots go. Helper shots go where the helper puts them. */
@@ -150,6 +151,63 @@ async function poll<T>(ms: number, read: () => Promise<T>, done: (result: T) => 
   } while (performance.now() - start < ms)
   return { result, reads, waitedMs: Math.round(performance.now() - start) }
 }
+
+interface Staying {
+  windows: WindowInfo[]
+  /** False when the time ran out with the list still changing: `windows` is then the last look, not an answer. */
+  steady: boolean
+  /** What the first look that was given time showed. */
+  first?: number[]
+  /** Listed at some look, and not in `windows`. */
+  gone: number[]
+  waitedMs: number
+}
+
+/**
+ * The windows that stay. What is listed first after something opens may be on its way out (a splash screen, a menu
+ * that is closing, the frame a sheet animates in) or still growing, so the first look is not the answer. Once
+ * anything is listed, the list is read again every `settleMs` until each window in it was there, at the same size,
+ * the look before. Windows that went in between are left out. A list that empties goes back to waiting for one.
+ *
+ * `waitMs` limits the wait for a window and starting another look: the look that settles the list may end after
+ * it. A `settleMs` of 0 answers with the first list that has a window.
+ */
+async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number, settleMs: number, restMs: number): Promise<Staying> {
+  const start = performance.now()
+  const left = (): number => waitMs - (performance.now() - start)
+  const seen = new Set<number>()
+  const look = async (): Promise<WindowInfo[]> => {
+    const listed = await read()
+    for (const w of listed) seen.add(w.window)
+    return listed
+  }
+  let windows = await look()
+  let first: number[] | undefined
+  let steady = true
+  for (;;) {
+    while (!windows.length && left() > 0) {
+      await sleep(Math.min(restMs, Math.max(1, left())))
+      windows = await look()
+    }
+    if (!windows.length || settleMs <= 0) break
+    first ??= windows.map(w => w.window)
+    const before = windows
+    await sleep(settleMs)
+    windows = await look()
+    steady = windows.every(w => before.some(b => b.window === w.window && b.frame.width === w.frame.width && b.frame.height === w.frame.height))
+    if (windows.length && (steady || left() <= 0)) break
+  }
+  return {
+    windows, steady, ...(first ? { first } : {}), gone: [...seen].filter(id => !windows.some(w => w.window === id)),
+    waitedMs: Math.round(performance.now() - start),
+  }
+}
+
+/** Windows as a refusal lists them for a caller to choose from: the number, the title and the size. */
+const candidatesOf = (windows: WindowInfo[]): { window: number; title: string; width: number; height: number }[] =>
+  windows.map(w => ({ window: w.window, title: w.title ?? '', width: w.frame.width, height: w.frame.height }))
+const namedWindows = (windows: WindowInfo[]): string => candidatesOf(windows).map(w =>
+  `${w.window} ${w.title ? JSON.stringify(w.title.length > 40 ? w.title.slice(0, 40) + '…' : w.title) : '(no title)'} ${w.width}×${w.height}`).join(', ')
 
 export type PointInput = ActTarget | ShotPoint
 export type ClipboardRequest =
@@ -239,7 +297,7 @@ export interface OpenResult {
   windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
   /** Set with `timedOut` when the launcher can say: whether the app's process runs. True with no window means it started cold and shows none yet (Numbers wants `activate`). */
   running?: boolean
-  /** True when the first window listed (a splash screen) was gone or joined by another after the settle wait; `windows` is what was there after it. */
+  /** True when the first window listed (a splash screen) was gone or joined by another by the time the list settled; `windows` is what stayed. */
   settled?: boolean
 }
 export interface QuitRequest {
@@ -656,8 +714,9 @@ export class DesktopSession {
    * asked about. Starting an app is never `act.sensitive` because of which app it is.
    *
    * An app that was not showing a window gets `openSettleMs` after its first one appears, and the list is read
-   * again: a splash screen that closed is replaced by the window that followed it. `activated` is what was asked;
-   * `front` is what the window list shows afterwards.
+   * again, until nothing in it is new or a different size: a splash screen that closed is replaced by the window
+   * that followed it (`windowsThatStay`). `activated` is what was asked; `front` is what the window list shows
+   * afterwards.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     const app = typeof request.app === 'string' ? request.app.trim() : ''
@@ -684,22 +743,12 @@ export class DesktopSession {
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
       throw error
     } finally { await leave?.() }
-    const deadline = Date.now() + Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS)
+    // The first window of a starting app may be its splash screen: the answer is what stays, by the rule a batch
+    // binds "$new" with. If nothing does, the wait for a window goes on until the deadline.
     const settleMs = fresh ? Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS) : 0
-    let windows = await matching()
-    let first: number[] | undefined
-    for (;;) {
-      while (!windows.length && Date.now() < deadline) {
-        await sleep(Math.min(APP_POLL_MS, Math.max(1, deadline - Date.now())))
-        windows = await matching()
-      }
-      if (!windows.length || !settleMs || first) break
-      // The first window of a starting app may be its splash screen: give it a moment, then go by what is there.
-      // If nothing is, the wait for a window goes on until the deadline.
-      first = windows.map(w => w.window)
-      await sleep(settleMs)
-      windows = await matching()
-    }
+    const stay = await windowsThatStay(matching, Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS), settleMs, APP_POLL_MS)
+    let windows = stay.windows
+    const first = stay.first
     const running = windows.length || !launcher.isRunning ? undefined : await launcher.isRunning(bundle).catch(() => undefined)
     const restored = await watch?.check()
     if (restored && windows.some(w => w.front)) windows = await matching()
@@ -1014,7 +1063,12 @@ export class DesktopSession {
   }
 
   /** Take the baseline just before the opening act. Reuse the same binding for later reads and input.
-   * Listing never grants input permission. Recheck the live owner and geometry after taking the lease. */
+   * Listing never grants input permission. Recheck the live owner and geometry after taking the lease.
+   *
+   * The window bound is the one new window that stays (`windowsThatStay`, as `open` waits out a splash screen): a
+   * window that opened and went again is passed over, and one still changing size is looked at again. Two or more
+   * that stay are refused with their numbers, titles and sizes. Once bound, the same window is the answer for
+   * every later call, whatever else has opened since. */
   async watchOpened(caller: Caller, window: number, options: { foreground?: boolean; sensitive?: boolean } = {}): Promise<(waitMs?: number) => Promise<WindowInfo>> {
     await this.authorize(caller, 'observe.metadata')
     const info = await this.windowInfo(window)
@@ -1037,20 +1091,39 @@ export class DesktopSession {
       }
       if ('heldBy' in actual && actual.heldBy && actual.heldBy !== caller.id) throw new ScreenRefusal('busy', 'Another caller holds the newly opened window.')
     }
+    const settleMs = Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS)
+    /** The window to bind: the one bound before while it is listed, else the one new window that stays. */
+    const find = async (budget: number): Promise<WindowInfo> => {
+      if (bound) {
+        const window = bound.window
+        const { result, waitedMs } = await poll(budget, candidates, list => list.some(w => w.window === window))
+        const still = result.find(w => w.window === window)
+        if (!still) throw new ScreenRefusal('no_window', `The new window bound before (${window}) is gone.${result.length ? ` New since: ${namedWindows(result)}.` : ''}`,
+          { detail: { window, waitedMs, ...(result.length ? { candidates: candidatesOf(result) } : {}) } })
+        return still
+      }
+      const { windows, steady, gone, waitedMs } = await windowsThatStay(candidates, budget, settleMs, 100)
+      const detail = { matches: windows.length, windows: windows.map(w => w.window), waitedMs }
+      if (!windows.length) throw new ScreenRefusal('timeout', gone.length ? `No new window stayed for the owner: ${gone.join(', ')} showed and went.` : 'No new window appeared for the owner.',
+        { detail: { ...detail, ...(gone.length ? { gone } : {}) } })
+      if (!steady) throw new ScreenRefusal('timeout', `New windows were still changing when the wait ended: ${namedWindows(windows)}. Use a window number once they settle.`,
+        { detail: { ...detail, candidates: candidatesOf(windows), settling: true } })
+      if (windows.length > 1) throw new ScreenRefusal('stale_ref', `${windows.length} new windows stayed where one was expected: ${namedWindows(windows)}. Use the number of the one you mean.`,
+        { detail: { ...detail, candidates: candidatesOf(windows) } })
+      return windows[0]!
+    }
     return async waitMs => {
-      const { result, waitedMs } = await poll(waitBudget(waitMs), candidates, list => list.length !== 0)
-      if (result.length !== 1) throw new ScreenRefusal(result.length ? 'stale_ref' : 'timeout',
-        result.length ? 'Several new windows match. Choose a window number.' : 'No new window appeared for the owner.',
-        { detail: { matches: result.length, windows: result.map(w => w.window), waitedMs } })
-      const child = result[0]!
+      const child = await find(waitBudget(waitMs))
       check(bound ?? child, child)
       const held = this.leases.holds(child.window, caller.id)
       const lease = await this.lease(caller, child.window, 0)
       try {
         const again = await candidates()
-        if (again.length !== 1) throw new ScreenRefusal('stale_ref', 'The set of new windows changed during acquisition.', { detail: { matches: again.length } })
-        check(child, again[0]!)
-        const live = await this.helperWindow(child.window) ?? again[0]!
+        const same = again.find(w => w.window === child.window)
+        // Before it is bound the window has to be the only new one still; afterwards another may open beside it.
+        if (!same || (!bound && again.length !== 1)) throw new ScreenRefusal('stale_ref', 'The set of new windows changed during acquisition.', { detail: { matches: again.length } })
+        check(child, same)
+        const live = await this.helperWindow(child.window) ?? same
         check(child, live)
         // Current native listings give geometry, while a fresh AX read carries the generation.
         let generation = live.generation ?? child.generation
