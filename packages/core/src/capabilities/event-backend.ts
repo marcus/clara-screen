@@ -73,6 +73,17 @@ export class EventBackend implements CapabilityBackend {
     return this.send({ ...this.base(window, options), act: 'type', text, ...(options.target ? { target: options.target } : {}), ...(options.confirm ? { confirm: true } : {}) })
   }
 
+  /**
+   * Replaces what a field holds, this backend's way. In window mode that is the keyboard alone: what the field holds
+   * is selected, then the text is typed. With the window in front the accessibility write goes first and the keys
+   * follow if the field does not hold the text. Either way the helper reads the field back, so ok means it holds the
+   * text. Only for a helper whose hello says `capabilities.set_value_keys`: an older one answers a `set_value` with
+   * a plain accessibility write whatever the method.
+   */
+  setValue(window: number, ref: string, text: string, options: EventOptions & { confirm?: boolean } = {}): Promise<ActResult> {
+    return this.send({ ...this.base(window, options), act: 'set_value', target: { ref }, text, ...(options.confirm ? { confirm: true } : {}) })
+  }
+
   keys(window: number, keys: string[], options: EventOptions & { target?: ActTarget } = {}): Promise<ActResult> {
     return this.send({ ...this.base(window, options), act: 'keys', keys, ...(options.target ? { target: options.target } : {}) })
   }

@@ -480,6 +480,59 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   await guarded.session.close()
 })
 
+test('set_field replaces by keys where the helper can, and stops when a value went into another field', async () => {
+  const able = () => { const made = setup(); made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }; return made }
+  // A helper that replaces a field's text by keys is sent set_value on the typing routes: typing would add to what
+  // the field holds. Its own read of the field decides ok, so the router reads nothing more.
+  const a = able()
+  a.desktop.only('event')
+  const replaced = await a.router.setField(MAIL, { ref: 'e5' }, 'Hello')
+  assert.deepEqual([replaced.ok, replaced.backendUsed, replaced.triedBackends, a.desktop.acts()], [true, 'window_event', ['ax', 'window_event'], ['set_value:auto', 'set_value:event']])
+  assert.deepEqual(a.desktop.of('act').at(-1), { window: MAIL, act: 'set_value', target: { ref: 'e5' }, text: 'Hello', method: 'event' })
+  assert.equal(a.desktop.of('ax_tree').filter(f => f.ref).length, 0)
+  const b = able()
+  b.desktop.only('foreground')
+  const inFront = await b.router.setField(MAIL, 'Subject', 'Hello', { submit: true })
+  assert.deepEqual([inFront.ok, inFront.backendUsed, b.desktop.acts()], [true, 'foreground', ['set_value:ax', 'set_value:event', 'set_value:foreground']])
+  assert.deepEqual(b.desktop.of('act').at(-1), { window: MAIL, act: 'set_value', target: { ref: 'e5' }, text: 'Hello', confirm: true, method: 'foreground' })
+  // A point has no element to replace the text of: it is clicked and typed into, as before.
+  const c = able()
+  await c.router.setField(MAIL, { point: { x: 20, y: 70 } }, 'Hello', { strategy: 'event' })
+  assert.deepEqual(c.desktop.acts(), ['click:event', 'type:event'])
+  // An older helper answers set_value with a plain accessibility write whatever the method, so it is typed into.
+  const old = setup()
+  old.desktop.only('event')
+  await old.router.setField(MAIL, { ref: 'e5' }, 'Hello')
+  assert.deepEqual(old.desktop.acts(), ['set_value:auto', 'type:event'])
+
+  // The helper found the value in another field than the one named. Nothing else is sent: the other field has lost
+  // what it held, and the caller has to see that first.
+  const d = able()
+  d.desktop.onAct = () => { throw new ScreenRefusal('unavailable', 'the value went into textField "Name", which has the page\'s focus, and not into textField "Subject"', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'wrong_field', landedIn: { role: 'textField', label: 'Name' } } }) }
+  const elsewhere = await d.router.setField(MAIL, 'Subject', 'Hello')
+  assert.deepEqual([elsewhere.ok, elsewhere.error?.retryable, elsewhere.error?.detail?.reason, elsewhere.error?.detail?.landedIn, elsewhere.triedBackends, d.desktop.acts()],
+    [false, false, 'wrong_field', { role: 'textField', label: 'Name' }, ['ax'], ['set_value:auto']])
+
+  // A write the helper saw the field ignore changed nothing, and it says so as a refusal that is safe to send again.
+  // The next route replaces the text by keys, with a postcondition too: nothing was delivered that could double.
+  const e = sessionFor()
+  e.desktop.hello = { ...e.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+  let held = ''
+  const request = e.desktop.request.bind(e.desktop)
+  e.desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    return op === 'ax_tree' ? { ...reply, text: String(reply.text).replace('value=""', `value="${held}"`) } : reply
+  }
+  e.desktop.onAct = f => {
+    if (f.method !== 'event') throw new ScreenRefusal('unavailable', 'textField "Subject" did not take the value: it reads as it did before, and nothing else was sent', { retryable: true, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+    held = f.text
+    return { method_used: 'event', effect: 'changed' }
+  }
+  const checked = await e.session.intent(alice, { verb: 'set_field', window: MAIL, target: 'Subject', text: 'Ada Harbour', expect: { ax: { exactName: 'Subject', value: 'Ada Harbour' }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.backendUsed, checked.triedBackends, checked.verification?.outcome, e.desktop.acts()], [true, 'window_event', ['ax', 'window_event'], 'verified', ['set_value:auto', 'set_value:event']])
+  await e.session.close()
+})
+
 test('menu walks the menu bar by accessibility, hands page menus to the model, and brings the app forward last', async () => {
   const a = setup()
   const viaAx = await a.router.menu(MAIL, ['File', 'Export', 'PNG'])

@@ -255,6 +255,8 @@ export class IntentRouter {
         || thrown.detail?.reason === 'secure_field' || thrown.detail?.reason === 'focus_changed'
         || (typeof thrown.detail?.combosSent === 'number' && thrown.detail.combosSent > 0)
         || (typeof thrown.detail?.typedChars === 'number' && thrown.detail.typedChars > 0)
+        // A value that went into another field than the one named: the caller has to see that before more is sent.
+        || thrown.detail?.reason === 'wrong_field'
       return { ok: false, code: thrown.code, message: thrown.message, ...(terminal ? { terminal: true } : {}), ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), ...(thrown.detail ? { detail: thrown.detail } : {}) }
     }
     return fail('failed', thrown instanceof Error ? thrown.message : String(thrown))
@@ -525,7 +527,11 @@ export class IntentRouter {
           if (click.blockedBy) return this.acted(click)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
         }
-        return sent(backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }), async typed => {
+        // Typing adds to what a field holds. A helper that can replace it by keys is asked for that, and reads the
+        // field back itself: ok from it means the field holds the text.
+        const replaces = 'ref' in target && r.helper?.port.state().hello?.capabilities?.set_value_keys === true
+        const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }
+        return sent(replaces ? backend!.setValue(window, target.ref, text, options) : backend!.type(window, text, { target, ...options }), async typed => {
           const outcome = this.acted(typed)
           // A Tab or a Return in the text moves on from the field, so its value says nothing then.
           if (!ignored || !outcome.ok || !('ref' in target) || /[\t\r\n]/.test(text)) return outcome

@@ -39,6 +39,15 @@ If a background action reports `targetAlreadyFront`, the app was already in fron
 - Do not send the text again after `reason: "delivery_unknown"` (it went out and the field reads as before), `"value_mismatch"` (the field changed and does not hold it; the detail has lengths) or `"focus_changed"` (another window took the keyboard; `typedChars` says how far it got). Read the window first.
 - A terminal or a code editor can keep typed text out of its accessibility value, so `effect: "no_effect"` or `"unknown"` after typing there proves nothing. Check with `desktop_look`.
 
+## Set a field's value
+
+- `desktop_act` with `act: "set_value"` and a ref replaces what the field holds. The answer comes from reading that field afterwards: ok means it holds the value, or that its value cannot be read (a password field).
+- `method: "auto"` writes through accessibility and repairs a field that ignores the write. `method: "event"` selects the field's text and types over it, and never uses the pasteboard.
+- `reason: "write_ignored"`: the control reads as before and nothing else was sent. Try the method or action the message names.
+- `reason: "wrong_field"`: in a web page the value went into the field named in `landedIn`. Put that field right before sending anything else.
+- `reason: "selection_unconfirmed"`: nothing was typed, because the field could not be shown to have the keyboard. Click it and send the value again.
+- `reason: "value_mismatch"`: the field changed and holds something else (a slider kept to its steps, a field rewrote the text). Read it before sending more.
+
 ## Hold focus for dependent steps
 
 Native drags need `foreground`. Background menus that return `needs_foreground`, inline Finder rename and some Electron or web controls can need it too. Check policy before taking focus.
