@@ -191,7 +191,7 @@ export const TOOLS: readonly ToolDef[] = [
       includeTypes: { type: 'boolean', description: 'Include type names on read or copy.' },
     } },
   },
-  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
+  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). lines: true is the same list in about a third of the bytes.', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' }, lines: { type: 'boolean', description: 'A line per window instead of an object: number, app, "title", @x,y width×height, then what applies of front, minimized, offscreen, system, display N, panel for "App", held by "caller". No bundle id or pid.' }, systemChrome: { type: 'boolean', description: 'false leaves out macOS\'s own windows: the menu bar, the Dock, status items.' } } } },
   {
     name: 'desktop_window',
     description: 'Move or resize a native app window in the background. Give at least one coordinate, dimension or display. Global points start at the main display’s top left. Returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame.',
@@ -673,6 +673,26 @@ function nestedKeys(tool: string, args: Args, at = ''): void {
   if (isObject(args.noProgress)) refuseUnknownKeys(`${at}noProgress`, args.noProgress, NO_PROGRESS)
 }
 
+/** A window as the list has it. The helper adds who holds its lease. */
+type Listed = Awaited<ReturnType<DesktopSession['windows']>>[number] & { heldBy?: string }
+
+/**
+ * A window list as text, a line a window: `4800 Ferry Desk "Timetable" @40,38 1440×900 front`. A line has what a
+ * window is picked by (its number, app, title and frame, and whether it is in front, minimized, off screen or macOS's
+ * own) in about a third of the bytes of the object. The frame is written as a tree line writes one. A display is
+ * named only when the list spans several. The bundle id and pid are left to the objects, except that a window whose
+ * owner has no name is called by its bundle id.
+ */
+function windowLines(windows: readonly Listed[]): string[] {
+  const displays = new Set(windows.map(w => w.display).filter(Boolean))
+  return windows.map(w => [
+    w.window, w.app || w.bundle || '?', JSON.stringify(w.title ?? ''), `@${w.frame.x},${w.frame.y}`, `${w.frame.width}×${w.frame.height}`,
+    ...(w.front ? ['front'] : []), ...(w.minimized ? ['minimized'] : []), ...(w.onScreen === false ? ['offscreen'] : []), ...(w.systemChrome ? ['system'] : []),
+    ...(displays.size > 1 && w.display ? [`display ${w.display}`] : []),
+    ...(w.panelFor ? [`panel for ${JSON.stringify(w.panelFor)}`] : []), ...(w.heldBy ? [`held by ${JSON.stringify(w.heldBy)}`] : []),
+  ].join(' '))
+}
+
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
 export async function callTool(runtime: Runtime, name: string, args: Args = {}): Promise<unknown> {
   const { session, registry } = runtime
@@ -692,7 +712,11 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
-    case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
+    case 'desktop_windows': {
+      const listed = await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true })
+      const windows = args.systemChrome === false ? listed.filter(w => w.systemChrome !== true) : listed
+      return args.lines === true ? { lines: windowLines(windows) } : { windows }
+    }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined

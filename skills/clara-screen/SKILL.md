@@ -7,7 +7,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 ## Find the window and check access
 
-1. Call `desktop_windows`. Match the app, title and frame, then use its window number.
+1. Call `desktop_windows` with `lines: true` (CLI `--lines`) for a line per window. Match the app, title and frame, then use the number that starts the line. Add `app` to keep one app's windows, or `systemChrome: false` (CLI `--no-system-chrome`) to leave out the menu bar, the Dock and status items. Omit `lines` when you need a bundle id or pid.
 2. Call `desktop_health` to check backends, leases and blockers.
 3. Call `desktop_policy` with `action: "show"` for your profile and app rules. Respect refusals.
 

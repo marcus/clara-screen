@@ -26,7 +26,11 @@ Commands
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
   clipboard read [--types] | write --text TEXT | copy --window N [--types]
-  windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
+  windows [--app Numbers] [--on-screen-only] [--no-system-chrome] [--lines]
+                                        filter by app name or bundle id. Skip off-screen windows for a faster list
+                                        --no-system-chrome leaves out the menu bar, the Dock and status items
+                                        --lines prints a line per window in about a third of the bytes: number, app,
+                                        "title", @x,y width×height, then front, minimized, offscreen or system
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area
@@ -112,7 +116,7 @@ Options
   --compact               one-line JSON
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'lines', 'no-system-chrome'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'surface', 'audit', 'shots-file', 'compact', 'help']
@@ -123,7 +127,7 @@ const AIMS = Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-na
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
-  windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display'],
+  windows: ['app', 'on-screen-only', 'lines', 'no-system-chrome'], window: ['x', 'y', 'width', 'height', 'display'],
   open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'fresh', 'max-bytes', 'wait-ms'],
@@ -248,7 +252,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         display: display === 'main' || display === 'secondary' ? display : number(flags, 'display') }) }
     }
     case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
-    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'] }) }
+    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'], lines: flags.lines, systemChrome: flags['no-system-chrome'] ? false : undefined }) }
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined

@@ -1305,6 +1305,68 @@ test('windows --on-screen-only reaches the helper and filters a legacy listing i
   await rt.session.close()
 })
 
+test('windows --lines says each window on a line with what it is picked by, and --no-system-chrome leaves macOS\'s own out', async () => {
+  assert.deepEqual(toolCall(['windows'], { lines: true, 'no-system-chrome': true }), { name: 'desktop_windows', args: { lines: true, systemChrome: false } })
+  // Both are switches: last on the line each stands alone and the command runs, here as far as the helper that is off.
+  for (const option of ['--lines', '--no-system-chrome']) {
+    const ran = await run(...OFF, 'windows', option)
+    assert.deepEqual([ran.code, ran.json?.error?.code, ran.err], [1, 'unavailable', ''], option)
+  }
+  assert.equal((await run(...OFF, 'windows', '--lines', '--no-system-chrome', '--app', 'Ferry Desk')).code, 1)
+  const help = (await run('help')).out
+  for (const option of ['--lines', '--no-system-chrome']) assert.ok(help.includes(option), option)
+  const schema = TOOLS.find(t => t.name === 'desktop_windows')!.inputSchema as { properties: Record<string, { type: string }> }
+  assert.deepEqual([schema.properties.lines?.type, schema.properties.systemChrome?.type], ['boolean', 'boolean'])
+
+  const { helper, rt } = await runtime()
+  const desk = { pid: 5300, bundle: 'com.example.ferrydesk', app: 'Ferry Desk', display: 1, front: false, minimized: false, onscreen: true }
+  helper.extraWindows = [
+    { ...desk, window: 61, pid: 410, bundle: 'com.apple.WindowServer', app: 'Window Server', title: 'Menubar', frame: { x: 0, y: 0, width: 1728, height: 37 }, system_chrome: true },
+    { ...desk, window: 4800, title: 'Timetable: "Harbour" to Island', frame: { x: 40, y: 38.5, width: 1440, height: 900 }, front: true, held_by: 'agent-7' },
+    { ...desk, window: 4801, title: '', frame: { x: -1200, y: 64, width: 980, height: 700 }, minimized: true, onscreen: false },
+    { ...desk, window: 4802, pid: 5310, bundle: 'com.apple.appkit.xpc.openAndSavePanelService', app: 'Open and Save Panel Service', title: 'Save', frame: { x: 300, y: 200, width: 800, height: 500 }, panel_for: 'Ferry Desk' },
+  ]
+  const all = await callTool(rt, 'desktop_windows', {}) as { windows: { window: number }[] }
+  const listed = await callTool(rt, 'desktop_windows', { lines: true }) as { lines: string[] }
+  assert.deepEqual(listed, { lines: [
+    '61 Window Server "Menubar" @0,0 1728×37 system',
+    '4800 Ferry Desk "Timetable: \\"Harbour\\" to Island" @40,38.5 1440×900 front held by "agent-7"',
+    '4801 Ferry Desk "" @-1200,64 980×700 minimized offscreen',
+    '4802 Open and Save Panel Service "Save" @300,200 800×500 panel for "Ferry Desk"',
+    '11 Mail "Inbox" @0,0 800×600',
+    '12 Notes "Notes" @0,0 600×400',
+  ] })
+  // The same windows in the same order as the objects, and every line starts with the number to use.
+  assert.deepEqual(listed.lines.map(line => Number(line.split(' ')[0])), all.windows.map(w => w.window))
+  assert.ok(JSON.stringify(listed).length * 2 < JSON.stringify(all).length, 'less than half the bytes')
+
+  // A window whose owner has no name is called by its bundle id, and by ? when it has neither.
+  const kept = helper.extraWindows
+  helper.extraWindows = [{ ...desk, window: 70, app: '', title: 'Kiosk', frame: { x: 0, y: 0, width: 100, height: 100 } }, { ...desk, window: 71, app: '', bundle: '', title: 'Kiosk', frame: { x: 0, y: 0, width: 100, height: 100 } }]
+  assert.deepEqual((await callTool(rt, 'desktop_windows', { lines: true, app: 'ferrydesk' }) as { lines: string[] }).lines, ['70 com.example.ferrydesk "Kiosk" @0,0 100×100'])
+  assert.deepEqual((await callTool(rt, 'desktop_windows', { lines: true }) as { lines: string[] }).lines[1], '71 ? "Kiosk" @0,0 100×100')
+  helper.extraWindows = kept
+
+  // A display is named only when the list spans several, and then on every line that has one.
+  helper.extraWindows[1] = { ...helper.extraWindows[1], display: 2 }
+  const spanning = await callTool(rt, 'desktop_windows', { lines: true, app: 'ferry' }) as { lines: string[] }
+  assert.deepEqual(spanning.lines.map(line => / display (\d+)/.exec(line)?.[1]), ['2', '1', '1'])
+
+  const apps = await callTool(rt, 'desktop_windows', { systemChrome: false }) as { windows: { window: number }[] }
+  assert.deepEqual(apps.windows.map(w => w.window), [4800, 4801, 4802, 11, 12])
+  assert.deepEqual((await callTool(rt, 'desktop_windows', { systemChrome: false, lines: true, onScreenOnly: true }) as { lines: string[] }).lines.map(line => line.split(' ')[0]), ['4800', '4802', '11', '12'])
+  // Only the answer is narrowed: the helper is asked as before, so a status item is still found by naming its app.
+  assert.equal(helper.calls.some(c => 'system_chrome' in c.fields), false)
+  assert.deepEqual((await callTool(rt, 'desktop_windows', { app: 'Window Server', lines: true }) as { lines: string[] }).lines, ['61 Window Server "Menubar" @0,0 1728×37 system'])
+
+  // Over MCP the lines are the result itself, so a client that hands its model either copy hands it the short one.
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_windows', arguments: { lines: true, systemChrome: false } } })
+  const result = reply!.result as { content: { text: string }[]; structuredContent: { lines: string[] } }
+  assert.equal(result.structuredContent.lines.length, 5)
+  assert.deepEqual(JSON.parse(result.content[0]!.text), result.structuredContent)
+  await rt.session.close()
+})
+
 test('batch reports its final handback and leaves an explicit replacement foreground lease alone', async () => {
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)
@@ -2030,7 +2092,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   assert.match(aimless.message, /^steps\[2\]: desktop_act does not take ref \(did you mean target\?\)\. It takes expect, act, /)
   assert.deepEqual([aimless.detail?.unknown, aimless.detail?.suggestions], [['ref'], { ref: 'target' }])
   // A reading that lost its filter would have been every window.
-  assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, onScreenOnly$/)
+  assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, onScreenOnly, lines, systemChrome$/)
   // Keys inside a target or a region, and the step's own.
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'press', window: 11, target: { exactName: 'Save', rol: 'button' } } })).message, /^steps\[1\]: target does not take rol \(did you mean role\?\)/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'drag', window: 11, target: 'e3', path: [{ point: { x: 1, y: 2, z: 3 } }] } })).message, /^steps\[1\]: path\[0\]\.point does not take z\. It takes x, y$/)
@@ -2064,7 +2126,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
 
 test('a command refuses an option it does not take, with the nearest it does, and exits 2', async () => {
   const stray = async (...argv: string[]) => { const result = await runRefused(...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err }
-  assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --on-screen-only and the options every command does\nRun clara-screen help for the commands.')
+  assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --on-screen-only, --lines, --no-system-chrome and the options every command does\nRun clara-screen help for the commands.')
   assert.match(await stray('ax', '--window', '11', '--exact_name', 'Save'), /ax does not take --exact_name \(did you mean --exact-name\?\)\. It takes --window, --query, /)
   assert.match(await stray('ax', '--window', '11', '--exactName', 'Save', '--refresh', '1'), /--exactName \(did you mean --exact-name\?\), --refresh \(did you mean --fresh\?\)/)
   // An aim spelt as its own option is the target.
