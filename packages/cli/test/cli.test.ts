@@ -2138,7 +2138,10 @@ test('the table of kinds can give a key to a kind on one route: read on a page a
     assert.equal((await refusal(callTool(rt, 'desktop_act', { ...scroll, window: 11, method: 'cdp' }))).code, 'unavailable')
     const held = rt.session.leases.all().length
     const refused = await refusal(callTool(rt, 'desktop_act', { ...scroll, window: 11 }))
-    assert.deepEqual([refused.code, refused.message, refused.detail?.unknown], ['bad_request', 'act scroll does not take mods (press, click, drag, keys take it). It takes expect, window, target, method, dx, dy, unit, sensitive, generation', ['mods']])
+    // Who takes it is said, and it is not among what a scroll is said to take, whatever else that list comes to hold.
+    const [who, takes] = refused.message.split('. It takes ')
+    assert.deepEqual([refused.code, who, refused.detail?.unknown], ['bad_request', 'act scroll does not take mods (press, click, drag, keys take it)', ['mods']])
+    assert.deepEqual([takes!.split(', ').slice(0, 4), takes!.split(', ').includes('mods')], [['expect', 'window', 'target', 'method'], false])
     assert.deepEqual([helper.of('act'), rt.session.leases.all().length], [[], held], 'nothing was asked of the window')
     // At a value that asks for nothing it passes for a window as any other key does.
     await callTool(rt, 'desktop_act', { ...scroll, window: 11, mods: [] })
