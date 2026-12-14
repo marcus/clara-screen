@@ -137,7 +137,8 @@ Commands
          action of act action or the answer to act dialog, never an aim. --confirm needs a ref or a name as its target
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          a menu bar command by ref is needs_foreground, reason key_window, while another window of its app is
-         the key window: press it in a batch with --hold-foreground. the Apple menu is refused by path and by ref
+         the key window: press it in a batch with --hold-foreground. while a dialog of the app has the keyboard
+         the reason is blocked, in front or not: act in the dialog first. the Apple menu is refused by path and by ref
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
          method it stays in the background and answers needs_foreground where a menu has to open or keys

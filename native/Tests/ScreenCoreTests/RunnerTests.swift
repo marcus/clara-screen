@@ -2148,7 +2148,9 @@ final class AuditActionTests: XCTestCase {
     XCTAssertEqual(command?.code, .needsForeground)
     XCTAssertEqual(command?.extra["reason"] as? String, "key_window")
     XCTAssertNil(command?.extra["blocked_by"], command?.detail ?? "no refusal")
-    // A modal window takes the whole app's input: the way on is in it, for a command as for keys.
+    XCTAssertEqual(command?.retryable, true, "with the window in front the command goes through")
+    // A modal window takes the whole app's input: the way on is in it, for a command as for keys. It has the
+    // keyboard in front as well, so this refusal is not to be sent again, and its reason says which of the two it is.
     let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 160))
     mac.windows[9] = dialog
     mac.keyWindow = 9
@@ -2156,7 +2158,8 @@ final class AuditActionTests: XCTestCase {
     let blocked = error { try self.act(.press, self.ref("close")) }
     XCTAssertEqual(blocked?.code, .needsForeground)
     XCTAssertEqual((blocked?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
-    XCTAssertNil(blocked?.extra["reason"])
+    XCTAssertEqual(blocked?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(blocked?.retryable, false, "the dialog has the keyboard in front too")
     XCTAssertTrue(blocked?.detail.contains("act in window 9 instead") == true, blocked?.detail ?? "no refusal")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
   }

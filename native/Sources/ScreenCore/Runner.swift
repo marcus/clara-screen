@@ -3082,6 +3082,11 @@ public final class Runner<P: Platform> {
   ///
   /// An app that does not say which window is key is taken at what is in front, as it is for foreground input
   /// (isFront): the frontmost window of the front app. Otherwise bringing the window forward would be no way on.
+  ///
+  /// Nothing was sent either way, and the two differ in what comes next. With the window in front the command goes
+  /// through, so `key_window` keeps the flag of a refusal that sent nothing. A modal window has the keyboard in front
+  /// as well: that refusal is not retryable, names its own reason (`blocked`, with the window in `blocked_by`), and
+  /// whoever chooses a route by it has none to try.
   private func checkKeyWindowForMenu(_ w: WindowInfo) throws {
     let way = "within one foreground hold, bring this window forward (act focus, method foreground) and press again"
     guard let k = platform.focusedWindow(pid: w.pid) else {
@@ -3092,7 +3097,7 @@ public final class Runner<P: Platform> {
     guard k != w.id, !platform.ownsFocusedWindow(w) else { return }
     if let b = platform.blockers(w).first(where: { $0.modal && !$0.window.systemChrome }) {
       throw ScreenError(.needsForeground, "\(b.phrase) is in front of window \(w.id) and has its keyboard; act in window \(b.window.id) instead",
-                        extra: ["blocked_by": b.json])
+                        retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
     }
     throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so a menu command would act there; \(way)",
                       extra: ["reason": "key_window"])
