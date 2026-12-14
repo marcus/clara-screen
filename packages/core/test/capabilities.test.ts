@@ -1243,9 +1243,9 @@ test('offscreen and in go only to a helper whose hello says it reads them, and t
 test('a search that finds nothing in view looks once past it, for a caller that can act on what is there', async () => {
   const below = 'e9 AXButton "Send order" press offscreen @20,860 120×24\n'
   const note = '… at least 5 elements out of view not searched; scroll, or search with offscreen\n'
-  let visible: boolean | 'unsaid' | ScreenRefusal = true
+  let visible: boolean | 'unsaid' | ScreenRefusal = true, effect: string | undefined
   const port = new MemoryHelper((op, f) => {
-    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', ...(visible === 'unsaid' ? {} : { visible }) } }
+    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', ...(effect ? { effect } : {}), ...(visible === 'unsaid' ? {} : { visible }) } }
     if (f.offscreen) return { text: f.query === 'Send order' ? below : '', refs: f.query === 'Send order' ? 1 : 0, truncated: false, window: 11 }
     if (f.query === 'Sailings') return { text: 'e2 AXHeading "Sailings"\n', refs: 1, truncated: false, window: 11, offscreen: 5 }
     // An older helper, and a window with nothing outside it, send no count.
@@ -1279,6 +1279,12 @@ test('a search that finds nothing in view looks once past it, for a caller that 
   // The app took the scroll and the element is still outside: that is not the same as one that could not be asked.
   visible = false
   assert.equal(await ax.reveal(11, 'e9'), 'away', 'no scroll reaches it')
+  effect = 'no_effect'
+  assert.equal(await ax.reveal(11, 'e9'), 'away', 'it did not move')
+  // It moved and is not in view yet: a scroll does reach it, and a page that scrolls slowly is still bringing it.
+  effect = 'changed'
+  assert.equal(await ax.reveal(11, 'e9'), 'unsure', 'on its way')
+  effect = undefined
   visible = 'unsaid'
   assert.equal(await ax.reveal(11, 'e9'), 'unsure', 'the frames could not say')
   // What the helper's `failed` comes through as.

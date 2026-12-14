@@ -3251,18 +3251,18 @@ test('one match in a read past the view that was cut short is not one element: i
 test('an element that stays out of view when asked to scroll there is not acted on by its name: the refusal has its line and its ref, and the ref still reaches it', async () => {
   // A page parks what a person is not meant to see where no scroll reaches it (`left: -9999px`): a skip link, a
   // field that traps scripts. The app takes the scroll, and the helper says the element is still outside the window.
-  const far = (below: string[], view: string[] = [], visible: boolean | 'unsaid' = false) => {
+  const far = (below: string[], view: string[] = [], visible: boolean | 'unsaid' = false, effect = 'no_effect') => {
     const rig = sessionFor()
     const top = ['e1 AXWindow "Orders"', ...view].join('\n')
     rig.desktop.tree = (_window, f) => f.offscreen ? [top, ...below].join('\n') : top
     rig.desktop.outside = 5
     rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
-    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { effect: 'no_effect', ...(visible === 'unsaid' ? {} : { visible }) } : {}) })
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { effect, ...(visible === 'unsaid' ? {} : { visible }) } : {}) })
     const router = new IntentRouter(rig.registry, { scrollSettleMs: 0, focusSettleMs: 0 })
     return { ...rig, router }
   }
   const acts = (rig: ReturnType<typeof far>) => rig.desktop.of('act').map(x => [x.act, x.name, x.target.ref])
-  const said = (name: string, ref: string) => `${JSON.stringify(name)} is ${ref}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way. If it is the one meant, act on it by its ref.`
+  const said = (name: string, ref: string) => `${JSON.stringify(name)} is ${ref}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. If it is the one meant, act on it by its ref.`
   const link = '  e40 AXLink "Skip to fares" press offscreen @-9999,120 160×24'
   const away = (line: string) => ({ reason: 'out_of_view', matches: 1, candidates: [line.trim()], ref: line.trim().split(' ')[0], offscreen: true, scrolledIntoView: false })
 
@@ -3327,6 +3327,14 @@ test('an element that stays out of view when asked to scroll there is not acted 
   assert.deepEqual([unsure.ok, unsure.detail?.ref, unsure.detail?.offscreen, unsure.detail?.scrolledIntoView], [true, 'e40', true, false])
   assert.deepEqual(acts(e), [['action', 'scroll_to', 'e40'], ['press', undefined, 'e40']])
   await e.session.close()
+
+  // One that moved when asked and is not in view yet is on its way: a page that scrolls slowly takes longer than the
+  // helper waits for it. A scroll does reach it, so it is not taken for parked, and the act goes to it where it is.
+  const m = far(['  e43 AXButton "Send order" press offscreen @20,1800 160×24'], [], false, 'changed')
+  const late = await m.router.click(MAIL, 'Send order')
+  assert.deepEqual([late.ok, late.detail?.ref, late.detail?.offscreen, late.detail?.scrolledIntoView], [true, 'e43', true, false])
+  assert.deepEqual(acts(m), [['action', 'scroll_to', 'e43'], ['press', undefined, 'e43']])
+  await m.session.close()
 
   // Under a target policy nothing is scrolled, so nothing is known about where it would end up: the act is put to
   // the person who approves it, as before.

@@ -207,9 +207,11 @@ export interface AxFound { ref: string; line?: string; offscreen?: true }
 /**
  * What became of an element that was asked to scroll into view (AxBackend.reveal).
  *   shown   the helper says it is in view now
- *   away    the app took the scroll and the element is still outside the window, or outside a scroll area above
- *           it: no scroll reaches it. A page parks a skip link or a trap field that way (`left: -9999px`)
- *   unsure  the app took the scroll and the frames cannot say where the element is
+ *   away    the app took the scroll, and the element did not move and is still outside the window, or outside a
+ *           scroll area above it: no scroll reaches it. A page parks a skip link or a trap field that way
+ *           (`left: -9999px`)
+ *   unsure  the app took the scroll and the element is not known to be in view: the frames cannot say where it is,
+ *           or it moved and has not arrived, as on a page that scrolls more slowly than the helper waits
  *   stayed  it could not scroll itself there, and nothing moved
  */
 export type AxReveal = 'shown' | 'away' | 'unsure' | 'stayed'
@@ -221,7 +223,7 @@ export type AxReveal = 'shown' | 'away' | 'unsure' | 'stayed'
 export function awayFromView(found: AxFound, named: { name?: string; role?: string }): { message: string; detail: { reason: 'out_of_view'; matches: 1; candidates?: string[]; ref: string; offscreen: true; scrolledIntoView: false } } {
   const what = named.name ? `${JSON.stringify(named.name)} is ${found.ref}` : `The one ${named.role ?? ''} element is ${found.ref}`.replace('  ', ' ')
   return {
-    message: `${what}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way. If it is the one meant, act on it by its ref.`,
+    message: `${what}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. If it is the one meant, act on it by its ref.`,
     detail: { reason: 'out_of_view', matches: 1, ...(found.line ? { candidates: [found.line] } : {}), ref: found.ref, offscreen: true, scrolledIntoView: false },
   }
 }
@@ -801,7 +803,8 @@ export class AxBackend implements CapabilityBackend {
   async reveal(window: number, ref: string, lease?: string, generation?: number): Promise<AxReveal> {
     try {
       const result = await this.helper.act({ act: 'action', window, target: { ref }, name: 'scroll_to', method: 'ax', ...(lease ? { lease } : {}), ...(generation !== undefined ? { generation } : {}) })
-      return result.raw.visible === true ? 'shown' : result.raw.visible === false ? 'away' : 'unsure'
+      // Out of view and moved: a scroll does reach it, and it is on its way. Only one that stayed where it was is away.
+      return result.raw.visible === true ? 'shown' : result.raw.visible === false && result.raw.effect !== 'changed' ? 'away' : 'unsure'
     } catch (error) {
       if (error instanceof ScreenRefusal && error.detail?.helperCode === 'failed') return 'stayed'
       throw error

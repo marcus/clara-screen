@@ -5550,7 +5550,7 @@ test('act on a named target that is not in view finds it past the visible part, 
   const parked = await refusal(callTool(p.rt, 'desktop_act', press))
   assert.deepEqual([parked.code, parked.retryable], ['stale_ref', false])
   assert.deepEqual(parked.detail, { window: 11, reason: 'out_of_view', matches: 1, candidates: ['e9 AXButton "Send order" press offscreen'], ref: 'e9', offscreen: true, scrolledIntoView: false })
-  assert.equal(parked.message, '"Send order" is e9, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way. If it is the one meant, act on it by its ref.')
+  assert.equal(parked.message, '"Send order" is e9, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. If it is the one meant, act on it by its ref.')
   assert.deepEqual(p.helper.of('act').map(x => [x.act, x.name]), [['action', 'scroll_to']])
   const named = await callTool(p.rt, 'desktop_intent', { verb: 'click', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }) as Record<string, any>
   assert.deepEqual([named.ok, named.error.code, named.error.retryable, named.error.detail.reason, named.error.detail.ref, named.error.message], [false, 'not_found', false, 'out_of_view', 'e9', parked.message])
