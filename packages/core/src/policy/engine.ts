@@ -151,6 +151,8 @@ export class PolicyEngine {
   /**
    * evaluate(), then the ApprovalHandler when the answer is `prompt`. Always resolves to `allow` or `deny`: with no
    * handler, a refusal, or a handler that throws, a prompt becomes a deny. Records the outcome to the AuditSink.
+   * A class in the request's `approvedEarlier` is not asked about again, and a person's yes adds its class there.
+   * A request with target facts neither reads nor fills it: that approval is for one target.
    */
   async authorize(request: PolicyRequest): Promise<PolicyDecision> {
     const first = this.evaluate(request)
@@ -158,7 +160,8 @@ export class PolicyEngine {
     let response: ApprovalResponse | undefined
     if (first.effect === 'prompt') {
       const deny = (code: ScreenErrorCode, reason: string): PolicyDecision => ({ ...first, effect: 'deny', reason, code })
-      if (!this.ports.approvals) decision = deny('approval_unavailable', `${first.reason}, and nothing is set up to ask`)
+      if (!request.facts && request.approvedEarlier?.has(request.actionClass)) decision = { ...first, effect: 'allow', reason: 'approved earlier in the same intent' }
+      else if (!this.ports.approvals) decision = deny('approval_unavailable', `${first.reason}, and nothing is set up to ask`)
       else {
         try {
           response = await this.ports.approvals.requestApproval({
@@ -171,6 +174,7 @@ export class PolicyEngine {
           decision = response?.approved === true
             ? { ...first, effect: 'allow', reason: `approved${by}${response.reason ? `: ${response.reason}` : ''}` }
             : deny('approval_denied', `approval was refused${by}${response?.reason ? `: ${response.reason}` : ''}`)
+          if (decision.effect === 'allow' && !request.facts) request.approvedEarlier?.add(request.actionClass)
         } catch (error) {
           decision = deny('approval_unavailable', `asking for approval failed: ${error instanceof Error ? error.message : String(error)}`)
         }

@@ -90,6 +90,16 @@ export interface PolicyRequest {
   userActive?: boolean
   /** Shown to the person approving, such as `click "Send" in Mail`. */
   targetDescription?: string
+  /**
+   * The action classes a person has already said yes to in the same piece of work, such as one intent that tries
+   * several routes. authorize() does not ask again about a class in it, and adds a class when a person says yes.
+   * It answers a prompt and nothing else: every rule is still evaluated on every call. Keep one set per intent on
+   * one app for one caller, never one per session, and a set of its own for input that takes the front or the
+   * real pointer: a class such as `act.sensitive` stands for both kinds of input, and a yes to the quiet kind is
+   * not a yes to the other. A request with `facts` ignores it: an approval of one target is never an approval of
+   * the next.
+   */
+  approvedEarlier?: Set<ActionClass>
 }
 
 export interface PolicyDecision {
