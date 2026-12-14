@@ -514,6 +514,30 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(mac.values["combo"], "fen")
   }
 
+  /// What a field owns can be a place to type of its own: a popup the box opened, whose filter field has the
+  /// keyboard. Keys go into that filter, so focus there is focus on another element, and nothing is typed into it
+  /// in the box's name.
+  func testAFieldOfItsOwnInsideWhatTheFieldOwnsIsAnotherElement() {
+    for target in ["combo", "area"] {
+      setUp()
+      mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Port", value: "", frame: CGRect(x: 380, y: 200, width: 200, height: 24))
+      mac.nodes["popup"] = NodeInfo(role: "AXGroup", label: "Port finder")
+      mac.nodes["search"] = NodeInfo(role: "AXTextField", label: "Filter ports", value: "")
+      mac.parents["search"] = "popup"   // the popup is not inside the box: it hangs off the page
+      mac.values[target] = ""; mac.values["search"] = ""
+      mac.owned[target] = ["popup"]
+      mac.focused = "search"
+      mac.candidates = [(target, mac.nodes[target]!, false, true, 7)]
+      keysLand { "search" }   // the keyboard is in the filter field, and stays there
+      let e = error { try self.act(.type, self.ref(target)) { $0.text = "fen" } }
+      XCTAssertEqual(e?.code, .needsForeground, target)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere", target)
+      XCTAssertTrue(e?.detail.contains("kept its keyboard focus on textField \"Filter ports\"") == true, e?.detail ?? "nothing was refused")
+      XCTAssertEqual(keysPosted, "", "no key went to the filter field: \(target)")
+      XCTAssertEqual(mac.values["search"], "", target)
+    }
+  }
+
   /// No depth refuses typing. A field far down a page whose app names only the page is typed into as any field of
   /// that page is, and a walk that stops at its bound is "cannot tell", not "another element".
   func testAFieldFarDownThePageIsNotRefusedForItsDepth() throws {

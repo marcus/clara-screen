@@ -119,13 +119,18 @@ public enum FieldFocus: Equatable {
   /// stays in the box, so focus on it, or inside it, is focus on the field. `cut` says that a walk up the tree
   /// stopped at its bound before it reached the top: then nothing shows that the focus is off the field's branch,
   /// and the answer is `around`, never `elsewhere`. No depth may refuse typing.
-  public static func judge<E: Equatable>(field: E, focused: FocusReading<E>, above: [E], under: [E], owned: [E] = [], cut: Bool = false) -> FieldFocus {
+  ///
+  /// `ownedEditor` says that what the app names, in something the field owns, is itself a place to type: the
+  /// filter field of a popup the box opened. Keys go into that and not into the field, so it is focus on another
+  /// element, whatever ties the two.
+  public static func judge<E: Equatable>(field: E, focused: FocusReading<E>, above: [E], under: [E], owned: [E] = [], cut: Bool = false,
+                                         ownedEditor: Bool = false) -> FieldFocus {
     switch focused {
     case .unread: return .unread
     case .nothing: return .nothing
     case .named(let focused):
       if focused == field || above.contains(field) { return .onField }
-      if owned.contains(focused) || above.contains(where: { owned.contains($0) }) { return .onField }
+      if owned.contains(focused) || above.contains(where: { owned.contains($0) }) { return ownedEditor ? .elsewhere : .onField }
       return under.contains(focused) || cut ? .around : .elsewhere
     }
   }
@@ -293,7 +298,12 @@ extension Runner {
     watch.under = under; watch.owned = owned
     let above: (elements: [P.Element], cut: Bool) = under.elements.contains(focused) ? ([], false)
       : holders(of: focused) { $0 == field || owned.contains($0) || under.elements.contains($0) }
-    let focus = FieldFocus.judge(field: field, focused: reading, above: above.elements, under: under.elements, owned: owned, cut: under.cut || above.cut)
+    // What the app names in something the field owns is asked for its role, and only there: a text field of its
+    // own takes the keys itself.
+    let inOwned = !owned.isEmpty && (owned.contains(focused) || above.elements.contains(where: { owned.contains($0) }))
+    let editor = inOwned && platform.info(focused).map { AXTree.textRoles.contains($0.role) } == true
+    let focus = FieldFocus.judge(field: field, focused: reading, above: above.elements, under: under.elements, owned: owned,
+                                 cut: under.cut || above.cut, ownedEditor: editor)
     if focus == .elsewhere { watch.other = focused }
     return focus
   }

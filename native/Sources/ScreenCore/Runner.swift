@@ -2089,7 +2089,8 @@ public final class Runner<P: Platform> {
   /// another element and then names nothing. An app that does not answer where its focus is gets no key at any
   /// point: a read that failed is not an app with nothing focused. `focus_confirmed: false` in the reply means the
   /// app did not name the field (it said it has no focused element, or named only something the field is inside),
-  /// so the keys went on the strength of the write or the click alone.
+  /// so the keys went on the strength of the write or the click alone. The field's own AXFocused is not taken as
+  /// that confirmation: an element can say it is focused without holding the keyboard (FieldFocus.judge).
   /// Anything else keeps the old rule (`confirmsFocus`): focus it, and fail if it refuses.
   private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
                             foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
