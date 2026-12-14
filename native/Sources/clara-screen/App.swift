@@ -27,6 +27,7 @@ final class Helper {
     if FileManager.default.fileExists(atPath: stoppedFlag) { _ = leases.stop(); overlay.stopped(true) }
     let fd = try Server.makeSocket(at: socketPath)
     server = Server { [unowned self] req, conn in try handle(req, client: conn.id) }
+    server.onClose = { [unowned self] conn in clientGone(conn.id) }
     AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
     Session.shared.onChange = { [unowned self] locked in
       if locked { streams.stopAll(ScreenError(.locked, "the screen is locked or asleep")) }
@@ -106,7 +107,7 @@ final class Helper {
       if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
       let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome(), app: r.string("app"),
                               ownerBundle: WindowFilter.normalize(r.string("owner_bundle")), onScreenOnly: try r.flag("on_screen_only", default: false)) {
-        [leases] w in leases.lease(forWindow: w)?.agent.id
+        [leases] w in leases.holder(ofWindow: w)
       }
       return ["windows": list]
     case "window_info": return try windowInfo(r)
@@ -216,7 +217,7 @@ final class Helper {
     // Only an on-screen app window can be the one in front.
     let front = w.onscreen && !w.systemChrome && Windows.isFront(wid)
     return ["window": w.listing(display: Displays.current().display(for: w.frame)?.id, front: front,
-                                heldBy: leases.lease(forWindow: wid)?.agent.id,
+                                heldBy: leases.holder(ofWindow: wid),
                                 panelFor: w.bundle == Stacking.openSavePanelBundle
                                   ? Stacking.panelHost(serviceName: NSRunningApplication(processIdentifier: w.pid)?.localizedName) : nil)]
   }
@@ -606,7 +607,7 @@ final class Helper {
     var reply: JSON = [:]
     if fg {
       // Asks an active user first (Runner.setForegroundLease); this call waits for their answer.
-      let granted = try runner.setForegroundLease(lease, prompt: prompt, reason: r.string("reason"))
+      let granted = try runner.setForegroundLease(lease, prompt: prompt, reason: r.string("reason"), client: client, connected: server.isConnected)
       dropped(granted.displaced)
       reply["foreground_grant"] = granted.grant.rawValue
       log("foreground lease \(id) for \(agent.name): \(granted.grant.rawValue)")
@@ -657,6 +658,15 @@ final class Helper {
     let gone = leases.stop(agent: id) { held in server.broadcast(["event": "agent_stop", "agent": id, "leases": held.map(\.id)]) }
     overlay.hide(agent: id, linger: false)
     runner.revokeForegroundGrant(agent: id)
+    dropped(gone)
+  }
+
+  /// A client's connection ended: what it held ends with it now, not when another client next asks for it. The
+  /// input it has in flight ends with its lease, at the next key or pointer event.
+  func clientGone(_ client: String) {
+    let gone = leases.clear(client: client)
+    guard !gone.isEmpty else { return }
+    log("a client went away; ended \(gone.count) leases")
     dropped(gone)
   }
 

@@ -80,6 +80,8 @@ final class Server {
   /// Stop, stream_stop, arm and hello: never behind a worker, so a wedged app cannot block Stop or status.
   private let priority = DispatchQueue(label: "clara-screen.priority", qos: .userInteractive, attributes: .concurrent)
   let handle: (Request, Connection) throws -> JSON
+  /// Called once when a connection has ended, after it stopped counting as connected.
+  var onClose: (Connection) -> Void = { _ in }
   /// The socket file this helper bound, removed on exit only while it is still that file.
   private(set) static var bound: SocketFile.Identity?
 
@@ -133,7 +135,7 @@ final class Server {
   private func read(_ conn: Connection) {
     var buf = [UInt8](repeating: 0, count: 1 << 16)
     var pending = Data()
-    defer { lock.withLock { conns[conn.fd] = nil }; gate.releaseConnection(); conn.finish() }
+    defer { lock.withLock { conns[conn.fd] = nil }; gate.releaseConnection(); conn.finish(); onClose(conn) }
     while true {
       let n = Darwin.read(conn.fd, &buf, buf.count)
       if n < 0, errno == EINTR { continue }

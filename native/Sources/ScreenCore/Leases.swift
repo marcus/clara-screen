@@ -17,7 +17,8 @@ public struct Agent: Equatable {
     return Agent(id: id ?? name, name: name, colour: (o["colour"] as? String) ?? (o["color"] as? String) ?? "")
   }
   /// A name or id as another client is told it: what it has of printable characters, on one line, `limit` at most.
-  /// Both are free text from the agent's own client, and a refusal that carries them is read by another agent.
+  /// Both are free text from the agent's own client, and a refusal or a window list that carries them is read by
+  /// another agent: it is data there, never a sentence of the helper's own.
   public static func shown(_ text: String, limit: Int = 40) -> String {
     var out = String.UnicodeScalarView()
     var gap = false
@@ -30,10 +31,13 @@ public struct Agent: Equatable {
       }
       if out.count + (gap ? 2 : 1) > limit { break }
       if gap { out.append(" "); gap = false }
-      out.append(scalar)
+      // A sentence puts the text in double quotation marks, so it holds none of its own.
+      out.append(scalar == "\"" ? "'" : scalar)
     }
     return String(out)
   }
+  /// The name another client is told: the name, else the id, each as `shown`. Never empty.
+  public var shownName: String { [Agent.shown(name), Agent.shown(id)].first { !$0.isEmpty } ?? "another agent" }
 }
 
 public struct Lease: Equatable {
@@ -58,9 +62,9 @@ public final class LeaseTable {
 
   private let lock = NSLock()
   private var leases: [String: Lease] = [:]
-  /// The client (a socket connection) that set each window lease, and until when the lease keeps other clients out.
-  /// None: nobody said, or that client has gone.
-  private var clients: [String: (id: String, until: Date)] = [:]
+  /// The client (a socket connection) that set each lease last, and until when the lease keeps other clients out.
+  /// `also`: the other clients that set it before and are still there. None: nobody said.
+  private var clients: [String: (id: String, until: Date, also: Set<String>)] = [:]
   private var lastUserInput: [UInt32: Date] = [:]
   private var lastUserClick: [UInt32: Date] = [:]
   private var lastForegroundInput: Date?
@@ -81,15 +85,19 @@ public final class LeaseTable {
   /// Replaces any lease with the same id, and another lease on the same window when the same client set it (core
   /// moved it), when it has lapsed or gone `longestHold` without being renewed, or when its client named none or is
   /// gone (`connected` says). Each core knows only its own leases, so a live window lease of another client stands:
-  /// the request is refused, naming the holder and when its hold lapses unless renewed. A lease id is its holder's proof, so a core that
-  /// reconnected goes on with the lease it has.
+  /// the request is refused, naming the holder and when its hold lapses unless renewed. A lease id is its holder's
+  /// proof: whoever sends it renews the lease, and the lease is that client's too from then on.
+  ///
+  /// The foreground lease of another holder stands in the same way while its client is there and has set or renewed
+  /// it within `longestHold`, and gives way after that. One whose client nobody named stands until it ends.
+  ///
+  /// A client that has gone holds nothing (`clear(client:)`), so a lease it asked for as it went is not kept.
   @discardableResult
   public func set(_ l: Lease, client: String? = nil, now: Date = Date(), connected: (String) -> Bool = { _ in true }) throws -> [Lease] {
     try lock.withLock {
       guard _armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
-      if l.foreground, let other = leases.values.first(where: { $0.foreground && $0.id != l.id }) {
-        throw ScreenError(.notLeased, "foreground lease held by \(other.agent.name)")
-      }
+      if let client, !connected(client) { throw Self.clientGone }
+      if l.foreground, let other = standingForeground(against: l.id, now: now, connected: connected) { throw Self.foregroundHeld(by: other) }
       if let w = l.window, let other = leases.values.first(where: {
         guard $0.window == w, $0.id != l.id, let holder = clients[$0.id], holder.until > now else { return false }
         return holder.id != client && connected(holder.id)
@@ -97,24 +105,72 @@ public final class LeaseTable {
         let ms = Int((until.timeIntervalSince(now) * 1000).rounded(.up))
         // The other client reads who holds the window. It is told a name, not whatever that client put in one.
         let id = Agent.shown(other.agent.id)
-        let name = [Agent.shown(other.agent.name), id].first { !$0.isEmpty } ?? "another agent"
-        throw ScreenError(.notLeased, "window \(w) is held by \(name) through another client. The hold lapses in \((ms + 999) / 1000) s unless it is renewed",
+        let name = other.agent.shownName
+        throw ScreenError(.notLeased, "window \(w) is held by \"\(name)\" through another client. The hold lapses in \((ms + 999) / 1000) s unless it is renewed",
                           retryable: true, extra: ["held_by": id, "held_by_name": name, "expires_in_ms": ms])
       }
+      // A lease renewed from another connection is still the lease of the one that set it before, while that one is there.
+      let before = Set(clients[l.id].map { $0.also.union([$0.id]).filter(connected) } ?? [])
       var displaced: [Lease] = []
-      for (k, v) in leases where v.id == l.id || (l.window != nil && v.window == l.window) {
+      for (k, v) in leases where v.id == l.id || (l.window != nil && v.window == l.window) || (l.foreground && v.foreground) {
         if v.id != l.id { displaced.append(v) }
         leases[k] = nil; clients[k] = nil
       }
       leases[l.id] = l
       // The holder chose its own expiry. It keeps others out no longer than core's own term, unless it renews.
-      if l.window != nil { clients[l.id] = client.map { ($0, min(l.expires, now.addingTimeInterval(Self.longestHold))) } }
+      clients[l.id] = client.map { ($0, min(l.expires, now.addingTimeInterval(Self.longestHold)), before.subtracting([$0])) }
       return displaced
     }
   }
 
+  /// The foreground lease that keeps a request for the lease `id` out, when one does (see `set`). The runner asks
+  /// before it asks a person about a request that cannot stand.
+  public func foregroundHolder(against id: String, now: Date, connected: (String) -> Bool = { _ in true }) -> Lease? {
+    lock.withLock { standingForeground(against: id, now: now, connected: connected) }
+  }
+  /// Under the lock.
+  private func standingForeground(against id: String, now: Date, connected: (String) -> Bool) -> Lease? {
+    guard let other = leases.values.first(where: { $0.foreground && $0.id != id }) else { return nil }
+    guard let holder = clients[other.id] else { return other }
+    return holder.until > now && connected(holder.id) ? other : nil
+  }
+
+  /// The refusal for a lease whose client went away while it was asked for. Nobody is there to read it.
+  public static var clientGone: ScreenError { ScreenError(.notLeased, "the client that asked for this lease has gone") }
+
+  /// The refusal for a foreground lease that another holder keeps. Its name is data from that holder's client.
+  public static func foregroundHeld(by other: Lease) -> ScreenError {
+    ScreenError(.notLeased, "foreground lease held by \"\(other.agent.shownName)\"")
+  }
+
+  /// Who holds a window, as a list of windows names it: the holder's id as `shown`, or its name when the id shows
+  /// nothing. The id is free text from the holder's client and is read by every agent that lists windows.
+  public func holder(ofWindow w: UInt32) -> String? {
+    lease(forWindow: w).map { l in [Agent.shown(l.agent.id)].first { !$0.isEmpty } ?? l.agent.shownName }
+  }
+
   @discardableResult
   public func clear(_ id: String) -> Lease? { lock.withLock { clients[id] = nil; return leases.removeValue(forKey: id) } }
+
+  /// A client has gone: its connection ended. Everything it set ends with it, at once and not when another client
+  /// next asks. Input in flight under those leases ends at its next check, as under any lease that is cleared, so
+  /// a call whose process is gone stops typing. A lease that another client set too, and that is still there, stays
+  /// that client's: a core that connected again goes on with the lease it has when its old connection ends.
+  public func clear(client id: String) -> [Lease] {
+    lock.withLock {
+      var gone: [Lease] = []
+      for (k, holder) in clients {
+        if holder.id != id { clients[k]?.also.remove(id); continue }
+        if let heir = holder.also.first {
+          clients[k] = (heir, holder.until, holder.also.subtracting([heir]))
+        } else {
+          if let l = leases.removeValue(forKey: k) { gone.append(l) }
+          clients[k] = nil
+        }
+      }
+      return gone
+    }
+  }
 
   public func clear(agent id: String) -> [Lease] {
     lock.withLock {
@@ -162,7 +218,7 @@ public final class LeaseTable {
       if l.foreground {
         // The foreground lease covers any window, except one another agent holds.
         if let other = leases.values.first(where: { $0.window == window && $0.agent.id != l.agent.id && $0.expires > now }) {
-          throw ScreenError(.notLeased, "window \(window) is held by \(other.agent.name)")
+          throw ScreenError(.notLeased, "window \(window) is held by \"\(other.agent.shownName)\"")
         }
       } else if l.window != window {
         throw ScreenError(.notLeased, "lease \(id) holds window \(l.window ?? 0), not \(window)")

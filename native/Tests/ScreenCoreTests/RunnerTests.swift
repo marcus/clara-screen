@@ -818,6 +818,19 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(code { try self.act(.type, nil) { $0.text = "abcdef" } }, .notLeased)
   }
 
+  func testAClientThatGoesAwayStopsTypingWithinAKey() throws {
+    // The window's lease as a client on its own connection set it, and a long text on its way into the window.
+    try leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(60)), client: "c1", now: t0)
+    var downs = 0
+    mac.onPost = { [unowned self] e in if case let .key(k) = e, k.down { downs += 1; if downs == 3 { _ = self.leases.clear(client: "c1") } } }
+    var refusal: ScreenError?
+    do { _ = try act(.type, nil) { $0.text = String(repeating: "a", count: 1210) } } catch { refusal = error as? ScreenError }
+    XCTAssertEqual(refusal?.code, .notLeased)
+    XCTAssertEqual(refusal?.extra["typed_chars"] as? Int, 3, "the key that was going down when the connection ended is the last")
+    XCTAssertEqual(downs, 3)
+    XCTAssertNil(leases.holder(ofWindow: 7), "and the client that went is not named as the window's holder")
+  }
+
   func testForegroundLeaseCannotDriveAnotherAgentsWindow() throws {
     try leases.set(Lease(id: "F", agent: Agent(id: "doc", name: "Doc", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
     var a = ActRequest(op: .click, window: 7); a.lease = "F"; a.target = .point(CGPoint(x: 5, y: 5)); a.method = .foreground
