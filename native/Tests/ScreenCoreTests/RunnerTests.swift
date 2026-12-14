@@ -1760,6 +1760,47 @@ final class SafetyTests: XCTestCase {
     XCTAssertFalse(mac.posted.isEmpty)
   }
 
+  /// A focus write the element refused is all that went: nothing was pressed, clicked, typed or written, and the
+  /// same call would be refused again. The refusal says so with a reason, and names another way to the keyboard.
+  func testARefusedFocusNamesItsReasonAndAnotherWay() throws {
+    let at = Target.point(CGPoint(x: 100, y: 110))
+    let click = "the element refused focus; no key was sent. Click it first: keys sent with no target then go to it"
+    let cases: [(name: String, says: String, run: () throws -> Any)] = [
+      ("a focus by ref", "the element refused focus; nothing was pressed or typed. Click it instead",
+       { try self.act(.focus, self.ref("field")) }),
+      ("a click by point that would focus the field under it", "field refused focus; nothing was clicked. Click it with method event instead",
+       { self.mac.candidates = [("field", self.mac.nodes["field"]!, false, true, 7)]; return try self.act(.click, at) }),
+      ("keys aimed at a ref", click,
+       { try self.act(.keys, self.ref("field")) { $0.keys = try! Keys.parseSequence("return") } }),
+      ("a type at a row", click,
+       { self.mac.nodes["row"] = NodeInfo(role: "AXRow", frame: CGRect(x: 150, y: 300, width: 200, height: 20)); self.mac.refusesFocus = ["row"]
+         return try self.act(.type, self.ref("row")) { $0.text = "pi" } }),
+      ("a type into a password field", "the element refused focus; no key was sent. Use set_value, which needs no keyboard focus",
+       { self.mac.nodes["pw"] = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: CGRect(x: 150, y: 240, width: 200, height: 24))
+         self.mac.candidates = [("pw", self.mac.nodes["pw"]!, false, true, 7)]; self.mac.refusesFocus = ["pw"]
+         return try self.act(.type, self.ref("pw")) { $0.text = "abc" } }),
+      // A toolbar search field that takes the focus write and still is not editing.
+      ("a search field that did not start editing", "the search field did not enter editing mode; nothing was written. Click in it first, then send the value again",
+       { self.mac.refusesFocus = []; self.mac.nodes["field"]!.subrole = "AXSearchField"
+         self.mac.nodes["group"] = NodeInfo(role: "AXGroup"); self.mac.nodes["toolbar"] = NodeInfo(role: "AXToolbar")
+         self.mac.parents = ["field": "group", "group": "toolbar"]
+         return try self.act(.setValue, self.ref("field")) { $0.text = "find" } }),
+    ]
+    for c in cases {
+      setUp()
+      mac.refusesFocus = ["field"]
+      let e = error(c.run)
+      XCTAssertEqual(e?.code, .failed, c.name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_refused", c.name)
+      XCTAssertEqual(e?.retryable, false, c.name)
+      XCTAssertEqual(e?.detail, c.says, c.name)
+      XCTAssertTrue(mac.posted.isEmpty, "\(c.name): no event went out")
+      XCTAssertEqual(mac.log.filter { $0.hasPrefix("focus ") }.count, 1, "\(c.name): one focus write, \(mac.log)")
+      XCTAssertFalse(mac.log.contains { l in ["perform", "insert", "paste", "set ", "menu ", "replace-selection"].contains { l.hasPrefix($0) } }, "\(c.name): \(mac.log)")
+      XCTAssertNil(mac.values["field"], c.name)
+    }
+  }
+
   func testOnlyElementsOfTheNamedWindowArePicked() throws {
     mac.candidates = [("other", NodeInfo(role: "AXButton", label: "X", actions: ["AXPress"]), false, false, nil),
                       ("pw", NodeInfo(role: "AXSecureTextField"), false, true, 9)]

@@ -208,8 +208,12 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   // A code that says what happened keeps the helper's sentence, and so does a failure that gave no reason.
   const dimmed = refusalFromHelper({ error: 'needs_foreground', detail: 'Menu item File > Print is disabled.', reason: 'disabled' })
   assert.deepEqual([dimmed.code, dimmed.message, Object.keys(dimmed.detail!)[0]], ['needs_foreground', 'Menu item File > Print is disabled.', 'reason'])
-  const plain = refusalFromHelper({ error: 'failed', detail: 'the element refused focus' })
-  assert.deepEqual([plain.code, plain.message, Object.keys(plain.detail!)], ['unavailable', 'the element refused focus', ['helper', 'helperCode']])
+  const plain = refusalFromHelper({ error: 'failed', detail: 'the field did not accept the text; nothing was submitted' })
+  assert.deepEqual([plain.code, plain.message, Object.keys(plain.detail!)], ['unavailable', 'the field did not accept the text; nothing was submitted', ['helper', 'helperCode']])
+  // A reason whose words the sentence has in another order still leads it.
+  const unfocused = refusalFromHelper({ error: 'failed', detail: 'the element refused focus; nothing was pressed or typed. Click it instead', retryable: false, reason: 'focus_refused' })
+  assert.deepEqual([unfocused.message, unfocused.retryable, unfocused.detail?.reason],
+    ['focus_refused: the element refused focus; nothing was pressed or typed. Click it instead', false, 'focus_refused'])
   const noWin = refusalFromHelper({ error: 'no_window', detail: 'no ax', window: 42, frame: { x: 10, y: 20, width: 300, height: 200 }, app: 'Audacity', title: 'Export', fallback: 'look', system_chrome: false })
   assert.deepEqual([noWin.code, noWin.detail?.window, noWin.detail?.frame, noWin.detail?.app, noWin.detail?.title, noWin.detail?.fallback, noWin.detail?.systemChrome],
     ['no_window', 42, { x: 10, y: 20, width: 300, height: 200 }, 'Audacity', 'Export', 'look', false])

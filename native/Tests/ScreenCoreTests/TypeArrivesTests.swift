@@ -745,7 +745,8 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(mac.log.filter { $0 == "focus row" }.count, 1)
     XCTAssertNil(r["focus_confirmed"])
     mac.refusesFocus = ["row"]
-    XCTAssertEqual(error { try self.act(.type, self.ref("row")) { $0.text = "pi" } }?.detail, "the element refused focus")
+    XCTAssertEqual(error { try self.act(.type, self.ref("row")) { $0.text = "pi" } }?.detail,
+                   "the element refused focus; no key was sent. Click it first: keys sent with no target then go to it")
   }
 
   func testKeysAimedAtARefAndAPasswordFieldKeepTheOldRule() throws {
@@ -756,7 +757,7 @@ final class TypeArrivesTests: XCTestCase {
     mac.refusesFocus = ["field"]
     mac.posted = []
     let refused = error { try self.act(.keys, self.ref("field")) { $0.keys = try! Keys.parseSequence("return") } }
-    XCTAssertEqual(refused?.detail, "the element refused focus")
+    XCTAssertEqual(refused?.detail, "the element refused focus; no key was sent. Click it first: keys sent with no target then go to it")
     XCTAssertTrue(mac.posted.isEmpty)
     // A password field: focused and typed into as before, with nothing new in the reply and no value read.
     mac.candidates = [("pw", mac.nodes["pw"]!, false, true, 7)]

@@ -755,8 +755,10 @@ public final class Runner<P: Platform> {
       if !foreground { try checkKeyWindow(w) }
       try checkCancelled(start, a, foreground)
       d.left = true
+      // Only the focus write went. A field that has the keyboard already skips this step, so a click in it is the way on.
       guard platform.setFocused(element), platform.state(element)?.focused == true else {
-        throw ScreenError(.failed, "the search field did not enter editing mode")
+        throw ScreenError(.failed, "the search field did not enter editing mode; nothing was written. Click in it first, then send the value again",
+                          retryable: false, extra: ["reason": "focus_refused"])
       }
     }
     switch plan {
@@ -843,7 +845,10 @@ public final class Runner<P: Platform> {
       targeted = true
     case .axFocus:
       d.left = true
-      guard platform.setFocused(element!) else { throw ScreenError(.failed, "the element refused focus") }
+      // The focus write is the one way a focus by ref has, so the same call would be refused again.
+      guard platform.setFocused(element!) else {
+        throw ScreenError(.failed, "the element refused focus; nothing was pressed or typed. Click it instead", retryable: false, extra: ["reason": "focus_refused"])
+      }
       targeted = true
     case .axCancelMenu:
       watchPid = owner(openMenu)
@@ -910,7 +915,11 @@ public final class Runner<P: Platform> {
           if platform.isInsideWebArea(e) { handled = false; webMenu = true }
           else { try perform(e, "AXShowMenu", d) }
         case .select: d.left = true; guard platform.setSelected(e) else { throw ScreenError(.failed, "row refused selection") }
-        case .focus: d.left = true; guard platform.setFocused(e) else { throw ScreenError(.failed, "field refused focus") }
+        case .focus:
+          d.left = true
+          guard platform.setFocused(e) else {
+            throw ScreenError(.failed, "field refused focus; nothing was clicked. Click it with method event instead", retryable: false, extra: ["reason": "focus_refused"])
+          }
         }
         if handled {
           acted = cands[i].info
@@ -2074,7 +2083,7 @@ public final class Runner<P: Platform> {
   private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
                             foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
     guard Self.confirmsFocus(a, info), let info else {
-      if !platform.setFocused(e) { throw ScreenError(.failed, "the element refused focus") }
+      if !platform.setFocused(e) { throw Self.keyboardRefused(a, info) }
       return
     }
     var wrote: Bool?
@@ -2114,6 +2123,16 @@ public final class Runner<P: Platform> {
         throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
       }
     }
+  }
+
+  /// The refusal for an element that would not take the keyboard by a focus write, where no click is tried for it:
+  /// keys aimed at a ref, text typed at a row or a page, a password field. No key went, and the same call would be
+  /// refused again. Keys sent with no target go to whatever has the keyboard, so the way on is a click on the
+  /// element and then those. Text is never typed into a password field that way (secureFocus): its value is written.
+  private static func keyboardRefused(_ a: ActRequest, _ info: NodeInfo?) -> ScreenError {
+    let text = a.op == .type || a.keys.contains(where: Keys.isTextKey)
+    let way = info?.secure == true && text ? "Use set_value, which needs no keyboard focus" : "Click it first: keys sent with no target then go to it"
+    return ScreenError(.failed, "the element refused focus; no key was sent. \(way)", retryable: false, extra: ["reason": "focus_refused"])
   }
 
   func point(_ t: Target?, element: NodeInfo?, window w: WindowInfo) throws -> CGPoint? {
