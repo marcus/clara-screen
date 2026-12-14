@@ -1978,7 +1978,9 @@ export class DesktopSession {
    * gets. This is the one place that turns a picture's rectangle into window points, for a look and for anything
    * else that reads a region of a window. `cut` is set when the rectangle ran past the picture and its edge cut it.
    * A crop with less than a point of the window inside it, across or down, is refused here with its size: the helper
-   * takes no such crop and would only say that it is outside the window.
+   * takes no such crop and would only say that it is outside the window. The size is judged as the helper judges it,
+   * not rounded, so there is one rule and one message. `ignored` is for a look that takes no crop at all (a page's):
+   * the size of a crop nobody cuts is nothing to refuse.
    *
    * No time of last use is passed for the picture (the 0), on purpose. A crop only chooses what to read, and a read
    * returns what is there now: when the owner has used the window since, or the caller has scrolled it, the caller
@@ -1987,8 +1989,10 @@ export class DesktopSession {
    * and spec(). A window that was resized or rebuilt since the picture is refused either way, because the rectangle
    * no longer names the same part of it.
    */
-  private cropRegion(crop: Frame | ShotRegion, info: WindowInfo): { rect: Frame; cut?: true } {
+  private cropRegion(crop: Frame | ShotRegion, info: WindowInfo, ignored = false): { rect: Frame; cut?: true } {
     const short = (n: number): number => Math.round(n * 100) / 100
+    // Under a point is never shown as 1.
+    const shown = (n: number): number => n < 1 ? Math.min(short(n), 0.99) : short(n)
     let rect: Frame, cut = false, inPixels = ''
     if ('shot' in crop) {
       const shot = this.shots.get(crop.shot)
@@ -1996,15 +2000,20 @@ export class DesktopSession {
       cut = crop.x < 0 || crop.y < 0 || crop.x + crop.width > shot.size.width || crop.y + crop.height > shot.size.height
       inPixels = `, which is ${short(shot.scale)} px in shot ${shot.id}`
     } else rect = crop
-    const wide = short(Math.min(rect.x + rect.width, info.frame.width) - Math.max(rect.x, 0)), high = short(Math.min(rect.y + rect.height, info.frame.height) - Math.max(rect.y, 0))
-    if (wide > 0 && high > 0 && (wide < 1 || high < 1)) throw new ScreenRefusal('bad_request', `crop is ${wide}x${high} points inside window ${info.window}: it needs at least 1 point each way${inPixels}`)
+    const wide = Math.min(rect.x + rect.width, info.frame.width) - Math.max(rect.x, 0), high = Math.min(rect.y + rect.height, info.frame.height) - Math.max(rect.y, 0)
+    // A crop that misses the window altogether is the helper's to answer, as before.
+    if (!ignored && short(wide) > 0 && short(high) > 0 && (wide < 1 || high < 1)) {
+      throw new ScreenRefusal('bad_request', `crop is ${shown(wide)}x${shown(high)} points inside window ${info.window}: it needs at least 1 point each way${inPixels}`)
+    }
     return { rect, ...(cut ? { cut: true } : {}) }
   }
 
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
   async look(caller: Caller, options: LookOptions): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
-    const region = () => options.crop ? this.cropRegion(options.crop, info) : undefined
+    // A page is looked at whole: its look takes no crop, and says so (`applied: false`). The same test as below.
+    const whole = this.registry.cdpFor(options.window) !== undefined && (options.window < 0 || !this.registry.helper)
+    const region = () => options.crop ? this.cropRegion(options.crop, info, whole) : undefined
     // A crop that cannot be taken, such as one read off a picture that is gone, is refused before anyone is asked to allow the look.
     await this.authorize(caller, 'observe.pixels', info, undefined, undefined, undefined, region)
     const crop = region()

@@ -2919,6 +2919,11 @@ test('a crop with less than a point inside the window is refused with its size, 
   // In window points too, also when the window's edge is what left less than a point.
   await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 10, y: 10, width: 40, height: 0.5 } }), small(new RegExp(`^crop is 40x0\\.5 points inside window ${MAIL}: it needs at least 1 point each way$`)))
   await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 799.5, y: 10, width: 40, height: 40 } }), small(/^crop is 0\.5x40 points inside window/))
+  // One rule: the size is not rounded before it is judged. Just under a point is refused here too, and never shown as 1.
+  for (const height of [0.995, 0.997, 0.9999]) {
+    await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 10, y: 10, width: 40, height } }), small(new RegExp(`^crop is 40x0\\.99 points inside window ${MAIL}: it needs at least 1 point each way$`)), String(height))
+  }
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 799.004, y: 10, width: 40, height: 40 } }), small(/^crop is 0\.99x40 points inside window/))
   assert.equal(desktop.of('capture').length, taken)
 
   // One point is enough. A crop that misses the window altogether is the helper's to answer, as before.
@@ -4505,6 +4510,11 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
     assert.ok(look.path.startsWith(dir) && existsSync(look.path))
     assert.deepEqual([look.size, look.scale], [{ width: 1280, height: 800 }, 1])
     assert.equal(session.shots.get(look.shot).page, true, 'the shot index knows these are the page\'s own pixels')
+    // A page is looked at whole. A crop is not taken and the result says so, whatever its size: one under a point too.
+    for (const crop of [{ x: 10, y: 20, width: 300, height: 40 }, { x: 10, y: 20, width: 300, height: 0.5 }, { shot: look.shot, x: 10, y: 20, width: 0.5, height: 0.5 }]) {
+      const cropped = await session.look(alice, { window: page, crop })
+      assert.deepEqual([cropped.size, cropped.crop], [{ width: 1280, height: 800 }, { requested: { x: 10, y: 20, width: crop.width, height: crop.height }, applied: false }])
+    }
     await session.act(alice, { act: 'click', window: page, target: { shot: look.shot, x: 300, y: 200 } })
     await session.act(alice, { act: 'type', window: page, text: 'hello', confirm: true })
     await session.act(alice, { act: 'scroll', window: page, target: { point: { x: 5, y: 5 } }, dy: 3 })
