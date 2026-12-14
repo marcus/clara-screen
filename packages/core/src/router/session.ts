@@ -261,7 +261,8 @@ export interface AppLauncher {
   /**
    * The bundle id of an app, by its name, by the full path of its bundle or by the bundle id itself, without
    * starting it and without asking a person anything. Undefined: no such app. A lookup that could not be made is
-   * not "no such app": it throws a refusal that says so, as does an app bundle that has no bundle id.
+   * not "no such app": it throws a refusal that says so (an app whose Info.plist cannot be read is one), as does an
+   * app bundle that has no bundle id.
    */
   bundleOf(app: string): Promise<string | undefined>
   /** Starts it, or brings it forward when it runs already and `activate` is set. */
@@ -321,11 +322,11 @@ export const commandRunner = (timeoutMs = 15_000): Run => (file, args) => new Pr
 })
 /**
  * Finds an app for `macLauncher`. It always answers in JSON: `{"path","bundle"}` for an app, with an empty `bundle`
- * for one that has no bundle id, and `{}` for no app, so that an answer that is missing or is something else is
- * known to be a lookup that failed. It runs in `osascript -l JavaScript` and asks NSWorkspace directly. No Apple
- * event goes to any app, so there is nothing to draw and nothing to consent to, and an unknown name is answered at
- * once. AppleScript's `id of application "<name>"` answered one with a Choose Application panel on the person's
- * screen, and waited.
+ * for one that has no bundle id, `{"path","unreadable"}` for one whose Info.plist is there and could not be read,
+ * and `{}` for no app, so that an answer that is missing or is something else is known to be a lookup that failed.
+ * It runs in `osascript -l JavaScript` and asks NSWorkspace directly. No Apple event goes to any app, so there is
+ * nothing to draw and nothing to consent to, and an unknown name is answered at once. AppleScript's
+ * `id of application "<name>"` answered one with a Choose Application panel on the person's screen, and waited.
  *
  * A value that starts with a slash is the path of a bundle. One with a slash elsewhere is a relative path, and is
  * no app: it would be read from whatever folder this process runs in. Anything else is a name, found by
@@ -348,8 +349,14 @@ function run(argv) {
   if (!path) return '{}'
   const url = $.NSURL.fileURLWithPath(path).URLByResolvingSymlinksInPath, isApp = Ref()
   if (!url.getResourceValueForKeyError(isApp, $.NSURLIsApplicationKey, null) || !ObjC.unwrap(isApp[0])) return '{}'
-  const bundle = $.NSBundle.bundleWithURL(url)
-  return JSON.stringify({ path: text(url.path), bundle: bundle.isNil() ? '' : text(bundle.bundleIdentifier) })
+  const bundle = $.NSBundle.bundleWithURL(url), id = bundle.isNil() ? '' : text(bundle.bundleIdentifier)
+  // No id read is "this app has none" only when the file that holds it was read, or is not there to read.
+  if (!id) for (const inside of ['Contents/Info.plist', 'Info.plist']) {
+    const file = url.URLByAppendingPathComponent(inside), error = $()
+    if (!$.NSData.dataWithContentsOfURLOptionsError(file, 0, error).isNil()) break
+    if (error.code !== $.NSFileReadNoSuchFileError) return JSON.stringify({ path: text(url.path), unreadable: text(file.path) })
+  }
+  return JSON.stringify({ path: text(url.path), bundle: id })
 }`
 interface FoundApp { bundle: string; path: string }
 /** A lookup that could not be made. That is not an app that is not there, and it is never said as one. */
@@ -365,6 +372,8 @@ async function findApp(exec: Run, app: string): Promise<FoundApp | undefined> {
   try { found = JSON.parse(r.stdout) } catch { /* not an answer: said below */ }
   if (!isObject(found)) throw lookupFailed(app, 'the lookup gave no answer', false)
   if (typeof found.path !== 'string') return undefined
+  // The app may well have a bundle id: the file it is written in could not be read. That is not a fact about the app.
+  if (typeof found.unreadable === 'string') throw lookupFailed(app, `${found.unreadable} could not be read, so the app's bundle id is not known`, false)
   // Windows, policy and quitting all go by the bundle id, so an app without one cannot be told from the others.
   if (typeof found.bundle !== 'string' || !found.bundle) throw new ScreenRefusal('unavailable', `${found.path} is an app with no bundle id, so it cannot be opened or quit here`, { detail: { reason: 'no_bundle_id' } })
   return { bundle: found.bundle, path: found.path }

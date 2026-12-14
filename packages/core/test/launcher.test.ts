@@ -112,13 +112,42 @@ test('a launch hands the bundle to open, and what open says of one it cannot sta
 test('an app bundle that has no bundle id is said to be one, and is not "no such app"', mac, async t => {
   const folder = await mkdtemp(join(tmpdir(), 'cs-launcher-'))
   t.after(() => rm(folder, { recursive: true, force: true }))
-  // Windows, policy and quitting all go by the bundle id. A bundle whose Info.plist has none, and a folder that is
-  // only named like an app, are both applications to macOS.
+  // Windows, policy and quitting all go by the bundle id. A bundle whose Info.plist has none, one whose Info.plist
+  // was read and is cut off before its end, and a folder that is only named like an app, are all applications to
+  // macOS, and none of them has a bundle id it can read.
   const unnamed = await scratchApp(folder, 'Ferry Timetable', {})
+  const cut = await scratchApp(folder, 'Ferry Chart', { CFBundleIdentifier: 'org.example.ferry-chart' })
+  await writeFile(join(cut, 'Contents', 'Info.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n  <key>CFBundleIdentifier</key><string>org.example.ferry-ch')
   await mkdir(join(folder, 'Empty.app'))
-  for (const path of [unnamed, join(folder, 'Empty.app')]) {
+  for (const path of [unnamed, cut, join(folder, 'Empty.app')]) {
     await assert.rejects(lookups.bundleOf(path), noBundleId(path), path)
     await assert.rejects(lookups.launch(path, { activate: false }), noBundleId(path), path)
+  }
+})
+
+test('an app whose Info.plist cannot be read is a lookup that failed, and not an app with no bundle id', mac, async t => {
+  if (process.getuid?.() === 0) return t.skip('root reads a file whatever its mode says')
+  const folder = await mkdtemp(join(tmpdir(), 'cs-launcher-'))
+  const sealed = await scratchApp(folder, 'Ferry Timetable', { CFBundleIdentifier: 'org.example.ferry-timetable' })
+  const shut = await scratchApp(folder, 'Ferry Chart', { CFBundleIdentifier: 'org.example.ferry-chart' })
+  await symlink(sealed, join(folder, 'Linked.app'))
+  t.after(async () => {
+    // Readable again, or the folder could not be removed.
+    await chmod(join(sealed, 'Contents', 'Info.plist'), 0o644).catch(() => {})
+    await chmod(join(shut, 'Contents'), 0o755).catch(() => {})
+    await rm(folder, { recursive: true, force: true })
+  })
+  // Each has a bundle id, and the lookup says it while it can read the file.
+  assert.equal(await lookups.bundleOf(sealed), 'org.example.ferry-timetable')
+  assert.equal(await lookups.bundleOf(shut), 'org.example.ferry-chart')
+  // The file alone closed to reading, and the folder it is in.
+  await chmod(join(sealed, 'Contents', 'Info.plist'), 0o000)
+  await chmod(join(shut, 'Contents'), 0o000)
+  const unread = (asked: string, app: string) => lookupFailed(`could not look up ${asked}: ${join(app, 'Contents', 'Info.plist')} could not be read, so the app's bundle id is not known`, false)
+  for (const [asked, app] of [[sealed, sealed], [join(folder, 'Linked.app'), sealed], [shut, shut]] as const) {
+    await assert.rejects(lookups.bundleOf(asked), unread(asked, app), asked)
+    // Nor is it started on the strength of a lookup that failed.
+    await assert.rejects(lookups.launch(asked, { activate: false }), unread(asked, app), asked)
   }
 })
 
@@ -202,6 +231,9 @@ test('what the lookup answers is an app, no app, or a lookup that failed', async
   }
   // An app with no bundle id.
   await assert.rejects(answering({ stdout: '{"path":"/Applications/Ferry Timetable.app","bundle":""}' }).bundleOf('Ferry Timetable'), noBundleId('/Applications/Ferry Timetable.app'))
+  // An app whose Info.plist is there and could not be read may have one: the lookup failed, and says on which file.
+  await assert.rejects(answering({ stdout: '{"path":"/Applications/Ferry Timetable.app","unreadable":"/Applications/Ferry Timetable.app/Contents/Info.plist"}' }).bundleOf('Ferry Timetable'),
+    lookupFailed('could not look up Ferry Timetable: /Applications/Ferry Timetable.app/Contents/Info.plist could not be read, so the app\'s bundle id is not known', false))
 })
 
 test('a launch starts the bundle its lookup found, by path, and looks the app up again only when it has to', async () => {
