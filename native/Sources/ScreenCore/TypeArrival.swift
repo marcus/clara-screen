@@ -431,8 +431,10 @@ extension Runner {
   /// `grew` and `lost` cases `expected_length` is an upper bound (what the field held plus what was typed), not the
   /// length of the text, which is `typed_length`. `movedTo` is the element the app names as its keyboard focus now,
   /// by role and label, when that is not the field: the keys went on to it, so that is what the reply says in place
-  /// of a guess about Text Replacement.
-  static func valueMismatch(expected: String, actual: String, _ wrong: TypedReadback.Mismatch, app: String = "", movedTo: String? = nil) -> ScreenError {
+  /// of a guess about Text Replacement. `strayedTo` is the element it named at a look while the keys went, when it
+  /// names the field again by now.
+  static func valueMismatch(expected: String, actual: String, _ wrong: TypedReadback.Mismatch, app: String = "", movedTo: String? = nil,
+                            strayedTo: String? = nil) -> ScreenError {
     let e: ScreenError
     switch wrong {
     case .differs: e = valueMismatch(expected: expected, actual: actual)
@@ -442,8 +444,9 @@ extension Runner {
       e = ScreenError(.failed, "the field changed and does not hold the typed text (\(now) chars now, \(typed) typed); keys were dropped, or input formatting or macOS Text Replacement altered them",
                       retryable: false, extra: ["reason": "value_mismatch", "expected_length": most, "actual_length": now, "typed_length": typed])
     }
-    guard let movedTo, let cut = e.detail.range(of: "; ") else { return e }
-    let cause = "\(app) now has its keyboard focus on \(movedTo), so part of the text may have gone there; read the window before typing again"
+    guard let other = movedTo ?? strayedTo, let cut = e.detail.range(of: "; ") else { return e }
+    let seen = movedTo != nil ? "now has its keyboard focus on \(other)" : "had its keyboard focus on \(other) while the text was typed"
+    let cause = "\(app) \(seen), so part of the text may have gone there; read the window before typing again"
     return ScreenError(e.code, String(e.detail[..<cut.upperBound]) + cause, retryable: e.retryable, extra: e.extra)
   }
 }

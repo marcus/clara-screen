@@ -1147,6 +1147,75 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
   }
 
+  /// The case the look at the read-back alone let through: the keyboard goes to another field while the keys go
+  /// and is back on the named one by the time it is read. A look in between named the other field, so the whole
+  /// text is not written on top of the part that is there.
+  func testKeysThatWentToAnotherElementAndCameBackAreNotRepairedEither() throws {
+    mac.values["field"] = ""; mac.values["other"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok   // the field would take a whole-text write through its selection
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      self.mac.values[downs <= 3 ? "field" : "other", default: ""] += s
+      if downs == 3 { self.mac.focused = "other" }
+      if downs == 9 { self.mac.focused = "field" }   // back with the last key
+    }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "Aft cabin" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "the field value did not match expected text (3 chars vs 9 expected); Target had its keyboard focus on textField \"Search\" while the text was typed, so part of the text may have gone there; read the window before typing again")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "the text is not written a second time")
+    XCTAssertEqual(mac.values["field"], "Aft")
+    XCTAssertEqual(mac.values["other"], " cabin")
+    // A text shorter than the gap between two looks is looked at once after its last key: here the keyboard is
+    // back on the field only after that, while the app is given time to show the keys.
+    setUp()
+    mac.values["field"] = ""; mac.values["other"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    downs = 0
+    var ups = 0, pausesSinceLastKey = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e else { return }
+      guard k.down, let s = k.unicode else { ups += 1; return }
+      downs += 1
+      self.mac.values[downs == 1 ? "field" : "other", default: ""] += s
+      if downs == 1 { self.mac.focused = "other" }
+    }
+    mac.onPause = { [unowned self] in
+      guard ups == 3 else { return }
+      pausesSinceLastKey += 1
+      if pausesSinceLastKey == 2 { self.mac.focused = "field" }   // the first is the last key's own, the second the settle time
+    }
+    let short = error { try self.act(.type, self.ref("field")) { $0.text = "ada" } }
+    XCTAssertEqual(short?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertTrue(short?.detail.contains("had its keyboard focus on textField \"Search\" while the text was typed") == true, short?.detail ?? "nothing was refused")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
+    XCTAssertEqual(mac.values["field"], "a")
+    XCTAssertEqual(mac.values["other"], "da")
+    XCTAssertEqual(mac.focused, "field", "the keyboard was back on the field when it was read")
+    // The app naming something the field owns while the keys go is the field: its text is still repaired.
+    setUp()
+    mac.nodes["list"] = NodeInfo(role: "AXList", label: "Suggestions")
+    mac.owned["field"] = ["list"]
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      if downs != 2 { self.mac.values["field", default: ""] += s }   // one key is dropped
+      self.mac.focused = downs < 9 ? "list" : "field"                // a list of suggestions is named while the keys go
+    }
+    let r = try act(.type, ref("field")) { $0.text = "Aft cabin" }
+    XCTAssertEqual(r["repaired"] as? Bool, true)
+    XCTAssertEqual(mac.values["field"], "Aft cabin")
+  }
+
   func testOnlyAFieldTheAppStillNamesIsRepairedThroughItsSelection() throws {
     /// A text replacement that expands what is typed, as macOS does with a shortcut of the user's.
     func expanding() {

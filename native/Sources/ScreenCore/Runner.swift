@@ -363,6 +363,11 @@ final class Delivery {
   var combosSent = 0
   var typed = 0   // characters whose key went down
   var menuSeen = false     // the click ladder saw a menu of the app's open where its control still read closed
+  /// One look at the app's keyboard focus while text goes into a text field named by ref: what the app names, by
+  /// role and label, when that is another element than the field. Set once the keyboard is on the field.
+  var look: (() -> String?)?
+  /// What such a look named in place of the field, the first time one did. Part of the text may be there.
+  var strayed: String?
 }
 
 public final class Runner<P: Platform> {
@@ -1053,8 +1058,10 @@ public final class Runner<P: Platform> {
     // text area need not (a terminal, a code editor), so it stays no_effect. When the keys did change the field,
     // the readback is checked for corruption (such as macOS Text Replacement expanding mid-stream, or dropped
     // keys). A field that was empty is repaired through its selection, but only while the app names it as its
-    // keyboard focus: the repair writes the whole text, and keys that went on to another element have left part of
-    // it there. Anything else fails honestly with value_mismatch.
+    // keyboard focus, and only if it named no other element at any look while the keys went (every few characters
+    // and after the last): the repair writes the whole text, and keys that went to another element have left part
+    // of it there, also when the keyboard is back on the field by now. Anything else fails honestly with
+    // value_mismatch.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
     if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
        !text.contains(where: Self.movesFocus), let target = typeTarget, let before = target.before {
@@ -1073,14 +1080,14 @@ public final class Runner<P: Platform> {
            let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "") {
           var watch = FieldWatch<P.Element>()
           let focus = fieldFocus(target.element, pid: w.pid, &watch)
-          if before.isEmpty, a.method != .event, focus == .onField,
+          if before.isEmpty, a.method != .event, focus == .onField, d.strayed == nil,
              platform.replaceTextViaSelection(target.element, text) == .ok, waitForText(target.element, text) {
             if !foreground { methodUsed = "ax"; extra["fallback"] = "selected_text" }
             extra["repaired"] = true
             after = platform.value(target.element)
           } else {
             let movedTo = focus == .elsewhere ? watch.other.flatMap { platform.info($0) }.map(Self.called) : nil
-            throw Self.valueMismatch(expected: text, actual: current, wrong, app: w.app, movedTo: movedTo)
+            throw Self.valueMismatch(expected: text, actual: current, wrong, app: w.app, movedTo: movedTo, strayedTo: d.strayed)
           }
         }
         if after != nil { axEffect = unchanged() ? .noEffect : .changed }
@@ -2123,6 +2130,12 @@ public final class Runner<P: Platform> {
           default: break
           }
         }
+        // From here the keys go. What the app names while they do is looked at again every few characters and
+        // after the last, with what the looks so far have learned about the field.
+        d.look = { [self] in
+          guard fieldFocus(e, pid: w.pid, &watch) == .elsewhere else { return nil }
+          return watch.other.flatMap { platform.info($0) }.map(Self.called) ?? "another element"
+        }
         return
       case .axFocus:
         let took = platform.setFocused(e)
@@ -2529,17 +2542,19 @@ public final class Runner<P: Platform> {
     let text = a.text ?? "", foreground = a.method == .foreground
     let plain = foreground ? "foreground" : "event"
     /// The field holds other text: one more replacement through its selection where accessibility may be used,
-    /// else the mismatch, in lengths.
+    /// else the mismatch, in lengths. Not once the app named another element while the keys went: that write
+    /// puts the whole text in the field, and part of it may be in the other element already.
     func settle(_ verdict: ValueVerdict, method: String) throws -> (method: String, verdict: ValueVerdict) {
       guard verdict == .other else { return (method, verdict) }
       let now = platform.value(e) ?? ""
       var watch = FieldWatch<P.Element>()
-      if a.method != .event, fieldFocus(e, pid: w.pid, &watch) == .onField,
+      if a.method != .event, d.strayed == nil, fieldFocus(e, pid: w.pid, &watch) == .onField,
          platform.replaceTextViaSelection(e, text) == .ok,
          readValue(e, info, wanted: text, since: now, looks: 10) == .holds {
         extra["fallback"] = "selected_text"; extra["menu_item"] = nil; extra["repaired"] = true
         return (foreground ? plain : "ax", .holds)
       }
+      if let strayed = d.strayed { throw Self.valueMismatch(expected: text, actual: now, .differs, app: w.app, strayedTo: strayed) }
       throw Self.valueMismatch(expected: text, actual: now)
     }
     /// Keys went and the field reads as before. A one-line field shows what is typed into it, so that is a miss;
@@ -3052,7 +3067,13 @@ public final class Runner<P: Platform> {
       var moved = false
       for (i, ch) in (a.text ?? "").enumerated() {
         // Every few characters too: a dialog that opens midway takes the keyboard without a Tab or Return.
-        if TypingWatch.looks(before: i, afterFocusMove: moved) { try checkContinuation() }
+        if TypingWatch.looks(before: i, afterFocusMove: moved) {
+          try checkContinuation()
+          // The same look asks which element has the keyboard, where a text field was named. Nothing stops on the
+          // answer, since an app can name a popup of the field's for a moment while the keys still reach the
+          // field. It is kept for the read-back, which repairs nothing once another element was named.
+          if d.strayed == nil { d.strayed = d.look?() }
+        }
         // A key that went down always comes up, even when the action is cancelled between them.
         for k in Keys.textEvents(String(ch)) {
           if k.down { try post(.key(k), w, start, a, foreground: foreground, d); d.typed += 1 }
@@ -3066,6 +3087,8 @@ public final class Runner<P: Platform> {
           if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
         }
       }
+      // And once after the last key, so that a text shorter than the gap between two looks gets one too.
+      if d.typed > 0, d.strayed == nil { d.strayed = d.look?() }
     case .keys:
       // Checked before the menu route too: a menu command acts on the app's key window (cmd+w closes it).
       if !foreground { try checkKeyWindow(w) }

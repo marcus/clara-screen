@@ -766,6 +766,31 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "Ferry ticket")
   }
 
+  func testKeysForAValueThatWentToAnotherElementAndCameBackAreNotRepaired() {
+    // The write is ignored and the keys carry the value. The keyboard leaves the field while they go and is back
+    // by the read: the field holds part of the text and the other field the rest. Writing the whole text over the
+    // field then would leave that rest where it is, under ok.
+    mac.ignoreSetValue = true
+    mac.values = ["field": "", "other": ""]
+    mac.focused = "field"
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      self.mac.selectionResult = .ok   // from here the field would take a whole-text write through its selection
+      self.mac.values[downs <= 3 ? "field" : "other", default: ""] += s
+      if downs == 3 { self.mac.focused = "other" }
+      if downs == 9 { self.mac.focused = "field" }   // back with the last key
+    }
+    let e = error { try self.set("field", "Aft cabin") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertTrue(e?.detail.contains("had its keyboard focus on \(AXTree.shortRole("AXTextField")) \"Name\" while the text was typed") == true, e?.detail ?? "nothing was refused")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("replace-selection ") }.count, 1, "the try before the keys, and none after them")
+    XCTAssertEqual(mac.values, ["field": "Aft", "other": " cabin"])
+  }
+
   func testARepairThatCannotStartSaysTheWriteWasIgnoredAndCanBeSentAgain() {
     mac.ignoreSetValue = true
     mac.values["field"] = "Ferry ticket"
