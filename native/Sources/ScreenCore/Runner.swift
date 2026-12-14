@@ -1014,7 +1014,7 @@ public final class Runner<P: Platform> {
       probeBefore()
       if a.op == .type {
         try checkKeyWindow(w)
-        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        typeTarget = try resolveTypeTarget(a, element: element, info: elementInfo, window: w, d, went: &acted)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: false, start: start, foreground: false, d)
         if paste.pasted {
           pastedType = true
@@ -1047,7 +1047,7 @@ public final class Runner<P: Platform> {
       d.left = true
       if let element { try focusForKeys(a, w, element, elementInfo, start: start, foreground: false, d, &extra) }
       if a.op == .type {
-        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        typeTarget = try resolveTypeTarget(a, element: element, info: elementInfo, window: w, d, went: &acted)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: false, d)
         if paste.pasted {
           pastedType = true
@@ -1088,7 +1088,7 @@ public final class Runner<P: Platform> {
       }
       probeBefore()
       if a.op == .type {
-        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        typeTarget = try resolveTypeTarget(a, element: element, info: elementInfo, window: w, d, went: &acted)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: true, d)
         if paste.pasted {
           pastedType = true
@@ -2556,7 +2556,13 @@ public final class Runner<P: Platform> {
 
   /// Only text controls support paste and readback. Browsers can enable Paste even when a page or canvas
   /// has keyboard focus and expects individual keystrokes.
-  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> TypeTarget? {
+  ///
+  /// A `type` with no target goes to whatever the app names as its keyboard focus, read here before anything is
+  /// sent. A password field stops it. Anything else is typed at, a text control or not, since keys act on rows,
+  /// pages and canvases too, and `went` is what it was, for the reply to name. One focus is refused: the frame a
+  /// browser draws around a page (keyboardIsOnBrowserFrame), where text reaches no field.
+  private func resolveTypeTarget(_ a: ActRequest, element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery,
+                                 went: inout NodeInfo?) throws -> TypeTarget? {
     func textControl(_ e: P.Element, _ info: NodeInfo) -> TypeTarget? {
       guard info.enabled, !info.secure, AXTree.textRoles.contains(info.role) else { return nil }
       return (e, platform.value(e), platform.selectedText(e))
@@ -2565,7 +2571,73 @@ public final class Runner<P: Platform> {
     if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
     guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused) else { return nil }
     if info.secure { throw secureFocus(d) }
-    return textControl(focused, info)
+    let target = textControl(focused, info)
+    if target == nil, Self.carriesText(a.text), keyboardIsOnBrowserFrame(focused, info, in: w) { throw Self.noTextFocus(w, info, keys: false) }
+    went = info
+    return target
+  }
+
+  /// The same refusal for keys sent with no target, where one of them makes text: a letter, a digit, a sign or a
+  /// space, alone or with Shift. A page that listens for such keys hears none of them from the frame. Keys an app
+  /// takes anywhere still go: a shortcut, Tab, Return, Escape, an arrow.
+  private func refuseTextKeysOnBrowserFrame(_ w: WindowInfo) throws {
+    guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused),
+          keyboardIsOnBrowserFrame(focused, info, in: w) else { return }
+    throw Self.noTextFocus(w, info, keys: true)
+  }
+
+  /// Whether a typed text has a character in it. A text of Tabs and Returns alone is how one moves through a
+  /// window, as bare keys are.
+  static func carriesText(_ text: String?) -> Bool { (text ?? "").contains { !movesFocus($0) } }
+
+  /// Whether the keyboard is on the frame a browser draws around a page, and not in the page: the app names a
+  /// group that fills the window, lies outside web content and has a web area under the window's middle.
+  /// Characters sent then reach no field, and a Tab among them enters the page at its first field, so what follows
+  /// it is typed there. Chrome is in that state right after a page load in a window that is not in front: it names
+  /// its root group while the page says that one of its fields is active. Only this shape, which was seen: any
+  /// other element that is not a text control is typed at as before. The role and the size are looked at first,
+  /// from what is already read, so that a table, a canvas or a pane with the keyboard is not searched for a page.
+  func keyboardIsOnBrowserFrame(_ focused: P.Element, _ info: NodeInfo, in w: WindowInfo) -> Bool {
+    guard info.role == "AXGroup", let frame = info.frame, Self.fills(frame, w.frame), !platform.isInsideWebArea(focused) else { return false }
+    return holdsWebArea(focused, at: CGPoint(x: w.frame.midX, y: w.frame.midY))
+  }
+
+  /// Whether an element's frame is the window's, within two points.
+  static func fills(_ frame: CGRect, _ window: CGRect) -> Bool {
+    abs(frame.minX - window.minX) <= 2 && abs(frame.minY - window.minY) <= 2
+      && abs(frame.width - window.width) <= 2 && abs(frame.height - window.height) <= 2
+  }
+
+  /// Whether a web area lies inside the element and covers the point. The way down goes level by level and
+  /// follows only what covers the point, so a row of tabs or of bookmarks beside the page is never read through.
+  /// It ends at the first web area, and gives up after twelve levels or two hundred elements: a browser's page
+  /// sits a few levels below its frame. An element that reports no frame is followed, since nothing rules it out.
+  func holdsWebArea(_ e: P.Element, at point: CGPoint) -> Bool {
+    var level = [e], seen = 0
+    for _ in 0..<12 {
+      var next: [P.Element] = []
+      for above in level {
+        for child in platform.children(above) {
+          seen += 1
+          guard seen <= 200 else { return false }
+          guard let box = platform.box(child), box.frame?.contains(point) != false else { continue }
+          if box.role == "AXWebArea" { return true }
+          next.append(child)
+        }
+      }
+      if next.isEmpty { return false }
+      level = next
+    }
+    return false
+  }
+
+  /// The refusal for text, or keys that make text, sent with no target while the keyboard is on the frame around a
+  /// page. Nothing was sent, and the same call would be refused again. The element is named by role and label, and
+  /// so is the way on.
+  static func noTextFocus(_ w: WindowInfo, _ focus: NodeInfo, keys: Bool) -> ScreenError {
+    let what = keys ? "which holds the page, so keys that make text would reach nothing in it; no key was sent. Click in the page first, or name the element by its ref"
+                    : "which holds the page and takes no text, so nothing was typed. Name the field by its ref, or click it first"
+    return ScreenError(.failed, "\(w.app) has its keyboard focus on \(called(focus)), \(what)", retryable: false, extra: ["reason": "no_text_focus"])
   }
 
   /// Reserve proactive paste for likely replacement triggers and non-ASCII input. Ordinary typing should
@@ -3424,6 +3496,8 @@ public final class Runner<P: Platform> {
       if !foreground { try checkKeyWindow(w) }
       // Untargeted printable keys never go into a password field either.
       if element == nil, a.keys.contains(where: Keys.isTextKey), platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+      // Nor at the frame a browser draws around its page, where they reach nothing in the page.
+      if element == nil, a.keys.contains(where: Keys.isTextKey) { try refuseTextKeysOnBrowserFrame(w) }
       for (i, combo) in a.keys.enumerated() {
         if i > 0 {
           platform.pause(0.03)
