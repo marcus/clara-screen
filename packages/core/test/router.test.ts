@@ -5224,6 +5224,191 @@ test('starting or quitting an app asks a helper it has not connected to yet whet
   }
 })
 
+test('a one-shot call asks a helper it has not connected to yet whether everything is stopped before a person is asked about the clipboard and before it takes a lease', async () => {
+  /** askingSession() whose helper has not been spoken to. Connecting to it, or the first thing asked of it, gives its hello. */
+  const unconnected = (armed: boolean) => {
+    const made = askingSession()
+    const said = { ...made.desktop.hello, armed }
+    let hello: Record<string, unknown> | undefined
+    let connects = 0
+    const ask = made.desktop.request.bind(made.desktop)
+    Object.assign(made.desktop, {
+      state: () => ({ connected: hello !== undefined, socket: 'memory', ...(hello ? { hello } : {}) }),
+      connect: async () => { connects += 1; hello = said; return true },
+      request: async (op: string, fields: Record<string, unknown> = {}) => {
+        hello ??= said
+        if (op !== 'clipboard' && (op !== 'lease_set' || armed)) return ask(op, fields)
+        made.desktop.calls.push({ op, fields })
+        // While everything is stopped the helper refuses a lease and the clipboard in its own words, with no reason.
+        if (!armed) throw new ScreenRefusal('stopped', 'screen control is stopped')
+        return { restoration: fields.window ? 'restored' : 'notRequested', text: 'what the person copied' }
+      },
+    })
+    return { ...made, connects: () => connects }
+  }
+  const changes: [what: string, change: (session: DesktopSession) => Promise<unknown>, asks: boolean][] = [
+    ['a clipboard write', s => s.clipboard(alice, { action: 'write', text: 'x' }), true],
+    ['a clipboard read', s => s.clipboard(alice, { action: 'read' }), true],
+    ['a clipboard copy', s => s.clipboard(alice, { action: 'copy', window: MAIL }), true],
+    ['a hold of the foreground', s => s.hold(alice, 'foreground'), false],
+  ]
+  for (const [what, change, asks] of changes) {
+    // Everything is stopped, and this process has not heard: it asks the helper first. Nobody is asked to approve,
+    // nothing is asked of the helper that it would refuse, and the answer names the stop.
+    const stopped = unconnected(false)
+    await assert.rejects(change(stopped.session), stoppedAs('all_stopped'), what)
+    assert.deepEqual([stopped.asked, stopped.sent(), stopped.connects()], [[], [0, 0, 0, 0], 1], what)
+    await stopped.session.close()
+    // Armed, the same call is asked about as it was and goes through.
+    const free = unconnected(true)
+    await change(free.session)
+    assert.deepEqual([free.asked.includes('clipboard'), free.sent()[1] > 0, free.connects()], [asks, true, 1], what)
+    await free.session.close()
+  }
+  // A helper that cannot be reached has no stop to keep: the call goes on to what it would have answered.
+  const away = askingSession()
+  Object.assign(away.desktop, { state: () => ({ connected: false, socket: 'memory' }), connect: async () => false })
+  await away.session.hold(alice, 'foreground')
+  assert.equal(away.session.leases.holds('foreground', alice.id), true)
+  await away.session.close()
+})
+
+test('a stop during the wait for the window a batch step opens is said as that stop, not as a lease that went', async () => {
+  const stops: [string, (desktop: Desktop) => void, string][] = [
+    ['Stop on the agent', desktop => { desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] }) }, 'agent_stopped'],
+    ['the stop key', desktop => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }, 'all_stopped'],
+  ]
+  for (const [what, stop, reason] of stops) {
+    // While the window is waited for: the wait looks every 100 ms, and ends at its next look.
+    const waited = sessionFor({ config: { defaultProfile: 'unattended' }, openSettleMs: 0 })
+    const waiting = (await waited.session.watchOpened(alice, MAIL))(1_500)
+    waiting.catch(() => {})
+    await sleep(20)
+    stop(waited.desktop)
+    const began = performance.now()
+    await assert.rejects(waiting, stoppedAs(reason), what)
+    assert.ok(performance.now() - began < 1_000, `${what}: the wait ended at the stop, not at its time limit`)
+    await waited.session.close()
+    // While the window that opened is bound: its lease is taken, and the stop comes as the helper is asked about it.
+    const bound = sessionFor({ config: { defaultProfile: 'unattended' }, openSettleMs: 0 })
+    const resolve = await bound.session.watchOpened(alice, MAIL)
+    bound.desktop.windows.push({ window: 71, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'New message', frame: { x: 40, y: 60, width: 480, height: 320 }, onscreen: true })
+    const ask = bound.desktop.request.bind(bound.desktop)
+    bound.desktop.request = async (op, fields) => { if (op === 'window_info' && fields?.window === 71) stop(bound.desktop); return ask(op, fields) }
+    await assert.rejects(resolve(0), stoppedAs(reason), what)
+    assert.deepEqual([bound.desktop.of('window_info').some(f => f.window === 71), bound.session.leases.all().length], [true, 0], `${what}: the stop came while the new window was bound, and nothing is held`)
+    await bound.session.close()
+  }
+  // A lease its caller gave back itself is still a lease that went.
+  const given = sessionFor({ config: { defaultProfile: 'unattended' }, openSettleMs: 0 })
+  const resolve = await given.session.watchOpened(alice, MAIL)
+  await given.session.release(alice, MAIL)
+  await assert.rejects(resolve(0), refusal('not_held'))
+  await given.session.close()
+})
+
+test('a stop that ended a lease and is over since is said as the stop it was: an agent that was stopped and armed again is not told that everything is stopped', async () => {
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'unattended' } })
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto', ...(f.method === 'foreground' ? { took_focus: true } : {}) })
+  const rearm = (): void => { desktop.hello = { ...desktop.hello, armed: true }; desktop.emit({ event: 'armed', armed: true }) }
+  const said = (reason: string, over: boolean) => (e: unknown): boolean => stoppedAs(reason)(e) && (e as ScreenRefusal).message.includes('re-armed since') === over
+  // Stop on the agent between two steps of a batch that holds the foreground. While it is stopped it is told so.
+  // Armed again before the next step, the hold is still over: the step is told which stop ended it, and that it
+  // may go on in a new one.
+  await session.withForegroundHold(alice, async beforeStep => {
+    await beforeStep()
+    desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+    await assert.rejects(beforeStep(), said('agent_stopped', false))
+    rearm()
+    await assert.rejects(beforeStep(), (e: unknown) => said('agent_stopped', true)(e) && (e as ScreenRefusal).message.startsWith('The user stopped Agent A'))
+  }, undefined, MAIL)
+  // The stop key likewise: everything is stopped until the helper is armed, and the hold stays over after that.
+  await session.withForegroundHold(alice, async beforeStep => {
+    await beforeStep()
+    desktop.hello = { ...desktop.hello, armed: false }
+    desktop.emit({ event: 'stop_key', reason: 'key' })
+    await assert.rejects(beforeStep(), (e: unknown) => said('all_stopped', false)(e) && (e as ScreenRefusal).message === 'Screen control is stopped. The user can re-arm it')
+    rearm()
+    await assert.rejects(beforeStep(), (e: unknown) => said('all_stopped', true)(e) && (e as ScreenRefusal).message.startsWith('The user stopped screen control'))
+  }, undefined, MAIL)
+  // A new hold is taken as before.
+  let steps = 0
+  await session.withForegroundHold(alice, async beforeStep => { await beforeStep(); steps += 1 }, undefined, MAIL)
+  assert.equal(steps, 1)
+  await session.close()
+})
+
+test('the helper\'s own refusal while everything is stopped is said as that stop by a client that has heard of it, with what had been delivered', async () => {
+  const helperStopped = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stopped', detail: 'Screen control is stopped. The user can re-arm it', retryable: false, typed_chars: 3 })
+  const type = { act: 'type', window: MAIL, text: 'north pier' } as const
+  // The helper tells its clients of the stop key before it ends their leases, so the stop is read before the
+  // refusal of the input that was in flight: the caller is told the stop with its reason, and how much went out.
+  const told = sessionFor({ config: { defaultProfile: 'unattended' } })
+  told.desktop.onAct = () => { told.desktop.hello = { ...told.desktop.hello, armed: false }; told.desktop.emit({ event: 'stop_key', reason: 'key' }); throw helperStopped() }
+  await assert.rejects(told.session.act(alice, type), (e: unknown) => stoppedAs('all_stopped')(e) && (e as ScreenRefusal).detail?.typedChars === 3)
+  await told.session.close()
+  // A client that has not heard of a stop passes on what the helper said: it does not know which stop it was.
+  const unheard = sessionFor({ config: { defaultProfile: 'unattended' } })
+  unheard.desktop.onAct = () => { throw helperStopped() }
+  await assert.rejects(unheard.session.act(alice, type), (e: unknown) => refusal('stopped')(e) && (e as ScreenRefusal).detail?.reason === undefined && (e as ScreenRefusal).detail?.typedChars === 3)
+  await unheard.session.close()
+  // The foreground limit is not what the helper said: a refusal that is a stop is explained by a stop only.
+  const clock = { now: 1_000_000 }
+  const limited = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })
+  const ended: string[] = []
+  limited.session.leases.onEnd((lease, reason) => { ended.push(`${lease.key} ${reason}`) })
+  limited.desktop.onAct = f => {
+    if (f.method !== 'foreground') return { method_used: 'auto' }
+    // The input is in use to the end, so no lease is idle: the foreground runs into its limit of two minutes.
+    clock.now += 121_000
+    limited.session.leases.touch('foreground')
+    limited.session.leases.touch(MAIL)
+    limited.session.sweep()
+    throw helperStopped()
+  }
+  await assert.rejects(limited.session.act(alice, { ...type, method: 'foreground' }), (e: unknown) => refusal('stopped')(e) && (e as ScreenRefusal).detail?.reason === undefined)
+  assert.deepEqual(ended.slice(0, 1), ['foreground expired'])
+  await limited.session.close()
+  // The clipboard runs under no lease. A stop of everything that this client hears of while the helper is asked
+  // for it is said as that stop as well.
+  const clip = askingSession()
+  const ask = clip.desktop.request.bind(clip.desktop)
+  clip.desktop.request = async (op, fields = {}) => {
+    if (op !== 'clipboard') return ask(op, fields)
+    clip.desktop.hello = { ...clip.desktop.hello, armed: false }
+    clip.desktop.emit({ event: 'stop_key', reason: 'key' })
+    throw refusalFromHelper({ ok: false, error: 'stopped', detail: 'screen control is stopped' })
+  }
+  await assert.rejects(clip.session.clipboard(alice, { action: 'read' }), stoppedAs('all_stopped'))
+  await clip.session.close()
+})
+
+test('a stop that comes while a person is asked about the read that looks a name up ahead of an intent\'s routes: no route asks anybody or sends anything', async () => {
+  // Reading the tree is asked about. Acting behind the other windows is allowed, and taking the front is asked about.
+  const reads = { name: 'reads', effects: { 'observe.metadata': 'allow', 'observe.ax': 'prompt', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'prompt', 'act.sensitive': 'deny', clipboard: 'deny' } } as const
+  const stops: [string, (desktop: Desktop) => void, string][] = [
+    ['Stop on the agent', desktop => { desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] }) }, 'agent_stopped'],
+    ['the stop key', desktop => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }, 'all_stopped'],
+  ]
+  for (const [what, stop, reason] of stops) {
+    const asked: string[] = []
+    let onAsk = (): void => {}
+    const { desktop, session } = sessionFor({ config: { defaultProfile: 'reads', profiles: { reads } }, approvals: { requestApproval: async request => { asked.push(request.actionClass); onAsk(); return { approved: true } } } })
+    // The name is looked up before the first route, which asks about the read. The stop comes instead of an answer,
+    // and the question is then answered with a yes: a read goes on under a stop, and what would change something does not.
+    onAsk = () => { onAsk = () => {}; stop(desktop) }
+    const result = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+    assert.deepEqual([result.ok, result.error?.code, result.error?.detail?.reason, asked, desktop.of('act').length], [false, 'stopped', reason, ['observe.ax'], 0], what)
+    await session.close()
+  }
+  // With no stop the same intent is asked about the read once and presses.
+  const asked: string[] = []
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'reads', profiles: { reads } }, approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true } } } })
+  const pressed = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([pressed.ok, asked, desktop.of('act').length > 0], [true, ['observe.ax'], true])
+  await session.close()
+})
+
 test('a window lease that ran out its ten minutes is not the foreground limit: input under it is told that its lease went, as before', async () => {
   const clock = { now: 1_000_000 }
   const { desktop, session } = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })

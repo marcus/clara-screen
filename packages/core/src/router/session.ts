@@ -805,6 +805,13 @@ const stopRefuses = (actionClass: ActionClass): boolean => isActClass(actionClas
 /** What a caller is told while the person has everything stopped, in the helper's own words. */
 const allStopped = (): ScreenRefusal => new ScreenRefusal('stopped', 'Screen control is stopped. The user can re-arm it', { retryable: false, detail: { reason: 'all_stopped' } })
 /**
+ * A stop that ended a lease and is over since, because the person armed the helper again. What it ended stays ended:
+ * input under that lease is told which stop it was, not that everything is stopped now.
+ */
+const stopIsOver = (caller: Caller, onAgent: boolean): ScreenRefusal => new ScreenRefusal('stopped',
+  `${onAgent ? `The user stopped ${caller.name}` : 'The user stopped screen control'}, which ended the lease this ran under. Screen control has been re-armed since: look at what was sent, then take the lease again`,
+  { retryable: false, detail: { reason: onAgent ? 'agent_stopped' : 'all_stopped' } })
+/**
  * What a caller is told while the screen is locked about a change that does not pass through the helper: the
  * helper's own words, and the flag its refusal of an act has. Nothing was sent, and the same call works once a
  * person has unlocked the screen.
@@ -1009,6 +1016,8 @@ export class DesktopSession {
   private running = new Set<Call>()
   /** Why each lease that has ended did, and when. */
   private endings = new WeakMap<Lease, { reason: EndReason; at: number }>()
+  /** The leases that the person's stop on their one agent ended, as against a stop of everything. */
+  private agentStops = new WeakSet<Lease>()
   /** What the helper said became of focus when it was told to forget a lease. */
   private handbacks = new WeakMap<Lease, Promise<boolean | undefined>>()
   /** The foreground lease each `enterForeground` gave, by the function it returned. */
@@ -1065,7 +1074,10 @@ export class DesktopSession {
         }
         if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
         // The person's stop. The helper has dropped these leases. Kept here, they would be announced again.
-        if (event.event === 'agent_stop' && typeof event.agent === 'string') { this.stoppedCallers.add(event.agent); this.leases.endCaller(event.agent, 'stopped') }
+        if (event.event === 'agent_stop' && typeof event.agent === 'string') {
+          this.stoppedCallers.add(event.agent)
+          for (const lease of this.leases.endCaller(event.agent, 'stopped')) this.agentStops.add(lease)
+        }
         if (event.event === 'stop_key') this.leases.endAll('stopped')
         if (event.event === 'armed' && event.armed !== false) this.stoppedCallers.clear()
         // The helper has dropped what this client held, or was started again and holds nothing. The leases stay with
@@ -1466,8 +1478,9 @@ export class DesktopSession {
     } else throw invalid()
 
     const description = window ? 'Copy selection from window ' + window : action + ' clipboard'
-    // The clipboard is the person's. A stopped caller neither reads nor writes it, and nobody is asked on its behalf.
-    this.refuseStopped(caller)
+    // The clipboard is the person's. A stopped caller neither reads nor writes it, and nobody is asked on its behalf:
+    // a one-shot call asks the helper first whether everything is stopped, since nothing else of it has by then.
+    await this.refuseStoppedOnceAsked(caller)
     await this.authorize(caller, 'clipboard', undefined, description)
     if (window) {
       const info = await this.windowInfo(window)
@@ -1845,7 +1858,9 @@ export class DesktopSession {
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
   async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000, reason?: string): Promise<Lease> {
     // Every input takes a lease first, so a stopped caller is refused here whichever way the input would have gone.
-    this.refuseStopped(caller)
+    // A one-shot call that takes the foreground gets here before it has spoken to the helper, and asks it first.
+    if (this.registry.helper?.port.state().connected === false) await this.refuseStoppedOnceAsked(caller)
+    else this.refuseStopped(caller)
     const call = calls.getStore()
     // A cancelled call does not go on waiting in line, and one that was stopped while it waited hears the same as any other.
     const lease = await this.leases.acquire(window, caller, timeoutMs, call?.cancelled).catch(error => { this.refuseStopped(caller); throw error })
@@ -1896,6 +1911,22 @@ export class DesktopSession {
     if (helper?.connected && helper.hello?.armed === false) throw allStopped()
   }
   /**
+   * `refuseStopped` for a call that gets to a person, or to the helper's own refusal, before this process has
+   * spoken to the helper, as a one-shot command does: the clipboard, which a person is asked about, and a lease,
+   * which the helper refuses in its own words with no reason. A helper that is not connected to yet is asked for
+   * its hello first, which says whether everything is stopped. One that cannot be reached has no stop to keep, and
+   * what is asked of it next fails as it did. Whether the screen is locked is the helper's to say for these, since
+   * they pass through it.
+   */
+  private async refuseStoppedOnceAsked(caller: Caller): Promise<void> {
+    this.refuseStopped(caller)
+    const port = this.registry.helper?.port
+    if (!port || port.state().connected) return
+    await port.connect?.().catch(() => false)
+    // Stopped or cancelled while it connected, or the hello says that everything is stopped.
+    this.refuseStopped(caller)
+  }
+  /**
    * Starting and quitting an app go through the host, so no helper refuses them after a stop or while the screen is
    * locked. They are refused here: for a caller the person stopped, for a call its client cancelled, and for
    * everyone while the helper says that everything is stopped or that the screen is locked. No helper, or one that
@@ -1922,7 +1953,13 @@ export class DesktopSession {
     const stop = this.stopOf(caller)
     if (stop) return stop
     const ended = leases.flatMap(lease => { const end = lease && this.endings.get(lease); return lease && end ? [{ lease, ...end }] : [] })
-    if (ended.some(end => end.reason === 'stopped')) return allStopped()
+    const stopped = ended.find(end => end.reason === 'stopped')
+    if (stopped) {
+      // The caller is not stopped now, or `stopOf` had said so. A stop on its agent that ended a lease is over then,
+      // and so is a stop of everything once the helper says it is armed: the lease stays ended, by the stop it was.
+      const onAgent = this.agentStops.has(stopped.lease)
+      return onAgent || this.registry.helper?.port.state().hello?.armed === true ? stopIsOver(caller, onAgent) : allStopped()
+    }
     const limit = ended.find(end => end.lease.key === 'foreground' && end.reason === 'expired')
     if (!limit) return undefined
     const heldMs = limit.at - limit.lease.renewed
@@ -1931,11 +1968,17 @@ export class DesktopSession {
   /**
    * The helper ends input in flight when the lease it runs under ends, and says `not_leased`; this session says
    * `not_held` of a lease that has gone. When the person's stop, the client's cancel or the foreground limit ended
-   * it, the caller is told that instead, with whatever the refusal said had already been delivered.
+   * it, the caller is told that instead, with whatever the refusal said had already been delivered. While everything
+   * is stopped the helper refuses as `stopped` in its own words, with no reason: a client that has heard of the stop
+   * by then says it as that stop too.
    */
   private explain(caller: Caller, error: unknown, ...leases: (Lease | undefined)[]): unknown {
-    if (!(error instanceof ScreenRefusal) || (error.code !== 'not_leased' && error.code !== 'not_held')) return error
-    const why = this.whyEnded(caller, leases)
+    if (!(error instanceof ScreenRefusal)) return error
+    const bare = error.code === 'stopped' && error.detail?.reason === undefined
+    if (!bare && error.code !== 'not_leased' && error.code !== 'not_held') return error
+    const ended = this.whyEnded(caller, leases)
+    // A refusal that is a stop already is explained by a stop only: the foreground limit is not what the helper said.
+    const why = !bare ? ended : ended?.code === 'stopped' ? ended : this.registry.helper?.port.state().hello?.armed === false ? allStopped() : undefined
     if (!why) return error
     return new ScreenRefusal(why.code, why.message, { ...(why.retryable !== undefined ? { retryable: why.retryable } : {}), detail: { ...error.detail, ...why.detail } })
   }
@@ -2445,7 +2488,8 @@ export class DesktopSession {
     const before = await this.snapshot(info)
     let bound: WindowInfo | undefined
     const candidates = async () => {
-      if (this.leases.get(window) !== openingLease) throw new ScreenRefusal('not_held', 'The opening window lease ended.')
+      // A stop ends the lease this wait rests on: the wait is told that stop, not that a lease went.
+      if (this.leases.get(window) !== openingLease) throw this.explain(caller, new ScreenRefusal('not_held', 'The opening window lease ended.'), openingLease)
       const { owner, windows } = await this.snapshot(info)
       if (changed(before.owner.generation, owner.generation)) throw new ScreenRefusal('stale_generation', 'The opening window changed generation.')
       return openedSince(before, windows)
@@ -2503,7 +2547,7 @@ export class DesktopSession {
           generation = tree.generation
         }
         if (!Number.isInteger(generation)) throw new ScreenRefusal('stale_generation', 'The new window has no verified generation.')
-        if (this.leases.get(child.window) !== lease || this.leases.get(window) !== openingLease) throw new ScreenRefusal('not_held', 'The new window lease ended.')
+        if (this.leases.get(child.window) !== lease || this.leases.get(window) !== openingLease) throw this.explain(caller, new ScreenRefusal('not_held', 'The new window lease ended.'), lease, openingLease)
         const resolved = { ...live, generation }
         if (bound) check(bound, resolved)
         bound = resolved

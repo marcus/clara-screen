@@ -325,6 +325,27 @@ final class LeaseTests: XCTestCase {
     XCTAssertEqual([none.count, told], [0, 1])
   }
 
+  func testTheStopKeyIsAnnouncedWhileEveryLeaseIsStillHeld() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7)); try t.set(lease("F", "clara", window: nil)); try t.set(lease("L2", "doc", window: 8))
+    // As for a stop on one agent: while the stop is announced, input in flight still passes its check, so that no
+    // client can read the end of its input before it has been told why.
+    var told = 0, armedThen: Bool?, passedThen: [Bool] = []
+    let gone: [Lease] = t.stop {
+      told += 1
+      armedThen = t.armed
+      passedThen = [(try? t.check(lease: "L1", window: 7, foreground: true, now: self.t0)) != nil, (try? t.check(lease: "L2", window: 8, foreground: false, now: self.t0)) != nil]
+    }
+    XCTAssertEqual(told, 1, "told once")
+    XCTAssertEqual(armedThen, true, "not stopped yet while every client is told")
+    XCTAssertEqual(passedThen, [true, true], "still held while every client is told")
+    XCTAssertEqual(gone.map(\.id).sorted(), ["F", "L1", "L2"])
+    XCTAssertFalse(t.armed)
+    for (id, window) in [("L1", UInt32(7)), ("L2", UInt32(8))] {
+      XCTAssertThrowsError(try t.check(lease: id, window: window, foreground: false, now: t0)) { XCTAssertEqual(($0 as? ScreenError)?.code, .stopped) }
+    }
+  }
+
   func testUserInALeasedWindowPausesItForFiveSeconds() throws {
     let t = LeaseTable()
     try t.set(lease("L1", "clara", window: 7))

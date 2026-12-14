@@ -197,9 +197,13 @@ public final class LeaseTable {
     }
   }
 
-  /// The stop key: every lease ends and input is refused until re-armed.
-  public func stop() -> [Lease] {
-    lock.withLock {
+  /// The stop key: every lease ends and input is refused until re-armed. `announce` is called first, while
+  /// everything is still held and input is still taken, as for a stop on one agent: a client that reads the end of
+  /// its input has read of the stop by then, and says it as that stop. It writes to sockets, so it is never called
+  /// under the lock.
+  public func stop(announce: () -> Void = {}) -> [Lease] {
+    announce()
+    return lock.withLock {
       _armed = false
       let gone = Array(leases.values)
       leases = [:]; clients = [:]
