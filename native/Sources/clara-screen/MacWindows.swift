@@ -318,9 +318,26 @@ enum Windows {
     return nil
   }
 
+  /// The helper's own panels that let clicks through (Overlay's cursors, outlines, borders and toast), by window
+  /// number, for clickedPid, which runs off the main thread.
+  private static let passThrough = PassThroughWindows()
+  static func notePassThrough(_ number: Int) {
+    passThrough.add(number) { Set(raw([.optionAll]).filter { $0.pid == selfPid }.map(\.id)) }
+  }
+
   /// The app a click at a point goes to, by accessibility hit test (the Dock and menu bar included), or nil. The
   /// topmost window there can be another app's: NotificationCenter keeps a transparent window over the whole screen.
   static func clickedPid(at p: CGPoint) -> pid_t? {
+    // A click on one of the helper's own windows is placed from the window list. A hit test there would be answered
+    // inside the helper, on this thread, and this runs off the main one (OwnProcess).
+    let hits = raw([.optionOnScreenOnly, .excludeDesktopElements]).filter { $0.alpha > 0 && $0.frame.contains(p) }
+    if hits.contains(where: { $0.pid == selfPid }) {
+      let displays = displayFrames(), passes = passThrough.all
+      let windows = hits.map {
+        OwnProcess.Window(pid: $0.pid, alpha: $0.alpha, frame: $0.frame, appWindow: isAppWindow($0, displays: displays), passes: passes.contains($0.id))
+      }
+      if case .app(let pid) = OwnProcess.click(at: p, windows: windows, own: selfPid) { return pid }
+    }
     var el: AXUIElement?
     guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &el) == .success, let el else { return nil }
     var pid: pid_t = 0
@@ -463,7 +480,9 @@ enum Focus {
   /// accessory helper's request reaches even when cooperative activation turns the first down.
   static func activate(_ pid: pid_t) -> Bool {
     let ok = onMain { NSRunningApplication(processIdentifier: pid)?.activate(options: []) ?? false }
-    let ax = AXUIElementSetAttributeValue(AX.app(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
+    // The helper's own app is asked on the main thread: a call on one's own process runs where it is made (OwnProcess).
+    let front = { AXUIElementSetAttributeValue(AX.app(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success }
+    let ax = pid == selfPid ? onMain(front) : front()
     return ok || ax
   }
 

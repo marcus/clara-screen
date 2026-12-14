@@ -648,8 +648,12 @@ enum AX {
     return j
   }
 
+  /// An app's accessibility element. Off the main thread the helper's own pid gets an element that names no process
+  /// (OwnProcess): a call on one's own process is answered inside it on the calling thread, and AppKit's
+  /// accessibility code must not run beside the main thread. Every call on that element fails, as for an app that
+  /// is gone.
   static func app(_ pid: pid_t) -> AXUIElement {
-    let a = AXUIElementCreateApplication(pid)
+    let a = AXUIElementCreateApplication(OwnProcess.askable(pid, own: selfPid, mainThread: Thread.isMainThread))
     AXUIElementSetMessagingTimeout(a, 2)
     return a
   }
