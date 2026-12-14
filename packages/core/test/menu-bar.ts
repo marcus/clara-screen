@@ -38,7 +38,7 @@ export function readMenuBar(bar: string, fields: Record<string, any>, open: Read
     const below = rows.slice(i + 1, end < 0 ? rows.length : end)
     const children = below.filter(r => r.depth === row.depth + 1).length
     if (!root && row.role === 'AXMenuBarItem' && row.label === 'Apple') {
-      out.push(`${indent}  … Apple menu not expanded; read it with ref ${row.ref} or a query`)
+      out.push(`${indent}  … Apple menu not expanded; read it with ref ${row.ref}`)
       i += below.length
     } else if (level === limit && children) {
       out.push(`${indent}  … ${children} children at depth limit; read with ref ${row.ref}`)

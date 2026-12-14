@@ -272,10 +272,20 @@ final class StackingTests: XCTestCase {
     }
     return FakeAX(nodes: nodes)
   }
-  func render(_ src: FakeAX, root: String = "bar", max: Int = 2048, _ options: AXTree.Options) -> AXTree.Result {
+  func render<S: AXSource>(_ src: S, root: String = "bar", max: Int = 2048, _ options: AXTree.Options) -> AXTree.Result where S.Element == String {
     let refs = RefTable<String>()
     return AXTree.render(root: root, source: src, clip: nil, maxBytes: max, maxDepth: 40, options: options) { refs.ref(for: $0, window: 1) }
   }
+  /// A menu bar that remembers which elements a read asked for their children: what it went into.
+  final class Asked: AXSource {
+    let bar: FakeAX
+    var into: [String] = []
+    init(_ bar: FakeAX) { self.bar = bar }
+    func info(_ e: String) -> NodeInfo { bar.info(e) }
+    func children(_ e: String) -> [String] { into.append(e); return bar.children(e) }
+  }
+  /// What is in the Apple menu of `menuBar`, by element and by a word of each line it would list.
+  let inApple = (elements: ["apple", "appleMenu", "recentItem", "recentMenu"], words: ["About This Mac", "Recent Items", ".3mf"])
 
   func testAMenuBarReadListsTheAppleMenuWithoutItsItems() {
     let before = render(menuBar(), AXTree.Options(allowZeroFrame: true))
@@ -285,16 +295,65 @@ final class StackingTests: XCTestCase {
     let r = render(menuBar(), AXTree.Options(allowZeroFrame: true, collapseAppleMenu: true))
     XCTAssertFalse(r.truncated, r.text)
     XCTAssertTrue(r.text.contains("AXMenuBarItem \"Apple\""), "the Apple menu keeps its line and ref")
-    XCTAssertTrue(r.text.contains("… Apple menu not expanded; read it with ref "), r.text)
+    XCTAssertTrue(r.text.contains("  … Apple menu not expanded; read it with ref e1\n"), r.text)
+    XCTAssertFalse(r.text.contains("or a query"), "a query does not reach inside it, so the line does not offer one")
     XCTAssertFalse(r.text.contains("Recent Items") || r.text.contains("About This Mac"), r.text)
     for item in ["Import", "Select All", "Top", "Zoom", "Quit Bambu Studio"] { XCTAssertTrue(r.text.contains("\"\(item)\""), item) }
   }
 
-  func testAQueryOrARefStillReachesInsideTheAppleMenu() {
-    let q = render(menuBar(), AXTree.Options(allowZeroFrame: true, query: "recent", collapseAppleMenu: true))
-    XCTAssertTrue(q.text.contains("\"Recent Items\""), q.text)
+  func testASearchOfAMenuBarStaysOutOfTheAppleMenuAndSaysSo() {
+    let note = "… the Apple menu was not searched; read it with ref e1\n"
+    // Words that stand only in the Apple menu find nothing, and the read says where it did not look.
+    for query in ["recent", "document name", "About This Mac"] {
+      let src = Asked(menuBar())
+      let r = render(src, AXTree.Options(allowZeroFrame: true, query: query, collapseAppleMenu: true))
+      XCTAssertEqual(r.text, note, query)
+      XCTAssertEqual(r.refs, 0, query)
+      XCTAssertEqual(src.into.filter(inApple.elements.contains), [], "\(query): nothing in the Apple menu was asked for what is under it")
+    }
+    // A role search lists every item of the app's menus and none of the Apple menu's.
+    let src = Asked(menuBar())
+    let byRole = render(src, max: 8192, AXTree.Options(allowZeroFrame: true, role: "menuitem", collapseAppleMenu: true))
+    XCTAssertEqual(byRole.refs, 12, byRole.text)
+    XCTAssertTrue(byRole.text.hasSuffix(note), byRole.text)
+    for word in inApple.words { XCTAssertFalse(byRole.text.contains(word), word) }
+    XCTAssertEqual(src.into.filter(inApple.elements.contains), [])
+    // The Apple menu's own line is a match like any other item of the bar, and the note names the same ref.
+    let itself = render(menuBar(), AXTree.Options(allowZeroFrame: true, query: "apple", collapseAppleMenu: true))
+    XCTAssertEqual(itself.text, "e1 AXMenuBarItem \"Apple\" press\n" + note)
+    // A search that finds its words in the app's menus still says what it left out.
+    let found = render(menuBar(), AXTree.Options(allowZeroFrame: true, query: "export", collapseAppleMenu: true))
+    XCTAssertEqual(found.text, "e2 AXMenuItem \"Export\" press\n" + note)
+    // A read that is not of a menu bar has no Apple menu to pass by, and says nothing of one.
+    let plain = render(menuBar(), AXTree.Options(allowZeroFrame: true, query: "export"))
+    XCTAssertFalse(plain.text.contains("Apple menu"), plain.text)
+  }
+
+  func testOnlyAReadThatStartsInTheAppleMenuGoesIntoIt() {
+    // By the ref of the menu itself: a listing, and a search.
     let byRef = render(menuBar(recent: 3), root: "apple", AXTree.Options(allowZeroFrame: true, includeRoot: true, collapseAppleMenu: true))
     XCTAssertTrue(byRef.text.contains("\"About This Mac\""), byRef.text)
     XCTAssertTrue(byRef.text.contains("number 2.3mf"), byRef.text)
+    XCTAssertFalse(byRef.text.contains("Apple menu not expanded"), byRef.text)
+    let searched = render(menuBar(recent: 3), root: "apple", AXTree.Options(allowZeroFrame: true, query: "recent", includeRoot: true, collapseAppleMenu: true))
+    XCTAssertTrue(searched.text.contains("\"Recent Items\""), searched.text)
+    XCTAssertFalse(searched.text.contains("not searched"), searched.text)
+    // By the ref of something in it.
+    let inside = render(menuBar(recent: 3), root: "recentItem", AXTree.Options(allowZeroFrame: true, includeRoot: true, collapseAppleMenu: true))
+    XCTAssertTrue(inside.text.contains("number 0.3mf") && inside.text.contains("number 2.3mf"), inside.text)
+  }
+
+  func testACountOfAMenuBarStaysOutOfTheAppleMenuToo() {
+    // A skeleton counts what an ordinary read would list. With the Apple menu counted this bar holds more than a
+    // compact panel does, and its skeleton was one line with that count.
+    let src = Asked(menuBar(recent: 100))
+    let r = render(src, max: 8192, AXTree.Options(allowZeroFrame: true, skeleton: true, collapseAppleMenu: true))
+    XCTAssertEqual(src.into.filter(inApple.elements.contains), [], "nothing in the Apple menu was asked for what is under it")
+    XCTAssertTrue(r.text.contains("… Apple menu not expanded; read it with ref "), "few enough to list, so it is listed as an ordinary read: \(r.text)")
+    for word in inApple.words { XCTAssertFalse(r.text.contains(word), word) }
+    // Asked for by its ref, it is counted like anything else.
+    let own = Asked(menuBar(recent: 100))
+    _ = render(own, root: "apple", max: 8192, AXTree.Options(allowZeroFrame: true, includeRoot: true, skeleton: true, collapseAppleMenu: true))
+    XCTAssertTrue(own.into.contains("recentMenu"), "\(own.into)")
   }
 }
