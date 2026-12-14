@@ -426,6 +426,76 @@ test('an act whose reply is lost ends an intent: no other route sends the input 
   } finally { await session.close(); port.close(); await helper.close() }
 })
 
+test('a lost reply to a scroll names no reason, so scroll_until goes on: it moved the view and pressed nothing', async () => {
+  const shape = (e: unknown) => { const r = e as ScreenRefusal; return [r.code, r.retryable, r.detail] }
+  const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
+  const head = 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24'
+  // What the fake helper took, and which of the acts it takes are lost: the connection drops before the reply.
+  // `tree` is what a read lists, of the part in view or past it, and `outside` how many elements a read in view left out.
+  let acts: string[] = [], lose: (n: number) => boolean = () => true, tree: (past: boolean) => string = () => head, outside = 0, quiet = false
+  const helper = await socketHelper((message, socket) => {
+    switch (message.op) {
+      case 'hello': return { ok: true, grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true, ax_offscreen: true } }
+      case 'windows': return { ok: true, windows: [window] }
+      case 'ax_tree': return { ok: true, text: tree(message.offscreen === true), refs: 3, truncated: false, window: 11, generation: 1, ...(outside ? { offscreen: outside } : {}) }
+      case 'act':
+        acts.push(`${message.act}${message.name ? ':' + message.name : ''}/${message.method ?? 'auto'}`)
+        if (quiet) return undefined
+        if (lose(acts.length)) { socket.destroy(); return undefined }
+        return { ok: true, method_used: message.method ?? 'event', effect: 'changed' }
+      default: return { ok: true }
+    }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: port }), userActive: () => false })
+  const caller = { id: 'agent-a', name: 'Agent A' }
+  try {
+    // The plumbing: a wheel scroll and scroll_to are still not the same call to send again without a look, in the
+    // words of any act, but they name no delivery_unknown. Shown twice is shown once. The name is read as the helper
+    // reads it, and the element's own action that shows it is the same scroll.
+    const gone = 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again'
+    for (const scroll of [{ act: 'scroll', dy: 5 }, { act: 'action', name: 'scroll_to' }, { act: 'action', name: 'Scroll-To' }, { act: 'action', name: 'AXScrollToVisible' }, { act: 'action', name: 'ScrollToVisible' }]) {
+      const lost = await port.request('act', { window: 11, ...scroll }).catch(e => e) as ScreenRefusal
+      assert.deepEqual([shape(lost), lost.message], [['unavailable', false, { op: 'act' }], gone], JSON.stringify(scroll))
+    }
+    quiet = true
+    const slow = await port.request('act', { window: 11, act: 'scroll', dy: 5 }, 40).catch(e => e) as ScreenRefusal
+    assert.deepEqual(shape(slow), ['timeout', false, { op: 'act' }])
+    assert.equal(slow.message, 'Clara Screen did not answer the act within 0 s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again')
+    quiet = false
+    // Every other act names it: an action that is not a scroll, and one that pages a scroll area, which twice is two pages.
+    for (const other of [{ act: 'action', name: 'check' }, { act: 'action', name: 'AXScrollDownByPage' }, { act: 'action' }, { act: 'press' }, { act: 'drag' }, { act: 'type', text: 'Harbour' }]) {
+      assert.deepEqual(shape(await port.request('act', { window: 11, ...other }).catch(e => e)), ['unavailable', false, { reason: 'delivery_unknown', op: 'act' }], JSON.stringify(other))
+    }
+
+    // The text is in the tree and out of view: the first route asks its scroll area to show it, and that reply is lost.
+    // The next route reads the window, which is what a scroll is followed by anyway, and finds it.
+    acts = []; lose = n => n === 1
+    tree = () => `${head}\n  e9 AXStaticText "Sailing 40" 10,900 200x20`
+    const shown = await session.intent(caller, { verb: 'scroll_until', window: 11, targetText: 'Sailing 40' })
+    assert.deepEqual([shown.ok, shown.triedBackends, shown.error, acts], [true, ['ax', 'window_event'], undefined, ['action:scroll_to/ax']])
+
+    // The text comes into the tree with the third scroll, and the reply to the second wheel step is lost: the next
+    // route scrolls on from wherever the view is.
+    acts = []; lose = n => n === 2
+    tree = () => `${head}\n  e9 AXStaticText "Sailing ${acts.length >= 3 ? 40 : acts.length}" 10,300 200x20`
+    const found = await session.intent(caller, { verb: 'scroll_until', window: 11, targetText: 'Sailing 40' })
+    assert.deepEqual([found.ok, found.triedBackends, found.error, acts], [true, ['ax', 'window_event', 'foreground'], undefined, ['scroll/event', 'scroll/event', 'scroll/foreground']])
+
+    // A click on a button that is out of view scrolls it into view first, and that is the same scroll: its reply is
+    // lost, the next route reads again, finds the button in view and clicks it once.
+    acts = []; lose = n => n === 1; outside = 5
+    tree = past => acts.length ? `${head}\n  e9 AXButton "Send order" press @20,300 120×24` : past ? `${head}\n  e9 AXButton "Send order" press offscreen @20,860 120×24` : head
+    const sent = await session.intent(caller, { verb: 'click', window: 11, target: { name: 'Send order', role: 'button' } })
+    assert.deepEqual([sent.ok, sent.triedBackends, sent.error, acts], [true, ['ax', 'window_event'], undefined, ['action:scroll_to/ax', 'click/event']])
+
+    // A press whose reply is lost still ends its intent, as in the test above.
+    acts = []; lose = () => true; outside = 0; tree = () => head
+    const click = await session.intent(caller, { verb: 'click', window: 11, target: 'Book' })
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.detail?.reason, acts], [false, ['ax'], 'delivery_unknown', ['press/ax']])
+  } finally { await session.close(); port.close(); await helper.close() }
+})
+
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {
   const port = new MemoryHelper((op, fields) => {
     // A password field, as the helper replies for one: the role, a mark and no name.

@@ -710,7 +710,7 @@ test('batch runs tool calls in order on one session and one lease, and stops at 
  * A helper on a real unix socket that takes an act or a clipboard request and loses the reply: the connection drops
  * before it answers. The real port then decides what the caller is told. `took` is what it was sent, in order.
  */
-async function lossyHelper(): Promise<{ path: string; took: string[]; close(): Promise<void> }> {
+async function lossyHelper(lose: (m: { op: string; act?: string }) => boolean = () => true): Promise<{ path: string; took: string[]; close(): Promise<void> }> {
   const path = join(scratch, `lossy-${Math.random().toString(36).slice(2, 8)}.sock`)
   const sockets = new Set<Socket>(), took: string[] = []
   const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
@@ -722,8 +722,9 @@ async function lossyHelper(): Promise<{ path: string; took: string[]; close(): P
       buffer += chunk
       for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
         const m = JSON.parse(buffer.slice(0, nl)); buffer = buffer.slice(nl + 1)
-        if (m.op === 'act' || m.op === 'clipboard') { took.push(`${m.op} ${m.text ?? m.act}`); socket.destroy(); return }
-        const reply = m.op === 'hello' ? { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
+        if (m.op === 'act' || m.op === 'clipboard') { took.push(`${m.op} ${m.text ?? m.act}`); if (lose(m)) { socket.destroy(); return } }
+        const reply = m.op === 'act' ? { method_used: m.method ?? 'event', effect: 'changed' }
+          : m.op === 'hello' ? { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
           : m.op === 'windows' ? { windows: [window] } : m.op === 'window_info' ? (m.window === 999 ? { ok: false, error: 'no_window', detail: 'gone' } : { window })
           : m.op === 'ax_tree' ? { text: 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24', refs: 2, truncated: false, window: 11, generation: 1 } : {}
         socket.write(JSON.stringify({ id: m.id, ok: true, ...reply }) + '\n')
@@ -757,6 +758,9 @@ test('an act whose reply was lost comes out of the CLI, of MCP and of a batch st
       assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent], [true, { error: lost }])
       assert.equal(helper.took.length, 3)
     } finally { await rt.session.close() }
+    // A scroll says the same words and is not retryable either, but names no reason: it moved the view and pressed nothing.
+    const scroll = await run(...socket, 'act', 'scroll', '--window', '11', '--target', 'point:400,300', '--dy', '5', '--compact')
+    assert.deepEqual([scroll.code, scroll.json], [1, { error: { ...lost, detail: { op: 'act' } } }])
   } finally { await helper.close() }
 })
 
@@ -789,6 +793,24 @@ test('a batch ends at a step whose delivery is unknown, even when told to go on'
       assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok), onward.results[0]!.error.code], [false, 0, undefined, [false, true], 'no_window'])
     } finally { await rt.session.close() }
   } finally { await helper.close() }
+
+  // A scroll is the one exception. It moved the view and pressed nothing, and whoever scrolls reads before the next
+  // step: its lost reply names no reason, so a batch told to go on goes on. One that was not told ends at the step.
+  const wheel = await lossyHelper(m => m.act === 'scroll')
+  try {
+    const rt = await createRuntime({ socket: wheel.path, policyPath: POLICY, caller: 'tester' })
+    try {
+      const scroll = { tool: 'desktop_act', args: { act: 'scroll', window: 11, target: 'point:400,300', dy: 5 } }
+      const onward = await callTool(rt, 'desktop_batch', { steps: [scroll, type('after')], continueOnError: true }) as Batch
+      assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok)], [false, 0, undefined, [false, true]])
+      const lost = onward.results[0]!.error
+      assert.deepEqual([lost.code, lost.retryable, lost.detail], ['unavailable', false, { op: 'act' }])
+      assert.match(lost.message, /The act may have taken effect: read the window again before sending it again$/)
+      assert.deepEqual(wheel.took, ['act scroll', 'act after'])
+      const halted = await callTool(rt, 'desktop_batch', { steps: [scroll, type('never')] }) as Batch
+      assert.deepEqual([halted.ok, halted.failedAt, halted.results.length, wheel.took.length], [false, 0, 1, 3])
+    } finally { await rt.session.close() }
+  } finally { await wheel.close() }
 })
 
 test('open starts an app in the background, waits for its window, and only comes forward when asked', async () => {

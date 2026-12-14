@@ -193,22 +193,36 @@ const CLIPBOARD_INPUT: InputOp = ['clipboard request', 'read the clipboard']
 const inputOp = (op: string, fields: Record<string, unknown>): InputOp | undefined =>
   Object.hasOwn(INPUT_OPS, op) ? INPUT_OPS[op] : op === 'clipboard' && fields.action !== 'read' ? CLIPBOARD_INPUT : undefined
 
-/** What the port keeps of a request in flight: its op, and how a caller names it when it delivers input. */
-interface Sent { op: string; input?: InputOp }
+/**
+ * A scroll moves the view and presses nothing: shown twice is shown once, and whoever scrolls reads before the next
+ * step. A wheel scroll, and the action that shows an element: the state verb scroll_to, or the element's own
+ * AXScrollToVisible, under any spelling the helper takes. The helper names no reason for that action either, and
+ * the DevTools backend none for a wheel.
+ */
+const isScroll = (op: string, fields: Record<string, unknown>): boolean => {
+  if (op !== 'act') return false
+  if (fields.act === 'scroll') return true
+  const name = fields.act === 'action' && typeof fields.name === 'string' ? fields.name : ''
+  return name.toLowerCase().replace(/[- ]/g, '_') === 'scroll_to' || name === 'AXScrollToVisible' || name.toLowerCase() === 'scrolltovisible'
+}
+
+/** What the port keeps of a request in flight: its op, how a caller names it when it delivers input, and whether it is a scroll. */
+interface Sent { op: string; input?: InputOp; scroll?: boolean }
 
 /**
  * A request that was written to the socket and got no reply: it timed out, or the connection went. A read is safe to
  * ask again. An op that delivers input is not: the helper may have acted before the reply was lost, so the refusal
  * is not retryable and says what to do first. After a timeout the helper is still there and may not have finished:
  * a long type goes out a key at a time, and an act waits its turn behind another in the same app. It checks the
- * lease before each event, so giving the lease back stops it. Nothing here applies to a request that was never
+ * lease before each event, so giving the lease back stops it. A scroll keeps the flag and the sentence and names no
+ * reason, so an intent goes on to its next route: see `isScroll`. Nothing here applies to a request that was never
  * written: see `send()`.
  */
 function unanswered(sent: Sent, code: ScreenErrorCode, message: string): ScreenRefusal {
   if (!sent.input) return new ScreenRefusal(code, message, { retryable: true })
   const [what, check] = sent.input
   const running = code !== 'timeout' ? '' : sent.op === 'clipboard' ? 'may still be running or ' : 'may still be running (releasing its lease stops it) or '
-  return new ScreenRefusal(code, `${message}. The ${what} ${running}may have taken effect: ${check} before sending it again`, { retryable: false, detail: { reason: 'delivery_unknown', op: sent.op } })
+  return new ScreenRefusal(code, `${message}. The ${what} ${running}may have taken effect: ${check} before sending it again`, { retryable: false, detail: { ...(sent.scroll ? {} : { reason: 'delivery_unknown' }), op: sent.op } })
 }
 
 export class SocketHelperPort implements HelperPort {
@@ -311,7 +325,7 @@ export class SocketHelperPort implements HelperPort {
       socket.ref()
       const settle = () => { this.pending.delete(id); clearTimeout(timer); if (!this.pending.size) socket.unref() }
       const input = inputOp(op, fields)
-      const sent: Sent = { op, ...(input ? { input } : {}) }
+      const sent: Sent = { op, ...(input ? { input } : {}), ...(isScroll(op, fields) ? { scroll: true } : {}) }
       // An op that delivers input goes by the words its caller knows, not by its name on the wire.
       const name = input ? `the ${input[0]}` : op
       const timer = setTimeout(() => { settle(); reject(unanswered(sent, 'timeout', `Clara Screen did not answer ${name} within ${Math.round(timeoutMs / 1000)} s`)) }, timeoutMs)
