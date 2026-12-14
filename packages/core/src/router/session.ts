@@ -37,7 +37,7 @@ import { actAudit, actRefusal, awayAudit, refusalAudit } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
 import { refuseHost, webAddress, type AddressProbe } from './web-address.ts'
 import type { CheckedRoute } from './router.ts'
-import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
+import type { AfterShot, Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
 export interface SessionOptions {
   registry: CapabilityRegistry
@@ -82,6 +82,14 @@ export interface SessionOptions {
   openSettleLimitMs?: number
   /** Where page screenshots go. Helper shots go where the helper puts them. */
   shotDir?: string
+  /**
+   * A picture after every act and every intent, as if each had asked for one (`afterShot: true`), for a host that
+   * keeps a trail with a picture after each action: every `screen.act` and `intent.result` line then has the `shot`
+   * and its `path`, or under `noShot` why there is none. A caller cannot turn it off. The picture's file is not kept
+   * for as long as the line is (docs/security-and-policy.md): a host that keeps pictures copies each when its line
+   * is written.
+   */
+  afterShot?: boolean
   /** How `open` and `quit` find, start and stop apps. Default: `macLauncher`, Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
   launcher?: AppLauncher
   /**
@@ -301,6 +309,12 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   sensitive?: boolean
   targetDescription?: string
   expect?: Expectation
+  /**
+   * Take a picture of the window once the act is done, and put it on the result and on the act's audit line
+   * (`afterShot`, `lookAfter`). None is taken for an act that was refused before it was let through to the helper
+   * or the page.
+   */
+  afterShot?: boolean
 }
 /** A JavaScript dialog a page was showing as its caller left, with the page's window. */
 export interface ExitDialog extends PageDialog { window: number }
@@ -348,6 +362,8 @@ export interface SessionActResult extends ActResult {
   error?: ReturnType<ScreenRefusal['toJSON']>
   /** For a target given by exactName: the ref it stood for, and its line in the read where there is one. */
   found?: { ref: string; line?: string }
+  /** The picture taken after the act, when one was asked for. */
+  afterShot?: AfterShot
 }
 export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
@@ -1003,6 +1019,12 @@ function focusAudit(from: { focusClick?: unknown; focusConfirmed?: unknown } | u
   return { ...(from?.focusClick === true ? { focusClick: true as const } : {}), ...(from?.focusConfirmed === false ? { focusConfirmed: false as const } : {}) }
 }
 
+/** A refusal with the picture taken after the act it refused in its detail (`afterShot`). Any other error, or no picture, is as it came. */
+function pictured(error: unknown, after: AfterShot | undefined): unknown {
+  if (!after || !(error instanceof ScreenRefusal)) return error
+  return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, afterShot: after } })
+}
+
 function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | undefined, detail?: Record<string, unknown>): void {
   // Either boolean from lease_clear confirms a take, even if the pointer reply was lost.
   // A held lease or no take leaves the surface's explicit null or earlier evidence intact.
@@ -1554,6 +1576,9 @@ export class DesktopSession {
 
   /** Whether macOS's own windows are listed and driven: the helper's setting when there is one, else the option or the policy. */
   get systemChrome(): boolean { return this.registry.helper?.systemChrome ?? this.options.systemChrome ?? this.policy.systemChrome }
+
+  /** Whether this session takes a picture after every act and every intent, asked for or not (`SessionOptions.afterShot`). */
+  get afterShots(): boolean { return this.options.afterShot === true }
 
   /** Every window the caller may know about. Apps policy hides are left out, and macOS's own windows when `systemChrome` is off. */
   async windows(caller: Caller, options: WindowsFilter = {}): Promise<WindowInfo[]> {
@@ -2530,13 +2555,38 @@ export class DesktopSession {
   }
 
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
-  async look(caller: Caller, options: LookOptions): Promise<LookResult> {
+  async look(caller: Caller, options: LookOptions): Promise<LookResult> { return this.takeLook(caller, options) }
+
+  /**
+   * The picture after an act, an intent or a batch (`afterShot`): a look at the window as it is now, whole and at
+   * the default size. To policy and to the trail it is a look like any other (`observe.pixels`, a `screen.look`
+   * line), with two differences. Nobody is asked: where a look needs a person's yes there is no picture, because
+   * an act that is done does not wait for an answer about its picture. A yes given to a look earlier in the same
+   * intent (`approved`) still holds. And it is not a picture the caller chose to look at, so no bare point is read
+   * as a pixel of it (`Shot.after`). It takes no lease and never the foreground, so it waits for no other caller.
+   * Whatever goes wrong comes back as `error`, never as a refusal: the answer of the act it follows stands.
+   */
+  async lookAfter(caller: Caller, window: number, approved?: Set<ActionClass>): Promise<AfterShot> {
+    try {
+      const { shot, path, size, scale } = await this.takeLook(caller, { window }, { approved })
+      return { shot, path, size, scale }
+    } catch (error) {
+      return { error: error instanceof ScreenRefusal ? { code: error.code, message: error.message } : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
+    }
+  }
+
+  /** `after` is set for the picture after an act (lookAfter), with what a person approved earlier in the same intent. */
+  private async takeLook(caller: Caller, options: LookOptions, after?: { approved?: Set<ActionClass> }): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
     // A page is looked at whole: its look takes no crop, and says so (`applied: false`). The same test as below.
     const whole = this.registry.cdpFor(options.window) !== undefined && (options.window < 0 || !this.registry.helper)
     const region = () => options.crop ? this.cropRegion(options.crop, info, whole) : undefined
     // A crop that cannot be taken, such as one read off a picture that is gone, is refused before anyone is asked to allow the look.
-    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, undefined, region)
+    // For the picture after an act nobody is asked at all: it is refused where a person would be.
+    const unasked = (): void => {
+      if (!after?.approved?.has('observe.pixels')) throw new ScreenRefusal('approval_unavailable', 'a look at this window needs approval, and nobody is asked for the picture after an act. A look of your own asks')
+    }
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, after?.approved, after ? unasked : region)
     const crop = region()
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
@@ -2576,9 +2626,10 @@ export class DesktopSession {
       result.edge = { requested: options.edge, longest, clamped: clamped ?? longest < options.edge, ...(edgeMax !== undefined ? { max: edgeMax } : {}) }
     }
     if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}), ...(crop.cut ? { cut: true } : {}) }
+    if (after) shot.after = true
     this.shots.add(shot)
     this.foregroundHolds.get(caller.id)?.looks.add(id)
-    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
+    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id, ...(after ? { after: true } : {}) } })
     return result
   }
 
@@ -3195,8 +3246,14 @@ export class DesktopSession {
     }
     const info = await this.windowInfo(request.window)
     // Whether the helper may paste is the policy's to say (pasteRule). A request that states it is not read.
-    const { sensitive, targetDescription, method, target, to, path, expect, paste: _stated, ...rest } = request as SessionActRequest & { paste?: unknown }
+    const { sensitive, targetDescription, method, target, to, path, expect, afterShot, paste: _stated, ...rest } = request as SessionActRequest & { paste?: unknown }
     const foreground = method === 'foreground'
+    // A picture afterwards: this act asked for one, or the session takes one after every act. Only of an act that
+    // was let through to the helper or the page (`handed`, below): one refused before that (its arguments, the
+    // rules, a person, a window another caller holds) has changed nothing to take a picture of. Under a target
+    // policy an act is handed over first and approved then, so there it is let through once it was approved.
+    const wanted = afterShot === true || this.options.afterShot === true
+    let approvedAct = false
     const actionClass = this.actClass(info, foreground, sensitive)
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
     const guarded = this.policy.requiresFacts
@@ -3313,6 +3370,7 @@ export class DesktopSession {
         await this.announce(lease)
         if (foreground) leave = await this.enterForeground(caller, facts.act)
         stillGood()
+        approvedAct = true
       }) : undefined
       const page = this.registry.cdpFor(request.window)
       // What the page was showing before the act. A dialog that is open after it and is not this one opened under it.
@@ -3367,15 +3425,20 @@ export class DesktopSession {
       }
       const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
+      // Taken while a foreground this act took is still held: what the act left may close when the front goes back.
+      if (wanted) result.afterShot = await this.lookAfter(caller, request.window)
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
       return result
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...awayAudit(away()), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined), ...pasteboardOf(error instanceof ScreenRefusal ? error.detail : undefined) } })
+      // An act that was let through and refused, or whose reply was lost, may have changed the window, and one the
+      // helper refused shows what it was refused in: its picture is in the refusal's detail.
+      const after = wanted && (guarded ? approvedAct : handed) ? await this.lookAfter(caller, request.window) : undefined
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...awayAudit(away()), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined), ...pasteboardOf(error instanceof ScreenRefusal ? error.detail : undefined), ...shotAudit(after) } })
       // Refused before anything went out, and nothing was scrolled into view for it: the window is as it was.
       if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease)
-      throw await this.withBlocker(error, request.window)
+      throw await this.withBlocker(pictured(error, after), request.window)
     } finally {
       const restored = await leave?.()
       if (result && foreground) {
@@ -3534,9 +3597,10 @@ export class DesktopSession {
 
   /**
    * An intent verb, routed. Always resolves: a refusal (policy, a busy window, a missing backend) comes back as
-   * `ok: false` with `error`, so a caller handles one shape.
+   * `ok: false` with `error`, so a caller handles one shape. `afterShot: true` takes a picture of the window once
+   * the intent has ended, whatever came of it, provided a route was let through (`lookAfter`).
    */
-  async intent(caller: Caller, intent: Intent & { expect?: Expectation }): Promise<IntentResult & { verification?: Verification }> {
+  async intent(caller: Caller, intent: Intent & { expect?: Expectation; afterShot?: boolean }): Promise<IntentResult & { verification?: Verification }> {
     const started = this.now()
     const refused = (error: unknown): IntentResult => {
       const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('bad_request', error instanceof Error ? error.message : String(error))
@@ -3554,6 +3618,11 @@ export class DesktopSession {
     // every time.
     const approved = new Set<ActionClass>()
     const approvedInFront = new Set<ActionClass>()
+    // A picture afterwards, as for an act: asked for here, or taken by the session after every intent. Only when a
+    // route was let through (`routeRan`, below), since an intent that was refused before that sent nothing. Under a
+    // target policy a route is let through act by act, so there it is the first act that was approved.
+    const wanted = intent.afterShot === true || this.options.afterShot === true
+    let approvedAct = false
     try {
       this.refuseStopped(caller)
       info = await this.windowInfo(intent.window)
@@ -3688,6 +3757,7 @@ export class DesktopSession {
           guardedLeave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
         }
         stillGood()
+        approvedAct = true
       }),
     }), { now: this.options.now }) : this.router
     const openBefore = this.registry.cdpFor(intent.window)?.dialog
@@ -3711,6 +3781,8 @@ export class DesktopSession {
     }
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
+    // An intent writes no `screen.act` line, so its picture is on this one. A look a person approved for one of its routes covers it.
+    if (wanted && (guarded ? approvedAct : routeRan)) result.afterShot = await this.lookAfter(caller, intent.window, approved)
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',
@@ -3722,6 +3794,7 @@ export class DesktopSession {
         ...(result.detail?.offscreen === true ? { offscreen: true, scrolledIntoView: result.detail.scrolledIntoView === true } : {}),
         // What any of its routes said of the pasteboard: a paste, or one that was kept from it.
         ...Object.assign({}, ...result.attempts.map(attempt => pasteboardOf(attempt.detail)), pasteboardOf(result.detail)),
+        ...shotAudit(result.afterShot),
       },
     })
     return result

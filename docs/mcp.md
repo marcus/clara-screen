@@ -53,6 +53,14 @@ To choose a colour, add `--colour` with a hex value such as `#2f6fd0` to the arg
 
 Each tool result is sent twice, as the MCP specification recommends for structured results: as JSON in a text block and as `structuredContent`. Most clients hand their model one of the two, and with those there is nothing to save: Claude Code gave its model the same result, at the same count of tokens, with the option below and without it. Only the line on the pipe was shorter. For a client that hands its model both, or that leaves out the image of a `desktop_look` when `structuredContent` is present, add `--structured-content off` to the server's command line (`clara-screen mcp` and `clara-screen-mcp` both take it) or set `CLARA_SCREEN_STRUCTURED_CONTENT=off`. Results then carry the text block alone, with the same JSON, the same failure mark and the image. The value is `on` or `off`. A command line with any other word, or with no value after the option, is refused with exit status 2 before anything is served. A variable that is neither is not used, and `desktop_health` says so in `warnings`.
 
+## A picture after an act
+
+`desktop_act`, `desktop_intent` and `desktop_batch` take `afterShot: true`. Once the call is done a look is taken at its window, and the result has `afterShot` with the look’s `shot`, `path`, `size` and `scale`. No image is attached: a model that wants to see the window calls `desktop_look`, and a host reads the file. Where no picture could be taken, the call’s own answer stands and `afterShot` has `error` with a code and a message. An act that was refused by the helper or by a page has its picture in `error.detail.afterShot`, and a call that was refused before it was let through to its window has none. A batch takes one picture when it ends or stops, of the window its last act or intent step went to. A step asks for its own in its `args`, and where the last step that ran took one, that picture is the batch’s too.
+
+To have one taken after every act and every intent without touching a call, add `--after-shot on` to the server’s command line (`clara-screen mcp` and `clara-screen-mcp` both take it, and so does every `clara-screen` command) or set `CLARA_SCREEN_AFTER_SHOT=on`. No call turns that off. With `--audit`, each act’s line then holds the shot and its file. The value is `on` or `off`. A command line with any other word, or with no value after the option, is refused with exit status 2. From the environment such a value is not used, and `desktop_health` lists a warning.
+
+The file is removed after about an hour, so a host that keeps pictures copies each one as it comes. [Audit and approval hooks](security-and-policy.md#audit-and-approval-hooks) says how long exactly, what policy has to say about the look, and which calls take no picture.
+
 ## Verify the connection
 
 Restart the client or reload its MCP configuration. In a new session ask it to perform these steps in order.

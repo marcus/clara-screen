@@ -174,7 +174,7 @@ An `expect` answers three ways. `verified` is `ok: true`. `failed` is error `no_
 
 ## Verify and finish
 
-Delivery, batch `ok` and `effect: "unknown"` do not prove success. Check the rendered result with a fresh `desktop_ax` or unoccluded `desktop_look` before reporting success or retrying. Over MCP a `desktop_look` step in a batch attaches its image, so an act and the look that checks it fit in one call. Inspect batch `unverified` steps.
+Delivery, batch `ok` and `effect: "unknown"` do not prove success. Check the rendered result with a fresh `desktop_ax` or unoccluded `desktop_look` before reporting success or retrying. Over MCP a `desktop_look` step in a batch attaches its image, so an act and the look that checks it fit in one call. Inspect batch `unverified` steps. `afterShot` in a result is a picture taken for the record, by `afterShot: true` on the call or by the host after every act: it is a path and no image, so it shows you nothing, and no bare point is read as a pixel of it.
 
 `basis` names what an act's `effect` rests on, such as `pixels`, `state`, `focus`, `title` or `chrome`. `no_effect` with `basis: ["pixels"]` after a click means nothing changed in the picture: read the target before retrying with `method: "foreground"`. A drag sent with `method: "event"` that answers `unknown` with `basis: ["pixels"]` started and may never have dropped. Look, then drag with `method: "foreground"`.
 

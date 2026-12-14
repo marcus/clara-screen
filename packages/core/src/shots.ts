@@ -45,6 +45,12 @@ export interface Shot {
   hinted?: true
   /** The id of a caller whose scroll, sent through this tool, moved the window's content after this picture was taken. */
   scrolled?: string
+  /**
+   * Taken after an act, for the record (`afterShot`), and not because the caller asked to look. Its id is a target
+   * like any other. It is never the picture a bare point is taken to have been read off (`newest`): the caller was
+   * not shown it, and its scale is not the scale of the look the caller did read.
+   */
+  after?: true
 }
 
 export const SHOT_KEEP_MS = 30 * 60_000
@@ -68,6 +74,7 @@ function stored(shot: Shot): Record<string, unknown> {
   return {
     id: shot.id, caller: shot.caller, kind: shot.kind, window: shot.window, display: shot.display, frame: shot.frame, windowFrame: shot.windowFrame,
     width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, page: shot.page, hinted: shot.hinted, scrolled: shot.scrolled,
+    after: shot.after,
   }
 }
 function revived(raw: unknown): Shot | undefined {
@@ -82,6 +89,7 @@ function revived(raw: unknown): Shot | undefined {
     ...(typeof r.generation === 'number' ? { generation: r.generation } : {}), ...(isFrame(r.windowFrame) ? { windowFrame: r.windowFrame } : {}),
     ...(r.page === true ? { page: true as const } : {}),
     ...(r.hinted === true ? { hinted: true } : {}), ...(typeof r.scrolled === 'string' ? { scrolled: r.scrolled } : {}),
+    ...(r.after === true ? { after: true as const } : {}),
   }
 }
 
@@ -89,6 +97,19 @@ function revived(raw: unknown): Shot | undefined {
 function takeMarks(mine: Shot, theirs: Shot): void {
   if (mine.scrolled === undefined && theirs.scrolled !== undefined) mine.scrolled = theirs.scrolled
   if (theirs.hinted) mine.hinted = true
+}
+
+/**
+ * Keeps the newest `max` of the pictures, which are held oldest first. One taken after an act for the record goes
+ * before a look does (`after`): a host may have one taken after every act, and that must not cost a caller the look
+ * it still aims by.
+ */
+function trim(shots: Map<string, Shot>, max: number): void {
+  for (const [id, shot] of shots) {
+    if (shots.size <= max) return
+    if (shot.after) shots.delete(id)
+  }
+  while (shots.size > max) shots.delete(shots.keys().next().value!)
 }
 
 /** A file as it is now: its inode, time and size. Empty when there is none, nothing when that cannot be told. */
@@ -127,11 +148,12 @@ export class Shots {
   add(shot: Shot): Shot {
     // Each new picture sweeps the ones that expired, so a process that lives long does not collect them.
     this.prune(this.clock())
-    // What a caller was told about its pictures of a window goes on to its next picture of it.
-    if (shot.kind === 'window' && shot.window !== undefined && this.newest(shot.caller, shot.window)?.hinted) shot.hinted = true
+    // What a caller was told about its pictures of a window goes on to its next picture of it. A picture taken after
+    // an act is not one of them (`after`): no point is read off it, so it has nothing to carry and is not looked up.
+    if (!shot.after && shot.kind === 'window' && shot.window !== undefined && this.newest(shot.caller, shot.window)?.hinted) shot.hinted = true
     this.shots.delete(shot.id)
     this.shots.set(shot.id, shot)
-    while (this.shots.size > this.max) this.shots.delete(this.shots.keys().next().value!)
+    trim(this.shots, this.max)
     this.save(shot)
     return shot
   }
@@ -153,12 +175,16 @@ export class Shots {
     return shot
   }
 
-  /** The newest picture `caller` took of `window` that has not expired: one this process took, else one in the file. */
+  /**
+   * The newest picture `caller` took of `window` that has not expired: one this process took, else one in the file.
+   * A picture taken after an act for the record is not among them (`Shot.after`): this is the picture the caller
+   * last looked at.
+   */
   newest(caller: string, window: number): Shot | undefined {
     const now = this.clock()
     const pick = (shots: Iterable<Shot>): Shot | undefined => {
       let found: Shot | undefined
-      for (const s of shots) if (s.kind === 'window' && s.window === window && s.caller === caller && this.live(s, now) && (!found || s.at >= found.at)) found = s
+      for (const s of shots) if (s.kind === 'window' && s.window === window && s.caller === caller && !s.after && this.live(s, now) && (!found || s.at >= found.at)) found = s
       return found
     }
     const fresh = this.refresh()
@@ -260,7 +286,8 @@ export class Shots {
         const all = this.load()
         const read = this.seen
         if (!change(all)) return
-        const kept = [...all.values()].slice(-this.max)
+        trim(all, this.max)
+        const kept = [...all.values()]
         mkdirSync(dirname(this.path), { recursive: true })
         const temp = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
         writeFileSync(temp, JSON.stringify({ version: 1, shots: kept.map(stored) }), { mode: 0o600 })
