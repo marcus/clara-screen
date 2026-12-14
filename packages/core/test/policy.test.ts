@@ -513,8 +513,10 @@ test('a rule in the file for apps on the built-in hidden list is kept, opens non
   assert.deepEqual(warnings, [
     stays('com.1password.1password'), stays('COM.Bitwarden.*'), stays('com.agilebits.onepassword7*'), 'app com.apple.Passbook has unknown access nonsense; hiding it',
     'app com.apple.Passwords* does not open com.apple.Passwords, com.apple.Passwords.MenuBarExtra: they are on the built-in hidden list, which no rule opens',
-    `app com.apple.* does not open ${underApple.join(', ')}: they are on the built-in hidden list, which no rule opens`,
+    // A broad family names the first three and counts the rest: the warning is in every status reply.
+    `app com.apple.* does not open ${underApple.slice(0, 3).join(', ')} and ${underApple.length - 3} more: they are on the built-in hidden list, which no rule opens`,
   ])
+  assert.equal(underApple.length, 8)
   // One app under it is named as one, a vendor's whole family as the list writes it, and in any case. A family
   // that hides, and one that reaches nothing on the list, say nothing.
   const covering = parsePolicyConfig({ bundles: { 'COM.APPLE.KEYCHAIN*': 'prompt', 'com.1pass*': 'look', 'com.apple.Pass*': 'hidden', 'com.example.*': 'drive', 'com.apple.Passwordsx*': 'drive' } })
@@ -522,7 +524,12 @@ test('a rule in the file for apps on the built-in hidden list is kept, opens non
     'app COM.APPLE.KEYCHAIN* does not open com.apple.keychainaccess: it is on the built-in hidden list, which no rule opens',
     'app com.1pass* does not open com.1password.*: it is on the built-in hidden list, which no rule opens',
   ])
-  assert.deepEqual(Object.keys(HIDDEN_DEFAULTS).filter(key => key.toLowerCase().startsWith('com.apple.')), underApple, 'every built-in under com.apple. is named')
+  assert.deepEqual(Object.keys(HIDDEN_DEFAULTS).filter(key => key.toLowerCase().startsWith('com.apple.')), underApple, 'every built-in under com.apple. is counted')
+  // Every vendor's apps on the list are under `com.*`: the warning stays one line of a few names.
+  const broad = parsePolicyConfig({ bundles: { 'com.*': 'prompt' } }).warnings
+  assert.equal(broad.length, 1)
+  assert.match(broad[0]!, /^app com\.\* does not open [^,]+, [^,]+, [^,]+ and \d+ more: they are on the built-in hidden list, which no rule opens$/)
+  assert.ok(broad[0]!.length < 200, `${broad[0]!.length} characters`)
   assert.equal(config.bundles['com.1password.1password'], 'drive', 'what the owner wrote is not rewritten')
   const engine = new PolicyEngine({ ...config, defaultProfile: 'unattended' })
   assert.deepEqual(['com.1password.1password', 'com.bitwarden.desktop', 'com.agilebits.onepassword7', 'com.apple.Passbook', 'com.apple.Passwords'].map(b => engine.access(b)), Array(5).fill('hidden'))
@@ -648,15 +655,53 @@ test('an app rule whose key cannot be read stops the file, as it stops the engin
   assert.equal(refused({ 'com.example.app': 'hidden', 'com.example.-app.9': 'look', '9com.example.*': 'drive', 'com.example.my_app': 'prompt', 'a_': 'look' }), 'read')
   // Made of the right characters and still no bundle id: the period left behind when a final * is deleted, and two
   // periods together. Each names no app, so read as written it is a rule that never applies, with nothing said.
-  assert.equal(refused({ 'com.example.bank.': 'hidden' }), 'app rule "com.example.bank." cannot be read: a bundle id does not end in "."; for every app whose id starts with it, end the key in "*"')
+  const period = 'app rule "com.example.bank." cannot be read: a bundle id does not end in ".". For the one app, drop the period. For every app whose id starts with the key, end it in "*": that family does not cover the one app'
+  assert.equal(refused({ 'com.example.bank.': 'hidden' }), period)
+  // The sentence says both, because the family alone is not the app: `com.example.bank.*` leaves `com.example.bank` as it was.
+  assert.deepEqual(['com.example.bank', 'com.example.bank.vault'].map(id => new PolicyEngine({ bundles: { 'com.example.bank.*': 'hidden' } }).access(id)), ['drive', 'hidden'])
   for (const key of ['com.example..app', 'com..example.*', 'com.example..', 'com.example..*']) {
     assert.equal(refused({ [key]: 'hidden' }), `app rule ${JSON.stringify(key)} cannot be read: a bundle id has no ".." in it`, key)
   }
-  assert.equal(refused({ 'com.example.Bank': 'hidden', 'com.example.bank.': 'drive' }), 'app rule "com.example.bank." cannot be read: a bundle id does not end in "."; for every app whose id starts with it, end the key in "*"')
+  assert.equal(refused({ 'com.example.Bank': 'hidden', 'com.example.bank.': 'drive' }), period)
   assert.equal(refused({ 'com.example.bank.*': 'hidden', 'com.example.bank': 'look', 'a.*': 'look', 'a.b': 'look' }), 'read', 'a family ends in a period before its *')
   // The other rules in the file do not make up for it, and neither does a rule that would only have opened an app.
   assert.notEqual(refused({ 'com.example.Bank': 'hidden', 'com.*.vault': 'drive' }), 'read')
   assert.equal(refused({ ['com.example.' + 'a'.repeat(250)]: 'hidden' }).length < 180, true, 'a long key is cut in the message')
+  // The engine reads a key as the file does. It took these, so an embedder that saved the config it was running
+  // wrote a file that stopped.
+  for (const key of ['com.example.bank.', 'com.example..app', 'com..example.*', 'bad bundle!', '.com.example', 'com.ex\u00e4mple.app']) {
+    assert.throws(() => new PolicyEngine({ bundles: { [key]: 'hidden' } }), (error: unknown) => badConfig(error) && (error as ScreenRefusal).message.startsWith(`app rule ${key} cannot be read: `), key)
+  }
+  const taken = { 'com.example.bank.*': 'hidden', 'com.example.my_app': 'look', '9com.example.-app': 'drive' } as const
+  assert.equal(new PolicyEngine({ bundles: taken }).access('com.example.bank.vault'), 'hidden')
+  assert.deepEqual(parsePolicyConfig(serializePolicyConfig({ bundles: taken })).config.bundles, taken, 'what the engine takes, the file reads back')
+})
+
+test('a key that is unlikely to be the bundle id that was meant is read as written, with a warning: a name, a file name, an id with a team or a group in front', () => {
+  // The likeliest slips. Each is a key that reads, and a rule that never applies: nothing said so.
+  const slips = { Bank: 'hidden', 'Bank.app': 'hidden', 'ABCDE12345.com.example.bank': 'hidden', 'group.com.example.bank': 'look', 'ABCDE12345.com.example.*': 'prompt', 'Group.com.example.*': 'hidden' } as const
+  const { config, warnings } = parsePolicyConfig({ bundles: slips })
+  const one = 'The rule applies only to an app whose id is exactly so', family = 'The rule applies only to apps whose id begins exactly so'
+  const team = 'begins with ten capitals and digits and a ".", which reads like a team id in front of a bundle id. An app\'s bundle id is what follows it'
+  const group = 'begins with "group.", which reads like the id of an app group. An app\'s bundle id is usually what follows it'
+  assert.deepEqual(warnings, [
+    `app Bank has no "." in it, which reads like an app's name and not its bundle id (such as com.example.bank). ${one}`,
+    `app Bank.app reads like the name of an app's file and not its bundle id (such as com.example.bank). ${one}`,
+    `app ABCDE12345.com.example.bank ${team}. ${one}`,
+    `app group.com.example.bank ${group}. ${one}`,
+    `app ABCDE12345.com.example.* ${team}. ${family}`,
+    `app Group.com.example.* ${group}. ${family}`,
+  ])
+  // Such ids can exist, so the rule is kept and holds for an app that has one. The app that was meant is as it was.
+  assert.deepEqual(config.bundles, slips)
+  const engine = new PolicyEngine(config)
+  assert.deepEqual(['Bank', 'bank.APP', 'abcde12345.com.example.bank', 'com.example.bank'].map(id => engine.access(id)), ['hidden', 'hidden', 'hidden', 'drive'])
+  // What reads like a bundle id says nothing: periods inside, a family of any breadth, nine or eleven characters
+  // in front, lower case in front, a last name that is `app`.
+  const fine = ['com.example.bank', 'com.example.*', 'com*', 'bank*', 'org.example-tools.Bank', 'ABCDE1234.com.example.bank', 'ABCDE123456.com.example.bank', 'abcde12345.com.example.bank', 'groups.example.bank', 'com.example.app', 'a.b']
+  assert.deepEqual(parsePolicyConfig({ bundles: Object.fromEntries(fine.map(key => [key, 'hidden'])) }).warnings, [])
+  // The legacy section is read the same way.
+  assert.equal(parsePolicyConfig({ apps: { Bank: 'hidden' } }).warnings.length, 1)
 })
 
 test('text that is not JSON is refused rather than read as an empty policy', () => {

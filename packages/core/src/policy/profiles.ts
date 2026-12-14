@@ -83,6 +83,51 @@ export function bundlePattern(rule: string): { text: string; family: boolean } |
   return star > 0 && star === rule.length - 1 ? { text: rule.slice(0, -1).toLowerCase(), family: true } : undefined
 }
 
+/**
+ * What the key of an app rule is made of: ASCII letters, digits, `.`, `-` and `_` only, the first a letter or
+ * digit, and a final `*` for a family. That is the documented alphabet of a bundle id and `_` besides, which macOS
+ * does not refuse and real ids carry. A letter outside ASCII is refused on purpose: JS and Swift lower-case a few
+ * of them differently (a capital sigma at the end of a word), and a rule has to read the same in core and in the
+ * helper.
+ */
+const BUNDLE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\*?$/
+
+/**
+ * Why the key of an app rule cannot be read, or nothing when it can. The policy file and the engine both ask
+ * here, so a config that the engine took is one that the file reads back once it is saved.
+ *
+ * Two of these keys are made of the right characters: two periods together, and the period left behind when the
+ * `*` of a family is deleted. Nothing forbids an app such an id, but none is known to have one, and a key like
+ * that is far more likely a slip. Read as written it is a rule that never applies, with nothing said. An app that
+ * does have such an id is covered by a family (`com.example.*`).
+ */
+export function bundleKeyProblem(rule: string): string | undefined {
+  const pattern = bundlePattern(rule)
+  if (!pattern) return 'a * goes once, at the end of a bundle id'
+  if (!BUNDLE_KEY.test(rule)) return 'a bundle id is up to 255 ASCII letters, digits, ".", "-" and "_", and starts with a letter or digit'
+  if (rule.includes('..')) return 'a bundle id has no ".." in it'
+  // The two things such a key can have been meant for, since the family does not cover the app whose id is the key without its period.
+  if (!pattern.family && rule.endsWith('.')) return 'a bundle id does not end in ".". For the one app, drop the period. For every app whose id starts with the key, end it in "*": that family does not cover the one app'
+  return undefined
+}
+
+/**
+ * Why a key that can be read is unlikely to be the bundle id that was meant, or nothing. Such ids can exist, so
+ * the rule is kept as written and this is a warning: it applies only to an app whose id is exactly so. These are
+ * what is at hand when a rule is written: the app's name, the name of its file, and an id with something in front.
+ */
+export function unlikelyBundleId(rule: string): string | undefined {
+  const pattern = bundlePattern(rule)
+  if (!pattern) return undefined
+  const id = pattern.family ? rule.slice(0, -1) : rule
+  if (/^[A-Z0-9]{10}\./.test(id)) return 'begins with ten capitals and digits and a ".", which reads like a team id in front of a bundle id. An app\'s bundle id is what follows it'
+  if (/^group\./i.test(id)) return 'begins with "group.", which reads like the id of an app group. An app\'s bundle id is usually what follows it'
+  if (pattern.family) return undefined
+  if (/^[^.]+\.app$/i.test(id)) return 'reads like the name of an app\'s file and not its bundle id (such as com.example.bank)'
+  if (!id.includes('.')) return 'has no "." in it, which reads like an app\'s name and not its bundle id (such as com.example.bank)'
+  return undefined
+}
+
 const BUILTIN = Object.keys(HIDDEN_DEFAULTS).map(rule => bundlePattern(rule)!)
 
 /**

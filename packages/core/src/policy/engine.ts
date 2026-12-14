@@ -12,7 +12,7 @@
  */
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, ApprovalResponse, AuditSink, Caller, ScreenErrorCode } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, CHROMIUM_BUNDLES, CHROMIUM_CHANNEL_PREFIXES, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, UNIDENTIFIED_BROWSER, bundlePattern, insideHiddenDefaults, stricter, isActClass, isChromiumBundle } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, CHROMIUM_BUNDLES, CHROMIUM_CHANNEL_PREFIXES, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, UNIDENTIFIED_BROWSER, bundleKeyProblem, bundlePattern, insideHiddenDefaults, stricter, isActClass, isChromiumBundle } from './profiles.ts'
 import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
 
 export interface PolicyPorts {
@@ -75,8 +75,9 @@ export class PolicyEngine {
     const set = new Map<string, Rule>()
     for (const [bundle, access] of Object.entries(config.bundles ?? {})) {
       if (!BUNDLE_ACCESS.includes(access)) throw bad(`app ${bundle} has unknown access ${String(access)}`)
-      const pattern = bundlePattern(bundle)
-      if (!pattern) throw bad(`app rule ${bundle} cannot be read: a * goes once, at the end of a bundle id`)
+      // The key is read as the policy file reads it, so a config that is taken here is one the file reads back.
+      const pattern = bundlePattern(bundle), problem = bundleKeyProblem(bundle)
+      if (!pattern || problem) throw bad(`app rule ${bundle.length > 40 ? `${bundle.slice(0, 40)}...` : bundle} cannot be read: ${problem}`)
       const key = pattern.family ? `${pattern.text}*` : pattern.text
       // One app written twice, in two cases: the stricter rule holds, whichever was read first.
       const twin = set.get(key)

@@ -6285,6 +6285,55 @@ test('a refused act\'s reason does not grow with what the caller wrote', async (
   assert.ok(audit.every(e => JSON.stringify(e).length < 700), 'no line grows with what the caller sent')
 })
 
+test('what refused an intent, a window change or an app is on the trail by the rule for a refused act: its code, and its sentence only where core wrote it', async () => {
+  const launcher = {
+    bundleOf: async (name: string) => name === 'Mail' ? 'com.apple.Mail' : undefined,
+    isRunning: async () => true,
+    launch: async () => { throw new ScreenRefusal('unavailable', 'could not start Mail: its window "Inbox, 3 unread" is busy') },
+    quit: async () => { throw new ScreenRefusal('unavailable', 'could not quit Mail: "Draft to Sam" has unsaved changes') },
+  }
+  const { desktop, session, audit } = sessionFor({ leaseTimeoutMs: 30, launcher })
+  const last = (event: string) => { const line = audit.filter(e => e.event === event).at(-1); return [line?.effect, line?.reason] }
+
+  // An intent writes no line for the act it sent: its own line is the only one, and it held the helper's sentence,
+  // which names a button by its label.
+  const said = 'e3 was button "Pay Harbour Books 420.00" and is now button "Paid"; read the window again'
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'stale_ref', detail: said }) }
+  const click = { verb: 'click', window: MAIL, target: 'Save', strategy: 'ax' } as const
+  const stale = await session.intent(alice, click)
+  assert.deepEqual([stale.ok, stale.error?.code, stale.error?.message.includes(said)], [false, 'stale_ref', true], 'the caller is told in full')
+  assert.deepEqual(last('intent.result'), ['failed', 'stale_ref'])
+  // The helper's reason in one word follows the code, as on an act's line.
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'failed', reason: 'disabled', retryable: false, detail: 'e3 (button "Send to alex@bakery.example") is disabled; nothing was done' }) }
+  await session.intent(alice, click)
+  assert.deepEqual(last('intent.result'), ['failed', 'unavailable: disabled'])
+  assert.deepEqual(audit.filter(e => e.event === 'screen.act'), [], 'an intent has no act line')
+  desktop.onAct = () => ({ method_used: 'ax' })
+
+  // A window moved or minimized, an app started or asked to quit: each line held what was thrown, whole.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    if (op === 'window_frame' || op === 'window_manage') throw refusalFromHelper({ error: 'failed', detail: 'window 11 ("Inbox, 3 unread") did not take the change' })
+    return request(op, fields)
+  }
+  await assert.rejects(session.windowFrame(alice, { window: MAIL, x: 10 }), /Inbox, 3 unread/)
+  assert.deepEqual(last('screen.window'), ['refused', 'unavailable'])
+  await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'minimize' }), /Inbox, 3 unread/)
+  assert.deepEqual(last('screen.window'), ['refused', 'unavailable'])
+  await assert.rejects(session.open(alice, { app: 'Mail', timeoutMs: 0 }), /Inbox, 3 unread/)
+  assert.deepEqual(last('screen.open'), ['refused', 'unavailable'])
+  await assert.rejects(session.quit(alice, { app: 'Mail', timeoutMs: 0 }), /Draft to Sam/)
+  assert.deepEqual(last('screen.quit'), ['refused', 'unavailable'])
+  assert.doesNotMatch(JSON.stringify(audit), /Harbour|bakery|Inbox|Draft|Paid/)
+
+  // A sentence of core's own is kept, as on an act's line: nothing in it was read from a window.
+  const looking = sessionFor({ config: { bundles: { 'com.apple.Mail': 'look' } } })
+  const denied = await looking.session.intent(alice, click)
+  const line = looking.audit.filter(e => e.event === 'intent.result').at(-1)
+  assert.deepEqual([denied.error?.code, line?.effect, line?.reason], ['look_only', 'refused', denied.error?.message])
+  assert.match(line?.reason ?? '', /look/)
+})
+
 test('the field a written value went into instead of its own is on the refused line by the rules for a label, and nothing else the refusal holds', async () => {
   const { desktop, session, audit } = sessionFor()
   const line = (of = audit) => of.filter(e => e.event === 'screen.act').at(-1)
@@ -6411,10 +6460,11 @@ test('a label of any length costs an act no more than a short one', async () => 
   // The helper sends a label whole, and a window or a page can show one unbroken word of any length. The tests for
   // a path three names deep and for a host with a path once tried such a word every way it can be split, and one
   // act held the process for seconds.
-  const labels: [what: string, label: string, kept: string][] = [
+  const labels: [what: string, label: string, kept: string | undefined][] = [
     ['a word', 'a'.repeat(long), 'a'.repeat(64)],
     ['a dotted word', 'a.'.repeat(long / 2), 'a.'.repeat(32)],
-    ['a slashed one', `Clients/${'a'.repeat(long)}`, `Clients/${'a'.repeat(56)}`],
+    // Read as fast as the others, and not kept: it goes on past what is read and has a slash in the part read.
+    ['a slashed one', `Clients/${'a'.repeat(long)}`, undefined],
     ['a word before a slash', `${'a'.repeat(long)}/`, 'a'.repeat(64)],
     ['dots', '.'.repeat(long), '.'.repeat(64)],
   ]
@@ -6424,7 +6474,7 @@ test('a label of any length costs an act no more than a short one', async () => 
     await session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e8' } })
     const took = performance.now() - started
     assert.ok(took < within, `${what} of ${long} characters took ${Math.round(took)} ms`)
-    assert.deepEqual(acted(), { role: 'staticText', label: `${kept}…` }, what)
+    assert.deepEqual(acted(), { role: 'staticText', ...(kept === undefined ? {} : { label: `${kept}…` }) }, what)
   }
   // The same for the act's own text, which is looked for in the label: a search for one long text in another can
   // take the product of their lengths.
@@ -6447,6 +6497,16 @@ test('a label of any length costs an act no more than a short one', async () => 
   assert.deepEqual(await clicked(notes(20) + address), { role: 'staticText' }, 'the address starts at 240')
   assert.deepEqual(await clicked(notes(22) + address), start, 'the address starts at 264')
   assert.deepEqual(await clicked(notes(2).replaceAll(' ', '\n'.repeat(200)) + address), { role: 'staticText' }, 'the characters are counted on one line')
+
+  // A path can be told only by its end: a folder, then a file name so long that its extension is past the part
+  // read. The start of it reads like any two words with a slash between them. A label that goes on past what is
+  // read is not kept when that part has a slash in it.
+  const file = `Desktop/Tax Return 2025 ${'copy '.repeat(60)}final.pdf`
+  assert.equal(file.length, 333)
+  assert.deepEqual(await clicked(file), { role: 'staticText' }, 'a folder and a file whose extension is past 256')
+  // One slash between two words stays in a label that is read whole, and in a long one whose slash is past the part read.
+  assert.deepEqual(await clicked('Q3/Q4 plan'), { role: 'staticText', label: 'Q3/Q4 plan' })
+  assert.deepEqual(await clicked(`${notes(22)}Q3/Q4 plan`), start, 'the slash is at 266')
 
   // The act's own text is looked for in the same part. A text too long to fit there is found by its start, so no
   // line keeps the beginning of one.
