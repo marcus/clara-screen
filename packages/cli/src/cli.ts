@@ -91,6 +91,8 @@ Commands
   ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--full] [--offscreen] [--in web]
      [--fresh] [--max-bytes n] [--wait-ms n] [--gone]
                                         --menubar reads the left-side main menu (File, Edit) of an app window.
+                                        blockedBy in its answer names the dialog of the app that holds the menu
+                                        commands back from the window, while one is open: act in that window first.
                                         For right-side status items, find the Menubar window with windows --app "Window Server"
                                         and use ax --window N --query label. Press the item and read its menu with --ref.
                                         --exact-name with --role finds the one element with exactly that name;
@@ -160,8 +162,11 @@ Commands
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          a menu bar command by ref is needs_foreground, reason key_window, while another window of its app is
          the key window: press it in a batch with --hold-foreground. while a dialog of the app has the keyboard
-         the reason is blocked, in front or not, as it is for a menu path that stops at an item the dialog has
-         disabled: act in the dialog first. the Apple menu is refused by path and by ref
+         a command the dialog left enabled is refused with the reason blocked, in front or not, and the dialog
+         in blockedBy: act in the dialog first. intent click on that ref ends as blocked too, and so does a
+         menu path that stops at an item the dialog has disabled. by ref, a command the dialog has disabled is
+         refused as disabled, like any disabled control, and names no dialog: ax --menubar names it, in blockedBy.
+         the Apple menu is refused by path and by ref
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
          method it stays in the background and answers needs_foreground where a menu has to open or keys
