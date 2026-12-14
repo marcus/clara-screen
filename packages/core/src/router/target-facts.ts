@@ -27,7 +27,7 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
  * nothing in them is taken for a URL or a path, and nothing is split: "a.m./p.m." is an option like any other. One
  * line, no longer than the helper takes.
  */
-function optionText(value: unknown): string {
+export function optionText(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) throw new ScreenRefusal('bad_request', 'choose needs text: the option to choose, as the list writes it')
   const long = new TextEncoder().encode(value).length > 800 || [...graphemes.segment(value)].length > 200
   if (long || /[\n\r\t\v\f\x85\p{Zl}\p{Zp}]/u.test(value)) {
@@ -37,7 +37,7 @@ function optionText(value: unknown): string {
 }
 
 /** The helper's own spelling of an action name, so `Choose` and `choose` are one verb here as they are there. */
-const chooses = (request: ActRequest): boolean => request.act === 'action' && typeof request.name === 'string' && request.name.toLowerCase().replace(/[- ]/g, '_') === 'choose'
+export const chooses = (request: { act?: unknown; name?: unknown }): boolean => request.act === 'action' && typeof request.name === 'string' && request.name.toLowerCase().replace(/[- ]/g, '_') === 'choose'
 
 function names(value: unknown): readonly string[] {
   if (!Array.isArray(value) || !value.length || value.length > 16) unavailable()

@@ -18,6 +18,7 @@ import {
 } from '../../core/src/index.ts'
 import { InitialFocusRefusal, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
+import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
 import type { Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
@@ -1032,17 +1033,6 @@ export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record
 const given = (args: Args, key: string): boolean => args[key] !== undefined && args[key] !== null
 /** Whether an act is for a page and not a window: method cdp, or a window below zero, as the session routes it. */
 const toPage = (args: Args): boolean => args.method === 'cdp' || Number(args.window) < 0
-
-const chooses = (args: Args): boolean => args.act === 'action' && typeof args.name === 'string' && args.name.toLowerCase() === 'choose'
-
-// Match OptionFlow.wanted and target-facts.optionText in rehearsal, before a batch can send any input.
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-function optionText(value: unknown): void {
-  if (typeof value !== 'string' || !value.trim()) throw bad('choose needs text: the option to choose, as the list writes it')
-  if (Buffer.byteLength(value) > 800 || [...graphemes.segment(value)].length > 200 || /[\n\r\t\v\f\x85\p{Zl}\p{Zp}]/u.test(value)) {
-    throw bad("choose takes one option's text: one line, at most 200 characters and 800 bytes")
-  }
-}
 
 /** What the helper and the router use for a key that is left out. */
 const DEFAULTS: Readonly<Record<string, unknown>> = { button: 'left', count: 1, unit: 'line', dx: 0, dy: 0, direction: 'down' }
