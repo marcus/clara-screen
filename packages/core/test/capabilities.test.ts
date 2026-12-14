@@ -726,6 +726,43 @@ test('an unreachable page is unavailable, a silent one times out, and a closed o
   assert.equal(unanswered.connected, false)
 })
 
+test('a page that does not answer an input method may have taken it: not retryable, and a read still is', async () => {
+  const lost = (run: (cdp: CdpBackend) => Promise<unknown>, socket: FakeSocket, extra: object = {}) => run(page(socket, extra)).then(() => undefined, e => e as ScreenRefusal)
+  const shape = (e?: ScreenRefusal) => [e?.code, e?.retryable, e?.detail]
+
+  // The page takes the press and holds its reply, as a click that opens an alert does. Nothing more is sent.
+  const held = new FakeSocket()
+  held.respond = m => m.method === 'Input.dispatchMouseEvent' && m.params.type === 'mousePressed' ? undefined : {}
+  const click = await lost(cdp => cdp.click(40, 30), held, { timeoutMs: 30 })
+  assert.deepEqual(shape(click), ['timeout', false, { reason: 'delivery_unknown', method: 'Input.dispatchMouseEvent' }])
+  assert.match(click!.message, /^CDP Input\.dispatchMouseEvent did not answer within .*\. The input may have reached the page: read the page again before sending it again$/)
+  assert.deepEqual(held.mouse(), ['mouseMoved@40,30:0', 'mousePressed@40,30:1'])
+
+  // The connection going while the page has the input is the same answer, for text and keys as for the pointer.
+  for (const [run, method] of [
+    [(cdp: CdpBackend) => cdp.insertText('Ada Harbour'), 'Input.insertText'],
+    [(cdp: CdpBackend) => cdp.key('Enter'), 'Input.dispatchKeyEvent'],
+    [(cdp: CdpBackend) => cdp.wheel(1, 2, 0, 100), 'Input.dispatchMouseEvent'],
+  ] as const) {
+    const dropped = new FakeSocket()
+    dropped.respond = m => { if (m.method !== method) return {}; queueMicrotask(() => dropped.emit('close', {})); return undefined }
+    const gone = await lost(run, dropped)
+    assert.deepEqual(shape(gone), ['unavailable', false, { reason: 'delivery_unknown', method }])
+    assert.match(gone!.message, /^the DevTools connection closed\. The input may have reached the page: /)
+  }
+
+  // A read changes nothing in the page, so it is still safe to ask again, and so is a page that was never reached.
+  const silent = new FakeSocket()
+  silent.respond = m => m.method === 'Runtime.evaluate' ? undefined : {}
+  assert.deepEqual(shape(await lost(cdp => cdp.evaluate('document.title'), silent, { timeoutMs: 30 })), ['timeout', true, undefined])
+  const closing = new FakeSocket()
+  closing.respond = m => { if (m.method !== 'Page.getLayoutMetrics') return {}; queueMicrotask(() => closing.emit('close', {})); return undefined }
+  assert.deepEqual(shape(await lost(cdp => cdp.send('Page.getLayoutMetrics'), closing)), ['unavailable', true, undefined])
+  const dead = new FakeSocket(false)
+  const unreached = await lost(cdp => cdp.click(1, 1), dead, { webSocket: () => { queueMicrotask(() => dead.emit('error', { message: 'ECONNREFUSED' })); return dead } })
+  assert.deepEqual(shape(unreached), ['unavailable', true, undefined])
+})
+
 test('a page is a VlaSurface: the cursor is drawn before each frame and pointer state becomes mouse events', async () => {
   const socket = new FakeSocket()
   socket.respond = m => m.method === 'Page.captureScreenshot' ? { data: 'AQID' } : m.method === 'Runtime.evaluate' ? { result: { value: [1000, 500, 2] } } : {}

@@ -1657,8 +1657,10 @@ public final class Runner<P: Platform> {
     try check(platform.perform(e, action: action, timeout: action == "AXShowMenu" ? 0.5 : 2), action)
   }
 
-  /// Throws for an action that did not certainly happen. An uncertain failure says so, since sending it again could
-  /// do it twice.
+  /// Throws for an action that did not certainly happen. An uncertain failure says so, in words and as
+  /// `reason: delivery_unknown`, since sending it again could do it twice. A refusal that is certain carries
+  /// `reason: unsupported_action`. A caller that has another way to do the same thing tells the two apart by the
+  /// reason, without reading the words.
   private func check(_ r: AXOutcome, _ action: String) throws {
     try refuseDenied(r)
     switch r {
@@ -1666,9 +1668,13 @@ public final class Runner<P: Platform> {
     case .stillRunning:
       // An open menu blocks AXShowMenu until it closes, so that counts as done; a stuck press does not.
       if action == "AXShowMenu" { return }
-      throw ScreenError(.timeout, "\(AXTree.shortAction(action)) did not return within 2 s; read the element before retrying")
-    case .unsupported(let why): throw ScreenError(.failed, "\(AXTree.shortAction(action)) is not supported here (\(why))")
-    case .failed(let why): throw ScreenError(.failed, "\(AXTree.shortAction(action)) failed (\(why)); it may have happened, so read the element before retrying")
+      throw ScreenError(.timeout, "\(AXTree.shortAction(action)) did not return within 2 s; read the element before retrying",
+                        extra: ["reason": "delivery_unknown"])
+    case .unsupported(let why):
+      throw ScreenError(.failed, "\(AXTree.shortAction(action)) is not supported here (\(why))", extra: ["reason": "unsupported_action"])
+    case .failed(let why):
+      throw ScreenError(.failed, "\(AXTree.shortAction(action)) failed (\(why)); it may have happened, so read the element before retrying",
+                        extra: ["reason": "delivery_unknown"])
     }
   }
 

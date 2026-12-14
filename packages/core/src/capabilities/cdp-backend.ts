@@ -31,7 +31,18 @@ export interface CdpOptions {
 export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
 export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
 
-interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+interface Pending { method: string; resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+
+/**
+ * A call that was written to the page's socket and got no reply: it timed out, or the connection went. A read is safe
+ * to ask again. An `Input` method is not: the page may have taken the click or the keys before the reply was lost (a
+ * click that opens an alert holds its reply), so the refusal is not retryable and says what to do first. Nothing
+ * here applies to a call that was never written.
+ */
+function unanswered(method: string, code: 'timeout' | 'unavailable', message: string): ScreenRefusal {
+  if (!method.startsWith('Input.')) return new ScreenRefusal(code, message, { retryable: true })
+  return new ScreenRefusal(code, `${message}. The input may have reached the page: read the page again before sending it again`, { retryable: false, detail: { reason: 'delivery_unknown', method } })
+}
 
 const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
 
@@ -180,7 +191,7 @@ export class CdpBackend implements CapabilityBackend {
         if (this.socket !== socket) { failed('closed'); return }
         this.socket = undefined
         this.lastError = 'closed'
-        for (const p of [...this.pending.values()]) p.reject(new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true }))
+        for (const p of [...this.pending.values()]) p.reject(unanswered(p.method, 'unavailable', 'the DevTools connection closed'))
       })
       socket.addEventListener('message', event => this.receive(event?.data))
     })
@@ -204,8 +215,8 @@ export class CdpBackend implements CapabilityBackend {
     const id = ++this.next
     return new Promise<T>((resolve, reject) => {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }
-      const timer = setTimeout(() => { settle(); reject(new ScreenRefusal('timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`, { retryable: true })) }, this.timeoutMs)
-      this.pending.set(id, { resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
+      const timer = setTimeout(() => { settle(); reject(unanswered(method, 'timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`)) }, this.timeoutMs)
+      this.pending.set(id, { method, resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
       socket.send(JSON.stringify({ id, method, params }))
     })
   }

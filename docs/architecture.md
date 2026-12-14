@@ -26,7 +26,7 @@ CLI commands       stdio MCP
 
 ## Automatic routes
 
-The [route table](../packages/core/src/router/types.ts) orders candidates. Inapplicable routes are skipped. A terminal refusal such as `hidden_app`, `stopped` or `user_denied` ends the intent.
+The [route table](../packages/core/src/router/types.ts) orders candidates. Inapplicable routes are skipped. A terminal refusal such as `hidden_app`, `stopped` or `user_denied` ends the intent. So does a click that may have happened: when the helper reports an error after the click left it, a press does not return in time because it opened a dialog or a menu, or a page does not answer the click, the intent ends with `retryable: false` and `reason: "delivery_unknown"` instead of clicking the same control again by another route. Read the window again before sending more input. If it shows that nothing happened, send the click again by a route of your choice: the message names a `strategy`. With `expect`, the message also says what the check found. The same holds for every verb when the sender itself marks a refusal `reason: "delivery_unknown"`: the helper does for a press or a named action the app did not confirm, and the DevTools backend does for an `Input` method whose reply did not come, which `desktop_act` reports the same way. A refusal that is certain, such as `reason: "unsupported_action"`, still moves on to the next route.
 
 | Verb | Candidate order |
 | --- | --- |
