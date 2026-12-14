@@ -102,6 +102,7 @@ If a background action reports `targetAlreadyFront`, the app was already in fron
 
 - `desktop_act` with `act: "set_value"` and a ref replaces what the field holds. The answer comes from reading that field afterwards: ok means it holds the value, or that its value cannot be read (a password field).
 - `method: "auto"` writes through accessibility and repairs a field that ignores the write. `method: "event"` selects the field's text and types over it, and never uses the pasteboard.
+- A browser that is not in front has no Select All to press. `method: "event"` then selects the text through the field itself, when the app names the field as its keyboard focus, and types over it. `reason: "no_select_all"` with `needs_foreground` means that could not be shown and nothing was typed: retry with `method: "foreground"`.
 - `reason: "write_ignored"`: the control reads as before and nothing else was sent. The same call would be ignored again (`retryable: false`): use the method or action the message names.
 - `reason: "wrong_field"`: in a web page the value went into the field named in `landedIn`. Put that field right before sending anything else.
 - `reason: "selection_unconfirmed"`: nothing was typed, because Select All could not be shown to have selected this field. Do what the message says: click the field and send the value again, read the window first when a Select All went, or use the control's own actions.
