@@ -23,7 +23,7 @@ import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, 
 import type { BlockerInfo, HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MAX_BATCH_REPLY_BYTES, MCP_PROTOCOL_VERSIONS, McpServer, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
+import { MAX_BATCH_REPLY_BYTES, MCP_PROTOCOL_VERSIONS, McpServer, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, serverOptionsFromArgv, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -6576,6 +6576,53 @@ test('a word a command does not take, a value on a switch and an aim given twice
   assert.equal((await run(...OFF, 'health', '--force')).code, 0)
   const typed = await run(...OFF, 'act', 'type', '--window', '11', '--text', 'false', '--compact')
   assert.deepEqual([typed.code, typed.json.error.code], [1, 'unavailable'], 'the text false is a value, and the call got as far as the helper that is off')
+})
+
+test('an option left without its value does not take the next option for it: the bare name of an option the command takes is no value', async () => {
+  const usage = async (...argv: string[]) => { const result = await runRefused(...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err.split('\n')[0] }
+  const says = (name: string, value: string, of: string): string => `--${name} needs a value: ${value} is an option ${of} takes. To give it as the value, write --${name}=${value}`
+  // The words "--offscreen" were searched for, and nothing past the view was read.
+  assert.equal(await usage('ax', '--window', '11', '--query', '--offscreen'), `clara-screen: ${says('query', '--offscreen', 'ax')}`)
+  // The text "--submit" went into the field, and the form was not sent.
+  assert.equal(await usage('intent', 'set_field', '--window', '11', '--target', 'Search', '--text', '--submit'), `clara-screen: ${says('text', '--submit', 'intent')}`)
+  assert.equal(await usage('windows', '--app', '--lines'), `clara-screen: ${says('app', '--lines', 'windows')}`)
+  // An option every command takes, as the value and as the one left without, and a command that comes after its options.
+  assert.equal(await usage('ax', '--window', '11', '--query', '--help'), `clara-screen: ${says('query', '--help', 'ax')}`)
+  assert.equal(await usage('policy', 'show', '--profile', '--caller', 'tester'), `clara-screen: ${says('profile', '--caller', 'policy')}`)
+  assert.equal(await usage('--query', '--offscreen', 'ax', '--window', '11'), `clara-screen: ${says('query', '--offscreen', 'ax')}`)
+  // Where a number goes the refusal named the number, not the value that was left out.
+  assert.equal(await usage('ax', '--window', '--offscreen'), `clara-screen: ${says('window', '--offscreen', 'ax')}`)
+  // An option the command does not take is still said to be that.
+  assert.match(await usage('ax', '--window', '11', '--querry', '--offscreen'), /^clara-screen: ax does not take --querry \(did you mean --query\?\)/)
+
+  // What stays the value as written: one joined with =, a word that names no option of this command, and one that
+  // carries a value of its own. Each reaches the helper as the words to look for, and nothing is read past the view.
+  const memory = new MemoryHelper(), path = join(tmpdir(), `cs-dashed-${process.pid}.sock`)
+  const listener = createSocketServer(socket => {
+    let buffer = ''
+    socket.setEncoding('utf8').on('data', chunk => {
+      buffer += chunk
+      for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
+        const { id, op, ...fields } = JSON.parse(buffer.slice(0, nl)) as { id: number; op: string }
+        buffer = buffer.slice(nl + 1)
+        void memory.request(op, fields).then(reply => socket.write(JSON.stringify({ id, ok: true, ...reply }) + '\n'))
+      }
+    })
+  })
+  await new Promise<void>(resolve => listener.listen(path, resolve))
+  try {
+    for (const [argv, query] of [[['--query=--offscreen'], '--offscreen'], [['--query', '--lines'], '--lines'], [['--query', '--colour=teal'], '--colour=teal'], [['--query', '--'], '--']] as const) {
+      const result = await run('--socket', path, '--policy', POLICY, '--compact', 'ax', '--window', '11', ...argv)
+      const sent = memory.of('ax_tree').at(-1)!
+      assert.deepEqual([result.code, sent.query, sent.offscreen], [0, query, undefined], argv.join(' '))
+    }
+  } finally { await new Promise(resolve => listener.close(resolve)) }
+
+  // The server's own command line: read as the value, the audit trail went to a file named --socket.
+  const refused = async (...argv: string[]) => { const result = await shell(MCP, argv); assert.deepEqual([result.code, result.stdout], [2, ''], argv.join(' ')); return result.stderr.trim() }
+  assert.equal(await refused('--audit', '--socket'), `clara-screen-mcp: ${says('audit', '--socket', 'the server')}`)
+  assert.equal(await refused('--policy', '--profile', 'readonly'), `clara-screen-mcp: ${says('policy', '--profile', 'the server')}`)
+  assert.deepEqual(serverOptionsFromArgv(['--caller=--profile', '--socket', 'off']), { caller: '--profile', socket: 'off' })
 })
 
 test('the server refuses a command line it cannot read: a misspelt option would serve under the default profile', async () => {

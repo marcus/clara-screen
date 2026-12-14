@@ -1604,6 +1604,13 @@ export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url
 /** All the server takes: those and, after them, one that the server alone reads. The mcp command lists such a one as its own. */
 export const SERVER_OPTIONS: readonly string[] = [...RUNTIME_OPTIONS, 'structured-content']
 
+/**
+ * What an option is told when its value was left out and the next option stood where the value goes: read as the
+ * value, `--query --offscreen` searched for the words "--offscreen". The bare name of an option that is taken there
+ * is not a value unless it is joined with `=`. Any other word is the value as written, `--colour=red` too.
+ */
+export const optionAsValue = (name: string, value: string, of: string): string => `--${name} needs a value: ${value} is an option ${of} takes. To give it as the value, write --${name}=${value}`
+
 /** `--name value` and `--name=value` runtime options, wherever they are on a command line. A value its option does not take is an OptionError. */
 export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
   const options: RuntimeOptions = {}
@@ -1665,7 +1672,10 @@ export function serverOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     names.push(name)
     if (eq > 0) continue
-    if (argv[i + 1] === undefined && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
+    const next = argv[i + 1]
+    if (next === undefined && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
+    // Read as the value, `--audit --socket` wrote the audit trail to a file named --socket.
+    if (next?.startsWith('--') && SERVER_OPTIONS.includes(name) && SERVER_OPTIONS.includes(next.slice(2))) throw new OptionError(optionAsValue(name, next, 'the server'))
     i++
   }
   const { stray, more } = strayKeys(names, SERVER_OPTIONS)

@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, menuPathOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, menuPathOf, intentTargetOf, optionAsValue, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -237,6 +237,8 @@ Options
                           else ~/Library/Caches/clara-screen/shots.json); off keeps them in memory only
   --compact               one-line JSON, which is the default unless stdout is a terminal
   --pretty                indented JSON, which is the default when stdout is a terminal
+A value follows its option or is joined to it with =. The name of an option the command takes is a value only when
+joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
 const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
@@ -276,6 +278,8 @@ interface Parsed { runtimeArgs: string[]; positional: string[]; flags: Record<st
 
 function parse(argv: readonly string[]): Parsed {
   const runtimeArgs: string[] = [], positional: string[] = [], flags: Record<string, string | boolean> = {}
+  // The options whose value is a word that begins like an option, as in `--query --offscreen`.
+  const dashed: Array<[name: string, value: string]> = []
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (!arg.startsWith('--') || arg === '--') { positional.push(arg); continue }
@@ -295,6 +299,15 @@ function parse(argv: readonly string[]): Parsed {
     // Keep repeated options, but never reparse a literal such as --query "--colour=red" as an option.
     if (SERVER_OPTIONS.includes(name)) runtimeArgs.push(`--${name}=${value}`)
     flags[name] = REPEATED.has(name) && typeof flags[name] === 'string' ? `${flags[name]},${value}` : value
+    if (eq < 0 && value.startsWith('--')) dashed.push([name, value])
+  }
+  // An option left without its value took the next option as one: `ax --query --offscreen` searched for the words
+  // "--offscreen". The bare name of an option the command takes is not a value, unless it is joined with `=`. Any
+  // other word stays the value as written, and an option the command does not take is said to be that (strayOption).
+  const command = positional[0] ?? ''
+  if (Object.hasOwn(COMMAND_OPTIONS, command)) {
+    const takes = [...COMMAND_OPTIONS[command]!, ...EVERYWHERE]
+    for (const [name, value] of dashed) if (takes.includes(name) && takes.includes(value.slice(2))) throw new UsageError(optionAsValue(name, value, command))
   }
   return { runtimeArgs, positional, flags }
 }
