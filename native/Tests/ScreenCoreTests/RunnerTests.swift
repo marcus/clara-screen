@@ -269,6 +269,12 @@ final class FakeMac: Platform {
   func isFocusedSecure(pid: Int32) -> Bool { log.append("secure?"); return focusedSecure() }
   var webArea: Set<String> = []
   func isInsideWebArea(_ e: String) -> Bool { webArea.contains(e) }
+  /// Each window an act asked for web content in, what that changes (a page that comes back into the tree), and
+  /// whether the page was waited for.
+  var webContentAsks: [UInt32] = []
+  var onWebContent: ((WindowInfo) -> Void)?
+  var webContentWaits = false
+  func askForWebContent(in w: WindowInfo) -> Bool { webContentAsks.append(w.id); onWebContent?(w); return webContentWaits }
   /// The attributes an element names as its own, whatever a read of their value answers.
   var listed: [String: Set<String>] = [:]
   func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }

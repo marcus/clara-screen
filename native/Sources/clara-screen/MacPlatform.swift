@@ -494,6 +494,7 @@ final class MacPlatform: Platform {
   func pause(_ s: Double) { if s > 0 { Thread.sleep(forTimeInterval: s) } }
 
   func isFocusedSecure(pid: Int32) -> Bool { AX.focusedElement(pid: pid).map(AX.isSecure) ?? false }
+  func askForWebContent(in w: WindowInfo) -> Bool { AX.askForWebContent(w, awaitPage: !w.systemChrome).settling }
   /// Walks up to the top looking for a browser's AXWebArea, at most ClickLadder.depth parents: a control of an
   /// app-like page sits under a dozen wrappers and more.
   func isInsideWebArea(_ e: El) -> Bool {
