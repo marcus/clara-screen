@@ -34,7 +34,8 @@ original behavior and need no helper update.
 | Scoped clipboard copy | Check the fixed Command+C shortcut before the leased transaction |
 | Direct CDP or pointer model | Refuse because the next control cannot be pinned |
 | Routed CDP or pointer model | Excluded from the guarded native router |
-| App launch, quit, window geometry and observation | Existing bundle and profile policy |
+| Window close | Refuse because the helper presses the close button itself, with nothing described or pinned |
+| App launch, quit, window geometry, minimize and restore, and observation | Existing bundle and profile policy |
 | Stock CLI and MCP | No host callback configured |
 
 The guarded router uses the built-in native routes even when the host supplies

@@ -15,9 +15,9 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
-import { InitialFocusRefusal, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import { InitialFocusRefusal, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
-import type { Verification } from '../../core/src/router/session.ts'
+import type { Verification, WindowAction } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AppLauncher, AuditSink, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.6'
@@ -193,9 +193,10 @@ export const TOOLS: readonly ToolDef[] = [
   { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
   {
     name: 'desktop_window',
-    description: 'Move or resize a native app window in the background. Give at least one coordinate, dimension or display. Global points start at the main display’s top left. Returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame.',
+    description: 'Move, resize, close, minimize or restore a native app window in the background. Give action alone, or at least one coordinate, dimension or display. Global points start at the main display’s top left. A frame returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame. A close that asks first, as about unsaved changes, is ok false: windows lists what it opened.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: {
       window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' },
+      action: { type: 'string', enum: [...WINDOW_ACTIONS] },
       x: { type: 'number', description: 'Global left edge, negative on displays to the left.' },
       y: { type: 'number', description: 'Global top edge, increasing downwards.' },
       width: { type: 'number', exclusiveMinimum: 0, description: 'New width in points. Omit to keep current width.' },
@@ -319,6 +320,16 @@ function axArgs(input: Args): Args {
   }
   return args
 }
+/**
+ * One change a call to desktop_window, an action or a frame. A frame beside an action would be dropped, or applied to
+ * a window that is going. A window with neither is told both ways on, not only the frame's.
+ */
+function oneWindowChange(args: Args, at = ''): void {
+  const beside = Object.keys(args).filter(key => key !== 'window' && key !== 'action' && args[key] !== undefined)
+  if (args.action === undefined) {
+    if (!beside.length) throw bad(`${at}give an action (${WINDOW_ACTIONS.join(', ')}), or at least one global coordinate, positive dimension or display (main, secondary or numeric id)`)
+  } else if (beside.length) throw bad(`${at}action is given alone, without ${beside.join(', ')}: move or resize the window in a call of its own`)
+}
 const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop_intent'
 const isOpened = (window: unknown) => window === '$new' || window === '$opened'
 
@@ -358,6 +369,8 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     // The wait for a new window may ride in the arguments of the step that waits: it is the batch's, not the tool's.
     const { waitMs, ...own } = input
     strictArgs(s.tool, isOpened(input.window) ? own : input, `steps[${i}]: `)
+    nestedKeys(s.tool, input, `steps[${i}]: `)
+    if (s.tool === 'desktop_window') oneWindowChange(own, `steps[${i}]: `)
     if (s.waitMs !== undefined && !isOpened(input.window)) throw bad(`steps[${i}]: waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for${Object.hasOwn(TOOLS.find(t => t.name === s.tool)?.inputSchema.properties ?? {}, 'waitMs') ? '. A wait for a match or a listing goes in args' : ''}`)
     const expectations = [input.expect, s.expect, i === lastAct ? args.expect : undefined].filter(v => v !== undefined)
     if (expectations.length) {
@@ -641,10 +654,13 @@ export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
 const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(keys.filter(k => args[k] !== undefined && args[k] !== null).map(k => [k, args[k]]))
 
 const aims = (keys: readonly string[]): Record<string, string> => Object.fromEntries(keys.map(key => [key, 'target']))
-/** What spelling cannot tell about a key a tool does not take: the other tool's word for what to do, or an aim given beside target instead of in it. */
+/** A window action given as a key, or a command line option, of its own: it is a value of action. */
+export const ACTION_AS_KEY: Readonly<Record<string, string>> = Object.fromEntries(WINDOW_ACTIONS.map(action => [action, 'action']))
+/** What spelling cannot tell about a key a tool does not take: the other tool's word for what to do, an aim given beside target instead of in it, or a window action given as a key of its own. */
 const MEANT: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   desktop_act: { ...aims(ACT_TARGET), verb: 'act', from: 'target' },
   desktop_intent: { ...aims(INTENT_TARGET), act: 'verb' },
+  desktop_window: ACTION_AS_KEY,
 }
 
 /**
@@ -871,8 +887,32 @@ async function rehearse(runtime: Runtime, tool: string, args: Args, at: string):
   }
 }
 
+/**
+ * A minimized window refuses every read and act, and the helper can only say to restore it: this names the call that
+ * does, to a caller policy would let make it. One that may only look gets the refusal as it came. The number is the
+ * one the call gave, or the one the helper names.
+ */
+async function restoreFirst(runtime: Runtime, message: string, window: unknown): Promise<string> {
+  const id = Number(typeof window === 'number' || (typeof window === 'string' && /^\d+$/.test(window)) ? window : /\bwindow (\d+) is minimized\b/.exec(message)?.[1])
+  if (!Number.isInteger(id) || !await runtime.session.mayAct(runtime.caller, id)) return message
+  return `${message.replace(/\.\s*$/, '')}. Call desktop_window with action "restore" (CLI: window ${id} --action restore), then retry.`
+}
+
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
 export async function callTool(runtime: Runtime, name: string, args: Args = {}): Promise<unknown> {
+  try {
+    const result = await runTool(runtime, name, args)
+    if (name === 'desktop_intent' && isObject(result) && isObject(result.error) && result.error.code === 'minimized' && typeof result.error.message === 'string') {
+      result.error = { ...result.error, message: await restoreFirst(runtime, result.error.message, args.window) }
+    }
+    return result
+  } catch (error) {
+    if (!(error instanceof ScreenRefusal) || error.code !== 'minimized') throw error
+    throw new ScreenRefusal('minimized', await restoreFirst(runtime, error.message, args.window), { retryable: error.retryable, detail: error.detail })
+  }
+}
+
+async function runTool(runtime: Runtime, name: string, args: Args): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
   strictArgs(name, args)
@@ -891,7 +931,12 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       return session.intent(caller, intent)
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
-    case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
+    case 'desktop_window': {
+      const window = windowOf(args)
+      oneWindowChange(args)
+      if (args.action === undefined) return session.windowFrame(caller, { ...args, window })
+      return session.windowAction(caller, { window, action: args.action as WindowAction })
+    }
     case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')

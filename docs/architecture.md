@@ -43,6 +43,7 @@ Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an inten
 | Task | CLI | MCP | Shared implementation |
 | --- | --- | --- | --- |
 | Discover and observe | `windows`, `ax`, `look` | `desktop_windows`, `desktop_ax`, `desktop_look` | Session observations |
+| Place, close, minimize or restore a window | `window` | `desktop_window` | Session window frame and actions |
 | Open and quit apps | `open`, `quit` | `desktop_open`, `desktop_quit` | Session and app launcher |
 | Route an intent | `intent` | `desktop_intent` | Session and intent router |
 | Choose a primitive | `act`, `cdp`, `vla` | `desktop_act`, `desktop_cdp`, `desktop_vla` | Session input methods |
@@ -57,6 +58,26 @@ Each schema is the full list of what its tool takes. A key outside it is refused
 A value is held to its schema too: its type, its listed values and its range. `"submit": "false"` is refused, not read as true. On `desktop_act`, `desktop_intent` and `desktop_clipboard`, each kind of act, verb or action reads only its own keys. One that belongs to another kind is refused with the kinds that take it: `name` is the action of `act: "action"`, never an aim. At a value that asks for nothing it is let through, as a client that writes every key out sends it: `false`, an empty string or list, or the default (`button: "left"`, `count: 1`, `unit: "line"`, `dx: 0`, `dy: 0`, `direction: "down"`). It is sent on as written, except `keys` and a `path` with nothing in them: the helper refuses those beside any act, so they are left out. What a kind needs, such as a target, text or a path, is asked before a lease is taken. A batch checks every step this way before it runs the first. What a ref, a shot or a generation stands for is still read when its step runs.
 
 On the command line, an option or a word the command does not take exits with status 2. A switch is on by being there, and `--force=true` and `--force=false` are read too. Any other value given to a switch exits with status 2, and so does `true` or `false` as a word of its own after one, or an empty value where a number goes (`--count ""`). An option every command takes needs a value as well: an empty one, as a shell variable that is not set leaves it (`--policy ""`, `--profile ""`), exits with status 2 and never stands for the default. The MCP server does not start on a command line it cannot read, or on a policy file it cannot: it says why on stderr and leaves stdout, the protocol's channel, empty.
+
+## Window actions
+
+`desktop_window` takes a frame (`x`, `y`, `width`, `height`, `display`) or an `action` of `close`, `minimize` or `restore`. It makes one change a call: an action beside a frame key is `bad_request`, and so is a window with neither. On the command line that is `window <id> --action close`.
+
+An action is a background act on that window. It needs the policy class of any background act there and the caller’s lease on the window, which the call takes itself, on a minimized window too. Nothing else decides. A caller that policy lets act in a window can close it, whoever opened it.
+
+The helper finds the window by its number, never by a frame or title that matches, and presses its own close button or sets its minimized state. The result is what the window became: `closed`, `minimized`, `ok` when that is what was asked, and `effect`. Minimizing a minimized window, or restoring one that is not, is `ok` with `effect: "no_effect"`. A window that closed takes the caller’s lease on it along, and a batch that held it focused goes on without it.
+
+A close that leaves the window open is `ok: false`, exit status 1 on the command line. An app that asks about unsaved changes first opens a sheet or a Save panel, and `windows` lists it. Read that window with `ax`, answer it, then check that the first window is gone. An empty `windows` means the app opened nothing new: the window is as it was, or a question from an earlier close is still waiting. A window that went is closed, whatever its app showed in its place, such as a welcome window after the last document.
+
+| Refusal | When |
+| --- | --- |
+| `no_window` | The window is gone, or its app exposes no accessibility window with that number |
+| `unavailable` | The window has no close button, or the app refused the change. The message says which, and `error.detail.helperCode` is `failed` |
+| `busy` | Another caller of this session still holds the window’s lease after the lease wait |
+| `hidden_app`, `look_only` | Policy hides the app, or lets callers look at it only |
+| `policy_denied` | The caller’s profile does not allow a background act there, as `readonly` does not. A `prompt` rule asks for approval as it does for any act. Under a host’s [target classifier](target-policy.md) every `close` is refused: the helper presses the close button itself, so the host is never shown it. Minimize and restore are not |
+
+Every read and act on a minimized window is refused as `minimized`. The message names the restore call to a caller that policy lets make it.
 
 ## State and verification
 

@@ -1403,6 +1403,202 @@ test('quit asks an app to stop, waits for it to go, and says what is left when i
   assert.equal(broken.audit.find(e => e.event === 'screen.quit')!.effect, 'refused')
 })
 
+// Closing, minimizing and restoring a window
+
+/**
+ * A desktop whose windows can be closed, minimized and restored: window_info answers from the list and window_manage
+ * changes it, as the helper's do. `script.manage` answers instead when a test wants an app that does something else.
+ */
+function managing(options: Parameters<typeof sessionFor>[0] = {}) {
+  const made = sessionFor(options)
+  const known = made.desktop.request.bind(made.desktop)
+  const script: { manage?: (fields: Record<string, any>) => HelperReply | undefined } = {}
+  made.desktop.request = async (op, fields = {}) => {
+    const at = made.desktop.windows.findIndex(w => w.window === fields.window)
+    const found = made.desktop.windows[at]
+    if (op !== 'window_info' && op !== 'window_manage') {
+      if (op === 'ax_tree' && found?.minimized) { made.desktop.calls.push({ op, fields }); throw new ScreenRefusal('minimized', `window ${fields.window} is minimized`) }
+      return known(op, fields)
+    }
+    made.desktop.calls.push({ op, fields })
+    if (!found) throw new ScreenRefusal('no_window', `window ${fields.window} is gone`)
+    if (op === 'window_info') return { window: found }
+    const scripted = script.manage?.(fields as Record<string, any>)
+    if (scripted) return scripted
+    if (fields.action === 'close') made.desktop.windows.splice(at, 1)
+    else found.minimized = fields.action === 'minimize'
+    return { window: fields.window, action: fields.action, closed: fields.action === 'close', minimized: fields.action === 'minimize' }
+  }
+  return { ...made, script }
+}
+
+test('a window is minimized, restored and closed in the background under its lease, and what it became decides', async () => {
+  const { desktop, session, audit } = managing()
+  const minimized = await session.windowAction(alice, { window: MAIL, action: 'minimize' })
+  assert.deepEqual(minimized, { window: MAIL, ok: true, action: 'minimize', closed: false, minimized: true, effect: 'changed' })
+  const lease = session.leases.get(MAIL)!
+  assert.deepEqual(desktop.of('window_manage').map(f => [f.window, f.action, f.lease]), [[MAIL, 'minimize', lease.id]])
+  assert.deepEqual(desktop.of('lease_set').map(l => [l.window, l.foreground]), [[MAIL, undefined]], 'the window lease, and never the foreground')
+  assert.equal((await session.windows(alice)).find(w => w.window === MAIL)!.minimized, true)
+  // Asked again, nothing is left to change: an honest no-op, not an error.
+  assert.deepEqual(await session.windowAction(alice, { window: MAIL, action: 'minimize' }), { window: MAIL, ok: true, action: 'minimize', closed: false, minimized: true, effect: 'no_effect' })
+  assert.deepEqual(await session.windowAction(alice, { window: MAIL, action: 'restore' }), { window: MAIL, ok: true, action: 'restore', closed: false, minimized: false, effect: 'changed' })
+  assert.deepEqual(await session.windowAction(alice, { window: MAIL, action: 'restore' }), { window: MAIL, ok: true, action: 'restore', closed: false, minimized: false, effect: 'no_effect' })
+  assert.equal(desktop.of('lease_set').length, 1, 'one lease for the run')
+  // What the window was is asked for each time, past the cache: a person may have minimized it since.
+  desktop.windows.find(w => w.window === MAIL)!.minimized = true
+  assert.equal((await session.windowAction(alice, { window: MAIL, action: 'minimize' })).effect, 'no_effect')
+  assert.equal(desktop.of('window_info').filter(f => f.window === MAIL).length, 5)
+
+  const closed = await session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual(closed, { window: MAIL, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' })
+  // The lease goes with the window, here and in the helper, and the window is not remembered.
+  assert.deepEqual([session.leases.all(), desktop.of('lease_clear').map(c => c.lease)], [[], [lease.id]])
+  await assert.rejects(session.ax(alice, { window: MAIL }), refusal('no_window'))
+  // A window that is gone is refused before anything is asked of it.
+  desktop.calls = []
+  await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'close' }), refusal('no_window'))
+  assert.deepEqual([desktop.calls.map(c => c.op), session.leases.all()], [['window_info'], []])
+
+  const entries = audit.filter(e => e.event === 'screen.window')
+  assert.deepEqual(entries.map(e => [e.actionClass, e.bundle, e.effect, e.detail?.action, e.detail?.ok]), [
+    ['act.background', 'com.apple.Mail', 'changed', 'minimize', true], ['act.background', 'com.apple.Mail', 'no_effect', 'minimize', true],
+    ['act.background', 'com.apple.Mail', 'changed', 'restore', true], ['act.background', 'com.apple.Mail', 'no_effect', 'restore', true],
+    ['act.background', 'com.apple.Mail', 'no_effect', 'minimize', true], ['act.background', 'com.apple.Mail', 'changed', 'close', true],
+  ])
+  assert.deepEqual(entries.at(-1)!.detail, { window: MAIL, action: 'close', ok: true, closed: true, minimized: false })
+
+  // A window the list leaves out, as it does an untitled one on another Space, is closed all the same: the helper has it.
+  const listing = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const reply = await listing(op, fields)
+    return op === 'windows' ? { windows: reply.windows.filter((w: { window: number }) => w.window !== NOTES) } : reply
+  }
+  assert.deepEqual(await session.windowAction(alice, { window: NOTES, action: 'close' }), { window: NOTES, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' })
+})
+
+test('a minimized window nobody has leased is restored by the call itself, and can be read again', async () => {
+  const { desktop, session } = managing()
+  desktop.windows.find(w => w.window === MAIL)!.minimized = true
+  await assert.rejects(session.ax(alice, { window: MAIL }), refusal('minimized'))
+  assert.deepEqual(session.leases.all(), [], 'the refused read holds nothing')
+  const restored = await session.windowAction(alice, { window: MAIL, action: 'restore' })
+  assert.deepEqual(restored, { window: MAIL, ok: true, action: 'restore', closed: false, minimized: false, effect: 'changed' })
+  // No lease to take first: the call took the window's itself, minimized as it was, and then asked for the restore.
+  assert.deepEqual(desktop.calls.filter(c => c.op === 'lease_set' || c.op === 'window_manage').map(c => [c.op, c.fields.window]), [['lease_set', MAIL], ['window_manage', MAIL]])
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+  assert.equal((await session.ax(alice, { window: MAIL })).text, TREE)
+  await session.close()
+})
+
+test('a close the app answers with a question is not closed: what it opened is named, and the lease is kept for the answer', async () => {
+  const frame = { x: 0, y: 0, width: 400, height: 300 }
+  const sheet = { window: 21, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'Save', frame, onscreen: true }
+  const panel = { window: 22, pid: 9, bundle: PANEL, app: 'Open and Save Panel Service', panel_for: 'Mail', title: 'Save', frame, onscreen: true }
+  const still = (fields: Record<string, any>): HelperReply => ({ window: fields.window, action: fields.action, closed: false, minimized: false })
+
+  // Unsaved changes: the app puts up a sheet instead, a window of its own.
+  const asking = managing()
+  asking.script.manage = fields => { asking.desktop.windows.push(sheet, { ...sheet, window: 23, pid: 99, bundle: 'com.example.other' }); return still(fields) }
+  const held = await asking.session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual([held.ok, held.closed, held.effect, held.windows?.map(w => [w.window, w.title])], [false, false, 'changed', [[21, 'Save']]])
+  assert.equal(asking.session.leases.holds(MAIL, alice.id), true)
+  assert.deepEqual(asking.desktop.of('lease_clear'), [])
+  const entry = asking.audit.find(e => e.event === 'screen.window')!
+  assert.deepEqual([entry.effect, entry.detail], ['changed', { window: MAIL, action: 'close', ok: false, closed: false, minimized: false }])
+  // The Save panel macOS runs for the app counts as its own, and one opened a moment after the helper answered is waited for.
+  const saving = managing()
+  saving.script.manage = fields => { setTimeout(() => saving.desktop.windows.push(panel), 80); return still(fields) }
+  const panelled = await saving.session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual([panelled.ok, panelled.effect, panelled.windows?.map(w => [w.window, w.panelFor])], [false, 'changed', [[22, 'Mail']]])
+
+  // A window slower to go than the helper waits is closed all the same.
+  const slow = managing()
+  slow.script.manage = fields => { setTimeout(() => { slow.desktop.windows = slow.desktop.windows.filter(w => w.window !== MAIL) }, 80); return still(fields) }
+  const late = await slow.session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual(late, { window: MAIL, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' })
+  assert.deepEqual(slow.session.leases.all(), [])
+
+  // An app that shows another window as this one goes, a welcome window after its last document, has closed it.
+  // Gone is what decides: what opened is no question to answer, and the lease does not stay on a window that is not there.
+  for (const after of [0, 80]) {
+    const greeting = managing()
+    const swap = () => { greeting.desktop.windows = [...greeting.desktop.windows.filter(w => w.window !== MAIL), { ...sheet, window: 24, title: 'Welcome' }] }
+    greeting.script.manage = fields => { if (after) setTimeout(swap, after); else swap(); return still(fields) }
+    const replaced = await greeting.session.windowAction(alice, { window: MAIL, action: 'close' })
+    assert.deepEqual(replaced, { window: MAIL, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' }, `welcomed after ${after} ms`)
+    assert.deepEqual([greeting.session.leases.all(), greeting.desktop.of('lease_clear').length], [[], 1])
+    assert.deepEqual(greeting.audit.find(e => e.event === 'screen.window')!.detail, { window: MAIL, action: 'close', ok: true, closed: true, minimized: false })
+  }
+
+  // An app that ignores the press: nothing closed and nothing opened, said as it is after the wait.
+  const deaf = managing()
+  deaf.script.manage = still
+  const t0 = Date.now()
+  const ignored = await deaf.session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual(ignored, { window: MAIL, ok: false, action: 'close', closed: false, minimized: false, effect: 'no_effect', windows: [] })
+  assert.ok(Date.now() - t0 >= 900, 'it was watched for a moment first')
+  assert.equal(deaf.session.leases.holds(MAIL, alice.id), true)
+
+  // A window that will not minimize or come back is not ok either, and one that closed instead says so.
+  const stuck = managing()
+  stuck.script.manage = still
+  assert.deepEqual(await stuck.session.windowAction(alice, { window: MAIL, action: 'minimize' }), { window: MAIL, ok: false, action: 'minimize', closed: false, minimized: false, effect: 'no_effect' })
+  stuck.script.manage = fields => ({ ...still(fields), closed: true, minimized: true })
+  assert.deepEqual(await stuck.session.windowAction(alice, { window: MAIL, action: 'restore' }), { window: MAIL, ok: false, action: 'restore', closed: true, minimized: false, effect: 'changed' })
+})
+
+test('window actions are refused like any act: by policy, behind another caller, and in the helper\'s own words', async () => {
+  const asked: ApprovalRequest[] = []
+  const { desktop, session, audit, script } = managing({
+    leaseTimeoutMs: 40, config: { bundles: { 'com.apple.Notes': 'look', 'com.apple.systempreferences': 'prompt' }, callers: { 'agent-b': 'readonly' } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: false } } },
+  })
+  // A bad request asks nothing of the desktop.
+  for (const bad of [{ window: MAIL, action: 'shut' }, { window: MAIL }, { window: -1, action: 'close' }, { window: 0, action: 'close' }, { window: 1.5, action: 'close' }, { action: 'close' }]) {
+    await assert.rejects(session.windowAction(alice, bad as never), refusal('bad_request'), JSON.stringify(bad))
+  }
+  assert.deepEqual(desktop.calls, [])
+  // Policy decides as it does for a background act on that window.
+  await assert.rejects(session.windowAction(bob, { window: MAIL, action: 'close' }), refusal('policy_denied'))
+  await assert.rejects(session.windowAction(alice, { window: NOTES, action: 'minimize' }), refusal('look_only'))
+  await assert.rejects(session.windowAction(alice, { window: NAMELESS, action: 'restore' }), refusal('look_only'))
+  await assert.rejects(session.windowAction(alice, { window: VAULT, action: 'close' }), refusal('hidden_app'))
+  await assert.rejects(session.windowAction(alice, { window: SETTINGS, action: 'close' }), refusal('approval_denied'))
+  assert.deepEqual(asked.map(r => [r.actionClass, r.bundle, r.targetDescription]), [['act.background', 'com.apple.systempreferences', 'close window 14 of System Settings']])
+  desktop.windows.push({ window: 16, pid: 6, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true })
+  await assert.rejects(session.windowAction(alice, { window: 16, action: 'close' }), refusal('approval_denied'))
+  assert.equal(asked.at(-1)!.actionClass, 'act.sensitive')
+  assert.deepEqual([desktop.of('window_manage'), desktop.of('lease_set'), session.leases.all()], [[], [], []], 'none of those reached a window or took a lease')
+  // Whether a caller may act on a window at all is answered without asking anyone: an app that prompts may be
+  // acted on once approved, a look-only or hidden one may not, nor may a caller that only reads or a window that is gone.
+  const may = [[alice, MAIL], [alice, SETTINGS], [alice, 16], [alice, NOTES], [alice, NAMELESS], [alice, VAULT], [bob, MAIL], [alice, 999]] as const
+  assert.deepEqual(await Promise.all(may.map(([who, window]) => session.mayAct(who, window))), [true, true, true, false, false, false, false, false])
+  assert.deepEqual([asked.length, desktop.of('window_manage'), desktop.of('lease_set')], [2, [], []], 'and nobody was asked')
+
+  // Another caller holds the window: refused as busy after the wait, with the holder named, and nothing sent.
+  await session.lease(bob, MAIL)
+  await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'close' }), (e: unknown) => refusal('busy')(e) && (e as ScreenRefusal).detail?.holderId === 'agent-b')
+  assert.deepEqual(desktop.of('window_manage'), [])
+  session.release(bob, MAIL)
+
+  // The helper's refusals arrive as they are: no accessibility window, no close button, a lease it does not know.
+  for (const [code, message] of [['no_window', 'Mail exposes no accessibility window for 11'], ['unavailable', 'window 11 has no close button'], ['not_leased', 'window 11 is not leased to this caller'], ['user_active', 'The user is using this window']] as const) {
+    script.manage = () => { throw new ScreenRefusal(code, message, { detail: { helper: true } }) }
+    await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'close' }), (e: unknown) => refusal(code)(e) && (e as Error).message === message)
+  }
+  assert.equal(audit.filter(e => e.event === 'screen.window' && e.effect === 'refused' && e.detail?.action === 'close').length, 4)
+  // A reply with no readback is not taken for a success.
+  script.manage = () => ({ window: MAIL, action: 'close' })
+  await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'close' }), (e: unknown) => refusal('unavailable')(e) && /readback/.test((e as Error).message))
+  assert.equal(desktop.windows.some(w => w.window === MAIL), true)
+  // A page attached over DevTools has no native window to act on.
+  const { cdp } = fakePage()
+  const paged = sessionFor()
+  await assert.rejects(paged.session.windowAction(alice, { window: paged.registry.attachCdp(cdp), action: 'close' }), refusal('bad_request'))
+  await session.close()
+})
+
 // Round 4: batch-scoped foreground hold, windows --app, open's running
 
 const foregroundLeases = (desktop: Desktop) => desktop.calls.filter(c => c.op === 'lease_set' && c.fields.foreground === true).length

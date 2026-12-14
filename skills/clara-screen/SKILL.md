@@ -46,4 +46,6 @@ Clara Screen pads with opaque black instead of expanding outside the ROI and blo
 
 ## Verify and finish
 
-Delivery, batch `ok` and `effect: "unknown"` do not prove success. Check the rendered result with a fresh `desktop_ax` or unoccluded `desktop_look` before reporting success or retrying. Inspect batch `unverified` steps. Close only test windows you created and release your window and foreground leases with `desktop_lease` and `action: "release"`, including after failure.
+Delivery, batch `ok` and `effect: "unknown"` do not prove success. Check the rendered result with a fresh `desktop_ax` or unoccluded `desktop_look` before reporting success or retrying. Inspect batch `unverified` steps.
+
+Close only test windows you created, with `desktop_window` and `action: "close"` (CLI `window <id> --action close`). If `closed` is false the app asked first, usually about unsaved changes: answer the sheet listed in `windows`, then check that the window is gone. Release your window and foreground leases with `desktop_lease` and `action: "release"`, including after failure.
