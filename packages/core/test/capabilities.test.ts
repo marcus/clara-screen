@@ -1556,7 +1556,7 @@ test('a menu path that stops at a disabled item under a dialog of the app names 
   assert.equal((await walker(enabled).menu(11, path)).methodUsed, 'ax')
   assert.deepEqual(acts(enabled), ['press:m35'])
 
-  // With no dialog named (none is there, or the helper is one up to 0.2.2), a disabled item is what it was.
+  // With no dialog named (none is there, or the helper is one up to 0.2.3), a disabled item is what it was.
   await assert.rejects(walker(under(null)).menu(11, path), stopped('needs_foreground', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', pressed: false }))
   await walker(under(null)).checkMenuPath(11, path)
 

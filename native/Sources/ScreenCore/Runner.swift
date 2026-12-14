@@ -3433,6 +3433,16 @@ public final class Runner<P: Platform> {
     return Blocker.dialog(platform.blockers(w))
   }
 
+  /// What the reply to a read of `w` says beside the text: `blocked_by`, the dialog that holds the menu bar's
+  /// commands back (dialogHoldingMenuCommands), on a read of the app's menu bar itself while there is one. A read
+  /// under a ref is of one menu or one item, by a caller that has read the bar, and says nothing more. Asked as
+  /// things stand, whatever text the read gives. The hello says `ax_menubar_dialog` for a helper that looks, so
+  /// that a caller can tell a bar with no dialog over it from a helper that names none.
+  public func menuBarReadFields(_ w: WindowInfo, menubar: Bool, ref: String?) -> JSON {
+    guard menubar, ref == nil, let dialog = dialogHoldingMenuCommands(w) else { return [:] }
+    return ["blocked_by": dialog.json]
+  }
+
   /// The menu items a menu item hangs from, outermost first: the menu bar item, then the item of each submenu on the
   /// way down. Read off the element's own ancestors, so it is the path that is there, whatever names led to the
   /// element. `describe` gives it to a classifier as `menuPath`, and `checkMenuBarItem` refuses by it, so the two

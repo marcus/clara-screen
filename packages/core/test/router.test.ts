@@ -2619,7 +2619,7 @@ test('a menu path that stops at an item a dialog of the app has disabled ends th
   const checked = await c.router.run({ verb: 'menu', window: MAIL, path }, { verify })
   assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.code, checked.verification, checks], [false, ['ax'], 'blocked', undefined, 0])
 
-  // With no dialog about, or a helper that names none (up to 0.2.2), a disabled item is what it was: a reason to
+  // With no dialog about, or a helper that names none (up to 0.2.3), a disabled item is what it was: a reason to
   // walk the path again with the window in front.
   const n = sessionFor()
   const plainActs = script(n.desktop, null)
