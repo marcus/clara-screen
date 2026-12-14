@@ -2417,6 +2417,8 @@ test('the server refuses a command line it cannot read: a misspelt option would 
   assert.equal(await refused('--profle', 'readonly'), `clara-screen-mcp: the server does not take --profle (did you mean --profile?). ${takes}`)
   assert.equal(await refused('--profle=readonly', '--colour', 'red'), `clara-screen-mcp: the server does not take --profle (did you mean --profile?), --colour. ${takes}`)
   assert.equal(await refused('--profile', 'readonly', '--polcy'), `clara-screen-mcp: the server does not take --polcy (did you mean --policy?). ${takes}`)
+  // An option it has no near name for, with its value: the server started all the same and ignored both.
+  assert.equal(await refused('--no-such-option', '1'), `clara-screen-mcp: the server does not take --no-such-option. ${takes}`)
   assert.equal(await refused('readonly'), 'clara-screen-mcp: the server takes options only, not readonly')
   assert.equal(await refused('--profile'), 'clara-screen-mcp: --profile needs a value')
   assert.equal(await refused('--surface', 'desk'), 'clara-screen-mcp: --surface is one of local-macos, headless-cdp, tart-vm, linux-wayland')
