@@ -255,6 +255,10 @@ Options
   --audit <file>          append the audit trail as JSON lines (CLARA_SCREEN_AUDIT)
   --shots-file <file|off> where shot ids are kept between commands (CLARA_SCREEN_SHOTS_FILE,
                           else ~/Library/Caches/clara-screen/shots.json); off keeps them in memory only
+  --after-shot <on|off>   on takes a picture of the window after every act and intent of this command, or of the
+                          server (CLARA_SCREEN_AFTER_SHOT): afterShot in the result has its shot and path, and
+                          with --audit so does the act's line. A call to the server cannot turn it off. The
+                          picture's file is removed after about an hour: copy what is to be kept
   --compact               one-line JSON, which is the default unless stdout is a terminal
   --pretty                indented JSON, which is the default when stdout is a terminal
 A value follows its option or is joined to it with =. The name of an option the command takes is a value only when

@@ -10359,3 +10359,278 @@ test('a key a request does not take is refused by name, with the one plainly mea
   const inherited = refused(() => refuseUnknownKeys('lookup', JSON.parse('{"constructor":1,"__proto__":2,"toString":3}'), ['app'], {}))
   assert.deepEqual([inherited.detail!.unknown, inherited.detail!.suggestions], [['constructor', '__proto__', 'toString'], {}])
 })
+
+// A picture after an act
+
+/** What the helper was asked that these tests are about, in order: acts and pictures. */
+const actsAndPictures = (desktop: Desktop): string[] => desktop.calls.map(c => c.op).filter(op => op === 'act' || op === 'capture')
+/** What the scripted helper answers a capture of Mail's window with. */
+const PICTURE = { path: `/tmp/shot-${MAIL}.jpg`, size: { width: 1600, height: 1200 }, scale: 2 }
+const shotOf = (after: unknown): string => {
+  assert.ok(after !== null && typeof after === 'object' && 'shot' in after, `a picture was taken: ${JSON.stringify(after)}`)
+  return (after as { shot: string }).shot
+}
+
+test('afterShot takes a picture of the window once an act is done: it is on the result and, with its file, on the act\'s line of the trail', async () => {
+  const { desktop, session, audit } = sessionFor({ config: { bundles: { 'com.apple.Notes': 'look' } } })
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'button', label: 'Save' } })
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  const done = await session.act(alice, { ...press, afterShot: true })
+  assert.deepEqual(actsAndPictures(desktop), ['act', 'capture'], 'the helper is asked for one picture, after the act')
+  assert.equal('afterShot' in desktop.of('act')[0]!, false, 'the key is the session\'s: the helper is sent the act as it always was')
+  const asked = desktop.of('capture')[0]!
+  assert.deepEqual([asked.target, ['out', 'edge', 'rect', 'quality', 'annotate'].filter(key => key in asked)], [{ window: MAIL }, []], 'a look at the whole window, at the default size, where the helper puts it')
+  const shot = shotOf(done.afterShot)
+  assert.match(shot, /^shot_[0-9a-f-]{12}$/)
+  assert.deepEqual(done.afterShot, { shot, ...PICTURE })
+  // To the trail the picture is a look, marked as the one taken after an act, and the act's line has it with its file.
+  assert.deepEqual(audit.filter(e => e.event === 'screen.look' || e.event === 'screen.act').map(e => [e.event, e.effect, e.detail]), [
+    ['screen.look', 'ok', { window: MAIL, shot, after: true }],
+    ['screen.act', 'ok', { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, acted: { role: 'button', label: 'Save' }, shot, path: PICTURE.path }],
+  ])
+  // The act answers what it answers without one.
+  const plain = await session.act(alice, press)
+  const { afterShot: _, ...answer } = done
+  assert.deepEqual(answer, plain)
+  assert.deepEqual(actsAndPictures(desktop), ['act', 'capture', 'act'])
+
+  // An act that is refused before it is sent has changed nothing, and no picture is taken: a name that fits
+  // nothing, an app the caller may only look at.
+  await assert.rejects(session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'No such button' }, afterShot: true }), refusal('stale_ref'))
+  await assert.rejects(session.act(alice, { window: NOTES, act: 'press', target: { ref: 'e3' }, afterShot: true }), refusal('look_only'))
+  assert.deepEqual(actsAndPictures(desktop), ['act', 'capture', 'act'])
+
+  // An act the helper refuses was sent, and may have changed the window: its picture is in the refusal's detail and on the line.
+  desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true, detail: { helper: true } }) }
+  const refused = await session.act(alice, { ...press, afterShot: true }).then(() => undefined, (e: unknown) => e)
+  assert.ok(refused instanceof ScreenRefusal)
+  const taken = shotOf(refused.detail?.afterShot)
+  assert.deepEqual([refused.code, refused.message, refused.retryable, refused.detail], ['needs_foreground', 'the window is covered', true, { helper: true, afterShot: { shot: taken, ...PICTURE } }])
+  const line = audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([line.effect, line.reason, line.detail], ['refused', 'needs_foreground', { window: MAIL, act: 'press', target: { ref: 'e3' }, shot: taken, path: PICTURE.path }])
+  // Without the key the same refusal has no picture.
+  const bare = await session.act(alice, press).then(() => undefined, (e: unknown) => e)
+  assert.ok(bare instanceof ScreenRefusal)
+  assert.deepEqual(bare.detail, { helper: true })
+
+  // A name found out of view is scrolled into view first, and that is input of the act already: an act that is
+  // then refused before it is sent has moved the window, and has its picture.
+  const below = sessionFor()
+  below.desktop.hello.capabilities = { skylight_post: true, ax_offscreen: true }
+  below.desktop.outside = 2
+  below.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n  e9 AXButton "Send order" press offscreen @20,860 120×24` : TREE
+  below.desktop.onAct = f => ({ method_used: 'ax', ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+  const moved = await below.session.act(alice, { window: MAIL, act: 'drag', target: { exactName: 'Send order' }, to: {} as never, afterShot: true }).then(() => undefined, (e: unknown) => e)
+  assert.ok(moved instanceof ScreenRefusal)
+  assert.deepEqual([moved.code, below.desktop.of('act').map(a => a.name), actsAndPictures(below.desktop)], ['bad_request', ['scroll_to'], ['act', 'capture']])
+  shotOf(moved.detail?.afterShot)
+
+  // The picture cannot be taken, as when the act closed its window: the act's answer stands, and says why there is none.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed' })
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { if (op === 'capture') throw new ScreenRefusal('no_window', `window ${MAIL} is gone`); return request(op, fields) }
+  const closed = await session.act(alice, { ...press, afterShot: true })
+  assert.deepEqual([closed.methodUsed, closed.afterShot], ['ax', { error: { code: 'no_window', message: `window ${MAIL} is gone` } }])
+  const said = audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([said.effect, said.detail], ['ok', { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, noShot: 'no_window' }])
+  // What fails for another reason is told the same way, and never thrown.
+  desktop.request = async (op, fields) => { if (op === 'capture') throw new TypeError('the socket closed'); return request(op, fields) }
+  assert.deepEqual((await session.act(alice, { ...press, afterShot: true })).afterShot, { error: { code: 'failed', message: 'the socket closed' } })
+  assert.equal(audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.noShot, 'failed')
+
+  // Under a target classifier an act is sent once its target is approved. One the helper then refuses has its
+  // picture, on a line that still names no element. One the classifier refuses was never sent.
+  const classified = (verdict: 'allow' | 'deny') => {
+    const guarded = sessionFor({ policy: new PolicyEngine({}, { classify: () => verdict }) })
+    const reply = guarded.desktop.request.bind(guarded.desktop)
+    guarded.desktop.request = async (op, fields) => op === 'describe'
+      ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXTextField', label: 'Subject', secure: false, ref: 'e5' }
+      : reply(op, fields)
+    guarded.desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { detail: { helper: true } }) }
+    return guarded
+  }
+  const write = { act: 'set_value', window: MAIL, target: { ref: 'e5' }, text: 'Harbour', afterShot: true } as const
+  const allowed = classified('allow')
+  const covered = await allowed.session.act(alice, write).then(() => undefined, (e: unknown) => e)
+  assert.ok(covered instanceof ScreenRefusal)
+  const seen = shotOf(covered.detail?.afterShot)
+  const guardedLine = allowed.audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([covered.code, actsAndPictures(allowed.desktop), guardedLine.reason, guardedLine.detail], ['needs_foreground', ['act', 'capture'], 'Action refused', { window: MAIL, act: 'set_value', target: { ref: 'e5' }, textLength: 7, shot: seen, path: PICTURE.path }])
+  const denied = classified('deny')
+  await assert.rejects(denied.session.act(alice, write), refusal('policy_denied'))
+  assert.deepEqual(actsAndPictures(denied.desktop), [])
+})
+
+test('the picture after an act that took the foreground is taken before the foreground is given back, and no picture waits for a lease', async () => {
+  const { desktop, session } = sessionFor({ leaseTimeoutMs: 50 })
+  desktop.onAct = f => ({ method_used: f.method ?? 'ax', effect: 'changed' })
+  // What the act left may close when the front goes back: a menu, a popover.
+  shotOf((await session.act(alice, { window: MAIL, act: 'click', target: { ref: 'e3' }, method: 'foreground', afterShot: true })).afterShot)
+  const ops = desktop.calls.map(c => c.op)
+  const act = ops.indexOf('act'), picture = ops.indexOf('capture'), back = ops.indexOf('lease_clear')
+  assert.ok(act >= 0 && act < picture && picture < back, `the act, its picture, the handback: ${ops.join(' ')}`)
+  assert.equal(session.leases.holds('foreground', alice.id), false)
+
+  // Another caller has the real pointer. An act in the background does not need it, and neither does its picture.
+  await session.hold(bob, 'foreground')
+  shotOf((await session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' }, afterShot: true })).afterShot)
+  assert.equal(session.leases.holds('foreground', bob.id), true)
+  // Nor is a picture held up by who holds the window: a look takes no lease.
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+  shotOf(await session.lookAfter(bob, MAIL))
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+})
+
+test('the picture after an act is a look to policy and nobody is asked for it: where a look is denied or needs approval there is none, and the act stands', async () => {
+  const effects = (pixels: 'deny' | 'prompt') => ({ 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': pixels, 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt' } as const)
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' }, afterShot: true } as const
+  const blind = sessionFor({ config: { defaultProfile: 'blind', profiles: { blind: { name: 'blind', effects: effects('deny') } } } })
+  blind.desktop.onAct = () => ({ method_used: 'ax', effect: 'changed' })
+  const unseen = await blind.session.act(alice, press)
+  assert.deepEqual([unseen.methodUsed, actsAndPictures(blind.desktop)], ['ax', ['act']], 'the helper is not asked for a picture that policy denies')
+  const denied = (unseen.afterShot as { error?: { code: string; message: string } }).error
+  assert.equal(denied?.code, 'policy_denied')
+  assert.match(denied?.message ?? '', /denies observe\.pixels$/)
+  assert.equal(blind.audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.noShot, 'policy_denied')
+
+  // A look that a person must approve: an act that is done does not wait for an answer about its picture.
+  const asked: ApprovalRequest[] = []
+  const config = { defaultProfile: 'careful', profiles: { careful: { name: 'careful', effects: effects('prompt') } } }
+  const approvals = { requestApproval: async (request: ApprovalRequest) => { asked.push(request); return { approved: true, by: 'reviewer' } } }
+  const careful = sessionFor({ config, approvals })
+  careful.desktop.onAct = () => ({ method_used: 'ax', effect: 'changed' })
+  const unasked = await careful.session.act(alice, press)
+  assert.deepEqual([asked.length, actsAndPictures(careful.desktop)], [0, ['act']])
+  assert.deepEqual(unasked.afterShot, { error: { code: 'approval_unavailable', message: 'a look at this window needs approval, and nobody is asked for the picture after an act. A look of your own asks' } })
+  assert.equal(careful.audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.noShot, 'approval_unavailable')
+  // A look of the caller's own asks, as it did.
+  await careful.session.look(alice, { window: MAIL })
+  assert.deepEqual(asked.map(r => r.actionClass), ['observe.pixels'])
+
+  // An intent whose route a person allowed to look has that answer for its picture: one intent, the same kind of thing, asked once.
+  asked.length = 0
+  const pointed = sessionFor({ vla: pointerModel().vla, config, approvals })
+  const dot = await pointed.session.intent(alice, { verb: 'click', window: MAIL, target: 'the red dot', strategy: 'vla', afterShot: true })
+  assert.deepEqual([dot.ok, dot.backendUsed, asked.map(r => r.actionClass)], [true, 'vla', ['observe.pixels']])
+  shotOf(dot.afterShot)
+  assert.equal(pointed.audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.pixels').at(-1)?.reason, 'approved earlier in the same intent')
+})
+
+test('afterShot on an intent takes the picture once the intent has ended, and it is on the intent\'s line: an intent writes no act line', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const click = { verb: 'click', window: MAIL, target: 'Save', afterShot: true } as const
+  const done = await session.intent(alice, click)
+  assert.deepEqual([done.ok, done.backendUsed, actsAndPictures(desktop)], [true, 'ax', ['act', 'capture']])
+  const shot = shotOf(done.afterShot)
+  assert.deepEqual(done.afterShot, { shot, ...PICTURE })
+  const line = audit.filter(e => e.event === 'intent.result').at(-1)!
+  assert.deepEqual([line.effect, line.detail?.shot, line.detail?.path, audit.some(e => e.event === 'screen.act')], ['ok', shot, PICTURE.path, false])
+
+  // An intent whose routes were tried and refused by the helper has still sent input: the picture shows what that left.
+  desktop.only()
+  const failed = await session.intent(alice, click)
+  const after = shotOf(failed.afterShot)
+  const said = audit.filter(e => e.event === 'intent.result').at(-1)!
+  assert.deepEqual([failed.ok, said.effect, said.detail?.shot, after === shot], [false, 'failed', after, false])
+
+  // An intent that ends before a route is let through sent nothing, and takes no picture: an app that may only be
+  // looked at, a person who says no.
+  const looking = sessionFor({ config: { bundles: { 'com.apple.Mail': 'look' } } })
+  const only = await looking.session.intent(alice, click)
+  assert.deepEqual([only.ok, only.error?.code, 'afterShot' in only, actsAndPictures(looking.desktop)], [false, 'look_only', false, []])
+  const asking = sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async () => ({ approved: false }) } })
+  const no = await asking.session.intent(alice, click)
+  assert.deepEqual([no.ok, no.error?.code, 'afterShot' in no, actsAndPictures(asking.desktop)], [false, 'approval_denied', false, []])
+  assert.equal(asking.audit.filter(e => e.event === 'intent.result').some(e => 'shot' in (e.detail ?? {}) || 'noShot' in (e.detail ?? {})), false)
+
+  // Under a target classifier a route is let through act by act. One whose act a person refused sent nothing, and
+  // the intent has no picture. Once an act is approved it has.
+  let approve = false
+  const pinned = sessionFor({ policy: new PolicyEngine({}, { classify: () => 'prompt', approvals: { requestApproval: async () => ({ approved: approve }) } }) })
+  const answer = pinned.desktop.request.bind(pinned.desktop)
+  pinned.desktop.request = async (op, fields) => op === 'describe'
+    ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXButton', label: 'Save', secure: false, ref: 'e3' }
+    : answer(op, fields)
+  const ended = await pinned.session.intent(alice, click)
+  assert.deepEqual([ended.ok, ended.error?.code, 'afterShot' in ended, actsAndPictures(pinned.desktop)], [false, 'approval_denied', false, []])
+  approve = true
+  const pressed = await pinned.session.intent(alice, click)
+  assert.deepEqual([pressed.ok, actsAndPictures(pinned.desktop)], [true, ['act', 'capture']])
+  shotOf(pressed.afterShot)
+})
+
+test('a session that takes a picture after every act takes it whatever a call says, and every act and intent line has its shot and file', async () => {
+  const { desktop, session, audit } = sessionFor({ afterShot: true })
+  assert.deepEqual([session.afterShots, sessionFor().session.afterShots], [true, false])
+  desktop.onAct = f => ({ method_used: f.method ?? 'ax', effect: 'changed' })
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  const unsaid = await session.act(alice, press)
+  const no = await session.act(alice, { ...press, afterShot: false })
+  const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', afterShot: false })
+  assert.deepEqual(actsAndPictures(desktop), ['act', 'capture', 'act', 'capture', 'act', 'capture'], 'a caller cannot turn the host\'s option off')
+  const shots = [unsaid.afterShot, no.afterShot, intent.afterShot].map(shotOf)
+  assert.equal(new Set(shots).size, 3)
+  assert.deepEqual(audit.filter(e => e.event === 'screen.act' || e.event === 'intent.result').map(e => [e.event, e.detail?.shot, e.detail?.path]),
+    [['screen.act', shots[0], PICTURE.path], ['screen.act', shots[1], PICTURE.path], ['intent.result', shots[2], PICTURE.path]])
+  // A line with no picture says why, so no line of such a trail is silent about it.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { if (op === 'capture') throw new ScreenRefusal('no_window', `window ${MAIL} is gone`); return request(op, fields) }
+  await session.act(alice, press)
+  const last = audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([last.detail?.shot, last.detail?.path, last.detail?.noShot], [undefined, undefined, 'no_window'])
+})
+
+test('with no afterShot and no session option an act and an intent cost what they did: no picture, no question to policy, no new key', async () => {
+  const run = async (extra: { afterShot?: boolean }) => {
+    const { desktop, session, audit } = sessionFor()
+    desktop.onAct = f => ({ method_used: f.method ?? 'ax', effect: 'changed' })
+    const act = await session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' }, ...extra })
+    const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', ...extra })
+    return {
+      sent: actsAndPictures(desktop),
+      keys: [Object.keys(act).sort(), Object.keys(intent).sort()],
+      trail: audit.map(e => [e.event, e.actionClass ?? '', e.effect ?? '', Object.keys(e.detail ?? {}).sort().join(' ')]),
+    }
+  }
+  const plain = await run({}), off = await run({ afterShot: false }), on = await run({ afterShot: true })
+  assert.deepEqual(off, plain, 'afterShot: false is the call it is without the key')
+  assert.deepEqual(plain.sent, ['act', 'act'])
+  assert.equal(plain.keys.flat().includes('afterShot'), false)
+  assert.equal(plain.trail.some(([event, actionClass]) => event === 'screen.look' || actionClass === 'observe.pixels'), false, 'policy is asked nothing about pixels')
+  assert.doesNotMatch(plain.trail.map(line => line[3]).join(' '), /\b(?:shot|path|noShot)\b/)
+  // Asked for, each has one picture more, one key more, and a look on the trail.
+  assert.deepEqual(on.sent, ['act', 'capture', 'act', 'capture'])
+  assert.deepEqual(on.keys, plain.keys.map(keys => [...keys, 'afterShot'].sort()))
+  assert.equal(on.trail.filter(([event]) => event === 'screen.look').length, 2)
+})
+
+test('a bare point is never read as a pixel of a picture taken after an act: only of a look the caller asked for', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-after-'))
+  try {
+    const shotsPath = join(dir, 'shots.json')
+    const { desktop, session } = sessionFor({ shotsPath })
+    desktop.onAct = f => ({ method_used: f.method ?? 'event', effect: 'changed' })
+    const click = (x: number, y: number) => session.act(alice, { window: MAIL, act: 'click', target: { point: { x, y } }, afterShot: true })
+    // The window is 800 by 600 points, and nobody has looked at it: a point outside it is the helper's to judge, as it was.
+    shotOf((await click(1000, 700)).afterShot)
+    // That left a picture of 1600 by 1200 pixels which the caller was not shown. The same point is still the
+    // helper's to judge, and a point inside both draws no hint.
+    const again = await click(1000, 700), inside = await click(300, 200)
+    assert.deepEqual([again.hint, inside.hint, desktop.of('act').at(-1)!.target], [undefined, undefined, { point: { x: 300, y: 200 } }])
+
+    // A look of the caller's own is the picture its points may have been read off, whatever was taken since.
+    const look = await session.look(alice, { window: MAIL })
+    await session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' }, afterShot: true })
+    await assert.rejects(click(1000, 700), (e: unknown) => refusal('bad_point')(e) && (e as ScreenRefusal).message.includes(`shot:${look.shot}:1000,700`))
+    const hinted = await click(300, 200)
+    assert.ok(hinted.hint?.includes(`shot:${look.shot}:300,200`), hinted.hint)
+    // Named by its id, the picture taken after an act is a target like any other.
+    await session.act(alice, { window: MAIL, act: 'click', target: { shot: shotOf(hinted.afterShot), x: 400, y: 300 } })
+    assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 200, y: 150 } })
+
+    // A later process reads the same from the shots file: the look, and not the pictures taken after it.
+    const later = sessionFor({ shotsPath })
+    await assert.rejects(later.session.act(alice, { window: MAIL, act: 'click', target: { point: { x: 1000, y: 700 } } }),
+      (e: unknown) => refusal('bad_point')(e) && (e as ScreenRefusal).message.includes(`shot:${look.shot}:1000,700`))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})

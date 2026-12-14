@@ -20,6 +20,7 @@ import type { ActResult } from '../capabilities/types.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { SessionActRequest } from './session.ts'
 import { URL_LIKE } from './target-facts.ts'
+import type { AfterShot } from './types.ts'
 
 /** The most of a label, a name or an id that one line keeps. */
 const AUDIT_LABEL_LIMIT = 64
@@ -274,6 +275,16 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
       ...(keys ? { keys } : {}),
     }
   } catch { return base }
+}
+
+/**
+ * What a `screen.act` or an `intent.result` line says of the picture taken after it (`afterShot`): the shot's id
+ * and the file it is in, both this tool's own, or under `noShot` the code of why there is none. Never the sentence,
+ * which the helper may have written. Nothing when no picture was asked for.
+ */
+export function shotAudit(after: AfterShot | undefined): { shot?: string; path?: string; noShot?: string } {
+  if (!after) return {}
+  return 'error' in after ? { noShot: after.error.code } : { shot: after.shot, path: after.path }
 }
 
 /** What the caller wrote that a refusal may quote back: the refs and shot ids of its targets, and an action's name. */

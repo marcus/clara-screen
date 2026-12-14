@@ -38,6 +38,8 @@ writeFileSync(SHOT, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
 process.env.CLARA_SCREEN_SHOTS_FILE = 'off'
 // Whoever runs the tests may have told their own server to send the text alone. The servers here send both copies.
 delete process.env.CLARA_SCREEN_STRUCTURED_CONTENT
+// Or to take a picture after every act. Here a test says so when it wants one.
+delete process.env.CLARA_SCREEN_AFTER_SHOT
 // Nothing here may reach a real screen: the helper is off for every process we start.
 const ENV = { ...process.env, HOME: scratch, CLARA_SCREEN_SOCKET: 'off', CLARA_SCREEN_SHOTS_FILE: 'off', CLARA_SCREEN_POLICY: POLICY, CLARA_SCREEN_VLA_URLS: '', CLARA_SCREEN_CDP_URL: '', CLARA_SCREEN_CALLER: '', CLARA_SCREEN_AUDIT: '' }
 const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
@@ -6022,7 +6024,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
  */
 const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; idle: Record<string, unknown[]>; calls: Record<string, Record<string, unknown>[]> }> = {
   desktop_act: {
-    by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100 },
+    by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs', 'afterShot'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100, afterShot: false },
     value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 2, dy: 3, unit: 'pixel', confirm: true },
     idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false] },
     calls: {
@@ -6040,7 +6042,7 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
     },
   },
   desktop_intent: {
-    by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'roi', 'trace', 'noProgress', 'expect'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 } },
+    by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'roi', 'trace', 'noProgress', 'expect', 'afterShot'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 }, afterShot: false },
     value: { target: 'Save', from: 'point:4,5', to: 'point:40,50', text: 'Hello', path: ['File', 'Export'], targetText: 'Sailing 9', container: 'ref:e3', button: 'right', count: 2, submit: true, direction: 'up', maxSteps: 1, step: 3 },
     idle: { target: [''], from: [''], to: [''], container: [''], text: [''], path: [[], ''], targetText: [''], button: ['left'], count: [1], submit: [false], direction: ['down'] },
     calls: {
@@ -7059,4 +7061,142 @@ test('a single command says the dialog it raised went with it, beside a refusal 
     assert.deepEqual([held.code, held.json.error.detail.reason, held.json.dismissedOnExit, held.json.leftOpenOnExit], [1, 'page_not_answering', undefined, undefined])
     assert.equal((await run(...page, 'cdp', '--window', '-1', '--method', 'Page.reload')).code, 0)
   } finally { await chrome.stop() }
+})
+
+// A picture after an act
+
+/** What the helper was asked that these tests are about, in order: each act and each picture, with its window. */
+const actsAndPictures = (helper: MemoryHelper): string[] => helper.calls.filter(c => c.op === 'act' || c.op === 'capture').map(c => c.op === 'act' ? `act ${c.fields.window}` : `capture ${c.fields.target.window}`)
+/** What the helper in memory answers a capture with, under the id the session gave it. */
+const pictureOf = (shot: unknown) => ({ shot, path: SHOT, size: { width: 1600, height: 1200 }, scale: 2 })
+/** A second window that may be driven: the helper in memory has one, and Notes, which the policy file makes look-only. */
+const ROUTES = { window: 13, bundle: 'com.example.timetable', app: 'Timetable', title: 'Routes', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
+const pressIn = (window: number, extra: object = {}) => ({ tool: 'desktop_act', args: { act: 'press', window, target: { ref: 'e3' }, ...extra } })
+type Pictured = { afterShot: { shot: string } }
+type PicturedBatch = { ok: boolean; failedAt?: number; stopped?: boolean; afterShot?: { shot: string }; results: { ok: boolean; result?: any; error?: any }[] }
+
+test('afterShot on an act, an intent and a batch: a picture once it is done, as a shot and a path and never as an image', async () => {
+  const { helper, rt } = await runtime()
+  helper.extraWindows = [ROUTES]
+  // One act: the picture is on its receipt.
+  const one = await callTool(rt, 'desktop_act', { ...pressIn(11).args, afterShot: true }) as Pictured & { methodUsed: string }
+  assert.deepEqual([one.methodUsed, one.afterShot, actsAndPictures(helper)], ['auto', pictureOf(one.afterShot.shot), ['act 11', 'capture 11']])
+  assert.match(one.afterShot.shot, /^shot_/)
+  // An intent has it too, and every kind of act takes the key: it is no kind's own.
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', afterShot: true }) as Pictured & { ok: boolean }
+  assert.deepEqual([intent.ok, intent.afterShot], [true, pictureOf(intent.afterShot.shot)])
+  for (const args of [{ act: 'type', text: 'Harbour' }, { act: 'scroll', dy: 3 }, { act: 'keys', keys: 'cmd+s' }]) {
+    const done = await callTool(rt, 'desktop_act', { window: 11, ...args, afterShot: true }) as Pictured
+    assert.deepEqual(done.afterShot, pictureOf(done.afterShot.shot), args.act)
+  }
+  // false asks for none, as leaving the key out does. A word in its place is refused, not read as true.
+  helper.calls = []
+  assert.equal('afterShot' in (await callTool(rt, 'desktop_act', { ...pressIn(11).args, afterShot: false }) as object), false)
+  await assert.rejects(callTool(rt, 'desktop_act', { ...pressIn(11).args, afterShot: 'yes' }), (e: unknown) => refusedAs('bad_request')(e) && (e as ScreenRefusal).message === 'afterShot is true or false, not "yes"')
+  assert.deepEqual(actsAndPictures(helper), ['act 11'])
+  // The sentence for a key that a kind does not read is held to 200 bytes. afterShot is every kind's and says
+  // nothing of what the act does, so the sentence does not name it: with it the longest would pass its bytes.
+  const stray = await refusal(callTool(rt, 'desktop_intent', { verb: 'scroll_until', window: 11, targetText: 'Sailing 9', target: 'Save', afterShot: true }))
+  assert.equal(stray.message, 'verb scroll_until does not take target (click, set_field, choose take it). It takes roi, trace, noProgress, expect, window, targetText, container, strategy, hint, direction, maxSteps, step, timeoutMs')
+  assert.ok(Buffer.byteLength(stray.message) <= 200)
+  // The refusal of a key that the tool does not take at all names every key of the tool, and this one among them.
+  assert.match((await refusal(callTool(rt, 'desktop_act', { ...pressIn(11).args, colour: 'red' }))).message, /^desktop_act does not take colour\. It takes expect, act, window, .*, settleMs, afterShot$/)
+
+  // A batch: one picture when it ends, of the window its last act went to, whatever was read after.
+  helper.calls = []
+  const batch = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11), pressIn(13), { tool: 'desktop_ax', args: { window: 11 } }] }) as PicturedBatch
+  assert.deepEqual([batch.ok, batch.afterShot, actsAndPictures(helper)], [true, pictureOf(batch.afterShot?.shot), ['act 11', 'act 13', 'capture 13']])
+  assert.deepEqual(batch.results.map(r => 'afterShot' in r.result), [false, false, false], 'no step asked for one of its own')
+  // Stopped at a step that failed: the picture is of the window that step was sent to, and the step after it never ran.
+  helper.calls = []
+  const halted = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11), { tool: 'desktop_act', args: { act: 'click', window: 13, target: { ref: 'e3' }, method: 'event' } }, pressIn(11)] }) as PicturedBatch
+  assert.deepEqual([halted.ok, halted.failedAt, halted.stopped, halted.results[1]!.error.code, halted.afterShot, actsAndPictures(helper)],
+    [false, 1, true, 'needs_foreground', pictureOf(halted.afterShot?.shot), ['act 11', 'act 13', 'capture 13']])
+  // A step that asks for its own has it on its result. When it is the batch's last act, that picture is the batch's too: it is taken once.
+  helper.calls = []
+  const shared = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11, { afterShot: true }), pressIn(13, { afterShot: true })] }) as PicturedBatch
+  const [first, last] = shared.results.map(r => (r.result as Pictured).afterShot)
+  assert.deepEqual([actsAndPictures(helper), first, last, shared.afterShot], [['act 11', 'capture 11', 'act 13', 'capture 13'], pictureOf(first!.shot), pictureOf(last!.shot), last])
+  assert.notEqual(first!.shot, last!.shot)
+  // Steps that ran after that act may have waited for the window to change, so then the batch takes its own when it ends.
+  helper.calls = []
+  const waited = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11, { afterShot: true }), { tool: 'desktop_ax', args: { window: 11 } }] }) as PicturedBatch
+  assert.deepEqual([actsAndPictures(helper), waited.afterShot, waited.afterShot?.shot === waited.results[0]!.result.afterShot.shot], [['act 11', 'capture 11', 'capture 11'], pictureOf(waited.afterShot?.shot), false])
+  // A refused step's own picture is in its error, and is the batch's in the same way.
+  helper.calls = []
+  const refused = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [{ tool: 'desktop_act', args: { act: 'click', window: 11, target: { ref: 'e3' }, method: 'event', afterShot: true } }] }) as PicturedBatch
+  assert.deepEqual([refused.ok, actsAndPictures(helper), refused.afterShot], [false, ['act 11', 'capture 11'], refused.results[0]!.error.detail.afterShot])
+  assert.deepEqual(refused.afterShot, pictureOf(refused.afterShot?.shot))
+  // A compact step keeps it: it is what the step was asked for.
+  const compact = await callTool(rt, 'desktop_batch', { compact: true, steps: [pressIn(11, { afterShot: true })] }) as PicturedBatch
+  assert.deepEqual(['afterShot' in compact.results[0]!.result, 'raw' in compact.results[0]!.result, 'afterShot' in compact], [true, false, false])
+  // A batch with no act or intent has nothing to take a picture after, and is refused before a step runs.
+  helper.calls = []
+  await assert.rejects(callTool(rt, 'desktop_batch', { afterShot: true, steps: [{ tool: 'desktop_ax', args: { window: 11 } }] }), (e: unknown) => refusedAs('bad_request')(e) && (e as ScreenRefusal).message === 'A batch afterShot needs an act or intent')
+  assert.equal(helper.of('ax_tree').length, 0)
+
+  // Over MCP the picture is a path: no image is attached, for an act or for a batch.
+  const server = new McpServer(rt)
+  type Reply = { content: { type: string }[]; structuredContent: Pictured; isError: boolean }
+  const call = async (name: string, args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as Reply
+  for (const [name, args] of [['desktop_act', { ...pressIn(11).args, afterShot: true }], ['desktop_batch', { afterShot: true, steps: [pressIn(11)] }]] as const) {
+    const reply = await call(name, args)
+    assert.deepEqual([reply.content.map(c => c.type), reply.structuredContent.afterShot, reply.isError], [['text'], pictureOf(reply.structuredContent.afterShot.shot), false], name)
+  }
+  await rt.session.close()
+})
+
+test('--after-shot on takes a picture after every act and intent, in a batch too, and no call turns it off', async () => {
+  const auditPath = join(scratch, 'after-shot-audit.jsonl')
+  const { helper, rt } = await runtime({ afterShot: true, auditPath })
+  const without = await runtime()
+  assert.deepEqual([rt.session.afterShots, without.rt.session.afterShots], [true, false])
+  await without.rt.session.close()
+  const said = await callTool(rt, 'desktop_act', pressIn(11).args) as Pictured
+  const no = await callTool(rt, 'desktop_act', { ...pressIn(11).args, afterShot: false }) as Pictured
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', afterShot: false }) as Pictured
+  assert.deepEqual(actsAndPictures(helper), ['act 11', 'capture 11', 'act 11', 'capture 11', 'act 11', 'capture 11'])
+  // Every line of an act or an intent has the shot and the file it is in.
+  const lines = readFileSync(auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(l => l.event === 'screen.act' || l.event === 'intent.result')
+  assert.deepEqual(lines.map(l => [l.event, l.detail.shot, l.detail.path]), [['screen.act', said.afterShot.shot, SHOT], ['screen.act', no.afterShot.shot, SHOT], ['intent.result', intent.afterShot.shot, SHOT]])
+
+  // In a batch: one picture for each step that acted, none for a read, and none on top for the batch.
+  helper.calls = []
+  const batch = await callTool(rt, 'desktop_batch', { steps: [pressIn(11), { tool: 'desktop_ax', args: { window: 11 } }, pressIn(11, { afterShot: false })] }) as PicturedBatch
+  assert.deepEqual([actsAndPictures(helper), batch.results.map(r => 'afterShot' in r.result), 'afterShot' in batch], [['act 11', 'capture 11', 'act 11', 'capture 11'], [true, false, true], false])
+  // A batch that asks for one as well, and ends with an act, is given that act's: none is taken on top.
+  helper.calls = []
+  const both = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11), pressIn(11)] }) as PicturedBatch
+  assert.deepEqual([actsAndPictures(helper), both.afterShot], [['act 11', 'capture 11', 'act 11', 'capture 11'], both.results[1]!.result.afterShot])
+  // One that goes on reading after its last act asked for the window as the batch left it, and that is one picture more.
+  helper.calls = []
+  const read = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11), { tool: 'desktop_ax', args: { window: 11 } }] }) as PicturedBatch
+  assert.deepEqual([actsAndPictures(helper), read.afterShot?.shot === read.results[0]!.result.afterShot.shot], [['act 11', 'capture 11', 'capture 11'], false])
+  await rt.session.close()
+
+  // The option as it is written: on or off, for the server and for every command.
+  assert.deepEqual([runtimeOptionsFromArgv(['--after-shot', 'on']), runtimeOptionsFromArgv(['act', 'press', '--after-shot=off'])], [{ afterShot: true }, { afterShot: false }])
+  assert.deepEqual(serverOptionsFromArgv(['--after-shot', 'on', '--socket', 'off']), { afterShot: true, socket: 'off' })
+  // Any other word would be read as off, and a host that keeps a picture of every act would have none, unsaid.
+  for (const word of ['yes', 'true', '1']) {
+    assert.throws(() => serverOptionsFromArgv(['--after-shot', word]), (e: unknown) => e instanceof OptionError && e.message === '--after-shot expects on or off', word)
+    const mistyped = await runRefused('act', 'press', '--window', '11', '--target', 'e3', '--after-shot', word)
+    assert.deepEqual([mistyped.code, mistyped.out, mistyped.err.split('\n')[0]], [2, '', 'clara-screen: --after-shot expects on or off'], word)
+  }
+  // Left without its value it would be left out, and the pictures with it.
+  assert.throws(() => serverOptionsFromArgv(['--socket', 'off', '--after-shot']), (e: unknown) => e instanceof OptionError && e.message === '--after-shot needs a value')
+  assert.throws(() => runtimeOptionsFromArgv(['act', 'press', '--after-shot']), (e: unknown) => e instanceof OptionError && e.message === '--after-shot needs a value')
+  assert.throws(() => serverOptionsFromArgv(['--after-shot', '']), (e: unknown) => e instanceof OptionError && e.message === '--after-shot needs a value')
+  // The variable says it for a server whose command line a host does not write. The option wins, and a variable
+  // that is neither on nor off is not used, which health says.
+  process.env.CLARA_SCREEN_AFTER_SHOT = 'on'
+  try {
+    const [byVariable, byOption] = [await runtime(), await runtime({ afterShot: false })]
+    assert.deepEqual([byVariable.rt.session.afterShots, byOption.rt.session.afterShots, byVariable.rt.warnings], [true, false, []])
+    process.env.CLARA_SCREEN_AFTER_SHOT = 'yes'
+    const unread = await runtime()
+    assert.equal(unread.rt.session.afterShots, false)
+    assert.deepEqual((await callTool(unread.rt, 'desktop_health') as { warnings: string[] }).warnings, ['after shot: CLARA_SCREEN_AFTER_SHOT is "yes", not on or off, and was not used'])
+    for (const made of [byVariable, byOption, unread]) await made.rt.session.close()
+  } finally { delete process.env.CLARA_SCREEN_AFTER_SHOT }
 })

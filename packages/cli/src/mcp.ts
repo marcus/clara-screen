@@ -21,7 +21,7 @@ import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.t
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
-import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActKind, ActionClass, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.2.8'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -62,6 +62,8 @@ export interface RuntimeOptions {
   openSettleMs?: number
   /** `false` sends each tools/call result as its text block alone (CLARA_SCREEN_STRUCTURED_CONTENT=off). */
   structuredContent?: boolean
+  /** `true` takes a picture after every act and every intent, whatever a call says (CLARA_SCREEN_AFTER_SHOT=on). See SessionOptions.afterShot. */
+  afterShot?: boolean
 }
 
 /** Where shots are kept between CLI invocations unless told otherwise. */
@@ -112,9 +114,12 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   if (asked !== undefined && !colour) warnings.push(`colour: ${String(asked).slice(0, 40)} is not a hex colour such as #2f6fd0; using the one for this caller id`)
   const shotsGiven = options.shotsPath ?? env('CLARA_SCREEN_SHOTS_FILE') ?? (options.helper ? 'off' : defaultShotsPath())
   const shotsPath = shotsGiven === 'off' ? undefined : shotsGiven
+  const pictures = options.afterShot === undefined ? env('CLARA_SCREEN_AFTER_SHOT') : undefined
+  if (pictures !== undefined && pictures !== 'on' && pictures !== 'off') warnings.push(`after shot: CLARA_SCREEN_AFTER_SHOT is ${JSON.stringify(pictures)}, not on or off, and was not used`)
+  const afterShot = options.afterShot ?? pictures === 'on'
   const session = new DesktopSession({
     registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
-    ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
+    ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}), ...(afterShot ? { afterShot } : {}),
   })
   const copies = options.structuredContent === undefined ? env('CLARA_SCREEN_STRUCTURED_CONTENT') : undefined
   if (copies !== undefined && copies !== 'on' && copies !== 'off') warnings.push(`structured content: CLARA_SCREEN_STRUCTURED_CONTENT is ${JSON.stringify(copies)}, not on or off, and was not used`)
@@ -180,6 +185,7 @@ const EXPECT = {
   },
 }
 const REQUIRE_EFFECT = [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }]
+const AFTER_SHOT = { type: 'boolean', description: 'Take a picture of the window once this is done. afterShot in the result has its shot and path, or error when none could be taken; a refused act has it in error.detail. No image is attached and nobody is asked for it. None after a call that was refused before it was let through to the window.' }
 const STEP = {
   type: 'object', additionalProperties: false, required: ['tool'],
   properties: {
@@ -210,6 +216,7 @@ export const TOOLS: readonly ToolDef[] = [
         hint: { type: 'string', description: 'The instruction for a pointer model, instead of one built from the target.' },
         button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' }, submit: { type: 'boolean' },
         direction: { type: 'string', enum: ['down', 'up'] }, maxSteps: { type: 'integer' }, step: { type: 'number' }, timeoutMs: { type: 'integer' },
+        afterShot: AFTER_SHOT,
       },
     },
   },
@@ -277,6 +284,7 @@ export const TOOLS: readonly ToolDef[] = [
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since. Refused over DevTools (method cdp, or a headless page), where no act is held to one.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect. Refused over DevTools (method cdp, or a headless page), where no effect is read.' },
+        afterShot: AFTER_SHOT,
       },
     },
   },
@@ -304,6 +312,7 @@ export const TOOLS: readonly ToolDef[] = [
         steps: { type: 'array', minItems: 1, items: STEP },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
         expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), or a check that could not be made (code inconclusive). Read the window first.' },
+        afterShot: { type: 'boolean', description: 'One picture when the batch ends or stops, of the window its last act or intent step went to: afterShot on the result, as on desktop_act. Where the last step that ran took one for itself, it is that one. A step asks for its own in args.' },
       },
     },
   },
@@ -362,6 +371,8 @@ export interface BatchResult {
   verification?: Verification
   /** Over MCP: the look steps whose image is not attached, for the cap or because a later step wrote the same file. Each still has its path. */
   imagesOmitted?: number[]
+  /** The picture asked of the batch (`afterShot: true`): taken once when it ended or stopped, of the window its last act or intent step went to. */
+  afterShot?: AfterShot
   results: BatchStepResult[]
 }
 
@@ -418,6 +429,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   // Validate the envelope before running. Targets and refs are resolved on the desktop left by the previous step.
   const lastAct = steps.findLastIndex(s => isMutation(s?.tool))
   if (args.expect !== undefined && lastAct < 0) throw bad('A batch expect needs an act or intent')
+  if (args.afterShot === true && lastAct < 0) throw bad('A batch afterShot needs an act or intent')
   const anchors = new Set<number>()
   let anchor = -1
   const calls = steps.map((step, i): { tool: string; args: Args; requireEffect: boolean | 'changed' | undefined } => {
@@ -502,6 +514,13 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   let focusRestored: boolean | undefined
   let focusNote: string | undefined
   let verification: Verification | undefined
+  // For the picture asked of the batch: the window its last act or intent step went to, and the picture the last
+  // step that ran took for itself, when that step was an act or intent that has one. A batch that asks for none
+  // keeps neither.
+  const pictured = args.afterShot === true
+  let acted: number | undefined
+  let own: AfterShot | undefined
+  let afterShot: AfterShot | undefined
   let resolveOpened: Awaited<ReturnType<DesktopSession['watchOpened']>> | undefined
   // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
   // focus does not go back to the previous app (and close a context menu) between steps. Given back once at the end.
@@ -539,6 +558,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           // given back.
           if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
+        if (pictured && isMutation(call.tool)) acted = windowOf(input)
         const result = await callTool(runtime, call.tool, input, cancelled)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
             result.backendUsed === 'foreground' || result.backendUsed === 'vla+foreground' ||
@@ -575,11 +595,16 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         entry.error = { ...failure, message: `This batch held the foreground for its limit of ${Math.round(Number(failure.detail.heldMs) / 1000)} s, which ended it at steps[${i}], and the foreground has been given back. Split the batch: look at what steps[${i}] left, then run it and the steps after it in another`, detail: { ...failure.detail, step: i } }
       }
       results.push(entry)
+      if (pictured) own = isMutation(call.tool) ? ownAfterShot(entry) : undefined
       // continueOnError is for a step that did nothing. One whose reply was lost may have run, and one whose check
       // could not be made, or whose value went into another field, did run: the steps after it were planned for a
       // window it may have changed, so the batch ends there. The step's error says what to read.
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry)) break }
     }
+    // The one picture asked of the batch, of the window its last act or intent went to, taken before a foreground
+    // the batch holds is given back. Where the last step that ran took one for itself, that is this picture already
+    // and none is added: so a session that takes one after every act adds none for a batch that ends with an act.
+    if (pictured && acted !== undefined && !cancelled?.aborted) afterShot = own ?? await runtime.session.lookAfter(runtime.caller, acted)
   }, restored => { ({ focusRestored, focusNote } = runtime.session.handback(runtime.caller, restored)) }, focusWindow).catch(error => {
     if (!(error instanceof InitialFocusRefusal)) throw error
     tookFocus = error.tookFocus
@@ -592,12 +617,18 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     ...(focusNote !== undefined ? { focusNote } : {}),
     ...(focusError ? { error: focusError } : {}),
     ...(verification ? { verification } : {}),
+    ...(afterShot ? { afterShot } : {}),
     ok: !focusError && failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
     ...(unverified.length ? { unverified } : {}),
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
   }
 }
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message)
+/** The picture a step took for itself (`afterShot`): on its result, or in the detail of the refusal an act threw. */
+function ownAfterShot(entry: BatchStepResult): AfterShot | undefined {
+  const from = isObject(entry.result) ? entry.result.afterShot : entry.error?.detail?.afterShot
+  return isObject(from) ? from as AfterShot : undefined
+}
 
 /**
  * The image blocks for a batch's look steps, as a desktop_look on its own attaches its image: a model that cannot
@@ -1089,7 +1120,10 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   for (const key of stray) { const near = meant?.[kind]?.[key]; if (near) suggestions[key] = near }
   // What this kind takes, beside the key that names the kind: the call has that one, or it would not be here.
   // settleMs and generation are every kind's for a window and none's for a page, where a dialog always is.
-  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
+  // afterShot is every kind's too and says nothing of what the act does. This sentence is held to 200 bytes, and
+  // the longest would pass them with it, so it is not listed here. The refusal of a key that the tool does not
+  // take at all names every key of the tool, this one among them.
+  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && key !== 'afterShot' && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
     && !(tool === 'desktop_act' && (key === 'settleMs' || key === 'generation') && (toPage(args) || kind === 'dialog')))
   // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
   const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
@@ -1277,7 +1311,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       args = intentArgs(args)
       if (!INTENT_VERBS.includes(args.verb as Intent['verb'])) throw bad(`verb is one of ${INTENT_VERBS.join(', ')}`)
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
-      const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
+      const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs', 'afterShot'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = menuPathOf(picked.path)
       intentNeeds(picked)
@@ -1320,7 +1354,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
-      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
+      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive', 'afterShot'])
       // One string is a list of one, for the helper and a page alike. The helper reads a string itself and a page
       // pressed it letter by letter. It is not split here: how a written sequence divides is the helper's to say.
       if (args.act === 'keys' && typeof picked.keys === 'string') picked.keys = [picked.keys]
@@ -1628,7 +1662,7 @@ export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream 
 export class OptionError extends Error {}
 
 /** The runtime's options, each with a value: what the server takes, and every command of the CLI. */
-export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file']
+export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file', 'after-shot']
 /** All the server takes: those and, after them, one that the server alone reads. The mcp command lists such a one as its own. */
 export const SERVER_OPTIONS: readonly string[] = [...RUNTIME_OPTIONS, 'structured-content']
 
@@ -1649,8 +1683,8 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     const eq = arg.indexOf('=')
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1]
-    // An option with no value after it is left out, except the one whose absence would go unsaid.
-    if (value === undefined) { if (name === 'structured-content') throw new OptionError('--structured-content needs a value'); continue }
+    // An option with no value after it is left out, except the two whose absence would go unsaid.
+    if (value === undefined) { if (name === 'structured-content' || name === 'after-shot') throw new OptionError(`--${name} needs a value`); continue }
     // Nothing where a value goes, as a shell variable that is not set leaves it, is no value: read as one it was
     // the default profile or helper, and for --policy no policy file at all.
     if (value === '' && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
@@ -1676,6 +1710,10 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
         options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
       case 'shots-file': options.shotsPath = value; used(); break
+      case 'after-shot':
+        // Any other word would be read as off, and a host that keeps a picture of every act would have none, unsaid.
+        if (value !== 'on' && value !== 'off') throw new OptionError('--after-shot expects on or off')
+        options.afterShot = value === 'on'; used(); break
       case 'structured-content':
         // Any other word would be read as on, and a mistyped off would go on sending both copies unsaid.
         if (value !== 'on' && value !== 'off') throw new OptionError('--structured-content expects on or off')
