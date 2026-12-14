@@ -2219,6 +2219,17 @@ test('act on a named target that is not in view finds it past the visible part, 
   const arrived = await callTool(e.rt, 'desktop_act', press) as Record<string, any>
   assert.deepEqual(['offscreen' in arrived, e.helper.of('act').map(x => x.act)], [false, ['press', 'press']])
   e.rt.session.close()
+
+  // A bare name on desktop_intent: a button in view that only holds the words gives way to the one of that very name below the fold.
+  const g = await rig()
+  const weak = 'e3 AXButton "Send order later" press\n'
+  g.helper.tree = f => f.offscreen ? { text: weak + line, refs: 2, truncated: false, generation: 1 } : { text: weak, refs: 1, truncated: false, generation: 1, offscreen: 5 }
+  const taken = await callTool(g.rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Send order' }) as Record<string, any>
+  assert.deepEqual([taken.ok, taken.backendUsed, taken.detail?.ref, taken.detail?.offscreen, taken.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
+  assert.deepEqual(g.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
+  assert.deepEqual(g.helper.of('act').map(x => [x.act, x.target.ref]), [['action', 'e9'], ['press', 'e9']])
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless its match in view is exact/)
+  g.rt.session.close()
 })
 
 test('desktop_ax surfaces a sheet parent without reusing its refs or claiming absence', async () => {

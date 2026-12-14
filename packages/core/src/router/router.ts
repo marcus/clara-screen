@@ -321,10 +321,11 @@ export class IntentRouter {
    * that nothing matched, which the next route may still find its own way. A name that fits several elements, or
    * an exact name that is not one element, ends the intent with their lines (Unresolved).
    *
-   * A named target that nothing in view matches is looked for once past the visible part of the window, by the same
-   * rule: one element there is the target, several alike are the candidates. One found there is brought into view
-   * before the act where it can scroll itself there. Under a target policy it is not: every helper act is approved
-   * on its own there, so none is slipped in ahead of the one asked for, and the act goes to the element where it is.
+   * A named target is looked for once past the visible part of the window unless its match in view is exact
+   * (AxBackend.named, AxBackend.only), by the same rule: one element there is the target, several alike are the
+   * candidates. One found there is brought into view before the act where it can scroll itself there. Under a
+   * target policy it is not: every helper act is approved on its own there, so none is slipped in ahead of the one
+   * asked for, and the act goes to the element where it is.
    */
   private async axRef(window: number, t: TargetSpec, ctx: CheckedRoute, options: { menubar?: boolean; prefer?: readonly string[] } = {}): Promise<AxHit | undefined> {
     if (t.ref) return { ref: t.ref }

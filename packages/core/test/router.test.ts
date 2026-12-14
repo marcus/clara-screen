@@ -774,6 +774,76 @@ test('out of view a name stands for one element or none, as in view: several ali
   assert.equal(g.desktop.of('ax_tree').length, 1)
 })
 
+test('a weak match in view does not hide the element of that very name below the fold: a name is looked for past the view unless its match in view is exact', async () => {
+  const far = (view: string[], below: string[], capable = true) => {
+    const rig = setup()
+    const top = ['e1 AXWindow "Orders"', ...view].join('\n')
+    rig.desktop.tree = (_window, f) => f.offscreen ? [top, ...below].join('\n') : top
+    rig.desktop.outside = capable ? 5 : 0
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ...(capable ? { ax_offscreen: true } : {}) } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return rig
+  }
+  const reads = (rig: ReturnType<typeof far>) => rig.desktop.of('ax_tree').map(t => t.offscreen ?? false)
+  const later = '  e3 AXButton "Send order later" press @20,60 160×24', now = '  e4 AXButton "Send order now" press @20,90 160×24'
+  const exact = '  e40 AXButton "Send order" press offscreen @20,860 120×24', form = '  e41 AXButton "Send order form" press offscreen @20,900 160×24'
+
+  // In view a button whose label only holds the words, below the fold the button of that name: the name means the second.
+  const a = far([later], [exact])
+  const hit = await a.router.click(MAIL, 'Send order')
+  assert.deepEqual([hit.ok, hit.backendUsed, hit.detail?.ref, hit.detail?.offscreen, hit.detail?.scrolledIntoView], [true, 'ax', 'e40', true, true])
+  assert.deepEqual(reads(a), [false, true])
+  assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.name, x.target.ref]), [['action', 'scroll_to', 'e40'], ['press', undefined, 'e40']])
+
+  // The element of that name is in view: it is the target, and nothing is read past it, whatever is there.
+  const b = far(['  e3 AXButton "Send order" press @20,60 160×24', now], [exact])
+  const near = await b.router.click(MAIL, 'Send order')
+  assert.deepEqual([near.ok, near.detail?.ref, 'offscreen' in near.detail!], [true, 'e3', false])
+  assert.deepEqual(reads(b), [false])
+
+  // Nothing past the view has the very name either: what was the target in view still is, whatever else holds the words there.
+  const c = far([later], [form])
+  const weak = await c.router.click(MAIL, 'Send order')
+  assert.deepEqual([weak.ok, weak.detail?.ref, 'offscreen' in weak.detail!], [true, 'e3', false])
+  assert.deepEqual(reads(c), [false, true])
+
+  // Two in view that only hold the words were candidates. With the very name below the fold, that one is the target.
+  const d = far([later, now], [exact, form])
+  const settled = await d.router.click(MAIL, 'Send order')
+  assert.deepEqual([settled.ok, settled.detail?.ref, settled.detail?.offscreen], [true, 'e40', true])
+  // Without it they still are, as the lines in view, and what holds the words below the fold is not added to them.
+  const e = far([later, now], [form])
+  const open = await e.router.click(MAIL, 'Send order')
+  assert.deepEqual([open.ok, open.error?.code, open.error?.message], [false, 'not_found', '2 AXButton elements match "Send order". Aim at one by its ref.'])
+  assert.deepEqual(open.error?.detail, { matches: 2, candidates: [later.trim(), now.trim()] })
+  assert.equal(e.desktop.of('act').length, 0)
+
+  // Two of the very name below the fold are not one element: they are the candidates, and the weak match in view is not pressed in their place.
+  const twin = '  e44 AXButton "Send order" press offscreen @20,1460 120×24'
+  const f = far([later], [exact, twin])
+  const two = await f.router.click(MAIL, 'Send order')
+  assert.deepEqual([two.ok, two.error?.code, two.error?.message], [false, 'not_found', '2 AXButton elements match "Send order". Aim at one by its ref.'])
+  assert.deepEqual(two.error?.detail, { matches: 2, candidates: [exact.trim(), twin.trim()], offscreen: true })
+  assert.equal(f.desktop.of('act').length, 0)
+
+  // The order of kinds holds across the fold as in view: a field that holds the words is taken before a text of that name.
+  const g = far(['  e5 AXTextField "Berth number" value="" @90,60 300×24'], ['  e30 AXStaticText "Berth" offscreen @20,900 60×24'])
+  const set = await g.router.setField(MAIL, { name: 'Berth' }, '12')
+  assert.deepEqual([set.ok, set.detail?.ref, 'offscreen' in set.detail!], [true, 'e5', false])
+
+  // A role alone names nothing more exactly than the one element in view that has it.
+  const h = far(['  e5 AXTextField "Berth number" value="" @90,60 300×24'], ['  e31 AXTextField "Pier" value="" offscreen @90,900 300×24'])
+  const field = await h.router.click(MAIL, { role: 'AXTextField' })
+  assert.deepEqual([field.ok, field.detail?.ref], [true, 'e5'])
+  assert.deepEqual(reads(h), [false])
+
+  // A helper that does not read past the view is asked once, and the match in view is the target as it was.
+  const old = far([later], [exact], false)
+  const plain = await old.router.click(MAIL, 'Send order')
+  assert.deepEqual([plain.ok, plain.detail?.ref], [true, 'e3'])
+  assert.deepEqual(reads(old), [false])
+})
+
 test('scroll_until asks text that is in the tree but out of view to show itself, and believes only what is then in view', async () => {
   const rig = setup()
   rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n    e40 AXStaticText "Message 40" offscreen` : TREE

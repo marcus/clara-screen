@@ -186,6 +186,17 @@ export function exactAxTarget(read: AxNamedRead, query: { window: number; exactN
   return { message, detail: { matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) } }
 }
 
+/** Whether a label or a value of the node satisfies `test`, each compared as a name is (`fold`). */
+const has = (n: AxNode, test: (s: string) => boolean): boolean => test(fold(n.label)) || (n.value !== undefined && test(fold(n.value)))
+/**
+ * Whether a match is exact: its label or its value is the whole of what the query names. A query that names nothing
+ * (a role alone) is matched exactly by every element of that role.
+ */
+function isExactAxMatch(node: AxNode, query: AxQuery): boolean {
+  const want = fold(query.name ?? query.text ?? '')
+  return !want || has(node, s => s === want)
+}
+
 /** matchAxNodes, with what set each match's place. */
 function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions) {
   const want = fold(query.name ?? query.text ?? '')
@@ -198,7 +209,6 @@ function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchO
   type Ranked = ReturnType<typeof rank>
   const order = (a: Ranked, b: Ranked): number => b.top - a.top || a.tier - b.tier || Number(b.exact) - Number(a.exact) || b.surface - a.surface || a.index - b.index
   if (!want) return role ? pool.map((n, i) => rank(n, i, true)).sort(order) : []
-  const has = (n: AxNode, test: (s: string) => boolean): boolean => test(fold(n.label)) || (n.value !== undefined && test(fold(n.value)))
   const ranked = pool.flatMap((n, i) => has(n, s => s === want) ? [rank(n, i, true)] : has(n, s => s.includes(want)) ? [rank(n, i, false)] : []).sort(order)
   const best = ranked.find(r => r.exact)
   if (!best) return ranked
@@ -227,6 +237,24 @@ export class AxBackend implements CapabilityBackend {
   tree(options: AxTreeOptions): Promise<AxTreeReply> { return this.helper.axTree(options) }
 
   /**
+   * The matches of a query in what is in view, best first, and `past`: the same search once more, past the visible
+   * part of the window, whose matches there are marked `offscreen`. `past` is there only when the read in view left
+   * elements outside it. Only a helper that reads past the visible part counts what it left there, so the count is
+   * also the go-ahead.
+   */
+  private async search(window: number, query: AxQuery, options: AxFindOptions): Promise<{ found: AxNode[]; past?: () => Promise<AxNode[]> }> {
+    const words = query.name ?? query.text
+    if (!words && !query.role) return { found: [] }
+    const read = (offscreen: boolean) => this.helper.axTree({
+      window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
+      ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}), maxBytes: 16 * 1024,
+    })
+    const match = (reply: AxTreeReply) => matchAxNodes(parseAxText(reply.text), query, options.menubar ? { surfaces: false } : {})
+    const reply = await read(false)
+    return { found: match(reply), ...(reply.offscreen ? { past: async () => match(await read(true)) } : {}) }
+  }
+
+  /**
    * Elements matching a query, best match first (see matchAxNodes). Empty when nothing matches. The search is of what
    * is in view. With `offscreen`, a search that finds nothing there and left elements outside the visible part of the
    * window looks once more, past it: those matches are marked `offscreen`. For a caller that will act on what it
@@ -234,17 +262,8 @@ export class AxBackend implements CapabilityBackend {
    */
   async findAll(window: number, query: AxQuery, options: AxFindOptions = {}): Promise<AxNode[]> {
     if (query.ref) return [{ ref: query.ref, role: query.role ?? '', label: query.name ?? '', depth: 0, rest: '' }]
-    const words = query.name ?? query.text
-    if (!words && !query.role) return []
-    const read = (offscreen: boolean) => this.helper.axTree({
-      window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
-      ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}), maxBytes: 16 * 1024,
-    })
-    const match = (reply: AxTreeReply) => matchAxNodes(parseAxText(reply.text), query, options.menubar ? { surfaces: false } : {})
-    const reply = await read(false)
-    const found = match(reply)
-    // Only a helper that reads past the visible part counts what it left there, so the count is also the go-ahead.
-    return found.length || !options.offscreen || !reply.offscreen ? found : match(await read(true))
+    const { found, past } = await this.search(window, query, options)
+    return found.length || !options.offscreen || !past ? found : past()
   }
 
   async find(window: number, query: AxQuery, options: AxFindOptions = {}): Promise<AxNode | undefined> {
@@ -271,17 +290,29 @@ export class AxBackend implements CapabilityBackend {
   /**
    * The one element a query means: its best match, when no other match is like it (see bestAxNodes). Nothing when
    * nothing matches. When several are alike, none of them is taken: they come back as lines to choose from.
+   *
+   * With `offscreen`, the name is looked for once past the visible part of the window unless its best match in view
+   * is exact. A match there that is exact is then what the name means, one element or several alike: an element that
+   * only holds the words must not hide the one of that very name below the fold. Where nothing there is exact, the
+   * answer in view stands as it was, and what merely holds the words out of view counts only when nothing in view
+   * matched at all. An exact match in view is the target, and nothing is read past it.
    */
   async only(window: number, query: AxQuery, options: AxFindOptions & { prefer?: readonly string[] } = {}): Promise<AxFound | AxUnresolved | undefined> {
     if (query.ref) return { ref: query.ref }
-    const found = await this.findAll(window, query, options)
-    const alike = bestAxNodes(found, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
-    const best = alike[0], words = query.name ?? query.text
-    if (!best) return undefined
+    const best = (nodes: readonly AxNode[]) => bestAxNodes(nodes, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
+    const exact = (nodes: readonly AxNode[]) => nodes.length > 0 && isExactAxMatch(nodes[0]!, query)
+    const { found, past } = await this.search(window, query, options)
+    let alike = best(found)
+    if (options.offscreen && past && !exact(alike)) {
+      const there = best(await past())
+      if (!alike.length || exact(there)) alike = there
+    }
+    const first = alike[0], words = query.name ?? query.text
+    if (!first) return undefined
     // Out of view is said of the one element found there, and of candidates when every one of them is there.
-    if (alike.length === 1) return { ref: best.ref, line: axLine(best), ...(best.offscreen ? { offscreen: true as const } : {}) }
+    if (alike.length === 1) return { ref: first.ref, line: axLine(first), ...(first.offscreen ? { offscreen: true as const } : {}) }
     return {
-      message: words ? `${alike.length} ${best.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${alike.length} elements have role ${best.role}. Aim at one by its ref, or add a name.`,
+      message: words ? `${alike.length} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${alike.length} elements have role ${first.role}. Aim at one by its ref, or add a name.`,
       detail: { matches: alike.length, candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },
     }
   }
