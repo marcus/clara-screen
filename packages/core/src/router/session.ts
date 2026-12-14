@@ -1210,17 +1210,32 @@ export class DesktopSession {
     return helper
   }
 
-  /** A shot pixel as a point in the window; refs and window points pass through. A picture the owner has used the window since is stale. */
-  private target(input: PointInput, info: WindowInfo): ActTarget {
-    if (!isObject(input) || !('ref' in input || 'point' in input || 'shot' in input)) throw new ScreenRefusal('bad_request', 'a target is {ref}, {point: {x, y}} or {shot, x, y}')
-    if (!isShotPoint(input)) return input
-    return { point: windowPoint(this.shots.get(input.shot), input, info, this.usedAt.get(info.window), info.generation) }
+  /**
+   * A pixel of an earlier look as a point in the window as it is now, for input that will be sent there. Refused as
+   * stale when the window changed since the picture, when its owner used it since as far as the helper said, and when
+   * a scroll sent through this tool moved its content since. That last one is certain: it waits for no report.
+   */
+  private pixel(p: ShotPoint, info: WindowInfo, caller: Caller): Point {
+    const shot = this.shots.get(p.shot)
+    const point = windowPoint(shot, p, info, this.usedAt.get(info.window), info.generation)
+    if (shot.scrolled !== undefined) {
+      const whose = shot.scrolled === caller.id ? 'your own scroll' : 'a scroll by another caller'
+      throw new ScreenRefusal('stale_shot', `${whose} moved the content of window ${info.window} after shot ${shot.id}; look again`, { retryable: true, detail: { window: info.window, reason: 'scrolled' } })
+    }
+    return point
   }
 
-  private spec(input: TargetInput, info: WindowInfo): TargetInput {
+  /** A shot pixel as a point in the window; refs and window points pass through. */
+  private target(input: PointInput, info: WindowInfo, caller: Caller): ActTarget {
+    if (!isObject(input) || !('ref' in input || 'point' in input || 'shot' in input)) throw new ScreenRefusal('bad_request', 'a target is {ref}, {point: {x, y}} or {shot, x, y}')
+    if (!isShotPoint(input)) return input
+    return { point: this.pixel(input, info, caller) }
+  }
+
+  private spec(input: TargetInput, info: WindowInfo, caller: Caller): TargetInput {
     if (typeof input !== 'object' || input === null || !input.shotPoint) return input
     const { shotPoint, ...rest } = input
-    return { ...rest, point: windowPoint(this.shots.get(shotPoint.shot), shotPoint, info, this.usedAt.get(info.window), info.generation) } satisfies TargetSpec
+    return { ...rest, point: this.pixel(shotPoint, info, caller) } satisfies TargetSpec
   }
 
   /**
@@ -1260,7 +1275,7 @@ export class DesktopSession {
       // A picture that went stale is refused before a person is asked to approve the click it aims.
       await this.authorize(caller, actionClass, info, describe, undefined, () => {
         try {
-          for (const aim of [target, to, ...(path ?? [])].filter((t): t is ShotPoint => isObject(t) && 'shot' in t)) this.target(aim, info)
+          for (const aim of [target, to, ...(path ?? [])].filter((t): t is ShotPoint => isObject(t) && 'shot' in t)) this.target(aim, info, caller)
         } catch (error) {
           this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
           throw error
@@ -1287,11 +1302,11 @@ export class DesktopSession {
         }
         resolved = { ref: tree.uniqueRef }
         rest.generation ??= tree.generation
-      } else if (target) resolved = this.target(target, info)
+      } else if (target) resolved = this.target(target, info, caller)
       const points = {
         ...(resolved ? { target: resolved } : {}),
-        ...(to ? { to: this.target(to, info) } : {}),
-        ...(path ? { path: path.map(p => this.target(p, info)) } : {}),
+        ...(to ? { to: this.target(to, info, caller) } : {}),
+        ...(path ? { path: path.map(p => this.target(p, info, caller)) } : {}),
       }
       const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
       if (foreground && !guarded) leave = await this.enterForeground(caller, describe)
@@ -1301,15 +1316,20 @@ export class DesktopSession {
         if (foreground) leave = await this.enterForeground(caller, facts.act)
       }) : undefined
       const page = this.registry.cdpFor(request.window)
+      // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.
+      const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       try {
         result = method === 'cdp' || (page && request.window < 0)
           ? await this.actOnPage(request.window, { ...rest, ...points })
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
-        if (!verify || !(error instanceof ScreenRefusal) || !['timeout', 'unavailable'].includes(error.code)) throw error
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
+        const lost = error instanceof ScreenRefusal && ['timeout', 'unavailable'].includes(error.code)
+        if (lost && scrolls) this.shots.noteScroll(request.window, caller.id)
+        if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
       }
+      if (scrolls && !result.error && !result.blockedBy) this.shots.noteScroll(request.window, caller.id)
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }
@@ -1454,7 +1474,7 @@ export class DesktopSession {
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
       const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }))
       if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
-      routed = this.withPoints(intent, info)
+      routed = this.withPoints(intent, info, caller)
       lease = await this.lease(caller, intent.window)
       if (intent.expect !== undefined) verify = await this.prepareVerification(caller, info, intent.expect, 'target' in intent ? intent.target : undefined)
     } catch (error) {
@@ -1471,6 +1491,7 @@ export class DesktopSession {
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
+      scrolled: () => { this.shots.noteScroll(intent.window, caller.id) },
       gate: async step => {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
@@ -1528,11 +1549,11 @@ export class DesktopSession {
     return result
   }
 
-  private withPoints(intent: Intent, info: WindowInfo): Intent {
+  private withPoints(intent: Intent, info: WindowInfo, caller: Caller): Intent {
     switch (intent.verb) {
-      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info) }
-      case 'drag': return { ...intent, from: this.spec(intent.from, info), to: this.spec(intent.to, info) }
-      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info) } : intent
+      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info, caller) }
+      case 'drag': return { ...intent, from: this.spec(intent.from, info, caller), to: this.spec(intent.to, info, caller) }
+      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info, caller) } : intent
       default: return intent
     }
   }

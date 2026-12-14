@@ -958,6 +958,111 @@ test('a picture is stale once the owner has used its window, for every way its p
   await session.close()
 })
 
+test('a scroll the session sent makes the pictures of that window stale, for certain and whatever the helper reports', async () => {
+  const { desktop, session } = sessionFor()
+  const click = (shot: string, window = MAIL, who = alice) => session.act(who, { act: 'click', window, target: { shot, x: 400, y: 300 }, method: 'event' })
+  const scroll = () => session.act(alice, { act: 'scroll', window: MAIL, target: { point: { x: 400, y: 300 } }, dy: -5, method: 'event' })
+  const own = (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).retryable === true && (e as ScreenRefusal).detail?.reason === 'scrolled'
+    && /^your own scroll moved the content of window 11 after shot shot_[\w-]+; look again$/.test((e as Error).message)
+  const before = await session.look(alice, { window: MAIL })
+  const theirs = await session.look(bob, { window: MAIL })
+  const notes = await session.look(alice, { window: NOTES })
+  await click(before.shot)
+
+  // The helper says nothing about input here: the session knows what it sent.
+  await scroll()
+  const sent = desktop.of('act').length
+  await assert.rejects(click(before.shot), own)
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { ref: 'e3' }, to: { shot: before.shot, x: 400, y: 300 } }), own)
+  const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: { shot: before.shot, x: 400, y: 300 } }, strategy: 'event' })
+  assert.deepEqual([intent.ok, intent.error?.code, intent.error?.detail?.reason], [false, 'stale_shot', 'scrolled'])
+  assert.equal(desktop.of('act').length, sent, 'nothing was sent')
+  // Another window's picture is as good as it was, and a picture taken after the scroll is good.
+  await click(notes.shot, NOTES)
+  const after = await session.look(alice, { window: MAIL })
+  await click(after.shot)
+  // Another caller's picture of the window shows content that moved too, and is told whose scroll it was.
+  await session.release(alice, MAIL)
+  await assert.rejects(click(theirs.shot, MAIL, bob), (e: unknown) => refusal('stale_shot')(e) && /^a scroll by another caller moved the content of window 11 after shot/.test((e as Error).message))
+  await session.release(bob, MAIL)
+
+  // Bringing an element into view is a scroll: the named action, and the element's own scroll actions.
+  await session.act(alice, { act: 'action', window: MAIL, target: { ref: 'e8' }, name: 'scroll_to' })
+  await assert.rejects(click(after.shot), own)
+  const paged = await session.look(alice, { window: MAIL })
+  await session.act(alice, { act: 'action', window: MAIL, target: { ref: 'e7' }, name: 'AXScrollDownByPage' })
+  await assert.rejects(click(paged.shot), own)
+  // Another action is not.
+  const menu = await session.look(alice, { window: MAIL })
+  await session.act(alice, { act: 'action', window: MAIL, target: { ref: 'e3' }, name: 'menu' })
+  await click(menu.shot)
+
+  // A scroll that was refused, or that another window took, moved nothing here.
+  desktop.onAct = f => { if (f.act === 'scroll') throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: f.method ?? 'auto' } }
+  await assert.rejects(scroll(), refusal('needs_foreground'))
+  await click(menu.shot)
+  desktop.onAct = f => f.act === 'scroll' ? { method_used: 'event', blocked_by: { window: NOTES, title: 'Notes' } } : { method_used: f.method ?? 'auto' }
+  assert.ok((await scroll()).blockedBy)
+  await click(menu.shot)
+  // One whose reply was lost may have been delivered.
+  desktop.onAct = f => { if (f.act === 'scroll') throw new ScreenRefusal('timeout', 'the helper did not answer'); return { method_used: f.method ?? 'auto' } }
+  await assert.rejects(scroll(), refusal('timeout'))
+  await assert.rejects(click(menu.shot), own)
+  await session.close()
+})
+
+test('scroll_until makes the pictures of its window stale when it scrolled, and leaves them when the text was already in view', async () => {
+  const { desktop, session } = sessionFor({ config: { callers: { 'agent-b': 'readonly' } } })
+  const click = (shot: string) => session.act(alice, { act: 'click', window: MAIL, target: { shot, x: 400, y: 300 }, method: 'event' })
+  const until = (targetText: string, strategy?: 'event') => session.intent(alice, { verb: 'scroll_until', window: MAIL, targetText, ...(strategy ? { strategy } : {}) })
+  // "Message 1" is in the tree already: checked by the event route, nothing is scrolled.
+  const first = await session.look(alice, { window: MAIL })
+  const seen = await until('Message 1', 'event')
+  assert.deepEqual([seen.ok, seen.detail?.steps, desktop.of('act').length], [true, 0, 0])
+  await click(first.shot)
+  // The accessibility route asks the scroll area to show it: that may move the content.
+  const direct = await until('Message 1')
+  assert.deepEqual([direct.ok, direct.backendUsed], [true, 'ax'])
+  await assert.rejects(click(first.shot), refusal('stale_shot'))
+  // Step by step until the text appears.
+  let scrolls = 0
+  desktop.onAct = f => { if (f.act === 'scroll') scrolls += 1; return { method_used: f.method ?? 'auto' } }
+  desktop.tree = () => ['e1 AXWindow "Inbox"', `  e8 AXStaticText "Message ${scrolls + 1}"`, ...(scrolls >= 2 ? ['  e9 AXStaticText "Message 40"'] : [])].join('\n')
+  const second = await session.look(alice, { window: MAIL })
+  const found = await until('Message 40')
+  assert.deepEqual([found.ok, found.backendUsed, found.detail?.steps], [true, 'window_event', 2])
+  await assert.rejects(click(second.shot), refusal('stale_shot'))
+  // To the end without finding it: the content moved all the same.
+  desktop.tree = 'e1 AXWindow "Inbox"\n  e8 AXStaticText "Message 1"'
+  const third = await session.look(alice, { window: MAIL })
+  const missed = await until('Message 99')
+  assert.deepEqual([missed.ok, missed.error?.code, missed.error?.detail?.reason, scrolls], [false, 'not_found', 'end_reached', 4])
+  await assert.rejects(click(third.shot), refusal('stale_shot'))
+  // Refused before any route ran: nothing moved.
+  const fourth = await session.look(alice, { window: MAIL })
+  const sent = desktop.of('act').length
+  assert.equal((await session.intent(bob, { verb: 'scroll_until', window: MAIL, targetText: 'Message 99' })).error?.code, 'policy_denied')
+  assert.equal(desktop.of('act').length, sent)
+  await click(fourth.shot)
+  await session.close()
+
+  // A page: every wheel step counts, and a text that is in view already moves nothing.
+  const on = async (page: ReturnType<typeof fakePage>, vla?: VlaBackend) => {
+    const s = sessionFor({ page: page.cdp, ...(vla ? { vla } : {}) })
+    s.desktop.tree = 'e1 AXWindow "Inbox"'
+    const picture = await s.session.look(alice, { window: MAIL })
+    const run = await s.session.intent(alice, { verb: 'scroll_until', window: MAIL, targetText: 'Chapter 9', ...(vla ? { strategy: 'vla' as const } : {}) })
+    const after = await s.session.act(alice, { act: 'click', window: MAIL, target: { shot: picture.shot, x: 400, y: 300 }, method: 'event' }).then(() => 'sent', (e: unknown) => (e as ScreenRefusal).code)
+    await s.session.close()
+    return [run.ok, run.backendUsed, run.detail?.steps, page.log.filter(l => l.startsWith('wheel')).length, after]
+  }
+  assert.deepEqual(await on(fakePage({ visibleAfter: 2 })), [true, 'cdp', 2, 2, 'stale_shot'])
+  assert.deepEqual(await on(fakePage({ visibleAfter: 0 })), [true, 'cdp', 0, 0, 'sent'])
+  // A pointer model that was asked to scroll: whatever it reports, the content may be somewhere else now.
+  const led = await on(fakePage({ visibleAfter: 0 }), pointerModel({ rows: () => [[0.5, 0.5, 0, 0, -1]], status: 'complete' }).vla)
+  assert.deepEqual([led[0], led[1], led[4]], [true, 'vla', 'stale_shot'])
+})
+
 test('a stale picture is refused before anyone is asked to approve its click, and a rule that denies still answers first', async () => {
   let clock = 10_000
   const asked: ApprovalRequest[] = []

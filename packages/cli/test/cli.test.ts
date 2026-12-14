@@ -664,6 +664,51 @@ test('the owner using a window makes its pictures stale over MCP and in a batch,
   await three.rt.session.close()
 })
 
+test('a scroll the caller sent makes its pictures of that window stale: over MCP, in a batch, and from one command to the next', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const server = new McpServer(rt)
+  const call = async (name: string, args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as { isError: boolean; structuredContent: any }
+  const look = async (): Promise<string> => (await call('desktop_look', { window: 11, image: false })).structuredContent.shot
+  const click = (shot: string) => ({ act: 'click', window: 11, target: `shot:${shot}:400,300`, method: 'event' })
+  const scroll = { act: 'scroll', window: 11, target: 'point:400,300', dy: -5, method: 'event' }
+  const first = await look()
+  assert.equal((await call('desktop_act', click(first))).isError, false)
+  assert.equal((await call('desktop_act', scroll)).isError, false)
+  const stale = (await call('desktop_act', click(first))).structuredContent.error
+  assert.deepEqual([stale.code, stale.retryable, stale.detail], ['stale_shot', true, { window: 11, reason: 'scrolled' }])
+  assert.match(stale.message, /^your own scroll moved the content of window 11 after shot shot_[\w-]+; look again$/)
+  // A batch that scrolls and then clicks by a picture from before stops at the click.
+  const second = await look()
+  const batch = await call('desktop_batch', { steps: [{ tool: 'desktop_act', args: scroll }, { tool: 'desktop_act', args: click(second) }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }] })
+  assert.deepEqual([batch.isError, batch.structuredContent.failedAt, batch.structuredContent.results.length, batch.structuredContent.results[1].error.code], [true, 1, 2, 'stale_shot'])
+  // Scroll, look, click is the order that works.
+  const third = await look()
+  assert.equal((await call('desktop_act', click(third))).isError, false)
+  await rt.session.close()
+
+  // The command line: the look, the scroll and the click are three processes. The mark is in the shots file.
+  const file = join(mkdtempSync(join(scratch, 'scrolled-')), 'shots.json')
+  const invocation = async () => {
+    const scripted = new ScriptedHelper()
+    return { helper: scripted, rt: await createRuntime({ helper: scripted, policyPath: POLICY, caller: 'tester', shotsPath: file }) }
+  }
+  const run = async (argv: string[], options: Record<string, string>) => {
+    const { helper: scripted, rt: runtime } = await invocation()
+    const { name, args } = toolCall(argv, options)
+    try { return { result: await callTool(runtime, name, args) as any, sent: scripted.of('act').length } } finally { await runtime.session.close() }
+  }
+  const seen = (await run(['look'], { window: '11' })).result.shot as string
+  const target = `shot:${seen}:400,300`
+  assert.equal((await run(['act', 'click'], { window: '11', target, method: 'event' })).sent, 1)
+  await run(['act', 'scroll'], { window: '11', target: 'point:400,300', dy: '-5', method: 'event' })
+  await assert.rejects(run(['act', 'click'], { window: '11', target, method: 'event' }), (e: unknown) => refusedAs('stale_shot')(e) && /^your own scroll moved the content of window 11/.test((e as Error).message))
+  const marked = (JSON.parse(readFileSync(file, 'utf8')) as { shots: { id: string; scrolled?: string }[] }).shots
+  assert.deepEqual(marked.map(s => [s.id, s.scrolled]), [[seen, 'tester']])
+  const again = (await run(['look'], { window: '11' })).result.shot as string
+  assert.equal((await run(['act', 'click'], { window: '11', target: `shot:${again}:400,300`, method: 'event' })).sent, 1)
+})
+
 test('CLI and MCP look preserve occlusion alongside the image, including for a covered crop', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

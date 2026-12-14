@@ -118,4 +118,6 @@ export interface RouteContext {
   foregroundLease?: string
   /** Throw to forbid the attempt, or return a cleanup that can finish its receipt before fallback. */
   gate?(step: RouteStep, intent: Intent): Promise<void | ((receipt: { detail?: RouteDetail }) => void | Promise<void>)>
+  /** Told each time a scroll_until route has scrolled the window, so a host can retire what it knew about where things were. */
+  scrolled?(): void
 }

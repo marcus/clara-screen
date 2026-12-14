@@ -3,6 +3,7 @@
  * points from the scale and frame it recorded, so the agent never does arithmetic. A window shot stays valid when
  * the window moves; one taken before a resize, or before the user touched the window, is refused as stale.
  * A caller who sends a bare point after a look whose pixels are not window points is told so once (`hinted`).
+ * A scroll sent through this tool marks the pictures of its window (`scrolled`): their content has moved.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -31,6 +32,8 @@ export interface Shot {
   path?: string
   /** The caller has been told that a bare point is not a pixel of this picture. Said once, also across processes. */
   hinted?: true
+  /** The id of a caller whose scroll, sent through this tool, moved the window's content after this picture was taken. */
+  scrolled?: string
 }
 
 export const SHOT_KEEP_MS = 30 * 60_000
@@ -53,7 +56,7 @@ const isFrame = (v: unknown): v is Frame => !!v && typeof v === 'object' && (['x
 function stored(shot: Shot): Record<string, unknown> {
   return {
     id: shot.id, caller: shot.caller, kind: shot.kind, window: shot.window, display: shot.display, frame: shot.frame, windowFrame: shot.windowFrame,
-    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, hinted: shot.hinted,
+    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, hinted: shot.hinted, scrolled: shot.scrolled,
   }
 }
 function revived(raw: unknown): Shot | undefined {
@@ -66,7 +69,7 @@ function revived(raw: unknown): Shot | undefined {
     id: r.id, caller: typeof r.caller === 'string' ? r.caller : '', kind, frame: r.frame, scale: r.scale as number, size: { width: r.width as number, height: r.height as number }, at: r.at as number,
     ...(typeof r.window === 'number' ? { window: r.window } : {}), ...(typeof r.display === 'number' ? { display: r.display } : {}),
     ...(typeof r.generation === 'number' ? { generation: r.generation } : {}), ...(isFrame(r.windowFrame) ? { windowFrame: r.windowFrame } : {}),
-    ...(r.hinted === true ? { hinted: true } : {}),
+    ...(r.hinted === true ? { hinted: true } : {}), ...(typeof r.scrolled === 'string' ? { scrolled: r.scrolled } : {}),
   }
 }
 
@@ -137,6 +140,22 @@ export class Shots {
     this.save(shot)
   }
 
+  /**
+   * `by` scrolled `window` through this tool: every picture of it taken until now shows content that has moved. The
+   * mark is on the pictures, in the file too, so it holds in a later process and needs no clock. A picture of a
+   * display or a region is not marked: it does not say which windows it shows.
+   */
+  noteScroll(window: number, by: string): void {
+    const mark = (shots: Iterable<Shot>): boolean => {
+      let marked = false
+      for (const s of shots) if (s.kind === 'window' && s.window === window && s.scrolled === undefined) { s.scrolled = by; marked = true }
+      return marked
+    }
+    mark(this.shots.values())
+    // A run of scroll steps finds nothing new to mark after the first: the file is read each time and written once.
+    this.write(all => mark(all.values()))
+  }
+
   prune(now: number): void { for (const [id, s] of this.shots) if (!this.live(s, now)) this.shots.delete(id) }
 
   /** The file's shots that have not expired, oldest first. A missing or damaged file is no shots. */
@@ -153,17 +172,22 @@ export class Shots {
     return found
   }
 
-  /**
-   * Adds one shot to the file: read, drop what expired, write whole to a temp file and rename, so a reader never
-   * sees half a file. Two processes writing at once can lose one of the two shots, never the file. A file that
-   * cannot be written costs only the next process its shot, so it never fails a look.
-   */
+  /** Adds one shot to the file, or puts its newer state there. */
   private save(shot: Shot): void {
+    this.write(all => { all.delete(shot.id); all.set(shot.id, shot); return true })
+  }
+
+  /**
+   * Changes the file: read, drop what expired, apply the change, write whole to a temp file and rename, so a reader
+   * never sees half a file. A change that says it changed nothing writes nothing. Two processes writing at once can
+   * lose one of the two changes, never the file. A file that cannot be written costs only the next process what was
+   * changed, so it never fails a look.
+   */
+  private write(change: (all: Map<string, Shot>) => boolean): void {
     if (!this.path) return
     try {
       const all = this.load()
-      all.delete(shot.id)
-      all.set(shot.id, shot)
+      if (!change(all)) return
       const kept = [...all.values()].slice(-this.max)
       mkdirSync(dirname(this.path), { recursive: true })
       const temp = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`

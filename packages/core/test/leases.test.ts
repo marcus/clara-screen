@@ -255,6 +255,18 @@ test('the newest picture a caller took of a window is found by time, among live 
   assert.deepEqual([shots.newest('a', 7), shots.newest('b', 7)?.id], [undefined, 'theirs'])
 })
 
+test('a scroll marks the window shots of its window as showing content that has moved, and no other picture', () => {
+  const shots = new Shots({ now: () => 1_000 })
+  for (const s of [shot({ id: 'mine' }), shot({ id: 'theirs', caller: 'b' }), shot({ id: 'elsewhere', window: 8 }), shot({ id: 'screen', kind: 'display', display: 1, window: undefined })]) shots.add(s)
+  shots.noteScroll(7, 'a')
+  assert.deepEqual(['mine', 'theirs', 'elsewhere', 'screen'].map(id => shots.get(id).scrolled), ['a', 'a', undefined, undefined])
+  // The first scroll after a picture is the one it names, and a picture taken after a scroll is not marked by it.
+  shots.add(shot({ id: 'after' }))
+  assert.equal(shots.get('after').scrolled, undefined)
+  shots.noteScroll(7, 'b')
+  assert.deepEqual([shots.get('mine').scrolled, shots.get('after').scrolled], ['a', 'b'])
+})
+
 test('a window shot maps pixels to window points and survives a move', () => {
   assert.deepEqual(windowPoint(shot(), { shot: 's1', x: 200, y: 100 }, win), { x: 100, y: 50 })
   const moved = { window: 7, frame: { ...win.frame, x: 900, y: 700 } }
