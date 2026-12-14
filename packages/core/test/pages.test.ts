@@ -152,6 +152,50 @@ test('a box that was a password box stays withheld when the page makes it a text
   assert.deepEqual((await other.outline()).text, 'input "Passphrase" secure filled 10,10 200x24')
 })
 
+/** A document that counts the watchers set on it, and says how many properties its reads have left on it. */
+function countedForm() {
+  const fields = [field({ placeholder: 'Passenger' }, 'Ada Lark'), field({ type: 'password', placeholder: 'Passphrase' }, 'harbour-9-gull')]
+  const count = { made: 0 }
+  const world = Object.assign(formWorld(fields), { MutationObserver: class { constructor() { count.made += 1 } observe(): void { /* watching */ } } })
+  /** How many watchers the document has, and how many properties under a symbol. */
+  const left = () => [count.made, Object.getOwnPropertySymbols(world.document).length]
+  /** Five outlines and five searches. */
+  const read = async (page: CdpBackend) => { for (let i = 0; i < 5; i++) { await page.outline(); await page.locate({ name: 'Passenger' }) } }
+  return { fields, world, left, read, page: formPage(fields, world) }
+}
+
+test('a document gets one watcher and one property, however often it is read and by however many connections', async () => {
+  const { fields, world, left, read, page } = countedForm()
+  for (let i = 0; i < 4; i++) await read(page)
+  for (let i = 0; i < 5; i++) await formPage(fields, world).outline()
+  assert.deepEqual(left(), [1, 1])
+})
+
+test('a read that cannot find again what was kept adds no watcher and leaves nothing: a page that gives a new symbol for the key each time', async () => {
+  const { world, left, read, page } = countedForm()
+  await page.outline()
+  assert.deepEqual(left(), [1, 1])
+  runInNewContext('Symbol.for = name => Symbol(name)', world)
+  await read(page)
+  assert.deepEqual(left(), [1, 1], 'ten more reads, and no watcher and no property more')
+
+  // The same from before the first read: nothing can be kept on this document, so nothing is left on it or watches it.
+  const never = countedForm()
+  runInNewContext('Symbol.for = name => Symbol(name)', never.world)
+  await read(never.page)
+  assert.deepEqual(never.left(), [0, 0])
+  // Each read still withholds what it finds itself.
+  assert.equal((await never.page.outline()).text.split('\n')[1], 'input "Passphrase" secure filled 10,40 200x24')
+})
+
+test('a read whose store did not hold adds no watcher: a page whose defineProperty stores nothing', async () => {
+  const { world, left, read, page } = countedForm()
+  runInNewContext('Object.defineProperty = () => {}', world)
+  await read(page)
+  assert.deepEqual(left(), [0, 0], 'nothing is kept on this document, so nothing watches it')
+  assert.equal((await page.outline()).text.split('\n')[1], 'input "Passphrase" secure filled 10,40 200x24')
+})
+
 test('a credential field that only a label names is read by the label\'s text', async () => {
   const labelled = (attrs: Record<string, string>, value: string, label: string) => Object.assign(field(attrs, value), { labels: [{ innerText: label }] })
   const page = formPage([
@@ -258,6 +302,21 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
     const unread = await chrome.open(`<!doctype html><title>Ferry booking</title><form><input id="pass" type="password" placeholder="Passphrase"></form>`)
     await unread.send('Runtime.evaluate', { expression: `(() => { const e = document.getElementById('pass'); e.value = 'harbour-9-gull'; e.type = 'text' })()` })
     assert.match((await unread.outline()).text, /^input "harbour-9-gull" /)
+
+    // A document gets one watcher and one property, however often it is read, by this connection or the next one.
+    // The page counts them itself, with a watcher class of its own that passes everything on. Once the page gives
+    // another symbol for the key each time it is asked, no read can find what was kept, and none adds to either.
+    const counted = await chrome.open(`<!doctype html><title>Ferry booking</title>
+      <script>window.made = 0; { const Native = MutationObserver; window.MutationObserver = class extends Native { constructor(tell) { super(tell); window.made += 1 } } }</script>
+      <form><input id="who" placeholder="Passenger" value="Ada Lark"><input id="pass" type="password" placeholder="Passphrase" value="harbour-9-gull"></form>`)
+    const left = () => counted.evaluate(`[window.made, Object.getOwnPropertySymbols(document).filter(s => s.description === 'clara-screen.credential-fields').length]`)
+    for (let i = 0; i < 5; i++) { await counted.outline(); await counted.locate({ name: 'Passenger' }) }
+    const next = new CdpBackend({ wsUrl: counted.wsUrl })
+    try { await next.outline() } finally { next.close() }
+    assert.deepEqual(await left(), [1, 1])
+    await counted.evaluate('Symbol.for = name => Symbol(name); 0')
+    for (let i = 0; i < 5; i++) { await counted.outline(); await counted.locate({ name: 'Passenger' }) }
+    assert.deepEqual(await left(), [1, 1])
 
     // A password box that only a label names is read by the label's text. A field that is not one reads as before.
     const odd = await chrome.open(`<!doctype html><title>Ferry booking</title><form>
