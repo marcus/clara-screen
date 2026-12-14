@@ -480,6 +480,39 @@ export class IntentRouter {
 
   private setFieldRoutes(intent: SetFieldIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
     const { window, text } = intent, t = spec(intent.target), r = this.registry
+    // Set once the accessibility write is known to have changed nothing. A route that types after that reads the
+    // field too, since what it types lands at the caret.
+    let ignored = false
+    // The same text whatever its line ends and however its accented letters are composed.
+    const plain = (s: string) => s.normalize('NFC').replace(/\r\n?/g, '\n')
+    /** What a route did to the field when it does not hold the text. Lengths only, never the text. */
+    const mismatch = (result: ActResult, ref: string, value: string) => (
+      { reason: 'value_mismatch', effect: result.effect, methodUsed: result.methodUsed, ref, expectedLength: plain(text).length, actualLength: plain(value).length })
+    /**
+     * The field's value when it can be read and is not the text. An app that shows a write late gets a moment
+     * before that is believed, since typing on top of a write that did land would double the text.
+     */
+    const other = async (ref: string): Promise<string | undefined> => {
+      for (let again = 2; ; again--) {
+        const value = await r.ax?.fieldValue(window, ref)
+        if (value === undefined || plain(value) === plain(text)) return undefined
+        if (!again) return value
+        await this.sleep(150)
+      }
+    }
+    /** The text went out as keys or a paste and the field does not hold it. Another route would only add to it. */
+    const spent = (result: ActResult, ref: string, value: string): Outcome => ({ ok: false, code: 'no_effect', terminal: true, retryable: false, detail: mismatch(result, ref, value),
+      message: 'The text was typed and the field does not hold it. Read the field before sending more input.' })
+    // A repair inside the helper that left other text in the field is refused as a mismatch. Typing on top of that
+    // text by another route would make it worse, so it ends the intent.
+    const sent = async (act: Promise<ActResult>, then: (result: ActResult) => Outcome | Promise<Outcome>): Promise<Outcome> => {
+      let result: ActResult
+      try { result = await act } catch (thrown) {
+        if (!(thrown instanceof ScreenRefusal) || thrown.detail?.reason !== 'value_mismatch') throw thrown
+        return { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail }
+      }
+      return then(result)
+    }
     const typeRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
@@ -492,7 +525,13 @@ export class IntentRouter {
           if (click.blockedBy) return this.acted(click)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
         }
-        return this.acted(await backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }))
+        return sent(backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }), async typed => {
+          const outcome = this.acted(typed)
+          // A Tab or a Return in the text moves on from the field, so its value says nothing then.
+          if (!ignored || !outcome.ok || !('ref' in target) || /[\t\r\n]/.test(text)) return outcome
+          const value = await other(target.ref)
+          return value === undefined ? outcome : spent(typed, target.ref, value)
+        })
       },
     })
     return {
@@ -502,7 +541,21 @@ export class IntentRouter {
         run: async () => {
           const ref = await this.axRef(window, t, { prefer: FIELD_ROLES })
           if (!ref) return notFound(describeTarget(t) ?? 'the field')
-          return this.acted(await r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}) }), { ref })
+          // Without submit the helper may repair a write that a field ignores. With submit it refuses such a write
+          // itself, before anything is submitted. A pinned strategy ax stays a plain accessibility write.
+          const repair = !intent.submit && intent.strategy !== 'ax'
+          return sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}) }), async wrote => {
+            const outcome = this.acted(wrote, { ref })
+            // No change is what a field that already held the text reports, and what one that ignored the write
+            // reports. Its value tells the two apart, when it can be read.
+            if (!outcome.ok || intent.submit || wrote.effect !== 'no_effect') return outcome
+            const value = await other(ref)
+            if (value === undefined) return outcome
+            // The helper's repair typed or pasted the text already, and the field kept what it had.
+            if (wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu') return spent(wrote, ref, value)
+            ignored = true
+            return fail('no_effect', 'The field ignored the write: its value did not change and is not the text that was sent. Another route can type it.', { detail: mismatch(wrote, ref, value) })
+          })
         },
       },
       cdp: {
