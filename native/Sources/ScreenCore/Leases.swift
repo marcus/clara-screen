@@ -16,6 +16,24 @@ public struct Agent: Equatable {
     guard let name = (o["name"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? id else { return nil }
     return Agent(id: id ?? name, name: name, colour: (o["colour"] as? String) ?? (o["color"] as? String) ?? "")
   }
+  /// A name or id as another client is told it: what it has of printable characters, on one line, `limit` at most.
+  /// Both are free text from the agent's own client, and a refusal that carries them is read by another agent.
+  public static func shown(_ text: String, limit: Int = 40) -> String {
+    var out = String.UnicodeScalarView()
+    var gap = false
+    for scalar in text.unicodeScalars {
+      // Any run of spaces, tabs and line ends is one space, and none begins or ends the line.
+      if scalar.properties.isWhitespace { gap = !out.isEmpty; continue }
+      switch scalar.properties.generalCategory {
+      case .control, .format, .surrogate, .privateUse, .unassigned: continue
+      default: break
+      }
+      if out.count + (gap ? 2 : 1) > limit { break }
+      if gap { out.append(" "); gap = false }
+      out.append(scalar)
+    }
+    return String(out)
+  }
 }
 
 public struct Lease: Equatable {
@@ -77,8 +95,11 @@ public final class LeaseTable {
         return holder.id != client && connected(holder.id)
       }), let until = clients[other.id]?.until {
         let ms = Int((until.timeIntervalSince(now) * 1000).rounded(.up))
-        throw ScreenError(.notLeased, "window \(w) is held by \(other.agent.name) through another client. The hold lapses in \((ms + 999) / 1000) s unless it is renewed",
-                          retryable: true, extra: ["held_by": other.agent.id, "held_by_name": other.agent.name, "expires_in_ms": ms])
+        // The other client reads who holds the window. It is told a name, not whatever that client put in one.
+        let id = Agent.shown(other.agent.id)
+        let name = [Agent.shown(other.agent.name), id].first { !$0.isEmpty } ?? "another agent"
+        throw ScreenError(.notLeased, "window \(w) is held by \(name) through another client. The hold lapses in \((ms + 999) / 1000) s unless it is renewed",
+                          retryable: true, extra: ["held_by": id, "held_by_name": name, "expires_in_ms": ms])
       }
       var displaced: [Lease] = []
       for (k, v) in leases where v.id == l.id || (l.window != nil && v.window == l.window) {
