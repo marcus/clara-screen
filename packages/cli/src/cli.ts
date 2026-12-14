@@ -31,7 +31,9 @@ Commands
                                         --no-system-chrome leaves out what sits above app windows: the menu bar, the
                                         Dock, status items and open menus, an app's own among them
                                         --lines prints a line per window in about a third of the bytes: number, app,
-                                        "title", @x,y width×height, then front, minimized, offscreen or system
+                                        "title", @x,y width×height, then what applies of front, minimized, offscreen,
+                                        system, display N (only when the list spans several displays), panel for
+                                        "App" and held by "caller". No bundle id or pid
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area

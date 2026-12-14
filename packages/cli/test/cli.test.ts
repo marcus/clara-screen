@@ -1592,7 +1592,9 @@ test('windows --lines says each window on a line with what it is picked by, and 
   for (const option of ['--lines', '--no-system-chrome']) assert.ok(help.includes(option), option)
   const schema = TOOLS.find(t => t.name === 'desktop_windows')!.inputSchema as { properties: Record<string, { type: string }> }
   assert.deepEqual([schema.properties.lines?.type, schema.properties.systemChrome?.type], ['boolean', 'boolean'])
-  // The schema goes to every client on every connection, and keeps to what the option is. The legend of a line is in the help.
+  // The legend of a line is in the help, where it costs nothing, and says when a line names its display. The
+  // schema goes to every client on every connection, and keeps to what the option is.
+  assert.match(help.replace(/\s+/g, ' '), /what applies of front, minimized, offscreen, system, display N \(only when the list spans several displays\), panel for "App" and held by "caller"/)
   assert.ok(JSON.stringify(schema.properties.lines).length < 140 && !/minimized|display N/.test(JSON.stringify(schema.properties.lines)))
 
   const { helper, rt } = await runtime()
