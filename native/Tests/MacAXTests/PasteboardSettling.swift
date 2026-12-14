@@ -13,4 +13,12 @@ extension NSPasteboard {
     while let items = pasteboardItems, !settled(items), Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
     return pasteboardItems
   }
+
+  /// The board's string once AppKit has caught up, as `settledItems`: waits until it is `expected`, two seconds at
+  /// most. Straight after a restore of earlier text AppKit can still answer with the text that was staged, or nothing.
+  func settledString(_ expected: String?, within seconds: TimeInterval = 2) -> String? {
+    let deadline = Date().addingTimeInterval(seconds)
+    while string(forType: .string) != expected, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+    return string(forType: .string)
+  }
 }
