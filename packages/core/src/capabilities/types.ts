@@ -165,6 +165,19 @@ export interface ActResult {
   effect?: ActEffect
   /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
   focusRestored?: boolean
+  /** A `type` aimed at a field clicked the middle of that field once, to bring the keyboard to it. */
+  focusClick?: boolean
+  /**
+   * False when the keys went although the app did not name the field as its keyboard focus: it said it has no focused
+   * element, or named only the page or window the field is in. Read the field before relying on it. Absent when the
+   * app named the field.
+   */
+  focusConfirmed?: boolean
+  /**
+   * After a click for focus on a field that held text: true when the caret was then put at the end of that text,
+   * false when it could not be and the typed text went in where the click left the caret.
+   */
+  caretAtEnd?: boolean
   /** System-chrome windows opened by this act (e.g. Control Center popping open from a Menubar click). */
   chromeOpened?: number[]
   /** System-chrome windows closed by this act. */

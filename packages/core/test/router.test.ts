@@ -962,6 +962,37 @@ test('every call leaves an audit entry: the decision, and what came of it', asyn
   assert.equal((await broken.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
 })
 
+test('the audit says when a type clicked its field or sent keys the app did not confirm', async () => {
+  const { session, desktop, audit } = sessionFor()
+  const type = () => session.act(alice, { act: 'type', window: MAIL, text: 'Hello', target: { ref: 'e5' } })
+  desktop.onAct = () => ({ method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: true })
+  const typed = await type()
+  assert.deepEqual([typed.focusClick, typed.focusConfirmed, typed.caretAtEnd], [true, false, true])
+  desktop.onAct = () => ({ method_used: 'event', effect: 'changed' })
+  await type()
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'needs_foreground', retryable: false, reason: 'focus_elsewhere', focus_click: true, detail: 'Mail kept its keyboard focus on textField "Search"' }) }
+  await assert.rejects(type(), refusal('needs_foreground'))
+  const acts = audit.filter(e => e.event === 'screen.act')
+  assert.deepEqual(acts.map(e => [e.effect, e.detail?.focusClick, e.detail?.focusConfirmed]), [['ok', true, false], ['ok', undefined, undefined], ['refused', true, undefined]])
+  assert.deepEqual(Object.keys(acts[1]!.detail!).sort(), ['act', 'methodUsed', 'window'], 'a type that did neither adds nothing to its entry')
+  assert.equal(JSON.stringify(acts).includes('Hello'), false, 'and the text is never there')
+  await session.close()
+})
+
+test('an intent says when its type clicked the field, went unconfirmed or left the caret where the click put it', async () => {
+  const { router, desktop } = setup()
+  let reply: Record<string, unknown> = { method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: false }
+  desktop.onAct = f => {
+    if (f.method === 'ax') throw refusalFromHelper({ error: 'failed', retryable: true, detail: 'the element refused the value; nothing was written' })
+    return reply
+  }
+  const typed = await router.setField(MAIL, { ref: 'e5' }, 'Hello')
+  assert.deepEqual([typed.ok, typed.backendUsed, typed.detail?.focusClick, typed.detail?.focusConfirmed, typed.detail?.caretAtEnd], [true, 'window_event', true, false, false])
+  reply = { method_used: 'event', effect: 'changed' }
+  const plain = await router.setField(MAIL, { ref: 'e5' }, 'Hello')
+  assert.deepEqual([plain.ok, 'focusClick' in plain.detail!, 'focusConfirmed' in plain.detail!, 'caretAtEnd' in plain.detail!], [true, false, false, false])
+})
+
 test('health names what works, what is in the way and who holds what', async () => {
   const { vla } = pointerModel({ down: true })
   const { desktop, session } = sessionFor({ vla })

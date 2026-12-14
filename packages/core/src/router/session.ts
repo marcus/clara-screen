@@ -321,6 +321,11 @@ const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
 
+/** What an act did to get the keyboard onto its field, for the audit: a click that went, and keys sent unconfirmed. */
+function focusAudit(from: { focusClick?: unknown; focusConfirmed?: unknown } | undefined): { focusClick?: true; focusConfirmed?: false } {
+  return { ...(from?.focusClick === true ? { focusClick: true as const } : {}), ...(from?.focusConfirmed === false ? { focusConfirmed: false as const } : {}) }
+}
+
 function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined, detail?: Record<string, unknown>): void {
   // Either boolean from lease_clear confirms a take, even if the pointer reply was lost.
   // A held lease or no take leaves the surface's explicit null or earlier evidence intact.
@@ -1278,10 +1283,10 @@ export class DesktopSession {
         if (typeof menu === 'string') result.matchedMenu = menu
       }
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed, ...focusAudit(result) } })
       return result
     } catch (error) {
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act, ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined) } })
       throw await this.withBlocker(error, request.window)
     } finally {
       const restored = await leave?.()

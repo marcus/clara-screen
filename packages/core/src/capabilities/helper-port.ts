@@ -457,6 +457,10 @@ export class HelperClient {
       ...(reply.target_already_front === true ? { targetAlreadyFront: true } : {}),
       ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),
       ...(typeof reply.focus_restored === 'boolean' ? { focusRestored: reply.focus_restored } : {}),
+      // Lifted so that a caller that drops `raw` (a compact batch step, an intent's detail, the audit) still has them.
+      ...(reply.focus_click === true ? { focusClick: true } : {}),
+      ...(reply.focus_confirmed === false ? { focusConfirmed: false } : {}),
+      ...(typeof reply.caret_at_end === 'boolean' ? { caretAtEnd: reply.caret_at_end } : {}),
       ...(chromeOpened ? { chromeOpened } : {}),
       ...(chromeClosed ? { chromeClosed } : {}),
       ...(blockedBy ? { blockedBy } : {}),

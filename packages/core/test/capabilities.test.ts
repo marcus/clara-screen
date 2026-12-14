@@ -199,6 +199,25 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
 })
 
+test('what a type did to get the keyboard onto its field is on the result itself, not only in raw', async () => {
+  let reply: Record<string, unknown> = { method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: true }
+  const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
+  const type = () => client.act({ act: 'type', window: 11, text: 'Hello', target: { ref: 'e5' } })
+  const clicked = await type()
+  assert.deepEqual([clicked.focusClick, clicked.focusConfirmed, clicked.caretAtEnd], [true, false, true])
+  reply = { method_used: 'event', effect: 'changed', focus_click: true, caret_at_end: false }
+  const midText = await type()
+  assert.deepEqual([midText.focusClick, 'focusConfirmed' in midText, midText.caretAtEnd], [true, false, false], 'a caret that could not be moved is said, not left out')
+  // A field the app named and nothing was done to: none of the three is there, so a plain type costs no bytes.
+  reply = { method_used: 'event', effect: 'changed' }
+  const plain = await type()
+  assert.deepEqual(['focusClick' in plain, 'focusConfirmed' in plain, 'caretAtEnd' in plain], [false, false, false])
+  // Only the helper's own booleans are taken.
+  reply = { method_used: 'event', focus_click: 'yes', focus_confirmed: true, caret_at_end: 'end' }
+  const odd = await type()
+  assert.deepEqual(['focusClick' in odd, 'focusConfirmed' in odd, 'caretAtEnd' in odd], [false, false, false])
+})
+
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {
   const port = new MemoryHelper(op => {
     if (op === 'windows') return { windows: [{ window: 11, pid: 90, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 1, y: 2, width: 800, height: 600 }, display: 1, front: true, minimized: false, onscreen: true, held_by: 'agent-1' }, { window: 12, bundle: '', app: 'Helper', title: '', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: false }] }
