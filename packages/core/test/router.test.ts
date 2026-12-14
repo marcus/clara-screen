@@ -844,13 +844,21 @@ test('a page is not one of the windows its browser shows, so open and quit still
     },
   })
   desktop.windows.push({ window: 90, pid: 9, bundle: HARBOR, app: 'Harbor Browser', title: 'Timetable', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true })
-  const page = registry.attachCdp(Object.assign(fakePage().cdp, { browser: async () => ({ bundle: HARBOR }) }))
+  let asks = 0
+  const counted = <T>(answer: T) => async () => { asks += 1; return answer }
+  const page = registry.attachCdp(Object.assign(fakePage().cdp, { browser: counted({ bundle: HARBOR }), viewport: counted({ width: 1280, height: 800, scale: 1 }), pageInfo: counted({ title: 'Board', url: 'https://kanban.example/' }) }))
   assert.deepEqual((await session.windows(alice)).filter(w => w.bundle === HARBOR).map(w => w.window), [90, page])
+  // An app's own windows are asked of the helper alone: nothing is asked of the page, or about its browser, however often they are listed.
+  asks = 0
   assert.deepEqual((await session.open(alice, { app: 'Harbor Browser' })).windows.map(w => w.window), [90])
   // The page stays attached when the browser has gone, and is not what quit waits for.
   const done = await session.quit(alice, { app: 'Harbor Browser', timeoutMs: 2_000 })
-  assert.deepEqual([done.quit, done.running, done.windows, done.timedOut], [true, false, [], undefined])
+  assert.deepEqual([done.quit, done.running, done.windows, done.timedOut, asks], [true, false, [], undefined, 0])
   assert.deepEqual((await session.windows(alice)).filter(w => w.bundle === HARBOR).map(w => w.window), [page])
+  // And a helper that cannot list them is not read as an app with no windows because a page is there to list.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { if (op === 'windows') throw new ScreenRefusal('unavailable', 'the helper is away'); return request(op, fields) }
+  await assert.rejects(session.open(alice, { app: 'Harbor Browser' }), refusal('unavailable'))
 })
 
 test('System Settings opens and is driven under the default profile with nobody to ask; password managers stay hidden and marked acts still prompt', async () => {

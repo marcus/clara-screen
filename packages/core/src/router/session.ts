@@ -496,7 +496,9 @@ export class DesktopSession {
 
   private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }): Promise<WindowInfo[]> {
     const helper = this.registry.helper
-    const pages = await this.pageWindows()
+    // An app's own windows are never pages (see appWindows): that listing asks nothing of a page or about its
+    // browser, and a helper that cannot answer it is not hidden behind a page that could be listed.
+    const pages = options?.ownerBundle ? [] : await this.pageWindows()
     let real: WindowInfo[] = []
     if (helper) {
       // A host with pages still lists them when the helper is away.

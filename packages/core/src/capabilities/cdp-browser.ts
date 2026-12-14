@@ -25,8 +25,11 @@ export interface BrowserIdentity {
 
 /** What identifyBrowser() asks of this machine, so a test can answer instead. */
 export interface BrowserProbe {
-  /** The ids of the processes that listen on a TCP port here. */
-  listeners(port: number): Promise<number[]>
+  /**
+   * The ids of the processes that listen on a TCP port here. With `pid`, that process alone is looked at, and it is
+   * the only id that can come back: several times quicker than looking at every process there is.
+   */
+  listeners(port: number, pid?: number): Promise<number[]>
   /** The path of a process's executable. */
   executable(pid: number): Promise<string | undefined>
   /** The bundle id of the app at a path that ends in `.app`. */
@@ -56,7 +59,10 @@ const run = (file: string, args: string[], timeout: number): Promise<string> => 
  */
 export function machineProbe(tools: { lsof: string; ps: string; plutil: string } = { lsof: '/usr/sbin/lsof', ps: '/bin/ps', plutil: '/usr/bin/plutil' }, timeoutMs = 3_000): BrowserProbe {
   return {
-    listeners: async port => [...new Set((await run(tools.lsof, ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp'], timeoutMs)).split('\n').filter(line => /^p\d+$/.test(line)).map(line => Number(line.slice(1))))],
+    listeners: async (port, pid) => {
+      const found = await run(tools.lsof, ['-nP', ...(pid === undefined ? [] : ['-a', '-p', String(pid)]), `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp'], timeoutMs)
+      return [...new Set(found.split('\n').filter(line => /^p\d+$/.test(line)).map(line => Number(line.slice(1))))]
+    },
     executable: async pid => (await run(tools.ps, ['-ww', '-o', 'comm=', '-p', String(pid)], timeoutMs)).trim() || undefined,
     bundleId: async app => (await run(tools.plutil, ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${app}/Contents/Info.plist`], timeoutMs)).trim() || undefined,
     addresses: () => Object.values(networkInterfaces()).flatMap(entries => (entries ?? []).map(entry => entry.address)),
@@ -100,8 +106,12 @@ const APP = /^(.+?\.app)\/Contents\//
 /**
  * The app behind a DevTools endpoint. `browserPid` asks the browser for its own process id: undefined when the
  * browser will not say, a throw when it could not be asked. It is called only for an endpoint that is on this
- * machine and nowhere else, and that something listens on. Never throws: what cannot be established is a
- * `reason`, and what could not be found out this time is `undecided` as well.
+ * machine and nowhere else. Never throws: what cannot be established is a `reason`, and what could not be found
+ * out this time is `undecided` as well.
+ *
+ * Every call on a page with no native window waits for this once per process, so the common case is the quick
+ * one: the browser is asked first, and only the process it names is looked at. Everything that listens on the
+ * port is looked at when that process is not among them, or the browser named none.
  */
 export async function identifyBrowser(endpoint: string, browserPid: () => Promise<number | undefined>, probe: BrowserProbe = localProbe): Promise<BrowserIdentity> {
   let url: URL
@@ -116,16 +126,16 @@ export async function identifyBrowser(endpoint: string, browserPid: () => Promis
       const app = APP.exec(await probe.executable(pid) ?? '')?.[1]
       return app ? probe.bundleId(app) : undefined
     }
-    const pids = await probe.listeners(port)
-    if (!pids.length) return { reason: 'no process of this user listens on the port' }
     // A name that leads here and elsewhere may have been followed to the other machine, where a browser's process
     // id means nothing here: what listens here is held against the page, and nobody is taken for its browser.
     let pid: number | undefined, unasked: string | undefined
     if (place === 'here') { try { pid = await browserPid() } catch (error) { unasked = said(error) } }
-    if (pid !== undefined && pids.includes(pid)) {
-      const bundle = await appOf(pid)
-      return bundle ? { bundle } : { reason: 'the browser is not an app with a bundle id' }
+    if (pid !== undefined) {
+      const [listening, bundle] = await Promise.all([probe.listeners(port, pid), appOf(pid)])
+      if (listening.includes(pid)) return bundle ? { bundle } : { reason: 'the browser is not an app with a bundle id' }
     }
+    const pids = await probe.listeners(port)
+    if (!pids.length) return { reason: 'no process of this user listens on the port' }
     // Something listens that is not known to be the browser: a port forward, or a browser that will not say. One
     // that could not be asked may yet turn out to be the listener, so that question stays open.
     const listener = (await Promise.all(pids.map(appOf))).find(Boolean)

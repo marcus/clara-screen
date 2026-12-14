@@ -1064,7 +1064,11 @@ test('the registry surfaces a blocker from the lock state, the window list, or a
 const HARBOR = '/Applications/Harbor Browser.app'
 /** A machine that is not there: who listens on which port, where each process runs from, and which apps have which id. */
 const machine = (asked: string[] = []): BrowserProbe => ({
-  listeners: async port => { asked.push(`listeners ${port}`); return ({ 9222: [4242], 9333: [77], 9444: [50], 9555: [61, 4242] } as Record<number, number[]>)[port] ?? [] },
+  listeners: async (port, pid) => {
+    asked.push(pid === undefined ? `listeners ${port}` : `listeners ${port} of ${pid}`)
+    const all = ({ 9222: [4242], 9333: [77], 9444: [50], 9555: [61, 4242] } as Record<number, number[]>)[port] ?? []
+    return pid === undefined ? all : all.filter(listening => listening === pid)
+  },
   executable: async pid => ({
     4242: `${HARBOR}/Contents/MacOS/Harbor Browser`,
     61: `${HARBOR}/Contents/Frameworks/Harbor Framework.framework/Helpers/Harbor Helper.app/Contents/MacOS/Harbor Helper`,
@@ -1091,13 +1095,20 @@ test('the browser behind a local DevTools endpoint is the app whose process list
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(4242), machine()), { bundle: 'com.example.harbor' })
   assert.deepEqual(await identifyBrowser(endpoint('localhost', 9222), says(4242), machine()), { bundle: 'com.example.harbor' })
   assert.deepEqual(await identifyBrowser(endpoint('[::1]', 9222), says(4242), machine()), { bundle: 'com.example.harbor' })
-  // A process inside the app is the app: the outermost bundle, not the helper's own.
+  // A process inside the app is the app: the outermost bundle, not the helper's own. Only the process the browser
+  // names is looked at, which is several times quicker than everything that listens on the port.
   const asked: string[] = []
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9555), says(61), machine(asked)), { bundle: 'com.example.harbor' })
-  assert.deepEqual(asked, ['listeners 9555', `bundleId ${HARBOR}`])
+  assert.deepEqual(asked, ['listeners 9555 of 61', `bundleId ${HARBOR}`])
 
-  // A port forward listens, and the browser is some other process: its app is no more than a suspect.
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9333), says(12), machine()), { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' })
+  // A port forward listens, and the browser is some other process: its app is no more than a suspect. Everything
+  // that listens on the port is looked at only now, when the process the browser named is not one of them.
+  asked.length = 0
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9333), says(12), machine(asked)), { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' })
+  assert.deepEqual(asked, ['listeners 9333 of 12', 'listeners 9333', 'bundleId /Applications/Tunnel.app'])
+  asked.length = 0
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(undefined), machine(asked)), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+  assert.deepEqual(asked, ['listeners 9222', `bundleId ${HARBOR}`])
   // A browser that will not say is not taken on trust either.
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(undefined), machine()), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
   // A browser that is a bare binary has no bundle id to go by, and a forward that is one leaves no suspect.
@@ -1178,6 +1189,8 @@ test('this machine says who listens on a port, where that process runs from, and
   let listener: ChildProcess | undefined
   try {
     assert.deepEqual(await localProbe.listeners(port), [process.pid])
+    // One process alone: it listens there, it listens elsewhere, it is not this user's to look at.
+    assert.deepEqual([await localProbe.listeners(port, process.pid), await localProbe.listeners(port, process.ppid), await localProbe.listeners(port, 1)], [[process.pid], [], []])
     assert.equal(realpathSync((await localProbe.executable(process.pid))!), realpathSync(process.execPath))
     mkdirSync(join(app, 'Contents'), { recursive: true })
     writeFileSync(join(app, 'Contents/Info.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.ferry</string></dict></plist>\n')
