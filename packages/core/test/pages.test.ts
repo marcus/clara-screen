@@ -1915,20 +1915,32 @@ const DIALOG_PAGE = `<!doctype html><title>Ferry booking</title>
 <button id="cancel" style="top: 20px">Cancel booking</button>
 <button id="rename" style="top: 70px">Passenger name</button>
 <button id="save" style="top: 120px">Save</button>
-<button id="edit" style="top: 170px">Edit</button>
 <script>
   const said = []
   window.__said = () => said
   document.getElementById('cancel').onclick = () => said.push('confirm ' + confirm('Cancel the booking for the 9:40 sailing?'))
   document.getElementById('rename').onclick = () => said.push('prompt ' + JSON.stringify(prompt('Passenger name', 'Ada')))
   document.getElementById('save').onclick = () => { alert('Saved'); said.push('alert over'); said.push('confirm ' + confirm('Print the ticket?')) }
-  document.getElementById('edit').onclick = () => { said.push('unsaved'); window.onbeforeunload = event => { event.preventDefault(); event.returnValue = 'unsaved'; return 'unsaved' } }
+</script>`
+
+/**
+ * The same page, asking before it is left once Edit was clicked. It listens for that from its start, as pages that
+ * ask do. A browser asks a page before leaving it only if it has heard by then that the page listens, and that word
+ * travels apart from the answer to a click. A page that began to listen in the click itself can be left unasked by
+ * a call sent as soon as the click is answered: the first form of this test did that, and failed on a slow machine.
+ */
+const ASKING_PAGE = `${DIALOG_PAGE}
+<button id="edit" style="top: 170px">Edit</button>
+<script>
+  let unsaved = false
+  addEventListener('beforeunload', event => { if (unsaved) { event.preventDefault(); event.returnValue = 'unsaved' } })
+  document.getElementById('edit').onclick = () => { unsaved = true; said.push('unsaved') }
 </script>`
 
 test('a real page: a dialog comes back on the click that raised it, the page is refused until it is answered, and the answer is what the page gets', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
-    const page = await chrome.open(DIALOG_PAGE)
+    const page = await chrome.open(ASKING_PAGE)
     const registry = new CapabilityRegistry()
     const window = registry.attachCdp(page)
     const session = new DesktopSession({ registry })
@@ -1986,6 +1998,7 @@ test('a real page: a dialog comes back on the click that raised it, the page is 
 
     // Leaving a page that asks first: the raw call that raised the question ends with it. Dismiss stays, accept leaves.
     assert.equal((await click('edit')).dialog, undefined)
+    assert.equal((await said()).at(-1), 'unsaved', 'the click reached the page, which asks from here on')
     const leave = async () => [await session.cdp(agent, { window, method: 'Page.navigate', params: { url: 'about:blank' } }), (await session.windows(agent))[0]?.dialog?.type]
     assert.deepEqual(await leave(), [undefined, 'beforeunload'])
     assert.deepEqual(await answer('dismiss'), ['beforeunload', false, undefined])
