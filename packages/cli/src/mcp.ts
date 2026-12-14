@@ -309,13 +309,18 @@ export interface BatchResult {
   results: BatchStepResult[]
 }
 
-function axArgs(input: Args): Args {
+function axArgs(input: Args, at = ''): Args {
   const args = { ...input }
   for (const [alias, name] of [['exact_name', 'exactName'], ['wait_ms', 'waitMs'], ['max_bytes', 'maxBytes']]) {
     if (args[alias] === undefined) continue
     if (args[name] !== undefined && args[name] !== args[alias]) throw bad(`conflicting ${alias} and ${name}`)
     args[name] = args[alias]
     delete args[alias]
+  }
+  // A word in the place of true is not read as true by the helper: the listing would come back cut and stand for the whole one.
+  if (args.full !== undefined && args.full !== null && typeof args.full !== 'boolean') {
+    const given = JSON.stringify(args.full) ?? String(args.full)
+    throw bad(`${at}full is true or false, not ${given.length > 40 ? `${given.slice(0, 40)}...` : given}`)
   }
   return args
 }
@@ -351,7 +356,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     const wanted = s.requireEffect ?? s.expectChanged
     if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is false, true or "changed"`)
     if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
-    const input = s.tool === 'desktop_ax' ? axArgs((s.args ?? {}) as Args) : { ...((s.args ?? {}) as Args) }
+    const input = s.tool === 'desktop_ax' ? axArgs((s.args ?? {}) as Args, `steps[${i}]: `) : { ...((s.args ?? {}) as Args) }
     // Keys are settled for every step before the first one runs: a typo in step seven must not leave six done.
     // What a target or a region holds is read when its step runs, on the desktop the step before it left.
     // The wait for a new window may ride in the arguments of the step that waits: it is the batch's, not the tool's.

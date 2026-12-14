@@ -1759,6 +1759,37 @@ test('ax --full lists whole text on a helper that can, and is refused on one tha
   oldRt.session.close()
 })
 
+test('full is true or false: any other value is refused by the tool, in a batch and on the command line, before a read', async () => {
+  const helper = new WholeTextHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  helper.tree = () => ({ text: 'e2 AXButton "Board"', refs: 1, truncated: false })
+  const said = async (call: Promise<unknown>) => { const e = await refusal(call); assert.equal(e.code, 'bad_request'); return e.message }
+  // Read as off, the listing came back cut and stood for the whole one that was asked for.
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, full: 'yes' })), 'full is true or false, not "yes"')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, full: 'false' })), 'full is true or false, not "false"')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, full: 1 })), 'full is true or false, not 1')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, full: { every: 'label and value of the timetable window, please' } })), 'full is true or false, not {"every":"label and value of the timetab...')
+  // A batch settles it before step one and says which step.
+  const type = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }
+  assert.equal(await said(callTool(rt, 'desktop_batch', { steps: [type, { tool: 'desktop_ax', args: { window: 11, full: 'yes' } }] })), 'steps[1]: full is true or false, not "yes"')
+  assert.deepEqual(helper.of('ax_tree').concat(helper.of('act')), [], 'nothing was read and nothing typed')
+  // Left out or null it is not asked for; false and true go as they are.
+  for (const full of [undefined, null, false, true]) await callTool(rt, 'desktop_ax', { window: 11, ...(full === undefined ? {} : { full }) })
+  assert.deepEqual(helper.of('ax_tree').map(f => f.full), [undefined, undefined, false, true])
+  rt.session.close()
+
+  // The command line: a value after = is true or false, and the switch takes no word after it.
+  const usage = async (...argv: string[]) => { const result = await run(...OFF, 'ax', '--window', '11', ...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err.split('\n')[0] }
+  assert.equal(await usage('--full=yes'), 'clara-screen: --full expects true or false')
+  assert.equal(await usage('--full='), 'clara-screen: --full expects true or false')
+  assert.equal(await usage('--full', 'true'), 'clara-screen: --full is a switch and takes no value: write it alone, or write --full=true')
+  assert.equal(await usage('--full', 'false'), 'clara-screen: --full is a switch and takes no value: leave it out, or write --full=false')
+  assert.match(await usage('--full', 'yes', '--query', 'ferry') ?? '', /\byes\b/)
+  for (const argv of [['--full'], ['--full=true'], ['--full=false'], ['--full', '--query', 'ferry']]) assert.notEqual((await run(...OFF, 'ax', '--window', '11', ...argv)).code, 2, argv.join(' '))
+  // Before the command a switch has no word of its own: the next one is the command.
+  assert.notEqual((await run(...OFF, '--full', 'ax', '--window', '11')).code, 2)
+})
+
 test('desktop_ax counts the texts a listing cut and gives a named element its text as the app has it', async () => {
   const helper = new WholeTextHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

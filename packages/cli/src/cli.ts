@@ -143,6 +143,18 @@ class UsageError extends Error {}
 
 interface Parsed { positional: string[]; flags: Record<string, string | boolean> }
 
+/**
+ * A switch is on by being there. Read as the older switches are, `--full=no` is true like any value but false, and
+ * the word after `--full` is dropped, `false` too: the listing that came back was not the one the line asked for.
+ * `next` is the word after the switch once the command has been named; before it, that word is the command.
+ */
+function switchOnly(name: string, value: string | undefined, next: string | undefined): void {
+  if (value !== undefined && value !== 'true' && value !== 'false') throw new UsageError(`--${name} expects true or false`)
+  if (value !== undefined || next === undefined || next.startsWith('--')) return
+  if (next === 'true' || next === 'false') throw new UsageError(`--${name} is a switch and takes no value: ${next === 'true' ? 'write it alone' : 'leave it out'}, or write --${name}=${next}`)
+  throw new UsageError(`--${name} is a switch and takes no value, not ${next.length > 40 ? `${next.slice(0, 40)}...` : next}: write it alone, or leave it out`)
+}
+
 function parse(argv: readonly string[]): Parsed {
   const positional: string[] = [], flags: Record<string, string | boolean> = {}
   for (let i = 0; i < argv.length; i++) {
@@ -152,6 +164,7 @@ function parse(argv: readonly string[]): Parsed {
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     if (BOOLEAN.has(name)) {
       if (name === 'force' && eq > 0 && !['true', 'false'].includes(arg.slice(eq + 1))) throw new UsageError('--force expects true or false')
+      if (name === 'full') switchOnly(name, eq > 0 ? arg.slice(eq + 1) : undefined, positional.length ? argv[i + 1] : undefined)
       flags[name] = eq > 0 ? arg.slice(eq + 1) !== 'false' : true
       continue
     }
