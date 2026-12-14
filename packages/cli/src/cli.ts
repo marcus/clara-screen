@@ -131,7 +131,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
-  lease: ['window'], call: ['args'],
+  lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
 }
 
 class UsageError extends Error {}

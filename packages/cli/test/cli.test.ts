@@ -1813,6 +1813,7 @@ test('clipboard write only returns a receipt and a flag-shaped value stays liter
   const call = toolCall(['clipboard', 'write'], { text: '--caller=sample' })
   assert.deepEqual(await callTool(rt, call.name, call.args), { restoration: 'notRequested', clipboardChanged: true })
   assert.equal(helper.of('clipboard')[0]?.text, '--caller=sample')
+})
 
 // Strict arguments
 
@@ -1822,6 +1823,7 @@ const PLAIN: Record<string, Record<string, unknown>> = {
   desktop_ax: { window: 11 }, desktop_act: { act: 'press', window: 11, target: 'ref:e3' }, desktop_vla: { window: 11, instruction: 'Click Save' },
   desktop_open: { app: 'Timetable' }, desktop_quit: { app: 'Timetable' }, desktop_batch: { steps: [{ tool: 'desktop_health' }] },
   desktop_cdp: { window: 11, method: 'Page.reload' }, desktop_lease: { action: 'hold', window: 11 }, desktop_health: {}, desktop_policy: {},
+  desktop_clipboard: { action: 'read' },
 }
 // No app by any name: a call that should have been refused never starts or stops a real one.
 const noApps = { launcher: { bundleOf: async () => undefined, launch: async () => {} } }
@@ -1839,10 +1841,10 @@ for (const tool of TOOLS) test(`${tool.name} refuses a key its schema does not l
   assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, refused.toJSON()])
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
   // Without the stray key it is an ordinary call: no key of its own is refused, and the helper hears of it unless
-  // it only shows the rules or names an app there is none of.
+  // it only shows the rules, names an app there is none of, or needs a permission this profile does not give.
   const error = await callTool(rt, tool.name, PLAIN[tool.name]).then(() => undefined, (e: unknown) => e)
   assert.equal((error as ScreenRefusal | undefined)?.detail?.unknown, undefined)
-  assert.equal(helper.calls.length > 0, !['desktop_open', 'desktop_quit', 'desktop_policy'].includes(tool.name))
+  assert.equal(helper.calls.length > 0, !['desktop_open', 'desktop_quit', 'desktop_policy', 'desktop_clipboard'].includes(tool.name))
   await rt.session.close()
 })
 
@@ -2042,7 +2044,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
   }
   const LINE: Record<string, string[]> = {
     health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],
-    act: ['act', 'press'], vla: ['vla'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'],
+    act: ['act', 'press'], vla: ['vla'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'],
   }
   assert.deepEqual(Object.keys(COMMAND_OPTIONS).filter(command => !LINE[command]), ['setup', 'launch-at-login', 'version', 'tools', 'vla-check', 'mcp'], 'the commands that are not a tool call')
   for (const [command, line] of Object.entries(LINE)) {
