@@ -539,6 +539,46 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   await guarded.session.close()
 })
 
+test('set_field does not type after a write that may have happened: the text would be in the field twice', async () => {
+  // A field that takes the write when `lands`, and a helper that then answers with `refusal`. Keys land at the caret.
+  const after = <T extends { desktop: Desktop }>(refusal: ScreenRefusal, made: T, lands = true) => {
+    const field = { value: '' }
+    made.desktop.onAct = f => {
+      if (f.act === 'set_value') { if (lands) field.value = f.text; throw refusal }
+      field.value += f.text
+      return { method_used: f.method, effect: 'changed' }
+    }
+    return { ...made, field }
+  }
+  const failed = 'writing the value failed (AXError -25204); it may have happened, so read the element before retrying'
+  // The app answered the write with an error after it was sent. The helper names that as a reason, one up to 0.1.6
+  // in words only, and a client whose reply was lost names it too. Each ends the intent: nothing is typed.
+  for (const refusal of [
+    new ScreenRefusal('unavailable', failed, { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'delivery_unknown' } }),
+    new ScreenRefusal('unavailable', failed, { retryable: false, detail: { helper: true, helperCode: 'failed' } }),
+    new ScreenRefusal('unavailable', 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again', { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } }),
+  ]) {
+    const unsure = after(refusal, setup())
+    const result = await unsure.router.setField(MAIL, 'Subject', 'Ada Harbour')
+    assert.deepEqual([result.ok, result.error?.code, result.error?.retryable, result.error?.detail, result.triedBackends, unsure.desktop.acts(), unsure.field.value],
+      [false, 'unavailable', false, { ...refusal.detail, reason: 'delivery_unknown' }, ['ax'], ['set_value:auto'], 'Ada Harbour'], JSON.stringify(refusal.detail))
+    assert.equal(result.error!.message, `${refusal.message}. No other route was tried: the text may have been delivered, and another route would send it a second time.`)
+  }
+  // So does a submit that may have happened.
+  const confirm = after(new ScreenRefusal('unavailable', 'confirm failed (AXError -25204); it may have happened, so read the element before retrying', { retryable: false, detail: { helper: true, helperCode: 'failed' } }), setup())
+  const submitted = await confirm.router.setField(MAIL, 'Subject', 'Ada Harbour', { submit: true })
+  assert.deepEqual([submitted.ok, submitted.error?.detail?.reason, submitted.error?.retryable, confirm.desktop.acts()], [false, 'delivery_unknown', false, ['set_value:ax']])
+  // With a postcondition the check is read and attached, as for any input that was sent.
+  const watched = after(new ScreenRefusal('unavailable', failed, { retryable: false, detail: { helper: true, helperCode: 'failed' } }), sessionFor())
+  const checked = await watched.session.intent(alice, { verb: 'set_field', window: MAIL, target: 'Subject', text: 'Ada Harbour', expect: { ax: { exactName: 'Subject', exists: true }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.error?.detail?.reason, checked.triedBackends, checked.verification?.outcome, watched.desktop.acts()], [false, 'delivery_unknown', ['ax'], 'verified', ['set_value:auto']])
+  await watched.session.close()
+  // A refusal that says the value was never written is no such thing: the next route types, as before.
+  const refused = after(new ScreenRefusal('unavailable', 'the element refused the value (AXError -25205)', { retryable: false, detail: { helper: true, helperCode: 'failed' } }), setup(), false)
+  const typed = await refused.router.setField(MAIL, 'Subject', 'Ada Harbour')
+  assert.deepEqual([typed.ok, typed.backendUsed, refused.desktop.acts(), refused.field.value], [true, 'window_event', ['set_value:auto', 'type:event'], 'Ada Harbour'])
+})
+
 test('menu walks the menu bar by accessibility, hands page menus to the model, and brings the app forward last', async () => {
   const a = setup()
   const viaAx = await a.router.menu(MAIL, ['File', 'Export', 'PNG'])

@@ -260,6 +260,32 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("set field") })
   }
 
+  func testAWriteThatMayHaveHappenedSaysSoAsAReason() throws {
+    // The app answered a value write with an error after it was sent, so the value may be in the field. The refusal
+    // names that as a reason, as an unconfirmed press does: a caller that took it for a plain refusal would send the
+    // text another way, as keys, and it would be there twice.
+    mac.setResult = .failed("AXError -25204")
+    let uncertain = try XCTUnwrap(error { try self.act(.setValue, "field") { $0.text = "new" } })
+    XCTAssertEqual(uncertain.code, .failed)
+    XCTAssertTrue(uncertain.detail.contains("it may have happened"), uncertain.detail)
+    XCTAssertEqual(uncertain.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(uncertain.retryable, false)
+    XCTAssertEqual(Wire.failure(1, uncertain)["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set field") }.count, 1, "written once")
+    XCTAssertTrue(mac.posted.isEmpty, "and not typed after it")
+    // An insert that failed the same way says the same.
+    mac.insertResult = .failed("AXError -25204")
+    let insert = try XCTUnwrap(error { try self.act(.type, "field") { $0.text = "x"; $0.method = .ax } })
+    XCTAssertEqual(insert.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(insert.retryable, false)
+    // A value the element will not take was never written, which is no such thing.
+    mac.setResult = .unsupported("AXError -25205")
+    let refused = try XCTUnwrap(error { try self.act(.setValue, "field") { $0.text = "new" } })
+    XCTAssertEqual(refused.code, .failed)
+    XCTAssertNotEqual(refused.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertFalse(refused.detail.contains("may have happened"), refused.detail)
+  }
+
   func testUnsupportedInsertFallsBackToSettingTheValue() throws {
     mac.insertResult = .unsupported("AXError -25205")
     let r = try act(.type, "field") { $0.text = "d"; $0.method = .ax }

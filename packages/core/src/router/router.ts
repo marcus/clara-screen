@@ -103,6 +103,16 @@ export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
     { retryable: false, detail: { methodUsed: result.methodUsed, ...(result.clipboardChanged ? { clipboardChanged: true } : {}), effect: result.effect, columnHeader: true } })
 }
 
+/**
+ * A refusal of an act that carried text, when the text may have been delivered all the same: the app answered a
+ * write with an error after it was sent, or the reply was lost. Whoever sent it names that as a reason. A helper up
+ * to 0.1.6 says it of a write in words only.
+ */
+function mayHaveArrived(refusal: ScreenRefusal): boolean {
+  if (refusal.detail?.reason === 'delivery_unknown') return true
+  return refusal.detail?.helper === true && refusal.detail.reason === undefined && refusal.retryable !== true && /; it may have happened/.test(refusal.message)
+}
+
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
@@ -504,12 +514,18 @@ export class IntentRouter {
     /** The text went out as keys or a paste and the field does not hold it. Another route would only add to it. */
     const spent = (result: ActResult, ref: string, value: string): Outcome => ({ ok: false, code: 'no_effect', terminal: true, retryable: false, detail: mismatch(result, ref, value),
       message: 'The text was typed and the field does not hold it. Read the field before sending more input.' })
-    // A repair inside the helper that left other text in the field is refused as a mismatch. Typing on top of that
-    // text by another route would make it worse, so it ends the intent.
+    // An act that carries the text, and the two refusals of it that end the intent. A repair inside the helper that
+    // left other text in the field is refused as a mismatch, and typing on top of that text by another route would
+    // make it worse. And text that may have been delivered would be in the field twice if another route typed it.
     const sent = async (act: Promise<ActResult>, then: (result: ActResult) => Outcome | Promise<Outcome>): Promise<Outcome> => {
       let result: ActResult
       try { result = await act } catch (thrown) {
-        if (!(thrown instanceof ScreenRefusal) || thrown.detail?.reason !== 'value_mismatch') throw thrown
+        if (!(thrown instanceof ScreenRefusal)) throw thrown
+        if (mayHaveArrived(thrown)) {
+          return { ok: false, code: thrown.code, terminal: true, retryable: false, detail: { ...thrown.detail, reason: 'delivery_unknown' },
+            message: `${thrown.message.replace(/[\s.]*$/, '')}. No other route was tried: the text may have been delivered, and another route would send it a second time.` }
+        }
+        if (thrown.detail?.reason !== 'value_mismatch') throw thrown
         return { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail }
       }
       return then(result)
