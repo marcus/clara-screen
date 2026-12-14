@@ -1249,7 +1249,7 @@ test('input that ended because its lease did says why: the person\'s stop, with 
   await model.session.close()
 })
 
-test('a sweep ends a lease left idle for a minute and tells the helper, and never one that is in use', async () => {
+test('a sweep ends a lease left idle for a minute and tells the helper, never one that is in use, and after ten minutes one that somebody else waits for', async () => {
   const clock = { now: 1_000_000 }
   const { desktop, session } = sessionFor({ now: () => clock.now })
   const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
@@ -1285,6 +1285,17 @@ test('a sweep ends a lease left idle for a minute and tells the helper, and neve
   assert.deepEqual(session.leases.all().map(l => l.key), [MAIL, NOTES])
   clock.now += 1_000; session.sweep()
   assert.deepEqual([session.leases.all(), desktop.of('lease_clear').length], [[], 3])
+
+  // With somebody waiting for the window its term does not start again: ten minutes after she took it the window
+  // goes to the one who waited, however busy she is.
+  await session.act(alice, press(MAIL))
+  const waiting = session.lease(bob, MAIL, 10_000)
+  waiting.catch(() => {})
+  assert.deepEqual(session.leases.waiting(MAIL).map(c => c.id), [bob.id])
+  let uses = 0
+  for (; uses < 30 && session.leases.holds(MAIL, alice.id); uses++) { clock.now += 30_000; session.sweep(); if (session.leases.holds(MAIL, alice.id)) await session.act(alice, press(MAIL)) }
+  assert.equal(uses, 20, 'her term ended at ten minutes')
+  assert.equal((await waiting).caller.id, bob.id)
   await session.close()
 })
 
