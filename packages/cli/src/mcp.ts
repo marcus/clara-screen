@@ -17,7 +17,7 @@ import {
 } from '../../core/src/index.ts'
 import { InitialFocusRefusal, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
-import type { Verification } from '../../core/src/router/session.ts'
+import type { Verification, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActionClass, AppLauncher, AuditSink, Caller, ClipboardRequest, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.6'
@@ -190,7 +190,17 @@ export const TOOLS: readonly ToolDef[] = [
       includeTypes: { type: 'boolean', description: 'Include type names on read or copy.' },
     } },
   },
-  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
+  {
+    name: 'desktop_windows',
+    description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). waitMs waits for a window that fits app and titleContains, or with gone until none is left: the reply adds waitedMs, and timedOut, which fails the call, when the time ran out.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
+      titleContains: { type: 'string', description: 'Only windows whose title contains this, in any case.' },
+      onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' },
+      waitMs: { ...WAIT, description: 'How long to wait, in ms. Needs app or titleContains.' },
+      gone: { type: 'boolean', description: 'With waitMs: wait until no window matches. neverSeen in the reply: none ever did.' },
+    } },
+  },
   {
     name: 'desktop_window',
     description: 'Move or resize a native app window in the background. Give at least one coordinate, dimension or display. Global points start at the main display’s top left. Returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame.',
@@ -212,7 +222,8 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_ax',
     description: 'Read a window as text with element refs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
+      gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read has no match, or the window closes (windowClosed). neverSeen in the reply: no look found a match. A timeout says what is still there.' } } },
   },
   {
     name: 'desktop_act',
@@ -284,6 +295,8 @@ export function toolFailed(name: string, result: unknown): boolean {
   if (name === 'desktop_intent' || name === 'desktop_act' || name === 'desktop_window') return (result as { ok?: boolean }).ok === false
   if (name === 'desktop_vla') return ((result as { results?: { ok?: boolean }[] }).results ?? []).some(r => r.ok === false)
   if (name === 'desktop_batch') return (result as { ok?: boolean }).ok === false
+  // A window wait whose time ran out answers with the list as it stands. As a step it is a gate: what follows waited for it.
+  if (name === 'desktop_windows') return (result as { timedOut?: boolean }).timedOut === true
   return false
 }
 
@@ -433,7 +446,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
             if (input.generation !== undefined && input.generation !== child.generation) throw new ScreenRefusal('stale_generation', 'Unexpected window generation')
             input.generation = child.generation
           }
-          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role)) delete input.waitMs
+          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role || input.gone)) delete input.waitMs
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
         }
         const result = await callTool(runtime, call.tool, input)
@@ -654,7 +667,7 @@ function strictArgs(tool: string, args: unknown, at = ''): void {
     // In a batch, what is the step's is said to be: the tool's list of keys would not tell where it goes.
     const own = ['requireEffect', 'expectChanged'].filter(key => key in args)
     if (own.length) throw new ScreenRefusal('bad_request', `${at}${own.join(', ')} ${own.length > 1 ? 'go' : 'goes'} on the step, beside tool and args, not in args`, { detail: { unknown: own, suggestions: {} } })
-    if ('waitMs' in args && !accepted.includes('waitMs')) throw new ScreenRefusal('bad_request', `${at}waitMs is the wait for window "$new", or for a desktop_ax match: this step has neither`, { detail: { unknown: ['waitMs'], suggestions: {} } })
+    if ('waitMs' in args && !accepted.includes('waitMs')) throw new ScreenRefusal('bad_request', `${at}waitMs is the wait for window "$new", a desktop_ax match or a desktop_windows listing: this step is none of them`, { detail: { unknown: ['waitMs'], suggestions: {} } })
   }
   refuseUnknownKeys(at + tool, args, accepted, MEANT[tool])
 }
@@ -691,13 +704,19 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
-    case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
+    case 'desktop_windows': {
+      const filter = { ...(typeof args.app === 'string' ? { app: args.app } : {}), ...pick(args, ['titleContains']), onScreenOnly: args.onScreenOnly === true }
+      // waitMs makes the listing a wait. gone alone goes there too, to be refused: listed, it would read as "none left".
+      const wait = pick(args, ['waitMs', 'gone'])
+      if (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) return { windows: await session.windows(caller, filter) }
+      return session.waitWindows(caller, { ...filter, ...wait } as WindowsWait)
+    }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
     }
-    case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'maxBytes']) })
+    case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'gone', 'maxBytes']) })
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
       const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])

@@ -211,12 +211,42 @@ export interface WindowFrameResult {
 export interface AxOptions extends AxTreeOptions {
   /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
   waitMs?: number
+  /** With `waitMs`: wait until nothing matches instead. Only a fresh, complete read with no match says so. */
+  gone?: boolean
 }
 export interface AxResult {
   /** Read this same-process window for the actual sheet controls. */
   sheetInParentWindow?: number
   window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
+  /** A `gone` wait held. `windowClosed`: the window itself went, and took the element with it. */
+  gone?: true; windowClosed?: true
+  /** No look of a `gone` wait found a match: it had gone before the wait began, or the filter never matched. */
+  neverSeen?: true
+}
+export interface WindowsFilter {
+  /** Part of an app's name or bundle id, or of the app an Open or Save panel belongs to. */
+  app?: string
+  /** Part of a window's title. Case and accents are not told apart, as for `app`. */
+  titleContains?: string
+  onScreenOnly?: boolean
+}
+export interface WindowsWait extends WindowsFilter {
+  /** How long to go on listing. The budget limits starting another listing, never interrupts one. */
+  waitMs: number
+  /** Wait until no window matches, instead of until one does. */
+  gone?: boolean
+}
+export interface WindowsWaitResult {
+  /** The windows that match when the wait ends. After a `gone` wait that ran out of time: the ones still there. */
+  windows: WindowInfo[]
+  waitedMs: number
+  /** The time ran out first. Not a refusal: the list is the answer, and it is the caller's to read. */
+  timedOut?: true
+  /** A `gone` wait held: a listing the helper gave in full has no matching window. */
+  gone?: true
+  /** No listing of a `gone` wait had a matching window: it had gone before the wait began, or the filter never matched. */
+  neverSeen?: true
 }
 export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
 export interface OpenRequest {
@@ -320,6 +350,44 @@ const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\
 /** An op the helper on the other end does not have: an older helper, which is asked the way it does understand. */
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
+/** A name as a person reads it: case and accents apart, like the helper's own app filter. */
+const fold = (v: string): string => v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+/** The words a listing's titles are kept to, if any. Text only: anything else would be dropped, and every window listed. */
+function titleFilter(options: { titleContains?: unknown }): string | undefined {
+  const words = options.titleContains
+  if (words === undefined) return undefined
+  if (typeof words !== 'string') throw new ScreenRefusal('bad_request', 'titleContains is text: part of a window title')
+  return words.trim() || undefined
+}
+/** Whether a window's title holds the words. Undefined when the window has no title to read. */
+const titleHas = (title: string | undefined, words: string): boolean | undefined => title === undefined ? undefined : fold(title).includes(fold(words.trim()))
+/**
+ * How long a wait rests before it looks again: 150 ms, or as long as the last look took (a second at most), so a
+ * slow read or listing never keeps the helper busy more than half the time.
+ */
+const restAfter = (tookMs: number): number => Math.min(1_000, Math.max(150, tookMs))
+/** What a gone wait asks for while the element is still there: room for a line or two of it, not a page of matches on every look. */
+const GONE_READ_BYTES = 1024
+/** The element lines a filtered read ends with: its matches, after any open surfaces, which a read lists first. */
+function matchLines(text: string, refs: number): string[] {
+  const lines = text.split('\n').filter(line => line.trim())
+  const elements = lines.filter(line => /^\s*\S+ \S+ "/.test(line))
+  return (elements.length ? elements : lines).slice(-Math.max(1, refs)).map(line => line.trim())
+}
+/** The first whole lines, 400 characters at most: enough in a refusal's detail to see what stayed without reading again. */
+function firstLines(lines: readonly string[], max = 400): string {
+  let out = ''
+  for (const line of lines) {
+    if (out && out.length + line.length + 1 > max) break
+    out += (out ? '\n' : '') + line.slice(0, max)
+  }
+  return out
+}
+/** Whether a line carries bounds at most one point high or wide: a widget collapsed out of sight but left in the tree. */
+function collapsed(line: string): boolean {
+  const size = / @-?\d+,-?\d+ (\d+)×(\d+)(?: \(\d+ elements, \d+ actionable\))?(?: in .+)?$/.exec(line)
+  return size !== null && (Number(size[1]) <= 1 || Number(size[2]) <= 1)
+}
 
 function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined, detail?: Record<string, unknown>): void {
   // Either boolean from lease_clear confirms a take, even if the pointer reply was lost.
@@ -476,13 +544,14 @@ export class DesktopSession {
 
   // Windows
 
-  private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }): Promise<WindowInfo[]> {
+  private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }, whole = false): Promise<WindowInfo[]> {
     const helper = this.registry.helper
     const pages = await this.registry.virtualWindows()
     let real: WindowInfo[] = []
     if (helper) {
-      // A host with pages still lists them when the helper is away.
-      try { real = await helper.windows(options) } catch (error) { if (!pages.length) throw error }
+      // A host with pages still lists them when the helper is away. `whole` is for a caller that cannot take such a
+      // list for an answer: the helper's refusal is its answer.
+      try { real = await helper.windows(options) } catch (error) { if (!pages.length || whole) throw error }
     }
     const all = [...real, ...pages]
     const at = this.now()
@@ -537,17 +606,62 @@ export class DesktopSession {
   get systemChrome(): boolean { return this.registry.helper?.systemChrome ?? this.options.systemChrome ?? this.policy.systemChrome }
 
   /** Every window the caller may know about. Apps policy hides are left out, and macOS's own windows when `systemChrome` is off. */
-  async windows(caller: Caller, options: { app?: string; onScreenOnly?: boolean } = {}): Promise<WindowInfo[]> {
+  async windows(caller: Caller, options: WindowsFilter = {}): Promise<WindowInfo[]> {
+    titleFilter(options)
     await this.authorize(caller, 'observe.metadata')
+    return this.matchingWindows(caller, options)
+  }
+
+  /** The listing behind `windows`, with nobody asked. `whole`: a list the helper could not give is refused, not left to the pages alone. */
+  private async matchingWindows(caller: Caller, options: WindowsFilter, whole = false): Promise<WindowInfo[]> {
     const chrome = this.systemChrome
     // Case- and accent-insensitive like the helper's filter, so this second pass never drops a window it kept.
-    const fold = (v: string): string => v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
     const app = options.app?.trim() ? fold(options.app.trim()) : undefined
+    const title = titleFilter(options)
     // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
-    const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app))
-    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller })
+    const named = (w: WindowInfo): boolean => (!app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app)))
+      && (title === undefined || titleHas(w.title, title) === true)
+    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller }, whole)
+    // The window server gives titles only with the Screen Recording grant. Without it every title is empty: the
+    // filter would keep nothing, and a wait for a window to go would take that for gone.
+    if (title !== undefined && this.registry.helper?.port.state().hello?.grants?.screen === false) {
+      throw new ScreenRefusal('no_grant', 'titleContains needs the Screen Recording grant: without it the helper reads no window title. Filter by app, or grant it.', { detail: { grant: 'screen_recording' } })
+    }
     return windows.filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
+  }
+
+  /**
+   * The same list, waited for: until a window matches `app` or `titleContains`, or with `gone` until none does. For
+   * a window an act of the caller's did not open (`$new` is for those): a page that opens one by itself, a dialog
+   * that closes when its work is done.
+   *
+   * The time running out is not a refusal. The answer is then the list as it stands (empty, or after a `gone` wait
+   * what is still there) with `timedOut`. A helper that cannot list does end the wait, with its refusal: a locked
+   * screen is not waited out, and a list without the helper's windows cannot show that one has gone.
+   */
+  async waitWindows(caller: Caller, options: WindowsWait): Promise<WindowsWaitResult> {
+    const { waitMs, gone, ...filter } = options
+    if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
+    if (waitMs === undefined) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs, the time to wait for no matching window (0 looks once)')
+    waitBudget(waitMs)
+    if (titleFilter(filter) === undefined && !(typeof filter.app === 'string' && filter.app.trim())) {
+      throw new ScreenRefusal('bad_request', 'a window wait needs app or titleContains: say which window to wait for')
+    }
+    await this.authorize(caller, 'observe.metadata')
+    const start = performance.now()
+    const elapsed = () => Math.round(performance.now() - start)
+    let seen = false
+    for (;;) {
+      const began = performance.now()
+      // A host of pages alone has no helper to ask. Anywhere else its windows are part of the answer.
+      const windows = await this.matchingWindows(caller, filter, this.registry.surface !== 'headless-cdp')
+      if ((windows.length > 0) !== (gone === true)) return { windows, waitedMs: elapsed(), ...(gone ? { gone: true as const, ...(seen ? {} : { neverSeen: true as const }) } : {}) }
+      seen ||= windows.length > 0
+      const left = waitMs - elapsed()
+      if (left <= 0) return { windows, waitedMs: elapsed(), timedOut: true }
+      await sleep(Math.min(left, restAfter(performance.now() - began)))
+    }
   }
 
   async clipboard(caller: Caller, request: ClipboardRequest): Promise<ClipboardResult> {
@@ -934,9 +1048,11 @@ export class DesktopSession {
 
   /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
   async ax(caller: Caller, options: AxOptions): Promise<AxResult> {
-    const { waitMs, ...query } = options
+    const { waitMs, gone, ...query } = options
     const readQuery: AxTreeOptions = { ...query, agent: caller }
+    if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
     if (waitMs === undefined) {
+      if (gone) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs, the time to wait for no match (0 looks once)')
       await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
       return this.readAx(readQuery)
     }
@@ -949,31 +1065,88 @@ export class DesktopSession {
     if (outline && (query.exactName || query.role || query.ref || query.menubar)) {
       throw new ScreenRefusal('bad_request', 'waiting for a CDP outline supports query only')
     }
+    // A page's outline holds controls, headings and labels, 400 at most: text that is not in it was never there to go.
+    if (outline && gone) throw new ScreenRefusal('bad_request', 'a gone wait needs the accessibility tree: the outline of a CDP page cannot show that text has gone')
     const authorized = await this.windowInfo(query.window)
     await this.authorize(caller, 'observe.ax', authorized)
     const start = performance.now()
     const elapsed = () => Math.round(performance.now() - start)
+    // While the element is still there, a gone wait needs a line of it, not a page of matches on every look.
+    const read: AxTreeOptions = { ...readQuery, fresh: true, ...(gone && query.maxBytes === undefined ? { maxBytes: GONE_READ_BYTES } : {}) }
     let reads = 0
+    let seen = false   // a look of this wait found a match
+    let empty = 0      // looks in a row that could have found one and did not
     for (;;) {
-      if (reads) {
-        const current = await this.windowInfo(query.window)
-        if (current.bundle !== authorized.bundle || current.pid !== authorized.pid || current.systemChrome !== authorized.systemChrome) {
-          throw new ScreenRefusal('no_window', 'The target window changed during the AX wait.')
+      const began = performance.now()
+      let result: AxResult | undefined
+      let unread: ScreenRefusal | undefined
+      let changed = false
+      try {
+        if (reads) {
+          const current = await this.windowInfo(query.window)
+          changed = current.bundle !== authorized.bundle || current.pid !== authorized.pid || current.systemChrome !== authorized.systemChrome
         }
+        if (!changed) result = await this.readAx(read)
+      } catch (error) {
+        // A gone wait outlives a window it cannot read. Closed, the window took the element with it. Still listed,
+        // it is closing or its app is not answering, which is not a read with no match: the next look may tell.
+        // Every other refusal ends either wait at once, a locked screen among them.
+        if (!gone || !(error instanceof ScreenRefusal) || error.code !== 'no_window') throw error
+        if (await this.windowIsGone(query.window, authorized.bundle)) {
+          return { window: query.window, text: '', refs: 0, truncated: false, gone: true, windowClosed: true, ...(seen ? {} : { neverSeen: true as const }), reads: reads + 1, waitedMs: elapsed() }
+        }
+        unread = error
       }
-      const result = await this.readAx({ ...readQuery, fresh: true })
+      if (changed) throw new ScreenRefusal('no_window', 'The target window changed during the AX wait.')
       reads++
-      if (result.sheetInParentWindow) throw new ScreenRefusal('no_window', 'Read the sheet in its parent window.', {
+      if (result?.sheetInParentWindow) throw new ScreenRefusal('no_window', 'Read the sheet in its parent window.', {
         detail: { window: query.window, sheetInParentWindow: result.sheetInParentWindow },
       })
       // Open surface headers, truncation notices and omitted rows can all produce text with no matches.
-      const matched = outline ? result.text.trim() !== '' : result.refs > 0
-      if (matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
+      const matched = result !== undefined && (outline ? result.text.trim() !== '' : result.refs > 0)
+      if (!gone && result && matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
+      seen ||= matched
+      // Gone is said only by a read that could have found the element: fresh, and not cut by bytes, nodes or time.
+      empty = result && !matched && !result.cached && !result.truncated && !result.timedOut ? empty + 1 : 0
       const left = waitMs - elapsed()
-      if (left > 0) await sleep(Math.min(150, left))
-      if (elapsed() >= waitMs) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.', {
-        retryable: true, detail: { window: query.window, reads, waitedMs: elapsed(), truncated: result.truncated },
+      // A first look with no match may be early: an app's tree can trail what it has just drawn, as right after the
+      // act that started the work. Unless the element was seen, a second look has to agree, if there is time for one.
+      if (gone && result && empty && (seen || empty > 1 || left <= 0)) {
+        return { ...result, gone: true, ...(seen ? {} : { neverSeen: true as const }), reads, waitedMs: elapsed() }
+      }
+      // The last look is taken when the time is up, so a slow read's long rest costs none of the budget.
+      if (left > 0) { await sleep(Math.min(left, restAfter(performance.now() - began))); continue }
+      const detail = { window: query.window, reads, waitedMs: elapsed(), ...(result ? { truncated: result.truncated } : {}) }
+      if (!gone) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.', { retryable: true, detail })
+      if (!result) throw new ScreenRefusal('timeout', `Window ${query.window} is still listed but could not be read when the AX wait budget ended, so the wait cannot tell: ${unread?.message}`, {
+        retryable: true, detail: { ...detail, reason: unread?.code },
       })
+      if (!matched) throw new ScreenRefusal('timeout', 'The last read found no match, but it was cached, cut short or timed out and cannot show that it is gone. Give ref to read a smaller part, or raise maxBytes.', {
+        retryable: true, detail: { ...detail, ...(result.cached ? { cached: true } : {}), ...(result.timedOut ? { timedOut: true } : {}) },
+      })
+      // What stayed, so the caller need not read again to see it. A widget collapsed to a line is in the tree all
+      // the same and is never called gone: the refusal says that it may only look so.
+      const lines = matchLines(result.text, result.refs)
+      const hidden = !result.truncated && lines.length >= result.refs && lines.every(collapsed)
+      throw new ScreenRefusal('timeout', 'A matching element was still there when the AX wait budget ended.' + (hidden ? ' What is left is at most one point high or wide, so it may be hidden rather than removed.' : ''), {
+        retryable: true, detail: { ...detail, matches: result.refs, still: firstLines(lines), ...(hidden ? { collapsed: true } : {}) },
+      })
+    }
+  }
+
+  /**
+   * Whether a window has closed, by a fresh look past the cache. Only the helper saying there is no such window, or
+   * a list of its own without it, counts. Any other refusal is thrown: it is not an answer.
+   */
+  private async windowIsGone(window: number, bundle?: string): Promise<boolean> {
+    this.windowCache.delete(window)
+    try {
+      if (await this.helperWindow(window)) return false
+      // A helper without the one-window op: its list answers.
+      return !(await this.requireHelper().windows(bundle ? { ownerBundle: bundle } : {})).some(w => w.window === window)
+    } catch (error) {
+      if (error instanceof ScreenRefusal && error.code === 'no_window') return true
+      throw error
     }
   }
 
@@ -1148,7 +1321,7 @@ export class DesktopSession {
               checks.opened = compare(evidence.opened.length > 0, win.opened)
             }
             if (win.closed !== undefined) checks.closed = compare(!current, win.closed)
-            if (win.titleContains !== undefined) checks.titleContains = compare(current?.title?.includes(win.titleContains), true)
+            if (win.titleContains !== undefined) checks.titleContains = compare(titleHas(current?.title, win.titleContains), true)
             if (win.titleChanged !== undefined) checks.titleChanged = compare(changed(before.owner.title, current?.title), win.titleChanged)
           }
           if (ax) {

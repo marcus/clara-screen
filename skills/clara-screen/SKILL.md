@@ -20,6 +20,16 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 - Move or resize with `desktop_window` in global points. A display to the left can have negative X. Set `display` (CLI `--display main|secondary|id`) to center omitted axes and clamp placement to the visible work area.
 - For unlabeled controls, use `desktop_look` with a `crop` in window points. Target pixels in that returned image with `shot:<id>:x,y`. Never guess window coordinates. If `occluded: true`, macOS may have frozen the pixels. Use a fresh `desktop_ax` read instead.
 
+## Wait instead of reading again
+
+A wait is one call with one answer. Give `waitMs` (CLI `--wait-ms`), up to 30000.
+
+- **For something to show:** `desktop_ax` with `waitMs` and a `query`, `role` or `exactName`. A `query` also matches a page's own title line, so add `role` to wait for text in the page.
+- **For something to go** (a spinner, a "Saving" line, a sheet): the same call with `gone: true` (CLI `--gone`). It answers `gone: true` only when a fresh, complete read lists no match, or when the window itself closed (`windowClosed`). A read lists what is in view, so something scrolled out of sight counts as gone too. `neverSeen: true` beside it means no look of the wait found a match: it had already gone, or your filter never matched, so check the outcome another way. On `timeout`, `error.detail.still` shows what is left. A widget that a page collapsed or faded but kept in its tree is still listed and is never called gone. The refusal says when what is left is at most one point high or wide (`collapsed`): then check another way.
+- **For a window your own act did not open or close** (a page that opens one, a dialog that closes when its work is done): `desktop_windows` with `waitMs` and `app` or `titleContains` (CLI `--title-contains`), plus `gone: true` to wait until none is left (`neverSeen` means the same here). Titles match in any case. Give `app` when you know it: each look is then one app's windows, not every window. When the time is up the answer is the list as it stands with `timedOut: true`, and the call counts as failed. After an act of your own, `"$new"` in a batch is still the way to the window it opened.
+
+As a `desktop_batch` step a wait holds back the steps after it: they do not run when it times out. A locked screen ends any wait at once with `locked`.
+
 ## Find a menu or status item
 
 On an app window, `desktop_ax` with `menubar: true` (CLI `--menubar`) reads the left-side main menu bar, including File and Edit.
