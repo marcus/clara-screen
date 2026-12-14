@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
@@ -748,13 +748,42 @@ function axElement(raw: unknown, limit: number): AxElement | undefined {
 /** How a command went: whether it ended well, what it printed, and whether it was stopped for taking too long. */
 export interface Ran { ok: boolean; stdout: string; stderr: string; timedOut?: true }
 export type Run = (file: string, args: string[]) => Promise<Ran>
+/** How text is written, which says nothing of the host: kept for the launcher's commands and the apps they start. */
+const LOCALE = ['LANG', 'LC_ALL', 'LC_COLLATE', 'LC_CTYPE', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NUMERIC', 'LC_TIME', '__CF_USER_TEXT_ENCODING']
 /**
- * Runs commands with no shell, so an app name is one argument whatever is in it. A command that cannot be started
- * at all is an answer too.
+ * The environment the launcher's commands run in. A command that is run with no environment named gets the host's
+ * whole one, and an app that `open` starts is handed the environment `open` was run with (its manual: "Opened
+ * applications inherit environment variables just as if you had launched the application directly through its full
+ * path"). So an app that is started for an agent would carry what the host carries: its settings, the variables of
+ * whatever started the host, any token or key among them, and variables that change how an app runs, such as
+ * `NODE_OPTIONS`. The commands get what a person's own launch gives an app instead: who the person is and where
+ * their home is, from the account record and not from the host's variables, the system's own path, the temporary
+ * folder macOS keeps for the person, and how text is written. Nothing else of the host's goes with them.
+ */
+export function launchEnvironment(host: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }
+  try {
+    const user = userInfo()
+    env.HOME = user.homedir
+    env.USER = user.username
+    env.LOGNAME = user.username
+    if (user.shell) env.SHELL = user.shell
+  } catch { /* no account record to read: the commands run without these */ }
+  // The folder macOS gives every process of the person's. Any other value is a folder of the host's own.
+  if (host.TMPDIR && /^(?:\/private)?\/var\/folders\//.test(host.TMPDIR)) env.TMPDIR = host.TMPDIR
+  for (const name of LOCALE) {
+    const value = host[name]
+    if (value) env[name] = value
+  }
+  return env
+}
+/**
+ * Runs commands with no shell, so an app name is one argument whatever is in it, and with none of the host's
+ * environment (`launchEnvironment`). A command that cannot be started at all is an answer too.
  */
 export const commandRunner = (timeoutMs = 15_000): Run => (file, args) => new Promise(resolve => {
   try {
-    execFile(file, args, { timeout: timeoutMs }, (error, stdout, stderr) => resolve({
+    execFile(file, args, { timeout: timeoutMs, env: launchEnvironment() }, (error, stdout, stderr) => resolve({
       ok: !error, stdout: String(stdout), stderr: String(stderr).trim() || (error?.message ?? ''),
       // Stopped at the time limit: killed, with no exit code of its own. Output past the buffer is killed too, and says why.
       ...(error?.killed && error.code == null ? { timedOut: true as const } : {}),

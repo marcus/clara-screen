@@ -1,20 +1,22 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join, relative } from 'node:path'
 import { test } from 'node:test'
 import { macLauncher } from '../src/router/index.ts'
-import { commandRunner, createMacLauncher } from '../src/router/session.ts'
+import { commandRunner, createMacLauncher, launchEnvironment } from '../src/router/session.ts'
 import type { Ran, Run } from '../src/router/session.ts'
 import { ScreenRefusal } from '../src/types.ts'
 
 // The Mac's own launcher, against the Mac the tests run on. A plain `npm test` looks apps up and no more: a lookup
-// asks Launch Services and reads a bundle, which starts nothing and draws nothing, and every test but two uses
-// `lookups`, the launcher with nothing to start or stop an app by. The two marked `launches` hand a scratch bundle
-// of this file's own to Launch Services. One has no executable in it, so nothing starts. The other's is a shell
-// script that sleeps: no window, no Dock icon, and it is stopped before its test ends. Those two run where `CI` is
-// set, or when asked for with CLARA_SCREEN_TEST_LAUNCH=1, and are skipped anywhere else.
+// asks Launch Services and reads a bundle, which starts nothing and draws nothing, and every test but three uses
+// `lookups`, the launcher with nothing to start or stop an app by, or runs a command that starts no app. The three
+// marked `launches` hand a scratch bundle of this file's own to Launch Services. One has no executable in it, so
+// nothing starts. The others' are shell scripts that sleep: no window, no Dock icon, and each is stopped before
+// its test ends. Those three run where `CI` is set, or when asked for with CLARA_SCREEN_TEST_LAUNCH=1, and are
+// skipped anywhere else.
 const mac = { skip: process.platform === 'darwin' ? false : 'the launcher is for macOS' }
 const on = (value: string | undefined): boolean => !!value && !['0', 'false'].includes(value.toLowerCase())
 const launches = { skip: mac.skip || (on(process.env.CI) || on(process.env.CLARA_SCREEN_TEST_LAUNCH) ? false : 'it hands an app to Launch Services to start, which is done where CI is set or with CLARA_SCREEN_TEST_LAUNCH=1') }
@@ -205,6 +207,59 @@ test('an app that is running is found by the name and the bundle id it runs unde
   assert.equal(await macLauncher.isRunning!(id), false, 'it has stopped, and the check says so')
 })
 
+test('an app the launcher starts is not handed what the host carries', launches, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'cs-launcher-'))
+  const pids: number[] = []
+  // As a host carries one: a key in its environment, there for every command it runs.
+  const carried = 'FERRY_TIMETABLE_API_TOKEN'
+  process.env[carried] = 'not-a-real-token'
+  t.after(async () => {
+    delete process.env[carried]
+    for (const pid of pids) try { process.kill(pid) } catch { /* it has stopped */ }
+    await rm(folder, { recursive: true, force: true })
+  })
+  // A scratch app with no window and no Dock icon. It writes down whether it was started with the variable, and the
+  // names of the variables it has and none of their values, then sleeps: for half a minute at most if nobody stops it.
+  const tag = folder.slice(-6)
+  const started = async (label: string, launcher: ReturnType<typeof createMacLauncher>): Promise<{ carried: boolean; names: string[] }> => {
+    const said = join(folder, `${label}.txt`)
+    const script = [
+      '#!/bin/sh',
+      `{ echo "pid=$$"; echo "carried=\${${carried}+yes}"; /usr/bin/env | /usr/bin/sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/name=\\1/p'; } > '${said}.part'`,
+      `/bin/mv '${said}.part' '${said}'`,
+      'exec /bin/sleep 30',
+    ].join('\n') + '\n'
+    const app = await scratchApp(folder, `Ferry Timetable ${label} ${tag}`, { CFBundleIdentifier: `org.example.ferry-timetable.${label}.${tag}`, LSBackgroundOnly: true }, script)
+    await launcher.launch(app, { activate: false })
+    let text = ''
+    for (const deadline = Date.now() + 15_000; !text && Date.now() < deadline;) {
+      text = await readFile(said, 'utf8').catch(() => '')
+      if (!text) await sleep(50)
+    }
+    const lines = text.split('\n')
+    const pid = Number(lines.find(line => line.startsWith('pid='))?.slice(4))
+    if (pid) pids.push(pid)
+    assert.ok(pid, `the scratch app started through the ${label} launcher`)
+    return { carried: lines.includes('carried=yes'), names: lines.filter(line => line.startsWith('name=')).map(line => line.slice(5)).sort() }
+  }
+
+  const own = await started('own', macLauncher)
+  assert.equal(own.carried, false, 'the host\'s variable reached the app')
+  // It is still an app of the person's: it knows whose it is and where the system's commands are.
+  for (const name of ['HOME', 'PATH']) assert.ok(own.names.includes(name), `${name} is missing: ${own.names.join(' ')}`)
+  t.diagnostic(`an app the launcher started had these variables: ${own.names.join(' ')}`)
+
+  // What that guards against, on the macOS this runs on: the same launch through a way to run commands that names
+  // no environment, as the launcher's was. Said and not asserted: it is macOS that hands the variable on, or does not.
+  const whole: Run = (file, args) => new Promise(resolve => {
+    execFile(file, args, { timeout: 15_000 }, (error, stdout, stderr) => resolve({ ok: !error, stdout: String(stdout), stderr: String(stderr).trim() || (error?.message ?? '') }))
+  })
+  const control = await started('control', createMacLauncher(whole))
+  t.diagnostic(control.carried
+    ? 'started through open with the host\'s whole environment, a scratch app had the host\'s variable'
+    : 'started through open with the host\'s whole environment, a scratch app did not have the host\'s variable: on this macOS the row above shows nothing')
+})
+
 test('the apps a person opens are listed by the names they are opened by, without the system\'s own agents', mac, async () => {
   const apps = await lookups.installed!()
   assert.deepEqual(apps, [...new Set(apps)].sort((a, b) => a.localeCompare(b)), 'each name once, in order')
@@ -291,6 +346,39 @@ test('a launch starts the bundle its lookup found, by path, and looks the app up
   assert.deepEqual(taken(), [lookup('Ferry Timetable')])
   opens = false
   await assert.rejects(launcher.launch('Calculator', { activate: false }), refused({ code: 'unavailable', message: 'could not open Calculator: The application cannot be opened.', detail: { reason: 'launch_failed' } }))
+})
+
+test('the launcher\'s commands are given who the person is and how text is written, and nothing else of the host\'s', () => {
+  const person = userInfo()
+  const who = { HOME: person.homedir, USER: person.username, LOGNAME: person.username, ...(person.shell ? { SHELL: person.shell } : {}) }
+  // A host as an agent's often is: its own path and home, a key, a proxy, the person's ssh agent, and variables that
+  // change how whatever is started with them runs.
+  const host = {
+    PATH: '/opt/ferry/bin:/usr/bin', HOME: '/tmp/ferry-home', USER: 'ferry', LOGNAME: 'ferry', SHELL: '/opt/ferry/bin/sh', TMPDIR: '/tmp/ferry-scratch/',
+    LANG: 'en_GB.UTF-8', LC_CTYPE: 'en_GB.UTF-8', LC_ALL: '', __CF_USER_TEXT_ENCODING: '0x1F5:0x0:0x2',
+    FERRY_TIMETABLE_API_TOKEN: 'not-a-real-token', HTTPS_PROXY: 'http://proxy.example:8080', SSH_AUTH_SOCK: '/tmp/ferry-agent.sock',
+    NODE_OPTIONS: '--require /tmp/ferry.js', ELECTRON_RUN_AS_NODE: '1', DYLD_INSERT_LIBRARIES: '/tmp/ferry.dylib',
+  }
+  assert.deepEqual(launchEnvironment(host), { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...who, LANG: 'en_GB.UTF-8', LC_CTYPE: 'en_GB.UTF-8', __CF_USER_TEXT_ENCODING: '0x1F5:0x0:0x2' })
+  // The temporary folder macOS keeps for the person goes along, by either of its names. Any other is the host's own.
+  for (const folder of ['/var/folders/ab/cdefgh/T/', '/private/var/folders/ab/cdefgh/T/']) assert.equal(launchEnvironment({ TMPDIR: folder }).TMPDIR, folder)
+  for (const folder of ['/tmp/', '/private/tmp/ferry/', '/opt/var/folders/ab/cdefgh/T/', 'var/folders/ab/cdefgh/T/', '']) assert.equal(launchEnvironment({ TMPDIR: folder }).TMPDIR, undefined, folder)
+  // A host with no variables at all: the commands still know whose they are.
+  assert.deepEqual(launchEnvironment({}), { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...who })
+})
+
+test('a command the launcher runs sees none of what the host carries', mac, async t => {
+  const carried = { FERRY_TIMETABLE_API_TOKEN: 'not-a-real-token', FERRY_TIMETABLE_MODE: 'night' }
+  Object.assign(process.env, carried)
+  t.after(() => { for (const name of Object.keys(carried)) delete process.env[name] })
+  // env prints the environment it was started with: the one every command of the launcher's gets, open among them.
+  const ran = await commandRunner()('/usr/bin/env', [])
+  assert.equal(ran.ok, true, ran.stderr)
+  const lines = ran.stdout.split('\n').filter(Boolean)
+  const names = lines.map(line => line.slice(0, line.indexOf('=')))
+  for (const name of Object.keys(carried)) assert.ok(!names.includes(name), `${name} reached the command`)
+  assert.deepEqual(Object.fromEntries(lines.map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)])), launchEnvironment())
+  assert.ok(lines.includes('PATH=/usr/bin:/bin:/usr/sbin:/sbin'), 'the system\'s own path')
 })
 
 test('the Mac\'s own lookup command, failing: stopped at its time limit, not startable, and not able to run the script', mac, async () => {
