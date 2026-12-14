@@ -1110,6 +1110,45 @@ test('scroll_until goes on by the container it took from a picture: its own scro
   assert.equal(wheels, 2)
 })
 
+test('a scroll step of scroll_until whose reply was lost counts as a scroll, on every route', async () => {
+  const lost = (code: 'timeout' | 'unavailable' = 'timeout') => new ScreenRefusal(code, 'no answer in time')
+  // What the scroll_until came to, and what a click by a picture taken before it gets afterwards.
+  const run = async (o: { page?: ReturnType<typeof fakePage>; vla?: VlaBackend; tree?: string; onAct?: Desktop['onAct']; strategy?: 'event' | 'foreground' | 'cdp' | 'vla'; container?: true }) => {
+    const { desktop, registry } = setup({ ...(o.page ? { page: o.page.cdp } : {}), ...(o.vla ? { vla: o.vla } : {}) })
+    const session = new DesktopSession({ registry, router: new IntentRouter(registry, { scrollSettleMs: 0 }), userActive: () => false })
+    desktop.tree = o.tree ?? 'e1 AXWindow "Inbox"'
+    const picture = await session.look(alice, { window: MAIL })
+    if (o.onAct) desktop.onAct = o.onAct
+    const result = await session.intent(alice, { verb: 'scroll_until', window: MAIL, targetText: 'Message 1', ...(o.strategy ? { strategy: o.strategy } : {}), ...(o.container ? { container: { shotPoint: { shot: picture.shot, x: 400, y: 300 } } } : {}) })
+    desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+    const click = await session.act(alice, { act: 'click', window: MAIL, target: { shot: picture.shot, x: 400, y: 300 }, method: 'event' }).then(() => 'sent', (e: unknown) => `${(e as ScreenRefusal).code} ${String((e as ScreenRefusal).detail?.reason)}`)
+    await session.close()
+    return [...result.attempts.map(a => `${a.backend}:${a.ok ? 'ok' : a.code}`), click]
+  }
+  const noScroll = (code?: 'timeout' | 'unavailable'): Desktop['onAct'] => f => { if (f.act === 'scroll') throw lost(code); return { method_used: f.method ?? 'auto' } }
+
+  // A scroll event that was sent and not answered, in the background and with the real pointer.
+  assert.deepEqual(await run({ strategy: 'event', onAct: noScroll() }), ['window_event:timeout', 'stale_shot scrolled'])
+  assert.deepEqual(await run({ strategy: 'event', onAct: noScroll('unavailable') }), ['window_event:unavailable', 'stale_shot scrolled'])
+  assert.deepEqual(await run({ strategy: 'foreground', onAct: noScroll() }), ['foreground:timeout', 'stale_shot scrolled'])
+  // One that was refused before it was sent moved nothing.
+  assert.deepEqual(await run({ strategy: 'event', onAct: f => { if (f.act === 'scroll') throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: 'event' } } }), ['window_event:needs_foreground', 'sent'])
+  // The accessibility route asked the scroll area to show the text and heard nothing. The next route finds it in view.
+  const shown = 'e1 AXWindow "Inbox"\n  e8 AXStaticText "Message 1"'
+  const noAction: Desktop['onAct'] = f => { if (f.act === 'action') throw lost(); return { method_used: f.method ?? 'auto' } }
+  assert.deepEqual(await run({ tree: shown, onAct: noAction }), ['ax:timeout', 'window_event:ok', 'stale_shot scrolled'])
+  // With its container from the picture, that route still goes on: the lost step was the intent's own.
+  assert.deepEqual(await run({ tree: shown, onAct: noAction, container: true }), ['ax:timeout', 'window_event:ok', 'stale_shot scrolled'])
+  // A wheel step on a page.
+  const page = fakePage()
+  Object.assign(page.cdp, { wheel: async () => { throw lost() } })
+  assert.deepEqual(await run({ page, strategy: 'cdp' }), ['cdp:timeout', 'stale_shot scrolled'])
+  // A pointer model run that ended in an error: it was asked to scroll, and may have before that.
+  const led = fakePage()
+  Object.assign(led.cdp, { screenshot: async () => { throw lost() } })
+  assert.deepEqual(await run({ page: led, strategy: 'vla', vla: pointerModel({ rows: () => [[0.5, 0.5, 0, 0, -1]], status: 'complete' }).vla }), ['vla:timeout', 'stale_shot scrolled'])
+})
+
 test('a stale picture is refused before anyone is asked to approve its click, and a rule that denies still answers first', async () => {
   let clock = 10_000
   const asked: ApprovalRequest[] = []

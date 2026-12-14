@@ -29,6 +29,7 @@ import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
+import { replyLost } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
 export interface SessionOptions {
@@ -1377,7 +1378,7 @@ export class DesktopSession {
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
-        const lost = error instanceof ScreenRefusal && ['timeout', 'unavailable'].includes(error.code)
+        const lost = replyLost(error)
         if (lost && scrolls) this.shots.noteScroll(request.window, caller.id)
         if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
