@@ -2236,9 +2236,10 @@ test('keys given as one string is a list of one on both routes: never pressed le
   helper.calls = []
   const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: 11, keys: 'cmd+s' } }, { tool: 'desktop_act', args: { act: 'keys', window: page, keys: 'Enter' } }] }) as { ok: boolean; completed: number }
   assert.deepEqual([batch.ok, batch.completed, helper.of('act').map(a => a.keys), pressed], [true, 2, [['cmd+s']], ['Enter']])
-  // No keys is no keys, however it is written, and what goes beside keys is the same for a string.
+  // No keys is no keys, however it is written and wherever it goes, and what goes beside keys is the same for a string.
   helper.calls = []
-  for (const keys of ['', '  ', []]) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys }))).message, 'keys needs keys', JSON.stringify(keys))
+  for (const window of [11, page]) for (const keys of ['', '  ', []]) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window, keys }))).message, 'keys needs keys', `${window}: ${JSON.stringify(keys)}`)
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, method: 'cdp', keys: '' }))).message, 'keys needs keys')
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: 's', mods: ['cmd'] }))).message, 'mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, target: 'ref:e3', keys: 'cmd+s' }))).message.split('.')[0], 'act click does not take keys (keys takes it)')
   assert.deepEqual([helper.of('act'), pressed], [[], ['Enter']])

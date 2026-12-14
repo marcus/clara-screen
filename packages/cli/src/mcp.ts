@@ -761,6 +761,8 @@ function actNeeds(args: Args): void {
   // Beside keys the helper reads neither, so a modifier given apart was dropped and the bare key sent.
   if (kind === 'keys' && has('keys') && has('text')) throw bad('keys takes keys, or one key as text, not both')
   if (kind === 'keys' && has('keys') && has('mods')) throw bad('mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
+  // No keys at all is nothing to send, to the helper or to a page: a page was sent one key with no name.
+  if (kind === 'keys' && has('keys') && !(typeof args.keys === 'string' ? args.keys.trim() : (args.keys as unknown[]).length)) throw bad('keys needs keys')
   if (args.method === 'cdp' || Number(args.window) < 0) return
   const needs = (met: boolean, message: string): void => { if (!met) throw bad(message) }
   switch (kind) {
