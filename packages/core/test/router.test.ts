@@ -608,6 +608,39 @@ test('set_field does not type after a write that may have happened: the text wou
   assert.deepEqual([typed.ok, typed.backendUsed, refused.desktop.acts(), refused.field.value], [true, 'window_event', ['set_value:auto', 'type:event'], 'Ada Harbour'])
 })
 
+test('set_field with an empty text sends no keys: typing nothing cannot empty a field', async () => {
+  // Emptying a field is a write, and the accessibility route sends it as before.
+  const a = setup()
+  const cleared = await a.router.setField(MAIL, 'Subject', '')
+  assert.deepEqual([cleared.ok, cleared.backendUsed, a.desktop.acts()], [true, 'ax', ['set_value:auto']])
+
+  // When that write is refused, the routes that type have nothing to send for it. They stand aside and are named as
+  // skipped, and the refusal of the write is the answer. With submit too: a Return alone would submit what the field
+  // still holds.
+  const stoodAside = ['window_event', 'foreground'].map(backend => ({ backend, reason: `${backend} types the text, and an empty text types nothing: it cannot empty a field` }))
+  for (const submit of [false, true]) {
+    const b = setup()
+    b.desktop.onAct = () => { throw new ScreenRefusal('unavailable', 'the element refused the value (AXError -25205)', { retryable: false, detail: { helper: true, helperCode: 'failed' } }) }
+    const refused = await b.router.setField(MAIL, 'Subject', '', { submit })
+    assert.deepEqual([refused.ok, refused.error?.message, refused.triedBackends, refused.skipped.slice(-2), b.desktop.of('act').map(f => f.act)],
+      [false, 'the element refused the value (AXError -25205)', ['ax'], stoodAside, ['set_value']], String(submit))
+  }
+
+  // Pinned to a route that types there is nothing to attempt, and the answer says why. A point is not clicked either.
+  for (const [strategy, backend] of [['event', 'window_event'], ['foreground', 'foreground']] as const) {
+    for (const target of ['Subject', { point: { x: 20, y: 70 } }]) {
+      const c = setup()
+      const pinned = await c.router.setField(MAIL, target, '', { strategy })
+      assert.deepEqual([pinned.ok, pinned.error, pinned.triedBackends, c.desktop.of('act')],
+        [false, { code: 'bad_request', message: `${backend} types the text, and an empty text types nothing: it cannot empty a field` }, [], []], `${strategy} ${JSON.stringify(target)}`)
+    }
+  }
+  // A point with no page behind it is only for the routes that type: no route is left.
+  const d = setup()
+  const nowhere = await d.router.setField(MAIL, { point: { x: 20, y: 70 } }, '')
+  assert.deepEqual([nowhere.ok, nowhere.error?.code, nowhere.triedBackends, d.desktop.of('act')], [false, 'no_route', [], []])
+})
+
 test('menu walks the menu bar by accessibility, hands page menus to the model, and brings the app forward last', async () => {
   const a = setup()
   const viaAx = await a.router.menu(MAIL, ['File', 'Export', 'PNG'])

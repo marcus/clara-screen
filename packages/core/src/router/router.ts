@@ -552,6 +552,8 @@ export class IntentRouter {
       step,
       skip: () => this.noHelper(window, backend, step)
         ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' as const })
+        // Keys for no text are no keys, and a submit after them would send what the field still holds.
+        ?? (text === '' ? { reason: `${step} types the text, and an empty text types nothing: it cannot empty a field`, code: 'bad_request' as const } : undefined)
         // Not attempted, so nobody is asked for the foreground on the way to a refusal.
         ?? (ignored ? { reason: `the field holds text, and ${step} types at the caret, which would add to it` } : undefined),
       run: async () => {
