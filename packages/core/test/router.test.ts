@@ -524,6 +524,32 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   const again = await masked.router.setField(MAIL, 'Subject', '5551234567')
   assert.deepEqual([again.ok, again.error?.detail?.reason, masked.desktop.acts(), masked.field.value], [false, 'write_ignored', ['set_value:auto', 'type:event', 'set_value:auto'], '(555) 123-4567'])
 
+  // The helper's repair can paste: it stages the text on the pasteboard and puts back what was there. A refusal the
+  // router builds from that act keeps what the act said about the pasteboard, as the act's own result would.
+  const pastes = wire(setup(), '5.00', () => ({ method_used: 'ax_menu', fallback: 'paste', effect: 'no_effect', clipboard_changed: true, restoration: 'restored' }))
+  const lost = await pastes.router.setField(MAIL, 'Subject', '5')
+  assert.deepEqual([lost.ok, lost.error?.code, lost.error?.detail], [false, 'unavailable', { reason: 'delivery_unknown', methodUsed: 'ax_menu', ref: 'e5', restoration: 'restored', clipboardChanged: true }])
+  assert.match(lost.error!.message, /^The text was pasted, and the field reads as it did before\. /)
+  // The foreground route pastes a text that keys would not type as it is. That is told as a paste too.
+  const front = wire(setup(), '', f => {
+    if (f.act === 'set_value') return { method_used: 'ax', effect: 'no_effect' }
+    if (f.method === 'event') throw new ScreenRefusal('needs_foreground', 'the window is not the key window of its app', { retryable: true })
+    return { method_used: 'foreground', fallback: 'paste', effect: 'no_effect', clipboard_changed: true, restoration: 'restored' }
+  })
+  const mailed = await front.router.setField(MAIL, 'Subject', 'ada@harbour.example')
+  assert.deepEqual([mailed.ok, mailed.error?.detail, mailed.triedBackends],
+    [false, { reason: 'delivery_unknown', methodUsed: 'foreground', ref: 'e5', restoration: 'restored', clipboardChanged: true }, ['ax', 'window_event', 'foreground']])
+  assert.match(mailed.error!.message, /^The text was pasted, and the field reads as it did before\. /)
+  // An attempt that touched the pasteboard says so in its own entry, since another route can end the intent.
+  const staged = wire(setup(), '', (f, field) => {
+    if (f.act === 'set_value') return { method_used: 'ax', effect: 'no_effect', clipboard_changed: true, restoration: 'skippedChanged' }
+    field.value += f.text
+    return { method_used: f.method, effect: 'changed' }
+  })
+  const onward = await staged.router.setField(MAIL, 'Subject', 'Ada Harbour')
+  assert.deepEqual([onward.ok, onward.backendUsed, onward.attempts[0]?.detail, onward.attempts[1]?.detail, onward.detail?.clipboardChanged],
+    [true, 'window_event', { restoration: 'skippedChanged', clipboardChanged: true }, undefined, undefined])
+
   // What cannot be known keeps the answer it had: a password field, a value cut short, another kind of element, a
   // read of another element, a read that fails, and a helper that sends no element at all. None of it is `already`.
   for (const element of [{ secure: true }, { valueTruncated: true }, { role: 'AXSlider' }, { ref: 'e9' }]) {

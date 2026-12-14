@@ -113,6 +113,14 @@ function mayHaveArrived(refusal: ScreenRefusal): boolean {
   return refusal.detail?.helper === true && refusal.detail.reason === undefined && refusal.retryable !== true && /; it may have happened/.test(refusal.message)
 }
 
+/**
+ * What an act said it did to the pasteboard, from its result or from a refusal's detail. The helper can paste a
+ * text: it stages it on the pasteboard and puts back what was there.
+ */
+function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown } | undefined): { restoration?: string; clipboardChanged?: true } {
+  return { ...(typeof from?.restoration === 'string' ? { restoration: from.restoration } : {}), ...(from?.clipboardChanged === true ? { clipboardChanged: true } : {}) }
+}
+
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
@@ -231,7 +239,9 @@ export class IntentRouter {
         }
         return finish({ ok: true, backendUsed: step, ...(outcome.detail ? { detail: outcome.detail } : {}) })
       }
-      attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message })
+      // Another route can end the intent, so an attempt that touched the pasteboard says so in its own entry.
+      const pasteboard = pasteboardOf(outcome.detail)
+      attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message, ...(Object.keys(pasteboard).length ? { detail: pasteboard } : {}) })
       error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
@@ -523,8 +533,8 @@ export class IntentRouter {
      * when the text went. The helper refuses these two cases itself when it sees them: a field that reads as it did
      * before, and one that changed without the text. The code, the reason and the fields here are the helper's.
      */
-    const spent = (how: string, ref: string, before: string, value: string): Outcome => {
-      const went = how === 'ax_menu' ? 'The text was pasted' : how === 'ax' ? 'The text was written' : 'Keys were sent for the text'
+    const spent = (how: string, ref: string, before: string, value: string, pasted = how === 'ax_menu'): Outcome => {
+      const went = pasted ? 'The text was pasted' : how === 'ax' ? 'The text was written' : 'Keys were sent for the text'
       const { expectedLength, actualLength } = lengths(value)
       return plain(value) === plain(before)
         ? { ok: false, code: 'unavailable', terminal: true, retryable: false, detail: { reason: 'delivery_unknown', methodUsed: how, ref },
@@ -546,7 +556,9 @@ export class IntentRouter {
         if (thrown.detail?.reason !== 'value_mismatch') throw thrown
         return { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail }
       }
-      return then(result)
+      // A refusal built from this act's result keeps what the act did to the pasteboard, as its own result would.
+      const outcome = await then(result), pasteboard = pasteboardOf(result)
+      return outcome.ok || !Object.keys(pasteboard).length ? outcome : { ...outcome, detail: { ...outcome.detail, ...pasteboard } }
     }
     const typeRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
@@ -580,7 +592,7 @@ export class IntentRouter {
           // A Tab or a Return in the text moves on from the field, and so does a submit: its value says nothing then.
           if (ignored === undefined || !outcome.ok || !('ref' in target) || intent.submit || /[\t\r\n]/.test(text)) return outcome
           const seen = await look(target.ref)
-          return !seen || seen.holds ? outcome : spent(typed.methodUsed, target.ref, '', seen.value)
+          return !seen || seen.holds ? outcome : spent(typed.methodUsed, target.ref, '', seen.value, typed.methodUsed === 'ax_menu' || typed.raw.fallback === 'paste')
         })
       },
     })
