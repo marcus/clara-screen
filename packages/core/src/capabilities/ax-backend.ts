@@ -160,8 +160,34 @@ export class AxBackend implements CapabilityBackend {
     return this.helper.act({ act: 'action', window, target: { ref }, name, method: 'ax', ...(lease ? { lease } : {}) })
   }
 
-  setValue(window: number, ref: string, text: string, options: { lease?: string; confirm?: boolean } = {}): Promise<ActResult> {
-    return this.helper.act({ act: 'set_value', window, target: { ref }, text, method: 'ax', ...(options.confirm ? { confirm: true } : {}), ...(options.lease ? { lease: options.lease } : {}) })
+  /**
+   * Writes a field's value. With `repair` the helper makes up for a text field that acknowledges the write and
+   * ignores it, as WebKit inputs do (`method: auto`): it replaces the field's selection, or pastes or types when
+   * the window has the keyboard, and reads the field back.
+   */
+  setValue(window: number, ref: string, text: string, options: { lease?: string; confirm?: boolean; repair?: boolean } = {}): Promise<ActResult> {
+    return this.helper.act({ act: 'set_value', window, target: { ref }, text, method: options.repair ? 'auto' : 'ax', ...(options.confirm ? { confirm: true } : {}), ...(options.lease ? { lease: options.lease } : {}) })
+  }
+
+  /** Roles whose value is the text in them. A password field is told apart by `secure`. */
+  private static readonly textRoles: ReadonlySet<string> = new Set(['textfield', 'textarea', 'searchfield', 'combobox'])
+
+  /**
+   * What a text field holds now, from one fresh read of that element. Nothing when that cannot be known: a password
+   * field, an element that is not a text field, a value cut at the byte budget, a read from a cache or one that ran
+   * out of time, and a read that fails.
+   */
+  async fieldValue(window: number, ref: string): Promise<string | undefined> {
+    try {
+      const read = await this.tree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 65536 })
+      const element = read.raw.element
+      if (read.window !== window || read.raw.cached || read.raw.timed_out || !element || typeof element !== 'object') return undefined
+      if (element.ref !== ref || element.secure || typeof element.role !== 'string' || !AxBackend.textRoles.has(normaliseRole(element.role))) return undefined
+      return typeof element.value === 'string' && (element.valueTruncated === false || (element.valueTruncated === undefined && element.value.length < 32768))
+        ? element.value : undefined
+    } catch {
+      return undefined
+    }
   }
 
   focus(window: number, ref: string, lease?: string): Promise<ActResult> {
