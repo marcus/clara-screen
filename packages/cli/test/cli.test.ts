@@ -1237,9 +1237,15 @@ test('a blocker is on every intent result: whole the first time, on a failure an
   assert.deepEqual((await click()).blocker, whole)
 
   // A telling lasts five minutes: a prompt can stay up for hours, and by then the first result may be long out of sight.
+  // They are counted on a clock that only runs forward. The time of day may be set back or forward meanwhile.
   assert.deepEqual((await click()).blocker, { kind: 'tcc_modal' })
-  const clock = Date.now
-  t.mock.method(Date, 'now', () => clock() + 5 * 60_000)
+  const clock = performance.now.bind(performance), day = Date.now
+  for (const hours of [-1, 1]) {
+    t.mock.method(Date, 'now', () => day() + hours * 3_600_000)
+    assert.deepEqual((await click()).blocker, { kind: 'tcc_modal' })
+  }
+  t.mock.method(Date, 'now', () => day() - 3_600_000)
+  t.mock.method(performance, 'now', () => clock() + 5 * 60_000)
   assert.deepEqual((await click()).blocker, whole)
   assert.deepEqual((await click()).blocker, { kind: 'tcc_modal' })
   t.mock.restoreAll()
@@ -1359,10 +1365,10 @@ test('a failed result says all of a blocker that is up, whatever was said before
   rt.session.vla = runs
 
   // Said in full again is said: the five minutes run from the last time, here a step the batch failed after its intent passed.
-  const clock = Date.now
-  t.mock.method(Date, 'now', () => clock() + 4 * 60_000)
+  const clock = performance.now.bind(performance)
+  t.mock.method(performance, 'now', () => clock() + 4 * 60_000)
   assert.deepEqual(said(await batch([{ ...step, requireEffect: 'changed' }])), [[false, 'no_effect', whole, undefined]])
-  t.mock.method(Date, 'now', () => clock() + 6 * 60_000)
+  t.mock.method(performance, 'now', () => clock() + 6 * 60_000)
   assert.deepEqual((await call('desktop_intent', click)).blocker, kind)
   t.mock.restoreAll()
 

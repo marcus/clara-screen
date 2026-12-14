@@ -514,7 +514,10 @@ function effectMissed(step: number, result: unknown, required: true | 'changed')
  * several callers (a host that embeds the tool table), and what one of them has read the others have not.
  */
 const BLOCKER_TOLD = new WeakMap<DesktopSession, Map<string, { key: string; at: number }>>()
-/** How long a telling lasts. A prompt can stay up for hours, and by then the reader may not be the one who was told. */
+/**
+ * How long a telling lasts. A prompt can stay up for hours, and by then the reader may not be the one who was told.
+ * Counted on a clock that only runs forward: the time of day can be set back, which would make a telling last longer.
+ */
 const BLOCKER_TOLD_MS = 5 * 60_000
 /** What finds the blockers desktop_health reports too: the lock screen and the prompts among the windows, not a page's wall. */
 const HEALTH_SEES: readonly string[] = ['helper.hello', 'window_list', 'refusal']
@@ -526,7 +529,7 @@ const blockerKey = (blocker: BlockerInfo): string => JSON.stringify([blocker.kin
 /** A caller is being told of this blocker in full, or that there is none, which forgets the last one. */
 function tellBlocker({ session, caller }: Runtime, blocker: BlockerInfo | undefined): void {
   const told = BLOCKER_TOLD.get(session) ?? new Map<string, { key: string; at: number }>()
-  if (blocker) BLOCKER_TOLD.set(session, told.set(caller.id, { key: blockerKey(blocker), at: Date.now() }))
+  if (blocker) BLOCKER_TOLD.set(session, told.set(caller.id, { key: blockerKey(blocker), at: performance.now() }))
   else told.delete(caller.id)
 }
 
@@ -539,7 +542,7 @@ function tellBlocker({ session, caller }: Runtime, blocker: BlockerInfo | undefi
  */
 function blockerOnce<T extends { ok: boolean; blocker?: BlockerInfo }>(runtime: Runtime, result: T): T | Omit<T, 'blocker'> & { blocker: { kind: BlockerInfo['kind'] } } {
   const { blocker } = result, last = BLOCKER_TOLD.get(runtime.session)?.get(runtime.caller.id)
-  const told = blocker && last?.key === blockerKey(blocker) && Date.now() - last.at < BLOCKER_TOLD_MS && HEALTH_SEES.includes(blocker.detectedBy)
+  const told = blocker && last?.key === blockerKey(blocker) && performance.now() - last.at < BLOCKER_TOLD_MS && HEALTH_SEES.includes(blocker.detectedBy)
   if (!blocker || !told || !result.ok) { tellBlocker(runtime, blocker); return result }
   const brief = { ...result, blocker: { kind: blocker.kind } }
   BLOCKER_LEFT_OUT.set(brief, blocker)
