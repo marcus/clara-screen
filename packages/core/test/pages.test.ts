@@ -152,6 +152,50 @@ test('a box that was a password box stays withheld when the page makes it a text
   assert.deepEqual((await other.outline()).text, 'input "Passphrase" secure filled 10,10 200x24')
 })
 
+/** A document that counts the watchers set on it, and says how many properties its reads have left on it. */
+function countedForm() {
+  const fields = [field({ placeholder: 'Passenger' }, 'Ada Lark'), field({ type: 'password', placeholder: 'Passphrase' }, 'harbour-9-gull')]
+  const count = { made: 0 }
+  const world = Object.assign(formWorld(fields), { MutationObserver: class { constructor() { count.made += 1 } observe(): void { /* watching */ } } })
+  /** How many watchers the document has, and how many properties under a symbol. */
+  const left = () => [count.made, Object.getOwnPropertySymbols(world.document).length]
+  /** Five outlines and five searches. */
+  const read = async (page: CdpBackend) => { for (let i = 0; i < 5; i++) { await page.outline(); await page.locate({ name: 'Passenger' }) } }
+  return { fields, world, left, read, page: formPage(fields, world) }
+}
+
+test('a document gets one watcher and one property, however often it is read and by however many connections', async () => {
+  const { fields, world, left, read, page } = countedForm()
+  for (let i = 0; i < 4; i++) await read(page)
+  for (let i = 0; i < 5; i++) await formPage(fields, world).outline()
+  assert.deepEqual(left(), [1, 1])
+})
+
+test('a read that cannot find again what was kept adds no watcher and leaves nothing: a page that gives a new symbol for the key each time', async () => {
+  const { world, left, read, page } = countedForm()
+  await page.outline()
+  assert.deepEqual(left(), [1, 1])
+  runInNewContext('Symbol.for = name => Symbol(name)', world)
+  await read(page)
+  assert.deepEqual(left(), [1, 1], 'ten more reads, and no watcher and no property more')
+
+  // The same from before the first read: nothing can be kept on this document, so nothing is left on it or watches it.
+  const never = countedForm()
+  runInNewContext('Symbol.for = name => Symbol(name)', never.world)
+  await read(never.page)
+  assert.deepEqual(never.left(), [0, 0])
+  // Each read still withholds what it finds itself.
+  assert.equal((await never.page.outline()).text.split('\n')[1], 'input "Passphrase" secure filled 10,40 200x24')
+})
+
+test('a read whose store did not hold adds no watcher: a page whose defineProperty stores nothing', async () => {
+  const { world, left, read, page } = countedForm()
+  runInNewContext('Object.defineProperty = () => {}', world)
+  await read(page)
+  assert.deepEqual(left(), [0, 0], 'nothing is kept on this document, so nothing watches it')
+  assert.equal((await page.outline()).text.split('\n')[1], 'input "Passphrase" secure filled 10,40 200x24')
+})
+
 test('a credential field that only a label names is read by the label\'s text', async () => {
   const labelled = (attrs: Record<string, string>, value: string, label: string) => Object.assign(field(attrs, value), { labels: [{ innerText: label }] })
   const page = formPage([
@@ -189,6 +233,27 @@ test('autocomplete marks a field with a value of its own and not editable text, 
   assert.equal((await page.outline({ query: '481516' })).text, '')
   assert.deepEqual([(await page.locate({ name: 'Code' }))?.tag, (await page.locate({ name: 'Code' }))?.text], ['textarea', ''])
 })
+
+test('progress values can be read and located without losing the rest of the page', async () => {
+  for (const value of [50, 0]) {
+    const bar = Object.assign(field({ role: 'progressbar', title: 'Loading' }), { tagName: 'PROGRESS', value })
+    const page = formPage([bar, field({ placeholder: 'Passenger' }, 'Ada Lark')])
+    assert.deepEqual((await page.outline()).text.split('\n'), [`progressbar "${value}" 10,10 200x24`, 'input "Ada Lark" 10,40 200x24'])
+    assert.equal((await page.locate({ name: 'Loading' }))?.text, String(value))
+  }
+})
+
+// A control the page builds can keep a value of any type. With a credential autocomplete it is a credential field
+// whatever the type: withheld, and no reason for the read of the whole page to fail.
+for (const [shape, value, word] of [['a number', 481516, 'filled'], ['an array', ['4', '8', '1'], 'filled'], ['a String object', new String('481516'), 'filled'], ['null', null, 'empty']] as const) {
+  test(`a control with a credential autocomplete and ${shape} for its value is withheld, and the page still reads`, async () => {
+    const built = Object.assign(field({ autocomplete: 'one-time-code', role: 'textbox', placeholder: 'Code' }), { tagName: 'FERRY-CODE', value })
+    const page = formPage([built, field({ placeholder: 'Passenger' }, 'Ada Lark')])
+    assert.deepEqual((await page.outline()).text.split('\n'), [`textbox "Code" secure ${word} 10,10 200x24`, 'input "Ada Lark" 10,40 200x24'])
+    const found = await page.locate({ name: 'Code' })
+    assert.deepEqual([found?.tag, found?.text, found?.secure], ['ferry-code', '', true])
+  })
+}
 
 test('a real page keeps a typed passphrase, one-time code and card number out of the outline and out of a search by name', needsChrome, async () => {
   const chrome = await headlessChrome()
@@ -259,18 +324,36 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
     await unread.send('Runtime.evaluate', { expression: `(() => { const e = document.getElementById('pass'); e.value = 'harbour-9-gull'; e.type = 'text' })()` })
     assert.match((await unread.outline()).text, /^input "harbour-9-gull" /)
 
+    // A document gets one watcher and one property, however often it is read, by this connection or the next one.
+    // The page counts them itself, with a watcher class of its own that passes everything on. Once the page gives
+    // another symbol for the key each time it is asked, no read can find what was kept, and none adds to either.
+    const counted = await chrome.open(`<!doctype html><title>Ferry booking</title>
+      <script>window.made = 0; { const Native = MutationObserver; window.MutationObserver = class extends Native { constructor(tell) { super(tell); window.made += 1 } } }</script>
+      <form><input id="who" placeholder="Passenger" value="Ada Lark"><input id="pass" type="password" placeholder="Passphrase" value="harbour-9-gull"></form>`)
+    const left = () => counted.evaluate(`[window.made, Object.getOwnPropertySymbols(document).filter(s => s.description === 'clara-screen.credential-fields').length]`)
+    for (let i = 0; i < 5; i++) { await counted.outline(); await counted.locate({ name: 'Passenger' }) }
+    const next = new CdpBackend({ wsUrl: counted.wsUrl })
+    try { await next.outline() } finally { next.close() }
+    assert.deepEqual(await left(), [1, 1])
+    await counted.evaluate('Symbol.for = name => Symbol(name); 0')
+    for (let i = 0; i < 5; i++) { await counted.outline(); await counted.locate({ name: 'Passenger' }) }
+    assert.deepEqual(await left(), [1, 1])
+
     // A password box that only a label names is read by the label's text. A field that is not one reads as before.
     const odd = await chrome.open(`<!doctype html><title>Ferry booking</title><form>
       <label for="pw">Passphrase</label><input id="pw" type="password">
       <label for="who">Passenger</label><input id="who">
       <div id="note" contenteditable="true" autocomplete="current-password" style="width:200px;height:24px">quiet words</div>
-      <textarea id="code" autocomplete="one-time-code" placeholder="Code">481516</textarea></form>`)
-    await odd.evaluate('document.getElementById("pw").value = "harbour-9-gull"')
+      <textarea id="code" autocomplete="one-time-code" placeholder="Code">481516</textarea>
+      <ferry-code id="built" role="textbox" autocomplete="one-time-code" placeholder="Desk code" style="display:block;width:200px;height:24px"></ferry-code></form>`)
+    await odd.evaluate('document.getElementById("pw").value = "harbour-9-gull"; document.getElementById("built").value = 162342; 0')
     const named = (await odd.outline()).text.split('\n').map(line => line.replace(/ \d+,\d+ \d+x\d+$/, ''))
     assert.deepEqual(named.slice(0, 4), ['label "Passphrase"', 'input "Passphrase" secure filled', 'label "Passenger"', 'input ""'])
     // Editable text that carries autocomplete is text on the page, not a field: it reads and is found as such.
-    // A text area that carries it is a credential field, and the text it began with does not find it.
-    assert.deepEqual(named.slice(4), ['div "quiet words"', 'textarea "Code" secure filled'])
+    // A text area that carries it is a credential field, and the text it began with does not find it. So is a
+    // control the page builds, whose value here is a number: it is withheld, and the page still reads.
+    assert.deepEqual(named.slice(4), ['div "quiet words"', 'textarea "Code" secure filled', 'textbox "Desk code" secure filled'])
+    assert.deepEqual([(await odd.locate({ name: 'Desk code' }))?.text, (await odd.locate({ name: 'Desk code' }))?.secure], ['', true])
     assert.deepEqual([(await odd.locate({ text: 'quiet words' }))?.tag, (await odd.locate({ text: 'quiet words' }))?.text], ['div', 'quiet words'])
     assert.equal(await odd.locate({ text: '481516' }), undefined)
     assert.deepEqual([(await odd.locate({ name: 'Code' }))?.tag, (await odd.locate({ name: 'Code' }))?.text], ['textarea', ''])
@@ -573,6 +656,22 @@ test('an act on a page that fails part-way says so to its caller, and a click th
 })
 
 // Input that a stop ends
+
+test('a stop between the move and press leaves no page button for cleanup to release', async () => {
+  for (const button of ['left', 'right'] as const) {
+    const { page, sockets, heard } = scriptedPage(() => ({}))
+    const surface = new CdpVlaSurface(page, { width: 200, height: 100 }, { drawCursor: false })
+    const stop = () => sockets[0]?.sent.length ? new ScreenRefusal('stopped', 'Stopped') : undefined
+    await untilStopped(stop, async () => {
+      await assert.rejects(surface.applyMouse(10, 20, button === 'left', button === 'right', 0), refusal('stopped'))
+      if (surface.mouse.left || surface.mouse.right) await surface.applyMouse(10, 20, false, false, 0)
+    })
+    assert.deepEqual(heard().flat(), ['mouseMoved'])
+    assert.equal(surface.mouse[button], false)
+    await surface.close()
+    page.close()
+  }
+})
 
 test('a stopped pointer model releases the held button at its last confirmed page position', async () => {
   for (const button of ['left', 'right'] as const) {

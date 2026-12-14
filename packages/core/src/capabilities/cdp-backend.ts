@@ -46,7 +46,10 @@ export interface PageOutlineOptions { query?: string; role?: string; exactName?:
 export interface PageOutline { clipped?: number; text: string; shown: number; total: number; truncated: boolean }
 export interface CdpLocated {
   x: number; y: number; frame: Frame; tag?: string; text?: string
-  /** The element is a credential field (see SECRET_FIELD): its `text` is withheld, whatever it holds. */
+  /**
+   * The element is a credential field (see SECRET_FIELD): `text` never holds its value. Text that the element shows
+   * as its own, as a control the page builds can, is text on the page and is returned.
+   */
   secure?: true
 }
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
@@ -249,33 +252,42 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
  * password, a one-time code, a card number or a card security code. A page script says that such a field holds a
  * value and never copies the value out, however the field is shown on screen, and does not find the field by the
  * text it began with, which a text area's markup carries. The attribute marks a field, which has a value of its
- * own: an input, a text area, a control the page builds. Editable text that carries it has none, and what it holds
- * is text on the page.
+ * own: an input, a text area, a control the page builds, whose value may be of any type. Editable text that carries
+ * it has none, and what it holds is text on the page.
  *
  * A switch that shows the password makes a password box a text box, and nothing in the markup then says what it
  * holds. So a box that was a password box stays a credential field for the life of its document: each read notes the
  * password boxes it finds, and from the first read on a watcher notes every box whose type stops being `password`.
- * What is noted is kept with the document, under a key of this tool's own, and can be added to but not taken from:
- * the next connection to the page finds it, and the page's own switch, or a redraw of the form, does not undo it. A
- * box that was switched before the first read is not known to have been one.
+ * What is noted is kept with the document, under a key of this tool's own: the next connection to the page finds
+ * it, and the page's own switch, or a redraw of the form, does not undo it. Once a read has kept it, a page script
+ * can add to it and cannot take from it. A box that was switched before the first read is not known to have been
+ * one.
+ *
+ * A read keeps what it notes, and sets the watcher, only where the next read will find it: under a key the page
+ * gives the same twice, in a property that held. On a document where it would not be found again (a page that
+ * replaced what gives the key, or what stores it) every read would otherwise leave one more property and one more
+ * watcher. There the read goes by what it finds itself and leaves nothing.
  *
  * Evaluates to the test for one element. Run it once for each read, in the document that is read.
  */
 const SECRET_FIELD = `(() => {
-  const key = Symbol.for('clara-screen.credential-fields');
+  const name = 'clara-screen.credential-fields', key = Symbol.for(name);
   let kept = document[key];
   if (!kept) {
     const apply = Reflect.apply, has = WeakSet.prototype.has, add = WeakSet.prototype.add, seen = new WeakSet();
     kept = Object.freeze({ see: e => { apply(add, seen, [e]); }, has: e => apply(has, seen, [e]) });
     try {
-      Object.defineProperty(document, key, { value: kept });
-      new MutationObserver(changes => { for (const c of changes) if (/^password$/i.test(c.oldValue || '') && /^input$/i.test(c.target.tagName)) kept.see(c.target); })
+      if (Symbol.for(name) === key) Object.defineProperty(document, key, { value: kept });
+      if (document[Symbol.for(name)] === kept) new MutationObserver(changes => { for (const c of changes) if (/^password$/i.test(c.oldValue || '') && /^input$/i.test(c.target.tagName)) kept.see(c.target); })
         .observe(document, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
     } catch (_) { /* a document that takes no new property, or has nothing to watch with, is read by what this read finds */ }
   }
   for (const e of document.querySelectorAll('input')) if (e.type === 'password') kept.see(e);
-  return e => kept.has(e) || e.type === 'password' || (typeof e.value === 'string' && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
+  return e => kept.has(e) || e.type === 'password' || (e.value !== undefined && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
 })()`
+
+// A progress bar can have a numeric value, including zero. Never stringify arbitrary control objects.
+const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value === 'number' ? String(value) : ''`
 
 /** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
 const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
@@ -283,6 +295,7 @@ const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type
 /** Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. */
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
+  const valueText = ${PAGE_VALUE};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
   const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : el.value, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
@@ -304,7 +317,7 @@ const LOCATE = `(q => {
   if (!el) return null;
   let r = el.getBoundingClientRect();
   if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { el.scrollIntoView({ block: 'center', inline: 'center' }); r = el.getBoundingClientRect(); }
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : el.value) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : valueText(el.value)) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
 })`
 
 /**
@@ -321,6 +334,7 @@ const LOCATE = `(q => {
  */
 const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
+  const valueText = ${PAGE_VALUE};
   const tags = ${ROLE_TAGS};
   const bytes = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; } else n += 3; } return n; };
   const role = o.role ? String(o.role).replace(/^AX/, '').toLowerCase() : '';
@@ -333,7 +347,7 @@ const OUTLINE = `(o => {
     if (!(r.width > 0 && r.height > 0)) continue;
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
-    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : e.value) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
+    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
     if (typeof o.exactName === 'string' && name !== o.exactName) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;
@@ -1030,13 +1044,23 @@ export class CdpVlaSurface implements VlaSurface {
       s.x = nextX
       s.y = nextY
     } catch (error) {
-      // A stop can refuse the move while connecting. Still lift the button where the page last saw it.
+      // A stop can refuse the move just before the write. Still lift the button where the page last saw it.
       if (!releasing || !(error instanceof ScreenRefusal && stopped.has(error))) throw error
     }
     const cx = s.x / this.scale, cy = s.y / this.scale
-    if (left && !s.left) { s.left = true; await this.cdp.mouse('mousePressed', cx, cy, { button: 'left', buttons: 1, clickCount: 1 }) }
+    const press = async (button: 'left' | 'right') => {
+      // A lost reply may still require cleanup. A stop before the write cannot have pressed the button.
+      s[button] = true
+      try {
+        await this.cdp.mouse('mousePressed', cx, cy, { button, buttons: button === 'left' ? 1 : 2, clickCount: 1 })
+      } catch (error) {
+        if (error instanceof ScreenRefusal && stopped.has(error)) s[button] = false
+        throw error
+      }
+    }
+    if (left && !s.left) await press('left')
     else if (!left && s.left) { s.left = false; await this.cdp.mouse('mouseReleased', cx, cy, { button: 'left', buttons: 0, clickCount: 1 }); released.add('left') }
-    if (right && !s.right) { s.right = true; await this.cdp.mouse('mousePressed', cx, cy, { button: 'right', buttons: 2, clickCount: 1 }) }
+    if (right && !s.right) await press('right')
     else if (!right && s.right) { s.right = false; await this.cdp.mouse('mouseReleased', cx, cy, { button: 'right', buttons: 0, clickCount: 1 }); released.add('right') }
     if (scrollTicks !== 0) await this.cdp.wheel(cx, cy, 0, -scrollTicks * 40)
     return released
