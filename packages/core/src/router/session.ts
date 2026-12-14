@@ -225,9 +225,10 @@ export interface AxElement {
   selectedText?: string
   /** A password field: its value is never read. */
   secure?: true
-  /** UTF-8 bytes of the name or value that maxBytes left out. Null: cut, by a helper that does not say how much is left. */
+  /** UTF-8 bytes of the name, the value or the selected text that maxBytes left out. Null: cut, by a helper that does not say how much is left. */
   labelLeft?: number
   valueLeft?: number | null
+  selectedTextLeft?: number
 }
 export interface AxResult {
   /** Read this same-process window for the actual sheet controls. */
@@ -316,19 +317,47 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 
 /** Roles whose value is what was typed into them: it is given even when empty, or the same as the name. */
 const TEXT_ROLES: ReadonlySet<string> = new Set(['textfield', 'textarea', 'combobox', 'searchfield'])
-/** The helper's element as a caller reads it: its text, and nothing its line in the tree already says. */
-function axElement(raw: unknown): AxElement | undefined {
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+/** A text in at most `limit` UTF-8 bytes, cut between characters, and how many of its bytes that left out. */
+function bounded(text: string, limit: number): { text: string; left: number } {
+  const whole = Buffer.byteLength(text)
+  if (whole <= limit) return { text, left: 0 }
+  let end = 0, used = 0
+  for (const { segment, index } of GRAPHEMES.segment(text)) {
+    const size = Buffer.byteLength(segment)
+    if (used + size > limit) break
+    used += size
+    end = index + segment.length
+  }
+  return { text: text.slice(0, end), left: whole - used }
+}
+/** The bytes a read's text may take, as the helper counts them: 8192 unasked, 512 to 65536, and any size down to 0 for a read by ref. */
+const axByteLimit = (options: Pick<AxTreeOptions, 'maxBytes' | 'ref'>): number =>
+  Math.min(65536, Math.max(options.ref ? 0 : 512, Number.isFinite(options.maxBytes) ? Math.floor(options.maxBytes!) : 8192))
+
+/**
+ * The helper's element as a caller reads it: its text, and nothing its line in the tree already says. Each text is
+ * held to `limit` bytes here too, whatever the helper sent: a released helper sends a label whole, however long. What
+ * that leaves out is added to what the helper said it left out.
+ */
+function axElement(raw: unknown, limit: number): AxElement | undefined {
   if (!isObject(raw) || typeof raw.ref !== 'string' || typeof raw.role !== 'string') return undefined
-  const label = typeof raw.label === 'string' ? raw.label : ''
-  const value = typeof raw.value === 'string' ? raw.value : undefined
-  const shown = value !== undefined && (TEXT_ROLES.has(normaliseRole(raw.role)) || (value !== '' && value !== label))
+  const label = bounded(typeof raw.label === 'string' ? raw.label : '', limit)
+  const value = typeof raw.value === 'string' ? bounded(raw.value, limit) : undefined
+  const shown = value !== undefined && (TEXT_ROLES.has(normaliseRole(raw.role)) || (value.text !== '' && value.text !== label.text))
+  const selected = typeof raw.selectedText === 'string' && raw.selectedText ? bounded(raw.selectedText, limit) : undefined
+  const labelLeft = (typeof raw.labelLeft === 'number' ? raw.labelLeft : 0) + label.left
+  const selectedLeft = (typeof raw.selectedTextLeft === 'number' ? raw.selectedTextLeft : 0) + (selected?.left ?? 0)
+  // A helper that cut a value without saying how much left only that it did: null.
+  const valueLeft = !shown ? undefined : raw.valueTruncated === true ? (typeof raw.valueLeft === 'number' ? raw.valueLeft + value.left : null) : value.left || undefined
   return {
-    ref: raw.ref, role: raw.role, label,
-    ...(shown ? { value } : {}),
-    ...(typeof raw.selectedText === 'string' && raw.selectedText ? { selectedText: raw.selectedText } : {}),
+    ref: raw.ref, role: raw.role, label: label.text,
+    ...(shown ? { value: value.text } : {}),
+    ...(selected ? { selectedText: selected.text } : {}),
     ...(raw.secure === true ? { secure: true as const } : {}),
-    ...(typeof raw.labelLeft === 'number' ? { labelLeft: raw.labelLeft } : {}),
-    ...(raw.valueTruncated === true && shown ? { valueLeft: typeof raw.valueLeft === 'number' ? raw.valueLeft : null } : {}),
+    ...(labelLeft > 0 ? { labelLeft } : {}),
+    ...(valueLeft !== undefined ? { valueLeft } : {}),
+    ...(selectedLeft > 0 ? { selectedTextLeft: selectedLeft } : {}),
   }
 }
 
@@ -1033,7 +1062,7 @@ export class DesktopSession {
     const parent = reply.raw.sheet_in_parent_window
     // A helper from before `clipped` cut the same texts without counting them.
     const clipped = reply.clipped ?? countCutTexts(reply.text)
-    const element = axElement(reply.raw.element)
+    const element = axElement(reply.raw.element, axByteLimit(options))
     return {
       ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,

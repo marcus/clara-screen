@@ -1817,6 +1817,41 @@ test('an older helper has its cuts counted for it, and its ref read still names 
   rt.session.close()
 })
 
+test('every text of element is held to the caller\'s byte limit, whatever the helper sent, and says what was left out', async () => {
+  // The released helper: no clipped, and a ref read whose element carries the label whole, however long it is.
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const bytes = (v: unknown) => Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v))
+  const long = 'Sailing notice. '.repeat(6400)
+  assert.equal(bytes(long), 102400)
+  const element = (extra: object = {}) => ({ ref: 'e4', role: 'AXStaticText', subrole: '', label: long, actions: [], enabled: true, focused: false, value: long.slice(0, 512), valueTruncated: true, ...extra })
+  helper.tree = () => ({ text: `e4 AXStaticText "${long.slice(0, 80)}…"\n`, refs: 1, truncated: false, element: element() })
+  const small = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e4', maxBytes: 512 }) as Record<string, any>
+  assert.deepEqual(small.element, { ref: 'e4', role: 'AXStaticText', label: long.slice(0, 512), labelLeft: 102400 - 512 }, 'the label, cut at the limit, with what is left; the value only says the same start again')
+  assert.ok(bytes(small) < 1024, `${bytes(small)} bytes for a read of 512`)
+  // No limit given is the default of 8192, and a limit below 512 is honoured for a read by ref, as the helper does.
+  const plain = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e4' }) as Record<string, any>
+  assert.deepEqual([bytes(plain.element.label), plain.element.labelLeft], [8192, 102400 - 8192])
+  const tiny = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e4', maxBytes: 16 }) as Record<string, any>
+  assert.deepEqual([tiny.element.label, tiny.element.labelLeft], ['Sailing notice. ', 102400 - 16])
+
+  // A cut falls between characters, and what is left is in UTF-8 bytes like the limit.
+  const oranges = '🍊'.repeat(300), family = '👨‍👩‍👧'.repeat(10)
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: family, value: oranges, valueTruncated: false, selectedText: oranges } })
+  const cut = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 40 }) as Record<string, any>
+  assert.deepEqual(cut.element, { ref: 'e2', role: 'AXTextArea', label: '👨‍👩‍👧'.repeat(2), value: '🍊'.repeat(10), selectedText: '🍊'.repeat(10), labelLeft: 180 - 36, valueLeft: 1200 - 40, selectedTextLeft: 1200 - 40 })
+  // What the helper already left out is added to. A helper that cut without saying how much still says only that.
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: 'Notes', labelLeft: 7, value: oranges, valueTruncated: true, valueLeft: 800 } })
+  const more = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 40 }) as Record<string, any>
+  assert.deepEqual(more.element, { ref: 'e2', role: 'AXTextArea', label: 'Notes', value: '🍊'.repeat(10), labelLeft: 7, valueLeft: 800 + 1200 - 40 })
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: 'Notes', value: oranges, valueTruncated: true } })
+  assert.equal((await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 40 }) as Record<string, any>).element.valueLeft, null)
+  // A text within the limit comes through as it is.
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: '', value: NOTE, valueTruncated: false, selectedText: 'Tern' } })
+  assert.deepEqual((await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 512 }) as Record<string, any>).element, { ref: 'e2', role: 'AXTextArea', label: '', value: NOTE, selectedText: 'Tern' })
+  rt.session.close()
+})
+
 test('a name is taken from the start of a text, and only an agent\'s own search asks for the part that matched', async () => {
   // What the helper prints for a search of a sailing log held in one text area, above a field named "Deck notes:".
   // Unasked, each text is listed from its start, as the released helper lists it. Asked (excerpt), a line whose text
