@@ -6187,6 +6187,32 @@ test('an act says each thing once: raw keeps only what no field says, and a comp
   }
 })
 
+test('a megabyte label of the element an act acted on comes back as 512 bytes and a count, for an act, an intent and a batch step, and raw does not say it again', async t => {
+  const { helper, rt } = await runtime()
+  t.after(() => rt.session.close())
+  const label = 'Sailing '.repeat(131_072)
+  const held = { role: 'button', label: 'Sailing '.repeat(64), labelLeft: 1_048_576 - 512 }
+  // The helper names the element whole, and beside it the line of the element it pressed, which it cuts itself.
+  const picked = `button "${label.slice(0, 40)}…"`
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => ({ ...await original(op, fields), ...(op === 'act' ? { method_used: 'ax', effect: 'changed', acted: { role: 'button', label }, picked } : {}) })
+  const click = { window: 11, act: 'click', target: 'point:200,120' }, tap = { verb: 'click', window: 11, target: 'Save' }
+  // `raw` holds what no field says. The element is said once, held, and not again there at its whole length.
+  assert.deepEqual(await callTool(rt, 'desktop_act', click), { methodUsed: 'ax', effect: 'changed', acted: held, picked })
+  const intent = await callTool(rt, 'desktop_intent', tap) as { ok: boolean; detail: Record<string, unknown> }
+  assert.deepEqual([intent.ok, intent.detail.acted], [true, held])
+  // A compact step still leaves out the line that names the same element: the held label begins as the line does.
+  const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: click }, { tool: 'desktop_intent', args: tap }] }) as any
+  assert.deepEqual([batch.ok, batch.results[0].result, batch.results[1].result.detail.acted], [true, { methodUsed: 'ax', effect: 'changed', acted: held }, held])
+  // Over MCP each of the three answers is a few kilobytes, where it was over a megabyte.
+  const server = new McpServer(rt)
+  for (const [name, args] of [['desktop_act', click], ['desktop_intent', tap], ['desktop_batch', { steps: [{ tool: 'desktop_act', args: click }] }]] as const) {
+    const reply = (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!
+    const size = Buffer.byteLength(JSON.stringify(reply))
+    assert.ok(size < 8_192, `${name}: ${size} bytes`)
+  }
+})
+
 test('clipboard copy stops at a refused lease and never replays a lost reply', async t => {
   const { helper, rt } = await runtime({ profile: 'unattended' })
   t.after(() => rt.session.close())

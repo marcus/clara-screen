@@ -7903,6 +7903,60 @@ test('the test for an address or a path reads a long text in time that grows in 
   }
 })
 
+test('an act\'s answer holds the label of the element it acted on to 512 bytes and says how many that leaves out, in the helper\'s own reply too', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  const answer = async (label: string, extra: Record<string, unknown> = {}) => {
+    desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'staticText', label, ...extra } })
+    return session.act(alice, press)
+  }
+  // The helper names the element whole. A megabyte of label was a megabyte of answer.
+  const long = await answer('Harbour '.repeat(131_072))
+  assert.deepEqual([long.acted?.role, long.acted?.label, long.acted?.labelLeft], ['staticText', 'Harbour '.repeat(64), 1_048_576 - 512])
+  assert.ok(JSON.stringify(long).length < 4_096, `${JSON.stringify(long).length} bytes`)
+  // The helper's own reply beside it holds the same element, so a surface that leaves out of `raw` what a field
+  // says already still leaves it out.
+  assert.deepEqual(long.raw.acted, long.acted)
+  // The trail's line was written from the whole label, before the answer was held. A label that goes on past what
+  // a line reads, with a slash in that part, is left off the line: it may be a path. What is held of this one can
+  // be read to its end, and a line written from that would have kept it.
+  const slashed = await answer(`Clients/${'€'.repeat(300)}`)
+  assert.deepEqual([slashed.acted?.label, slashed.acted?.labelLeft], [`Clients/${'€'.repeat(168)}`, 908 - 512])
+  assert.deepEqual(audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.acted, { role: 'staticText' })
+  // A label that fits is as it was: no new key, and the helper's reply as it came.
+  const fits = await answer('x'.repeat(512))
+  assert.deepEqual([fits.acted, fits.raw.acted], [{ role: 'staticText', label: 'x'.repeat(512) }, { role: 'staticText', label: 'x'.repeat(512) }])
+  const over = await answer('x'.repeat(513))
+  assert.deepEqual([over.acted?.label, over.acted?.labelLeft], ['x'.repeat(512), 1])
+  // Cut between characters, never inside one: a letter of two bytes, a flag of eight.
+  const accented = await answer('x' + 'é'.repeat(300))
+  assert.deepEqual([accented.acted?.label, accented.acted?.labelLeft], ['x' + 'é'.repeat(255), 601 - 511])
+  const flag = '\u{1F1EE}\u{1F1F8}'
+  const flags = await answer('x' + flag.repeat(100))
+  assert.deepEqual([flags.acted?.label, flags.acted?.labelLeft], ['x' + flag.repeat(63), 801 - 505])
+  // A password field has no name to cut, and keeps its mark.
+  const secure = await answer('', { secure: true })
+  assert.deepEqual(secure.acted, { role: 'staticText', label: '', secure: true })
+})
+
+test('an intent\'s answer holds that label the same way, in its detail and in the error of a choice that was sent and changed nothing', async () => {
+  const long = 'Timetable '.repeat(100)
+  const held = { label: long.slice(0, 512), labelLeft: 488 }
+  const { desktop, session } = sessionFor()
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'button', label: long } })
+  const clicked = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([clicked.ok, clicked.detail?.acted], [true, { role: 'button', ...held }])
+  // One that fits is as it was.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'button', label: 'Save' } })
+  assert.deepEqual((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).detail?.acted, { role: 'button', label: 'Save' })
+  // A choice that was sent and not seen to change anything says what it was sent to in its error.
+  const deck = sessionFor()
+  deck.desktop.tree = DECK
+  deck.desktop.onAct = () => chose({ effect: 'no_effect', verified: false, value_after: 'Main deck', acted: { role: 'popUpButton', label: long } })
+  const still = await deck.session.intent(alice, { verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })
+  assert.deepEqual([still.ok, still.error?.code, still.error?.detail?.acted], [false, 'no_effect', { role: 'popUpButton', ...held }])
+})
+
 test('health names what works, what is in the way and who holds what', async () => {
   const { vla } = pointerModel({ down: true })
   const { desktop, session } = sessionFor({ vla })
