@@ -337,6 +337,34 @@ test('after a delivered press and key only the foreground click remains', async 
   }
 })
 
+test('the foreground click that remains after two deliveries ends the intent where something is over the target', async () => {
+  // In front the helper delivered a press and a key and saw nothing change, so only the foreground click remains.
+  // The helper looks under the ref before the real pointer goes: a link is over it, and nothing is sent.
+  const { desktop, router } = setup()
+  const page = new TogglePage()
+  desktop.onAct = f => {
+    if (f.method === 'ax') {
+      page.hear('press')
+      page.hear('key')
+      throw ranOut('failed', [['ax', 'no_change', true], ['ax_focus_key', 'no_change', true]])
+    }
+    if (f.method === 'foreground') {
+      throw refusalFromHelper({
+        error: 'failed', detail: 'link "Island route" (e9) is over the middle of button "Save", so a click there would go to it; nothing was clicked', retryable: false, reason: 'covered',
+        cover: { ref: 'e9', role: 'link', label: 'Island route' },
+      })
+    }
+    page.hear('pointer')
+    throw ranOut('needs_foreground', [['event', 'no_change', true]])
+  }
+  const r = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([r.ok, r.triedBackends, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.cover],
+    [false, ['ax', 'foreground'], 'unavailable', false, 'covered', { ref: 'e9', role: 'link', label: 'Island route' }])
+  // The attempt before it still says what was delivered.
+  assert.deepEqual([r.attempts[0]!.backend, r.attempts[0]!.code, /a press was delivered/.test(r.attempts[0]!.message ?? '')], ['ax', 'unavailable', true])
+  assert.deepEqual([desktop.acts(), page.heard], [['press:ax', 'click:foreground'], ['press', 'key']])
+})
+
 test('a route does not send again what an earlier refusal lists as delivered', async () => {
   // The act that ran out had already sent its one background pointer event. The window_event route would send the
   // same thing a second time, so the intent goes straight on to the way that is new.
@@ -5188,6 +5216,12 @@ test('a call that is refused before any of its input went out leaves no lease be
     ['a reason that would be refused again, after part of the text went', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'a password field has the keyboard now; the rest was not typed', retryable: false, reason: 'secure_field', typed_chars: 3 })],
     ['a reason that would be refused again, after one of the keys went', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'a password field has the keyboard now; the other keys were not sent', retryable: false, reason: 'secure_field', combos_sent: 1 })],
     ['a shortcut whose menu item is disabled, which the foreground is asked for next', () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'Save is disabled in the menu bar', retryable: false, reason: 'disabled' })],
+    // A click that ran out with something over its ref says `covered`, and `tried` says what went out before that.
+    ['a ref that something covers, after a press that was delivered', () => refusalFromHelper({
+      ok: false, error: 'failed', detail: 'a press was delivered to button "Save" and nothing in the window changed: it still reads closed. link "Island route" (e9) is over the middle of button "Save"', retryable: false, reason: 'covered',
+      cover: { ref: 'e9', role: 'link', label: 'Island route' },
+      tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front', delivered: false }, { method: 'event', result: 'covered', delivered: false }],
+    })],
     // May be sent again is not the same as sent nothing: these went out, and say so by their reason or their code.
     // (A helper up to 0.2.2 says `retryable: true` for the first two.)
     ['a value the control ignored', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'e3 kept its value; the write was ignored', retryable: true, reason: 'write_ignored' })],

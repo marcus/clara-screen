@@ -1260,6 +1260,192 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(r["method_used"] as? String, "event")
   }
 
+  // MARK: something over the ref, the real pointer and a ladder that ran out
+
+  /// A link stretched over the port picker: the picker is not in the link, and the link is what a click there reaches.
+  private func coverThePort() {
+    let more = NodeInfo(role: "AXLink", label: "Island route", actions: ["AXPress"], frame: CGRect(x: 150, y: 270, width: 300, height: 60))
+    mac.nodes["more"] = more
+    mac.parents["more"] = "page"
+    mac.candidates = [("more", more, false, false, 7)]
+  }
+  /// The hold a click with the real pointer needs.
+  private func holdTheForeground() {
+    try! leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+  }
+  private var realPointerEvents: Int { mac.log.filter { $0 == "fg-event" }.count }
+
+  func testTheRealPointerNeverClicksWhatIsOverARef() throws {
+    coverThePort()
+    holdTheForeground()
+    let e = error { try self.click("port") { $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(e?.retryable, false, "nothing was sent, and the same call would be refused again")
+    let cover = e?.extra["cover"] as? JSON
+    XCTAssertEqual(cover?["role"] as? String, "link")
+    XCTAssertEqual(cover?["label"] as? String, "Island route")
+    let ref = try XCTUnwrap(cover?["ref"] as? String)
+    XCTAssertEqual(try runner.refs.resolve(ref, window: 7), "more", "a ref to click it on purpose")
+    let said = e?.detail ?? ""
+    XCTAssertTrue(said.hasPrefix("link \"Island route\" (\(ref)) is over the middle of comboBox \"Port\""), said)
+    XCTAssertTrue(said.contains("nothing was clicked"), said)
+    XCTAssertEqual(realPointerEvents, 0)
+    XCTAssertTrue(mac.posted.isEmpty)
+    // Looked at before the window is brought forward: a click that is refused moves nothing.
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertFalse(mac.log.contains("activate 200"), "\(mac.log)")
+    XCTAssertFalse(mac.log.contains("raise 7"), "\(mac.log)")
+  }
+
+  func testTheRealPointerStillClicksARefThatNothingIsOver() throws {
+    holdTheForeground()
+    // The ref itself is what is under its middle.
+    mac.candidates = [("port", mac.nodes["port"]!, false, false, 7)]
+    let own = try click("port") { $0.method = .foreground }
+    XCTAssertEqual(own["method_used"] as? String, "foreground")
+    XCTAssertEqual(mouseDowns, 1)
+    XCTAssertEqual(realPointerEvents, mac.posted.count, "every event went with the real pointer")
+    // Accessibility has nothing to name there.
+    mac.candidates = []
+    mac.posted = []
+    _ = try click("port") { $0.method = .foreground }
+    XCTAssertEqual(mouseDowns, 1)
+    // The link around a text is the text's own control, not something over it.
+    mac.candidates = [("link", mac.nodes["link"]!, false, false, 7)]
+    mac.posted = []
+    _ = try click("text") { $0.method = .foreground }
+    XCTAssertEqual(mouseDowns, 1)
+  }
+
+  func testOnlyAClickOnARefInsideAPageIsLookedAt() throws {
+    coverThePort()
+    holdTheForeground()
+    // A drag from the picker is not a click: it goes whatever is over the picker's middle.
+    _ = try click("port") { $0.op = .drag; $0.method = .foreground; $0.to = .point(CGPoint(x: 300, y: 250)) }
+    XCTAssertEqual(mouseDowns, 1)
+    // Outside web content a click in front goes as it always has.
+    mac.webArea = []
+    mac.posted = []
+    _ = try click("port") { $0.method = .foreground }
+    XCTAssertEqual(mouseDowns, 1)
+    // A ref whose middle is off the window is refused for that, as before.
+    mac.webArea = ["port"]
+    mac.posted = []
+    mac.nodes["port"]!.frame = CGRect(x: 900, y: 900, width: 200, height: 24)
+    let off = error { try self.click("port") { $0.method = .foreground } }
+    XCTAssertEqual(off?.code, .badRequest)
+    XCTAssertNil(off?.extra["cover"])
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testWhatAnotherWindowOfTheAppHidIsLookedAtOnceTheWindowIsForward() {
+    // Another window of the browser is over the picker, so before the raise accessibility answers for that window.
+    // Once this one is forward, a link in it turns out to be over the picker.
+    let other = NodeInfo(role: "AXGroup", label: "Timetable", frame: CGRect(x: 120, y: 260, width: 300, height: 120))
+    let more = NodeInfo(role: "AXLink", label: "Island route", actions: ["AXPress"], frame: CGRect(x: 150, y: 270, width: 300, height: 60))
+    mac.nodes["more"] = more
+    mac.parents["more"] = "page"
+    mac.candidates = [("other", other, false, false, 9)]
+    mac.onPause = { [unowned self] in
+      if mac.log.contains("raise 7") { mac.candidates = [("more", more, false, false, 7)] }
+    }
+    holdTheForeground()
+    let e = error { try self.click("port") { $0.method = .foreground } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "covered")
+    XCTAssertEqual((e?.extra["cover"] as? JSON)?["label"] as? String, "Island route")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertTrue(mac.log.contains("raise 7"), "the window came forward for the look")
+    XCTAssertEqual(realPointerEvents, 0)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAPasswordFieldOverARefIsNotClickedAndNotNamed() throws {
+    let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Passphrase", frame: CGRect(x: 150, y: 270, width: 300, height: 60))
+    mac.nodes["pw"] = pw
+    mac.parents["pw"] = "page"
+    mac.webArea.insert("pw")
+    mac.candidates = [("pw", pw, false, true, 7)]
+    holdTheForeground()
+    let e = error { try self.click("port") { $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertNil(e?.extra["cover"], "and nothing about it is named")
+    XCTAssertTrue(e?.detail.hasPrefix("a password field is over the middle of comboBox \"Port\"") == true, e?.detail ?? "")
+    XCTAssertFalse(e?.detail.contains("Passphrase") == true, e?.detail ?? "")
+    XCTAssertEqual(realPointerEvents, 0)
+    // Named by its own ref, the field is clicked as before.
+    _ = try click("pw") { $0.method = .foreground }
+    XCTAssertEqual(mouseDowns, 1)
+  }
+
+  func testARunOutWithSomethingOverTheRefNamesItAndNotTheForeground() throws {
+    // In the background the press changes nothing and no key is sent. The pointer event is not sent either: a link
+    // is over the picker's middle, and the real pointer would click that link too.
+    coverThePort()
+    let e = error { try self.click("port") }
+    XCTAssertEqual(e?.code, .failed, "not needs_foreground")
+    XCTAssertEqual(e?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(tried(e?.extra), ["ax no_change", "ax_focus_key not_in_front", "event covered"])
+    XCTAssertEqual(delivered(e?.extra), [true, false, false], "and it still says that a press went out")
+    let cover = e?.extra["cover"] as? JSON
+    XCTAssertEqual(cover?["label"] as? String, "Island route")
+    let ref = try XCTUnwrap(cover?["ref"] as? String)
+    XCTAssertEqual(try runner.refs.resolve(ref, window: 7), "more")
+    let said = e?.detail ?? ""
+    XCTAssertTrue(said.hasPrefix("a press was delivered to comboBox \"Port\" and nothing in the window changed: it still reads closed. link \"Island route\" (\(ref)) is over the middle of comboBox \"Port\""), said)
+    XCTAssertTrue(said.contains("none was sent"), said)
+    XCTAssertFalse(said.contains("foreground"), said)
+    XCTAssertEqual(e?.extra["took_focus"] as? Bool, false)
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertEqual(mouseDowns, 0)
+
+    // Method ax asked for no pointer click, so it does not look where one would land.
+    mac.log = []
+    let ax = error { try self.click("port") { $0.method = .ax } }
+    XCTAssertEqual(ax?.code, .failed)
+    XCTAssertEqual(ax?.extra["reason"] as? String, "still_closed")
+    XCTAssertNil(ax?.extra["cover"])
+    XCTAssertTrue(ax?.detail.hasSuffix("accessibility has no other way to click it") == true, ax?.detail ?? "")
+  }
+
+  func testARunOutAfterTwoDeliveriesLooksUnderTheRefBeforeItNamesTheForeground() {
+    // In front the press and the key are both delivered and change nothing, so the pointer event is never reached
+    // and nothing has looked at what is over the picker.
+    inFront(focus: "port")
+    coverThePort()
+    let e = error { try self.click("port") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(tried(e?.extra), ["ax no_change", "ax_focus_key no_change"])
+    XCTAssertEqual(delivered(e?.extra), [true, true])
+    XCTAssertEqual((e?.extra["cover"] as? JSON)?["label"] as? String, "Island route")
+    let said = e?.detail ?? ""
+    XCTAssertTrue(said.hasPrefix("a press and focus plus its key were delivered to comboBox \"Port\" and nothing in the window changed"), said)
+    XCTAssertTrue(said.contains("is over the middle of comboBox \"Port\""), said)
+    XCTAssertFalse(said.contains("foreground"), said)
+    XCTAssertEqual(mouseDowns, 0)
+
+    // With nothing over it, the foreground is still the way not tried.
+    mac.candidates = []
+    mac.log = []
+    let clear = error { try self.click("port") }
+    XCTAssertEqual(clear?.code, .needsForeground)
+    XCTAssertEqual(clear?.extra["reason"] as? String, "still_closed")
+    XCTAssertNil(clear?.extra["cover"])
+    XCTAssertTrue(clear?.detail.hasSuffix("a click with method foreground is the way not tried") == true, clear?.detail ?? "")
+
+    // A ref whose middle is off the window has no place a pointer click could go to: nothing is looked at there.
+    coverThePort()
+    mac.nodes["port"]!.frame = CGRect(x: 900, y: 900, width: 200, height: 24)
+    let off = error { try self.click("port") }
+    XCTAssertEqual(off?.extra["reason"] as? String, "still_closed")
+    XCTAssertNil(off?.extra["cover"])
+  }
+
   func testAPlainTextIsStillClickedByAPointerEvent() throws {
     mac.candidates = [("note", mac.nodes["note"]!, false, false, 7)]
     let r = try click("note")
