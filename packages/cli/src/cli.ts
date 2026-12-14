@@ -54,6 +54,8 @@ Commands
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
                                         --max-bytes is the budget for the text (512 to 65536)
+                                        a line says the state the app reports, after disabled and focused: selected,
+                                        checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)
                                         a line cuts a label at 80 characters and a value at 60; clipped counts those.
                                         --query follows a cut text with the part that matched: match="…the words…"
                                         --ref e12 adds element: that label and value whole, line breaks and quotes kept

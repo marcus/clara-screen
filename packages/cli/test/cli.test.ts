@@ -2157,6 +2157,31 @@ test('ax --offscreen reads past the visible part of the window on a helper that 
   oldRt.session.close()
 })
 
+test('a read says that its lines carry the state an element is in, and hands those lines on as the helper wrote them', async () => {
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  assert.match(tool.description, /A line says the state the app reports: selected, checked \(a menu item\), expanded or collapsed, level=N \(an outline row\), running \(a Dock item\)\./)
+  const help = (await run('help')).out
+  for (const words of ['a line says the state the app reports, after disabled and focused: selected,', 'checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)']) assert.ok(help.includes(words), words)
+
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const files = [
+    'e1 AXOutline "Files" @0,40 400×400',
+    '  e2 AXRow "docs" press expanded @0,40 400×20',
+    '  e3 AXRow "guide.md" press selected level=1 @0,60 400×20',
+    '  e4 AXRow "archive" press collapsed @0,80 400×20',
+    '  e5 AXRow "" selected',
+    '    e6 AXCell "tides.txt"',
+  ].join('\n') + '\n'
+  const menu = 'm7 AXMenuItem "Wrap to Page" [shift+cmd+w] cancel,press,pick checked\nm8 AXMenuItem "tides.txt" cancel,press,pick mark="•"\n'
+  helper.tree = f => f.menubar ? { text: menu, refs: 2, truncated: false } : { text: files, refs: 6, truncated: false }
+  const read = await callTool(rt, 'desktop_ax', { window: 11 }) as Record<string, any>
+  assert.deepEqual([read.text, read.refs, read.truncated, read.clipped ?? 0], [files, 6, false, 0], 'a state word is no cut text')
+  const bar = await callTool(rt, 'desktop_ax', { window: 11, menubar: true }) as Record<string, any>
+  assert.deepEqual([bar.text, bar.refs, bar.clipped ?? 0], [menu, 2, 0])
+  rt.session.close()
+})
+
 test('act on a named target that is not in view finds it past the visible part, scrolls it into view and says so', async () => {
   const line = 'e9 AXButton "Send order" press offscreen\n'
   const press = { act: 'press', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }

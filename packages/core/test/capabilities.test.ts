@@ -594,6 +594,43 @@ test('a line marked offscreen parses as outside the visible part of the window',
   assert.deepEqual(matchAxNodes(nodes, { name: 'Send order' }).map(n => [n.ref, n.offscreen]), [['e3', true]])
 })
 
+test('the words for the state an element is in are parts of their own: the line parses as before and no name matches them', () => {
+  const nodes = parseAxText([
+    'e1 AXOutline "Files" @0,40 400×400',
+    '  e2 AXRow "docs" press expanded @0,40 400×20',
+    '  e3 AXRow "guide.md" press disabled focused selected level=1 offscreen @0,60 400×20',
+    '  e4 AXRow "archive" press collapsed @0,80 400×20',
+    '  e5 AXRow "" selected',
+    '    e6 AXCell "tides.txt"',
+    'e7 AXMenuItem "Wrap to Page" [shift+cmd+w] cancel,press,pick checked',
+    'e8 AXMenuItem "tides.txt" cancel,press,pick mark="•" in Menu "Window"',
+    'e9 AXDockItem "Notes" press,menu running',
+    'e10 AXStaticText "selected" value="expanded level=3 checked running"',
+  ].join('\n'))
+  assert.deepEqual(nodes.map(n => [n.ref, n.role, n.label, n.depth]), [
+    ['e1', 'AXOutline', 'Files', 0], ['e2', 'AXRow', 'docs', 1], ['e3', 'AXRow', 'guide.md', 1], ['e4', 'AXRow', 'archive', 1], ['e5', 'AXRow', '', 1],
+    ['e6', 'AXCell', 'tides.txt', 2], ['e7', 'AXMenuItem', 'Wrap to Page', 0], ['e8', 'AXMenuItem', 'tides.txt', 0], ['e9', 'AXDockItem', 'Notes', 0],
+    ['e10', 'AXStaticText', 'selected', 0],
+  ])
+  // What was read from a line before is read now: its value, the two flags and the surface it is in.
+  assert.deepEqual(nodes.filter(n => n.value !== undefined).map(n => [n.ref, n.value]), [['e10', 'expanded level=3 checked running']], 'a mark is not a value')
+  assert.deepEqual(nodes.filter(n => n.disabled || n.offscreen).map(n => [n.ref, n.disabled, n.offscreen]), [['e3', true, true]])
+  assert.deepEqual(nodes.filter(n => n.surface).map(n => [n.ref, n.surface]), [['e8', 'menu']])
+  // The words are bare ones after the quoted parts, where a reader of the line finds them.
+  const words = (ref: string) => nodes.find(n => n.ref === ref)!.rest.replace(/"(?:[^"\\]|\\.)*"/g, '').split(/\s+/).filter(Boolean)
+  assert.deepEqual(words('e3'), ['press', 'disabled', 'focused', 'selected', 'level=1', 'offscreen', '@0,60', '400×20'])
+  assert.deepEqual(words('e5'), ['selected'])
+  assert.deepEqual(words('e8'), ['cancel,press,pick', 'mark=', 'in', 'Menu'])
+  assert.deepEqual(words('e10').filter(w => ['selected', 'expanded', 'checked', 'running'].includes(w)), [], 'a label or a value that says a state is not one')
+  // A state is no text of the element: a name finds the label and the value that say the word, and nothing for being in the state.
+  assert.deepEqual(matchAxNodes(nodes, { text: 'selected' }).map(n => n.ref), ['e10'])
+  assert.deepEqual(matchAxNodes(nodes, { text: 'checked' }).map(n => n.ref), ['e10'])
+  for (const word of ['collapsed', 'level=1', 'mark', '•']) assert.deepEqual(matchAxNodes(nodes, { text: word }), [], word)
+  // A row listed for its state has no name, so it stands in the way of none: the cell under it is still the one of that name.
+  assert.deepEqual(matchAxNodes(nodes, { name: 'tides.txt' }).map(n => n.ref).sort(), ['e6', 'e8'])
+  assert.deepEqual(bestAxNodes(nodes, { name: 'tides.txt', role: 'AXCell' }).map(n => n.ref), ['e6'])
+})
+
 test('offscreen and in go only to a helper whose hello says it reads them, and the count of what lies outside comes back', async () => {
   const port = new MemoryHelper(op => op === 'ax_tree' ? { text: 'e1 AXHeading "Sailings"\n', refs: 1, truncated: false, window: 11, offscreen: 5 } : {})
   const client = new HelperClient(port)

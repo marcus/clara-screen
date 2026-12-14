@@ -2194,6 +2194,43 @@ test('postconditions poll fresh AX state across one mutation, including a value 
   await session.close()
 })
 
+test('a postcondition on selected reads the word on the line, and asks about the element where the line has none', async () => {
+  const { session, desktop } = sessionFor()
+  // A helper that says the state an element is in: `selected` on the line of one that is, and selected or not on a
+  // read of one element. A table keeps its selection on the row, so the helper answers for a cell with its row's.
+  const lines = ['e4 AXRow "ledger.csv" press level=1 @0,40 400×20', 'e5 AXRow "tides.txt" press selected level=1 @0,60 400×20', 'e9 AXCell "voyage.log"', 'e10 AXCell "fares.pdf"']
+  desktop.tree = lines.join('\n')
+  let says: Record<string, boolean> = { e4: false, e5: true, e9: true, e10: false }
+  const asked: string[] = []
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const result = await request(op, fields)
+    if (op !== 'ax_tree' || typeof fields?.ref !== 'string') return result
+    asked.push(fields.ref)
+    const line = lines.find(l => l.startsWith(`${fields.ref} `))!
+    return { ...result, text: line, refs: 1, element: { ref: fields.ref, role: line.split(' ')[1], label: line.split('"')[1], ...(fields.ref in says ? { selected: says[fields.ref] } : {}) } }
+  }
+  const check = async (exactName: string, role: string, selected: boolean) => {
+    const result = await session.act(alice, { window: MAIL, act: 'keys', keys: ['down'], expect: { ax: { exactName, role, selected }, waitMs: 0 } })
+    return [result.ok, result.verification?.outcome, result.verification?.checks?.selected]
+  }
+  // The word is on the line: nothing more is asked.
+  assert.deepEqual(await check('tides.txt', 'AXRow', true), [true, 'verified', 'verified'])
+  assert.deepEqual(await check('tides.txt', 'AXRow', false), [false, 'failed', 'failed'])
+  assert.deepEqual(asked, [])
+  // No word on the line: the element says whether it is selected, so a row that is not fails the check and passes its opposite.
+  assert.deepEqual(await check('ledger.csv', 'AXRow', false), [true, 'verified', 'verified'])
+  assert.deepEqual(await check('ledger.csv', 'AXRow', true), [false, 'failed', 'failed'])
+  assert.deepEqual(await check('voyage.log', 'AXCell', true), [true, 'verified', 'verified'], 'a cell in the selected row')
+  assert.deepEqual(await check('fares.pdf', 'AXCell', true), [false, 'failed', 'failed'])
+  assert.deepEqual(asked, ['e4', 'e4', 'e9', 'e10'])
+  // A helper that does not say leaves the check open, as it was.
+  says = {}
+  assert.deepEqual(await check('ledger.csv', 'AXRow', false), [false, 'inconclusive', 'inconclusive'])
+  assert.deepEqual(await check('voyage.log', 'AXCell', true), [false, 'inconclusive', 'inconclusive'])
+  await session.close()
+})
+
 test('window postconditions check same-owner openings, title transitions and closure using fresh lists', async () => {
   const { session, desktop } = sessionFor()
   desktop.onAct = () => {

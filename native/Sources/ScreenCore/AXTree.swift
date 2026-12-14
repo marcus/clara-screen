@@ -13,10 +13,24 @@ public struct NodeInfo {
   public var focused = false
   /// A menu item's key equivalent.
   public var shortcut: MenuShortcut?
+  // The state the app reports, which a line says in words (`AXTree.stateMarks`). Each is nil, or false, when the app
+  // says nothing of it.
+  /// Selected: a row, a cell, an option, an icon, the highlighted item of an open menu.
+  public var selected: Bool?
+  /// Showing what is under it, or not: an outline row, a web element that can open (`AXTree.expandedState`).
+  public var expanded: Bool?
+  /// An outline row's depth below the top rows, which are at 0.
+  public var level: Int?
+  /// A menu item's mark: a check mark on one that is on.
+  public var mark: String?
+  /// A Dock item whose app is running.
+  public var running = false
   public init(role: String, subrole: String = "", label: String = "", value: String? = nil, actions: [String] = [],
-              frame: CGRect? = nil, enabled: Bool = true, focused: Bool = false, shortcut: MenuShortcut? = nil) {
+              frame: CGRect? = nil, enabled: Bool = true, focused: Bool = false, shortcut: MenuShortcut? = nil,
+              selected: Bool? = nil, expanded: Bool? = nil, level: Int? = nil, mark: String? = nil, running: Bool = false) {
     self.role = role; self.subrole = subrole; self.label = label; self.value = value; self.actions = actions
     self.frame = frame; self.enabled = enabled; self.focused = focused; self.shortcut = shortcut
+    self.selected = selected; self.expanded = expanded; self.level = level; self.mark = mark; self.running = running
     if secure { self.value = nil }
   }
   /// A password field, by role or subrole. Its value and selected text are never read or shown, and nothing inside it
@@ -413,7 +427,8 @@ public enum AXTree {
     var cuts: Int { (label == nil ? 0 : 1) + (value == nil ? 0 : 1) }
   }
 
-  /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused offscreen`. `offscreen`
+  /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused selected offscreen`. After
+  /// `disabled` and `focused` come the words for the state the element is in (`stateMarks`), then `offscreen`, which
   /// marks an element outside the visible part of the window, which only an offscreen read lists.
   static func line(_ r: String, _ info: NodeInfo, indent: Int, window: CGRect? = nil, counts: (total: Int, actionable: Int)? = nil,
                    context: String? = nil, text: LineText = LineText(), offscreen: Bool = false) -> Line {
@@ -424,6 +439,7 @@ public enum AXTree {
     if !acts.isEmpty { tail += " " + acts.map(shortAction).joined(separator: ",") }
     if !info.enabled { tail += " disabled" }
     if info.focused { tail += " focused" }
+    for mark in stateMarks(info) { tail += " " + mark }
     if offscreen { tail += " offscreen" }
     if let window, let f = info.frame, !f.isEmpty, hasBounds(info) { tail += " " + localBounds(f, in: window) }
     if let counts { tail += " (\(counts.total) elements, \(counts.actionable) actionable)" }
@@ -592,6 +608,62 @@ public enum AXTree {
     return (start > 0 ? "…" : "") + String(flat[from..<to]) + (end < count ? "…" : "")
   }
 
+  /// A control whose value says its state: a checkbox's "1" says what `selected` would. One with no value has not
+  /// said it.
+  static func valueSaysState(_ i: NodeInfo) -> Bool {
+    (ValueCoercion.toggleRoles.contains(i.role) || i.subrole == "AXSwitch" || i.subrole == "AXToggle") && !(i.value ?? "").isEmpty
+  }
+
+  /// The state an element is in, as the words its line carries, in this order: `selected`, `checked` for a menu
+  /// item with a check mark (another mark as it is, `mark="•"`), `expanded` or `collapsed`, `level=2` for an outline
+  /// row that deep below the top rows, `running` for a Dock item whose app is. Empty for an element in none, so its
+  /// line costs nothing more. A mark is a menu item's alone, a level a row's and a running app a Dock item's: an app
+  /// may answer a question for an element it means nothing for, as a web view does when any element is asked
+  /// whether it is expanded (`expandedState`).
+  static func stateMarks(_ i: NodeInfo) -> [String] {
+    var marks: [String] = []
+    if i.selected == true, !valueSaysState(i) { marks.append("selected") }
+    if i.role == "AXMenuItem", let m = i.mark?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+      marks.append(isCheckMark(m) ? "checked" : "mark=\"" + clean(m, 4) + "\"")
+    }
+    if let open = i.expanded { marks.append(open ? "expanded" : "collapsed") }
+    if i.role == "AXRow", let level = i.level, level > 0 { marks.append("level=\(level)") }
+    if i.running, i.role == "AXDockItem" { marks.append("running") }
+    return marks
+  }
+
+  /// A check mark as apps write one: U+2713 or the heavy U+2714, with or without a variation selector.
+  static func isCheckMark(_ mark: String) -> Bool {
+    let plain = String(String.UnicodeScalarView(mark.unicodeScalars.filter { $0.value != 0xFE0E && $0.value != 0xFE0F }))
+    return plain == "\u{2713}" || plain == "\u{2714}"
+  }
+
+  /// Whether a row or cell with no name is in a state its line would show: selected, expanded or collapsed. A level
+  /// alone is not one, or every row of a sidebar below its headings would take a line.
+  static func isInAState(_ i: NodeInfo) -> Bool {
+    (i.selected == true && !valueSaysState(i)) || i.expanded != nil
+  }
+
+  /// Whether an element shows what is under it, from what the app answers for AXDisclosing and AXExpanded. Either one
+  /// true is expanded. A false proves nothing alone: an AppKit outline row answers AXDisclosing false whether it is
+  /// closed or has nothing under it, and WebKit answers AXExpanded false for any element asked. So only a row is
+  /// collapsed, and only when it lists AXExpanded among its attributes: `listsExpanded`, asked of such a row alone.
+  /// Stricter than `AXState.expanded`, which an `expand` acts on and so takes a false as it comes.
+  public static func expandedState(role: String, disclosing: Bool?, expanded: Bool?, listsExpanded: () -> Bool) -> Bool? {
+    if disclosing == true || expanded == true { return true }
+    guard role == "AXRow", expanded == false, listsExpanded() else { return nil }
+    return false
+  }
+
+  /// What a read of one element says of its selection: what the app says, and nothing for a control whose value
+  /// says its state. A table keeps its selection on the row (AppKit), as `select` knows, so a cell that does not say it
+  /// is selected is selected with its row: `row`, asked only then.
+  public static func selectedState(_ i: NodeInfo, row: () -> Bool?) -> Bool? {
+    if valueSaysState(i) { return nil }
+    guard i.role == "AXCell", i.selected != true else { return i.selected }
+    return row() ?? i.selected
+  }
+
   /// Window-local bounds in whole points: `@x,y w×h`.
   public static func localBounds(_ f: CGRect, in window: CGRect) -> String {
     func i(_ v: CGFloat) -> Int { Int(v.rounded()) }
@@ -677,7 +749,8 @@ public enum AXTree {
     return label.isEmpty || label == kind ? kind : kind + " \"" + clean(label, 40) + "\""
   }
 
-  /// An unnamed row or cell with nothing of its own to act on: its children are listed, it is not.
+  /// An unnamed row or cell with nothing of its own to act on: its children are listed, and it is listed only for
+  /// a state it is in (`isInAState`).
   public static func isEmptyRowOrCell(_ i: NodeInfo) -> Bool {
     (i.role == "AXRow" || i.role == "AXCell") && displayLabel(i).isEmpty && (i.value ?? "").isEmpty
       && i.actions.allSatisfy { structuralActions.contains($0) }
@@ -687,12 +760,16 @@ public enum AXTree {
   static func listedInTree(_ info: NodeInfo, parentLabel: String?) -> Bool {
     if isTransparentWrapper(info) { return false }   // Chromium's nameless groups offer only a context menu
     if isRedundantChild(info, parentLabel: parentLabel) { return false }
-    if isEmptyRowOrCell(info) { return false }
+    // An unnamed row or cell is listed for the state it is in: its line is where that shows.
+    if isEmptyRowOrCell(info) { return isInAState(info) }
     let acts = info.actions.contains { !ignoredActions.contains($0) }
     return !displayLabel(info).isEmpty || acts || info.secure || (textRoles.contains(info.role) && info.value != nil) || !(info.value ?? "").isEmpty
   }
+  /// The label a child is compared with (`isRedundantChild`): its listed parent's. A row or cell listed only for its
+  /// state has none to give, so what is under it is compared as it is under one that is not listed.
   static func nextParentLabel(_ info: NodeInfo, shown: Bool, parentLabel: String?) -> String? {
-    shown ? displayLabel(info) : ((isTransparentWrapper(info) || isRedundantChild(info, parentLabel: parentLabel) || isEmptyRowOrCell(info)) ? parentLabel : nil)
+    if isEmptyRowOrCell(info) { return parentLabel }
+    return shown ? displayLabel(info) : ((isTransparentWrapper(info) || isRedundantChild(info, parentLabel: parentLabel)) ? parentLabel : nil)
   }
 
   /// A raw nesting cap for the walk: wrappers do not count toward `maxDepth`, so this and `maxNodes` stop a runaway.

@@ -27,6 +27,12 @@ enum AX {
     var b: DarwinBoolean = false
     return AXUIElementIsAttributeSettable(e, a as CFString, &b) == .success && b.boolValue
   }
+  /// Whether an element lists `a` among its attributes. A web view answers for attributes it does not list, so its
+  /// false means something only when this is true.
+  static func lists(_ e: AXUIElement, _ a: String) -> Bool {
+    var names: CFArray?
+    return AXUIElementCopyAttributeNames(e, &names) == .success && ((names as? [String])?.contains(a) ?? false)
+  }
   /// An element's children. When AXChildren fails, AXChildrenInNavigationOrder and then AXContents stand in; an
   /// element that is gone or hung is not asked twice. Follows vercel-labs/agent-desktop (Apache-2.0),
   /// tree/properties/element.rs.
@@ -146,13 +152,16 @@ enum AX {
   }
 
   /// The attributes a tree read needs, fetched in one round trip. AXValue is not among them: it is read after, and
-  /// only when the role is not a password field's, so a secure field is never asked for its value.
+  /// only when the role is not a password field's, so a secure field is never asked for its value. The last six are
+  /// the element's state, for the words its line carries (`AXTree.stateMarks`).
   /// Follows vercel-labs/agent-desktop (Apache-2.0), node_attribute_names.rs and ax_ipc.rs.
   private static let infoAttrList = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                                      "AXPlaceholderValue", kAXHelpAttribute, kAXEnabledAttribute, kAXFocusedAttribute,
                                      kAXPositionAttribute, kAXSizeAttribute, kAXMenuItemCmdCharAttribute,
                                      kAXMenuItemCmdVirtualKeyAttribute, kAXMenuItemCmdModifiersAttribute,
-                                     kAXTitleUIElementAttribute]
+                                     kAXTitleUIElementAttribute,
+                                     kAXSelectedAttribute, "AXDisclosing", kAXExpandedAttribute, "AXDisclosureLevel",
+                                     "AXMenuItemMarkChar", "AXIsApplicationRunning"]
   private static let infoAttrs = infoAttrList as CFArray
 
   /// The AXError a batched read put in place of a value, or nil for a real value.
@@ -231,8 +240,13 @@ enum AX {
         let char = at(10) as? String, vk = (at(11) as? NSNumber)?.intValue
         if !(char ?? "").isEmpty || vk != nil { shortcut = MenuShortcut(char: char, virtualKey: vk, modifiers: (at(12) as? NSNumber)?.intValue ?? 0) }
       }
+      // State came in the same round trip. One thing is asked after it, and only of a row that answered "not
+      // expanded": whether it lists the attribute, since a web view answers false for a row that cannot open too.
+      let expanded = AXTree.expandedState(role: r, disclosing: at(15) as? Bool, expanded: at(16) as? Bool) { lists(e, kAXExpandedAttribute) }
       return .success(NodeInfo(role: r, subrole: subrole, label: label, value: value, actions: actions(e), frame: frame(at(8), at(9)),
-                               enabled: (at(6) as? Bool) ?? true, focused: (at(7) as? Bool) ?? false, shortcut: shortcut))
+                               enabled: (at(6) as? Bool) ?? true, focused: (at(7) as? Bool) ?? false, shortcut: shortcut,
+                               selected: at(14) as? Bool, expanded: expanded, level: (at(17) as? NSNumber)?.intValue,
+                               mark: at(18) as? String, running: (at(19) as? Bool) ?? false))
     }
   }
 
@@ -575,10 +589,16 @@ enum AX {
     var j: JSON = ["ref": ref, "role": i.role, "subrole": i.subrole,
                    "actions": i.actions.filter { !$0.hasPrefix("AXScrollToVisible") }.map(AXTree.shortAction),
                    "enabled": i.enabled, "focused": i.focused]
+    // Selected or not, when the app says: a line can only say selected. A cell's row is asked when the cell does not.
+    let isSelected = AXTree.selectedState(i) {
+      guard let row = element(attr(e, kAXParentAttribute)), attr(row, kAXRoleAttribute) as? String == kAXRowRole else { return nil }
+      return attr(row, kAXSelectedAttribute) as? Bool
+    }
+    if let isSelected { j["selected"] = isSelected }
     // A password field: its value and selection are never read.
     let value = i.secure ? nil : string(attr(e, kAXValueAttribute)) ?? ""
-    let selected = i.secure ? nil : attr(e, kAXSelectedTextAttribute) as? String
-    j.merge(AXTree.elementText(label: AXTree.displayLabel(i), value: value, selectedText: selected, secure: i.secure, maxBytes: maxBytes)) { _, text in text }
+    let selection = i.secure ? nil : attr(e, kAXSelectedTextAttribute) as? String
+    j.merge(AXTree.elementText(label: AXTree.displayLabel(i), value: value, selectedText: selection, secure: i.secure, maxBytes: maxBytes)) { _, text in text }
     if let f = i.frame {
       j["frame"] = rectJSON(f)
       j["localFrame"] = rectJSON(CGRect(x: f.minX - window.minX, y: f.minY - window.minY, width: f.width, height: f.height))
