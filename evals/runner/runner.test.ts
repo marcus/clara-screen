@@ -496,6 +496,8 @@ test('accessibility tree lines and agent-desktop snapshots are read as the tools
   assert.equal(findInTree(lines, { ax: { nameContains: 'hi' } })!.ref, 'e2');
   assert.equal(findInTree(lines, { ax: { role: 'AXButton', name: 'Doc' } }), undefined);
   assert.deepEqual(parseAxTree('e7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled\ne8 AXStaticText "disabled"\n').map(l => l.disabled), [true, false]);
+  // The line that closes a listing whose texts were cut is no element, and neither are the parts a line may carry after its value.
+  assert.deepEqual(parseAxTree('e2 AXTextArea "" value="Line 1 of the log…" valueBytes=14875 match="…see the deck notes…" menu\n… 1 text cut short\n… 12 texts cut short\n').map(l => [l.ref, l.role, l.name]), [['e2', 'AXTextArea', '']]);
   const tree = { snapshot_id: 's1', tree: { role: 'window', name: 'Downloads', children: [{ role: 'treeitem', name: 'beta.txt', ref_id: '@s1:e8' }] } };
   assert.deepEqual(flattenText(tree), ['window', 'Downloads', 'treeitem', 'beta.txt']);
 });

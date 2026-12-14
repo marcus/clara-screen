@@ -541,7 +541,7 @@ test('cut texts are counted from the text of a helper that did not count them', 
 
 test('the part of a cut text a search matched is a part of its own, never the label or the value', async () => {
   const start = 'Sailing times for this week. '.repeat(3).slice(0, 80)
-  const text = `e9 AXStaticText "${start}…" match="…ask the deckhand for a 'late return' stamp before six…"\ne5 AXTextField "Late return:" value="${'pier/'.repeat(12)}…" match="…stamp the late return here…" confirm\n… 2 texts cut short; read one whole by ref, or all with full\n`
+  const text = `e9 AXStaticText "${start}…" match="…ask the deckhand for a 'late return' stamp before six…"\ne5 AXTextField "Late return:" value="${'pier/'.repeat(12)}…" match="…stamp the late return here…" confirm\n… 2 texts cut short\n`
   const nodes = parseAxText(text)
   assert.deepEqual(nodes.map(n => [n.ref, n.label, n.value]), [['e9', `${start}…`, undefined], ['e5', 'Late return:', `${'pier/'.repeat(12)}…`]], 'the note is no element, and the part is neither text')
   // A name is matched against the start a line shows, as it was before a line could carry the part.
@@ -568,6 +568,14 @@ test('the size after a text a full read cut is a part of its own: the line parse
   assert.deepEqual(matchAxNodes(nodes, { text: 'deck notes' }).map(n => n.ref), [])
   assert.deepEqual(matchAxNodes(nodes, { text: '14875' }).map(n => n.ref), [])
   assert.deepEqual(matchAxNodes(nodes, { text: 'pier/4' }).map(n => n.ref), ['e7'])
+  // The closing line is the count alone. It is no element at any count, alone or under a listing, and no name finds it.
+  for (const n of [1, 2, 40, 1200]) {
+    const note = `… ${n} text${n === 1 ? '' : 's'} cut short\n`
+    assert.deepEqual(parseAxText(note), [], note)
+    const under = parseAxText(`e1 AXButton "Board" press\n${note}`)
+    assert.deepEqual(under.map(node => node.ref), ['e1'], note)
+    assert.deepEqual(matchAxNodes(under, { text: 'cut short' }), [], note)
+  }
 })
 
 

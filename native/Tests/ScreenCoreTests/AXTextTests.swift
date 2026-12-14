@@ -58,7 +58,7 @@ final class AXTextTests: XCTestCase {
     }
     return n
   }
-  let hint = "cut short; read one whole by ref, or all with full"
+  let hint = "cut short"
   /// The refs a text lists, in order, and the bytes its lines take. Notes are not lines.
   func refs(_ res: AXTree.Result) -> [String] {
     lines(res).filter { !$0.drop(while: { $0 == " " }).hasPrefix("…") && !$0.hasSuffix(":") }
@@ -94,6 +94,24 @@ final class AXTextTests: XCTestCase {
     XCTAssertFalse(res.truncated, "nothing was left out: a cut text is not a truncated read")
     XCTAssertEqual(res.refs, 4)
     XCTAssertNil(res.soleRef)
+  }
+
+  func testTheClosingLineIsTheCountAloneAndNeverTheLineOfAnElement() {
+    // Every listing with a cut text pays for this line, so it holds the count and nothing a tool's description says
+    // already. A reader of these lines knows an element by its quoted name, or by a role as the second word: the
+    // line has neither, whatever the count.
+    for n in [1, 2, 3, 40, 1200, 65536] {
+      let note = AXTree.shortenedNote(n)
+      XCTAssertEqual(note, "… \(n) text\(n == 1 ? "" : "s") cut short\n")
+      XCTAssertLessThanOrEqual(note.utf8.count, 26)
+      XCTAssertFalse(note.contains("\""))
+      let words = note.dropLast().split(separator: " ")
+      guard words.count == 5 else { return XCTFail(note) }
+      XCTAssertEqual(words[0], "…")
+      XCTAssertEqual(Int(words[1]), n)
+      XCTAssertFalse(words.contains { $0.hasPrefix("AX") })
+    }
+    XCTAssertEqual(AXTree.shortenedNote(3).utf8.count, 22)
   }
 
   func testOneCutIsSaidInTheSingularAndNoCutAddsNothing() {
@@ -718,20 +736,22 @@ final class AXTextTests: XCTestCase {
     }
     XCTAssertGreaterThan(whole, 20)
     // 426 bytes hold the released helper's five lines, and the whole title takes 37 more than the cut one. The
-    // title comes before the closing line, which is there once its own 63 bytes fit too.
+    // title comes before the closing line, which is there once its own 22 bytes fit too.
     let bare = read(long, max: 426, opts)
     XCTAssertEqual(lines(bare).count, 5, "every line, and no room for more")
     XCTAssertEqual(lines(bare)[0], "w AXWindow \"\(String(title.prefix(80)))…\"")
     XCTAssertEqual(bare.clipped, 4)
     XCTAssertFalse(bare.truncated)
     XCTAssertTrue(read(long, max: 425, opts).truncated)
+    XCTAssertEqual(lines(read(long, max: 447, opts)).count, 5)
+    XCTAssertEqual(lines(read(long, max: 448, opts)).last, "… 4 texts \(hint)")
     XCTAssertEqual(lines(read(long, max: 462, opts))[0], lines(bare)[0])
     let titled = read(long, max: 463, opts)
-    XCTAssertEqual(lines(titled).count, 5)
+    XCTAssertEqual(lines(titled).count, 5, "the title whole, and the line about the three other texts has to wait")
     XCTAssertEqual(lines(titled)[0], "w AXWindow \"\(title)\"")
     XCTAssertEqual(titled.clipped, 3)
-    XCTAssertEqual(lines(read(long, max: 525, opts)).count, 5)
-    XCTAssertEqual(lines(read(long, max: 526, opts)).last, "… 3 texts \(hint)")
+    XCTAssertEqual(lines(read(long, max: 484, opts)).count, 5)
+    XCTAssertEqual(lines(read(long, max: 485, opts)).last, "… 3 texts \(hint)")
   }
 
   func testTheClosingLineCostsNoElement() {
@@ -752,7 +772,8 @@ final class AXTextTests: XCTestCase {
     }
     // With room after the lines the closing line is there; without it the count still says what was cut.
     let all = listed(read(app(), opts))
-    XCTAssertEqual(lines(read(app(), max: all + 64, opts)).last, "… 3 texts \(hint)")
+    XCTAssertEqual(lines(read(app(), max: all + 22, opts)).last, "… 3 texts \(hint)")
+    XCTAssertEqual(lines(read(app(), max: all + 21, opts)).count, 5)
     let bare = read(app(), max: all, opts)
     XCTAssertEqual(lines(bare).count, 5)
     XCTAssertEqual(bare.clipped, 3)

@@ -1794,7 +1794,7 @@ test('desktop_ax counts the texts a listing cut and gives a named element its te
   const helper = new WholeTextHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
   const ax = async (args: object = {}) => await callTool(rt, 'desktop_ax', { window: 11, ...args }) as Record<string, any>
-  const listing = `e2 AXTextArea "" value="The harbor ferry 'Tern' leaves pier 4 at 07:15. Ask the deckh…" menu\n… 1 text cut short; read one whole by ref, or all with full\n`
+  const listing = `e2 AXTextArea "" value="The harbor ferry 'Tern' leaves pier 4 at 07:15. Ask the deckh…" menu\n… 1 text cut short\n`
   helper.tree = () => ({ text: listing, refs: 1, truncated: false, clipped: 1 })
   const cut = await ax()
   assert.deepEqual([cut.text, cut.clipped, cut.truncated, 'element' in cut], [listing, 1, false, false], 'a cut text is not a truncated read')
@@ -1942,7 +1942,7 @@ test('a name is taken from the start of a text, and only an agent\'s own search 
   // Unasked, each text is listed from its start, as the released helper lists it. Asked (excerpt), a line whose text
   // was cut is followed by the part around the match, in a part of its own.
   const area = (match: string, height: number) => `e2 AXTextArea "" value="Line 1 of the sailing log: the ferry left pier 4 on time. Li…"${match} menu @0,40 800×${height}`
-  const note = '… 1 text cut short; read one whole by ref, or all with full'
+  const note = '… 1 text cut short'
   const printed = (words: string, excerpt: boolean): string => words === 'deck notes'
     ? [area(excerpt ? ' match="…see the deck notes for berth six. Line 201 of th…"' : '', 400), 'e5 AXTextField "Deck notes:" @20,460 400×22', note, ''].join('\n')
     : [area(excerpt ? ' match="…Line 3000: gangway closed for repair. Line 3001 …"' : '', 500), ''].join('\n')

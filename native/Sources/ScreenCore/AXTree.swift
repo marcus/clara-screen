@@ -1031,9 +1031,11 @@ public enum AXTree {
                   clipped: end.clipped, soleRef: end.sole ? lastRef : nil)
   }
 
-  /// The line after a listing whose labels or values were cut at the listing width: how many, and how to read them.
+  /// The line after a listing whose labels or values were cut: how many. How to read one whole is in the tool's
+  /// description, so every listing does not pay for it again. The line has no quoted name and its second word is a
+  /// number, never a role, so no reader of the tree takes it for an element.
   static func shortenedNote(_ n: Int) -> String {
-    "… \(n) text\(n == 1 ? "" : "s") cut short; read one whole by ref, or all with full\n"
+    "… \(n) text\(n == 1 ? "" : "s") cut short\n"
   }
 
   /// The skeleton: the root and each major container under it, indented by nesting, with how many elements an
