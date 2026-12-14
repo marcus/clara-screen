@@ -90,14 +90,14 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.title === 'string' ? { title: message.title } : {}),
       ...(typeof message.fallback === 'string' ? { fallback: message.fallback } : {}),
       ...(typeof message.system_chrome === 'boolean' ? { systemChrome: message.system_chrome } : {}),
-      ...(typeof message.index === 'number' ? { index: message.index } : {}),
-      ...(typeof message.count === 'number' ? { count: message.count } : {}),
-      ...(typeof message.sent === 'number' ? { sent: message.sent } : {}),
-      ...(typeof message.grammar === 'string' ? { grammar: message.grammar } : {}),
       // A window lease another client holds: who, and when its hold lapses unless it is renewed.
       ...(typeof message.held_by === 'string' ? { holderId: message.held_by } : {}),
       ...(typeof message.held_by_name === 'string' ? { holder: message.held_by_name } : {}),
       ...(typeof message.expires_in_ms === 'number' ? { expiresInMs: message.expires_in_ms } : {}),
+      ...(typeof message.index === 'number' ? { index: message.index } : {}),
+      ...(typeof message.count === 'number' ? { count: message.count } : {}),
+      ...(typeof message.sent === 'number' ? { sent: message.sent } : {}),
+      ...(typeof message.grammar === 'string' ? { grammar: message.grammar } : {}),
     },
   })
 }

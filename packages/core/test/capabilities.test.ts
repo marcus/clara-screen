@@ -177,14 +177,14 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   const noWin = refusalFromHelper({ error: 'no_window', detail: 'no ax', window: 42, frame: { x: 10, y: 20, width: 300, height: 200 }, app: 'Audacity', title: 'Export', fallback: 'look', system_chrome: false })
   assert.deepEqual([noWin.code, noWin.detail?.window, noWin.detail?.frame, noWin.detail?.app, noWin.detail?.title, noWin.detail?.fallback, noWin.detail?.systemChrome],
     ['no_window', 42, { x: 10, y: 20, width: 300, height: 200 }, 'Audacity', 'Export', 'look', false])
+  // A window lease another client holds: who, and when its hold lapses unless it is renewed.
+  const held = refusalFromHelper({ error: 'not_leased', detail: 'window 42 is held by Ana through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'ana', held_by_name: 'Ana', expires_in_ms: 42_000 })
+  assert.deepEqual([held.code, held.retryable, held.detail?.holderId, held.detail?.holder, held.detail?.expiresInMs], ['not_leased', true, 'ana', 'Ana', 42_000])
   const partial = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_changed', combos_sent: 2 })
   assert.deepEqual([partial.retryable, partial.detail?.reason, partial.detail?.combosSent], [false, 'focus_changed', 2])
   const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })
   assert.deepEqual([badKey.code, badKey.detail?.reason, badKey.detail?.index, badKey.detail?.count, badKey.detail?.sent, badKey.detail?.grammar],
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
-  // A window lease another client holds: who, and when its hold lapses unless it is renewed.
-  const held = refusalFromHelper({ error: 'not_leased', detail: 'window 42 is held by Ana through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'ana', held_by_name: 'Ana', expires_in_ms: 42_000 })
-  assert.deepEqual([held.code, held.retryable, held.detail?.holderId, held.detail?.holder, held.detail?.expiresInMs], ['not_leased', true, 'ana', 'Ana', 42_000])
 })
 
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {

@@ -1599,17 +1599,6 @@ test('window CLI and MCP use a background window lease and surface adjusted read
   await rt.session.close()
 })
 
-test('window policy refusals do not claim a lease', async () => {
-  const { helper, rt } = await runtime()
-  for (const args of [{}, { x: false }, { height: 0 }, { display: 'nearby' }, { display: -1 }, { window: -1, x: 5 }]) {
-    await assert.rejects(callTool(rt, 'desktop_window', { window: 11, ...args }), refusedAs('bad_request'))
-  }
-  await assert.rejects(callTool(rt, 'desktop_window', { window: 12, y: 10 }), refusedAs('look_only'))
-  assert.deepEqual(helper.of('lease_set'), [])
-  assert.deepEqual(helper.of('window_frame'), [])
-  await rt.session.close()
-})
-
 test('a window another client holds is busy over MCP, in a batch and from the command line, naming the holder and when its hold lapses', async () => {
   // What the helper answers on its socket while another client (a second MCP server, another command line) holds window 11.
   const taken = { ok: false, error: 'not_leased', detail: 'window 11 is held by Agent Z through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 }
@@ -1657,6 +1646,17 @@ test('a window another client holds is busy over MCP, in a batch and from the co
     assert.deepEqual([oneShot.code, oneShot.json], [1, { error: busy }])
     assert.deepEqual([sent.includes('lease_set'), sent.includes('act')], [true, false])
   } finally { await new Promise(resolve => listener.close(resolve)) }
+})
+
+test('window policy refusals do not claim a lease', async () => {
+  const { helper, rt } = await runtime()
+  for (const args of [{}, { x: false }, { height: 0 }, { display: 'nearby' }, { display: -1 }, { window: -1, x: 5 }]) {
+    await assert.rejects(callTool(rt, 'desktop_window', { window: 11, ...args }), refusedAs('bad_request'))
+  }
+  await assert.rejects(callTool(rt, 'desktop_window', { window: 12, y: 10 }), refusedAs('look_only'))
+  assert.deepEqual(helper.of('lease_set'), [])
+  assert.deepEqual(helper.of('window_frame'), [])
+  await rt.session.close()
 })
 
 test('holdForeground focuses before AX, keeps keys and type together and hands back once even on failure', async () => {
