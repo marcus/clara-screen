@@ -829,6 +829,13 @@ test('opening or quitting a prompt app, a pointer model and a page on its window
   const free = sessionFor({ launcher, openSettleMs: 0, config: { defaultProfile: 'unattended' } })
   assert.equal((await free.session.quit(alice, { app: 'UserNotificationCenter' })).quit, true)
   assert.deepEqual(free.audit.filter(e => e.event === 'screen.quit').map(e => [e.actionClass, e.effect]), [['act.sensitive', 'ok']])
+  // A host's own list decides opening and quitting too: its app is asked about, and a system prompt's agent no longer is.
+  const mail = { ...launcher, bundleOf: async (app: string) => app === 'Mail' ? 'com.apple.Mail' : ids[app] }
+  const host = sessionFor({ launcher: mail, openSettleMs: 0, sensitiveBundles: ['com.apple.Mail'] })
+  await assert.rejects(host.session.quit(alice, { app: 'Mail' }), unnamed)
+  await assert.rejects(host.session.open(alice, { app: 'Mail' }), unnamed)
+  assert.equal((await host.session.quit(alice, { app: 'UserNotificationCenter' })).quit, true)
+  assert.equal(did.join(' ').includes('Mail'), false, 'the launcher was not asked to start or stop it')
 
   // A pointer model is never shown the prompt, and a page bound to its window gets no click and no raw command.
   const { model, vla } = pointerModel()

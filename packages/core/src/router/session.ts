@@ -52,10 +52,9 @@ export interface SessionOptions {
   /** Whether the helper asks the person before it hands the foreground over. Unset leaves it to the helper. */
   promptForeground?: boolean
   /**
-   * Apps where every act is `act.sensitive`. Default: `SENSITIVE_BUNDLES`, the lock screen and the system's own
-   * password, consent and Gatekeeper prompts; a list given here replaces it. Starting an app is never sensitive
-   * on this account: `open` is a background or a foreground act, and an app a person wants asked about first is
-   * `prompt` in the policy's `bundles`.
+   * Apps where every act is `act.sensitive`, `open` and `quit` of the app included. Default: `SENSITIVE_BUNDLES`,
+   * the lock screen and the system's own password, consent and Gatekeeper prompts; a list given here replaces it.
+   * An app a person only wants to be asked about first is `prompt` in the policy's `bundles`.
    */
   sensitiveBundles?: readonly string[]
   /**
@@ -668,7 +667,7 @@ export class DesktopSession {
    * Starts an app and waits for a window of it to be listed. In the background unless `activate` is set, which is
    * a foreground act. The app's bundle id is found first, without starting it, so policy decides as it does for any
    * act on that app: a hidden or look-only app is refused before it runs, and one the policy file marks `prompt` is
-   * asked about. Starting an app is never `act.sensitive` because of which app it is.
+   * asked about. An app on the `sensitiveBundles` list, a system prompt's agent by default, is `act.sensitive`.
    *
    * An app that was not showing a window gets `openSettleMs` after its first one appears, and the list is read
    * again: a splash screen that closed is replaced by the window that followed it. `activated` is what was asked;
@@ -739,6 +738,9 @@ export class DesktopSession {
    * The app is asked, never killed. One that stops to ask about unsaved changes is still there at the deadline:
    * `quit` is false, `timedOut` is set, and `windows` holds what it shows (the sheet, or the Save panel macOS runs
    * for it) so the caller can answer it. An app that was not running is `quit: true` at once.
+   *
+   * Quitting an app on the `sensitiveBundles` list is `act.sensitive`, as opening it is: the agent behind a system
+   * prompt is one by default, and quitting it would dismiss the prompt.
    */
   async quit(caller: Caller, request: QuitRequest): Promise<QuitResult> {
     const app = typeof request.app === 'string' ? request.app.trim() : ''
