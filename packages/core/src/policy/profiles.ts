@@ -92,3 +92,13 @@ const BUILTIN = Object.keys(HIDDEN_DEFAULTS).map(rule => bundlePattern(rule)!)
 export function insideHiddenDefaults(rule: { text: string; family: boolean }): boolean {
   return BUILTIN.some(builtin => builtin.family ? rule.text.startsWith(builtin.text) : !rule.family && rule.text === builtin.text)
 }
+
+/**
+ * The entries of the built-in hidden list that a family rule covers and cannot open, as the list writes them:
+ * `com.apple.Passwords*` covers `com.apple.Passwords` and `com.apple.Passwords.MenuBarExtra`. The rule decides for
+ * the other apps it names. None for a rule that names only apps on the list (insideHiddenDefaults).
+ */
+export function hiddenDefaultsUnder(rule: { text: string; family: boolean }): string[] {
+  if (!rule.family || insideHiddenDefaults(rule)) return []
+  return Object.keys(HIDDEN_DEFAULTS).filter((_, index) => BUILTIN[index]!.text.startsWith(rule.text))
+}
