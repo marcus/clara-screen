@@ -1203,6 +1203,9 @@ test('a bare point inside the window that may have been read off a picture gets 
   assert.equal((await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })).hint, undefined)
   desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }) }
   await assert.rejects(at(alice, MAIL, 30, 40), refusal('needs_foreground'))
+  // Nor does an intent that failed: it says nothing, and the hint is still there for the one that goes through.
+  const failed = await session.intent(alice, { verb: 'click', window: MAIL, target: { point: { x: 30, y: 40 } }, strategy: 'event' })
+  assert.deepEqual([failed.ok, 'hint' in failed], [false, false])
   desktop.onAct = fields => ({ method_used: fields.method ?? 'auto' })
   assert.equal((await at(alice, MAIL, 412, 96)).hint, said(first.shot, 'has 2 pixels a point', 412, 96))
   assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 412, y: 96 } }, 'the click went where the caller said')

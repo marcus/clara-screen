@@ -1592,8 +1592,9 @@ export class DesktopSession {
       }),
     }), { now: this.options.now }) : this.router
     const result = await router.run(routed, ctx)
+    // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
     const aims = intent as { target?: unknown; from?: unknown; to?: unknown; container?: unknown }
-    const hint = this.pointHint(caller, info, [aims.target, aims.from, aims.to, aims.container])
+    const hint = result.ok ? this.pointHint(caller, info, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
