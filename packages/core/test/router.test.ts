@@ -19,6 +19,7 @@ import { refusalFromHelper } from '../src/capabilities/index.ts'
 import { CONNECTION_LOST } from '../src/capabilities/helper-port.ts'
 import { actRefusal, readsLikeAddressOrPath } from '../src/router/act-audit.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
+import { borrowRefused } from '../src/router/session.ts'
 import type { SessionOptions } from '../src/router/index.ts'
 import type { CheckedRoute } from '../src/router/router.ts'
 import { ScreenRefusal, nearestKey, refuseUnknownKeys } from '../src/types.ts'
@@ -261,6 +262,65 @@ test('a changed title or a window above the app only unsettles a click whose ver
   d.onAct = () => ({ method_used: 'ax', effect: 'changed', chrome_opened: [92], basis: ['chrome'] })
   const elsewhere = await router.click(MAIL, { name: 'Save', role: 'button' })
   assert.deepEqual([elsewhere.detail?.effect, elsewhere.detail?.basis, elsewhere.detail?.incidentalChange], ['unknown', ['chrome'], true])
+})
+
+test('an act is told the word that sends the key a click left out behind other apps, and an intent, which takes no such word, is not', async () => {
+  // Focus plus the control's key is left out while the app is behind others, and `tried` says so. Only an act can
+  // allow it (borrowFocus), so the session adds the word to an act's refusal. The helper's sentence has none, and
+  // an intent reads that sentence as it is: its way on is its foreground route.
+  const word = 'borrowFocus: true on the same call allows the key that tried lists as not_in_front, and the app may come forward for it'
+  const closed = 'a press was delivered to button "Save" and nothing in the window changed: it still reads closed. Read the window before sending more; the way not tried is focus plus its key, which was left out because Mail was not in front'
+  const leftOut = [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front', delivered: false }]
+  const said = (call: Promise<unknown>): Promise<ScreenRefusal> => call.then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+  const a = sessionFor()
+  a.desktop.hello = { ...a.desktop.hello, capabilities: { ...(a.desktop.hello.capabilities as object), borrow_focus: true } }
+  a.desktop.onAct = () => { throw refusalFromHelper({ error: 'needs_foreground', detail: closed, retryable: false, reason: 'still_closed', took_focus: false, tried: leftOut }) }
+  const press = { act: 'press' as const, window: MAIL, target: { ref: 'e3' }, method: 'ax' as const }
+  const told = await said(a.session.act(alice, press))
+  assert.deepEqual([told.code, told.retryable, told.detail?.reason, told.detail?.tried, told.message], ['needs_foreground', false, 'still_closed', leftOut, `${closed}. ${word}`])
+  // The refusal is built again for the word, and still says that a press went out.
+  assert.equal(told.sent, true)
+  // An act that said the word is not told to say it.
+  assert.equal((await said(a.session.act(alice, { ...press, borrowFocus: true }))).message, closed)
+  // The same refusal through an intent pinned to that route: the helper's sentence, and no word of an act.
+  const pinned = await a.session.intent(alice, { window: MAIL, verb: 'click', target: 'Save', strategy: 'ax' })
+  assert.deepEqual([pinned.ok, pinned.error?.code, pinned.error?.message.startsWith(closed), pinned.error?.message.includes('borrowFocus')], [false, 'needs_foreground', true, false])
+
+  // The word goes by what `tried` says was left out, whatever ended the click and whether its sentence names the
+  // key: here something is over the ref, which stops a pointer and not a key.
+  const covered = 'a press was delivered to button "Save" and nothing in the window changed: it still reads closed. link "Island route" (e9) is over the middle of button "Save", so a pointer click there would go to it, in the background or in front: none was sent. Read the window first. Click that instead if it is what you mean, or scroll button "Save" clear of it'
+  a.desktop.onAct = () => {
+    throw refusalFromHelper({
+      error: 'failed', detail: covered, retryable: false, reason: 'covered', cover: { ref: 'e9', role: 'link', label: 'Island route' }, took_focus: false,
+      tried: [...leftOut, { method: 'event', result: 'covered', delivered: false }],
+    })
+  }
+  const over = await said(a.session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' } }))
+  assert.deepEqual([over.code, over.detail?.reason, over.message], ['unavailable', 'covered', `covered: ${covered}. ${word}`])
+  // Not said where the key was not left out for the front: nothing would be allowed by it.
+  const both = 'a press and a pointer event were delivered to button "Save" and nothing in the window changed: it still reads closed. Read the window before sending more; a click with method foreground is the way not tried'
+  a.desktop.onAct = () => {
+    throw refusalFromHelper({
+      error: 'needs_foreground', detail: both, retryable: false, reason: 'still_closed', took_focus: false,
+      tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'focus_elsewhere', delivered: false }, { method: 'event', result: 'no_change', delivered: true }],
+    })
+  }
+  assert.equal((await said(a.session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' } }))).message, both)
+  await a.session.close()
+
+  // Nor where the running helper would not read the word: it would be refused as one that the helper drops.
+  const old = sessionFor()
+  old.desktop.onAct = () => { throw refusalFromHelper({ error: 'needs_foreground', detail: closed, retryable: false, reason: 'still_closed', took_focus: false, tried: leftOut }) }
+  assert.equal((await said(old.session.act(alice, press))).message, closed)
+  await old.session.close()
+
+  // Where the word would allow nothing, an act that says it is refused: one rule for the tool table and the session.
+  const click = { act: 'click', window: MAIL, target: { ref: 'e3' } }
+  assert.deepEqual([click, { ...click, act: 'press', method: 'ax' }, { ...click, method: 'auto' }, { ...click, target: { exactName: 'Save', role: 'button' } }].map(borrowRefused), [undefined, undefined, undefined, undefined])
+  for (const no of [{ method: 'event' }, { method: 'foreground' }, { target: { point: { x: 4, y: 5 } } }, { target: { shot: 's1', x: 4, y: 5 } }, { target: undefined }, { act: 'type' }, { act: 'focus' }]) {
+    assert.match(borrowRefused({ ...click, ...no }) ?? '', /^borrowFocus goes with a click or press on an element, under method auto or ax: /, JSON.stringify(no))
+  }
+  for (const page of [{ method: 'cdp' }, { window: -1 }, { act: 'dialog' }]) assert.match(borrowRefused({ ...click, ...page }) ?? '', /^an act on a page over DevTools /, JSON.stringify(page))
 })
 
 /** A page whose Filters button shows and hides a panel on every activation and never updates aria-expanded. */

@@ -23,6 +23,10 @@ public struct ActRequest {
   public var mods: [Modifier] = []
   public var text: String?
   public var confirm = false
+  /// The caller allows a click on a ref to write keyboard focus into an app that is behind others and to send the
+  /// control's key there (the ladder's second way, Runner.climb). The write can bring the app forward for a moment,
+  /// and the key goes wherever that app has its keyboard. Without it that way is left out as `not_in_front`.
+  public var borrowFocus = false
   public var keys: [Keys.Combo] = []
   public var action: String?
   public var dx: Double = 0, dy: Double = 0
@@ -72,6 +76,7 @@ public struct ActRequest {
     }
     a.text = r.string("text")
     if r.raw["confirm"] != nil { a.confirm = try r.require(r.bool("confirm"), "boolean confirm") }
+    if r.raw["borrow_focus"] != nil { a.borrowFocus = try r.require(r.bool("borrow_focus"), "boolean borrow_focus") }
     if r.raw["keys"] != nil { a.keys = try Keys.parseSequence(r.raw["keys"]) }
     else if op == .keys, let key = a.text {
       // One key name in `text` with `mods`, as core sends it.
@@ -118,6 +123,13 @@ public struct ActRequest {
     if case .point = target, [.action, .setValue, .focus].contains(op) { throw ScreenError(.badRequest, "\(op.rawValue) needs an element ref, not a point") }
     if confirm {
       guard op == .type || op == .setValue, case .ref = target else { throw ScreenError(.badRequest, "confirm needs type or set_value on an element ref") }
+    }
+    if borrowFocus {
+      // The one place that asks for it is the key way of a click on a ref. Method event sends a pointer event and
+      // method foreground has the front already, so neither has anything to borrow.
+      guard op == .click || op == .press, case .ref = target, method == .auto || method == .ax else {
+        throw ScreenError(.badRequest, "borrow_focus goes with a click or press on an element ref, under method auto or ax")
+      }
     }
     if op == .scroll, dx == 0, dy == 0 { throw ScreenError(.badRequest, "scroll needs dx or dy") }
   }

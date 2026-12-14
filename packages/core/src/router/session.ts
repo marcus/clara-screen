@@ -305,6 +305,24 @@ export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or
  * gets when it is left out: a client that writes every key out sends them, and they ask a page for nothing.
  */
 export const waitsOnPage = (settleMs: number | undefined): boolean => settleMs !== undefined && settleMs !== 0 && settleMs !== 200
+/** borrowFocus lets the helper write keyboard focus into an app behind others. A page over DevTools gets no such write, so taken there it would be dropped. */
+export const PAGE_BORROW_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) writes no keyboard focus through accessibility, so it takes no borrowFocus'
+/** What borrowFocus allows is the way of a click on an element that takes the keyboard. Anywhere else there is no such way, so taken there it would allow nothing. */
+export const BORROW_ELEMENT_ERROR = 'borrowFocus goes with a click or press on an element, under method auto or ax: it allows keyboard focus and a key behind other apps. A click at a point or by method event is a pointer event alone, and method foreground brings the app forward itself'
+/** What an act is told where its click left the control's key out because the app is behind others: the word that allows that key. */
+export const BORROW_HINT = 'borrowFocus: true on the same call allows the key that tried lists as not_in_front, and the app may come forward for it'
+/**
+ * Why an act that says `borrowFocus: true` cannot take it, or undefined where it can. Said before the window, the
+ * policy or a person is asked for anything: the helper refuses the same calls, and by then a lease is taken and,
+ * for `method: "foreground"`, the foreground asked for.
+ */
+export function borrowRefused(request: { act: string; window: number; method?: string | undefined; target?: unknown }): string | undefined {
+  if (request.method === 'cdp' || request.window < 0 || request.act === 'dialog') return PAGE_BORROW_ERROR
+  const aim = request.target
+  const element = isObject(aim) && ('ref' in aim || 'exactName' in aim)
+  if ((request.act !== 'click' && request.act !== 'press') || request.method === 'event' || request.method === 'foreground' || !element) return BORROW_ELEMENT_ERROR
+  return undefined
+}
 /** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
 export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
@@ -2722,6 +2740,22 @@ export class DesktopSession {
     try { return await this.registry.detectBlocker(await this.unhidden(window)) } catch { return undefined }
   }
 
+  /**
+   * A refused click whose `tried` says that focus plus the control's key was left out because the app is behind
+   * others (`ax_focus_key`, `not_in_front`), with the word that allows that key added to its sentence. Only an act
+   * takes `borrowFocus`, so it is said here and not by the helper, whose sentences an intent reads too. Not said
+   * where the running helper would not read it.
+   */
+  private async borrowHinted(request: SessionActRequest, error: unknown): Promise<unknown> {
+    if (!(error instanceof ScreenRefusal) || request.borrowFocus === true) return error
+    const tried: unknown = error.detail?.tried
+    if (!Array.isArray(tried) || !tried.some(way => isObject(way) && way.method === 'ax_focus_key' && way.result === 'not_in_front')) return error
+    try {
+      if ((await this.registry.helper?.hello())?.capabilities?.borrow_focus !== true) return error
+    } catch { return error }
+    return new ScreenRefusal(error.code, `${error.message.replace(/[\s.]*$/, '')}. ${BORROW_HINT}`, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.sent !== undefined ? { sent: error.sent } : {}), detail: error.detail })
+  }
+
   /** A refusal with the blocker on the desktop named in its detail, so a failed act says what a person must clear. */
   private async withBlocker(error: unknown, window: number): Promise<unknown> {
     if (!(error instanceof ScreenRefusal) || error.detail?.blocker) return error
@@ -3476,6 +3510,10 @@ export class DesktopSession {
     if (request.generation !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_GENERATION_ERROR)
     }
+    if (request.borrowFocus === true) {
+      const why = borrowRefused(request)
+      if (why) throw new ScreenRefusal('bad_request', why)
+    }
     const info = await this.windowInfo(request.window)
     // Whether the helper may paste is the policy's to say (pasteRule). A request that states it is not read.
     const { sensitive, targetDescription, method, target, to, path, expect, afterShot, paste: _stated, ...rest } = request as SessionActRequest & { paste?: unknown }
@@ -3678,7 +3716,7 @@ export class DesktopSession {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
       return result
     } catch (thrown) {
-      const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
+      const error = await this.borrowHinted(request, this.explain(caller, thrown, lease, this.foregroundOf(leave)))
       // An act that was let through and refused, or whose reply was lost, may have changed the window, and one the
       // helper refused shows what it was refused in: its picture is in the refusal's detail.
       const eligible = guarded ? approvedAct : handed

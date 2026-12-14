@@ -2489,6 +2489,12 @@ public final class Runner<P: Platform> {
       _ = front()
       return .delivered(seen)
     }
+    // A rung given up after it wrote keyboard focus hands the front back too, if the write took it: the next rung
+    // of this click is not sent with the app in front on the click's account.
+    func givenUp(_ why: ClickLadder.Skip) -> ClickLadder.RungResult {
+      _ = front()
+      return .skipped(why)
+    }
     func refusal(_ code: ErrorCode, _ text: String, retryable: Bool? = nil, _ extra: JSON) -> ScreenError {
       var extra = extra
       let taken = front()
@@ -2515,16 +2521,20 @@ public final class Runner<P: Platform> {
           case .failed, .stillRunning: return .uncertain
           }
         case .focusKey:
-          // Keyboard focus is never written into an app that was not in front: the write can bring it forward, and
-          // the key would go wherever that app has its keyboard.
-          guard let key = c.key, inFront, platform.focusedPid() == w.pid else { return .skipped(.notInFront) }
+          // The way that takes the keyboard runs only in front, or when the caller asked for it. An app that is
+          // behind others, or was when the click began, gets no focus write and no key: the write can bring it
+          // forward (a WebKit page answers it by activating its app), and the key would go wherever that app has
+          // its keyboard. With borrow_focus the caller allows both for this click: the app may come forward for the
+          // write, the key goes only once the keyboard is on the control, and the front is handed back as soon as
+          // the way ends.
+          guard let key = c.key, a.borrowFocus || (inFront && platform.focusedPid() == w.pid) else { return .skipped(.notInFront) }
           // Keys go to the app's key window. Checked before focusing, so a rung that cannot go moves nothing.
           guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
           // A press often leaves keyboard focus on the control already. Focus is written only when it is not there.
           let held = platform.focusedElement(pid: w.pid)
           if held != c.control {
             d.left = true
-            guard platform.setFocused(c.control) else { return .skipped(.focusRefused) }
+            guard platform.setFocused(c.control) else { return givenUp(.focusRefused) }
             platform.pause(0.08)
             // Focus alone opens some controls: there the focus is what clicked, and it counts as sent.
             if saysClosed, platform.state(c.control)?.expanded == true { d.went(); return ended(.opened) }
@@ -2534,13 +2544,13 @@ public final class Runner<P: Platform> {
             let focus = platform.focusedElement(pid: w.pid)
             guard focus == c.control else {
               let within = focus.map { isInside($0, c.control, levels: ClickLadder.depth) } == true
-              if focus == held || within { return .skipped(.focusElsewhere) }
+              if focus == held || within { return givenUp(.focusElsewhere) }
               d.went()   // the page answered the focus write: it is what this click did
               return ended(.changed([.focus]))
             }
           }
-          guard !platform.isFocusedSecure(pid: w.pid) else { return .skipped(.secureFocus) }
-          guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
+          guard !platform.isFocusedSecure(pid: w.pid) else { return givenUp(.secureFocus) }
+          guard (try? checkKeyWindow(w)) != nil else { return givenUp(.notKeyWindow) }
           try checkCancelled(start, a, false)
           let before = mark()
           d.went()
@@ -2599,13 +2609,22 @@ public final class Runner<P: Platform> {
       }
       extra["reason"] = "still_closed"
       let what = "\(closed) Read the window before sending more"
+      // Focus plus the control's key is a way not tried as well where it was left out because the app is not in
+      // front: the front is what it needs, and a request can allow it there (borrow_focus). `tried` says
+      // `not_in_front` for it. Method ax asked for no pointer click, and nothing has looked at what one would land
+      // on, so the key is the one way named there.
+      if outcome.tried.contains(where: { $0.rung == .focusKey && $0.result == .skipped(.notInFront) }) {
+        let key = "focus plus its key, which was left out because \(w.app) was not in front"
+        let notTried = a.method == .ax ? "the way not tried is \(key)" : "the ways not tried are a click with method foreground, and \(key)"
+        throw refusal(.needsForeground, "\(what); \(notTried)", retryable: false, extra)
+      }
       if a.method == .ax {
         throw refusal(.failed, "\(what); accessibility has no other way to click it", retryable: false, extra)
       }
       throw refusal(.needsForeground, "\(what); a click with method foreground is the way not tried", retryable: false, extra)
     case .nothingSent:
-      // Nothing was sent that the app took, and the same call would end the same way. A run that stops short of the
-      // pointer event is one under method ax.
+      // Nothing was sent that the app took, and the same call would end the same way, except where all that was
+      // missing is the front (not_in_front). A run that stops short of the pointer event is one under method ax.
       let other = "; method auto or event sends a pointer event"
       switch outcome.tried.last?.result {
       case .refused?:
@@ -2627,6 +2646,13 @@ public final class Runner<P: Platform> {
       case .skipped(.secureFocus)?:
         extra["reason"] = "secure_field"
         throw refusal(.failed, "keyboard focus is in a password field, so no key was sent; nothing was pressed", retryable: false, extra)
+      case .skipped(.notInFront)?:
+        // Only the key was left, and it was left out because the app is not in front. Nothing was sent that the app
+        // took, and in front, or allowed to come forward, the same click sends the key.
+        extra["reason"] = "not_in_front"
+        let ways = outcome.tried.map { "\($0.rung.rawValue) \($0.result.word)" }.joined(separator: ", ")
+        throw refusal(.needsForeground, "nothing pressed \(name) through accessibility (\(ways)): focus plus its key was left out because \(w.app) was not in front" + other,
+                      retryable: true, extra)
       case .skipped(.covered)?:
         let said = covered(cover, name, w, extra)
         throw refusal(.failed, said.text, retryable: false, said.extra)

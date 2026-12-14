@@ -155,7 +155,7 @@ Commands
          focus goes to the foreground route too. One approval per route covers what the route
          sends: a focus, the keys, the presses, a click and the Escape
   act <press|action|click|drag|scroll|type|keys|set_value|focus|dialog> --window N [--method auto|ax|event|foreground|cdp] [--sensitive]
-         press, click --target P [--button right] [--count 2] [--mods cmd,shift]
+         press, click --target P [--button right] [--count 2] [--mods cmd,shift] [--borrow-focus]
          action --target P --name action
          drag --target P --to P [--button right] [--mods shift]
          scroll --target P [--dx n] [--dy n] [--unit line|pixel]
@@ -181,6 +181,11 @@ Commands
          --keys takes combinations separated by commas or spaces. A comma straight after a plus is the comma key: "cmd+,"
          use space for the space bar. Page scroll requires a point and accepts --mods shift
          native scroll with no --target scrolls at the middle of the window
+         --borrow-focus on a click or press by ref (method auto or ax) allows the way that takes the keyboard while
+         the app is behind others: focus on a control that a press left closed, then its key. Without it that way
+         is left out there (tried says ax_focus_key not_in_front), since the focus write can bring the app forward.
+         With it the app may come forward for the key, the front is handed back, and tookFocus and focusRestored
+         say what was taken
          --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a window that is slow
          to show a change, such as a browser window. Over DevTools (--method cdp, or a headless page) no effect is
          read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards
@@ -299,7 +304,7 @@ A value follows its option or is joined to it with =. The name of an option the 
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -324,7 +329,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
-  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms'],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
   lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
@@ -538,7 +543,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
           // `--from` is what intent drag calls the start, so act takes it too.
           act: sub.replace(/-/g, '_'), window, expect, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
           text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
-          unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
+          unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive, borrowFocus: flags['borrow-focus'],
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
           settleMs: settleFlag(flags),
         }),
