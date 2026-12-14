@@ -988,7 +988,7 @@ const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable',
 /**
  * Whether a refusal of the helper says that nothing of the call was sent to the window, as docs/architecture.md
  * reads one ("Read a refusal"): a reason of kind 3, or `retryable: true` with no reason or one of kind 1, and in
- * both cases no count or mark of input that went out. `retryable: true` alone does not say it: a helper up to 0.2.1
+ * both cases no count or mark of input that went out. `retryable: true` alone does not say it: a helper up to 0.2.2
  * says it after a value write the control ignored and after a Select All, and `needs_foreground` comes to a
  * `set_value` whose value is written by then. Only the helper's flag is read this way: a page says `retryable: true`
  * for a call it may ask again after input of the same act went out. Whatever this does not know to have sent
