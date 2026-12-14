@@ -6,6 +6,7 @@
  *
  * Porcelain is `intent()`, `open()` and `quit()`. Plumbing is `windows`, `look`, `ax`, `act`, `vla`, `cdp` and `health`.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
@@ -20,7 +21,7 @@ import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
-import { Leases } from '../leases.ts'
+import { Leases, type EndReason } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
@@ -438,7 +439,22 @@ export function createMacLauncher(exec: Run = commandRunner()): AppLauncher {
   }
 }
 export const macLauncher: AppLauncher = createMacLauncher()
-const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
+/** One call a host runs through `DesktopSession.during`: the leases it has taken or used so far, what cancels it, and the call it is part of. */
+interface Call { leases: Set<Lease>; cancelled?: AbortSignal; within?: Call }
+/** The call the running code is part of, if its host said so. */
+const calls = new AsyncLocalStorage<Call>()
+/** What a call is told once its client has cancelled it. No other call is. */
+const cancelledCall = (): ScreenRefusal => new ScreenRefusal('stopped', 'The client cancelled this call. It sends no more input', { retryable: true, detail: { reason: 'cancelled' } })
+/** What a caller is told while the person has everything stopped, in the helper's own words. */
+const allStopped = (): ScreenRefusal => new ScreenRefusal('stopped', 'Screen control is stopped. The user can re-arm it', { retryable: false, detail: { reason: 'all_stopped' } })
+/** A wait. It ends at once, as `stopped`, when the call it is part of is cancelled. */
+const sleep = (ms: number): Promise<void> => new Promise((resolve, reject) => {
+  const cancelled = calls.getStore()?.cancelled
+  if (cancelled?.aborted) return reject(cancelledCall())
+  const end = () => { clearTimeout(timer); reject(cancelledCall()) }
+  const timer = setTimeout(() => { cancelled?.removeEventListener('abort', end); resolve() }, ms)
+  cancelled?.addEventListener('abort', end, { once: true })
+})
 /** `Numbers` from `Numbers`, `Numbers.app` or `/Applications/Numbers.app`: the name an app's windows are listed under. */
 const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\//, '').replace(/\.app$/i, '')
 /** How many letters are added, dropped or changed to turn one word into the other. */
@@ -530,6 +546,16 @@ export class DesktopSession {
   private unsubscribeLeases: () => void
   private clearing = new Map<LeaseKey, { lease: Lease; result: Promise<boolean | undefined> }>()
   private announced = new Map<string, number>()
+  /** Callers the person stopped (Stop on an agent's pill). They get no input until the helper is re-armed. */
+  private stoppedCallers = new Set<string>()
+  /** The calls running through `during`. */
+  private running = new Set<Call>()
+  /** Why each lease that has ended did, and when. */
+  private endings = new WeakMap<Lease, { reason: EndReason; at: number }>()
+  /** What the helper said became of focus when it was told to forget a lease. */
+  private handbacks = new WeakMap<Lease, Promise<boolean | undefined>>()
+  /** The foreground lease each `enterForeground` gave, by the function it returned. */
+  private entered = new WeakMap<LeaveForeground, Lease>()
   private windowCache = new Map<number, { info: WindowInfo; at: number }>()
   private lastUserInput?: number
   private watchingSince?: number
@@ -550,7 +576,7 @@ export class DesktopSession {
       // Unique across processes: the helper keys its own table on these.
       id: () => `cs_${randomUUID().slice(0, 12)}`,
     })
-    this.unsubscribeLeases = this.leases.onEnd(lease => this.forgetHelperLease(lease))
+    this.unsubscribeLeases = this.leases.onEnd((lease, reason) => { this.endings.set(lease, { reason, at: this.now() }); this.forgetHelperLease(lease) })
     this.shots = options.shots ?? new Shots({ ...(options.shotsPath ? { path: options.shotsPath } : {}), ...(options.now ? { now: options.now } : {}) })
     this.router = options.router ?? new IntentRouter(this.registry, options.now ? { now: options.now } : {})
     this.sensitive = new Set((options.sensitiveBundles ?? SENSITIVE_BUNDLES).map(b => b.toLowerCase()))
@@ -563,6 +589,10 @@ export class DesktopSession {
       this.unsubscribe = helper.port.onEvent(event => {
         if (event.event === 'user_input') this.lastUserInput = this.now()
         if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
+        // The person's stop. The helper has dropped these leases. Kept here, they would be announced again.
+        if (event.event === 'agent_stop' && typeof event.agent === 'string') { this.stoppedCallers.add(event.agent); this.leases.endCaller(event.agent, 'stopped') }
+        if (event.event === 'stop_key') this.leases.endAll('stopped')
+        if (event.event === 'armed' && event.armed !== false) this.stoppedCallers.clear()
       })
     }
   }
@@ -607,7 +637,7 @@ export class DesktopSession {
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
     if (actionClass === 'act.foreground' && !foregroundHandoff && this.userActive() === undefined && this.watchingSince !== undefined && !this.options.userActive) {
       // Just connected: watch for input for the idle window instead of guessing either way.
-      await new Promise(r => setTimeout(r, Math.max(0, this.idleMs - (this.now() - this.watchingSince!))))
+      await sleep(Math.max(0, this.idleMs - (this.now() - this.watchingSince!)))
     }
     const userActive = this.userActive()
     const decision = await this.policy.authorize({
@@ -787,6 +817,7 @@ export class DesktopSession {
     if (Object.keys(request).some(key => !allowed.includes(key))) throw invalid()
     const fields: Record<string, unknown> = { action }
     let window: number | undefined
+    let held: Lease | undefined
     if (action === 'write') {
       if (typeof request.text !== 'string') throw invalid()
       fields.text = request.text
@@ -800,6 +831,9 @@ export class DesktopSession {
     } else throw invalid()
 
     const description = window ? 'Copy selection from window ' + window : action + ' clipboard'
+    // The clipboard is the person's. A stopped caller neither reads nor writes it, and nobody is asked on its behalf.
+    const stop = this.stopOf(caller)
+    if (stop) throw stop
     await this.authorize(caller, 'clipboard', undefined, description)
     if (window) {
       const info = await this.windowInfo(window)
@@ -812,7 +846,8 @@ export class DesktopSession {
           facts => this.authorizeTarget(caller, info, facts, false)))
       } else await this.authorize(caller, this.actClass(info, false), info, description)
       fields.window = window
-      fields.lease = (await this.lease(caller, window)).id
+      held = await this.lease(caller, window)
+      fields.lease = held.id
     }
     const audit = { actionClass: 'clipboard' as const, detail: { action, window } }
     try {
@@ -827,6 +862,8 @@ export class DesktopSession {
       this.record('screen.clipboard', caller, { ...audit, effect: restoration })
       return result
     } catch (error) {
+      const ended = this.explain(caller, error, held)
+      if (ended !== error) { this.record('screen.clipboard', caller, { ...audit, effect: 'refused' }); throw ended }
       // A lost reply can follow delivery. Never replay or expose helper diagnostics.
       const refusal = error instanceof ScreenRefusal ? error : undefined
       const detail: Record<string, unknown> = {}
@@ -874,7 +911,8 @@ export class DesktopSession {
       this.leases.touch(window)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, matched, moved, resized } })
       return { window, ok: matched, before, after, requested, moved, resized, effect }
-    } catch (error) {
+    } catch (thrown) {
+      const error = this.explain(caller, thrown, lease)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window } })
       throw error
     } finally {
@@ -898,6 +936,7 @@ export class DesktopSession {
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be opened on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
     const activate = request.activate === true
+    await this.launchStop(caller)
     await this.authorize(caller, 'observe.metadata')
     this.refuseWhateverApp(caller, activate ? 'act.foreground' : 'act.background', `open ${app}`)
     const bundle = await launcher.bundleOf(app)
@@ -913,6 +952,7 @@ export class DesktopSession {
     let leave: LeaveForeground | undefined
     try {
       if (activate) leave = await this.enterForeground(caller, `open ${app}`)
+      await this.launchStop(caller)
       await launcher.launch(app, { activate })
     } catch (error) {
       await watch?.cancel()
@@ -968,6 +1008,7 @@ export class DesktopSession {
     const app = this.appNamed(request.app, 'quit', 'TextEdit')
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be quit on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
+    await this.launchStop(caller)
     await this.authorize(caller, 'observe.metadata')
     this.refuseWhateverApp(caller, 'act.background', `quit ${app}`)
     const bundle = await launcher.bundleOf(app)
@@ -988,7 +1029,7 @@ export class DesktopSession {
       return { app, bundle, quit: true, running: false, windows: [], waitedMs: this.now() - started }
     }
     if (!launcher.quit) throw new ScreenRefusal('unavailable', 'this launcher cannot quit apps', { detail: { reason: 'no_quit' } })
-    try { await launcher.quit(bundle) } catch (error) {
+    try { await this.launchStop(caller); await launcher.quit(bundle) } catch (error) {
       this.record('screen.quit', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app } })
       throw error
     }
@@ -1030,26 +1071,133 @@ export class DesktopSession {
 
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
   async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000, reason?: string): Promise<Lease> {
+    // Every input takes a lease first, so a stopped caller is refused here whichever way the input would have gone.
+    const stop = this.stopOf(caller)
+    if (stop) throw stop
+    const call = calls.getStore()
     const previous = this.leases.get(window)
-    const lease = await this.leases.acquire(window, caller, timeoutMs)
+    // A cancelled call does not go on waiting in line, and one that was stopped while it waited hears the same as any other.
+    const lease = await this.leases.acquire(window, caller, timeoutMs, call?.cancelled).catch(error => { throw this.stopOf(caller) ?? error })
+    // The holder is about to use its lease, and it goes on resting on it for as long as the call this is part of runs.
+    this.inUse(lease)
+    call?.leases.add(lease)
     try { await this.announce(lease, reason) } catch (error) {
       if (previous !== lease && this.leases.get(window) === lease) this.leases.release(window, caller.id)
-      throw error
+      throw this.explain(caller, error, lease)
     }
     return lease
   }
+  /** Gives a lease back. Resolves to what the helper said became of focus, for the foreground. */
   release(caller: Caller, window: LeaseKey): Promise<boolean | undefined> {
     const released = this.leases.release(window, caller.id)
-    const clear = this.clearing.get(window)
-    return clear?.lease === released ? clear.result : Promise.resolve(undefined)
+    return this.handbacks.get(released) ?? Promise.resolve(undefined)
+  }
+  /** The refusal for a caller that may send nothing now: the person stopped it, or its client cancelled this call. */
+  private stopOf(caller: Caller): ScreenRefusal | undefined {
+    if (this.stoppedCallers.has(caller.id)) {
+      return new ScreenRefusal('stopped', `The user stopped ${caller.name}. It sends no input until the user re-arms screen control or this client is restarted`, { retryable: false, detail: { reason: 'agent_stopped' } })
+    }
+    return calls.getStore()?.cancelled?.aborted ? cancelledCall() : undefined
+  }
+  /**
+   * Starting and quitting an app go through the host, so no helper refuses them after a stop. They are refused here:
+   * for a caller the person stopped, for a call its client cancelled, and for everyone while the helper says that
+   * everything is stopped. No helper, or one that cannot be reached, has no stop to keep.
+   */
+  private async launchStop(caller: Caller): Promise<void> {
+    const stop = this.stopOf(caller)
+    if (stop) throw stop
+    // The hello a connection opens with says whether everything is stopped, and the helper's events keep it current.
+    const port = this.registry.helper?.port
+    if (port && !port.state().connected) await port.connect?.().catch(() => false)
+    if (port?.state().hello?.armed === false) throw allStopped()
+  }
+  /** Why input under these leases is over, when the person's stop, the client's cancel or the foreground limit ended it. */
+  private whyEnded(caller: Caller, leases: (Lease | undefined)[]): ScreenRefusal | undefined {
+    const stop = this.stopOf(caller)
+    if (stop) return stop
+    const ended = leases.flatMap(lease => { const end = lease && this.endings.get(lease); return lease && end ? [{ lease, ...end }] : [] })
+    if (ended.some(end => end.reason === 'stopped')) return allStopped()
+    const limit = ended.find(end => end.lease.key === 'foreground' && end.reason === 'expired')
+    if (!limit) return undefined
+    const heldMs = limit.at - limit.lease.renewed
+    return new ScreenRefusal('not_held', `The foreground was held for its limit of ${Math.round(heldMs / 1000)} s and has been given back, which ended the input under it. Look at what that input left, then do the rest in another, shorter hold`, { retryable: false, detail: { reason: 'foreground_limit', heldMs } })
+  }
+  /**
+   * The helper ends input in flight when the lease it runs under ends, and says `not_leased`; this session says
+   * `not_held` of a lease that has gone. When the person's stop, the client's cancel or the foreground limit ended
+   * it, the caller is told that instead, with whatever the refusal said had already been delivered.
+   */
+  private explain(caller: Caller, error: unknown, ...leases: (Lease | undefined)[]): unknown {
+    if (!(error instanceof ScreenRefusal) || (error.code !== 'not_leased' && error.code !== 'not_held')) return error
+    const why = this.whyEnded(caller, leases)
+    if (!why) return error
+    return new ScreenRefusal(why.code, why.message, { ...(why.retryable !== undefined ? { retryable: why.retryable } : {}), detail: { ...error.detail, ...why.detail } })
   }
   /** Gives back everything a caller holds: its session ended. */
   end(caller: Caller): void { this.leases.endCaller(caller.id) }
-  /** Ends idle and expired leases. Call on a tick. */
-  sweep(): void { this.leases.sweep(); this.shots.prune(this.now()) }
+  /**
+   * A lease in use is not idle, and a window's term starts again while nobody waits for it. So a sweep on a tick
+   * never ends a lease under the input it was taken for. The foreground keeps its cap.
+   */
+  private inUse(lease: Lease): void {
+    this.leases.touch(lease.key)
+    if (lease.key !== 'foreground' && !this.leases.waiting(lease.key).length) this.leases.renew(lease.key, lease.caller.id)
+  }
+  /**
+   * Runs one call for a host that sweeps on a tick or whose clients cancel calls.
+   *
+   * A lease the call takes or uses is in use until the call returns, whichever window its later steps go to: a
+   * batch that opened a window and works in it still rests on the window it opened it from. The idle minute of
+   * those leases starts when the call returns.
+   *
+   * When `cancelled` aborts, this call ends and no other: its waits return, the helper ends the input it has in
+   * flight for it, and whatever it tries to send next is refused as `stopped`. The caller keeps its leases, and its
+   * other calls go on. A call started inside this one is part of it: it ends with this one, and with a signal of
+   * its own it can also be ended alone.
+   */
+  async during<T>(run: () => Promise<T>, cancelled?: AbortSignal): Promise<T> {
+    const outer = calls.getStore()
+    if (outer && (!cancelled || outer.cancelled === cancelled)) return run()
+    const signal = cancelled && outer?.cancelled ? AbortSignal.any([outer.cancelled, cancelled]) : cancelled
+    const call: Call = { leases: new Set(), ...(signal ? { cancelled: signal } : {}), ...(outer ? { within: outer } : {}) }
+    const interrupt = () => this.interrupt(call)
+    signal?.addEventListener('abort', interrupt, { once: true })
+    this.running.add(call)
+    try { return await calls.run(call, run) } finally {
+      this.running.delete(call)
+      signal?.removeEventListener('abort', interrupt)
+      for (const lease of call.leases) {
+        if (this.leases.get(lease.key) === lease) this.leases.touch(lease.key)
+        // The call this one was part of goes on resting on what it used.
+        outer?.leases.add(lease)
+      }
+    }
+  }
+  /**
+   * The helper ends input that is in flight under a lease it no longer has, so it is told to forget what a
+   * cancelled call was using. The leases stay with the caller here and are announced again at their next use. One
+   * that another running call is using is left alone: that call's input would end with it.
+   */
+  private interrupt(call: Call): void {
+    const own = new Set<Call>()
+    for (let part: Call | undefined = call; part; part = part.within) own.add(part)
+    for (const lease of call.leases) {
+      if (this.leases.get(lease.key) !== lease) continue
+      if ([...this.running].some(other => !own.has(other) && other.leases.has(lease))) continue
+      this.forgetHelperLease(lease)
+    }
+  }
+  /** Ends idle and expired leases. Call on a tick. What a call running through `during` has used is in use. */
+  sweep(): void {
+    for (const call of this.running) for (const lease of call.leases) if (this.leases.get(lease.key) === lease) this.inUse(lease)
+    this.leases.sweep(); this.shots.prune(this.now())
+  }
 
   /** The helper checks input against its own lease table, so it is told about ours. */
   private async announce(lease: Lease, reason?: string): Promise<void> {
+    const call = calls.getStore()
+    if (call?.cancelled?.aborted) throw cancelledCall()
     const helper = this.registry.helper
     if (!helper || (typeof lease.key === 'number' && lease.key < 0)) return
     // Do not race the preceding holder's handback, which can still be restoring focus.
@@ -1071,6 +1219,8 @@ export class DesktopSession {
       throw busy
     }
     this.announced.set(lease.id, expires)
+    // Cancelled while the helper was being told: nothing may go out under what it was just given.
+    if (call?.cancelled?.aborted) { this.interrupt(call); throw cancelledCall() }
     if (this.leases.get(lease.key) !== lease) {
       this.forgetHelperLease(lease)
       throw new ScreenRefusal('not_held', 'the lease ended while waiting for the helper')
@@ -1080,6 +1230,7 @@ export class DesktopSession {
   private forgetHelperLease(lease: Lease): void {
     if (!this.announced.delete(lease.id) || !this.registry.helper) return
     const pending = this.registry.helper.leaseClear(lease.id).catch(() => undefined)
+    this.handbacks.set(lease, pending)
     this.clearing.set(lease.key, { lease, result: pending })
     void pending.then(() => { if (this.clearing.get(lease.key)?.result === pending) this.clearing.delete(lease.key) })
   }
@@ -1095,11 +1246,15 @@ export class DesktopSession {
     const lease = await this.lease(caller, 'foreground', undefined, reason)
     entered?.(lease)
     if (hold && !held) hold.owned = lease
-    return async () => {
+    const leave: LeaveForeground = async () => {
       if (!held && !hold && this.leases.get('foreground') === lease) return this.release(caller, 'foreground')
       return undefined
     }
+    this.entered.set(leave, lease)
+    return leave
   }
+  /** The foreground lease `leave` gives back: a call keeps it to say later why input under it ended. */
+  private foregroundOf(leave: LeaveForeground | undefined): Lease | undefined { return leave && this.entered.get(leave) }
 
   /**
    * Keep one foreground lease across steps. By default the first foreground step takes it.
@@ -1122,7 +1277,7 @@ export class DesktopSession {
         for (const lease of [foreground, target]) {
           if (!lease || lease.caller.id !== caller.id || this.leases.get(lease.key) !== lease ||
               (this.announced.get(lease.id) ?? 0) <= this.now()) {
-            throw new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
+            throw this.whyEnded(caller, [foreground, target]) ?? new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
           }
           await this.announce(lease)
           this.leases.touch(lease.key)
@@ -1132,8 +1287,11 @@ export class DesktopSession {
       hold.depth -= 1
       if (hold.depth === 0) {
         this.foregroundHolds.delete(caller.id)
-        if (hold.owned && this.leases.get('foreground') === hold.owned) {
-          const restored = await this.release(caller, 'foreground')
+        if (hold.owned) {
+          // Given back here, or taken back already by a sweep or a stop: either way the helper said what became of
+          // focus. One the caller released itself was reported then, and what it holds now is not this hold's.
+          const restored = this.leases.get('foreground') === hold.owned ? await this.release(caller, 'foreground')
+            : this.endings.get(hold.owned)?.reason === 'released' ? undefined : await this.handbacks.get(hold.owned)
           if (restored !== undefined) onHandback?.(restored)
         }
       }
@@ -1548,7 +1706,8 @@ export class DesktopSession {
       this.leases.touch(request.window)
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
       return result
-    } catch (error) {
+    } catch (thrown) {
+      const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
       throw await this.withBlocker(error, request.window)
     } finally {
@@ -1650,7 +1809,8 @@ export class DesktopSession {
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
-    } catch (error) {
+    } catch (thrown) {
+      const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
       if (foreground && error instanceof ScreenRefusal) {
         refusal = { tookFocus: false, focusRestored: null, ...error.detail }
         throw new ScreenRefusal(error.code, error.message, { retryable: error.retryable, detail: refusal })
@@ -1705,6 +1865,7 @@ export class DesktopSession {
     }
     const guarded = this.policy.requiresFacts
     let routeForeground = false
+    let foregroundUsed: Lease | undefined
     let guardedLeave: LeaveForeground | undefined
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     // What a person is asked about a route that takes the front. The rule that asks and the class can be the same as
@@ -1727,6 +1888,7 @@ export class DesktopSession {
         const leave = guarded ? undefined : await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
         return async receipt => {
           ctx.foregroundLease = undefined
+          foregroundUsed = this.foregroundOf(leave ?? guardedLeave) ?? foregroundUsed
           const restored = await (leave ?? guardedLeave)?.()
           guardedLeave = undefined
           if (step === 'vla+foreground') {
@@ -1758,6 +1920,11 @@ export class DesktopSession {
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
       const blocker = await this.blockerNow(intent.window)
       if (blocker) result.blocker = blocker
+    }
+    // Input that ended because its lease did says why, as an act does.
+    if (result.error && (result.error.code === 'not_leased' || result.error.code === 'not_held')) {
+      const why = this.whyEnded(caller, [lease, foregroundUsed])
+      if (why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
     }
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {

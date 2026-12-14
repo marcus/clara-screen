@@ -266,6 +266,7 @@ export class SocketHelperPort implements HelperPort {
     if (typeof message.event === 'string') {
       if (message.event === 'grants' && this.hello) this.hello = { ...this.hello, grants: { ax: Boolean(message.ax), screen: Boolean(message.screen) } }
       if ((message.event === 'locked' || message.event === 'unlocked') && this.hello) this.hello = { ...this.hello, locked: message.event === 'locked' }
+      if ((message.event === 'stop_key' || message.event === 'armed') && this.hello) this.hello = { ...this.hello, armed: message.event === 'armed' && message.armed !== false }
       for (const l of this.events) l(message as HelperEvent)
       return
     }

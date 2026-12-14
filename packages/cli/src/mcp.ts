@@ -322,7 +322,7 @@ function intentArgs(input: Args, prefix = ''): Args {
  * Tool calls in order on one runtime. The session keeps the caller's window lease from one step to the next, so the
  * helper sees one continuous holder. A step fails by throwing a refusal or by a result its own tool counts as failed.
  */
-async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
+async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): Promise<BatchResult> {
   const steps = args.steps
   if (!Array.isArray(steps) || !steps.length) throw bad('steps is a list of {tool, args}, at least one')
   if (steps.length > MAX_BATCH_STEPS) throw bad(`a batch takes at most ${MAX_BATCH_STEPS} steps`)
@@ -396,6 +396,8 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   await runtime.session.withForegroundHold(runtime.caller, async (beforeStep, taken) => {
     tookFocus = taken
     for (const [i, call] of calls.entries()) {
+      // The client cancelled this call: the steps it had left are not run, reads and waits included.
+      if (cancelled?.aborted) break
       const t0 = Date.now()
       let entry: BatchStepResult
       try {
@@ -444,6 +446,11 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
       if (!entry.ok && anchors.has(i)) resolveOpened = undefined
+      // The hold has a limit. The step it ended is named, so the caller knows where to pick the work up.
+      const failure = entry.ok ? undefined : entry.error ?? (isObject(entry.result) && isObject(entry.result.error) ? entry.result.error as NonNullable<BatchStepResult['error']> : undefined)
+      if (failure?.detail?.reason === 'foreground_limit') {
+        entry.error = { ...failure, message: `This batch held the foreground for its limit of ${Math.round(Number(failure.detail.heldMs) / 1000)} s, which ended it at steps[${i}], and the foreground has been given back. Split the batch: look at what steps[${i}] left, then run it and the steps after it in another`, detail: { ...failure.detail, step: i } }
+      }
       results.push(entry)
       // continueOnError is for a step that did nothing. One whose reply was lost may have run, and the steps after it
       // were planned for a window it may have changed, so the batch ends there. The step's error says what to read.
@@ -593,7 +600,7 @@ export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
 const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(keys.filter(k => args[k] !== undefined && args[k] !== null).map(k => [k, args[k]]))
 
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
-export async function callTool(runtime: Runtime, name: string, args: Args = {}): Promise<unknown> {
+export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
   if (isMutation(name) && args.expect !== undefined) validateExpectation(args.expect)
@@ -640,7 +647,8 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "TextEdit"')
       return session.quit(caller, { app: args.app, ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
     }
-    case 'desktop_batch': return runBatch(runtime, args)
+    // What a batch has used it rests on until it ends, so none of it is swept as idle under a later step.
+    case 'desktop_batch': return session.during(() => runBatch(runtime, args, cancelled), cancelled)
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       return { result: await session.cdp(caller, { window: windowOf(args), method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }) }
@@ -685,10 +693,35 @@ export interface JsonRpcResponse { jsonrpc: '2.0'; id: string | number | null; r
 
 const rpcError = (id: JsonRpcMessage['id'], code: number, message: string): JsonRpcResponse => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } })
 
+/** What a call comes to once its client has cancelled it. */
+const CANCELLED = Symbol('cancelled')
+
 export class McpServer {
   private runtime: Runtime
   initialized = false
+  /** The tools/call requests still running, by request id, each with what cancels it. */
+  private running = new Map<string | number, AbortController>()
   constructor(runtime: Runtime) { this.runtime = runtime }
+
+  /**
+   * Runs one call so that `notifications/cancelled` can end it, and so that the server's tick ends no lease it is
+   * still using. Cancelled while it runs, this call ends and no other of the client: its waits return, the helper
+   * ends input it has in flight, and it sends no more. Whatever it then returns or throws, the answer is CANCELLED.
+   */
+  private async cancellable(id: JsonRpcMessage['id'], run: (cancelled: AbortSignal) => Promise<unknown>): Promise<unknown> {
+    const cancel = new AbortController()
+    const tracked = typeof id === 'string' || typeof id === 'number'
+    if (tracked) this.running.set(id, cancel)
+    try {
+      const result = await this.runtime.session.during(() => run(cancel.signal), cancel.signal)
+      return cancel.signal.aborted ? CANCELLED : result
+    } catch (error) {
+      if (cancel.signal.aborted) return CANCELLED
+      throw error
+    } finally {
+      if (tracked && this.running.get(id) === cancel) this.running.delete(id)
+    }
+  }
 
   /** One message in, one response out; nothing for a notification. */
   async handle(message: unknown): Promise<JsonRpcResponse | undefined> {
@@ -711,6 +744,12 @@ export class McpServer {
         })
       }
       case 'notifications/initialized': this.initialized = true; return undefined
+      case 'notifications/cancelled': {
+        // The client gave up on a call that is still running, as when a person stops the turn.
+        const requestId = params?.requestId
+        if (typeof requestId === 'string' || typeof requestId === 'number') this.running.get(requestId)?.abort()
+        return undefined
+      }
       case 'ping': return reply({})
       case 'tools/list': return reply({ tools: TOOLS })
       case 'tools/call': {
@@ -718,7 +757,9 @@ export class McpServer {
         if (typeof name !== 'string' || !TOOLS.some(t => t.name === name)) return notification ? undefined : rpcError(id, -32602, `unknown tool ${String(name)}`)
         const args: Args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}
         try {
-          const result = await callTool(this.runtime, name, args)
+          const result = await this.cancellable(id, cancelled => callTool(this.runtime, name, args, cancelled))
+          // Per MCP a cancelled request gets no reply.
+          if (result === CANCELLED) return undefined
           const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]
           if (name === 'desktop_look' && args.image !== false) {
             try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
@@ -761,9 +802,15 @@ function writeLine(output: NodeJS.WritableStream, text: string): Promise<void> {
   return new Promise((resolve, reject) => output.write(text + '\n', error => error ? reject(error) : resolve()))
 }
 
-/** Serves until stdin closes. Requests run concurrently; each answer is written whole on its own line. */
-export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout): Promise<void> {
+/**
+ * Serves until stdin closes. Requests run concurrently; each answer is written whole on its own line. A tick sweeps
+ * the session, so that the idle and total limits of leases apply and old shots are dropped.
+ */
+export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout,
+                                 options: { sweepMs?: number } = {}): Promise<void> {
   const server = new McpServer(runtime)
+  const tick = setInterval(() => { try { runtime.session.sweep() } catch { /* the next tick sweeps again */ } }, options.sweepMs ?? 1_000)
+  tick.unref()
   const lines = createInterface({ input, crlfDelay: Infinity })
   const running = new Set<Promise<void>>()
   let writes = Promise.resolve()
@@ -786,6 +833,7 @@ export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream 
     await writes
     if (failure) throw failure
   } finally {
+    clearInterval(tick)
     output.off('error', fail)
     await closeRuntime(runtime)
   }
