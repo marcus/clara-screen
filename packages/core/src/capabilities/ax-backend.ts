@@ -247,6 +247,18 @@ class MenuStop {
     this.code = code; this.message = message; this.detail = detail
     if (retryable !== undefined) this.retryable = retryable
   }
+  /** The refusal a caller gets. `after` says what was opened to be read, and `aside` is the same for the detail. */
+  refusal(after?: string, aside?: Record<string, unknown>): ScreenRefusal {
+    return new ScreenRefusal(this.code, `${this.message}. ${after ? `No command was pressed. ${after}.` : 'Nothing was pressed.'}`, {
+      ...(this.retryable !== undefined ? { retryable: this.retryable } : {}), detail: { ...this.detail, pressed: false, ...aside },
+    })
+  }
+}
+
+/** A path has names, and each name a title to look up: refused before anything is read. */
+function checkNames(path: readonly string[]): void {
+  if (!path.length) throw new ScreenRefusal('bad_request', 'a menu path needs at least one item')
+  if (path.some(name => !withoutEllipsis(menuTitle(name)))) throw new ScreenRefusal('bad_request', 'every item of a menu path needs a name')
 }
 
 export class AxBackend implements CapabilityBackend {
@@ -338,8 +350,7 @@ export class AxBackend implements CapabilityBackend {
    * other refusal of that press says itself that nothing was done, and is passed on as it came.
    */
   async menu(window: number, path: readonly string[], options: MenuOptions = {}): Promise<ActResult> {
-    if (!path.length) throw new ScreenRefusal('bad_request', 'a menu path needs at least one item')
-    if (path.some(name => !withoutEllipsis(menuTitle(name)))) throw new ScreenRefusal('bad_request', 'every item of a menu path needs a name')
+    checkNames(path)
     const front = options.front === true
     const opened: string[] = []
     // The menu bar item over what this call opens, and the menu whose opening press has not come back yet.
@@ -375,11 +386,7 @@ export class AxBackend implements CapabilityBackend {
       if (opening && shut?.seen) opened.push(opening)
       const aside = opened.length ? { opened: [...opened], closed: shut?.closed === true } : undefined
       const after = aside ? `${opened.join(', ')} was opened to be read and ${aside.closed ? 'is closed again' : 'may still be open'}` : undefined
-      if (thrown instanceof MenuStop) {
-        throw new ScreenRefusal(thrown.code, `${thrown.message}. ${after ? `No command was pressed. ${after}.` : 'Nothing was pressed.'}`, {
-          ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), detail: { ...thrown.detail, pressed: false, ...aside },
-        })
-      }
+      if (thrown instanceof MenuStop) throw thrown.refusal(after, aside)
       if ((chosen || opening) && mayHaveRun(thrown)) {
         // A press went out and was not confirmed. The path's last one is the command, and it may have run: it is not
         // to be chosen again unread, by the caller or by another route. A press that only opens a menu is not the
@@ -394,6 +401,19 @@ export class AxBackend implements CapabilityBackend {
       if (!aside || !(thrown instanceof ScreenRefusal)) throw thrown
       throw new ScreenRefusal(thrown.code, `${thrown.message} (${after})`, { ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), detail: { ...thrown.detail, ...aside } })
     }
+  }
+
+  /**
+   * Refuses a path that no app in front would change: one with a nameless item, one into the Apple menu, and one
+   * that ends at a menu. It is for a caller about to bring the app forward to walk the path there, so that it need
+   * not. The path is read as the walk reads it, in the background, and nothing is pressed or opened. Whatever else
+   * the walk can meet (a disabled item, a name that is missing, a read that failed) is left to the walk in front,
+   * where it can come out otherwise.
+   */
+  async checkMenuPath(window: number, path: readonly string[]): Promise<void> {
+    checkNames(path)
+    try { await this.menuPath(window, path, false) }
+    catch (thrown) { if (thrown instanceof MenuStop && (thrown.detail.reason === 'apple_menu' || thrown.detail.reason === 'submenu')) throw thrown.refusal() }
   }
 
   /**

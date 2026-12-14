@@ -540,11 +540,14 @@ export class IntentRouter {
       ? { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail } : undefined
     // Set once the menus were read and a name was not in them. A mistyped name is no reason to take the foreground.
     let unnamed = false
+    // Set once a route has walked the path, so that the foreground route knows when it is the first to read it.
+    let walked = false
     return {
       ax: {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax'),
         run: async () => {
+          walked = true
           try { return this.acted(await r.ax!.menu(window, path, lease), { path }) }
           catch (thrown) {
             const sent = unconfirmed(thrown)
@@ -573,6 +576,9 @@ export class IntentRouter {
         // an active app: macOS disables some menu items while their app is in the background, and enables them once
         // it is in front. So the window comes forward, the accessibility walk runs again, and focus goes back.
         run: async () => {
+          // Asked for by name, this route is the first to read the path. What is refused wherever the app stands (a
+          // nameless item, the Apple menu, a path that ends at a menu) is refused here, before the window comes forward.
+          if (!walked) await r.ax!.checkMenuPath(window, path)
           // A helper that owns handback restores once, after the entire hold. An extra focus act here
           // would dismiss menus between steps and could override a user switch.
           const handback = (ctx.foregroundLease || ctx.guarded) && r.helper?.port.state().hello?.capabilities?.foreground_restore === true

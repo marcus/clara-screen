@@ -920,6 +920,28 @@ test('a path that ends at a menu is refused with what the menu holds, and the me
   assert.deepEqual(acts(port), [], 'a press would have left the menu open on screen')
 })
 
+test('a path can be checked before its app is brought forward: only what no app in front would change is refused', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  // The Apple menu, a path that ends at a menu and a nameless item are refused in the walk's own words.
+  await assert.rejects(ax.checkMenuPath(11, ['Apple', 'Restart…']), (error: unknown) => stopped('bad_request', { reason: 'apple_menu', path: ['Apple', 'Restart…'], index: 0, found: [], pressed: false },
+    /^the Apple menu is the Mac's, not this app's .* Nothing was pressed\.$/)(error) && (error as ScreenRefusal).retryable === false)
+  await assert.rejects(ax.checkMenuPath(11, ['Format', 'Column']), stopped('bad_request', { reason: 'submenu', path: ['Format', 'Column'], index: 1, found: ['Format', 'Column'], available: ['Width…', 'AutoFit Selection'], ref: 'm33', pressed: false },
+    /^"Format > Column" is a menu, not a command/))
+  for (const path of [[], ['File', ' '], ['File', '…']]) await assert.rejects(ax.checkMenuPath(11, path), refusal('bad_request'))
+
+  // A command passes. So does everything the app in front can change, or that the walk says better itself: a
+  // disabled item, a name that is missing or stands twice, a menu that lists nothing, and a read that failed.
+  await ax.checkMenuPath(11, ['Format', 'Column', 'Width…'])
+  await walker(menuPort(BAR.replace('"Width…" cancel,press,pick', '"Width…" cancel,press,pick disabled'))).checkMenuPath(11, ['Format', 'Column', 'Width…'])
+  await ax.checkMenuPath(11, ['Format', 'Colunm', 'Width…'])
+  await ax.checkMenuPath(11, ['Format', 'Row Height', 'Standard'])
+  const unlisted = menuPort('m1 AXMenuBarItem "File" cancel,press,pick\n  m2 AXMenu "File" cancel\n    m3 AXMenuItem "Share" cancel,press,pick\n      m4 AXMenu "Share" cancel')
+  await walker(unlisted).checkMenuPath(11, ['File', 'Share', 'Post'])
+  await walker(new MemoryHelper(() => { throw new ScreenRefusal('timeout', 'the app did not answer') })).checkMenuPath(11, ['File', 'Print'])
+  assert.deepEqual([acts(port), acts(unlisted)], [[], []], 'a check presses nothing, and opens no menu to read it')
+})
+
 test('a refusal lists a menu once and in part, and not at all when the menu names what the owner has open', async () => {
   const refused = async (port: MemoryHelper, path: string[]) => {
     const error = await walker(port).menu(11, path).then(() => undefined, (e: unknown) => e)

@@ -440,24 +440,40 @@ test('a menu path is resolved under each parent on every route, and a name that 
   assert.deepEqual(twice.error?.detail?.candidates, [{ ref: 'm27', label: 'Standard', position: 1 }, { ref: 'm28', label: 'Standard', position: 2 }])
   assert.deepEqual(refs(c.desktop), [])
 
-  // The Apple menu ends the intent the same way, on the foreground route as well.
+  // The Apple menu ends the intent the same way, on the foreground route as well. Asked for by name, that route
+  // reads the path before it brings the window forward, so nothing comes forward for a path it refuses anyway.
   for (const strategy of ['auto', 'foreground'] as const) {
     const d = setup()
     d.desktop.menubar = bar()
     const apple = await d.router.menu(MAIL, ['Apple', 'Restart…'], { strategy })
-    assert.deepEqual([apple.ok, apple.error?.code, apple.error?.detail?.reason, apple.error?.detail?.pressed], [false, 'bad_request', 'apple_menu', false])
-    assert.deepEqual(d.desktop.of('act').filter(x => x.act !== 'focus'), [])
+    assert.deepEqual([apple.ok, apple.triedBackends, apple.error?.code, apple.error?.detail?.reason, apple.error?.detail?.pressed], [false, [strategy === 'auto' ? 'ax' : 'foreground'], 'bad_request', 'apple_menu', false])
+    assert.deepEqual(refs(d.desktop), [], `${strategy}: no press, and no focus taken`)
     assert.equal(d.desktop.of('ax_tree').some(t => t.ref !== undefined), false, 'nothing under the Apple menu was read')
   }
 
-  // The same for a path that ends at a menu: it is not pressed open, on any route.
+  // The same for a path that ends at a menu: it is not pressed open, on any route, and nothing comes forward for it.
   for (const strategy of ['auto', 'foreground'] as const) {
     const d = setup()
     d.desktop.menubar = bar()
     const menu = await d.router.menu(MAIL, ['Format', 'Column'], { strategy })
     assert.deepEqual([menu.ok, menu.error?.code, menu.error?.detail?.reason, menu.error?.detail?.available, menu.error?.detail?.ref], [false, 'bad_request', 'submenu', ['AutoFit Selection'], 'm22'])
-    assert.deepEqual(d.desktop.of('act').filter(x => x.act !== 'focus'), [])
+    assert.equal(menu.error?.message, '"Format > Column" is a menu, not a command, and a menu path ends at the item to choose; its items are in detail.available. Nothing was pressed.')
+    assert.deepEqual(refs(d.desktop), [], `${strategy}: no press, and no focus taken`)
   }
+  // And for a name that is only an ellipsis, which names nothing.
+  const nameless = setup()
+  nameless.desktop.menubar = bar()
+  const dots = await nameless.router.menu(MAIL, ['Format', '...'], { strategy: 'foreground' })
+  assert.deepEqual([dots.ok, dots.error?.code, dots.error?.message, refs(nameless.desktop), nameless.desktop.of('ax_tree')], [false, 'bad_request', 'every item of a menu path needs a name', [], []])
+
+  // What the app in front can change is still walked in front: an item that is disabled in the background, and a
+  // command like any other, which is read before the window comes forward and again once it has.
+  const g = setup()
+  let ahead = false
+  g.desktop.menubar = () => bar(!ahead)
+  g.desktop.onAct = f => { if (f.act === 'focus') ahead = true; return { method_used: f.method, ...(f.act === 'focus' ? { took_focus: true } : {}) } }
+  const asked = await g.router.menu(MAIL, path, { strategy: 'foreground' })
+  assert.deepEqual([asked.ok, asked.backendUsed, asked.triedBackends, refs(g.desktop)], [true, 'foreground', ['foreground'], [`focus:foreground:${MAIL}`, 'press:ax:m24']])
 
   // A path that stopped before its command delivered nothing, so a postcondition is not checked for it. A name
   // that is not in its menu is not a reason to bring the app forward either: a part of a title, or a slip of the
