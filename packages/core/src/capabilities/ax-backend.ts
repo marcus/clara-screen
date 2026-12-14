@@ -871,13 +871,15 @@ export class AxBackend implements CapabilityBackend {
             const menu = titles(held.openers.slice(0, index + 1))
             // Below the bar an item is looked up again by its title in the open menu, where it can be a new element.
             const now = index ? under.filter(i => i.label === prior.label) : []
-            const opener = now.length === 1 ? now[0]! : prior
+            if (index && now.length !== 1) throw unseen(`${menu} was not unique or was missing in the open menu`)
+            const opener = index ? now[0]! : prior
             // An item that reads disabled in the open menu above it was decided just now. It is not pressed: the path
             // is read again and stops at it.
             if (opener.disabled) { unopened = `${menu} was not opened, since "${opener.label}" read disabled in the open ${reached}`; break }
             opening = menu
             const came = await this.openMenu(window, opener, options.lease)
             opening = undefined
+            if (!came.up && !came.pressed) throw unseen(`${menu} no longer reads as a menu`)
             if (came.pressed && !opened.includes(menu)) opened.push(menu)
             under = came.items
             // Nothing under a menu that is not up is pressed: with every menu shut that press would be a command.
@@ -1083,12 +1085,15 @@ export class AxBackend implements CapabilityBackend {
    * is an unconfirmed press whose menu does not read open.
    */
   private async openMenu(window: number, opener: AxNode, lease?: string): Promise<{ up: boolean; items: AxNode[]; pressed: boolean }> {
-    const read = async (): Promise<{ up: boolean; items: AxNode[] }> => {
+    const read = async () => {
       const level = await this.menuLevel(window, opener)
-      return { up: level.menu !== undefined && await this.menuOpen(window, level.menu.ref) === true, items: level.items }
+      // Opening the parent can replace a submenu with a command of the same name.
+      // Only press a confirmed menu, and only use a complete listing for the next lookup.
+      return { up: level.menu !== undefined && await this.menuOpen(window, level.menu.ref) === true,
+        menu: level.menu, items: level.slow || level.truncated ? [] : level.items }
     }
     let now = await read()
-    if (now.up) return { ...now, pressed: false }
+    if (now.up || !now.menu) return { ...now, pressed: false }
     let unconfirmed: unknown
     try { await this.press(window, opener.ref, lease) }
     catch (thrown) {

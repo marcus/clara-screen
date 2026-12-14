@@ -1647,6 +1647,29 @@ test('a menu that lists nothing until it opens is opened to be read, and closed 
   assert.deepEqual(acts(slow), ['press:m5'])
 })
 
+test('opening a menu to check a disabled item never presses a changed or ambiguous submenu', async () => {
+  for (const change of ['command', 'duplicate', 'renamed']) {
+    const open = new Set<string>()
+    const bar = () => {
+      const disabled = BAR.replace('"Width…" cancel,press,pick', '"Width…" cancel,press,pick disabled')
+      if (!open.size) return disabled
+      if (change === 'command') return disabled.split('\n').filter(line => !/^ +m3[456] /.test(line)).join('\n')
+      if (change === 'duplicate') return disabled.replace('"Cells…"', '"Column"')
+      return disabled.replaceAll('"Column"', '"Other"')
+    }
+    const port = menuPort(bar, f => {
+      if (f.act === 'press' && f.target.ref === 'm30') open.add('m31')
+      if (f.name === 'cancel') open.clear()
+      return { method_used: 'ax' }
+    }, open)
+    port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_menubar_dialog: true } }
+    await assert.rejects(walker(port).menu(11, ['Format', 'Column', 'Width…'], { front: true }), (error: unknown) =>
+      error instanceof ScreenRefusal && error.detail?.pressed === false)
+    assert.deepEqual(acts(port), ['press:m30', 'action:m31'], change)
+    assert.equal(open.size, 0)
+  }
+})
+
 test('in front a disabled item is believed only once its menu has been open, and the command is pressed with every menu shut', async () => {
   // An app decides which items of a menu it enables as the menu opens, so a closed menu shows what it decided the
   // last time: for an app that has just come forward, while it was behind. `stale` names, by the menu that holds
