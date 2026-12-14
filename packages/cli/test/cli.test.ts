@@ -1613,7 +1613,7 @@ test('window policy refusals do not claim a lease', async () => {
 test('a window another client holds is busy over MCP, in a batch and from the command line, naming the holder and the time left', async () => {
   // What the helper answers on its socket while another client (a second MCP server, another command line) holds window 11.
   const taken = { ok: false, error: 'not_leased', detail: 'window 11 is held by Agent Z through another client for up to 42 more seconds', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 }
-  const busy = { code: 'busy', message: taken.detail, retryable: true, detail: { holder: 'Agent Z', holderId: 'agent-z', expiresInMs: 42_000 } }
+  const busy = { code: 'busy', message: taken.detail, retryable: true, detail: { reason: 'other_client', holder: 'Agent Z', holderId: 'agent-z', expiresInMs: 42_000 } }
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)
   helper.request = async (op, fields = {}) => {

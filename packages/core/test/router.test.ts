@@ -900,6 +900,27 @@ test('a window another client holds is busy here too: the holder and the time le
   desktop.onLease = () => { throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by Agent Z' }) }
   await assert.rejects(session.lease(alice, 'foreground'), refusal('not_leased'))
   await session.close()
+
+  // Taken in the middle of an intent, where a route tells the helper of the lease again: the intent ends there with
+  // that `busy`. No other route is tried, and nobody is asked to hand over the foreground on the way.
+  for (const profile of ['supervised', 'concurrent', 'unattended']) {
+    const asked: string[] = []
+    const made = sessionFor({ now: () => clock.now, config: { defaultProfile: profile }, approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true } } } })
+    await made.session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+    const before = { sets: made.desktop.of('lease_set').length, acts: made.desktop.of('act').length }
+    // The postcondition's first look at the window comes after the intent has its lease and before any route runs.
+    const request = made.desktop.request.bind(made.desktop)
+    let moved = false
+    made.desktop.request = async (op, fields = {}) => {
+      if (op === 'windows' && fields.owner_bundle && !moved) { moved = true; clock.now += 61_000; made.desktop.onLease = f => { if (f.window === MAIL) throw taken(); return {} } }
+      return request(op, fields)
+    }
+    const cut = await made.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: { window: { titleChanged: true }, waitMs: 0 } })
+    assert.deepEqual([cut.ok, cut.error?.code, cut.error?.retryable, cut.error?.detail?.holder, cut.error?.detail?.expiresInMs, cut.attempts.map(a => `${a.backend}:${a.code}`)],
+      [false, 'busy', true, 'Agent Z', 42_000, ['ax:busy']], profile)
+    assert.deepEqual([asked, made.desktop.of('lease_set').slice(before.sets).map(l => l.foreground ? 'foreground' : l.window), made.desktop.of('act').length - before.acts], [[], [MAIL], 0], profile)
+    await made.session.close()
+  }
 })
 
 test('the real pointer is one for everybody: foreground acts on different windows run one at a time', async () => {
@@ -1609,6 +1630,7 @@ test('partial typing, a secure field and takeover refusals never fall through to
     new ScreenRefusal('unavailable', 'lost focus', { detail: { reason: 'focus_changed' } }),
     new ScreenRefusal('user_active', 'user input'),
     new ScreenRefusal('not_leased', 'revoked'),
+    new ScreenRefusal('busy', 'window 11 is held by Agent Z through another client', { retryable: true, detail: { reason: 'other_client', holder: 'Agent Z', holderId: 'agent-z' } }),
   ]) {
     const { router, desktop } = setup()
     desktop.onAct = () => { throw error }
@@ -1616,6 +1638,11 @@ test('partial typing, a secure field and takeover refusals never fall through to
     assert.deepEqual([result.ok, result.error?.code, result.error?.detail], [false, error.code, error.detail])
     assert.deepEqual(desktop.acts(), ['set_value:ax'])
   }
+  // A `busy` that is about something else, as the pointer model's queue is, leaves the next route open.
+  const { router, desktop } = setup()
+  desktop.onAct = f => { if (f.method === 'ax') throw new ScreenRefusal('busy', 'still queued at position 2', { retryable: true, detail: { position: 2 } }); return { method_used: f.method } }
+  const result = await router.setField(MAIL, 'Subject', 'A\tB')
+  assert.deepEqual([result.ok, result.attempts.map(a => `${a.backend}:${a.code ?? 'ok'}`).slice(0, 2), desktop.acts().length > 1], [true, ['ax:busy', `${result.backendUsed}:ok`], true])
 })
 
 test('waits and exact-name acts require AX permission even when driving the window is allowed', async () => {

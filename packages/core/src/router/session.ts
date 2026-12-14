@@ -340,7 +340,8 @@ function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined,
 function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
   if (!(error instanceof ScreenRefusal) || error.code !== 'not_leased' || typeof error.detail?.holderId !== 'string') return undefined
   const { holder, holderId, expiresInMs } = error.detail
-  return new ScreenRefusal('busy', error.message, { retryable: true, detail: { holder: holder ?? holderId, holderId, ...(typeof expiresInMs === 'number' ? { expiresInMs } : {}) } })
+  // `reason` tells the router that no other route gets around this: the window is not ours to drive.
+  return new ScreenRefusal('busy', error.message, { retryable: true, detail: { reason: 'other_client', holder: holder ?? holderId, holderId, ...(typeof expiresInMs === 'number' ? { expiresInMs } : {}) } })
 }
 
 type LeaveForeground = () => Promise<boolean | undefined>

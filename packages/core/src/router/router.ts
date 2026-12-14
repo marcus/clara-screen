@@ -254,6 +254,8 @@ export class IntentRouter {
       const terminal = TERMINAL.has(thrown.code) || thrown.code === 'user_active' || thrown.code === 'not_leased'
         || thrown.detail?.reason === 'secure_field' || thrown.detail?.reason === 'focus_changed'
         || (typeof thrown.detail?.combosSent === 'number' && thrown.detail.combosSent > 0)
+        // No route drives a window that another client holds. Any other `busy` (the pointer model's queue) leaves the next one open.
+        || thrown.detail?.reason === 'other_client'
         || (typeof thrown.detail?.typedChars === 'number' && thrown.detail.typedChars > 0)
       return { ok: false, code: thrown.code, message: thrown.message, ...(terminal ? { terminal: true } : {}), ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), ...(thrown.detail ? { detail: thrown.detail } : {}) }
     }
