@@ -43,7 +43,11 @@ export interface CdpQuery { selector?: string; text?: string; name?: string; rol
 export interface PageOutlineOptions { query?: string; role?: string; exactName?: string; maxBytes?: number }
 /** `shown` of `total` matching elements are in `text`. When some are not, `truncated` is true and the last line of `text` says how many. */
 export interface PageOutline { clipped?: number; text: string; shown: number; total: number; truncated: boolean }
-export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
+export interface CdpLocated {
+  x: number; y: number; frame: Frame; tag?: string; text?: string
+  /** The element is a credential field (see SECRET_FIELD): its `text` is withheld, whatever it holds. */
+  secure?: true
+}
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
 export interface PageLayout {
   width: number; height: number
@@ -261,7 +265,7 @@ const LOCATE = `(q => {
   if (!el) return null;
   let r = el.getBoundingClientRect();
   if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { el.scrollIntoView({ block: 'center', inline: 'center' }); r = el.getBoundingClientRect(); }
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : el.value) || '').slice(0, 120) };
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : el.value) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
 })`
 
 /**

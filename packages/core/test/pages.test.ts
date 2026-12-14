@@ -78,11 +78,14 @@ test('a page read says a credential field holds a value and never copies the val
   }
   assert.deepEqual((await session.ax(agent, { window, query: 'secure filled' })).text.split('\n').length, 6)
 
-  // By name a credential field is still found, to click or to fill, and what comes back holds no value.
+  // By name a credential field is still found, to click or to fill. What comes back holds no value, and says why:
+  // an empty text here means a field whose text is withheld, not a field that holds nothing.
   const passphrase = await page.locate({ name: 'Passphrase' })
-  assert.deepEqual([passphrase?.x, passphrase?.y, passphrase?.text], [110, 52, ''])
-  // Any other field is found by what it holds, as before.
+  assert.deepEqual([passphrase?.x, passphrase?.y, passphrase?.text, passphrase?.secure], [110, 52, '', true])
+  assert.equal((await page.locate({ name: 'Repeat it' }))?.secure, true, 'filled or empty')
+  // Any other field is found by what it holds, as before, and carries no such word.
   assert.deepEqual([(await page.locate({ text: 'Ada Lark' }))?.text, (await page.locate({ text: '08/31' }))?.y], ['Ada Lark', 262])
+  assert.ok(!('secure' in (await page.locate({ text: 'Ada Lark' }))!))
 })
 
 test('a box that was a password box stays withheld when the page makes it a text box, for the life of its document', async () => {
@@ -270,6 +273,7 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
     assert.deepEqual([(await odd.locate({ text: 'quiet words' }))?.tag, (await odd.locate({ text: 'quiet words' }))?.text], ['div', 'quiet words'])
     assert.equal(await odd.locate({ text: '481516' }), undefined)
     assert.deepEqual([(await odd.locate({ name: 'Code' }))?.tag, (await odd.locate({ name: 'Code' }))?.text], ['textarea', ''])
+    assert.deepEqual([(await odd.locate({ name: 'Code' }))?.secure, (await odd.locate({ selector: '#pw' }))?.secure, (await odd.locate({ selector: '#note' }))?.secure], [true, true, undefined])
   } finally {
     await chrome.stop()
   }
