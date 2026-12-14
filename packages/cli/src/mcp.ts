@@ -20,7 +20,7 @@ import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_A
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
-import type { Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
+import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.2.7'
@@ -267,7 +267,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. Native scroll with no target scrolls at the middle of the window. Page scroll takes a point and optional mods. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A shot target is refused as stale_shot once its window changed, you scrolled it or its owner was seen using it. The owner is seen only while you hold the window, so no refusal does not prove the image is current. The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker. A page act that raises a JavaScript dialog returns it as dialog. Nothing else reaches that page (dialog_open) until act dialog answers it with name accept or dismiss and optional text for a prompt. Closing the connection dismisses an open dialog.',
+    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. Native scroll with no target scrolls at the middle of the window. Page scroll takes a point and optional mods. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A shot target is refused as stale_shot once its window changed, you scrolled it or its owner was seen using it. The owner is seen only while you hold the window, so no refusal does not prove the image is current. The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker. A page act that had sent all its input when a JavaScript dialog opened returns it as dialog. One cut short is refused as dialog_open, with what went out in error.detail. Nothing else reaches that page until act dialog answers it with name accept or dismiss and optional text for a prompt.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
@@ -1348,7 +1348,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       const window = windowOf(args)
       const result = await session.cdp(caller, { window, method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) })
-      // A call that raised a JavaScript dialog has no reply to give: the dialog is what came of it.
+      // A call whose reply a JavaScript dialog took has none to give: the dialog is what there is to say.
       const dialog = registry.cdpFor(window)?.dialog
       return { ...(result !== undefined ? { result } : {}), ...(dialog ? { dialog } : {}) }
     }
@@ -1542,17 +1542,24 @@ export class McpServer {
 }
 
 /**
- * What a single command prints when it leaves a page waiting on a JavaScript dialog. The command's connection ends
- * with it, only that connection could have answered, and closing dismisses what is left open (CdpBackend.close). So
- * the output names the dialogs that went that way: a later command will not find them.
+ * What a runtime that is ending does about the JavaScript dialogs its pages are showing, as a command prints it. The
+ * connections end with the runtime and only they could have answered, so a dialog the caller may answer is dismissed
+ * (`dismissedOnExit`: a later command will not find it), and any other is left as it is (`leftOpenOnExit`, each with
+ * why in a word): DesktopSession.leaveDialogs decides. A command says this beside its result, and beside its refusal
+ * when it ends in one. Empty when no page was showing a dialog, and the second time it is asked.
  */
-export function dismissedOnExit({ registry }: Runtime, result: unknown): unknown {
-  const left = registry.cdpWindows().flatMap(window => { const dialog = registry.cdpFor(window)?.dialog; return dialog ? [{ window, ...dialog }] : [] })
-  return left.length && result && typeof result === 'object' && !Array.isArray(result) ? { ...result, dismissedOnExit: left } : result
+export async function exitDialogs({ session, caller }: Runtime): Promise<{ dismissedOnExit?: ExitDialog[]; leftOpenOnExit?: (ExitDialog & { reason: string })[] }> {
+  const { dismissed, left } = await session.leaveDialogs(caller).catch((): ExitDialogs => ({ dismissed: [], left: [] }))
+  return { ...(dismissed.length ? { dismissedOnExit: dismissed } : {}), ...(left.length ? { leftOpenOnExit: left } : {}) }
 }
 
-export async function closeRuntime({ session, registry }: Runtime): Promise<void> {
-  try { await session.close() } finally {
+export async function closeRuntime(runtime: Runtime): Promise<void> {
+  const { session, registry } = runtime
+  try {
+    // Before the connections go. A command has asked already and printed the answer; a server that ends has not.
+    await exitDialogs(runtime)
+    await session.close()
+  } finally {
     for (const window of registry.cdpWindows()) registry.detachCdp(window)
     registry.helper?.port.close?.()
   }
