@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { ACTION_AS_KEY, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -31,6 +31,12 @@ Commands
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area
                                         requested coordinates and dimensions round to whole points
+  window <id> --action close|minimize|restore
+                                        close, minimize or restore in the background, with no other window option
+                                        closed and minimized are what the window became. effect no_effect: it already was
+                                        a close with ok: false left the window open, usually asking about unsaved
+                                        changes: windows is what its app opened instead. Read that with ax and answer it
+                                        a minimized window refuses reads and input until --action restore
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
@@ -119,11 +125,13 @@ const EVERYWHERE = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'pro
 const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
 /** An aim given as an option of its own. On act and intent it goes in --target. */
 const AIMS = Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'name', 'role', 'selector', 'description'].map(name => [name, 'target']))
+/** What spelling cannot tell about an option a command does not take: an aim, or on window an action, given as an option of its own. */
+const MEANT_OPTION: Readonly<Record<string, Readonly<Record<string, string>>>> = { act: AIMS, intent: AIMS, window: ACTION_AS_KEY }
 /** The options each command reads, beside those. install-skill checks its own. */
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
-  windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display'],
+  windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'fresh', 'max-bytes', 'wait-ms'],
@@ -166,7 +174,7 @@ function parse(argv: readonly string[]): Parsed {
 function strayOption(command: string, flags: Parsed['flags']): string | undefined {
   if (!Object.hasOwn(COMMAND_OPTIONS, command)) return undefined
   const takes = COMMAND_OPTIONS[command]!
-  const { stray, more } = strayKeys(Object.keys(flags), [...takes, ...EVERYWHERE], command === 'act' || command === 'intent' ? AIMS : {})
+  const { stray, more } = strayKeys(Object.keys(flags), [...takes, ...EVERYWHERE], MEANT_OPTION[command] ?? {})
   if (!stray.length) return undefined
   const named = stray.map(([name, near]) => near ? `--${name} (did you mean --${near}?)` : `--${name}`).join(', ')
   return `${command} does not take ${named}${more ? ` and ${more} more` : ''}. It takes ${takes.length ? takes.map(name => `--${name}`).join(', ') + ' and' : 'only'} the options every command does`
@@ -245,7 +253,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       const display = text(flags, 'display')
       return { name: 'desktop_window', args: defined({ window: Number(sub), x: number(flags, 'x'), y: number(flags, 'y'),
         width: number(flags, 'width'), height: number(flags, 'height'),
-        display: display === 'main' || display === 'secondary' ? display : number(flags, 'display') }) }
+        display: display === 'main' || display === 'secondary' ? display : number(flags, 'display'), action: text(flags, 'action') }) }
     }
     case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
     case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'] }) }

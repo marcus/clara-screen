@@ -36,6 +36,10 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
         state.acts.push(fields)
         return { text: 'selection', restoration: 'restored', clipboard_changed: true }
       }
+      if (op === 'window_manage') {
+        state.acts.push(fields)
+        return { window: 1, action: fields.action, closed: fields.action === 'close', minimized: fields.action === 'minimize' }
+      }
       if (op === 'act') state.acts.push(fields)
       return {}
     },
@@ -197,4 +201,29 @@ test('a classifier refusal or changed target prevents scoped Copy before any cli
     assert.equal(f.acts.length, 0)
     await f.session.close()
   }
+})
+
+test('a window close is refused under a classifier, and minimize and restore stay with window geometry', async () => {
+  for (const effect of ['allow', 'prompt', 'act.sensitive', 'deny'] as const) {
+    const f = fixture(effect)
+    // The helper presses the close button itself: it is never described, so nothing could be classified or pinned.
+    await assert.rejects(f.session.windowAction(caller, { window: 1, action: 'close' }),
+      { code: 'policy_denied', message: 'Target policy requires a native action with live facts' })
+    assert.deepEqual([f.acts, f.reads, f.classified, f.approvals, f.session.leases.all()], [[], [], [], [], []], effect)
+    // Nothing is pressed to minimize or restore a window.
+    assert.equal((await f.session.windowAction(caller, { window: 1, action: 'minimize' })).ok, true, effect)
+    assert.equal((await f.session.windowAction(caller, { window: 1, action: 'restore' })).ok, true, effect)
+    assert.deepEqual([f.acts.map(a => a.action), f.reads, f.classified], [['minimize', 'restore'], [], []], effect)
+    await f.session.close()
+  }
+  // A rule that denies outright answers first, as it does for an act.
+  const hidden = fixture('allow', { bundles: { 'example.test': 'hidden' } })
+  await assert.rejects(hidden.session.windowAction(caller, { window: 1, action: 'close' }), { code: 'hidden_app' })
+  const looking = fixture('allow', { bundles: { 'example.test': 'look' } })
+  await assert.rejects(looking.session.windowAction(caller, { window: 1, action: 'close' }), { code: 'look_only' })
+  // With no classifier a close is a background act under the bundle and profile policy.
+  const plain = fixture(undefined)
+  assert.equal((await plain.session.windowAction(caller, { window: 1, action: 'close' })).closed, true)
+  assert.deepEqual(plain.acts.map(a => a.action), ['close'])
+  for (const f of [hidden, looking, plain]) await f.session.close()
 })

@@ -94,7 +94,7 @@ make install
 ## Troubleshooting
 
 - **Helper unavailable.** Confirm the app is open in the logged-in GUI session. Check for a custom `CLARA_SCREEN_SOCKET` or a competing helper.
-- **No windows or no controls.** Check grants, unminimize the window and run `policy show`. Inspect a different app to distinguish missing AX support from a connection problem.
+- **No windows or no controls.** Check grants, restore a minimized window with `window <id> --action restore` and run `policy show`. Inspect a different app to distinguish missing AX support from a connection problem.
 - **Input refused.** Check for a hidden or look-only app, a lease held by another client, recent user input or a stopped helper. Respect a refusal. Let a person resolve any system prompt.
 - **Stop input.** Press **Control + Option + Command + Period** with the helper’s event tap active. Disconnect the client before re-arming the helper. See [Security](../SECURITY.md) for revoking access.
 

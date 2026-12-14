@@ -43,6 +43,7 @@ Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an inten
 | Task | CLI | MCP | Shared implementation |
 | --- | --- | --- | --- |
 | Discover and observe | `windows`, `ax`, `look` | `desktop_windows`, `desktop_ax`, `desktop_look` | Session observations |
+| Place, close, minimize or restore a window | `window` | `desktop_window` | Session window frame and actions |
 | Open and quit apps | `open`, `quit` | `desktop_open`, `desktop_quit` | Session and app launcher |
 | Route an intent | `intent` | `desktop_intent` | Session and intent router |
 | Choose a primitive | `act`, `cdp`, `vla` | `desktop_act`, `desktop_cdp`, `desktop_vla` | Session input methods |
@@ -53,6 +54,26 @@ Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an inten
 Run `node packages/cli/src/cli.ts tools` for the current schemas. The app handles macOS permission setup and visible handoff. Native socket operations are a lower-level interface for trusted hosts. They do not run the TypeScript policy engine.
 
 Each schema is the full list of what its tool takes. A key outside it is refused as `bad_request` before anything reaches the desktop. The error names the key, the accepted key it plainly meant if there is one, and the keys the tool takes. `error.detail` has `unknown` and `suggestions` as data. Targets, `crop` and `roi` regions and batch steps are held to their own keys the same way, and a batch checks the keys of every step before it runs the first. A wrong value still fails its own step when that step runs. On the command line, an option the command does not take exits with status 2.
+
+## Window actions
+
+`desktop_window` takes a frame (`x`, `y`, `width`, `height`, `display`) or an `action` of `close`, `minimize` or `restore`. It makes one change a call: an action beside a frame key is `bad_request`, and so is a window with neither. On the command line that is `window <id> --action close`.
+
+An action is a background act on that window. It needs the policy class of any background act there and the caller’s lease on the window, which the call takes itself, on a minimized window too. Nothing else decides. A caller that policy lets act in a window can close it, whoever opened it.
+
+The helper presses the window’s own close button or sets its minimized state. The result is what the window became: `closed`, `minimized`, `ok` when that is what was asked, and `effect`. Minimizing a minimized window, or restoring one that is not, is `ok` with `effect: "no_effect"`. A window that closed takes the caller’s lease on it along, and a batch that held it focused goes on without it.
+
+A close that leaves the window open is `ok: false`, exit status 1 on the command line. An app that asks about unsaved changes first opens a sheet or a Save panel, and `windows` lists it. Read that window with `ax`, answer it, then check that the first window is gone. An empty `windows` means the app opened nothing new: the window is as it was, or a question from an earlier close is still waiting. A window that went is closed, whatever its app showed in its place, such as a welcome window after the last document.
+
+| Refusal | When |
+| --- | --- |
+| `no_window` | The window is gone, or its app exposes no accessibility window for it |
+| `unavailable` | The window has no close button, or the app refused the change. The message says which, and `error.detail.helperCode` is `failed` |
+| `busy` | Another caller of this session still holds the window’s lease after the lease wait |
+| `hidden_app`, `look_only` | Policy hides the app, or lets callers look at it only |
+| `policy_denied` | The caller’s profile does not allow a background act there, as `readonly` does not. A `prompt` rule asks for approval as it does for any act. Under a host’s [target classifier](target-policy.md) every `close` is refused: the helper presses the close button itself, so the host is never shown it. Minimize and restore are not |
+
+Every read and act on a minimized window is refused as `minimized`. The message names the restore call to a caller that policy lets make it.
 
 ## State and verification
 

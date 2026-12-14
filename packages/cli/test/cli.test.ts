@@ -1609,6 +1609,217 @@ test('window policy refusals do not claim a lease', async () => {
   await rt.session.close()
 })
 
+/**
+ * A helper whose extra windows can be closed, minimized and restored: window_info and window_manage answer from
+ * the list as the real ones do, and a minimized window refuses reads and input. `manage` answers a window_manage
+ * instead when a test wants an app that does something else.
+ */
+class WindowHelper extends MemoryHelper {
+  manage?: (fields: Record<string, any>) => HelperReply | undefined
+  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    const f = fields as Record<string, any>
+    const at = this.extraWindows.findIndex(w => w.window === (f.window ?? f.target?.window))
+    const found = this.extraWindows[at]
+    if (found?.minimized && ['ax_tree', 'act', 'capture', 'window_frame'].includes(op)) {
+      this.calls.push({ op, fields })
+      throw new ScreenRefusal('minimized', `window ${found.window} is minimized; restore it first`)
+    }
+    if (op === 'window_frame' && found) {
+      this.calls.push({ op, fields })
+      const before = found.frame as Record<string, number>, after = { ...before, x: f.x ?? before.x }
+      return { window: f.window, before, after, requested: after, moved: after.x !== before.x, resized: false, matched: true, effect: after.x !== before.x ? 'changed' : 'no_effect' }
+    }
+    // A window that is not one of the extras is left to the list, as with a helper that has no window_info.
+    if ((op !== 'window_info' && op !== 'window_manage') || (!found && op === 'window_info' && f.window < 20)) return super.request(op, fields)
+    this.calls.push({ op, fields })
+    if (!found) throw new ScreenRefusal('no_window', `window ${f.window} is gone`)
+    if (op === 'window_info') return { window: found }
+    const scripted = this.manage?.(f)
+    if (scripted) return scripted
+    if (f.action === 'close') this.extraWindows.splice(at, 1)
+    else found.minimized = f.action === 'minimize'
+    return { window: f.window, action: f.action, closed: f.action === 'close', minimized: f.action === 'minimize' }
+  }
+}
+const sailings = (window = 31) => ({ window, pid: 7, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 40, y: 60, width: 640, height: 480 }, onscreen: true })
+
+test('window --action minimizes, restores and closes from the command line and over MCP, and a frame is still a frame', async t => {
+  assert.deepEqual(toolCall(['window', '31'], { action: 'close' }), { name: 'desktop_window', args: { window: 31, action: 'close' } })
+  assert.match((await run('help')).out, /window <id> --action close\|minimize\|restore/)
+  const schema = TOOLS.find(t => t.name === 'desktop_window')!.inputSchema.properties as Record<string, { enum?: string[] }>
+  assert.deepEqual(schema.action!.enum, ['close', 'minimize', 'restore'])
+
+  const helper = new WindowHelper()
+  helper.extraWindows = [sailings()]
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const server = new McpServer(rt)
+  const call = async (name: string, args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as any
+  const minimized = await call('desktop_window', { window: 31, action: 'minimize' })
+  assert.deepEqual([minimized.isError, minimized.structuredContent], [false, { window: 31, ok: true, action: 'minimize', closed: false, minimized: true, effect: 'changed' }])
+  assert.deepEqual(JSON.parse(minimized.content[0].text), minimized.structuredContent)
+  const [lease] = helper.of('lease_set')
+  assert.deepEqual([helper.of('lease_set').length, lease!.window, lease!.foreground, helper.of('window_manage')[0]!.lease], [1, 31, undefined, lease!.lease])
+  const listed = await callTool(rt, 'desktop_windows', { app: 'Timetable' }) as { windows: { window: number; minimized?: boolean }[] }
+  assert.deepEqual(listed.windows.map(w => [w.window, w.minimized]), [[31, true]])
+  assert.deepEqual((await call('desktop_window', { window: 31, action: 'minimize' })).structuredContent.effect, 'no_effect')
+
+  // A minimized window refuses every read and act, and the refusal names the call that restores it.
+  const named = /^window 31 is minimized; restore it first\. Call desktop_window with action "restore" \(CLI: window 31 --action restore\), then retry\.$/
+  for (const [name, args] of [['desktop_ax', { window: 31 }], ['desktop_look', { window: 31 }], ['desktop_act', { act: 'press', window: 31, target: 'ref:e3' }], ['desktop_window', { window: 31, x: 80 }]] as const) {
+    const refused = await call(name, args)
+    assert.deepEqual([refused.isError, refused.structuredContent.error.code], [true, 'minimized'], name)
+    assert.match(refused.structuredContent.error.message, named, name)
+  }
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 31, target: 'Save' }) as { ok: boolean; error: { code: string; message: string } }
+  assert.deepEqual([intent.ok, intent.error.code], [false, 'minimized'])
+  assert.match(intent.error.message, /is minimized.*Call desktop_window with action "restore"/)
+  const step = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 31 } }] }) as { results: { error: { message: string } }[] }
+  assert.match(step.results[0]!.error.message, named)
+  // The number is named however the call gave it: as text too, which every tool takes for a window.
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: '31' }), (e: unknown) => refusedAs('minimized')(e) && named.test((e as Error).message))
+  const restored = await call('desktop_window', { window: 31, action: 'restore' })
+  assert.deepEqual([restored.isError, restored.structuredContent], [false, { window: 31, ok: true, action: 'restore', closed: false, minimized: false, effect: 'changed' }])
+  assert.equal((await call('desktop_ax', { window: 31 })).isError, false)
+
+  // Moving and resizing are what they were: the frame op, its own readback, and no window action.
+  const before = helper.of('window_manage').length
+  const moved = await call('desktop_window', { window: 31, x: 80 })
+  assert.deepEqual([moved.isError, moved.structuredContent.moved, moved.structuredContent.after.x, 'action' in moved.structuredContent], [false, true, 80, false])
+  assert.deepEqual([helper.of('window_frame').at(-1)!.x, 'action' in helper.of('window_frame').at(-1)!, helper.of('window_manage').length], [80, false, before])
+  // One change a call: an action beside a frame is refused before either is sent, and so is a state given as a key.
+  helper.calls = []
+  for (const frame of [{ x: 80 }, { width: 500, height: 400 }, { display: 'main' }]) {
+    const both = await call('desktop_window', { window: 31, action: 'close', ...frame })
+    assert.deepEqual([both.isError, both.structuredContent.error.code], [true, 'bad_request'], JSON.stringify(frame))
+    assert.match(both.structuredContent.error.message, new RegExp(`^action is given alone, without ${Object.keys(frame).join(', ')}:`))
+  }
+  for (const bad of [{ action: 'shut' }, { action: true }, { action: null }]) await assert.rejects(callTool(rt, 'desktop_window', { window: 31, ...bad }), refusedAs('bad_request'), JSON.stringify(bad))
+  const keyed = await call('desktop_window', { window: 31, close: true })
+  assert.deepEqual([keyed.structuredContent.error.code, keyed.structuredContent.error.detail.suggestions], ['bad_request', { close: 'action' }])
+  // A window with nothing to do to it is told both things it can ask for, the action first.
+  const bare = await call('desktop_window', { window: 31 })
+  assert.deepEqual([bare.isError, bare.structuredContent.error.code], [true, 'bad_request'])
+  assert.equal(bare.structuredContent.error.message, 'give an action (close, minimize, restore), or at least one global coordinate, positive dimension or display (main, secondary or numeric id)')
+  assert.deepEqual(helper.calls.filter(c => c.op !== 'window_info'), [])
+
+  // A close that the app answers with a question fails the call and names what to answer. The lease is kept for that.
+  const sheet = { ...sailings(41), title: 'Save', frame: { x: 100, y: 100, width: 390, height: 318 } }
+  helper.manage = f => { helper.extraWindows.push(sheet); return { window: f.window, action: f.action, closed: false, minimized: false } }
+  const asked = await call('desktop_window', { window: 31, action: 'close' })
+  assert.deepEqual([asked.isError, asked.structuredContent.ok, asked.structuredContent.closed, asked.structuredContent.effect], [true, false, false, 'changed'])
+  assert.deepEqual(asked.structuredContent.windows.map((w: { window: number; title: string }) => [w.window, w.title]), [[41, 'Save']])
+  assert.deepEqual([toolFailed('desktop_window', asked.structuredContent), rt.session.leases.holds(31, 'tester')], [true, true])
+  // Answered, it closes, and the lease goes with it.
+  helper.manage = undefined
+  helper.extraWindows = [sailings()]
+  const closed = await call('desktop_window', { window: 31, action: 'close' })
+  assert.deepEqual([closed.isError, closed.structuredContent], [false, { window: 31, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' }])
+  assert.deepEqual([rt.session.leases.all(), helper.of('lease_clear').map(c => c.lease)], [[], [lease!.lease]])
+  const gone = await call('desktop_window', { window: 31, action: 'close' })
+  assert.deepEqual([gone.isError, gone.structuredContent.error.code], [true, 'no_window'])
+  await rt.session.close()
+
+  // The readonly profile observes and denies the action like any act, and a look-only app is refused by its rule.
+  const guarded = new WindowHelper()
+  guarded.extraWindows = [sailings()]
+  const readonly = await createRuntime({ helper: guarded, policyPath: POLICY, caller: 'tester', profile: 'readonly' })
+  for (const action of ['close', 'minimize', 'restore']) await assert.rejects(callTool(readonly, 'desktop_window', { window: 31, action }), refusedAs('policy_denied'), action)
+  // A caller that may only look is not told to restore a window it cannot act on: the refusal comes as the helper gave it.
+  guarded.extraWindows = [{ ...sailings(), minimized: true }, { ...sailings(32), bundle: 'com.apple.Notes', app: 'Notes', minimized: true }]
+  const asGiven = (window: number) => (e: unknown) => refusedAs('minimized')(e) && (e as Error).message === `window ${window} is minimized; restore it first`
+  await assert.rejects(callTool(readonly, 'desktop_ax', { window: 31 }), asGiven(31))
+  const unread = await callTool(readonly, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: { window: 31 } }] }) as { results: { error: { message: string } }[] }
+  assert.equal(unread.results[0]!.error.message, 'window 31 is minimized; restore it first')
+  await readonly.session.close()
+  const looking = await createRuntime({ helper: guarded, policyPath: POLICY, caller: 'tester' })
+  await assert.rejects(callTool(looking, 'desktop_window', { window: 12, action: 'close' }), refusedAs('look_only'))
+  await assert.rejects(callTool(looking, 'desktop_ax', { window: 32 }), asGiven(32))
+  // The same caller is told about a window of an app it may drive.
+  await assert.rejects(callTool(looking, 'desktop_ax', { window: 31 }), (e: unknown) => refusedAs('minimized')(e) && named.test((e as Error).message))
+  assert.deepEqual([guarded.of('window_manage'), guarded.of('lease_set')], [[], []])
+  await looking.session.close()
+
+  // The command line: the same call, exit 1 when the window is not as asked, 2 for an option the command does not take.
+  const cli = new WindowHelper()
+  cli.extraWindows = [sailings()]
+  t.mock.method(OffHelperPort.prototype, 'request', cli.request.bind(cli))
+  const shrunk = await run(...OFF, 'window', '31', '--action', 'minimize', '--compact')
+  assert.deepEqual([shrunk.code, shrunk.json], [0, { window: 31, ok: true, action: 'minimize', closed: false, minimized: true, effect: 'changed' }])
+  assert.deepEqual([cli.of('window_manage').map(f => f.action), cli.of('lease_clear').length], [['minimize'], 1], 'the lease ends with the process')
+  cli.manage = f => ({ window: f.window, action: f.action, closed: false, minimized: true })
+  const back = await run(...OFF, 'window', '31', '--action', 'restore', '--compact')
+  assert.deepEqual([back.code, back.json], [1, { window: 31, ok: false, action: 'restore', closed: false, minimized: true, effect: 'no_effect' }])
+  cli.manage = undefined
+  assert.deepEqual([(await run(...OFF, 'window', '31', '--action', 'close', '--compact')).json.closed, cli.extraWindows], [true, []])
+  const none = await run(...OFF, 'window', '31', '--action', 'close', '--compact')
+  assert.deepEqual([none.code, none.json.error.code], [1, 'no_window'])
+  const both = await run(...OFF, 'window', '31', '--action', 'close', '--x', '80', '--compact')
+  assert.deepEqual([both.code, both.json.error.code], [1, 'bad_request'])
+  const alone = await run(...OFF, 'window', '31', '--compact')
+  assert.deepEqual([alone.code, alone.json.error.code], [1, 'bad_request'])
+  assert.match(alone.json.error.message, /^give an action \(close, minimize, restore\), or at least one global coordinate/)
+  // An action typed as an option of its own is told where it goes, last on the line or not.
+  for (const argv of [['--close'], ['--minimize'], ['--restore', '--compact'], ['--close', 'now']]) {
+    const flag = await run(...OFF, 'window', '31', ...argv)
+    assert.deepEqual([flag.code, flag.out], [2, ''], argv.join(' '))
+    assert.match(flag.err, new RegExp(`window does not take ${argv[0]} \\(did you mean --action\\?\\)\\. It takes --x, --y, --width, --height, --display, --action and the options every command does`), argv.join(' '))
+  }
+  assert.doesNotMatch((await run(...OFF, 'windows', '--close')).err, /did you mean/)
+})
+
+test('a batch minimizes, restores and closes on one lease, closes the window an earlier step opened, and stops when a close is not one', async () => {
+  const helper = new WindowHelper()
+  helper.extraWindows = [sailings()]
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const action = (action: string, window: number | string = 31) => ({ tool: 'desktop_window', args: { window, action } })
+  const type = { tool: 'desktop_act', args: { act: 'type', window: 31, text: 'Sailing 9' } }
+  const done = await callTool(rt, 'desktop_batch', { steps: [action('minimize'), action('restore'), type, action('close')] }) as any
+  assert.deepEqual([done.ok, done.completed, done.results.map((r: { result: { effect: string } }) => r.result.effect).filter(Boolean)], [true, 4, ['changed', 'changed', 'changed']])
+  assert.deepEqual([helper.of('window_manage').map(f => f.action), helper.of('lease_set').length, new Set([...helper.of('window_manage'), ...helper.of('act')].map(f => f.lease)).size], [['minimize', 'restore', 'close'], 1, 1])
+  assert.deepEqual(rt.session.leases.all(), [])
+
+  // An act opens a window and a later step closes it by "$new": the one new window of the same app, leased as it is bound.
+  helper.calls = []
+  const child = { window: 22, bundle: 'com.apple.Mail', app: 'Mail', title: 'Draft', frame: { x: 60, y: 80, width: 520, height: 400 }, onscreen: true, generation: 7 }
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await original(op, fields)
+    if (op === 'act' && fields?.window === 11) helper.extraWindows.push(child)
+    return op === 'act' ? { ...reply, effect: 'changed' } : reply
+  }
+  // The wait for the new window rides in the step's arguments here, and is not taken for a frame beside the action.
+  const opened = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } }, { tool: 'desktop_window', args: { window: '$new', action: 'close', waitMs: 500 } }] }) as any
+  assert.deepEqual([opened.ok, opened.results[1].window, opened.results[1].result.closed], [true, 22, true])
+  assert.deepEqual([helper.of('window_manage').map(f => [f.window, f.action]), helper.extraWindows, rt.session.leases.get(22)], [[[22, 'close']], [], undefined])
+
+  // A close that left the window open fails its step, so the steps that took it for closed do not run.
+  helper.extraWindows = [sailings()]
+  helper.manage = f => { helper.extraWindows.push({ ...sailings(41), title: 'Save' }); return { window: f.window, action: f.action, closed: false, minimized: false } }
+  const held = await callTool(rt, 'desktop_batch', { steps: [action('close'), { tool: 'desktop_windows' }] }) as any
+  assert.deepEqual([held.ok, held.failedAt, held.stopped, held.results.length, held.results[0].result.windows.map((w: { window: number }) => w.window)], [false, 0, true, 1, [41]])
+  // One change a call holds for a step too, and is settled with the keys, before step one: nothing runs.
+  helper.calls = []
+  await assert.rejects(callTool(rt, 'desktop_batch', { steps: [type, { tool: 'desktop_window', args: { window: 31, action: 'close', width: 500 } }] }),
+    (e: unknown) => refusedAs('bad_request')(e) && /^steps\[1\]: action is given alone, without width:/.test((e as Error).message))
+  await assert.rejects(callTool(rt, 'desktop_batch', { steps: [type, { tool: 'desktop_window', args: { window: 31 } }] }),
+    (e: unknown) => refusedAs('bad_request')(e) && /^steps\[1\]: give an action \(close, minimize, restore\), or at least one global coordinate/.test((e as Error).message))
+  assert.deepEqual(helper.calls, [])
+
+  // A batch that keeps its window focused may close it and go on: the lease that went with the window is not one it lost.
+  helper.manage = undefined
+  const kept = await callTool(rt, 'desktop_batch', { holdForeground: true, steps: [type, action('close'), { tool: 'desktop_windows' }, { tool: 'desktop_ax', args: { window: 11 } }] }) as any
+  assert.deepEqual([kept.ok, kept.completed, kept.results[1].result.closed, kept.results.map((r: { error?: { code: string } }) => r.error?.code)], [true, 4, true, [undefined, undefined, undefined, undefined]])
+  assert.deepEqual([helper.of('act').map(f => [f.act, f.method]), helper.of('window_manage').map(f => f.action)], [[['focus', 'foreground'], ['type', 'foreground']], ['close']])
+  assert.deepEqual([rt.session.leases.get(31), rt.session.leases.get('foreground')], [undefined, undefined], 'the window\'s lease went with it, and the foreground was handed back')
+  // One it did lose still stops the batch.
+  helper.extraWindows = [sailings()]
+  const original31 = helper.request.bind(helper)
+  helper.request = async (op, fields) => { if (op === 'ax_tree') rt.session.leases.release(31, 'tester'); return original31(op, fields) }
+  const lost = await callTool(rt, 'desktop_batch', { holdForeground: true, steps: [type, { tool: 'desktop_ax', args: { window: 31 } }, { tool: 'desktop_windows' }] }) as any
+  assert.deepEqual([lost.ok, lost.failedAt, lost.results[2].error.code], [false, 2, 'not_held'])
+  await rt.session.close()
+})
+
 test('holdForeground focuses before AX, keeps keys and type together and hands back once even on failure', async () => {
   for (const fail of [false, true]) {
     const { helper, rt } = await runtime()
@@ -2036,7 +2247,7 @@ test('a command refuses an option it does not take, with the nearest it does, an
 test('the options a command lists are the ones it reads, and each reaches its tool under a key the tool takes', () => {
   // A value for each option that takes one. An option that is not here is a switch.
   const VALUE: Record<string, string> = {
-    window: '11', app: 'Timetable', x: '40', y: '60', width: '640', height: '480', display: 'main', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
+    window: '11', app: 'Timetable', x: '40', y: '60', width: '640', height: '480', display: 'main', action: 'close', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
     query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift',

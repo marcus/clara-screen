@@ -208,6 +208,20 @@ export interface WindowFrameResult {
   window: number; ok: boolean; before: Frame; after: Frame; requested: Frame
   moved: boolean; resized: boolean; effect: 'changed' | 'no_effect'
 }
+export const WINDOW_ACTIONS = ['close', 'minimize', 'restore'] as const
+export type WindowAction = typeof WINDOW_ACTIONS[number]
+export interface WindowActionRequest { window: number; action: WindowAction }
+export interface WindowActionResult {
+  window: number
+  /** Whether the window is now as asked: gone for close, minimized for minimize, not minimized for restore. */
+  ok: boolean
+  action: WindowAction
+  closed: boolean; minimized: boolean
+  /** `no_effect` with `ok` is a window that was already so. `changed` without `ok` is a close that opened something else. */
+  effect: 'changed' | 'no_effect'
+  /** A close that left the window open: what its app opened instead, such as the sheet asking about unsaved changes. Empty when nothing did. */
+  windows?: WindowInfo[]
+}
 export interface AxOptions extends AxTreeOptions {
   /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
   waitMs?: number
@@ -282,6 +296,8 @@ const APP_POLL_MS = 150
 /** AppKit's out-of-process Open and Save panels: windows of this service, shown under the name of the app that asked. */
 const PANEL_SERVICE_BUNDLE = 'com.apple.appkit.xpc.openandsavepanelservice'
 const HELPER_LEASE_MS = 60_000
+/** How much longer than the helper a close is watched for the window to go, or for its app to ask something first. */
+const CLOSE_SETTLE_MS = 1_000
 const WINDOW_CACHE_MS = 1_500
 
 /** Interactive elements of a page, one per line, in the shape of an AX read. */
@@ -333,7 +349,7 @@ function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined,
 }
 
 type LeaveForeground = () => Promise<boolean | undefined>
-interface ForegroundHold { depth: number; owned?: Lease }
+interface ForegroundHold { depth: number; owned?: Lease; /** Windows the caller closed itself while holding. */ closed?: Set<number> }
 
 /** The helper answered the initial focus act but could not focus the target. */
 export class InitialFocusRefusal extends ScreenRefusal {
@@ -650,6 +666,98 @@ export class DesktopSession {
   }
 
   /**
+   * Close, minimize or restore a native window without bringing it forward: a background act on that window, under
+   * the same policy class, window lease and audit trail as any other. The helper presses the window's own close
+   * button or sets its minimized state, and what the window is afterwards decides the result, never delivery alone.
+   * A window that already was minimized, or already was not, is `ok` with `no_effect`.
+   *
+   * A close that leaves the window open is not `ok`. An app that stops to ask about unsaved changes opens a sheet or
+   * a Save panel, and `windows` holds it for the caller to answer. A window that did close takes the caller's lease
+   * on it along.
+   *
+   * Under a host's target classifier a close is refused: the helper presses the close button itself, and can neither
+   * describe it to the host nor pin the press to what was approved. Minimize and restore press nothing, and stay
+   * with window geometry under the bundle and profile policy.
+   */
+  async windowAction(caller: Caller, request: WindowActionRequest): Promise<WindowActionResult> {
+    const { window, action } = request
+    if (!Number.isInteger(window) || window <= 0 || window > 0xffffffff || !WINDOW_ACTIONS.includes(action)) {
+      throw new ScreenRefusal('bad_request', `Supply a native window and an action: ${WINDOW_ACTIONS.join(', ')}.`)
+    }
+    // Asked for now, past the cache: what the window was a moment ago decides whether the action changed it.
+    const info = await this.helperWindow(window) ?? await this.windowInfo(window)
+    if (action === 'close' && this.policy.requiresFacts) {
+      // A rule that denies outright answers first, as it does for an act.
+      this.preflight(caller, info, false)
+      this.unsupportedTarget()
+    }
+    const actionClass = this.actClass(info, false)
+    await this.authorize(caller, actionClass, info, `${action} window ${window}${info.app ? ` of ${info.app}` : ''}`)
+    // A close reads the app's other windows too, to tell what it opened instead of closing.
+    if (action === 'close') await this.authorize(caller, 'observe.metadata', info)
+    const lease = await this.lease(caller, window)
+    try {
+      // What its app shows before the press. The window itself may be one the list leaves out (untitled on another
+      // Space): the helper still closes it, so the list is not asked to hold it.
+      const before = action === 'close' ? { owner: info, windows: await this.ownerWindows(info) } : undefined
+      const reply = await this.requireHelper().request('window_manage', { window, action, lease: lease.id })
+      if (reply.window !== window || typeof reply.closed !== 'boolean' || typeof reply.minimized !== 'boolean') {
+        throw new ScreenRefusal('unavailable', 'Missing window state readback. Inspect the window before retrying.', { retryable: false })
+      }
+      let closed: boolean = reply.closed
+      const minimized: boolean = !closed && reply.minimized
+      let opened: WindowInfo[] | undefined
+      if (before && !closed) {
+        // Still there after the helper's own wait: closing late, asking first, or ignoring the press. Watch a little
+        // longer for it to go or for its app to open something, and report whichever happened.
+        const { result } = await poll(CLOSE_SETTLE_MS, async () => {
+          const opened = openedSince(before, await this.ownerWindows(info))
+          // Gone decides, read last: an app that shows another window as this one closes has still closed it.
+          return await this.windowGone(window) ? { gone: true, opened: [] } : { gone: false, opened }
+        }, r => r.gone || r.opened.length > 0)
+        closed = result.gone
+        if (!closed) opened = result.opened
+      }
+      const ok = action === 'close' ? closed : !closed && minimized === (action === 'minimize')
+      const effect = closed || opened?.length || minimized !== (info.minimized === true) ? 'changed' : 'no_effect'
+      if (closed) {
+        // A lease on a window that is gone holds nothing, and would be listed until it idled out. A batch that
+        // keeps this window focused is told, so its next step is not refused for a lease the batch gave up itself.
+        const hold = this.foregroundHolds.get(caller.id)
+        if (hold) (hold.closed ??= new Set()).add(window)
+        if (this.leases.get(window) === lease) await this.release(caller, window)
+      } else this.leases.touch(window)
+      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, action, ok, closed, minimized } })
+      return { window, ok, action, closed, minimized, effect, ...(opened ? { windows: opened } : {}) }
+    } catch (error) {
+      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window, action } })
+      throw error
+    } finally {
+      this.windowCache.delete(window)
+    }
+  }
+
+  /** Whether the helper no longer has a window by this number. False when it has, or cannot say. */
+  private async windowGone(window: number): Promise<boolean> {
+    try { await this.helperWindow(window); return false } catch (error) {
+      if (error instanceof ScreenRefusal && error.code === 'no_window') return true
+      throw error
+    }
+  }
+
+  /**
+   * Whether policy lets this caller act in the background on a window, at once or after someone approves. Nobody is
+   * asked and nothing is taken: it is for telling a caller what it can do next, never for deciding an act. False
+   * when the window cannot be read.
+   */
+  async mayAct(caller: Caller, window: number): Promise<boolean> {
+    try {
+      this.preflight(caller, await this.windowInfo(window), false)
+      return true
+    } catch { return false }
+  }
+
+  /**
    * Starts an app and waits for a window of it to be listed. In the background unless `activate` is set, which is
    * a foreground act. The app's bundle id is found first, without starting it, so policy decides as it does for any
    * act on that app: a hidden or look-only app is refused before it runs, and one the policy file marks `prompt` is
@@ -850,8 +958,9 @@ export class DesktopSession {
       if (focus.ok === false || focus.raw.ok === false || focus.blockedBy) throw new InitialFocusRefusal(focusWindow, focus)
       const foreground = this.leases.get('foreground'), target = this.leases.get(focusWindow)
       return await fn(async () => {
-        // Never resume an inline edit under a replacement lease after handback.
-        for (const lease of [foreground, target]) {
+        // Never resume an inline edit under a replacement lease after handback. A window the caller closed itself
+        // took its lease along, and left nothing there to resume.
+        for (const lease of hold.closed?.has(focusWindow) ? [foreground] : [foreground, target]) {
           if (!lease || lease.caller.id !== caller.id || this.leases.get(lease.key) !== lease ||
               (this.announced.get(lease.id) ?? 0) <= this.now()) {
             throw new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
