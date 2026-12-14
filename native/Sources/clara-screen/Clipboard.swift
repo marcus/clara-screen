@@ -32,20 +32,98 @@ struct Clipboard {
   // A Copy callback can enter Runner while another Runner operation tries to paste.
   // Never wait for this lock, including on reentry from the same thread.
   private static let gate = NSLock()
+  // AppKit's pasteboard is not built for two threads: a change count read on one thread while another declares
+  // types or restores can crash inside AppKit. Requests run on several threads, and the reads of the count around
+  // every act do not take the gate. So every use of a board in this process goes through `onBoard`. It is held
+  // for one call or one short sequence, never across a send, a paste press or a sleep. No section calls another
+  // today; the lock is recursive so that one that ever does cannot wait for itself.
+  //
+  // A section is short unless it reads data from an owner that supplies it late: AppKit waits for such an owner,
+  // up to two minutes for one that never answers. Only an operation that holds the gate reads data, and it waits
+  // for the lock. Everything else (the count around an act, the checks before a paste, a Copy in this app's own
+  // windows) waits `moment` at most, and not at all behind a section that has already run that long, so no
+  // caller's act is held up by another caller's clipboard.
+  private static let boardLock = NSRecursiveLock()
+  static let moment: TimeInterval = 0.05
+  /// When the section that holds the board began, and how deep it is nested. Its own small lock: it is read by
+  /// callers that must not wait for the board.
+  private static let clock = NSLock()
+  private static var heldSince: TimeInterval?
+  private static var depth = 0
   private let board: NSPasteboard
   private let maxBytes: Int
   private let pause: () -> Void
+  private let afterPut: () -> Void
 
+  /// `afterPut` runs after each representation a restore puts back, and once more when all of them are back and
+  /// the wait for AppKit begins. Tests use the board there, as another request's thread or another process can.
   init(on board: NSPasteboard = .general, maxBytes: Int = 8 * 1024 * 1024,
-       pause: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.01) }) {
+       pause: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.01) },
+       afterPut: @escaping () -> Void = {}) {
     self.board = board
     self.maxBytes = min(max(maxBytes, 0), 8 * 1024 * 1024)
     self.pause = pause
+    self.afterPut = afterPut
+  }
+
+  static func onBoard<T>(_ body: () throws -> T) rethrows -> T {
+    boardLock.lock()
+    entered()
+    defer { left(); boardLock.unlock() }
+    return try body()
+  }
+
+  /// As `onBoard` for a caller that does not hold the gate: nil when an operation keeps the board longer than
+  /// `moment`. A section that has already run that long is reading late data and will not end soon, so nothing
+  /// queues behind it: the answer is nil at once.
+  static func onBoardIfFree<T>(_ body: () throws -> T) rethrows -> T? {
+    guard !heldLong, boardLock.lock(before: Date().addingTimeInterval(moment)) else { return nil }
+    entered()
+    defer { left(); boardLock.unlock() }
+    return try body()
+  }
+
+  private static func entered() {
+    clock.lock(); defer { clock.unlock() }
+    if depth == 0 { heldSince = ProcessInfo.processInfo.systemUptime }
+    depth += 1
+  }
+
+  private static func left() {
+    clock.lock(); defer { clock.unlock() }
+    depth -= 1
+    if depth == 0 { heldSince = nil }
+  }
+
+  private static var heldLong: Bool {
+    clock.lock(); defer { clock.unlock() }
+    guard let heldSince else { return false }
+    return ProcessInfo.processInfo.systemUptime - heldSince > moment
+  }
+
+  /// Copy of a selection in one of this app's own windows, from the menu or by its shortcut. AppKit writes the
+  /// general pasteboard for it on the main thread, so it takes the board as every other use in this process does.
+  /// False when an agent's operation holds the board: nothing was copied then, and the main thread did not wait.
+  @MainActor static func copySelection(from sender: Any?) -> Bool {
+    copySelection { NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: sender) }
+  }
+
+  /// The copy itself is `send`, so that a test can stand in for AppKit.
+  static func copySelection(_ send: () -> Bool) -> Bool { onBoardIfFree(send) ?? false }
+
+  private var boardCount: Int { Self.onBoard { board.changeCount } }
+
+  /// How often this thread has itself replaced a board's contents, or had an app replace them with a Copy it
+  /// sent. `trackingChanges` falls back on it when it cannot look at the count, so an act's own paste or copy is
+  /// reported whatever another caller is doing.
+  private static var ownWrites: Int {
+    get { Thread.current.threadDictionary["clara-screen.clipboard.writes"] as? Int ?? 0 }
+    set { Thread.current.threadDictionary["clara-screen.clipboard.writes"] = newValue }
   }
 
   private var canRead: Bool {
     if #available(macOS 15.4, *), board.name == .general {
-      return board.accessBehavior == .alwaysAllow
+      return Self.onBoard { board.accessBehavior == .alwaysAllow }
     }
     return true
   }
@@ -54,10 +132,12 @@ struct Clipboard {
     guard Self.gate.try() else { return .failure(Failure(.busy)) }
     defer { Self.gate.unlock() }
     guard canRead else { return .failure(Failure(.accessDenied)) }
-    let count = board.changeCount
-    let result = contents(includeTypes: includeTypes)
-    guard board.changeCount == count else { return .failure(Failure(.changed, .skippedChanged)) }
-    return result.mapError { Failure($0) }
+    return Self.onBoard {
+      let count = board.changeCount
+      let result = contents(includeTypes: includeTypes)
+      guard board.changeCount == count else { return .failure(Failure(.changed, .skippedChanged)) }
+      return result.mapError { Failure($0) }
+    }
   }
 
   /// Intentional replacement. No read access to the previous contents is required.
@@ -65,10 +145,13 @@ struct Clipboard {
     guard Self.gate.try() else { return .failure(Failure(.busy)) }
     defer { Self.gate.unlock() }
     guard text.utf8.count <= maxBytes else { return .failure(Failure(.tooLarge)) }
-    let count = board.declareTypes([.string], owner: nil)
-    guard board.changeCount == count, board.setString(text, forType: .string),
-          board.changeCount == count else { return .failure(Failure(.writeFailed, .notRequested)) }
-    return .success(())
+    return Self.onBoard {
+      Self.ownWrites += 1
+      let count = board.declareTypes([.string], owner: nil)
+      guard board.changeCount == count, board.setString(text, forType: .string),
+            board.changeCount == count else { return .failure(Failure(.writeFailed, .notRequested)) }
+      return .success(())
+    }
   }
 
   /// Send once after preflight. A throw means delivery cannot be attributed, so
@@ -78,29 +161,31 @@ struct Clipboard {
     guard Self.gate.try() else { return .failure(Failure(.busy)) }
     defer { Self.gate.unlock() }
     guard canRead else { return .failure(Failure(.accessDenied)) }
-    let original = board.changeCount
+    let original: Int
     let saved: [NSPasteboardItem]
-    switch snapshot() {
-    case .failure(let code): return .failure(Failure(code))
-    case .success(let items): saved = items
+    switch save() {
+    case .failure(let failure): return .failure(failure)
+    case .success(let was): (original, saved) = was
     }
-    guard board.changeCount == original else { return .failure(Failure(.changed, .skippedChanged)) }
     do { try sendCopy() } catch {
-      return .failure(Failure(.sendFailed, board.changeCount == original ? .unchanged : .skippedChanged))
+      guard boardCount != original else { return .failure(Failure(.sendFailed, .unchanged)) }
+      Self.ownWrites += 1
+      return .failure(Failure(.sendFailed, .skippedChanged))
     }
 
     // AppKit can advance the count multiple times during a single Copy. Pin
     // the first different value observed and never follow a later generation.
     let deadline = ContinuousClock.now + .milliseconds(min(max(timeoutMs, 0), 2000))
-    var observed = board.changeCount
+    var observed = boardCount
     while observed == original && ContinuousClock.now < deadline {
       pause()
-      observed = board.changeCount
+      observed = boardCount
     }
     guard observed != original else { return .failure(Failure(.timeout)) }
+    Self.ownWrites += 1   // The Copy this thread sent changed the board, whether or not it is put back below.
     pause() // Give the owner a chance to finish supplying the declared data.
-    guard board.changeCount == observed else { return .failure(Failure(.changed, .skippedChanged)) }
-    let result = contents(includeTypes: includeTypes)
+    let copied = Self.onBoard { board.changeCount == observed ? contents(includeTypes: includeTypes) : nil }
+    guard let result = copied else { return .failure(Failure(.changed, .skippedChanged)) }
     let status = restore(saved, replacing: observed)
     guard status != .skippedChanged else { return .failure(Failure(.changed, status)) }
     switch result {
@@ -121,20 +206,19 @@ struct Clipboard {
     defer { Self.gate.unlock() }
     guard canRead else { return .failure(Failure(.accessDenied)) }
     guard text.utf8.count <= maxBytes else { return .failure(Failure(.tooLarge)) }
-    let original = board.changeCount
     let saved: [NSPasteboardItem]
-    switch snapshot() {
-    case .failure(let code): return .failure(Failure(code))
-    case .success(let items): saved = items
+    switch save() {
+    case .failure(let failure): return .failure(failure)
+    case .success(let was): saved = was.items
     }
-    guard board.changeCount == original else { return .failure(Failure(.changed, .skippedChanged)) }
     let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
-    let count = board.declareTypes([.string, transient], owner: nil)
-    guard board.changeCount == count, board.setData(Data(), forType: transient),
-          board.changeCount == count, board.setString(text, forType: .string),
-          board.changeCount == count else {
-      return .failure(Failure(.writeFailed, restore(saved, replacing: count)))
+    let (count, staged) = Self.onBoard {
+      Self.ownWrites += 1
+      let count = board.declareTypes([.string, transient], owner: nil)
+      return (count, board.changeCount == count && board.setData(Data(), forType: transient)
+        && board.changeCount == count && board.setString(text, forType: .string) && board.changeCount == count)
     }
+    guard staged else { return .failure(Failure(.writeFailed, restore(saved, replacing: count))) }
     let path = pressPaste()
     // Preserve the delivery result even if cleanup fails. Retrying could paste twice.
     if path != nil { Thread.sleep(forTimeInterval: 0.12) }
@@ -166,6 +250,19 @@ struct Clipboard {
                             types: includeTypes ? types : nil, restoration: .notRequested))
   }
 
+  /// The board's count and everything on it, as one look that nothing in this process can come between.
+  private func save() -> Result<(count: Int, items: [NSPasteboardItem]), Failure> {
+    Self.onBoard {
+      let count = board.changeCount
+      switch snapshot() {
+      case .failure(let code): return .failure(Failure(code))
+      case .success(let items):
+        guard board.changeCount == count else { return .failure(Failure(.changed, .skippedChanged)) }
+        return .success((count, items))
+      }
+    }
+  }
+
   /// Materialize every representation into fresh writable items before mutation.
   /// AppKit exposes no size preflight for an individual promised representation.
   private func snapshot() -> Result<[NSPasteboardItem], Code> {
@@ -195,11 +292,26 @@ struct Clipboard {
     // AppKit adds plain-text flavors to rich-only items on writeObjects.
     // Restore the exact bytes through Pasteboard Manager. There is no atomic
     // compare-and-clear, so check immediately before claiming the board.
-    var handle: Pasteboard?
-    guard PasteboardCreate(board.name.rawValue as CFString, &handle) == noErr,
-          let handle else { return .failed }
-    guard board.changeCount == count else { return .skippedChanged }
-    guard PasteboardClear(handle) == noErr else { return .failed }
+    // One section from the check to the last representation, so no other thread of this process reads the board
+    // half restored.
+    let (status, handle): (Restoration, Pasteboard?) = Self.onBoard {
+      var handle: Pasteboard?
+      guard PasteboardCreate(board.name.rawValue as CFString, &handle) == noErr,
+            let handle else { return (.failed, nil) }
+      guard board.changeCount == count else { return (.skippedChanged, nil) }
+      guard PasteboardClear(handle) == noErr else { return (.failed, nil) }
+      Self.ownWrites += 1
+      return (put(saved, on: handle), handle)
+    }
+    // Once cleared, the board is no longer the one that was staged, however the rest went: wait for AppKit.
+    if let handle {
+      if status == .restored { afterPut() }
+      awaitAppKit(past: count, showing: status == .restored ? saved : nil, on: handle)
+    }
+    return status
+  }
+
+  private func put(_ saved: [NSPasteboardItem], on handle: Pasteboard) -> Restoration {
     for (index, item) in saved.enumerated() {
       guard let id = PasteboardItemID(bitPattern: index + 1) else { return .failed }
       for type in item.types {
@@ -207,22 +319,73 @@ struct Clipboard {
         guard PasteboardSynchronize(handle).contains(.clientIsOwner) else { return .skippedChanged }
         guard PasteboardPutItemFlavor(handle, id, type.rawValue as CFString, data as CFData, []) == noErr
         else { return .failed }
+        afterPut()
       }
     }
     return PasteboardSynchronize(handle).contains(.clientIsOwner) ? .restored : .skippedChanged
   }
+
+  /// AppKit hears of a write it did not make itself a moment late: well under a millisecond on a quiet Mac, a few
+  /// under load. Until it does, this process still reads the board that the restore just replaced, at its old count.
+  /// An operation that starts in that moment saves the staged text as the owner's and later puts that back, and a
+  /// read returns it. So wait for the count to move.
+  ///
+  /// The count moves once, when the board is cleared, and the items go back after that. A read of the board in
+  /// between leaves AppKit holding the part that was back by then, at the new count, for some milliseconds: the
+  /// next operation would save that part as the owner's. This type's own reads cannot land there (`onBoard`), but
+  /// nothing stops one made around it. So after a restore, wait as well until AppKit shows every item with every
+  /// representation that went back.
+  ///
+  /// Someone else may write the board right after the restore. Their content is what AppKit will show then, and
+  /// the items that went back never will be, so from there on the count alone is waited for.
+  ///
+  /// The board itself is right either way, so a wait that runs out leaves the restore as it was reported.
+  private func awaitAppKit(past count: Int, showing saved: [NSPasteboardItem]?, on handle: Pasteboard) {
+    var saved = saved
+    let deadline = ContinuousClock.now + .milliseconds(250)
+    while true {
+      // One look, as one section: does AppKit show it, and if not, is the board still ours to wait for.
+      let (shown, ours): (Bool, Bool) = Self.onBoard {
+        if appKitShows(past: count, saved) { return (true, true) }
+        return (false, saved == nil || PasteboardSynchronize(handle).contains(.clientIsOwner))
+      }
+      if shown { return }
+      if !ours { saved = nil; continue }
+      guard ContinuousClock.now < deadline else {
+        return log("clipboard: AppKit had not caught up with a replaced pasteboard after 250 ms")
+      }
+      Thread.sleep(forTimeInterval: 0.0005)
+    }
+  }
+
+  private func appKitShows(past count: Int, _ saved: [NSPasteboardItem]?) -> Bool {
+    guard board.changeCount != count else { return false }
+    guard let saved else { return true }
+    let shown = board.pasteboardItems ?? []
+    // Every item with every representation that went back, rather than an exact match: a precaution, should the
+    // system ever show a representation it derives from another. A part of the board always lacks one of them.
+    return shown.count == saved.count && zip(shown, saved).allSatisfy { Set($0.types).isSuperset(of: $1.types) }
+  }
 }
 
 extension Clipboard {
-  /// Count movement includes transient writes even if the original bytes are back.
+  /// Count movement includes transient writes even if the original bytes are back. An act never waits for another
+  /// caller's clipboard operation to report this: when it cannot look at the count within `moment`, it reports
+  /// what it wrote itself and nothing else.
   func trackingChanges(_ body: () throws -> JSON) throws -> JSON {
-    let before = board.changeCount
+    let before = Self.onBoardIfFree { board.changeCount }
+    let wrote = Self.ownWrites
+    func changed() -> Bool {
+      if Self.ownWrites != wrote { return true }
+      guard let before, let after = Self.onBoardIfFree({ board.changeCount }) else { return false }
+      return after != before
+    }
     do {
       var result = try body()
-      if board.changeCount != before { result["clipboard_changed"] = true }
+      if changed() { result["clipboard_changed"] = true }
       return result
     } catch var error as ScreenError {
-      if board.changeCount != before { error.extra["clipboard_changed"] = true }
+      if changed() { error.extra["clipboard_changed"] = true }
       throw error
     }
   }

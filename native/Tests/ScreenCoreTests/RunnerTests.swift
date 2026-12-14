@@ -57,6 +57,35 @@ final class FakeMac: Platform {
     if setResult == .ok && !ignoreSetValue { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
     return setResult
   }
+  /// What a control holds after the first kind of value is written to it, where that is not the value: "" for a
+  /// web number input, which a number empties. Such a control takes the other kind as written, unless
+  /// `otherKindLeaves` says what that leaves instead.
+  var firstKindLeaves: [String: String] = [:]
+  var otherKindLeaves: [String: String] = [:]
+  /// Where an accepted value write lands instead of in its element: a WebKit page's focused field, or nil for nowhere.
+  var writesLandIn: ((String) -> String?)?
+  func setValue(_ e: String, _ s: String, otherKind: Bool) -> AXOutcome {
+    if let left = firstKindLeaves[e] {
+      log.append("\(otherKind ? "set-other" : "set") \(e) \(s)")
+      values[e] = otherKind ? (otherKindLeaves[e] ?? s) : left
+      return .ok
+    }
+    if otherKind {
+      log.append("set-other \(e) \(s)")
+      guard ValueCoercion.numberRoles.contains(nodes[e]?.role ?? "") else { return .unsupported("one kind of value") }
+      if setResult == .ok && !ignoreSetValue { values[e] = s }
+      return setResult
+    }
+    if let landing = writesLandIn {
+      log.append("set \(e) \(s)")
+      if setResult == .ok, let there = landing(e) { values[there] = s }
+      return setResult
+    }
+    return setValue(e, s)
+  }
+  /// Whether a field reports its whole text selected, asked after a Select All; nil is a field that does not say.
+  var selectionCovered: (String) -> Bool? = { _ in true }
+  func selectionCovers(_ e: String) -> Bool? { log.append("selection? \(e)"); return selectionCovered(e) }
   func insertText(_ e: String, _ s: String) -> AXOutcome {
     log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return insertResult
   }
@@ -86,16 +115,24 @@ final class FakeMac: Platform {
   var onHeaderRead: (() -> Void)?
   func columnHeader(_ e: String) -> ColumnHeaderState<String>? { onHeaderRead?(); return headers[e] }
   var states: [String: AXState] = [:]
+  /// Elements whose state comes back without a value, as when that one read fails.
+  var stateOmitsValue: Set<String> = []
+  /// Elements whose state the app does not answer for, though the element is there.
+  var unreadableStates: Set<String> = []
   func state(_ e: String) -> AXState? {
     guard let n = nodes[e] else { return nil }
+    if unreadableStates.contains(e) { return nil }
     var s = states[e] ?? AXState()
     s.secure = n.secure
-    s.value = n.secure ? nil : (values[e] ?? n.value)
+    s.value = n.secure || stateOmitsValue.contains(e) ? nil : (values[e] ?? n.value)
     return s
   }
   var parents: [String: String] = [:]
   func parent(_ e: String) -> String? { parents[e] }
   func children(_ e: String) -> [String] { parents.filter { $0.value == e }.map(\.key).sorted() }
+  /// What a control names as its own elsewhere in the tree: a combo box's list (aria-controls).
+  var linked: [String: [String]] = [:]
+  func linkedElements(_ e: String) -> [String] { linked[e] ?? [] }
   var selectChildResult: AXOutcome = .ok
   func selectChild(_ child: String, in parent: String) -> AXOutcome {
     log.append("select-child \(child) in \(parent)")
@@ -105,9 +142,21 @@ final class FakeMac: Platform {
   var openMenuElement: String?
   func openMenu(window: WindowInfo) -> String? { log.append("open-menu?"); return openMenuElement }
   var onFocus: ((String) -> Void)?
-  func setFocused(_ e: String) -> Bool { log.append("focus \(e)"); onFocus?(e); if stealFocusOnFocus { front = 200 }; return true }
+  /// Elements that refuse an AXFocused write, as custom editors and some web inputs do.
+  var refusesFocus: Set<String> = []
+  func setFocused(_ e: String) -> Bool {
+    log.append("focus \(e)")
+    if refusesFocus.contains(e) { return false }
+    onFocus?(e); if stealFocusOnFocus { front = 200 }; return true
+  }
   func setSelected(_ e: String) -> Bool { log.append("select \(e)"); return true }
   func value(_ e: String) -> String? { nodes[e]?.secure == true ? nil : values[e] }
+  /// The text selected in a field. A field the test says nothing about cannot be read, as before this was asked.
+  var selections: [String: String] = [:]
+  func selectedText(_ e: String) -> String? { nodes[e]?.secure == true ? nil : selections[e] }
+  /// Moving the caret to the end of a field's text: what the app answers, and anything the test does with it.
+  var onCaretToEnd: ((String) -> Bool)?
+  func caretToEnd(_ e: String) -> Bool { log.append("caret-to-end \(e)"); return onCaretToEnd?(e) ?? false }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
     posted.append(e); log.append(foreground ? "fg-event" : "event"); onPost?(e)
@@ -117,7 +166,9 @@ final class FakeMac: Platform {
   func elementPid(_ e: String) -> Int32? { owners[e] }
   var apps: [Int32: (app: String, bundle: String)] = [:]
   func appIdentity(pid: Int32) -> (app: String, bundle: String)? { apps[pid] }
-  func focusedPid() -> Int32? { front }
+  /// The app in front cannot be read (a look that is not answered).
+  var frontUnread = false
+  func focusedPid() -> Int32? { frontUnread ? nil : front }
   var frontToBack: [UInt32] = []
   func frontmostWindow(pid: Int32) -> UInt32? {
     frontToBack.compactMap { windows[$0] }.first { $0.pid == pid && $0.onscreen && !$0.minimized }?.id
@@ -126,6 +177,9 @@ final class FakeMac: Platform {
   var ownsFocused = false
   func focusedWindow(pid: Int32) -> UInt32? { keyWindow }
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { keyWindow == w.id || ownsFocused }
+  /// What the app says about its focus by window when it names no focused window; nil is an app that cannot be read.
+  var keyFocusReply: KeyFocus?
+  func keyFocus(pid: Int32) -> KeyFocus { keyFocusReply ?? .unreadable }
   var raiseTakesKey = true
   var activateWorks = true                    // false: the app never comes forward
   func activate(pid: Int32) -> Bool { log.append("activate \(pid)"); if activateWorks { front = pid }; return activateWorks }
@@ -170,6 +224,9 @@ final class FakeMac: Platform {
   func isFocusedSecure(pid: Int32) -> Bool { log.append("secure?"); return focusedSecure() }
   var webArea: Set<String> = []
   func isInsideWebArea(_ e: String) -> Bool { webArea.contains(e) }
+  /// The attributes an element names as its own, whatever a read of their value answers.
+  var listed: [String: Set<String>] = [:]
+  func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }
   var onPaste: ((String) -> String?)?
   func pasteText(_ text: String, pid: Int32) -> String? {
     log.append("paste \(text)")
@@ -195,7 +252,13 @@ final class FakeMac: Platform {
   func elementWindowIDs(_ e: String) -> Set<UInt32> { elementWindowSets[e] ?? elementWindows[e].map { [$0] } ?? [] }
   /// The app's focused element; nil when it cannot be read.
   var focused: String?
-  func focusedElement(pid: Int32) -> String? { focused }
+  /// The app does not answer when asked for its focused element (a busy app, a timeout): every such read fails.
+  var focusUnread = false
+  func focusedElement(pid: Int32) -> String? { focusUnread ? nil : focused }
+  func focusReading(pid: Int32) -> FocusReading<String> { focusUnread ? .unread : focused.map(FocusReading.named) ?? .nothing }
+  /// What an element says is its own although it is not inside it: a combo box's active option, the list that holds it.
+  var owned: [String: [String]] = [:]
+  func ownedElements(_ e: String) -> [String] { owned[e] ?? [] }
   /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
   var blockerList: [Blocker] = []
   func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); return blockerList }
@@ -564,12 +627,20 @@ final class RunnerTests: XCTestCase {
     XCTAssertNil(r["raised"])
   }
 
-  func testTypingFallsBackToInsertingTextWhenKeysDidNothing() throws {
+  func testKeysThatLeftTheFieldAsItWasAreAMissAndNothingFollowsThem() throws {
     mac.values["field"] = "draft"
-    let r = try act(.type, ref("field")) { $0.text = " more" }
-    XCTAssertEqual(r["fallback"] as? String, "insert_text")
-    XCTAssertEqual(mac.values["field"], "draft more")
-    XCTAssertEqual(mac.posted.count, 10, "five characters, down and up")
+    mac.onPaste = { _ in XCTFail("nothing is pasted after keys that may have landed elsewhere"); return "Edit > Paste" }
+    var e: ScreenError?
+    XCTAssertThrowsError(try act(.type, ref("field")) { $0.text = " more" }) { e = $0 as? ScreenError }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.retryable, false, "the keys went, so the same call is not safe to send again")
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 5)
+    XCTAssertFalse(e?.detail.contains("more") ?? true, "typed text is never repeated")
+    XCTAssertEqual(mac.values["field"], "draft")
+    XCTAssertEqual(mac.posted.count, 10, "five characters, down and up, once")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("insert ") || $0.hasPrefix("paste ") || $0.hasPrefix("replace-selection ") },
+                   "no second path carries the text")
   }
 
   func testUserClickingTheWindowCancelsTheActionInFlight() throws {
@@ -1635,6 +1706,42 @@ final class SafetyTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  func testACertainRefusalOfAPressAndAnUncertainOneEachSayWhichTheyAre() throws {
+    // The app says the element has no such action here: nothing happened, and the reply names that for a caller.
+    mac.axResult = .unsupported("web")
+    let refused = error { try self.act(.click, self.ref("ok")) { $0.method = .ax } }
+    XCTAssertEqual(refused?.code, .failed)
+    XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(refused?.retryable, false, "the press left the helper, so the same call is not sent again")
+    XCTAssertEqual(Wire.failure(1, refused!)["reason"] as? String, "unsupported_action")
+    // An element with no press at all is refused before anything is sent, with the same reason.
+    mac.axResult = .ok
+    mac.nodes["ok"]!.actions = ["AXShowMenu"]
+    let none = error { try self.act(.click, self.ref("ok")) { $0.method = .ax } }
+    XCTAssertEqual(none?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(none?.retryable, true)
+    mac.nodes["ok"]!.actions = ["AXPress", "AXShowMenu"]
+    // A press that failed after it was sent, or has not returned, may have happened. It says so as a reason too,
+    // so a caller cannot take it for a refusal and press again another way.
+    mac.axResult = .failed("cannot complete")
+    let uncertain = error { try self.act(.click, self.ref("ok")) }
+    XCTAssertEqual(uncertain?.code, .failed)
+    XCTAssertEqual(uncertain?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(uncertain?.retryable, false)
+    XCTAssertEqual(Wire.failure(1, uncertain!)["reason"] as? String, "delivery_unknown")
+    mac.axResult = .stillRunning
+    let late = error { try self.act(.click, self.ref("ok")) }
+    XCTAssertEqual(late?.code, .timeout)
+    XCTAssertEqual(late?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(late?.retryable, false)
+    // A named action goes the same way: a menu that was asked for and may have opened.
+    mac.axResult = .failed("cannot complete")
+    let menu = error { try self.act(.action, self.ref("ok")) { $0.action = "AXShowMenu" } }
+    XCTAssertEqual(menu?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(menu?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty, "none of them became an event click")
+  }
+
   func testShowMenuIsSkippedInsideAWebArea() throws {
     mac.webArea = ["ok"]
     let r = try act(.click, ref("ok")) { $0.button = .right; $0.method = .ax }
@@ -1831,6 +1938,30 @@ final class AuditActionTests: XCTestCase {
     XCTAssertTrue(mac.log.contains("perform row AXScrollToVisible"))
   }
 
+  func testAScrollIntoViewThatMayHaveHappenedNamesNoReason() throws {
+    // Showing an element twice is the same as showing it once, so a caller may go on and scroll another way. The
+    // reply keeps its words and is still not the same call to send again, and it does not name delivery_unknown.
+    mac.nodes["row"] = NodeInfo(role: "AXRow", label: "Far", actions: ["AXScrollToVisible", "AXPress"], frame: f)
+    mac.performResults["AXScrollToVisible"] = .failed("cannot complete")
+    let failed = try XCTUnwrap(error { try self.verb("row", "scroll_to") })
+    XCTAssertEqual(failed.code, .failed)
+    XCTAssertEqual(failed.retryable, false)
+    XCTAssertNil(failed.extra["reason"])
+    XCTAssertNil(Wire.failure(1, failed)["reason"])
+    XCTAssertTrue(failed.detail.contains("it may have happened"), failed.detail)
+    mac.performResults["AXScrollToVisible"] = .stillRunning
+    let late = try XCTUnwrap(error { try self.verb("row", "scroll_to") })
+    XCTAssertEqual(late.code, .timeout)
+    XCTAssertEqual(late.retryable, false)
+    XCTAssertNil(late.extra["reason"])
+    // The app saying that the element has no such action is still a refusal that is certain.
+    mac.performResults["AXScrollToVisible"] = .unsupported("AXError -25206")
+    XCTAssertEqual(error { try self.verb("row", "scroll_to") }?.extra["reason"] as? String, "unsupported_action")
+    // A press of the same element that fails the same way did something that must not be done twice, and says so.
+    mac.performResults["AXPress"] = .failed("cannot complete")
+    XCTAssertEqual(error { try self.act(.click, self.ref("row")) }?.extra["reason"] as? String, "delivery_unknown")
+  }
+
   func testARefWhoseElementSaysItIsInAnotherWindowIsStale() throws {
     let r = ref("ok")
     mac.elementWindows["ok"] = 99   // the window it was read in closed; the element lingers with its old role and name
@@ -1936,6 +2067,157 @@ final class AuditActionTests: XCTestCase {
     XCTAssertEqual(e?.code, .badRequest)
     XCTAssertEqual(e?.extra["reason"] as? String, "blocked_shortcut")
     XCTAssertFalse(mac.log.contains("perform logout AXPress"))
+  }
+
+  // MARK: Items of the app's menu bar
+
+  /// The target app's menu bar (the Apple menu, and File with Close and an Export submenu in it) and a context menu,
+  /// which hangs from the window and not from the bar.
+  private func menuBar() {
+    func add(_ e: String, _ role: String, _ label: String = "", under parent: String? = nil, actions: [String] = ["AXPress", "AXCancel"]) {
+      mac.nodes[e] = NodeInfo(role: role, label: label, actions: actions, frame: f)
+      mac.parents[e] = parent
+    }
+    add("bar", "AXMenuBar", actions: [])
+    add("apple", "AXMenuBarItem", "Apple", under: "bar")
+    add("appleMenu", "AXMenu", "Apple", under: "apple", actions: ["AXCancel"])
+    add("restart", "AXMenuItem", "Restart…", under: "appleMenu")
+    add("recent", "AXMenuItem", "Recent Items", under: "appleMenu")
+    add("recentMenu", "AXMenu", "Recent Items", under: "recent", actions: ["AXCancel"])
+    add("clear", "AXMenuItem", "Clear Menu", under: "recentMenu")
+    add("file", "AXMenuBarItem", "File", under: "bar")
+    add("fileMenu", "AXMenu", "File", under: "file", actions: ["AXCancel"])
+    add("close", "AXMenuItem", "Close", under: "fileMenu")
+    add("export", "AXMenuItem", "Export", under: "fileMenu")
+    add("exportMenu", "AXMenu", "Export", under: "export", actions: ["AXCancel"])
+    add("png", "AXMenuItem", "PNG", under: "exportMenu")
+    add("text", "AXTextArea", actions: [])
+    add("context", "AXMenu", under: "text", actions: ["AXCancel"])
+    add("paste", "AXMenuItem", "Paste", under: "context")
+  }
+
+  func testAMenuBarCommandNeedsItsWindowToBeTheKeyWindow() throws {
+    menuBar()
+    _ = try act(.press, ref("close"))
+    XCTAssertTrue(mac.log.contains("perform close AXPress"), "the target is its app's key window, so the command is its own")
+    mac.log = []
+    mac.keyWindow = 8   // another document is key: Close would close that one
+    for op in [ActOp.press, .click, .action] {
+      let e = error { try self.act(op, self.ref("close")) { $0.action = "press" } }
+      XCTAssertEqual(e?.code, .needsForeground, op.rawValue)
+      XCTAssertEqual(e?.retryable, true, "nothing left the helper")
+      XCTAssertTrue(e?.detail.contains("a menu command would act there") == true, e?.detail ?? "no refusal")
+      // A caller can tell this refusal from a disabled item by its reason, and is told the call that leads on.
+      XCTAssertEqual(e?.extra["reason"] as? String, "key_window", op.rawValue)
+      XCTAssertTrue(e?.detail.contains("act focus, method foreground") == true, e?.detail ?? "no refusal")
+    }
+    // The command at the end of a submenu is a command like any other.
+    XCTAssertEqual(error { try self.act(.press, self.ref("png")) }?.code, .needsForeground)
+    mac.keyWindow = nil   // the app does not say which window is key
+    let unknown = error { try self.act(.press, self.ref("close")) }
+    XCTAssertEqual(unknown?.code, .needsForeground)
+    XCTAssertEqual(unknown?.extra["reason"] as? String, "key_window")
+    XCTAssertTrue(unknown?.detail.contains("a menu command could act on another window") == true, unknown?.detail ?? "no refusal")
+    // Such an app is taken at what is in front, as it is for foreground input: bringing the window forward is a way
+    // on for it too. Its frontmost window, and only while it is the front app.
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 140, y: 140, width: 600, height: 400))
+    mac.front = 200
+    mac.frontToBack = [8, 7]
+    XCTAssertEqual(error { try self.act(.press, self.ref("close")) }?.extra["reason"] as? String, "key_window", "another window of the app is in front of it")
+    mac.front = 100
+    mac.frontToBack = [7, 8]
+    XCTAssertEqual(error { try self.act(.press, self.ref("close")) }?.extra["reason"] as? String, "key_window", "the app is in the background")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+    mac.front = 200
+    _ = try act(.press, ref("close"))
+    XCTAssertTrue(mac.log.contains("perform close AXPress"), "in front, with its window frontmost")
+  }
+
+  func testASecondDocumentWithTheKeyboardIsNoBlockerForAMenuCommandButAModalWindowIs() throws {
+    menuBar()
+    // As the helper lists them: the app's other document, in front of the target and holding the keyboard.
+    let other = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 140, y: 140, width: 600, height: 400))
+    mac.windows[8] = other
+    mac.keyWindow = 8
+    mac.blockerList = [Blocker(window: other, modal: false)]
+    // For keys that window is where to act instead. For a command meant for this document that is no way on: the
+    // other one only has to give the keyboard up, so the refusal names no blocker and says how.
+    let keys = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }
+    XCTAssertEqual((keys?.extra["blocked_by"] as? JSON)?["window"] as? Int, 8)
+    let command = error { try self.act(.press, self.ref("close")) }
+    XCTAssertEqual(command?.code, .needsForeground)
+    XCTAssertEqual(command?.extra["reason"] as? String, "key_window")
+    XCTAssertNil(command?.extra["blocked_by"], command?.detail ?? "no refusal")
+    // A modal window takes the whole app's input: the way on is in it, for a command as for keys.
+    let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 160))
+    mac.windows[9] = dialog
+    mac.keyWindow = 9
+    mac.blockerList = [Blocker(window: dialog, modal: true), Blocker(window: other, modal: false)]
+    let blocked = error { try self.act(.press, self.ref("close")) }
+    XCTAssertEqual(blocked?.code, .needsForeground)
+    XCTAssertEqual((blocked?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
+    XCTAssertNil(blocked?.extra["reason"])
+    XCTAssertTrue(blocked?.detail.contains("act in window 9 instead") == true, blocked?.detail ?? "no refusal")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+  }
+
+  func testTheKeyWindowCheckIsForCommandsOfTheMenuBarOnly() throws {
+    menuBar()
+    mac.keyWindow = 8
+    // Opening a menu from the bar acts on no document. Neither does opening a submenu, or cancelling.
+    _ = try act(.press, ref("file"))
+    XCTAssertTrue(mac.log.contains("perform file AXPress"))
+    _ = try act(.press, ref("export"))
+    XCTAssertTrue(mac.log.contains("perform export AXPress"))
+    _ = try verb("close", "cancel")
+    XCTAssertTrue(mac.log.contains("perform close AXCancel"))
+    // A context menu is the window's own.
+    _ = try act(.press, ref("paste"))
+    XCTAssertTrue(mac.log.contains("perform paste AXPress"))
+    // A foreground act brings the window forward itself, which makes it the key window.
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    XCTAssertEqual(try act(.click, ref("close")) { $0.method = .foreground }["method_used"] as? String, "foreground")
+  }
+
+  func testNothingInTheAppleMenuIsPressedByRef() throws {
+    menuBar()
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    // Restart has no shortcut for the session shortcut check to catch. Where it sits is what refuses it.
+    let presses: [(String, ActOp, InputMethod)] = [
+      ("restart", .press, .auto), ("restart", .click, .ax), ("restart", .action, .auto), ("restart", .click, .foreground),
+      ("clear", .press, .auto), ("apple", .press, .auto),
+    ]
+    for (element, op, method) in presses {
+      let e = error { try self.act(op, self.ref(element)) { $0.action = "press"; $0.method = method } }
+      XCTAssertEqual(e?.code, .badRequest, "\(element) \(op.rawValue) \(method.rawValue)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "apple_menu", element)
+      XCTAssertEqual(e?.retryable, false)
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasSuffix("event") || $0.hasPrefix("activate") }, mac.log.joined(separator: ", "))
+    // Closing it is always allowed: cancel is on the menu, not on an item.
+    _ = try verb("appleMenu", "cancel")
+    XCTAssertTrue(mac.log.contains("perform appleMenu AXCancel"))
+  }
+
+  func testTheAppleMenuIsRefusedExactlyWhereDescribeNamesIt() throws {
+    menuBar()
+    // What a classifier is shown as menuPath and what the press is refused by are one read of the item's ancestors.
+    for element in ["apple", "restart", "clear", "file", "close", "png", "paste"] {
+      var request = ActRequest(op: .press, window: 7)
+      request.target = ref(element)
+      request.lease = "L"
+      let path = try XCTUnwrap(try runner.describe(request)["menuPath"] as? [String], element)
+      let refused = error { try self.runner.act(request) }?.extra["reason"] as? String == "apple_menu"
+      XCTAssertEqual(refused, path.first == "Apple", "\(element): \(path.joined(separator: " > "))")
+    }
+    var request = ActRequest(op: .press, window: 7)
+    request.target = ref("clear")
+    XCTAssertEqual(try runner.describe(request)["menuPath"] as? [String], ["Apple", "Recent Items", "Clear Menu"])
+    // An item whose menu cannot be read is not pressed on the chance that it is some other menu.
+    mac.nodes["recentMenu"] = nil
+    let e = error { try self.act(.press, self.ref("clear")) }
+    XCTAssertEqual(e?.code, .staleRef)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform clear") })
   }
 
   func testUntargetedPrintableKeysStopInPasswordFieldWhileEscapeWorks() throws {

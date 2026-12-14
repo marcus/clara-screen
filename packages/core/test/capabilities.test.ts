@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   AxBackend, CapabilityRegistry, CdpBackend, CdpVlaSurface, EventBackend, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, VlaBackend,
-  axBounds, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, listCdpTargets, matchAxNodes, pagePoint, parseAxText, refusalFromHelper,
+  axBounds, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, choiceTarget, listCdpTargets, matchAxNodes, pagePoint, parseAxText, refusalFromHelper,
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
@@ -19,6 +19,8 @@ import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-brow
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
+import { matchMenuItems } from '../src/capabilities/ax-backend.ts'
+import { readMenuBar } from './menu-bar.ts'
 
 const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
 
@@ -211,9 +213,65 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.deepEqual([held.code, held.retryable, held.detail?.holderId, held.detail?.holder, held.detail?.expiresInMs], ['not_leased', true, 'ana', 'Ana', 42_000])
   const partial = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_changed', combos_sent: 2 })
   assert.deepEqual([partial.retryable, partial.detail?.reason, partial.detail?.combosSent], [false, 'focus_changed', 2])
+  // How much of a typed text arrived reaches the caller as lengths, and so does a click that went out to focus the field.
+  const short = refusalFromHelper({ error: 'failed', retryable: false, reason: 'value_mismatch', detail: 'the field changed', expected_length: 15, actual_length: 9, typed_length: 12, typed_chars: 12 })
+  assert.deepEqual([short.detail?.reason, short.detail?.expectedLength, short.detail?.actualLength, short.detail?.typedLength, short.detail?.typedChars], ['value_mismatch', 15, 9, 12, 12])
+  // A click is input: once it went, the refusal is not retryable and says so. With nothing sent it is.
+  const notHere = refusalFromHelper({ error: 'needs_foreground', retryable: false, reason: 'focus_elsewhere', focus_click: true })
+  assert.deepEqual([notHere.code, notHere.retryable, notHere.detail?.reason, notHere.detail?.focusClick], ['needs_foreground', false, 'focus_elsewhere', true])
+  const untouched = refusalFromHelper({ error: 'needs_foreground', retryable: true, reason: 'focus_elsewhere' })
+  assert.deepEqual([untouched.retryable, untouched.detail?.reason, 'focusClick' in untouched.detail!], [true, 'focus_elsewhere', false])
+  // An app that did not answer where its keyboard focus is: before any key, and midway with the count that had gone.
+  const silent = refusalFromHelper({ error: 'failed', retryable: true, reason: 'focus_unknown' })
+  assert.deepEqual([silent.code, silent.retryable, silent.detail?.helperCode, silent.detail?.reason], ['unavailable', true, 'failed', 'focus_unknown'])
+  const midway = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_unknown', typed_chars: 16 })
+  assert.deepEqual([midway.retryable, midway.detail?.reason, midway.detail?.typedChars], [false, 'focus_unknown', 16])
+  // A click went and the app then did not answer: input whose effect is not known, with the click named.
+  const afterClick = refusalFromHelper({ error: 'failed', retryable: false, reason: 'delivery_unknown', focus_click: true })
+  assert.deepEqual([afterClick.code, afterClick.retryable, afterClick.detail?.reason, afterClick.detail?.focusClick, 'typedChars' in afterClick.detail!], ['unavailable', false, 'delivery_unknown', true, false])
+  // A field that would not take the keyboard: nothing was sent, and the reason says the same call will not work.
+  const refusedFocus = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_refused' })
+  assert.deepEqual([refusedFocus.code, refusedFocus.retryable, refusedFocus.detail?.reason, 'focusClick' in refusedFocus.detail!], ['unavailable', false, 'focus_refused', false])
+  const wrongKind = refusalFromHelper({ error: 'failed', expected_length: 'Window seat', actual_length: null, focus_click: 'yes' })
+  assert.deepEqual([wrongKind.detail?.expectedLength, wrongKind.detail?.actualLength, wrongKind.detail?.focusClick], [undefined, undefined, undefined], 'only a number is a length, so text cannot ride in its place')
   const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })
   assert.deepEqual([badKey.code, badKey.detail?.reason, badKey.detail?.index, badKey.detail?.count, badKey.detail?.sent, badKey.detail?.grammar],
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
+  // A choose that found no such option: what is on offer, what was opened, and whether the keyboard is back.
+  const miss = refusalFromHelper({ error: 'failed', retryable: false, detail: 'no option matches "Lower"', reason: 'option_not_found', options: ['Main deck', 'Upper deck', 7],
+    opened: 'ax_press', closed: false, took_focus: true, focus_restored: false, value_after: 'Car deck' })
+  assert.deepEqual([miss.code, miss.detail?.reason, miss.detail?.options, miss.detail?.opened, miss.detail?.closed, miss.detail?.tookFocus, miss.detail?.focusRestored, miss.detail?.valueAfter],
+    ['unavailable', 'option_not_found', ['Main deck', 'Upper deck'], 'ax_press', false, true, false, 'Car deck'])
+  assert.equal('options' in refusalFromHelper({ error: 'failed', options: 'Main deck' }).detail!, false, 'a list or nothing')
+  // A text that fits several options, or part of one: the candidates, how many there are, where they are when
+  // they read the same, and how many entries of the list could be read.
+  const several = refusalFromHelper({ error: 'failed', retryable: false, detail: '2 options read "Main deck"', reason: 'option_ambiguous', matches: 2, candidates: ['Main deck', 'Main deck', 7], positions: [1, 3, 'x'] })
+  assert.deepEqual([several.detail?.reason, several.detail?.matches, several.detail?.candidates, several.detail?.positions], ['option_ambiguous', 2, ['Main deck', 'Main deck'], [1, 3]])
+  const partly = refusalFromHelper({ error: 'failed', retryable: false, detail: 'the list was not read in full', reason: 'options_unread', options: ['Main deck'], read: 1000 })
+  assert.deepEqual([partly.code, partly.retryable, partly.detail?.reason, partly.detail?.read, partly.detail?.options], ['unavailable', false, 'options_unread', 1000, ['Main deck']])
+  assert.deepEqual(['candidates' in refusalFromHelper({ error: 'failed', candidates: 'Main deck' }).detail!, 'read' in refusalFromHelper({ error: 'failed', read: 'all' }).detail!], [false, false])
+  // A choose aimed at what holds no options: the role that was found.
+  const notOne = refusalFromHelper({ error: 'bad_request', retryable: false, detail: 'e3 is a button "Save"; nothing was sent', reason: 'not_a_dropdown', role: 'AXButton' })
+  assert.deepEqual([notOne.code, notOne.retryable, notOne.detail?.reason, notOne.detail?.role], ['bad_request', false, 'not_a_dropdown', 'AXButton'])
+})
+
+test('what a type did to get the keyboard onto its field is on the result itself, not only in raw', async () => {
+  let reply: Record<string, unknown> = { method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: true }
+  const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
+  const type = () => client.act({ act: 'type', window: 11, text: 'Hello', target: { ref: 'e5' } })
+  const clicked = await type()
+  assert.deepEqual([clicked.focusClick, clicked.focusConfirmed, clicked.caretAtEnd], [true, false, true])
+  reply = { method_used: 'event', effect: 'changed', focus_click: true, caret_at_end: false }
+  const midText = await type()
+  assert.deepEqual([midText.focusClick, 'focusConfirmed' in midText, midText.caretAtEnd], [true, false, false], 'a caret that could not be moved is said, not left out')
+  // A field the app named and nothing was done to: none of the three is there, so a plain type costs no bytes.
+  reply = { method_used: 'event', effect: 'changed' }
+  const plain = await type()
+  assert.deepEqual(['focusClick' in plain, 'focusConfirmed' in plain, 'caretAtEnd' in plain], [false, false, false])
+  // Only the helper's own booleans are taken.
+  reply = { method_used: 'event', focus_click: 'yes', focus_confirmed: true, caret_at_end: 'end' }
+  const odd = await type()
+  assert.deepEqual(['focusClick' in odd, 'focusConfirmed' in odd, 'caretAtEnd' in odd], [false, false, false])
 })
 
 test('a lost reply to an op that puts input on the desktop is not retryable and says to read the window again; a read still is', async () => {
@@ -404,6 +462,69 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
     { lease: 'L2', agent: { id: 'a1', name: 'Agent One', colour: '' }, foreground: true },
   ])
   assert.equal(port.of('lease_clear')[0]!.lease, 'L1')
+})
+
+test('a click says which ways it tried before the one that answered, on a reply and on a refusal', async () => {
+  const replies: HelperReply[] = [
+    { method_used: 'ax' },
+    { method_used: 'event', fallback: 'event', effect: 'changed', tried: [{ method: 'ax', result: 'still_closed' }, { method: 'ax_focus_key', result: 'no_key' }, { method: 7 }, 'ax'] },
+    { method_used: 'ax', tried: 'ax' },
+  ]
+  const client = new HelperClient(new MemoryHelper(() => replies.shift()!))
+  const click = () => client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e4' } })
+  assert.equal('tried' in await click(), false, 'the first way answered, so there is nothing to list')
+  const third = await click()
+  assert.deepEqual([third.methodUsed, third.tried], ['event', [{ method: 'ax', result: 'still_closed' }, { method: 'ax_focus_key', result: 'no_key' }]], 'an entry without both words is dropped')
+  assert.equal('tried' in await click(), false, 'a list that is not one is left out')
+
+  // A click that ran out of ways: the refusal names each one, and its reason says the control is known to be closed.
+  const closed = refusalFromHelper({ error: 'needs_foreground', detail: 'combo box "Port" still reads closed', retryable: false, reason: 'still_closed', tried: [{ method: 'ax', result: 'still_closed' }, { method: 'event', result: 'still_closed' }] })
+  assert.deepEqual([closed.code, closed.retryable, closed.detail?.reason, closed.detail?.tried],
+    ['needs_foreground', false, 'still_closed', [{ method: 'ax', result: 'still_closed' }, { method: 'event', result: 'still_closed' }]])
+  assert.equal('tried' in refusalFromHelper({ error: 'failed', detail: 'press may have happened' }).detail!, false)
+})
+
+test('an act says what its effect verdict rests on, when the helper names it', async () => {
+  const replies: HelperReply[] = [
+    { method_used: 'event', effect: 'changed', basis: ['pixels', 'focus'] },
+    { method_used: 'ax', effect: 'unknown' },
+    { method_used: 'ax', effect: 'unknown', basis: [] },
+    { method_used: 'ax', effect: 'changed', basis: 'state' },
+    { method_used: 'ax', effect: 'changed', basis: ['state', 3] },
+  ]
+  const client = new HelperClient(new MemoryHelper(() => replies.shift()!))
+  const click = () => client.act({ act: 'click', window: 11, lease: 'L1', target: { point: { x: 4, y: 9 } } })
+  assert.deepEqual((await click()).basis, ['pixels', 'focus'])
+  assert.equal('basis' in await click(), false, 'an older helper names nothing')
+  assert.equal('basis' in await click(), false, 'nothing was compared')
+  assert.equal('basis' in await click(), false, 'a list that is not one is left out')
+  assert.equal('basis' in await click(), false, 'and so is one that holds anything but names')
+})
+
+test('a state verb\'s reply keeps what it read back: already, and checked, expanded, selected or visible', async () => {
+  let reply: HelperReply = {}
+  const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
+  const verb = async (name: string, said: HelperReply) => {
+    reply = { method_used: 'ax', effect: 'no_effect', ...said }
+    const { raw, ...result } = await client.act({ act: 'action', window: 11, lease: 'L1', target: { ref: 'e1' }, name })
+    assert.equal(raw, reply)
+    return result
+  }
+  assert.deepEqual(await verb('check', { already: true, checked: true }), { methodUsed: 'ax', effect: 'no_effect', already: true, checked: true })
+  assert.deepEqual(await verb('collapse', { already: true, expanded: false }), { methodUsed: 'ax', effect: 'no_effect', already: true, expanded: false })
+  assert.deepEqual(await verb('select', { effect: 'changed', selected: true }), { methodUsed: 'ax', effect: 'changed', selected: true })
+  // scroll_to always asks the app, so it says where the element is and never already.
+  assert.deepEqual(await verb('scroll_to', { visible: true }), { methodUsed: 'ax', effect: 'no_effect', visible: true })
+  // Sent and not taken is no_effect with the state as it still is, and without already.
+  assert.deepEqual(await verb('check', { checked: false }), { methodUsed: 'ax', effect: 'no_effect', checked: false })
+  // Only a plain true is already, and only a plain true or false is a state.
+  assert.deepEqual(await verb('check', { already: 'yes', checked: 1, expanded: null, selected: 'true', visible: 0 }), { methodUsed: 'ax', effect: 'no_effect' })
+  assert.deepEqual(await verb('check', { already: false }), { methodUsed: 'ax', effect: 'no_effect' })
+  // Where the state did not read, a verb sends one thing and says why nothing was read back.
+  assert.deepEqual(await verb('check', { effect: 'unknown', reason: 'state_unknown' }), { methodUsed: 'ax', effect: 'unknown', reason: 'state_unknown' })
+  assert.deepEqual(await verb('check', { effect: 'unknown', reason: 7 }), { methodUsed: 'ax', effect: 'unknown' })
+  // An older helper says none of it.
+  assert.deepEqual(await verb('check', {}), { methodUsed: 'ax', effect: 'no_effect' })
 })
 
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
@@ -699,11 +820,62 @@ test('the tree text parses into nodes and matching prefers exact labels', () => 
   assert.deepEqual(matchAxNodes(nodes, {}), [])
 })
 
-test('ax acts go through accessibility and the menu bar is walked one level at a time', async () => {
-  const bars = ['m1 AXMenuBarItem "File"\nm2 AXMenuBarItem "Edit"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n  m6 AXMenuItem "Print…"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
-  let reads = 0
+// A menu bar as the helper prints it whole. "Column" stands in two menus, and "Standard" twice in one.
+const BAR = [
+  'm1 AXMenuBarItem "Apple" cancel,press,pick',
+  '  m2 AXMenu "Apple" cancel',
+  '    m3 AXMenuItem "Restart…" cancel,press,pick',
+  'm10 AXMenuBarItem "File" cancel,press,pick',
+  '  m11 AXMenu "File" cancel',
+  '    m12 AXMenuItem "Print" [cmd+p] cancel,press,pick',
+  '    m13 AXMenuItem "Print…" [alt+cmd+p] cancel,press,pick',
+  '    m14 AXMenuItem "Export" cancel,press,pick',
+  '      m15 AXMenu "Export" cancel',
+  '        m16 AXMenuItem "PNG" cancel,press,pick',
+  '    m17 AXMenuItem "Export Timetable As..." cancel,press,pick',
+  '    m18 AXMenuItem "Export Fares As..." cancel,press,pick',
+  'm20 AXMenuBarItem "Insert" cancel,press,pick',
+  '  m21 AXMenu "Insert" cancel',
+  '    m22 AXMenuItem "Chart" cancel,press,pick',
+  '      m23 AXMenu "Chart" cancel',
+  '        m24 AXMenuItem "Column" cancel,press,pick',
+  '        m25 AXMenuItem "Line" cancel,press,pick',
+  'm30 AXMenuBarItem "Format" cancel,press,pick',
+  '  m31 AXMenu "Format" cancel',
+  '    m32 AXMenuItem "Cells…" [cmd+1] cancel,press,pick',
+  '    m33 AXMenuItem "Column" cancel,press,pick',
+  '      m34 AXMenu "Column" cancel',
+  '        m35 AXMenuItem "Width…" cancel,press,pick',
+  '        m36 AXMenuItem "AutoFit Selection" cancel,press,pick',
+  '    m37 AXMenuItem "Row Height" cancel,press,pick',
+  '      m38 AXMenu "Row Height" cancel',
+  '        m39 AXMenuItem "Standard" cancel,press,pick',
+  '        m40 AXMenuItem "Tall" cancel,press,pick',
+  '        m41 AXMenuItem "Standard" cancel,press,pick',
+].join('\n')
+
+/** A helper whose menu bar is `bar`, read level by level as the real one is. `open` holds the refs of the open menus. */
+const menuPort = (bar: string | (() => string) = BAR, act: (fields: Record<string, any>) => HelperReply = () => ({ method_used: 'ax' }), open: Set<string> = new Set()) =>
+  new MemoryHelper((op, fields) => op === 'ax_tree' ? readMenuBar(typeof bar === 'function' ? bar() : bar, fields, open) : op === 'act' ? act(fields) : {})
+/** The walk without its pauses. */
+const walker = (port: MemoryHelper) => Object.assign(new AxBackend(new HelperClient(port)), { menuSettleMs: 0 })
+/** What a released helper answers when the app met a press with an error, and when a press did not return. */
+const ERRORED = { ok: false, error: 'failed', detail: 'press failed (AXError -25204); it may have happened, so read the element before retrying', retryable: false }
+const HUNG = { ok: false, error: 'timeout', detail: 'press did not return within 2 s; read the element before retrying', retryable: false }
+const acts = (port: MemoryHelper) => port.of('act').map(a => `${a.act}:${a.target.ref}`)
+/** A menu path refused before its command: the code, and the whole detail. */
+const stopped = (code: string, detail: Record<string, unknown>, message?: RegExp) => (error: unknown) => {
+  const r = error as ScreenRefusal
+  assert.ok(r instanceof ScreenRefusal, String(error))
+  assert.equal(r.code, code)
+  assert.deepEqual(r.detail, detail)
+  if (message) assert.match(r.message, message)
+  return true
+}
+
+test('ax acts go through accessibility, and a menu path presses only its last item', async () => {
   const port = new MemoryHelper((op, fields) => {
-    if (op === 'ax_tree') return { text: fields.menubar ? bars[Math.min(reads++, 2)] : TREE, refs: 3, truncated: false, window: 11 }
+    if (op === 'ax_tree') return fields.menubar ? readMenuBar(BAR, fields) : { text: TREE, refs: 3, truncated: false, window: 11 }
     return { method_used: 'ax' }
   })
   const ax = new AxBackend(new HelperClient(port))
@@ -727,23 +899,429 @@ test('ax acts go through accessibility and the menu bar is walked one level at a
   ])
 
   port.calls = []
-  await ax.menu(11, ['File', 'Export', 'PNG'], 'L1')
-  assert.deepEqual(port.of('act').map(a => a.target.ref), ['m1', 'm5', 'm8'])
-  assert.deepEqual(port.of('ax_tree').map(t => [t.menubar, t.query, t.fresh ?? false]), [[true, 'File', false], [true, 'Export', true], [true, 'PNG', true]])
-  await assert.rejects(ax.menu(11, ['File', 'Missing']), (e: unknown) => refusal('stale_ref')(e) && (e as ScreenRefusal).detail?.missing === 'Missing')
-  await assert.rejects(ax.menu(11, []), refusal('bad_request'))
+  await ax.menu(11, ['File', 'Export', 'PNG'], { lease: 'L1' })
+  assert.deepEqual(port.of('act'), [{ act: 'press', window: 11, target: { ref: 'm16' }, method: 'ax', lease: 'L1' }], 'File and Export are read, not pressed open')
+  assert.deepEqual(port.of('ax_tree').map(t => [t.menubar, t.ref ?? null, t.max_depth, t.fresh, t.query ?? null]),
+    [[true, null, 1, true, null], [true, 'm10', 2, true, null], [true, 'm14', 2, true, null], [true, 'm16', 2, true, null]],
+    'one fresh read a level and one of the last item, which has no menu under it: no search over the whole bar')
+  for (const path of [[], ['File', ' '], ['File', '...']]) {
+    await assert.rejects(ax.menu(11, path), (error: unknown) => stopped('bad_request', { reason: 'nameless', path, pressed: false }, path.length ? /^every item of a menu path needs a name$/ : /^a menu path needs at least one item$/)(error)
+      && (error as ScreenRefusal).retryable === false)
+  }
 })
 
-test('a menu item the tree marks disabled is not pressed: the walk says it needs the app in front', async () => {
+test('a menu path looks each name up under the item before it, not over the whole menu bar', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  // "Column" is a kind of chart under Insert > Chart before it is a submenu of Format. Tree order must not decide.
+  await ax.menu(11, ['Format', 'Column', 'AutoFit Selection'])
+  assert.deepEqual(acts(port), ['press:m36'])
+  port.calls = []
+  await ax.menu(11, ['Insert', 'Chart', 'Column'])
+  assert.deepEqual(acts(port), ['press:m24'])
+
+  // The first name is a menu of the bar: an item further down is not found for it.
+  port.calls = []
+  const path = ['AutoFit Selection']
+  await assert.rejects(ax.menu(11, path), stopped('stale_ref', { reason: 'missing', path, index: 0, found: [], missing: 'AutoFit Selection', available: ['File', 'Insert', 'Format'], pressed: false },
+    /^no menu item "AutoFit Selection" in the menu bar; its items are in detail\.available\. Nothing was pressed\.$/))
+  assert.deepEqual(acts(port), [])
+})
+
+test('a title that two items of one menu have is refused with both, and nothing is pressed', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const twice = ['Format', 'Row Height', 'Standard']
+  await assert.rejects(ax.menu(11, twice), (error: unknown) => stopped('bad_request', {
+    reason: 'ambiguous', path: twice, index: 2, found: ['Format', 'Row Height'], pressed: false,
+    candidates: [{ ref: 'm39', label: 'Standard', position: 1 }, { ref: 'm41', label: 'Standard', position: 3 }],
+  }, /^2 items of Format > Row Height are titled "Standard" \(items 1, 3\); press the one you mean by its ref, from detail\.candidates\. Nothing was pressed\.$/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  // Words that two titles contain are the title of neither: that is a name that is not there, not a choice of two.
+  const part = ['File', 'as...']
+  await assert.rejects(ax.menu(11, part), stopped('stale_ref', {
+    reason: 'missing', path: part, index: 1, found: ['File'], missing: 'as...', pressed: false,
+    available: ['Print', 'Print…', 'Export', 'Export Timetable As...', 'Export Fares As...'],
+  }))
+  assert.deepEqual(acts(port), [])
+})
+
+test('a name missing halfway down a menu path presses nothing and says what the menu has', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const typo = ['Format', 'Colunm', 'Width…']
+  await assert.rejects(ax.menu(11, typo), (error: unknown) => stopped('stale_ref', { reason: 'missing', path: typo, index: 1, found: ['Format'], missing: 'Colunm', available: ['Cells…', 'Column', 'Row Height'], pressed: false },
+    /^no menu item "Colunm" in Format; its items are in detail\.available\. Nothing was pressed\.$/)(error) && (error as ScreenRefusal).retryable === false)
+  // A path that goes on past a command.
+  const past = ['format', 'cells', 'Border']
+  await assert.rejects(ax.menu(11, past), (error: unknown) => stopped('stale_ref', { reason: 'missing', path: past, index: 2, found: ['Format', 'Cells…'], missing: 'Border', available: [], pressed: false },
+    /^no menu item "Border" in Format > Cells…: "Cells…" has no submenu\. Nothing was pressed\.$/)(error) && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual(acts(port), [])
+})
+
+test('a menu name is the whole title of its item, and only a name without an ellipsis finds the title that ends in one', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const choose = async (...path: string[]) => { port.calls = []; await ax.menu(11, path); return acts(port) }
+  assert.deepEqual(await choose('File', 'Print'), ['press:m12'], 'the item named so, not the one with an ellipsis after it')
+  assert.deepEqual(await choose('File', 'Print…'), ['press:m13'])
+  assert.deepEqual(await choose('file', ' print... '), ['press:m13'], 'case and space do not matter, and three dots are an ellipsis')
+  assert.deepEqual(await choose('Format', 'Cells'), ['press:m32'], 'the ellipsis can be left out when no item goes without one')
+  assert.deepEqual(await choose('Format', 'Column', 'Width...'), ['press:m35'])
+  assert.deepEqual(await choose('File', 'Export Fares As'), ['press:m18'])
+
+  // Part of a title names nothing, at the end of a path or on the way down: the command reached would be a guess.
+  for (const path of [['File', 'Fares'], ['File', 'Export Fares'], ['Format', 'Col', 'Width…'], ['Form', 'Column', 'Width…'], ['Format', 'Row', 'Tall']]) {
+    port.calls = []
+    await assert.rejects(ax.menu(11, path), (error: unknown) => refusal('stale_ref')(error) && (error as ScreenRefusal).detail?.reason === 'missing' && (error as ScreenRefusal).detail?.pressed === false, path.join(' > '))
+    assert.deepEqual(acts(port), [], path.join(' > '))
+  }
+
+  // An ellipsis says a dialog comes first. A name that has one does not find the command that acts at once.
+  const only = menuPort(BAR.replace('    m13 AXMenuItem "Print…" [alt+cmd+p] cancel,press,pick\n', ''))
+  const dialog = ['File', 'Print…']
+  await assert.rejects(walker(only).menu(11, dialog), stopped('stale_ref', {
+    reason: 'missing', path: dialog, index: 1, found: ['File'], missing: 'Print…', available: ['Print', 'Export', 'Export Timetable As...', 'Export Fares As...'], pressed: false,
+  }))
+  assert.deepEqual(acts(only), [])
+})
+
+test('part of a title is never taken for the item', () => {
+  const items = ['New', 'Unpin Route', 'Delete All Sailings…', 'Don’t Round Fares', 'Print', 'Save…', 'Zoom In', 'Zoom Out'].map((label, i) => ({ ref: `e${i}`, role: 'AXMenuItem', label, depth: 0, rest: '' }))
+  const found = (name: string) => matchMenuItems(items, name).map(i => i.label)
+  for (const name of ['Pin', 'Delete', 'Round Fares', 'Delete All', 'Sav', 'Zoom', 'Print…', '', '…']) assert.deepEqual(found(name), [], name)
+  assert.deepEqual([found('unpin  route'), found('Delete All Sailings'), found('delete all sailings...'), found('Save'), found('Save…'), found('Print')],
+    [['Unpin Route'], ['Delete All Sailings…'], ['Delete All Sailings…'], ['Save…'], ['Save…'], ['Print']])
+})
+
+test('a menu title is compared as it is typed: quotes, hyphens, spaces and accents count as the helper folds them', async () => {
+  const menu = (...labels: string[]) => labels.map((label, i) => ({ ref: `e${i}`, role: 'AXMenuItem', label, depth: 0, rest: '' }))
+  const found = (title: string, typed: string) => matchMenuItems(menu('Other', title), typed).map(i => i.label)
+  // What an app shows, and what a person types for it. Written as escapes: half of these look alike or cannot be seen.
+  const pairs: [string, string, string][] = [
+    ['a curly apostrophe', 'What\u2019s New', "What's New"],
+    ['curly double quotes', 'Rename \u201cSailings\u201d', 'Rename "Sailings"'],
+    ['a straight double quote, which the helper lists as an apostrophe', "Rename 'Sailings'", 'Rename "Sailings"'],
+    ['a prime', 'Pier 5\u2032', "Pier 5'"],
+    ['a non-breaking hyphen', 'Wi\u2011Fi Settings', 'Wi-Fi Settings'],
+    ['an en dash', 'Pier 1\u20132', 'Pier 1-2'],
+    ['a minus sign', 'Zoom \u2212', 'Zoom -'],
+    ['a no-break space', 'Page\u00a0Setup', 'Page Setup'],
+    ['a narrow no-break space', 'Tout s\u00e9lectionner\u202f?', 'Tout s\u00e9lectionner ?'],
+    ['a left-to-right mark', '\u200eSailings', 'Sailings'],
+    ['a decomposed accent, as a file name has it', 'Cafe\u0301 menu.rtf', 'Caf\u00e9 menu.rtf'],
+  ]
+  assert.deepEqual(pairs.filter(([, title, typed]) => found(title, typed).length !== 1 || found(typed, title).length !== 1).map(([what]) => what), [], 'each is found, whichever way round')
+  for (const [what, title, typed] of pairs) {
+    assert.deepEqual([found(title, typed), found(typed, title)], [[title], [typed]], what)
+    assert.deepEqual(found(`${title}\u2026`, typed), [`${title}\u2026`], `${what}, before an ellipsis that was left out`)
+  }
+  // A space before the ellipsis is the app's way of writing it, and still an ellipsis.
+  for (const typed of ['Page Setup\u2026', 'page setup...', 'Page Setup ...', 'Page Setup']) assert.deepEqual(found('Page Setup \u2026', typed), ['Page Setup \u2026'], typed)
+  // The fold changes how a character is read, not what a name finds: the ellipsis still goes one way, and a
+  // title that only contains the name is still not found.
+  assert.deepEqual([found('Print', 'Print\u2026'), found('Print', 'Print ...'), found('Don\u2019t Round Fares', "Don't Round"), found('Wi\u2011Fi Settings', 'Wi-Fi')], [[], [], [], []])
+
+  // Titles that fold alike are one title twice. The walk presses neither and names both.
+  const bar = [
+    'm1 AXMenuBarItem "Fares" cancel,press,pick', '  m2 AXMenu "Fares" cancel',
+    '    m3 AXMenuItem "Don\u2019t Round" cancel,press,pick', '    m4 AXMenuItem "What\u2019s New" cancel,press,pick', "    m5 AXMenuItem \"Don't Round\" cancel,press,pick",
+  ].join('\n')
+  const port = menuPort(bar), path = ['Fares', "Don't Round"]
+  await assert.rejects(walker(port).menu(11, path), stopped('bad_request', {
+    reason: 'ambiguous', path, index: 1, found: ['Fares'], pressed: false,
+    candidates: [{ ref: 'm3', label: 'Don\u2019t Round', position: 1 }, { ref: 'm5', label: "Don't Round", position: 3 }],
+  }))
+  assert.deepEqual(acts(port), [])
+  await walker(port).menu(11, ['Fares', "What's New"])
+  assert.deepEqual(acts(port), ['press:m4'])
+})
+
+test('a disabled item on a menu path is not pressed, and the refusal names that item', async () => {
   const nodes = parseAxText('m1 AXMenuBarItem "File"\n  m7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled\n  m8 AXMenuItem "Open" press\n  m9 AXTextField "State" value="disabled" press')
   assert.deepEqual(nodes.map(n => n.disabled ?? false), [false, true, false, false], 'the flag is a bare word, not a value that says so')
-  const port = new MemoryHelper((op, fields) => op === 'ax_tree' ? { text: fields.query === 'File' ? 'm1 AXMenuBarItem "File"' : '  m7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled', refs: 1, truncated: false, window: 11 } : { method_used: 'ax' })
-  const ax = new AxBackend(new HelperClient(port))
-  await assert.rejects(ax.menu(11, ['File', 'Duplicate'], 'L1'), (e: unknown) => {
-    const r = e as ScreenRefusal
-    return refusal('needs_foreground')(e) && r.retryable === true && r.detail?.reason === 'disabled' && r.detail?.item === 'Duplicate' && /File > Duplicate/.test(r.message)
-  })
-  assert.deepEqual(port.of('act').map(a => a.target.ref), ['m1'], 'the disabled item itself was never pressed')
+
+  // The last item is disabled. The "Column" under Insert > Chart is not, and is not what the path means.
+  const path = ['Format', 'Column', 'Width…']
+  const leaf = menuPort(BAR.replace('"Width…" cancel,press,pick', '"Width…" cancel,press,pick disabled'))
+  await assert.rejects(walker(leaf).menu(11, path, { lease: 'L1' }), (error: unknown) => stopped('needs_foreground', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', pressed: false },
+    /^menu item "Format > Column > Width…" is disabled; an app in the background disables some of its menu items, so choose the path with strategy foreground\. Nothing was pressed\.$/)(error)
+    && (error as ScreenRefusal).retryable === false, 'the same path gets the same answer until the app is in front, and the words name that way on')
+  assert.deepEqual(acts(leaf), [], 'neither the disabled item nor the menus above it')
+
+  // A disabled submenu stops the path there: nothing under it is read.
+  const middle = menuPort(BAR.replace('m33 AXMenuItem "Column" cancel,press,pick', 'm33 AXMenuItem "Column" cancel,press,pick disabled'))
+  await assert.rejects(walker(middle).menu(11, path), stopped('needs_foreground', { reason: 'disabled', path, index: 1, found: ['Format'], item: 'Column', pressed: false }, /^menu item "Format > Column" is disabled/))
+  assert.equal(middle.of('ax_tree').some(t => t.ref === 'm33'), false)
+  assert.deepEqual(acts(middle), [])
+
+  // Walked with the app in front, a disabled item is the app's own state: bringing it forward again changes nothing.
+  await assert.rejects(walker(leaf).menu(11, path, { front: true }), (error: unknown) => stopped('unavailable', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', front: true, pressed: false },
+    /^menu item "Format > Column > Width…" is disabled with the app in front, so that is the app's own state/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual(acts(leaf), [])
+})
+
+test('a menu that lists nothing until it opens is opened to be read, and closed again when the path fails', async () => {
+  // File > Open Recent is filled only when it opens. An open menu has a size, a closed one has none.
+  const scene = (opens = true, fails?: ScreenRefusal, command?: { ran: boolean; fails: ScreenRefusal }) => {
+    const state = { filled: false }, open = new Set<string>()
+    const bar = () => [
+      'm1 AXMenuBarItem "File" cancel,press,pick',
+      '  m2 AXMenu "File" cancel',
+      '    m3 AXMenuItem "Open Recent" cancel,press,pick',
+      '      m4 AXMenu "Open Recent" cancel',
+      ...(state.filled ? ['        m5 AXMenuItem "timetable.txt" cancel,press,pick', '        m6 AXMenuItem "Clear Menu" cancel,press,pick'] : []),
+    ].join('\n')
+    const port = menuPort(bar, f => {
+      if (f.act === 'press' && f.target.ref === 'm3' && opens) { state.filled = true; open.add('m2').add('m4') }
+      if (f.act === 'press' && f.target.ref === 'm3' && fails) throw fails
+      if (f.act === 'press' && f.target.ref === 'm5' && command) { if (command.ran) open.clear(); throw command.fails }
+      if ((f.act === 'press' && f.target.ref === 'm5') || (f.act === 'action' && f.name === 'cancel' && f.target.ref === 'm2')) open.clear()
+      return { method_used: 'ax' }
+    }, open)
+    return { port, ax: walker(port), open }
+  }
+
+  const found = scene()
+  await found.ax.menu(11, ['File', 'Open Recent', 'timetable.txt'], { lease: 'L1' })
+  assert.deepEqual(found.port.of('act').map(a => [a.act, a.target.ref, a.lease]), [['press', 'm3', 'L1'], ['press', 'm5', 'L1']], 'the submenu is opened, then its item is pressed')
+
+  // The menu was read once it was open, and what it holds are the owner's recent files: they are not handed on.
+  const missing = scene(), path = ['File', 'Open Recent', 'fares.txt']
+  await assert.rejects(missing.ax.menu(11, path, { lease: 'L1' }), stopped('stale_ref', {
+    reason: 'missing', path, index: 2, found: ['File', 'Open Recent'], missing: 'fares.txt', withheld: true, ref: 'm3', pressed: false, opened: ['File > Open Recent'], closed: true,
+  }, /^no menu item "fares\.txt" in File > Open Recent; its items are not listed here, because the menu names windows, documents or pages of the owner: read it with menubar: true and ref m3\. No command was pressed\. File > Open Recent was opened to be read and is closed again\.$/))
+  assert.deepEqual(missing.port.of('act').map(a => [a.act, a.target.ref, a.name ?? null, a.lease]), [['press', 'm3', null, 'L1'], ['action', 'm2', 'cancel', 'L1']], 'cancel on the menu under File takes the submenu with it')
+  assert.equal(missing.open.size, 0, 'no menu is left open')
+
+  // In the background a press can open nothing. With the app in front the same is a missing item.
+  const shut = scene(false)
+  await assert.rejects(shut.ax.menu(11, path), (error: unknown) => stopped('needs_foreground', { reason: 'empty', path, index: 2, found: ['File', 'Open Recent'], pressed: false, opened: ['File > Open Recent'], closed: true },
+    /^File > Open Recent lists no items, opened or closed; an app in the background does not always fill its menus, so choose the path with strategy foreground\. No command was pressed\./)(error) && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual(acts(shut.port), ['press:m3'], 'nothing reads open, so nothing is cancelled')
+  await assert.rejects(scene(false).ax.menu(11, path, { front: true }), (error: unknown) => stopped('stale_ref', { reason: 'missing', path, index: 2, found: ['File', 'Open Recent'], missing: 'fares.txt', available: [], pressed: false, opened: ['File > Open Recent'], closed: true })(error)
+    && (error as ScreenRefusal).retryable === false)
+
+  // A press that is refused opened nothing: its refusal is passed on as it came, and there is nothing to cancel.
+  const refused = scene(false, new ScreenRefusal('policy_denied', 'not allowed here'))
+  await assert.rejects(refused.ax.menu(11, path), (error: unknown) => refusal('policy_denied')(error)
+    && (error as ScreenRefusal).message === 'not allowed here' && (error as ScreenRefusal).detail === undefined)
+  assert.deepEqual(acts(refused.port), ['press:m3'])
+  // A press that fails after its menu came up: the menu is cancelled, and the failure says so.
+  const late = scene(true, new ScreenRefusal('timeout', 'no answer in time'))
+  await assert.rejects(late.ax.menu(11, path), stopped('timeout', { opened: ['File > Open Recent'], closed: true },
+    /^no answer in time \(File > Open Recent was opened to be read and is closed again\)$/))
+  assert.deepEqual(acts(late.port), ['press:m3', 'action:m2'])
+  assert.equal(late.open.size, 0, 'no menu is left open')
+
+  // The helper's own failure of that press, or its timeout, came after the press went out. The press only opens a
+  // menu, so it is not the command's "may have run", whoever says so: no command was pressed, the menu is closed
+  // again when it came up, and the path may be chosen again.
+  for (const reply of [ERRORED, HUNG, { ...HUNG, reason: 'delivery_unknown' }]) {
+    const helper = { helper: true, helperCode: reply.error }
+    const came = scene(true, refusalFromHelper(reply))
+    await assert.rejects(came.ax.menu(11, path), (error: unknown) => stopped(reply.error === 'timeout' ? 'timeout' : 'unavailable',
+      { ...helper, reason: 'opening', path, pressed: false, opened: ['File > Open Recent'], closed: true })(error)
+      && (error as ScreenRefusal).message === `File > Open Recent lists nothing while it is closed, and the press that opens it was not confirmed (${reply.detail}). No command was pressed. File > Open Recent was opened to be read and is closed again.`
+      && (error as ScreenRefusal).retryable === true, reply.detail)
+    assert.deepEqual(acts(came.port), ['press:m3', 'action:m2'])
+    const stayed = scene(false, refusalFromHelper(reply))
+    await assert.rejects(stayed.ax.menu(11, path), (error: unknown) => stopped(reply.error === 'timeout' ? 'timeout' : 'unavailable', { ...helper, reason: 'opening', path, pressed: false })(error)
+      && /was not confirmed \(.*\)\. No command was pressed\.$/.test((error as ScreenRefusal).message) && (error as ScreenRefusal).retryable === true, reply.detail)
+    assert.deepEqual(acts(stayed.port), ['press:m3'])
+  }
+
+  // The command under a menu that was opened for it: that press is the one that may have run. Whether it did or
+  // not, the menu is not left open, and the refusal says both.
+  for (const ran of [true, false]) {
+    const last = scene(true, undefined, { ran, fails: refusalFromHelper(HUNG) }), chosen = ['File', 'Open Recent', 'timetable.txt']
+    await assert.rejects(last.ax.menu(11, chosen), (error: unknown) => stopped('timeout', { helper: true, helperCode: 'timeout', reason: 'delivery_unknown', path: chosen, opened: ['File > Open Recent'], closed: true })(error)
+      && (error as ScreenRefusal).message === `"File > Open Recent > timetable.txt" was pressed and the press was not confirmed (${HUNG.detail}). The command may have run: read the window before choosing it again. File > Open Recent was opened to be read and is closed again.`
+      && (error as ScreenRefusal).retryable === false)
+    assert.deepEqual(acts(last.port), ran ? ['press:m3', 'press:m5'] : ['press:m3', 'press:m5', 'action:m2'])
+    assert.equal(last.open.size, 0, 'no menu is left open')
+  }
+
+  // A first read can be what makes the app fill a menu. It is read once more before anything is opened.
+  let reads = 0
+  const slow = menuPort(() => ['m1 AXMenuBarItem "File"', '  m2 AXMenu "File"', '    m3 AXMenuItem "Open Recent"', '      m4 AXMenu "Open Recent"', ...(reads++ >= 3 ? ['        m5 AXMenuItem "timetable.txt"'] : [])].join('\n'))
+  await walker(slow).menu(11, ['File', 'Open Recent', 'timetable.txt'])
+  assert.deepEqual(acts(slow), ['press:m5'])
+})
+
+test('a command whose press may have happened says so, and a refusal that says what happened is passed on as it came', async () => {
+  const path = ['File', 'Export', 'PNG']
+  const refused = async (thrown: ScreenRefusal) => {
+    const port = menuPort(BAR, () => { throw thrown })
+    const error = await walker(port).menu(11, path).then(() => undefined, (e: unknown) => e)
+    assert.deepEqual(acts(port), ['press:m16'], 'the command is pressed once, and no menu on the way to it')
+    return error as ScreenRefusal
+  }
+  // The app answered the press with an error, or the press did not return: either can be a command that ran (one that
+  // opens a dialog does not return in time). A later helper says so itself, and the answer is the same.
+  const replies = [ERRORED, HUNG, { ...ERRORED, reason: 'delivery_unknown' }, { ...HUNG, reason: 'delivery_unknown' }]
+  const said = await Promise.all(replies.map(async reply => { const error = await refused(refusalFromHelper(reply)); return [error.code, error.retryable, error.detail?.reason] }))
+  assert.deepEqual(said, [['unavailable', false, 'delivery_unknown'], ['timeout', false, 'delivery_unknown'], ['unavailable', false, 'delivery_unknown'], ['timeout', false, 'delivery_unknown']])
+  for (const reply of replies) {
+    const error = await refused(refusalFromHelper(reply))
+    assert.deepEqual(error.detail, { helper: true, helperCode: reply.error, reason: 'delivery_unknown', path }, reply.detail)
+    assert.equal(error.message, `"File > Export > PNG" was pressed and the press was not confirmed (${reply.detail}). The command may have run: read the window before choosing it again.`)
+  }
+  // Whoever lost the reply on the way marks it the same way.
+  const lost = await refused(new ScreenRefusal('timeout', 'no answer to act', { retryable: false, detail: { reason: 'delivery_unknown' } }))
+  assert.deepEqual([lost.code, lost.retryable, lost.detail], ['timeout', false, { reason: 'delivery_unknown', path }])
+
+  // A refusal that says what happened is the helper's to word: nothing had left it (retryable), it names its reason,
+  // or the item has no such action. So is one that is not the helper's own. None of them says the command may have run.
+  for (const certain of [
+    refusalFromHelper({ ok: false, error: 'stale_ref', detail: 'm16 is not in the current tree; look again', retryable: true }),
+    refusalFromHelper({ ok: false, error: 'timeout', detail: 'the app did not answer in time; nothing was sent', retryable: true }),
+    refusalFromHelper({ ok: false, error: 'failed', detail: 'm16 (MenuItem "PNG") is disabled; nothing was done', retryable: false, reason: 'disabled' }),
+    refusalFromHelper({ ok: false, error: 'failed', detail: 'press is not supported here (AXError -25205)', retryable: false }),
+    new ScreenRefusal('timeout', 'Clara Screen did not answer act within 10 s', { retryable: true }),
+    new ScreenRefusal('unavailable', 'press by ax had no effect'),
+  ]) assert.equal(await refused(certain), certain, certain.message)
+})
+
+test('a menu path does not go into the Apple menu, and a menu that was not read whole is not guessed at', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const apple = ['apple', 'Restart…']
+  await assert.rejects(ax.menu(11, apple), (error: unknown) => stopped('bad_request', { reason: 'apple_menu', path: apple, index: 0, found: [], pressed: false }, /^the Apple menu is the Mac's, not this app's/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual(port.of('ax_tree').map(t => t.ref ?? null), [null], 'the bar was read, and nothing under the Apple menu')
+  // Its items are not found from the bar either, and it is not offered as a menu.
+  await assert.rejects(ax.menu(11, ['Restart…']), (error: unknown) => refusal('stale_ref')(error) && !String((error as ScreenRefusal).detail?.available).includes('Apple'))
+  assert.deepEqual(acts(port), [])
+
+  // The helper cut the read of Format short: a second "Column" could be in what it left out.
+  const long = new MemoryHelper((op, fields) => op === 'ax_tree' ? { ...readMenuBar(BAR, fields), truncated: fields.ref === 'm30' } : { method_used: 'ax' })
+  const path = ['Format', 'Column', 'Width…']
+  await assert.rejects(walker(long).menu(11, path), (error: unknown) => stopped('bad_request', { reason: 'truncated', path, index: 1, found: ['Format'], pressed: false }, /^Format has more items than one read lists/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual(acts(long), [])
+
+  // The helper ran out of time instead. That is the app being slow, not the request being wrong: worth another try.
+  const late = (ref: string) => new MemoryHelper((op, fields) => op === 'ax_tree' ? { ...readMenuBar(BAR, fields), ...(fields.ref === ref ? { truncated: true, timed_out: true } : {}) } : { method_used: 'ax' })
+  const slow = late('m30')
+  await assert.rejects(walker(slow).menu(11, path), (error: unknown) => stopped('timeout', { reason: 'slow', path, index: 1, found: ['Format'], pressed: false }, /^Format was not read in time, so "Column" was not looked up/)(error)
+    && (error as ScreenRefusal).retryable === true)
+  // The last item is read to see that it is a command. A read of it that stopped short does not say.
+  const unsure = late('m35')
+  await assert.rejects(walker(unsure).menu(11, path), (error: unknown) => stopped('timeout', { reason: 'slow', path, index: 2, found: ['Format', 'Column'], pressed: false }, /^"Format > Column > Width…" was not read in time/)(error)
+    && (error as ScreenRefusal).retryable === true)
+  assert.deepEqual([acts(slow), acts(unsure)], [[], []])
+})
+
+test('a path that ends at a menu is refused with what the menu holds, and the menu is not opened', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const path = ['Format', 'Column']
+  await assert.rejects(ax.menu(11, path), (error: unknown) => stopped('bad_request', { reason: 'submenu', path, index: 1, found: ['Format', 'Column'], available: ['Width…', 'AutoFit Selection'], ref: 'm33', pressed: false },
+    /^"Format > Column" is a menu, not a command, and a menu path ends at the item to choose; its items are in detail\.available\. Nothing was pressed\.$/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  // A menu of the bar is no command either.
+  await assert.rejects(ax.menu(11, ['file']), stopped('bad_request', {
+    reason: 'submenu', path: ['file'], index: 0, found: ['File'], available: ['Print', 'Print…', 'Export', 'Export Timetable As...', 'Export Fares As...'], ref: 'm10', pressed: false,
+  }))
+  assert.deepEqual(acts(port), [], 'a press would have left the menu open on screen')
+})
+
+test('a path can be checked before its app is brought forward: only what no app in front would change is refused', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  // The Apple menu, a path that ends at a menu and a nameless item are refused in the walk's own words.
+  await assert.rejects(ax.checkMenuPath(11, ['Apple', 'Restart…']), (error: unknown) => stopped('bad_request', { reason: 'apple_menu', path: ['Apple', 'Restart…'], index: 0, found: [], pressed: false },
+    /^the Apple menu is the Mac's, not this app's .* Nothing was pressed\.$/)(error) && (error as ScreenRefusal).retryable === false)
+  await assert.rejects(ax.checkMenuPath(11, ['Format', 'Column']), stopped('bad_request', { reason: 'submenu', path: ['Format', 'Column'], index: 1, found: ['Format', 'Column'], available: ['Width…', 'AutoFit Selection'], ref: 'm33', pressed: false },
+    /^"Format > Column" is a menu, not a command/))
+  for (const path of [[], ['File', ' '], ['File', '…']]) await assert.rejects(ax.checkMenuPath(11, path), refusal('bad_request'))
+
+  // A command passes. So does everything the app in front can change, or that the walk says better itself: a
+  // disabled item, a name that is missing or stands twice, a menu that lists nothing, and a read that failed.
+  await ax.checkMenuPath(11, ['Format', 'Column', 'Width…'])
+  await walker(menuPort(BAR.replace('"Width…" cancel,press,pick', '"Width…" cancel,press,pick disabled'))).checkMenuPath(11, ['Format', 'Column', 'Width…'])
+  await ax.checkMenuPath(11, ['Format', 'Colunm', 'Width…'])
+  await ax.checkMenuPath(11, ['Format', 'Row Height', 'Standard'])
+  const unlisted = menuPort('m1 AXMenuBarItem "File" cancel,press,pick\n  m2 AXMenu "File" cancel\n    m3 AXMenuItem "Share" cancel,press,pick\n      m4 AXMenu "Share" cancel')
+  await walker(unlisted).checkMenuPath(11, ['File', 'Share', 'Post'])
+  await walker(new MemoryHelper(() => { throw new ScreenRefusal('timeout', 'the app did not answer') })).checkMenuPath(11, ['File', 'Print'])
+  assert.deepEqual([acts(port), acts(unlisted)], [[], []], 'a check presses nothing, and opens no menu to read it')
+})
+
+test('a refusal lists a menu once and in part, and not at all when the menu names what the owner has open', async () => {
+  const refused = async (port: MemoryHelper, path: string[]) => {
+    const error = await walker(port).menu(11, path).then(() => undefined, (e: unknown) => e)
+    assert.ok(error instanceof ScreenRefusal, String(error))
+    assert.deepEqual(acts(port), [], path.join(' > '))
+    return error
+  }
+
+  // Seventy sailings: the message names none of them, and the detail the first few with a count of the rest.
+  const sailing = (i: number) => `Sailing ${String(i + 1).padStart(2, '0')} from the north quay to the outer islands`
+  const long = menuPort(['m1 AXMenuBarItem "Sailings" cancel,press,pick', '  m2 AXMenu "Sailings" cancel', ...Array.from({ length: 70 }, (_, i) => `    s${i} AXMenuItem "${sailing(i)}" cancel,press,pick`)].join('\n'))
+  const many = await refused(long, ['Sailings', 'Nope'])
+  assert.equal(many.message, 'no menu item "Nope" in Sailings; its items are in detail.available, but for 59: read them all with menubar: true and ref m1. Nothing was pressed.')
+  assert.deepEqual(many.detail, { reason: 'missing', path: ['Sailings', 'Nope'], index: 1, found: ['Sailings'], missing: 'Nope', available: Array.from({ length: 11 }, (_, i) => sailing(i)), more: 59, ref: 'm1', pressed: false })
+
+  // Window and Open Recent hold the titles of what the owner has open or had open. Nobody asked for those.
+  const titled = () => menuPort([
+    'm1 AXMenuBarItem "File" cancel,press,pick', '  m2 AXMenu "File" cancel', '    m3 AXMenuItem "Open Recent" cancel,press,pick', '      m4 AXMenu "Open Recent" cancel',
+    '        m5 AXMenuItem "harbour-fares.txt" cancel,press,pick', '        m6 AXMenuItem "Clear Menu" cancel,press,pick',
+    'm7 AXMenuBarItem "Window" cancel,press,pick', '  m8 AXMenu "Window" cancel', '    m9 AXMenuItem "Minimize" cancel,press,pick', '    m10 AXMenuItem "Harbour Fares" cancel,press,pick',
+  ].join('\n'))
+  for (const [path, index, ref] of [[['Window', 'Minimise'], 1, 'm7'], [['File', 'Open Recent', 'nope.txt'], 2, 'm3']] as const) {
+    const error = await refused(titled(), [...path])
+    assert.deepEqual(error.detail, { reason: 'missing', path, index, found: path.slice(0, index), missing: path[index], withheld: true, ref, pressed: false })
+    assert.equal(/harbour/i.test(JSON.stringify(error.toJSON())), false, 'no title of a document reaches the caller')
+  }
+  // The same when the path ends at such a menu.
+  const ends = await refused(titled(), ['File', 'Open Recent'])
+  assert.deepEqual(ends.detail, { reason: 'submenu', path: ['File', 'Open Recent'], index: 1, found: ['File', 'Open Recent'], withheld: true, ref: 'm3', pressed: false })
+  assert.match(ends.message, /^"File > Open Recent" is a menu, not a command, and a menu path ends at the item to choose; its items are not listed here, because the menu names windows, documents or pages of the owner: read it with menubar: true and ref m3\./)
+
+  // In another language no title says which menu lists the windows. One that holds the title of a window of its app does.
+  const bar = [
+    'm1 AXMenuBarItem "Ablage" cancel,press,pick', '  m2 AXMenu "Ablage" cancel', '    m3 AXMenuItem "Sichern" cancel,press,pick', '    m4 AXMenuItem "Notizen" cancel,press,pick',
+    'm5 AXMenuBarItem "Fenster" cancel,press,pick', '  m6 AXMenu "Fenster" cancel', '    m7 AXMenuItem "Zoomen" cancel,press,pick', '    m8 AXMenuItem "Fahrplan" cancel,press,pick',
+  ].join('\n')
+  const app = (title: string) => new MemoryHelper((op, fields) => op === 'ax_tree' ? readMenuBar(bar, fields)
+    : op === 'windows' ? { windows: [{ window: 11, pid: 501, title }, { window: 12, pid: 777, title: 'Notizen' }] } : { method_used: 'ax' })
+  for (const title of ['Fahrplan', 'Fahrplan (bearbeitet)']) {
+    const windows = await refused(app(title), ['Fenster', 'Zomen'])
+    assert.deepEqual(windows.detail, { reason: 'missing', path: ['Fenster', 'Zomen'], index: 1, found: ['Fenster'], missing: 'Zomen', withheld: true, ref: 'm5', pressed: false }, title)
+  }
+  // A window of another app with the title of a command changes nothing, and the menus of the bar are always named.
+  const other = await refused(app('Fahrplan'), ['Ablage', 'Sichrn'])
+  assert.deepEqual(other.detail?.available, ['Sichern', 'Notizen'])
+  const menus = await refused(app('Ablage'), ['Bearbeiten', 'Kopieren'])
+  assert.deepEqual(menus.detail?.available, ['Ablage', 'Fenster'])
+})
+
+test('the Services menu of the application menu is neither opened nor walked', async () => {
+  const bar = (title: string, filled: boolean) => [
+    'm1 AXMenuBarItem "Apple" cancel,press,pick', '  m2 AXMenu "Apple" cancel', '    m3 AXMenuItem "Restart…" cancel,press,pick',
+    'm4 AXMenuBarItem "Timetable" cancel,press,pick', '  m5 AXMenu "Timetable" cancel', '    m6 AXMenuItem "About Timetable" cancel,press,pick',
+    `    m7 AXMenuItem "${title}" cancel,press,pick`, `      m8 AXMenu "${title}" cancel`, ...(filled ? ['        m9 AXMenuItem "Look Up Route" cancel,press,pick'] : []),
+    'm10 AXMenuBarItem "File" cancel,press,pick', '  m11 AXMenu "File" cancel', '    m12 AXMenuItem "Share" cancel,press,pick', '      m13 AXMenu "Share" cancel',
+  ].join('\n')
+  // It is known by its title, filled or not, and in any language as the one menu of the application menu that
+  // lists nothing until it opens. Its commands are other apps'.
+  for (const [title, filled] of [['Services', false], ['Services', true], ['Dienste', false]] as const) {
+    const port = menuPort(bar(title, filled)), path = ['Timetable', title, 'Look Up Route']
+    await assert.rejects(walker(port).menu(11, path), (error: unknown) => stopped('bad_request', { reason: 'services', path, index: 1, found: ['Timetable'], pressed: false },
+      new RegExp(`^"Timetable > ${title}" is the Services menu: it holds other apps' commands`))(error) && (error as ScreenRefusal).retryable === false, title)
+    assert.deepEqual(acts(port), [], `${title}: not pressed open to be read`)
+  }
+  // A menu of the application menu that lists its items is a menu like any other.
+  const listed = menuPort(bar('Dienste', true))
+  await walker(listed).menu(11, ['Timetable', 'Dienste', 'Look Up Route'])
+  assert.deepEqual(acts(listed), ['press:m9'])
+  // And elsewhere a menu that lists nothing is still opened to be read.
+  const share = menuPort(bar('Services', false))
+  await assert.rejects(walker(share).menu(11, ['File', 'Share', 'Post']), refusal('needs_foreground'))
+  assert.deepEqual(acts(share), ['press:m12'])
 })
 
 test('helper-backed health reflects grants, the lock screen and a missing helper', async () => {
@@ -799,6 +1377,23 @@ test('event acts carry the backend\'s method, and Layer 1 sends a background dra
     { window: 11, act: 'drag', target: { point: { x: 1, y: 1 } }, path: [{ point: { x: 9, y: 9 } }], method: 'event' },
     { window: 11, lease: 'L1', act: 'drag', target: { ref: 'e3' }, path: [{ point: { x: 4, y: 4 } }, { point: { x: 9, y: 9 } }], method: 'foreground' },
   ])
+})
+
+test('an event backend can ask for a field\'s text to be replaced, and a refusal says where a value went instead', async () => {
+  const port = new MemoryHelper((_op, fields) => ({ method_used: fields.method, effect: 'changed' }))
+  const client = new HelperClient(port)
+  await new EventBackend(client, 'window').setValue(11, 'e5', 'Pier 9', { lease: 'L1' })
+  await new EventBackend(client, 'foreground').setValue(11, 'e5', 'Pier 9', { confirm: true })
+  assert.deepEqual(port.of('act'), [
+    { window: 11, lease: 'L1', act: 'set_value', target: { ref: 'e5' }, text: 'Pier 9', method: 'event' },
+    { window: 11, act: 'set_value', target: { ref: 'e5' }, text: 'Pier 9', confirm: true, method: 'foreground' },
+  ])
+  // The other field is named by role and label. What it holds is the text that was sent, and never rides along.
+  const elsewhere = refusalFromHelper({ error: 'failed', retryable: false, reason: 'wrong_field', focus_press: true, landed_in: { role: 'textField', label: 'Name', value: 'Window seat' } })
+  assert.deepEqual([elsewhere.retryable, elsewhere.detail?.reason, elsewhere.detail?.focusPress, elsewhere.detail?.landedIn], [false, 'wrong_field', true, { role: 'textField', label: 'Name' }])
+  assert.ok(!JSON.stringify(elsewhere.detail).includes('Window seat'))
+  const odd = refusalFromHelper({ error: 'failed', landed_in: 'Name', focus_press: 'yes' })
+  assert.deepEqual([odd.detail?.landedIn, odd.detail?.focusPress], [undefined, undefined])
 })
 
 // CDP
@@ -912,6 +1507,62 @@ test('an unreachable page is unavailable, a silent one times out, and a closed o
   silent.emit('close', {})
   await assert.rejects(waiting, refusal('unavailable'))
   assert.equal(unanswered.connected, false)
+})
+
+test('a page that does not answer an input method may have taken it: not retryable, and a read still is', async () => {
+  const lost = (run: (cdp: CdpBackend) => Promise<unknown>, socket: FakeSocket, extra: object = {}) => run(page(socket, extra)).then(() => undefined, e => e as ScreenRefusal)
+  const shape = (e?: ScreenRefusal) => [e?.code, e?.retryable, e?.detail]
+
+  // The page takes the press and holds its reply, as a click that opens an alert does. Nothing more is sent.
+  const held = new FakeSocket()
+  held.respond = m => m.method === 'Input.dispatchMouseEvent' && m.params.type === 'mousePressed' ? undefined : {}
+  const click = await lost(cdp => cdp.click(40, 30), held, { timeoutMs: 30 })
+  assert.deepEqual(shape(click), ['timeout', false, { reason: 'delivery_unknown', method: 'Input.dispatchMouseEvent' }])
+  assert.match(click!.message, /^CDP Input\.dispatchMouseEvent did not answer within .*\. The input may have reached the page: read the page again before sending it again$/)
+  assert.deepEqual(held.mouse(), ['mouseMoved@40,30:0', 'mousePressed@40,30:1'])
+
+  // The connection going while the page has the input is the same answer, for text and keys as for the pointer.
+  for (const [run, method] of [
+    [(cdp: CdpBackend) => cdp.insertText('Ada Harbour'), 'Input.insertText'],
+    [(cdp: CdpBackend) => cdp.key('Enter'), 'Input.dispatchKeyEvent'],
+  ] as const) {
+    const dropped = new FakeSocket()
+    dropped.respond = m => { if (m.method !== method) return {}; queueMicrotask(() => dropped.emit('close', {})); return undefined }
+    const gone = await lost(run, dropped)
+    assert.deepEqual(shape(gone), ['unavailable', false, { reason: 'delivery_unknown', method }])
+    assert.match(gone!.message, /^the DevTools connection closed\. The input may have reached the page: /)
+  }
+
+  // A scroll that was not answered may have happened as well, so it is not the same call to send again. It names no
+  // reason: whoever scrolls reads the page before the next step, so a caller may go on and scroll another way.
+  const rolling = new FakeSocket()
+  rolling.respond = m => { if (m.method !== 'Input.dispatchMouseEvent') return {}; queueMicrotask(() => rolling.emit('close', {})); return undefined }
+  const wheel = await lost(cdp => cdp.wheel(1, 2, 0, 100), rolling)
+  assert.deepEqual(shape(wheel), ['unavailable', false, { method: 'Input.dispatchMouseEvent' }])
+  assert.match(wheel!.message, /^the DevTools connection closed\. The input may have reached the page: /)
+
+  // A pointer move with no button held presses nothing: a click whose first move was not answered did not happen and
+  // is safe to send again. A move with the button held is a drag on its way, and that is input like the press.
+  const unmoved = new FakeSocket()
+  unmoved.respond = m => m.method === 'Input.dispatchMouseEvent' ? undefined : {}
+  assert.deepEqual(shape(await lost(cdp => cdp.click(40, 30), unmoved, { timeoutMs: 30 })), ['timeout', true, undefined])
+  assert.deepEqual(unmoved.mouse(), ['mouseMoved@40,30:0'])
+  const dragging = new FakeSocket()
+  dragging.respond = m => m.method === 'Input.dispatchMouseEvent' && m.params.type === 'mouseMoved' && m.params.buttons === 1 ? undefined : {}
+  const dragged = await lost(cdp => cdp.drag({ x: 10, y: 10 }, { x: 50, y: 10 }, { steps: 2 }), dragging, { timeoutMs: 30 })
+  assert.deepEqual(shape(dragged), ['timeout', false, { reason: 'delivery_unknown', method: 'Input.dispatchMouseEvent' }])
+  assert.deepEqual(dragging.mouse(), ['mouseMoved@10,10:0', 'mousePressed@10,10:1', 'mouseMoved@30,10:1'])
+
+  // A read changes nothing in the page, so it is still safe to ask again, and so is a page that was never reached.
+  const silent = new FakeSocket()
+  silent.respond = m => m.method === 'Runtime.evaluate' ? undefined : {}
+  assert.deepEqual(shape(await lost(cdp => cdp.evaluate('document.title'), silent, { timeoutMs: 30 })), ['timeout', true, undefined])
+  const closing = new FakeSocket()
+  closing.respond = m => { if (m.method !== 'Page.getLayoutMetrics') return {}; queueMicrotask(() => closing.emit('close', {})); return undefined }
+  assert.deepEqual(shape(await lost(cdp => cdp.send('Page.getLayoutMetrics'), closing)), ['unavailable', true, undefined])
+  const dead = new FakeSocket(false)
+  const unreached = await lost(cdp => cdp.click(1, 1), dead, { webSocket: () => { queueMicrotask(() => dead.emit('error', { message: 'ECONNREFUSED' })); return dead } })
+  assert.deepEqual(shape(unreached), ['unavailable', true, undefined])
 })
 
 test('a page is a VlaSurface: the cursor is drawn before each frame and pointer state becomes mouse events', async () => {
@@ -2352,6 +3003,57 @@ test('ranking is the same every time, and a menu-bar read is left in tree order'
   assert.deepEqual((await ax.findAll(11, { name: 'View' }, { menubar: true })).map(n => n.ref), ['m1', 'm9'])
   assert.deepEqual((await ax.findAll(11, { name: 'View' })).map(n => n.ref), ['m9', 'm1'], 'in a window, the open menu is on top')
   assert.equal((await ax.find(11, { name: 'View' }))?.ref, 'm9')
+})
+
+test('a name is taken for a dropdown only where it fits one: a control that holds options, and no other like it', () => {
+  const aim = (text: string, query: { name?: string; role?: string }) => choiceTarget(matchAxNodes(parseAxText(text), query), query)
+  // The dropdown, before the label that names it and the list it draws while it is open.
+  const page = [
+    'e1 AXStaticText "Meal plan"',
+    'e2 AXPopUpButton "Meal plan None" press',
+    'e3 AXList "Meal plan"',
+    '  e4 AXStaticText "None"',
+    'e5 AXStaticText "Deck"',
+    'e6 AXPopUpButton "Deck" value="Main deck" press',
+    'e7 AXComboBox "Deck type" value=""',
+    'e8 AXTable "Extras"',
+  ].join('\n')
+  assert.deepEqual(aim(page, { name: 'Meal plan' }), { ref: 'e2' })
+  assert.deepEqual(aim(page, { name: 'Deck' }), { ref: 'e6' }, 'the one that is named exactly, not the combo box that only holds the word')
+  assert.deepEqual(aim(page, { name: 'Extras' }), { ref: 'e8' }, 'a table an app draws a list as')
+  assert.deepEqual(aim(page, { name: 'deck type' }), { ref: 'e7' })
+  assert.equal(aim(page, { name: 'Cabin' }), undefined, 'nothing matches: there is nothing to say about it')
+
+  // Two dropdowns that the name fits alike: neither is taken, and both come back as lines that start with a ref.
+  const twins = ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e2 AXStaticText "Deck"', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'].join('\n')
+  assert.deepEqual(aim(twins, { name: 'Deck' }), {
+    message: '2 AXPopUpButton elements match "Deck". Aim at one by its ref.',
+    detail: { matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
+  })
+  assert.deepEqual(aim(twins, { role: 'popupbutton' }), {
+    message: '2 elements have role AXPopUpButton. Aim at one by its ref, or add a name.',
+    detail: { matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
+  })
+  const many = Array.from({ length: 11 }, (_, i) => `e${i + 1} AXComboBox "Berth"`).join('\n')
+  const crowd = aim(many, { name: 'Berth' })
+  assert.ok(crowd && !('ref' in crowd))
+  assert.deepEqual([crowd.detail.matches, crowd.detail.candidates.length, crowd.detail.candidates[7]], [11, 8, 'e8 AXComboBox "Berth"'], 'all are counted, eight are listed')
+  // What differs in kind, in exactness or in where it is open is not alike: the order already chose.
+  assert.deepEqual(aim('e1 AXPopUpButton "Deck"\ne2 AXComboBox "Deck"', { name: 'Deck' }), { ref: 'e1' })
+  assert.deepEqual(aim('e1 AXPopUpButton "Deck" press\ne2 AXPopUpButton "Deck" press in Sheet', { name: 'Deck' }), { ref: 'e2' }, 'the one in the sheet on top')
+  assert.deepEqual(aim('e1 AXPopUpButton "Upper deck"\ne2 AXPopUpButton "Deck"', { name: 'Deck' }), { ref: 'e2' })
+
+  // A name that fits only what holds no options is not a dropdown, whatever comes first.
+  const none = ['e1 AXCheckBox "Deck chair" press', 'e2 AXLink "Deck plan" press', 'e3 AXRadioButton "Main deck" press', 'e4 AXStaticText "Deck"', 'e5 AXTextField "Deck" value=""'].join('\n')
+  assert.deepEqual(aim(none, { name: 'Deck' }), {
+    message: 'Nothing that matches "Deck" holds options: choose acts on a pop-up button, a menu button, a combo box or a list. Aim at the dropdown by its ref.',
+    detail: { matches: 2, candidates: ['e5 AXTextField "Deck" value=""', 'e4 AXStaticText "Deck"'] },
+  })
+  assert.deepEqual(aim(none, { name: 'Deck c' }), {
+    message: 'Nothing that matches "Deck c" holds options: choose acts on a pop-up button, a menu button, a combo box or a list. Aim at the dropdown by its ref.',
+    detail: { matches: 1, candidates: ['e1 AXCheckBox "Deck chair" press'] },
+  })
+  assert.match((aim(none, { role: 'AXLink' }) as { message: string }).message, /^Nothing that has role AXLink holds options/)
 })
 
 // Round 4: live foreground pointer

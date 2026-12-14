@@ -153,7 +153,7 @@ const STEP = {
   properties: {
     tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' },
     args: { type: 'object' }, waitMs: WAIT, expect: EXPECT,
-    requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: REQUIRE_EFFECT },
+    requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. A state verb goes by the state it read back: the one it names passes both (already: true, or visible: true after scroll_to), the other (checked: false after check) fails both. expectChanged: true is the same as true.', anyOf: REQUIRE_EFFECT },
     expectChanged: { description: 'Alias for requireEffect.', anyOf: REQUIRE_EFFECT },
   },
 }
@@ -163,14 +163,14 @@ const STEP = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
         ...VLA_CONTROLS, expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
         intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
-        text: { type: 'string', description: 'set_field: the text to put in the field.' },
-        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Menu items from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG".' },
+        text: { type: 'string', description: 'set_field: the text to put in the field. choose: the option, as its list writes it.' },
+        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'menu: whole item titles from the menu bar down to a command, as ["File","Export","PNG"] or "File>Export>PNG" (› also separates). A trailing … may be left out. A path that stops short presses nothing and says where.' },
         targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
         container: TARGET,
         strategy: { type: 'string', enum: [...STRATEGIES] },
@@ -222,7 +222,7 @@ export const TOOLS: readonly ToolDef[] = [
       properties: {
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
-        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string' },
+        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string', description: 'For act "action": an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since.' },
       },
@@ -298,7 +298,7 @@ export interface BatchResult {
   failedAt?: number
   /** True when steps after the failure were not run. */
   stopped?: boolean
-  /** Delivered acts and intents with no observed change, including unknown effects. */
+  /** Delivered acts and intents with no observed change, including unknown effects. A state verb goes by the state it read back: listed when that is the other one. */
   unverified?: number[]
   /** The initial focus act changed focus, or null if the helper did not say. */
   tookFocus?: boolean | null
@@ -330,6 +330,12 @@ function intentArgs(input: Args, prefix = ''): Args {
   if (input.verb !== undefined && input.verb !== input.intent) throw bad(prefix + 'conflicting verb and intent')
   return { ...input, verb: input.intent }
 }
+
+/**
+ * A press that changed nothing because nothing needed changing: `already` on an act result, `detail.already` on an
+ * intent's. The tab was the selected one, the field had the keyboard: what the next keys need is there.
+ */
+const nothingToDo = (result: unknown): boolean => isObject(result) && (result.already === true || (isObject(result.detail) && result.detail.already === true))
 
 /**
  * Tool calls in order on one runtime. The session keeps the caller's window lease from one step to the next, so the
@@ -395,11 +401,13 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   }
   // A read or a step in another window does not remove the dependency. The next input in this window decides.
   const keyboardNext = new Set<number | '$new'>()
+  // The steps whose requirement is this rule's, not the caller's. One that had nothing to do has met it.
+  const implied = new Set<object>()
   for (const call of calls.toReversed()) {
     if (call.tool !== 'desktop_act' && call.tool !== 'desktop_intent') continue
     const window = isOpened(call.args.window) ? '$new' : Number(call.args.window)
     const action = call.tool === 'desktop_act' ? call.args.act : call.args.verb
-    if (keyboardNext.has(window) && (action === 'click' || action === 'press') && !call.args.expect) call.requireEffect ??= true
+    if (keyboardNext.has(window) && (action === 'click' || action === 'press') && !call.args.expect && call.requireEffect === undefined) { call.requireEffect = true; implied.add(call) }
     if ((action === 'type' || action === 'keys') && call.args.target === undefined) keyboardNext.add(window)
     else keyboardNext.delete(window)
   }
@@ -449,14 +457,16 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         }
         entry = { tool: call.tool, ...(resolved !== undefined ? { window: resolved } : {}), ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
         if (i === lastAct && args.expect !== undefined && isObject(result)) verification = result.verification as Verification
+        if (implied.has(call) && nothingToDo(result)) call.requireEffect = undefined
         if (entry.ok && isMutation(call.tool)) {
           const verified = isObject(result) && isObject(result.verification) && result.verification.outcome === 'verified'
           const intercepted = call.tool === 'desktop_act' && isObject(result) && result.blockedBy
+          const state = stateRead(call.tool, call.args, result)
           const missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
-            : call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
-          else if (!verified && effectOf(result) !== 'changed') unverified.push(i)
+          else if (!verified && (state ? !state.reached : effectOf(result) !== 'changed' && !saidAlready(result))) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
             entry.result = receipt
@@ -498,18 +508,50 @@ export function effectOf(result: unknown): string | undefined {
   const effect = r?.effect ?? r?.detail?.effect
   return typeof effect === 'string' ? effect : undefined
 }
-function effectMissed(step: number, result: unknown, required: true | 'changed'): ScreenRefusal | undefined {
+/**
+ * The step found its target already as it was asked to be, so nothing needed doing: `no_effect`, and not a miss.
+ * `already` on an act result, `detail.already` on an intent's.
+ */
+const saidAlready = (result: unknown): boolean => isObject(result) && (result.already === true || (isObject(result.detail) && result.detail.already === true))
+/** The state each state verb is for, under the name its reply reads it back by. `clear` reads none back. */
+const VERB_STATE: Record<string, readonly [field: string, want: boolean]> = {
+  check: ['checked', true], uncheck: ['checked', false], expand: ['expanded', true], collapse: ['expanded', false],
+  select: ['selected', true], scroll_to: ['visible', true],
+}
+interface StateRead { verb: string; field: string; got: boolean; reached: boolean }
+/** What a state verb step read back, beside what its verb is for. Nothing for any other step, or a reply with no such state. */
+function stateRead(tool: string, args: Args, result: unknown): StateRead | undefined {
+  if (tool !== 'desktop_act' || args.act !== 'action' || typeof args.name !== 'string' || !isObject(result)) return undefined
+  const verb = args.name.toLowerCase().replace(/[- ]/g, '_')   // as the helper reads the name
+  if (!Object.hasOwn(VERB_STATE, verb)) return undefined
+  const [field, want] = VERB_STATE[verb]!
+  const got = result[field]
+  return typeof got === 'boolean' ? { verb, field, got, reached: got === want } : undefined
+}
+function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
     { retryable: false, detail: { step, effect, incidentalChange: true } })
-  if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
+  // A state verb goes by the state it read back. The one it is for passes under either form, moved or not: a
+  // scroll_to always asks the app, so an element that was in view answers no_effect and visible. The other one did
+  // not do what the step was for, whatever moved: that is a miss under either form.
+  if (state?.reached) return undefined
+  const other = state?.reached === false
+  if (!other) {
+    // Nothing needed doing, and the helper read the state to know it: that is not a miss.
+    if (saidAlready(result)) return undefined
+    if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
+  }
   const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
-  const message = effect === 'no_effect'
-    ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with method foreground. Set requireEffect false for an already selected target.`
+  const message = other
+    ? `steps[${step}] ran ${state.verb} and read back ${state.field}: ${state.got}. It did not reach the state it is for: look before sending it again.`
+    : effect === 'no_effect'
+    ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with ${typeof r.backendUsed === 'string' ? 'strategy' : 'method'} foreground. Set requireEffect false for an already selected target.`
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
-  return new ScreenRefusal('no_effect', message, { retryable: true, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
+  // A state verb that read back the other state was sent and seen not to do it: not the same call again.
+  return new ScreenRefusal('no_effect', message, { retryable: !other, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
 const windowOf = (args: Args): number => {
   const w = typeof args.window === 'string' && /^-?\d+$/.test(args.window) ? Number(args.window) : args.window
@@ -615,6 +657,13 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
   return out
 }
 
+/**
+ * A menu path written as one string, `File>Export>PNG`, as its names. `›` separates like `>`, as menus are often
+ * written. A name left empty stays in, so `File>Print>` is refused as a path with a nameless item and is not taken
+ * for `File>Print`. The CLI and the tool table both split here.
+ */
+export const menuPathOf = (value: string): string[] => value.split(/[>›]/).map(name => name.trim())
+
 /** A crop in either spelling, `{x, y, width, height}` (or `w`, `h`) or `"x,y,w,h"`, in window points. */
 export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): { x: number; y: number; width: number; height: number } {
   const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points, with a width and height above zero`)
@@ -697,13 +746,13 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
       const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
-      if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split('>').map(part => part.trim())
+      if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = menuPathOf(picked.path)
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
-    case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
+    case 'desktop_windows': return session.listing(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true })
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined

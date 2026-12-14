@@ -99,7 +99,9 @@ public struct ActRequest {
     switch op {
     case .press: try need(target != nil, "press needs target")
     case .focus: try need(target != nil || method == .foreground, Self.focusNeedsTarget)
-    case .action: try need(target != nil && action != nil, "action needs target {ref} and name")
+    case .action:
+      try need(target != nil && action != nil, "action needs target {ref} and name")
+      if action.flatMap(Semantic.parse) == .choose { _ = try OptionFlow.wanted(text) }
     case .setValue: try need(target != nil && text != nil, "set_value needs target and text")
     case .click, .scroll: try need(target != nil, "\(op.rawValue) needs target")
     case .drag: try need(target != nil && to != nil, "drag needs target and to")
@@ -118,6 +120,8 @@ public struct ActRequest {
 public enum Plan: Equatable {
   case axPress, axShowMenu, axAction, axSetValue, axFocus, axInsertText, axCancelMenu
   case pickThenEvents, events, focusThenEvents, foreground
+  /// A plain left click on a ref inside web content: the runner walks ClickLadder's rungs instead of one method.
+  case webClick
 }
 
 public enum Methods {
@@ -144,7 +148,7 @@ public enum Methods {
       if isRef {
         if plainLeft || a.op == .press, actions.contains("AXPress") { return .axPress }
         if plainRight, a.method == .ax, actions.contains("AXShowMenu") { return .axShowMenu }
-        if a.method == .ax { throw ScreenError(.failed, "the element has no accessibility action for this click") }
+        if a.method == .ax { throw ScreenError(.failed, "the element has no accessibility action for this click", extra: ["reason": "unsupported_action"]) }
         return .events
       }
       if isPoint, plainLeft || (plainRight && a.method == .ax) { return .pickThenEvents }

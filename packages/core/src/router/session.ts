@@ -35,7 +35,7 @@ import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, Shot
 import { actAudit, actRefusal } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
-import { replyLost } from './router.ts'
+import { replyLost } from '../capabilities/helper-port.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
 export interface SessionOptions {
@@ -94,10 +94,31 @@ export interface Verification {
   matches?: number
   ref?: string
   opened?: number[]
+  /**
+   * Set whenever the outcome is `inconclusive`: why the first check that could not be made could not. One of the
+   * words below, or the code of a refused read (`stale_ref`, `not_held`, `locked`).
+   *   omitted, truncated: the read was cut, so it cannot show that an element is gone (or, truncated, the only one)
+   *   cached, timed_out, unreadable, another_window, changed_under_read: the read itself settles nothing
+   *   sheet_in_parent_window: the window is a sheet whose controls are listed in `sheetInParentWindow`
+   *   ambiguous, inexact_match, not_found: no one element to read the state of
+   *   unreadable_value, unreadable_state, no_baseline, no_title: the element or window does not say
+   *   window_closed: the window went (`closed` is set), and the check needs what was in it
+   *   not_native: an accessibility check on a window that has no accessibility tree
+   */
   reason?: string
+  /** Rows of a long table or outline the read did not list. A check that found its element holds all the same. */
+  omitted?: number
+  /** The window was gone when the check was made. That verifies `ax.exists: false` and `window.closed: true`. */
+  closed?: true
+  sheetInParentWindow?: number
 }
 
 type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean }
+/**
+ * What one read shows of the element an `expect.ax` names. `unread`: nothing, and why. Otherwise what it found, and
+ * `cut` when the read left part of the window out: it then shows what is there, and cannot show what is not.
+ */
+type AxLook = { unread: string; sheet?: number } | (AxObservation & { cut?: 'truncated' | 'omitted'; omitted?: number })
 type OwnerSnapshot = { owner: WindowInfo; windows: WindowInfo[] }
 const sameOwner = (a: WindowInfo, b: WindowInfo) => a.pid === b.pid && a.bundle === b.bundle && !!a.systemChrome === !!b.systemChrome && a.panelFor === b.panelFor
 const openedSince = (before: OwnerSnapshot, after: WindowInfo[]) => {
@@ -193,6 +214,14 @@ export interface SessionActResult extends ActResult {
   matchedMenu?: string
   incidentalChange?: true
   verification?: Verification
+  /**
+   * An act on an element that reported `no_effect` and had nothing to do: a press or click on one that is already
+   * `selected` (a radio button, a tab) or already has the keyboard (`focused`, a text field), or a `set_value` of
+   * the text the field already holds. Not an error, and not a reason to send it again.
+   */
+  already?: boolean
+  selected?: boolean
+  focused?: boolean
   ok?: boolean
   error?: ReturnType<ScreenRefusal['toJSON']>
 }
@@ -507,6 +536,11 @@ function closestApps(name: string, installed: readonly string[]): string[] {
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
 
+/** What an act did to get the keyboard onto its field, for the audit: a click that went, and keys sent unconfirmed. */
+function focusAudit(from: { focusClick?: unknown; focusConfirmed?: unknown } | undefined): { focusClick?: true; focusConfirmed?: false } {
+  return { ...(from?.focusClick === true ? { focusClick: true as const } : {}), ...(from?.focusConfirmed === false ? { focusConfirmed: false as const } : {}) }
+}
+
 function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined, detail?: Record<string, unknown>): void {
   // Either boolean from lease_clear confirms a take, even if the pointer reply was lost.
   // A held lease or no take leaves the surface's explicit null or earlier evidence intact.
@@ -751,6 +785,10 @@ export class DesktopSession {
       // A host with pages still lists them when the helper is away.
       try { real = await helper.windows(options) } catch (error) { if (!pages.length) throw error }
     }
+    // An app's own windows are native ones, and a page is no answer to whether it shows any. The helper is asked
+    // again, so that a refusal the lines above let pass is the answer here. Not for an app this session has just
+    // started or asked to quit (`sent`): the news is then what the launcher did, and the list goes on as it was.
+    if (helper && options?.ownerBundle && !this.sent.has(options.ownerBundle) && pages.length && !real.length) real = await helper.windows(options)
     const all = [...real, ...pages]
     const at = this.now()
     this.windowCache.clear()
@@ -766,7 +804,8 @@ export class DesktopSession {
     const one = await this.helperWindow(window)
     if (one) return one
     const info = (await this.listWindows()).find(w => w.window === window)
-    if (!info) throw new ScreenRefusal('no_window', `there is no window ${window}`)
+    // A list of pages alone cannot say that a native window is not there: the helper's refusal to list is the answer.
+    if (!info) throw (window >= 0 ? await this.nativeGap() : undefined) ?? new ScreenRefusal('no_window', `there is no window ${window}`)
     return info
   }
 
@@ -859,6 +898,45 @@ export class DesktopSession {
     const closest = near.filter((_, i) => bundles[i] && this.policy.access(bundles[i]) !== 'hidden').slice(0, 3)
     const meant = closest.length > 1 ? `${closest.slice(0, -1).join(', ')} or ${closest.at(-1)}` : closest[0]
     return new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac${meant ? `. Did you mean ${meant}?` : ''}`, { detail: { reason: 'no_such_app', ...(meant ? { closest } : {}) } })
+  }
+
+  /** The bundle ids of apps this session has started or asked to quit, for as long as the call that did it runs. */
+  private readonly sent = new Set<string>()
+
+  /**
+   * Marks an app as started or asked to quit, from `now()` until the call that did it ends. Before that, a helper
+   * that cannot list is the answer to what the app shows. After it the news is what the launcher did: on a host
+   * with attached pages the list goes on as it was, with no native window in it, and the reply goes by the
+   * launcher's word on whether the app runs.
+   */
+  private afterSend(bundle: string): { now(): void; [Symbol.dispose](): void } {
+    return { now: () => { this.sent.add(bundle) }, [Symbol.dispose]: () => { this.sent.delete(bundle) } }
+  }
+
+  /**
+   * The helper's refusal to list windows, on a host where a list comes back without it. One with attached pages
+   * lists them even when the helper cannot list (a locked screen, a helper that is not running), so that a page
+   * stays usable. Such a list has no native window in it, and by itself reads as if none were open.
+   */
+  private async nativeGap(app?: string): Promise<ScreenRefusal | undefined> {
+    const helper = this.registry.helper
+    if (!helper || !this.registry.cdpWindows().some(w => w < 0)) return undefined
+    try { await helper.windows({ ...(app ? { app } : {}), onScreenOnly: true }) } catch (error) {
+      return error instanceof ScreenRefusal ? error : new ScreenRefusal('unavailable', error instanceof Error ? error.message : String(error))
+    }
+    return undefined
+  }
+
+  /**
+   * `windows`, and with it why the native windows are missing when they are: `nativeError` is the helper's refusal
+   * when the list holds attached pages only because the helper could not list. Without a page to list, the refusal
+   * is thrown as it always was.
+   */
+  async listing(caller: Caller, options: Parameters<DesktopSession['windows']>[1] = {}): Promise<{ windows: WindowInfo[]; nativeError?: ReturnType<ScreenRefusal['toJSON']> }> {
+    const windows = await this.windows(caller, options)
+    // Only a list with no native window in it can be one the helper did not give.
+    const gap = windows.some(w => w.window >= 0) ? undefined : await this.nativeGap(options.app?.trim() || undefined)
+    return { windows, ...(gap ? { nativeError: gap.toJSON() } : {}) }
   }
 
   /** Whether macOS's own windows are listed and driven: the helper's setting when there is one, else the option or the policy. */
@@ -1019,12 +1097,14 @@ export class DesktopSession {
     const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app, launcher, hosts)
     // Only an app with no window yet can be showing a splash screen next.
     const fresh = !(await matching()).length
+    using sent = this.afterSend(bundle)
     using watch = activate ? undefined : await this.registry.helper?.watchLaunch(bundle, caller)
     let leave: LeaveForeground | undefined
     try {
       if (activate) leave = await this.enterForeground(caller, `open ${app}`)
       await this.launchStop(caller)
       await launcher.launch(app, { activate })
+      sent.now()
     } catch (error) {
       await watch?.cancel()
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
@@ -1104,6 +1184,8 @@ export class DesktopSession {
       this.record('screen.quit', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app } })
       throw error
     }
+    using sent = this.afterSend(bundle)
+    sent.now()
     const deadline = Date.now() + Math.max(0, request.timeoutMs ?? QUIT_TIMEOUT_MS)
     let state = await read()
     while (there(state) && Date.now() < deadline) {
@@ -1577,20 +1659,34 @@ export class DesktopSession {
     }
   }
 
-  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string): Promise<AxObservation | undefined> {
+  /**
+   * One fresh read for an `expect.ax`. A read that settles nothing says which kind it was. A read that left part of
+   * the window out (rows of a long table it did not list, or a text cut at the size limit) still shows what it
+   * found: that is `cut`, and only what the read cannot show (that an element is gone, or after a cut text that it is
+   * the only one) is left open.
+   */
+  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string): Promise<AxLook> {
     const ax = this.registry.ax
-    if (!ax || info.window < 0) return undefined
+    if (!ax || info.window < 0) return { unread: 'not_native' }
     const { exactName, role } = query
     const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536 })
-    if (tree.window !== info.window || tree.truncated || tree.raw.sheet_in_parent_window || tree.raw.cached || tree.raw.timed_out) return undefined
+    // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
+    const sheet = tree.raw.sheet_in_parent_window
+    if (sheet) return { unread: 'sheet_in_parent_window', ...(Number.isInteger(sheet) ? { sheet } : {}) }
+    if (tree.window !== info.window) return { unread: 'another_window' }
+    if (tree.raw.cached) return { unread: 'cached' }
+    if (tree.raw.timed_out) return { unread: 'timed_out' }
     const nodes = parseAxText(tree.text)
-    if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs || tree.raw.omitted > 0) return undefined
+    if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs) return { unread: 'unreadable' }
+    const omitted = Number(tree.raw.omitted) > 0 ? Number(tree.raw.omitted) : 0
+    const partial = { ...(tree.truncated ? { cut: 'truncated' as const } : omitted ? { cut: 'omitted' as const } : {}), ...(omitted ? { omitted } : {}) }
     const unique = ref ?? tree.uniqueRef
     const matches = nodes.filter(n => unique ? n.ref === unique :
       (!role || normaliseRole(n.role) === normaliseRole(role)) && (!exactName || n.label === exactName))
     // The native exact-name filter also matches folded punctuation and AX subroles.
-    if (!matches.length && (tree.refs || ref)) return undefined
-    if (matches.length !== 1) return { matches: matches.length }
+    if (!matches.length && (tree.refs || ref)) return { unread: ref ? 'unreadable' : 'inexact_match' }
+    // A cut text may have lost another match: the one it kept is there, and is not known to be the one meant.
+    if (matches.length !== 1 || tree.truncated) return { matches: matches.length, ...partial }
     const node = matches[0]!
     const flags = node.rest.replace(/"(?:[^"\\]|\\.)*"/g, '').split(/\s+/)
     let value = node.value
@@ -1603,7 +1699,9 @@ export class DesktopSession {
         (query.selected !== undefined && selected === undefined && value === undefined)) {
       const full = ref ? tree : await ax.tree({ window: info.window, ref: node.ref, fresh: true, maxDepth: 1, maxBytes: 65536 })
       const element = full.raw.element
-      if (full.raw.cached || full.raw.timed_out || full.generation !== tree.generation || full.window !== info.window) return undefined
+      if (full.raw.cached) return { unread: 'cached' }
+      if (full.raw.timed_out) return { unread: 'timed_out' }
+      if (full.generation !== tree.generation || full.window !== info.window) return { unread: 'changed_under_read' }
       if (isObject(element) && element.ref === node.ref && !element.secure) {
         value = typeof element.value === 'boolean' ? String(element.value)
           : typeof element.value === 'string' && (element.valueTruncated === false ||
@@ -1617,7 +1715,7 @@ export class DesktopSession {
       if (value === '1' || value === 'true') selected = true
       if (value === '0' || value === 'false') selected = false
     }
-    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected }
+    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial }
   }
 
   private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, approvedEarlier?: Set<ActionClass>): Promise<() => Promise<Verification>> {
@@ -1637,9 +1735,13 @@ export class DesktopSession {
     const before = win ? await this.snapshot(info) : undefined
     const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref) : undefined
     return async () => {
-      const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'>> => {
+      // `final`: no later read can say anything else (the read was refused, or the window has gone), so a wait ends here.
+      const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'> & { final?: true }> => {
         const checks: Verification['checks'] = {}
-        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened'> = {}
+        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'closed' | 'sheetInParentWindow'> = {}
+        // Why the first check that could not be made could not. A check that was made is a verdict, and needs no reason.
+        let reason: string | undefined
+        const settle = (check: string, verdict: Verdict, why: string) => { checks[check] = verdict; if (verdict === 'inconclusive') reason ??= why }
         try {
           if (!this.leases.holds(info.window, caller.id)) throw new ScreenRefusal('not_held', 'The target lease ended.')
           if (win && before) {
@@ -1653,35 +1755,89 @@ export class DesktopSession {
             if (win.closed !== undefined) checks.closed = compare(!current, win.closed)
             if (win.titleContains !== undefined) checks.titleContains = compare(current?.title?.includes(win.titleContains), true)
             if (win.titleChanged !== undefined) checks.titleChanged = compare(changed(before.owner.title, current?.title), win.titleChanged)
+            if (!current) evidence.closed = true
+            // A title is not read off a window that has gone, or off one that gives none.
+            if (checks.titleContains === 'inconclusive' || checks.titleChanged === 'inconclusive') reason ??= current ? 'no_title' : 'window_closed'
           }
           if (ax) {
-            const current = await this.helperWindow(info.window) ?? await this.windowInfo(info.window)
-            if (!sameOwner(current, info)) throw new ScreenRefusal('no_window', 'Window ownership changed.')
-            const hit = await this.observeAx(info, ax, ref)
-            if (hit) Object.assign(evidence, { matches: hit.matches, ref: hit.ref })
-            checks.exists = compare(hit && hit.matches > 0, ax.exists ?? true)
-            if (ax.value !== undefined) {
-              const value = hit?.value
-              const binary = value === '1' ? 'true' : value === '0' ? 'false' : value
-              checks.value = compare(typeof ax.value === 'boolean' ? binary : value, String(ax.value))
+            let look: AxLook | undefined
+            if (!evidence.closed) {
+              try {
+                const current = await this.helperWindow(info.window) ?? await this.windowInfo(info.window)
+                if (!sameOwner(current, info)) throw new ScreenRefusal('no_window', 'Window ownership changed.')
+                look = await this.observeAx(info, ax, ref)
+              } catch (error) {
+                if (!(error instanceof ScreenRefusal) || error.code !== 'no_window') throw error
+                // The helper refuses a window that has gone, asked for the window or for its tree. It refuses one
+                // that has no tree with the same code, so the owner's list decides. A window still listed may be on
+                // its way out: the next read says.
+                if (await this.windowGone(info)) evidence.closed = true
+                else look = { unread: 'no_window' }
+              }
             }
-            if (ax.focused !== undefined) checks.focused = compare(hit?.focused, ax.focused)
-            if (ax.selected !== undefined) checks.selected = compare(hit?.selected, ax.selected)
-            if (ax.valueChanged !== undefined) {
-              const same = prior && prior.ref && prior.ref === hit?.ref && prior.generation === hit.generation
-              checks.valueChanged = compare(same ? changed(prior.value, hit?.value) : undefined, ax.valueChanged)
+            const state = (['value', 'focused', 'selected', 'valueChanged'] as const).filter(check => ax[check] !== undefined)
+            if (!look) {
+              // What was in a window that has gone went with it. Nothing else can be read off it.
+              settle('exists', ax.exists === false ? 'verified' : 'inconclusive', 'window_closed')
+              for (const check of state) settle(check, 'inconclusive', 'window_closed')
+            } else if ('unread' in look) {
+              if (look.sheet !== undefined) evidence.sheetInParentWindow = look.sheet
+              for (const check of ['exists', ...state]) settle(check, 'inconclusive', look.unread)
+            } else {
+              const hit = look
+              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {})
+              // A read that found the element shows it is there, whatever it left out. One that found nothing shows
+              // that it is gone only when it left nothing out.
+              settle('exists', hit.matches > 0 || !hit.cut ? compare(hit.matches > 0, ax.exists ?? true) : 'inconclusive', hit.cut ?? 'read_failed')
+              // A state is read off one element: not off none, not off several, and not off the one a cut text kept.
+              const none = hit.matches === 0 ? hit.cut ?? 'not_found' : hit.matches > 1 ? 'ambiguous' : hit.cut === 'truncated' ? 'truncated' : undefined
+              if (ax.value !== undefined) {
+                const value = hit.value
+                const binary = value === '1' ? 'true' : value === '0' ? 'false' : value
+                settle('value', none ? 'inconclusive' : compare(typeof ax.value === 'boolean' ? binary : value, String(ax.value)), none ?? 'unreadable_value')
+              }
+              if (ax.focused !== undefined) settle('focused', none ? 'inconclusive' : compare(hit.focused, ax.focused), none ?? 'unreadable_state')
+              if (ax.selected !== undefined) settle('selected', none ? 'inconclusive' : compare(hit.selected, ax.selected), none ?? 'unreadable_state')
+              if (ax.valueChanged !== undefined) {
+                const same = prior && !('unread' in prior) && prior.ref && prior.ref === hit.ref && prior.generation === hit.generation
+                settle('valueChanged', none || !same ? 'inconclusive' : compare(changed(prior.value, hit.value), ax.valueChanged), none ?? (same ? 'unreadable_value' : 'no_baseline'))
+              }
             }
           }
         } catch (error) {
-          return { outcome: 'inconclusive', checks, ...evidence, reason: error instanceof ScreenRefusal ? error.code : 'read_failed' }
+          return { outcome: 'inconclusive', checks, ...evidence, reason: error instanceof ScreenRefusal ? error.code : 'read_failed', final: true }
         }
         const values = Object.values(checks)
         const outcome = values.includes('failed') ? 'failed' : values.includes('inconclusive') ? 'inconclusive' : 'verified'
-        return { outcome, checks, ...evidence }
+        // A window that has gone does not come back, and nothing in it will change. Another may still open.
+        const final = evidence.closed && (checks.opened ?? 'verified') === 'verified'
+        return { outcome, checks, ...evidence, ...(outcome === 'inconclusive' ? { reason: reason ?? 'read_failed' } : {}), ...(final ? { final } : {}) }
       }
-      const { result, reads, waitedMs } = await poll(waitBudget(expect.waitMs), read, r => r.outcome === 'verified' || !!r.reason)
+      const { result: { final, ...result }, reads, waitedMs } = await poll(waitBudget(expect.waitMs), read, r => r.outcome === 'verified' || r.final === true)
       return { ...result, reads, waitedMs }
     }
+  }
+
+  /** Whether the window an act went to has gone: the list of its owner's windows, read now, does not have it. */
+  private async windowGone(info: WindowInfo): Promise<boolean> {
+    return !(await this.ownerWindows(info)).some(w => w.window === info.window)
+  }
+
+  /**
+   * What an act on an element that reported `no_effect` had nothing to do for: a plain press or click on the tab
+   * that is already selected or the field that already has the keyboard, a write of the text the field already
+   * holds. Read off the element, so only for a caller that may read the tree without anyone being asked. A read
+   * that fails says nothing: the act was delivered, and its result stands.
+   */
+  private async alreadySo(caller: Caller, info: WindowInfo, request: SessionActRequest, ref: string): Promise<Pick<SessionActResult, 'already' | 'selected' | 'focused'>> {
+    const press = (request.act === 'press' || request.act === 'click') && request.button !== 'right' && !request.mods?.length && (request.count ?? 1) === 1
+    const ax = this.registry.ax
+    if (!ax || info.window < 0 || !(press || request.act === 'set_value')) return {}
+    if (this.policy.evaluate({ caller, actionClass: 'observe.ax', bundle: info.bundle, systemChrome: info.systemChrome, userActive: false }).effect !== 'allow') return {}
+    try {
+      const so = await ax.alreadySo(info.window, ref, press ? undefined : request.text ?? '')
+      return so ? { already: true, ...so } : {}
+    } catch { return {} }
   }
 
   // Plumbing: actuation
@@ -1889,11 +2045,12 @@ export class DesktopSession {
       }
       const missed = unchangedHeader(result)
       if (missed) { result.ok = false; result.error = missed.toJSON() }
+      else if (result.effect === 'no_effect' && !result.blockedBy && resolved && 'ref' in resolved) Object.assign(result, await this.alreadySo(caller, info, request, resolved.ref))
       if (verify) {
         result.verification = await verify()
         result.ok = result.verification.outcome === 'verified' && !result.blockedBy && !result.error
-        if (!result.ok) result.error ??= new ScreenRefusal('no_effect', result.blockedBy ? 'Another window took the input.' :
-          `Postcondition ${result.verification.outcome}. Inspect the result before sending more input.`, { retryable: false }).toJSON()
+        if (!result.ok) result.error ??= (result.blockedBy ? new ScreenRefusal('no_effect', 'Another window took the input.', { retryable: false })
+          : IntentRouter.notVerified(result.verification, { what: request.act, how: result.methodUsed, effect: result.effect })).toJSON()
       }
       if (request.act === 'keys' && result.methodUsed === 'ax_menu') {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
@@ -1902,11 +2059,11 @@ export class DesktopSession {
       const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: actAudit(request, guarded, result) })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...focusAudit(result) } })
       return result
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: actAudit(request, guarded) })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined) } })
       throw await this.withBlocker(error, request.window)
     } finally {
       const restored = await leave?.()
@@ -2192,7 +2349,7 @@ export class DesktopSession {
 
   private withPoints(intent: Intent, info: WindowInfo, caller: Caller, own?: ReadonlySet<string>): Intent {
     switch (intent.verb) {
-      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info, caller, own) }
+      case 'click': case 'set_field': case 'choose': return { ...intent, target: this.spec(intent.target, info, caller, own) }
       case 'drag': return { ...intent, from: this.spec(intent.from, info, caller, own), to: this.spec(intent.to, info, caller, own) }
       case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info, caller, own) } : intent
       default: return intent

@@ -233,6 +233,37 @@ enum AX {
 
   static func info(_ e: AXUIElement) -> NodeInfo? { try? infoResult(e).get() }
 
+  private static let boxAttrList = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute]
+  private static let boxAttrs = boxAttrList as CFArray
+  /// An element's role and frame in one round trip, for a walk up its parents.
+  static func box(_ e: AXUIElement) -> (role: String, frame: CGRect?)? {
+    guard let v = copyAttributes(e, boxAttrList, boxAttrs), v.count == boxAttrList.count else { return nil }
+    return (v[0] as? String ?? "AXUnknown", frame(v[1], v[2]))
+  }
+
+  private static let glanceList = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute]
+  private static let glanceAttrs = glanceList as CFArray
+  /// Role, name and children in one round trip, for a look through a whole page: `info` costs several. The name is
+  /// the title, else the description, else a static text's own string. No other element is asked for its value, so
+  /// a field's text (a password field's above all) is never read here.
+  static func glance(_ e: AXUIElement) -> (role: String, name: String, children: [AXUIElement])? {
+    guard let v = copyAttributes(e, glanceList, glanceAttrs) else { return nil }
+    let role = v[0] as? String ?? "AXUnknown"
+    var name = [v[1], v[2]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? ""
+    if name.isEmpty, role == kAXStaticTextRole { name = attr(e, kAXValueAttribute) as? String ?? "" }
+    return (role, name, v[3] as? [AXUIElement] ?? [])
+  }
+
+  /// The elements a control points at as its own: what aria-controls and aria-owns name in a page, a combo box's
+  /// list among them. At most 8.
+  static func linked(_ e: AXUIElement) -> [AXUIElement] {
+    var out: [AXUIElement] = []
+    for a in [kAXLinkedUIElementsAttribute, "AXOwns"] {
+      for l in attr(e, a) as? [AXUIElement] ?? [] where out.count < 8 && !out.contains(where: { CFEqual($0, l) }) { out.append(l) }
+    }
+    return out
+  }
+
   /// Sample rows, their first cells and the text nodes inside those cells. Ask for
   /// values separately so neither a secure field nor its children are ever read.
   static func sortSample(_ rows: [AXUIElement]) -> [[String]]? {
@@ -527,12 +558,13 @@ enum AX {
     // Reading the pasteboard to restore it must never show the user a privacy prompt: without Always Allow the paste
     // fallback is unsupported and the caller reports what it has. Follows vercel-labs/agent-desktop (Apache-2.0),
     // input/clipboard/clipboard_runtime.rs.
-    if #available(macOS 15.4, *), pb.accessBehavior != .alwaysAllow { return nil }
+    // A board that another operation is holding is not free for a paste either: the caller reports what it has.
+    if #available(macOS 15.4, *), Clipboard.onBoardIfFree({ pb.accessBehavior != .alwaysAllow }) != false { return nil }
     guard let bar = menuBar(pid: pid) else { return nil }
     var hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV)
     if hit == nil {
       // If the clipboard already has plain text, Edit > Paste is disabled for this target; do not touch the pasteboard.
-      guard pb.types?.contains(.string) != true,
+      guard Clipboard.onBoardIfFree({ pb.types?.contains(.string) == true }) == false,
             MenuShortcuts.find(root: El(e: bar), source: AnyMenuAX(), combo: cmdV) != nil else { return nil }
     }
     return pasteText(text, on: pb, restoration: restoration) {

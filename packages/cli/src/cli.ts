@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, intentTargetOf, menuPathOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -55,14 +55,32 @@ Commands
                                         The wait budget limits new reads and fails on timeout. A page attached over DevTools
                                         takes --query, --role, --exact-name and --max-bytes, in waits too
                                         --max-bytes is the budget for the text (512 to 65536)
-  intent <click|drag|set_field|menu|scroll_until> --window N
+  intent <click|drag|set_field|menu|scroll_until|choose> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
+         menu takes --path as whole item titles from the menu bar down to a command; > or › separates them and
+         a trailing … may be left out. A path that cannot be followed is refused with nothing pressed
+         intent choose --target "Deck" --text "Upper deck" brings a dropdown to that option: a pop-up button,
+         a page's select, a combo box or a list. set_field does not set one. The text is matched exactly,
+         then ignoring case, then as the one option it is part of, and the option is sent once. detail has
+         chosen, valueAfter, verified (the control read the option back) and already (it read as chosen, so
+         nothing was sent). A text that fits no option is not_found with error.detail.options; one that fits
+         several, or only part of a name where the name is needed in full, is not_found with candidates.
+         A list that could not be read in full is not a miss: error.detail.reason is options_unread.
+         What the call opened is closed again, or closed: false says that a list may still be open.
+         A list that only opens as a menu takes the keyboard of the whole desktop, so the background route
+         leaves it closed and the foreground route opens it. One approval per route covers what the route
+         sends: a focus, the keys, the presses, a click and the Escape
   act <press|action|click|drag|scroll|type|keys|set_value|focus|dialog> --window N
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
+         a menu bar command by ref is needs_foreground, reason key_window, while another window of its app is
+         the key window: press it in a batch with --hold-foreground. the Apple menu is refused by path and by ref
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
+         act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
+         method it stays in the background and answers needs_foreground where a menu has to open or keys
+         would not reach the window. retryable is true only where nothing was sent and the same call may work
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
          act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
@@ -70,10 +88,22 @@ Commands
          dialog, and that page takes nothing else until it is answered. Only the connection that saw it open can
          answer: a single command dismisses a dialog it leaves open (dismissedOnExit), so to accept one, act and
          answer in one batch or over the MCP server
+         act action --target ref:e12 --name check|uncheck|expand|collapse|select|clear|scroll_to reaches that state
+         and reads it back as checked, expanded, selected or visible. already: true means it was so: nothing needed doing
+         (scroll_to always asks the app to scroll, so it never says already)
+         select is the element's own selected state: a row, a tab, a cell through its row. It does not bring a dropdown to an option
   act and intent accept --expect '{"ax":{"exactName":"Subject","focused":true},"waitMs":1500}'
          AX checks use exactName, role or the named/ref target plus value, valueChanged, selected, focused or exists.
          Window checks take opened, closed, titleContains or titleChanged. All checks must verify.
          verification.outcome is verified, failed or inconclusive. Inspect before repeating a mutation.
+         failed is error no_effect and names the checks that did not hold. inconclusive is error inconclusive:
+         the check could not be made, verification.reason says why (omitted, truncated, ambiguous, window_closed,
+         a refused read), and the act may have worked. expect reads the act's own window: one that closed
+         verifies closed and an ax check with exists false, and nothing else.
+         intent set_field --submit with no --expect looks for a sign that the submit was taken: detail.submitted
+         with detail.sign, or error inconclusive (submit_not_seen) when nothing shows. --expect replaces that look.
+         already on a press or a write that reported no_effect: the tab was selected, the field had the keyboard
+         or held the text. Nothing needed doing.
          A single auto command shortcut reports matchedMenu or needs_foreground for a disabled item.
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
   vla and intent accept --roi x,y,w,h or JSON '{"x":100,"y":40,"width":300,"height":200}' in window points
@@ -89,8 +119,11 @@ Commands
                                         and focusRestored reports handback. A null means the helper did not report it
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         click or press before untargeted keys/type in that window stops on no_effect by default
+                                        unless the step says already: it had nothing to do, and the keys go where they should
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
+                                        a state verb goes by the state it read back instead: the one it names passes both (already: true,
+                                        or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
                                         ok covers delivery and checks. unverified lists steps without observed changes
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent
@@ -272,13 +305,13 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
     }
     case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
-      if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu or scroll_until')
+      if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu, scroll_until or choose')
       const path = text(flags, 'path')
       return {
         name: 'desktop_intent',
         args: defined({
           ...vlaFlags(flags), verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
-          text: text(flags, 'text'), path: path?.startsWith('[') ? json(path, 'path') : path?.split('>').map(s => s.trim()).filter(Boolean),
+          text: text(flags, 'text'), path: path === undefined ? undefined : path.startsWith('[') ? json(path, 'path') : menuPathOf(path),
           targetText: text(flags, 'target-text'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
           button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'),
         }),

@@ -7,11 +7,13 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
+import { choiceTarget } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
-import { HelperVlaSurface } from '../capabilities/helper-port.ts'
+import { HelperVlaSurface, replyLost } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
+import { fieldHolds } from '../capabilities/ax-backend.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
 import type { VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -20,7 +22,7 @@ import type { Point } from '../types.ts'
 import type { Verification } from './session.ts'
 import { AUTO_ROUTES } from './types.ts'
 import type {
-  ClickIntent, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
+  ChooseIntent, ClickIntent, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
   ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec,
 } from './types.ts'
 
@@ -91,10 +93,19 @@ export function describeTarget(target: TargetInput): string | undefined {
   return role ? `the "${label}" ${role}` : `"${label}"`
 }
 
-/** A change elsewhere in the window cannot establish that a left click reached its target. */
+/** Evidence that is not at the click's target: a window above the app layer, and the picture of the window away from the point. */
+const ELSEWHERE: ReadonlySet<string> = new Set(['chrome', 'window_pixels'])
+
+/**
+ * A change elsewhere in the window cannot establish that a left click reached its target: a new title, or a window
+ * above the app layer that came or went. A helper that says what its verdict rests on (`basis`) is taken at its
+ * word, so the verdict stands when anything at the target changed too (the picture around the point, the element's
+ * own state, keyboard focus). One that says nothing is doubted as before.
+ */
 export function clickEvidence(result: ActResult, button?: string, systemChrome?: boolean): ActResult & { incidentalChange?: true } {
   if (button === 'right' || systemChrome || result.effect !== 'changed') return result
   if (result.raw.window_title === undefined && !result.chromeOpened && !result.chromeClosed) return result
+  if (result.basis?.some(kind => !ELSEWHERE.has(kind))) return result
   return { ...result, effect: 'unknown', incidentalChange: true }
 }
 
@@ -104,21 +115,88 @@ export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
     { retryable: false, detail: { methodUsed: result.methodUsed, ...(result.clipboardChanged ? { clipboardChanged: true } : {}), effect: result.effect, columnHeader: true } })
 }
 
+/**
+ * A refusal of an act that carried text, when the text may have been delivered all the same: the app answered a
+ * write with an error after it was sent, or the reply was lost. Whoever sent it names that as a reason. A helper up
+ * to 0.1.6 says it of a write in words only.
+ */
+function mayHaveArrived(refusal: ScreenRefusal): boolean {
+  if (refusal.detail?.reason === 'delivery_unknown') return true
+  return refusal.detail?.helper === true && refusal.detail.reason === undefined && refusal.retryable !== true && /; it may have happened/.test(refusal.message)
+}
+
+/**
+ * What an act said it did to the pasteboard, from its result or from a refusal's detail. The helper can paste a
+ * text: it stages it on the pasteboard and puts back what was there.
+ */
+function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown } | undefined): { restoration?: string; clipboardChanged?: true } {
+  return { ...(typeof from?.restoration === 'string' ? { restoration: from.restoration } : {}), ...(from?.clipboardChanged === true ? { clipboardChanged: true } : {}) }
+}
+
+/**
+ * The helper's reasons for which a choose goes on to its next route: no option was sent, and with the window in
+ * front a menu can open (`opens_menu`), keys reach the control (`key_window`), and a list that could not be read,
+ * or not in full, may be read (`options_unread`).
+ */
+const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'options_unread'])
+/** The reasons with which the text itself is the trouble: it fits no option, several, or only part of one. Every route would read the same list. */
+const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'option_ambiguous', 'option_inexact'])
+
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
-/** An act whose reply was lost may have been delivered, even when the transport permits reconnecting. */
-export const replyLost = (error: unknown): boolean => error instanceof ScreenRefusal && (error.code === 'timeout' || error.code === 'unavailable')
+/**
+ * A helper refusal that is certain: the element has no such accessibility action, so nothing was done and another
+ * route may do it. A helper up to 0.1.6 said so in words only.
+ */
+function certainRefusal(detail: Record<string, unknown> | undefined, message: string): boolean {
+  if (detail?.helper !== true) return false
+  return detail.reason === 'unsupported_action' || (detail.reason === undefined && / is not supported here \(/.test(message))
+}
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
- * pre-delivery refusal makes another route safe while checking a mutation. */
+ * pre-delivery refusal makes another route safe while checking a mutation. A menu path that stopped before its
+ * command says so itself (detail.pressed false). */
 function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.ok) return true
+  if (outcome.detail?.pressed === false) return false
   if (outcome.code === 'not_found') return !!outcome.detail
   // A point that could not be placed was never sent.
   if (outcome.code === 'bad_point') return false
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
-  if (outcome.detail?.helper && outcome.retryable === true) return false
+  // choose names the refusals after which no option was sent and another route may still choose.
+  if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
+  if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
   return !TERMINAL.has(outcome.code)
+}
+
+/** Whether a click that was refused once it was on its way may still have reached the app. */
+function mayHaveLanded(refusal: ScreenRefusal): boolean {
+  // Whoever sent it says so: the helper for a press the app did not confirm, its client for a reply that was lost,
+  // the DevTools backend for input a page did not answer. A page's refusal without that mark came before the write.
+  if (refusal.detail?.reason === 'delivery_unknown') return true
+  // A helper up to 0.1.6 gives no reason. There it is a failure or a timeout that is not marked retryable (nothing
+  // had left the helper) and is not a refusal that says what happened.
+  if (refusal.detail?.helper !== true || refusal.retryable === true) return false
+  if (refusal.code !== 'timeout' && refusal.detail.helperCode !== 'failed') return false
+  return refusal.detail.reason === undefined && !certainRefusal(refusal.detail, refusal.message)
+}
+
+/**
+ * A click that went out and was not confirmed: the app answered with an error after the input had left the helper,
+ * the press did not return in time, which is what a press that opens a dialog or a menu looks like, a page did not
+ * answer the click, or something broke while it was on its way. It may have happened, so the intent ends there
+ * instead of clicking the same control again by another route, and names the strategy to send it with once the
+ * window shows that it did not. `known` is what the route knew about its target, as a confirmed click reports it.
+ * Nothing for a refusal that says what happened: those go on as before.
+ */
+function unconfirmedClick(thrown: unknown, step: RouteStep, strategy: string, known: Record<string, unknown>): Outcome | undefined {
+  const refusal = thrown instanceof ScreenRefusal ? thrown : undefined
+  if (refusal && !mayHaveLanded(refusal)) return undefined
+  return {
+    ok: false, code: refusal?.code ?? 'failed', terminal: true, retryable: false,
+    message: `The click may have happened: ${step} sent it once and it was not confirmed. No other route was tried. Read the window again before sending more input. If it shows that nothing happened, send the click again with strategy "${strategy}". (${thrown instanceof Error ? thrown.message : String(thrown)})`,
+    detail: { ...known, ...refusal?.detail, reason: 'delivery_unknown' },
+  }
 }
 
 export class IntentRouter {
@@ -128,6 +206,50 @@ export class IntentRouter {
 
   private now(): number { return this.options.now?.() ?? Date.now() }
   private sleep(ms: number): Promise<void> { return ms <= 0 ? Promise.resolve() : this.options.sleep?.(ms) ?? new Promise(r => setTimeout(r, ms)) }
+
+  /** Why a postcondition could not be checked, in words, by `verification.reason`. Any other reason is the code of a refused read. */
+  private static readonly UNCHECKED: Readonly<Record<string, (v: Verification) => string>> = {
+    omitted: v => `the read left ${v.omitted ?? 'some'} rows unlisted, so it cannot show that the element is gone`,
+    truncated: () => 'the read was cut at its size limit, so it cannot show that the element is gone, or that it is the only one',
+    cached: () => 'the helper answered from an earlier read',
+    timed_out: () => 'the read ran out of time',
+    unreadable: () => 'the read came back in a form that cannot be checked',
+    another_window: () => 'the read came back for another window',
+    changed_under_read: () => 'the window changed between two reads',
+    sheet_in_parent_window: v => `the window is a sheet whose controls are listed in window ${v.sheetInParentWindow ?? 'its parent'}: aim the act and its expect there`,
+    ambiguous: v => `${v.matches ?? 'several'} elements match and the check needs one: narrow it by role or exactName`,
+    inexact_match: () => 'what was found matches the name only loosely',
+    not_found: () => 'the element was not found',
+    unreadable_value: () => 'the value could not be read in full',
+    unreadable_state: () => 'the element does not say whether it is selected',
+    no_baseline: () => 'there is no reading of the same element from before the act to compare with',
+    no_title: () => 'the window has no title that can be read',
+    not_native: () => 'an accessibility check needs a native window',
+    window_closed: () => 'the window closed, and nothing can be read off it. What a closed window does verify is {"window":{"closed":true}}, or an ax check with exists false',
+    no_window: () => 'the window could not be read: it has no accessibility tree, or it is closing',
+    stale_ref: () => 'the ref the check was aimed at is no longer in the window: the element went, or the window was rebuilt. Name the element (exactName, role) in expect.ax to tell which',
+    not_held: () => 'the hold on the window ended before the check',
+    read_failed: () => 'the read failed',
+  }
+
+  /**
+   * The refusal for an act or intent that was delivered and whose `expect` did not verify. A check that was made and
+   * does not hold is a failed postcondition: `no_effect`, as it always was, with the checks named. A check that
+   * could not be made is `inconclusive`: nothing is known against the act, so the reply says why it could not be
+   * checked and does not call it a miss. Neither is retryable: the input went out once.
+   */
+  static notVerified(verification: Verification, receipt: { what: string; how?: unknown; effect?: unknown }): ScreenRefusal {
+    if (verification.outcome !== 'inconclusive') {
+      const failed = Object.entries(verification.checks).filter(([, verdict]) => verdict === 'failed').map(([check]) => check)
+      return new ScreenRefusal('no_effect', `Postcondition failed${failed.length ? ` (${failed.join(', ')})` : ''}. Inspect the result before sending more input.`, { retryable: false })
+    }
+    const reason = verification.reason ?? 'read_failed'
+    const why = IntentRouter.UNCHECKED[reason]?.(verification) ?? `the read was refused (${reason})`
+    const how = typeof receipt.how === 'string' && receipt.how !== 'unknown' ? ` by ${receipt.how}` : ''
+    const did = receipt.effect === 'no_effect' ? ' and showed no effect of its own' : `${typeof receipt.effect === 'string' ? ` (effect ${receipt.effect})` : ''} and may have worked`
+    return new ScreenRefusal('inconclusive', `Postcondition not checked: ${why}. The ${receipt.what} was delivered${how}${did}: ${verification.closed ? 'list the windows' : 'read the window'} again before sending more input.`,
+      { retryable: false, detail: { reason } })
+  }
 
   // Verbs
 
@@ -139,6 +261,9 @@ export class IntentRouter {
   }
   setField(window: number, target: TargetInput, text: string, options: Omit<SetFieldIntent, 'verb' | 'window' | 'target' | 'text'> = {}, ctx?: RouteContext): Promise<IntentResult> {
     return this.run({ verb: 'set_field', window, target, text, ...options }, ctx)
+  }
+  choose(window: number, target: TargetInput, text: string, options: Omit<ChooseIntent, 'verb' | 'window' | 'target' | 'text'> = {}, ctx?: RouteContext): Promise<IntentResult> {
+    return this.run({ verb: 'choose', window, target, text, ...options }, ctx)
   }
   menu(window: number, path: string[], options: Omit<MenuIntent, 'verb' | 'window' | 'path'> = {}, ctx?: RouteContext): Promise<IntentResult> {
     return this.run({ verb: 'menu', window, path, ...options }, ctx)
@@ -179,6 +304,9 @@ export class IntentRouter {
     }
 
     const routes = this.routes(intent, ctx)
+    // A submit the caller gave no expect for is looked at here (see submitSeen), against the title from before it.
+    const submit = intent.verb === 'set_field' && intent.submit === true && !ctx.verify ? { intent, title: await this.titleOf(intent.window) } : undefined
+    let unseen: ScreenRefusal | undefined
     let blocker: BlockerInfo | undefined
     let error: RouteError | undefined
     let skipError: RouteError | undefined
@@ -209,14 +337,24 @@ export class IntentRouter {
         if (!outcome.ok && outcome.detail?.helper) outcome = { ...outcome, message: outcome.message.replaceAll('with method foreground', 'with strategy foreground') }
         blocker ??= blockerFromError(thrown, this.registry.surface)
       }
-      // Both a returned timeout and a thrown refusal can carry an interrupted drag.
-      if (!outcome.ok && outcome.detail?.partialDelivery === true) outcome = { ...outcome, terminal: true, retryable: false }
+      // Both a returned timeout and a thrown refusal can carry an interrupted drag. Input whose sender says that it may
+      // have landed (a press the app did not confirm, a reply that was lost) is not sent again by another route either.
+      if (!outcome.ok && (outcome.detail?.partialDelivery === true || outcome.detail?.reason === 'delivery_unknown')) outcome = { ...outcome, terminal: true, retryable: false }
       try {
+        // A replacement on any route has a field ref to check. Plain typing only inserts at the caret.
+        if (outcome.ok && submit) unseen = await this.submitSeen(submit.intent, outcome.detail, submit.title)
+        if (outcome.ok && step === 'ax') await this.markAlready(intent, outcome.detail)
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
         if (ctx.verify && attempted && possiblyDelivered(outcome)) {
           verification = await ctx.verify()
-          if (!outcome.ok) outcome = { ...outcome, terminal: true, retryable: false }
+          if (!outcome.ok) {
+            // For input that was sent and not confirmed, the message says what the check found. What that settles is
+            // the caller's to judge: only a check that nothing but the input can satisfy shows that it arrived.
+            const found = outcome.detail?.reason !== 'delivery_unknown' ? undefined
+              : verification.outcome === 'verified' ? 'passed' : verification.outcome === 'failed' ? 'failed' : 'was inconclusive'
+            outcome = { ...outcome, terminal: true, retryable: false, ...(found ? { message: `${outcome.message.replace(/[\s.]*$/, '')}. The check that was asked for ${found}.` } : {}) }
+          }
         }
       } finally {
         try { await after?.(outcome) } catch { /* a cleanup must not hide the outcome */ }
@@ -225,11 +363,14 @@ export class IntentRouter {
         attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
         if (verification && verification.outcome !== 'verified') {
           return finish({ ok: false, backendUsed: step, detail: outcome.detail,
-            error: { code: 'no_effect', retryable: false, message: `Postcondition ${verification.outcome}. Inspect the result before sending more input.` } })
+            error: IntentRouter.notVerified(verification, { what: intent.verb, how: step, effect: outcome.detail?.effect }).toJSON() })
         }
+        if (unseen) return finish({ ok: false, backendUsed: step, detail: outcome.detail, error: unseen.toJSON() })
         return finish({ ok: true, backendUsed: step, ...(outcome.detail ? { detail: outcome.detail } : {}) })
       }
-      attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message })
+      // Another route can end the intent, so an attempt that touched the pasteboard says so in its own entry.
+      const pasteboard = pasteboardOf(outcome.detail)
+      attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message, ...(Object.keys(pasteboard).length ? { detail: pasteboard } : {}) })
       error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
@@ -254,6 +395,7 @@ export class IntentRouter {
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
     if (intent.verb === 'drag' && (empty(intent.from) || empty(intent.to)) && !intent.hint) return 'drag needs from and to, or a hint for a pointer model'
     if (intent.verb === 'set_field' && (empty(intent.target) || typeof intent.text !== 'string')) return 'set_field needs a target and text'
+    if (intent.verb === 'choose' && (empty(intent.target) || typeof intent.text !== 'string' || !intent.text.trim())) return 'choose needs a target and text: the option to choose'
     if (intent.verb === 'menu' && (!Array.isArray(intent.path) || !intent.path.length || intent.path.some(p => typeof p !== 'string' || !p.trim()))) return 'menu needs a path of item names'
     if (intent.verb === 'scroll_until' && !intent.targetText?.trim()) return 'scroll_until needs targetText'
     return undefined
@@ -268,6 +410,8 @@ export class IntentRouter {
         // No route drives a window that another client holds. Any other `busy` (the pointer model's queue) leaves the next one open.
         || thrown.detail?.reason === 'other_client'
         || (typeof thrown.detail?.typedChars === 'number' && thrown.detail.typedChars > 0)
+        // A value that went into another field than the one named: the caller has to see that before more is sent.
+        || thrown.detail?.reason === 'wrong_field'
       return { ok: false, code: thrown.code, message: thrown.message, ...(terminal ? { terminal: true } : {}), ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), ...(thrown.detail ? { detail: thrown.detail } : {}) }
     }
     return fail('failed', thrown instanceof Error ? thrown.message : String(thrown))
@@ -276,6 +420,81 @@ export class IntentRouter {
   // Shared pieces
 
   private helperWindow(window: number): boolean { return window >= 0 && this.registry.helper !== undefined }
+
+  /**
+   * What an accessibility route that reported `no_effect` had nothing to do for, marked on its receipt: a click on
+   * the tab that is already selected or the field that already has the keyboard, a write of the text a field already
+   * holds. The route was let read the tree before it acted. A read that fails leaves the receipt as it is.
+   */
+  private async markAlready(intent: Intent, detail: Record<string, unknown> | undefined): Promise<void> {
+    if (!detail || detail.already === true || detail.effect !== 'no_effect' || typeof detail.ref !== 'string') return
+    const press = intent.verb === 'click' && intent.button !== 'right'
+    if (!press && !(intent.verb === 'set_field' && !intent.submit)) return
+    try {
+      const so = await this.registry.ax?.alreadySo(intent.window, detail.ref, press ? undefined : (intent as SetFieldIntent).text)
+      if (so) Object.assign(detail, { already: true }, so)
+    } catch { /* the act was delivered, and its receipt stands */ }
+  }
+
+  /** A window's title as the helper has it now. Undefined when it does not say: an older helper, a window that has gone. */
+  private async titleOf(window: number): Promise<string | undefined> {
+    if (!this.helperWindow(window)) return undefined
+    try {
+      const reply = await this.registry.helper!.request('window_info', { window })
+      const title = reply.window && typeof reply.window === 'object' ? reply.window.title : undefined
+      return typeof title === 'string' ? title : undefined
+    } catch { return undefined }
+  }
+
+  /**
+   * Whether a submit showed. The helper says how it confirmed a write (`ax_confirm`, or `return`) and leaves the
+   * effect `unknown`: a submit may replace the field, or leave it exactly as it was. Some controls take the confirm
+   * action and do nothing with it, and `ok` for those would be a guess. So after a write by the accessibility route
+   * with no `expect` of the caller's, the field and its window are looked at four times over a second for a sign:
+   *   window_closed  the window has gone
+   *   title_changed  its title is not what it was before the write
+   *   field_gone     the field is no longer in the window
+   *   value_changed  the field no longer holds the text (the helper confirms only a field that holds it)
+   *   focus_left     the keyboard left the field (after `return` only: Return is sent to a field that has it)
+   * A sign is put on the receipt (`submitted`, `sign`, and `effect: changed`) and nothing is returned. With no sign
+   * the answer is the refusal to give: `inconclusive`, since a submit can be taken and show none of these. When the
+   * field cannot be read nothing is claimed either way.
+   */
+  private async submitSeen(intent: SetFieldIntent, detail: Record<string, unknown> | undefined, title: string | undefined): Promise<ScreenRefusal | undefined> {
+    const ax = this.registry.ax, confirmed = detail?.confirmed, ref = detail?.ref
+    if (!ax || !detail || typeof confirmed !== 'string' || typeof ref !== 'string') return undefined
+    const { window, text } = intent
+    const look = async (): Promise<string | false | undefined> => {
+      try {
+        const reply = await this.registry.helper!.request('window_info', { window })
+        const now = reply.window && typeof reply.window === 'object' ? reply.window.title : undefined
+        if (title !== undefined && typeof now === 'string' && now !== title) return 'title_changed'
+      } catch (error) {
+        if (error instanceof ScreenRefusal && error.code === 'no_window') return 'window_closed'
+        // An older helper has no such op, and any other refusal says nothing about the submit: the field decides.
+      }
+      try {
+        const reply = await ax.tree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
+        const element = reply.raw.element
+        if (reply.raw.cached || reply.raw.timed_out || reply.window !== window || !element || typeof element !== 'object' || element.ref !== ref) return undefined
+        if (confirmed === 'return' && element.focused === false) return 'focus_left'
+        const holds = fieldHolds(element, text)
+        return holds === undefined ? undefined : holds ? false : 'value_changed'
+      } catch (error) {
+        if (error instanceof ScreenRefusal && error.code === 'stale_ref') return 'field_gone'
+        if (error instanceof ScreenRefusal && error.code === 'no_window') return 'window_closed'
+        return undefined
+      }
+    }
+    for (const rest of [0, 150, 300, 450]) {
+      await this.sleep(rest)
+      const sign = await look()
+      if (sign === undefined) return undefined
+      if (sign) { Object.assign(detail, { submitted: true, sign, effect: 'changed' }); return undefined }
+    }
+    return new ScreenRefusal('inconclusive', `Submit not seen: it was sent (${confirmed === 'return' ? 'Return' : 'the confirm action'}) and nothing shows that the app took it. The field still holds the text${confirmed === 'return' ? ' and the keyboard' : ''}, and its window is open${title !== undefined ? ' under the same title' : ''}. It may have worked: read the window before sending it again, or give the step an expect that tells.`,
+      { retryable: false, detail: { reason: 'submit_not_seen', confirmed } })
+  }
 
   /** An act's reply as an outcome: input another window took did not reach its target. */
   private acted(result: ActResult, extra: Record<string, unknown> = {}): Outcome {
@@ -287,10 +506,17 @@ export class IntentRouter {
       ...(result.restoration ? { restoration: result.restoration } : {}),
       ...(result.clipboardChanged ? { clipboardChanged: true } : {}),
       ...(result.acted ? { acted: result.acted } : {}),
+      ...(result.tried ? { tried: result.tried } : {}),
       ...(result.tookFocus !== undefined ? { tookFocus: result.tookFocus } : {}),
       ...(result.targetAlreadyFront ? { targetAlreadyFront: true } : {}),
       ...(result.tookFocus && result.methodUsed !== 'foreground' && result.focusRestored !== undefined ? { focusRestored: result.focusRestored } : {}),
+      ...(result.focusClick ? { focusClick: true } : {}),
+      ...(result.focusConfirmed === false ? { focusConfirmed: false } : {}),
+      ...(result.caretAtEnd !== undefined ? { caretAtEnd: result.caretAtEnd } : {}),
       ...(result.effect ? { effect: result.effect } : {}),
+      ...(result.basis ? { basis: result.basis } : {}),
+      // How the helper sent a submit: the field's own confirm action (`ax_confirm`), or Return (`return`).
+      ...(typeof result.raw.confirmed === 'string' ? { confirmed: result.raw.confirmed } : {}),
       ...(result.chromeOpened ? { chromeOpened: result.chromeOpened } : {}),
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
       ...extra,
@@ -386,19 +612,21 @@ export class IntentRouter {
       case 'click': return this.clickRoutes(intent, ctx)
       case 'drag': return this.dragRoutes(intent, ctx)
       case 'set_field': return this.setFieldRoutes(intent, ctx)
+      case 'choose': return this.chooseRoutes(intent, ctx)
       case 'menu': return this.menuRoutes(intent, ctx)
       default: return this.scrollRoutes(intent, ctx)
     }
   }
 
-  /** The window in front right now, when it belongs to another app than `window` does: what to put back afterwards. */
+  /**
+   * The window in front right now, when it is not `window` itself: what to put back afterwards. Another app's window
+   * gets its app's place back. Another window of the target's own app, in front, is the document the person is in:
+   * a menu command needs the target as the key window, and left there it would have swapped the two for good.
+   */
   private async frontWindow(window: number): Promise<number | undefined> {
     try {
-      const all = await this.registry.helper!.windows()
-      const target = all.find(w => w.window === window), front = all.find(w => w.front)
-      if (!front || front.window === window) return undefined
-      const sameApp = target !== undefined && (target.pid !== undefined ? target.pid === front.pid : Boolean(target.bundle) && target.bundle === front.bundle)
-      return sameApp ? undefined : front.window
+      const front = (await this.registry.helper!.windows()).find(w => w.front)
+      return front && front.window !== window ? front.window : undefined
     } catch { return undefined }
   }
 
@@ -420,13 +648,32 @@ export class IntentRouter {
       return this.acted(checked, { ...extra, ...(checked.incidentalChange ? { incidentalChange: true } : {}) })
     }
     const instruction = intent.hint ?? (describeTarget(t) ? `${intent.button === 'right' ? 'Right-click' : (intent.count ?? 1) > 1 ? 'Double-click' : 'Click'} ${describeTarget(t)}` : undefined)
+    // The same intent would start with the same route again, so the message names the next route that can take this
+    // target, or the one that was used where there is no other.
+    const strategyAfter = (step: RouteStep): string => {
+      if (step === 'window_event' || step === 'foreground') return 'foreground'
+      return this.helperWindow(window) && (t.point || named(t)) ? 'event' : step
+    }
+    // A click goes out once per intent unless what comes back says that it did nothing. `known` is what the route
+    // knows about its target, such as the ref: it is in the answer either way, so a check after a click that was not
+    // confirmed looks where one after a confirmed click does.
+    const sent = async (step: RouteStep, click: Promise<ActResult | void>, known: Record<string, unknown> = {}): Promise<Outcome> => {
+      try {
+        const result = await click
+        return result ? clicked(result, known) : ok(known)
+      } catch (thrown) {
+        const unconfirmed = unconfirmedClick(thrown, step, strategyAfter(step), known)
+        if (unconfirmed) return unconfirmed
+        throw thrown
+      }
+    }
     const eventRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
       run: async () => {
         const target = await this.helperTarget(window, t)
         if (!target) return notFound(describeTarget(t) ?? 'the target')
-        return clicked(await backend!.click(window, target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }))
+        return sent(step, backend!.click(window, target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }))
       },
     })
     return {
@@ -438,7 +685,7 @@ export class IntentRouter {
         run: async () => {
           const ref = await this.axRef(window, t)
           if (!ref) return notFound(describeTarget(t) ?? 'the element')
-          return clicked(intent.button === 'right' ? await r.ax!.action(window, ref, 'menu', ctx.lease) : await r.ax!.press(window, ref, ctx.lease), { ref })
+          return sent('ax', intent.button === 'right' ? r.ax!.action(window, ref, 'menu', ctx.lease) : r.ax!.press(window, ref, ctx.lease), { ref })
         },
       },
       cdp: {
@@ -449,8 +696,7 @@ export class IntentRouter {
           const [query] = await this.cdpQueries(window, ctx, t)
           const at = await cdp.locate(query!)
           if (!at) return notFound(describeTarget(t) ?? 'the element')
-          await cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) })
-          return ok({ point: { x: at.x, y: at.y } })
+          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }), { point: { x: at.x, y: at.y } })
         },
       },
       vla: {
@@ -512,9 +758,88 @@ export class IntentRouter {
 
   private setFieldRoutes(intent: SetFieldIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
     const { window, text } = intent, t = spec(intent.target), r = this.registry
+    // What the field held once its accessibility write was known to have changed nothing. What a route types lands
+    // at the caret, beside what the field holds, so after such a write only a field that reads empty is typed into.
+    let ignored: string | undefined
+    // The same text whatever its line ends and however its accented letters are composed.
+    const plain = (s: string) => s.normalize('NFC').replace(/\r\n?/g, '\n')
+    /** How far what the field holds is from the text. Lengths only, never the text. */
+    const lengths = (value: string) => ({ expectedLength: plain(text).length, actualLength: plain(value).length })
+    /**
+     * The write changed nothing, nothing was sent after it, and the field does not hold the text. The same call
+     * would be ignored again, so it is not retryable: another route goes on from it, and the message names what
+     * works. This is not `value_mismatch`, which is a field that changed.
+     */
+    const unwritten = (how: string, ref: string, value: string, message: string): Outcome => (
+      { ok: false, code: 'no_effect', message, retryable: false, detail: { reason: 'write_ignored', effect: 'no_effect', methodUsed: how, ref, ...lengths(value) } })
+    /**
+     * The field read empty after the write it ignored and cannot be read now, so nothing is typed: empty is not
+     * known any more. Nothing was sent since the write, and a read can work the next time, so the same call is safe
+     * to send again.
+     */
+    const unread = (ref: string): Outcome => ({ ok: false, code: 'unavailable', terminal: true, retryable: true, detail: { reason: 'value_unknown', methodUsed: 'ax', ref },
+      message: 'The field ignored the write and could not be read again before typing, so nothing was typed. Read the window, then send this set_field again.' })
+    /**
+     * What the field holds, when it can be read: the text, or something else. An app that shows a write late gets
+     * a moment before something else is believed, since typing on top of a write that did land would double the
+     * text. `late` is the text showing at a look after the first.
+     */
+    const look = async (ref: string): Promise<{ holds: true; late: boolean } | { holds: false; value: string } | undefined> => {
+      for (let again = 2; ; again--) {
+        const value = await r.ax?.fieldValue(window, ref)
+        if (value === undefined) return undefined
+        if (plain(value) === plain(text)) return { holds: true, late: again < 2 }
+        if (!again) return { holds: false, value }
+        await this.sleep(150)
+      }
+    }
+    /**
+     * The text went out, `how` says which way, and the field does not hold it. Another route would only add to it,
+     * and so would the same call again, so the intent ends and is not retryable. `before` is what the field held
+     * when the text went. The helper refuses these two cases itself when it sees them: a field that reads as it did
+     * before, and one that changed without the text. The code, the reason and the fields here are the helper's.
+     */
+    const spent = (how: string, ref: string, before: string, value: string, pasted = how === 'ax_menu'): Outcome => {
+      const went = pasted ? 'The text was pasted' : how === 'ax' ? 'The text was written' : 'Keys were sent for the text'
+      const { expectedLength, actualLength } = lengths(value)
+      return plain(value) === plain(before)
+        ? { ok: false, code: 'unavailable', terminal: true, retryable: false, detail: { reason: 'delivery_unknown', methodUsed: how, ref },
+            message: `${went}, and the field reads as it did before. The input went somewhere else, was dropped, or the field shows the text in its own form. Read the window before sending it again.` }
+        : { ok: false, code: 'unavailable', terminal: true, retryable: false, detail: { reason: 'value_mismatch', methodUsed: how, ref, expectedLength, actualLength },
+            message: `${went}, and the field changed without holding it (${actualLength} characters now, ${expectedLength} sent). Input was dropped or the field altered it. Read the field before sending more input.` }
+    }
+    /**
+     * With submit, the field holds the text after all and nothing was submitted: the helper refused to submit a
+     * field that did not hold it yet. Nothing is typed, and the same call again submits what the field holds.
+     */
+    const unsubmitted = (ref: string): Outcome => ({ ok: false, code: 'unavailable', terminal: true, retryable: true, detail: { reason: 'not_submitted', methodUsed: 'ax', ref },
+      message: 'The field holds the text now, later than its write was checked, and nothing was submitted. Send this set_field again: it submits what the field holds.' })
+    // An act that carries the text, and the two refusals of it that end the intent. A repair inside the helper that
+    // left other text in the field is refused as a mismatch, and typing on top of that text by another route would
+    // make it worse. And text that may have been delivered would be in the field twice if another route typed it.
+    const sent = async (act: Promise<ActResult>, then: (result: ActResult) => Outcome | Promise<Outcome>): Promise<Outcome> => {
+      let result: ActResult
+      try { result = await act } catch (thrown) {
+        if (!(thrown instanceof ScreenRefusal)) throw thrown
+        if (mayHaveArrived(thrown)) {
+          return { ok: false, code: thrown.code, terminal: true, retryable: false, detail: { ...thrown.detail, reason: 'delivery_unknown' },
+            message: `${thrown.message.replace(/[\s.]*$/, '')}. No other route was tried: the text may have been delivered, and another route would send it a second time.` }
+        }
+        if (thrown.detail?.reason !== 'value_mismatch') throw thrown
+        return { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail }
+      }
+      // A refusal built from this act's result keeps what the act did to the pasteboard, as its own result would.
+      const outcome = await then(result), pasteboard = pasteboardOf(result)
+      return outcome.ok || !Object.keys(pasteboard).length ? outcome : { ...outcome, detail: { ...outcome.detail, ...pasteboard } }
+    }
     const typeRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
-      skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
+      skip: () => this.noHelper(window, backend, step)
+        ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' as const })
+        // Keys for no text are no keys, and a submit after them would send what the field still holds.
+        ?? (text === '' ? { reason: `${step} types the text, and an empty text types nothing: it cannot empty a field`, code: 'bad_request' as const } : undefined)
+        // Not attempted, so nobody is asked for the foreground on the way to a refusal.
+        ?? (ignored ? { reason: `the field holds text, and ${step} types at the caret, which would add to it` } : undefined),
       run: async () => {
         const target = t.point ? { point: t.point } : await this.axRef(window, t, { prefer: FIELD_ROLES }).then(ref => ref ? { ref } : undefined)
         if (!target) return notFound(describeTarget(t) ?? 'the field')
@@ -524,7 +849,30 @@ export class IntentRouter {
           if (click.blockedBy) return this.acted(click)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
         }
-        return this.acted(await backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }))
+        // The field read empty when its write was checked. An approval can lie between that and this route, so the
+        // field is looked at once more, and typed into only if it still reads empty.
+        if (ignored !== undefined && 'ref' in target) {
+          const now = await r.ax?.fieldValue(window, target.ref)
+          // The write showed after all, so there is nothing to type. With submit that is not the whole intent.
+          if (now !== undefined && plain(now) === plain(text)) return intent.submit ? unsubmitted(target.ref) : ok({ ref: target.ref, effect: 'changed' })
+          if (now === undefined) return unread(target.ref)
+          // The write showed late and in another form, or somebody else is in the field. Nothing is typed.
+          if (now !== '') return spent('ax', target.ref, ignored, now)
+        }
+        // Typing adds to what a field holds. A helper that can replace it by keys is asked for that, and reads the
+        // field back itself: ok from it means the field holds the text.
+        const replaces = 'ref' in target && r.helper?.port.state().hello?.capabilities?.set_value_keys === true
+        const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }
+        return sent(replaces ? backend!.setValue(window, target.ref, text, options) : backend!.type(window, text, { target, ...options }), async typed => {
+          const outcome = this.acted(typed, intent.submit && replaces ? { ref: target.ref } : {})
+          // A Tab or a Return in the text moves on from the field, and so does a submit: its value says nothing then.
+          if (ignored === undefined || !outcome.ok || !('ref' in target) || intent.submit || /[\t\r\n]/.test(text)) return outcome
+          const seen = await look(target.ref)
+          if (!seen) return outcome
+          // The field read empty before the keys and holds the text now: they changed it, whatever the helper saw.
+          if (seen.holds) return { ...outcome, detail: { ...outcome.detail, effect: 'changed' } }
+          return spent(typed.methodUsed, target.ref, '', seen.value, typed.methodUsed === 'ax_menu' || typed.raw.fallback === 'paste')
+        })
       },
     })
     return {
@@ -534,7 +882,44 @@ export class IntentRouter {
         run: async () => {
           const ref = await this.axRef(window, t, { prefer: FIELD_ROLES })
           if (!ref) return notFound(describeTarget(t) ?? 'the field')
-          return this.acted(await r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}) }), { ref })
+          // Without submit the helper may repair a write that a field ignores. With submit it refuses such a write
+          // itself, before anything is submitted. A pinned strategy ax stays a plain accessibility write.
+          const repair = !intent.submit && intent.strategy !== 'ax'
+          const write = sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}) }), async wrote => {
+            const outcome = this.acted(wrote, { ref })
+            // No change is what a field that already held the text reports, and what one that ignored the write
+            // reports. Its value tells the two apart, when it can be read.
+            if (!outcome.ok || intent.submit || wrote.effect !== 'no_effect') return outcome
+            const seen = await look(ref)
+            if (!seen) return outcome
+            // Nothing changed because the field already held the text: nothing needed doing, and the result says
+            // so. A field that shows the text only at a later look, or that the helper had to repair, did not hold
+            // it before, so the write changed it.
+            const typed = wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu'
+            if (seen.holds) return seen.late || typed || wrote.raw.fallback !== undefined ? this.acted({ ...wrote, effect: 'changed' }, { ref }) : this.acted(wrote, { ref, already: true })
+            // The helper's repair typed or pasted the text already, and the field kept what it had.
+            if (typed) return spent(wrote.methodUsed, ref, seen.value, seen.value)
+            ignored = seen.value
+            // An empty field can be typed into by the next route. One that holds text cannot: the keys would add to
+            // it. The typing routes stand aside then, and this miss says what does replace a field's text. Either
+            // way it names what works, since the same call would only be ignored again.
+            const unpinned = intent.strategy === 'ax' ? ' without strategy ax' : ''
+            return unwritten(wrote.methodUsed, ref, seen.value, seen.value === ''
+              ? `The field ignored the write: its value did not change and is not the text that was sent. Another route can type it${unpinned ? `: send this set_field${unpinned}` : ''}.`
+              : `The field ignored the write: its value did not change and is not the text that was sent. Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${unpinned}.`)
+          })
+          if (!intent.submit) return write
+          // With submit the helper reads the field itself and refuses to submit one that did not take the text. That
+          // is an ignored write too, and the routes after it type at the caret all the same. The helper says it in
+          // words only.
+          return write.catch(async thrown => {
+            if (thrown instanceof ScreenRefusal && thrown.detail?.helper === true && /did not accept the text/.test(thrown.message)) {
+              const seen = await look(ref)
+              if (seen?.holds) return unsubmitted(ref)
+              if (seen) ignored = seen.value
+            }
+            throw thrown
+          })
         },
       },
       cdp: {
@@ -554,16 +939,113 @@ export class IntentRouter {
     }
   }
 
+  // choose: the helper's own verb, in the background and then, where a menu has to open, with the window in front
+
+  private chooseRoutes(intent: ChooseIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+    const { window, text } = intent, t = spec(intent.target), r = this.registry
+    const lease = ctx.lease ? { lease: ctx.lease } : {}
+    const route = (step: 'ax' | 'foreground', send: (ref: string) => Promise<ActResult>): Route => ({
+      step,
+      skip: () => this.noHelper(window, step === 'ax' ? r.ax : r.foreground, step) ?? (named(t) ? undefined : { reason: `${step} needs a ref, a role or a name`, code: 'bad_request' }),
+      run: async () => {
+        // Both routes look the same way, so one miss is the answer. A name that fits several dropdowns alike, or
+        // only things that hold no options, is not resolved by taking the first: nothing is sent.
+        const aim = await this.choiceRef(window, t)
+        if (!aim) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
+        if (!('ref' in aim)) return fail('not_found', aim.message, { terminal: true, detail: aim.detail })
+        const ref = aim.ref
+        let result: ActResult
+        try { result = await send(ref) } catch (thrown) { return this.chooseRefused(thrown, step, ref) }
+        const outcome = this.acted(result, { ref, ...result.choice })
+        const choice = result.choice
+        // Sent, and the control still shows what it showed. Nothing was seen to change, and still the option may
+        // have acted (it can be a command, and the control then shows what it showed): it is not sent another way.
+        if (outcome.ok && choice?.verified === false && result.effect === 'no_effect') {
+          return { ok: false, code: 'no_effect', terminal: true, retryable: false, detail: outcome.detail,
+            message: `"${choice.chosen}" was sent once and nothing was seen to change: the control shows "${choice.valueAfter}". It is not sent again. Read the control before choosing again.` }
+        }
+        return outcome
+      },
+    })
+    return {
+      // Auto leaves the method to the helper, which may type a filter into a combo box's field or click an option.
+      // Pinned to ax it sends no key and no pointer event.
+      ax: route('ax', ref => r.ax!.choose(window, ref, text, { ...lease, ...(intent.strategy === 'ax' ? { axOnly: true } : {}) })),
+      foreground: route('foreground', ref => r.foreground!.send({ act: 'action', name: 'choose', window, target: { ref }, text, ...lease })),
+    }
+  }
+
+  /** The dropdown a target means: its ref as given, or the one dropdown its name fits (see choiceTarget). */
+  private async choiceRef(window: number, t: TargetSpec): Promise<ReturnType<typeof choiceTarget>> {
+    if (t.ref) return { ref: t.ref }
+    const ax = this.registry.ax
+    if (!ax || !(words(t) || t.role)) return undefined
+    const query = { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }
+    return choiceTarget(await ax.findAll(window, query), query)
+  }
+
+  /**
+   * A choose that did not come back with a choice, as the route's outcome. An option is sent once per intent: it may
+   * be a command, and a control may act on every change. So the next route runs only after a refusal that says no
+   * option was sent and that another route may do better: one of the reasons in CHOOSE_GOES_ON, or `retryable`
+   * (nothing at all was sent, and the same call may work). A text that fits no option, several, or only part of
+   * one is `not_found`, with what the helper read. Every other refusal of the helper ends the intent, above all one
+   * that follows a step that may have chosen (`reason: delivery_unknown`), and so does a request whose answer never
+   * came.
+   */
+  private chooseRefused(thrown: unknown, step: RouteStep, ref: string): Outcome {
+    if (!(thrown instanceof ScreenRefusal) || replyLost(thrown)) {
+      return {
+        ok: false, code: thrown instanceof ScreenRefusal ? thrown.code : 'failed', terminal: true, retryable: false,
+        message: `The option may have been chosen: ${step} sent the request once and no answer came back. No other route was tried. Read the control before choosing again. (${thrown instanceof Error ? thrown.message : String(thrown)})`,
+        detail: { ref, reason: 'delivery_unknown' },
+      }
+    }
+    const refused = this.fromThrown(thrown)
+    // A refusal of the session itself (policy, a lease) came before anything was written to the helper.
+    if (refused.ok || refused.detail?.helper !== true) return refused
+    // The helper names why nothing was chosen. A text that singles out no option is no reason to bring the window
+    // forward and look again: the list would be the same one.
+    const reason = String(refused.detail.reason ?? '')
+    if (CHOOSE_NOT_FOUND.has(reason)) return { ...refused, code: 'not_found', terminal: true, retryable: false }
+    if (refused.retryable === true || CHOOSE_GOES_ON.has(reason)) return refused
+    return { ...refused, terminal: true, retryable: false }
+  }
+
   // menu: ax menu bar -> pointer model, one instruction per level -> the app brought forward and the ax walk again
 
   private menuRoutes(intent: MenuIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, path } = intent, r = this.registry
     const explicit = intent.strategy === 'vla'
+    const lease = ctx.lease ? { lease: ctx.lease } : {}
+    // A name that is not in its menu is not there: the walk's own words say so, and what the menu has instead.
+    const missing = (thrown: unknown): Outcome => {
+      if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'stale_ref' || typeof thrown.detail?.missing !== 'string') throw thrown
+      return { ok: false, code: 'not_found', message: thrown.message, retryable: false, detail: thrown.detail }
+    }
+    // The path's last item was pressed and the press was not confirmed: the walk says so (delivery_unknown). The
+    // command may have run, so the intent ends there, and no other route walks the path to press it a second time.
+    const unconfirmed = (thrown: unknown): Outcome | undefined => thrown instanceof ScreenRefusal && thrown.detail?.reason === 'delivery_unknown'
+      ? { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail } : undefined
+    // Set once the menus were read and a name was not in them. A mistyped name is no reason to take the foreground.
+    let unnamed = false
+    // Set once a route has walked the path, so that the foreground route knows when it is the first to read it.
+    let walked = false
     return {
       ax: {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax'),
-        run: async () => this.acted(await r.ax!.menu(window, path, ctx.lease), { path }),
+        run: async () => {
+          walked = true
+          try { return this.acted(await r.ax!.menu(window, path, lease), { path }) }
+          catch (thrown) {
+            const sent = unconfirmed(thrown)
+            if (sent) return sent
+            const outcome = missing(thrown)
+            unnamed = true
+            return outcome
+          }
+        },
       },
       vla: {
         step: 'vla',
@@ -577,11 +1059,15 @@ export class IntentRouter {
       },
       foreground: {
         step: 'foreground',
-        skip: () => this.noHelper(window, r.foreground, 'foreground') ?? (r.ax ? undefined : { reason: 'walking the menu bar needs the ax backend' }),
+        skip: () => this.noHelper(window, r.foreground, 'foreground') ?? (r.ax ? undefined : { reason: 'walking the menu bar needs the ax backend' })
+          ?? (unnamed ? { reason: 'a name that is not in its menu is not sought again in front' } : undefined),
         // The menu bar is not part of the window, so there is no window point to click. What the foreground adds is
         // an active app: macOS disables some menu items while their app is in the background, and enables them once
         // it is in front. So the window comes forward, the accessibility walk runs again, and focus goes back.
         run: async () => {
+          // Asked for by name, this route is the first to read the path. What is refused wherever the app stands (a
+          // nameless item, the Apple menu, a path that ends at a menu) is refused here, before the window comes forward.
+          if (!walked) await r.ax!.checkMenuPath(window, path)
           // A helper that owns handback restores once, after the entire hold. An extra focus act here
           // would dismiss menus between steps and could override a user switch.
           const handback = (ctx.foregroundLease || ctx.guarded) && r.helper?.port.state().hello?.capabilities?.foreground_restore === true
@@ -592,12 +1078,9 @@ export class IntentRouter {
           let focusRestored: boolean | undefined
           try {
             await this.sleep(this.options.focusSettleMs ?? 150)
-            try { outcome = this.acted(await r.ax!.menu(window, path, ctx.lease), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
-            catch (thrown) {
-              const missing = thrown instanceof ScreenRefusal && thrown.code === 'stale_ref' ? thrown.detail?.missing : undefined
-              if (typeof missing !== 'string') throw thrown
-              outcome = notFound(`menu item "${missing}"`)
-            }
+            // The same walk as the ax route, told that the app is in front: an item still disabled is then the app's own state.
+            try { outcome = this.acted(await r.ax!.menu(window, path, { ...lease, front: true }), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
+            catch (thrown) { outcome = unconfirmed(thrown) ?? missing(thrown) }
           } finally {
             // Whatever the walk came to, the app that was in front gets its place back.
             if (before !== undefined) focusRestored = await r.foreground!.focusWindow(before, ctx.foregroundLease ?? ctx.lease).then(() => true, () => false)

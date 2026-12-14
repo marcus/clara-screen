@@ -26,12 +26,13 @@ final class ClipboardTests: XCTestCase {
     put(1, .rtf, [1, 2])
     put(1, .html, [3, 4])
     put(2, .png, [5, 6])
-    // Written past AppKit: let it see both items before a test reads the board through it.
-    _ = board.settledItems { $0.count == 2 }
+    // Written past AppKit, which hears of it a moment late: let it see both items before a test reads the board.
+    let deadline = Date().addingTimeInterval(2)
+    while board.pasteboardItems?.count != 2, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
   }
 
   private func checkSeed(_ board: NSPasteboard) throws {
-    let items = try XCTUnwrap(board.settledItems { $0.count == 2 })
+    let items = try XCTUnwrap(board.pasteboardItems)
     XCTAssertEqual(items.count, 2)
     XCTAssertEqual(items.first?.types, [.rtf, .html])
     XCTAssertEqual(items.first?.data(forType: .rtf), Data([1, 2]))
@@ -92,7 +93,7 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(result.text, "delayed")
       XCTAssertEqual(result.restoration, .restored)
       XCTAssertEqual(calls, 1)
-      XCTAssertTrue(board.settledItems()?.isEmpty == true)
+      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
     }
   }
 
@@ -150,7 +151,7 @@ final class ClipboardTests: XCTestCase {
       guard case .failure(let failure) = result else { return XCTFail() }
       XCTAssertEqual(failure.code, .tooLarge)
       XCTAssertEqual(failure.restoration, .restored)
-      XCTAssertTrue(board.settledItems()?.isEmpty == true)
+      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
     }
   }
 
@@ -184,6 +185,210 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(failure.restoration, .skippedChanged)
       XCTAssertEqual(board.string(forType: .string), "later")
     }
+  }
+
+  // A restore goes through Pasteboard Manager, and AppKit hears of that a moment late. Until it has, the next
+  // operation reads the board as it was staged. When restore returns before then, the second of these two fails
+  // within a few rounds and the first in most runs.
+  func testPastesBackToBackKeepTheOwnersText() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      board.setString("the owner's text", forType: .string)
+      let clipboard = Clipboard(on: board)
+      for round in 0..<300 {
+        let paste = try clipboard.paste("staged \(round)") { nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+      }
+      XCTAssertEqual(board.string(forType: .string), "the owner's text")
+    }
+  }
+
+  func testAppKitHasSeenARestoreWhenItReturns() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      for round in 0..<200 {
+        var staged = 0
+        let paste = try clipboard.paste("staged \(round)") { staged = board.changeCount; return nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+        XCTAssertNotEqual(board.changeCount, staged, "round \(round): AppKit still shows the staged board")
+        XCTAssertTrue(board.pasteboardItems?.isEmpty == true, "round \(round): the board was empty before the paste")
+      }
+    }
+  }
+
+  // The count AppKit reports moves when a restore clears the board, and the items go back after that. A read of
+  // the board in between (another request's thread can make one) leaves AppKit holding the part that was back by
+  // then, at the new count. When restore returns on the count alone, the next paste saves that part as the owner's
+  // and the owner loses the rest for good: this fails in the first rounds.
+  func testAReadInsideARestoreDoesNotCostTheOwnerAnItem() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      seed(board)
+      var puts = 0
+      let clipboard = Clipboard(on: board, afterPut: {
+        puts += 1
+        if puts == 1 { _ = board.types }
+      })
+      for round in 0..<60 {
+        puts = 0
+        let paste = try clipboard.paste("staged \(round)") { nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+        XCTAssertEqual(board.pasteboardItems?.map(\.types), [[.rtf, .html], [.png]], "round \(round)")
+      }
+      try checkSeed(board)
+    }
+  }
+
+  // Once the restore has put everything back, someone else may write the board before AppKit has shown it. What
+  // AppKit shows from then on is theirs, so a restore that kept waiting for its own items would wait its whole
+  // quarter second for nothing, on every such paste: these take about that long each when it does.
+  func testAWriteByAnotherRightAfterARestoreDoesNotHoldThePasteUp() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      seed(board)
+      var calls = 0
+      let clipboard = Clipboard(on: board, afterPut: {
+        calls += 1
+        guard calls == 4 else { return }   // three representations went back; the fourth call is "all back"
+        board.clearContents()
+        board.setString("another's", forType: .string)
+      })
+      let clock = ContinuousClock()
+      for round in 0..<8 {
+        calls = 0
+        seed(board)
+        var restoration: Clipboard.Restoration?
+        let took = try clock.measure { restoration = try clipboard.paste("staged \(round)") { nil }.get().restoration }
+        XCTAssertEqual(restoration, .restored, "round \(round)")
+        XCTAssertEqual(board.string(forType: .string), "another's", "round \(round): the later write stands")
+        XCTAssertLessThan(took, .milliseconds(150), "round \(round): waited for items that could not come back")
+      }
+    }
+  }
+
+  // AppKit's pasteboard is not built for two threads. Every act reads the board's change count before and after,
+  // on its own request thread, while another request may be pasting. Without one lock around every use of the
+  // board this crashes inside AppKit within a few hundred pastes.
+  func testAnActOnAnotherThreadDoesNotCrashAPaste() {
+    withBoard { board in
+      board.setString("the owner's text", forType: .string)
+      let clipboard = Clipboard(on: board)
+      let pasting = NSLock()
+      pasting.lock()
+      let readerDone = DispatchSemaphore(value: 0)
+      Thread.detachNewThread {
+        while !pasting.try() { _ = try? clipboard.trackingChanges { [:] } }
+        pasting.unlock()
+        readerDone.signal()
+      }
+      var notRestored = 0
+      for round in 0..<600 where (try? clipboard.paste("staged \(round)") { nil }.get())?.restoration != .restored {
+        notRestored += 1
+      }
+      pasting.unlock()
+      readerDone.wait()
+      XCTAssertEqual(notRestored, 0)
+      XCTAssertEqual(board.string(forType: .string), "the owner's text")
+    }
+  }
+
+  /// Holds the board on another thread until the returned closure is called (three seconds at most, so a test
+  /// that waits for it fails instead of hanging), as an operation does while it saves a large board or one whose
+  /// owner supplies its data late.
+  private func holdBoard() -> () -> Void {
+    let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+      Clipboard.onBoard {
+        held.signal()
+        _ = release.wait(timeout: .now() + 3)
+      }
+      done.signal()
+    }
+    held.wait()
+    return {
+      release.signal()
+      done.wait()
+    }
+  }
+
+  // The count around an act is read for a flag. No act waits for another caller's clipboard to report a flag.
+  func testAnActDoesNotWaitForAnotherCallersClipboard() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      let letGo = holdBoard()
+      defer { letGo() }
+      let start = Date()
+      let result = try clipboard.trackingChanges { [:] }
+      XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+      XCTAssertNil(result["clipboard_changed"])
+    }
+  }
+
+  // An act that pasted says so, also when the board is held by then and the count cannot be read.
+  func testAnActReportsItsOwnPasteWhenItCannotLookAtTheCount() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      var letGo: (() -> Void)?
+      defer { letGo?() }
+      let result = try clipboard.trackingChanges {
+        _ = try clipboard.paste("fixture") { nil }.get()
+        letGo = self.holdBoard()
+        return [:]
+      }
+      XCTAssertEqual(result["clipboard_changed"] as? Bool, true)
+    }
+  }
+
+  // A section that reads late data can hold the board for seconds. Once it has outlasted a moment, nothing queues
+  // behind it: twenty acts beside it take no time at all, where each used to wait a moment twice.
+  func testAnActDoesNotQueueBehindALongClipboardOperation() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      let letGo = holdBoard()
+      defer { letGo() }
+      Thread.sleep(forTimeInterval: Clipboard.moment * 2)
+      let start = Date()
+      for _ in 0..<20 { XCTAssertNil(try clipboard.trackingChanges { [:] }["clipboard_changed"]) }
+      XCTAssertLessThan(Date().timeIntervalSince(start), Clipboard.moment * 4)
+    }
+  }
+
+  // A Copy that this thread sent changed the board. When it is not put back (the board changed again), the act
+  // still says so, also when the count cannot be read by then.
+  func testAnActReportsItsOwnCopyWhenItCannotLookAtTheCount() throws {
+    try withBoard { board in
+      var pauses = 0
+      let clipboard = Clipboard(on: board, pause: {
+        pauses += 1
+        if pauses == 1 { board.clearContents(); board.setString("another's", forType: .string) }
+      })
+      var letGo: (() -> Void)?
+      defer { letGo?() }
+      let result = try clipboard.trackingChanges {
+        let copy = clipboard.copy { board.clearContents(); board.setString("copied", forType: .string) }
+        guard case .failure(let failure) = copy else { XCTFail("the board changed again, so the copy is not read"); return [:] }
+        XCTAssertEqual(failure.restoration, .skippedChanged)
+        letGo = self.holdBoard()
+        return [:]
+      }
+      XCTAssertEqual(result["clipboard_changed"] as? Bool, true)
+    }
+  }
+
+  // AppKit writes the general pasteboard for a Copy in this app's own windows, on the main thread. It takes the
+  // board like every other use, and does not wait for an agent's operation.
+  func testACopyInThisAppsWindowsTakesTheBoard() throws {
+    var sent = 0
+    let send = { sent += 1; return true }
+    let letGo = holdBoard()
+    let start = Date()
+    XCTAssertFalse(Clipboard.copySelection(send))
+    XCTAssertEqual(sent, 0, "nothing reaches AppKit while another thread is on the board")
+    XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    letGo()
+    XCTAssertTrue(Clipboard.copySelection(send))
+    XCTAssertEqual(sent, 1)
   }
 
   func testThrowIsRedactedAndNestedAccessFailsWithoutBlocking() throws {

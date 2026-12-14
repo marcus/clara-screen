@@ -51,6 +51,7 @@ final class MacPlatform: Platform {
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }
   func blockers(_ w: WindowInfo) -> [Blocker] { Windows.blockers(w) }
   func chromeWindows() -> Set<UInt32> { Windows.chromeWindows() }
+  func appWindows(pid: Int32) -> Set<UInt32> { Windows.appWindows(pid: pid) }
   func keyboardFocusPid() -> Int32? { Focus.keyboardPid() }
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision {
     overlay.requestForegroundApproval(agent: agent, reason: reason, timeout: timeout)
@@ -72,7 +73,10 @@ final class MacPlatform: Platform {
   /// AXValue typed for the control: its current value's type and its role decide between a number, a boolean and
   /// text, so "true" checks a checkbox and "0.5" moves a slider. Follows vercel-labs/agent-desktop (Apache-2.0),
   /// chain_value_write.rs.
-  func setValue(_ e: El, _ s: String) -> AXOutcome {
+  func setValue(_ e: El, _ s: String) -> AXOutcome { setValue(e, s, otherKind: false) }
+  /// `otherKind` writes a number control's value as the kind the first write did not: text for a number, or the
+  /// reverse. A web page's number input holds text and is emptied by a number.
+  func setValue(_ e: El, _ s: String, otherKind: Bool) -> AXOutcome {
     if Self.isFileName(e) { return Self.fileNameRefusal }
     let role = AX.attr(e.e, kAXRoleAttribute) as? String ?? "", subrole = AX.attr(e.e, kAXSubroleAttribute) as? String ?? ""
     // A secure field's current value is never read; it takes text.
@@ -85,8 +89,8 @@ final class MacPlatform: Platform {
       default: current = .none
       }
     }
-    guard let v = ValueCoercion.coerce(s, role: role, subrole: subrole, current: current) else {
-      return .unsupported("\"\(AXTree.clean(s, 20))\" is not a value for \(AXTree.shortRole(role))")
+    guard let v = ValueCoercion.coerce(s, role: role, subrole: subrole, current: current, otherKind: otherKind) else {
+      return .unsupported(otherKind ? "\(AXTree.shortRole(role)) takes one kind of value" : "\"\(AXTree.clean(s, 20))\" is not a value for \(AXTree.shortRole(role))")
     }
     return setAttribute(e, kAXValueAttribute, v)
   }
@@ -136,6 +140,17 @@ final class MacPlatform: Platform {
     return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
   }
 
+  /// Whether a field reports the whole of its text as selected: its selected range starts at 0 and is as long as
+  /// its text, which is not empty. nil when it reports no selected range. A password field is never asked.
+  func selectionCovers(_ e: El) -> Bool? {
+    if AX.isSecure(e.e) { return nil }
+    var range = CFRange(location: -1, length: -1)
+    guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
+          AXValueGetValue(got as! AXValue, .cfRange, &range) else { return nil }
+    let count = (AX.attr(e.e, kAXNumberOfCharactersAttribute) as? Int) ?? (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
+    return count > 0 && range.location == 0 && range.length >= count
+  }
+
   /// Where an element sits: the sheet, dialog or window above it, inside a menu or popover (whose own windows are
   /// not the target's), or under nothing that says.
   private enum Surface { case element(AXUIElement), floating, unknown }
@@ -183,6 +198,42 @@ final class MacPlatform: Platform {
     return AX.sheetHost(surface)
   }
   func focusedElement(pid: Int32) -> El? { AX.focusedElement(pid: pid).map(El.init) }
+  /// The same read with its error kept: only an app that answers that it has no focused element names nothing, and
+  /// a timeout or any other failure is unread (FocusReading.read).
+  func focusReading(pid: Int32) -> FocusReading<El> {
+    var value: AnyObject?
+    let code = AXUIElementCopyAttributeValue(AX.app(pid), kAXFocusedUIElementAttribute as CFString, &value).rawValue
+    return FocusReading.read(code: code, element: AX.element(value).map(El.init))
+  }
+
+  /// The text selected in a field: empty for a caret alone, nil when the app does not say. The runner asks this
+  /// only of a text control that is not a password field (resolveTypeTarget).
+  func selectedText(_ e: El) -> String? {
+    AX.isSecure(e.e) ? nil : AX.attr(e.e, kAXSelectedTextAttribute) as? String
+  }
+
+  /// Sets AXSelectedTextRange to an empty range after the last character and reads it back. The count is the
+  /// value's, as in replaceTextViaSelection. False for a field that does not take the range, or answers another.
+  func caretToEnd(_ e: El) -> Bool {
+    guard !AX.isSecure(e.e), AX.settable(e.e, kAXSelectedTextRangeAttribute) else { return false }
+    let count = (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
+    var range = CFRange(location: count, length: 0)
+    guard let rv = AXValueCreate(.cfRange, &range),
+          AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv) == .success else { return false }
+    var back = CFRange(location: -1, length: -1)
+    guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
+          AXValueGetValue(got as! AXValue, .cfRange, &back) else { return false }
+    return back.location == count && back.length == 0
+  }
+
+  /// The option an element names as its active one (AXActiveElement, as WebKit has it for a field with an active
+  /// descendant) and what it owns (AXOwns: in Chromium the list that holds a text field's active option).
+  func ownedElements(_ e: El) -> [El] {
+    var out: [El] = []
+    if let active = AX.element(AX.attr(e.e, "AXActiveElement")) { out.append(El(e: active)) }
+    if let owns = AX.attr(e.e, "AXOwns") as? [AnyObject] { out += owns.compactMap { AX.element($0).map(El.init) } }
+    return out
+  }
 
   func setFocused(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success }
   func setSelected(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success }
@@ -192,7 +243,12 @@ final class MacPlatform: Platform {
     guard let p = AX.attr(e.e, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { return nil }
     return El(e: p as! AXUIElement)
   }
+  func box(_ e: El) -> (role: String, frame: CGRect?)? { AX.box(e.e) }
   func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
+  func linkedElements(_ e: El) -> [El] { AX.linked(e.e).map(El.init) }
+  func glance(_ e: El) -> (role: String, name: String, children: [El])? {
+    AX.glance(e.e).map { ($0.role, $0.name, $0.children.map(El.init)) }
+  }
   /// Selects `child` through the nearest of up to 6 ancestors that takes it: a table or outline's AXSelectedRows (with
   /// the child's row), AXSelectedCells (for a cell), or AXSelectedChildren (with the ancestor's own child on the way
   /// down). Only settable attributes are written, and a write counts once the selection reads back with the element.
@@ -381,6 +437,25 @@ final class MacPlatform: Platform {
     let el = fw as! AXUIElement
     return AX.windowID(el) == w.id || AX.owningWindowID(el) == w.id
   }
+  /// What the app says about its keyboard focus by window, asked when it names no focused window (KeyTarget.resolve).
+  /// An element in a sheet or a dialog counts as its owner's, as `elementWindowID` has it; one in a menu or a
+  /// popover has no window to give. The windows on screen are the ones an agent is shown.
+  func keyFocus(pid: Int32) -> KeyFocus {
+    let app = AX.app(pid)
+    func read(_ attribute: String, _ window: (AXUIElement) -> UInt32?) -> WindowReading {
+      var value: AnyObject?
+      let code = AXUIElementCopyAttributeValue(app, attribute as CFString, &value).rawValue
+      return WindowReading.read(code: code, window: AX.element(value).flatMap(window))
+    }
+    let displays = Windows.displayFrames()
+    let onScreen = Windows.raw([.optionOnScreenOnly, .excludeDesktopElements]).filter {
+      $0.pid == pid && $0.onscreen && $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40
+        && Windows.isAppWindow($0, displays: displays)
+    }.map(\.id)
+    return KeyFocus(element: read(kAXFocusedUIElementAttribute) { self.elementWindowID(El(e: $0)) },
+                    focused: read(kAXFocusedWindowAttribute, AX.windowID), main: read(kAXMainWindowAttribute, AX.windowID),
+                    onScreen: onScreen)
+  }
   func activate(pid: Int32) -> Bool { Focus.activate(pid) }
   func raise(window w: WindowInfo) -> Bool {
     if w.systemChrome { return false }
@@ -417,6 +492,12 @@ final class MacPlatform: Platform {
       cur = (p as! AXUIElement)
     }
     return false
+  }
+  /// The element's own list of attribute names, which a read of the value does not show.
+  func listsAttribute(_ e: El, _ attribute: String) -> Bool {
+    var names: CFArray?
+    guard AXUIElementCopyAttributeNames(e.e, &names) == .success else { return false }
+    return (names as? [String])?.contains(attribute) == true
   }
 
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {

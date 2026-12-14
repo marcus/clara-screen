@@ -1,6 +1,6 @@
 export type {
   ActKind, ActMethod, ActRequest, ActResult, ActTarget, BackendHealth, BackendId, BlockedBy, BlockerInfo, BlockerKind, CapabilityBackend,
-  CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface,
+  CaptureRect, Choice, MouseButton, MouseState, SurfaceTarget, VlaSurface,
 } from './types.ts'
 export {
   ACT_KINDS, ACT_METHODS, BACKEND_IDS, BLOCKER_KINDS, SURFACE_TARGETS, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, blockerMessage,
@@ -10,8 +10,8 @@ export type {
   HelperClientOptions, LeaseSetOptions, SocketHelperOptions, StreamFrame, StreamFrameOptions, StreamInfo, StreamStartOptions,
 } from './helper-port.ts'
 export { FOREGROUND_LEASE_MS, HELPER_PROTOCOL_VERSION, HELPER_SOCKET, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, refusalFromHelper, windowFromHelper } from './helper-port.ts'
-export type { AxMatchOptions, AxNode, AxQuery, AxSurface } from './ax-backend.ts'
-export { AX_CONTAINER_ROLES, AX_INTERACTIVE_ROLES, AxBackend, axBounds, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
+export type { AxChoiceUnresolved, AxMatchOptions, AxNode, AxQuery, AxSurface } from './ax-backend.ts'
+export { AX_CHOICE_ROLES, AX_CONTAINER_ROLES, AX_INTERACTIVE_ROLES, AxBackend, axBounds, choiceTarget, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
 export type { EventMode, EventOptions } from './event-backend.ts'
 export { EventBackend } from './event-backend.ts'
 export type { CdpLocated, CdpOptions, CdpQuery, CdpTarget, PageCover, PageFrame, PageLayout, WebSocketFactory, WebSocketLike } from './cdp-backend.ts'

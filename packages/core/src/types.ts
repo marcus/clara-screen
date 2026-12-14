@@ -21,6 +21,8 @@ export type ScreenErrorCode =
   | 'dialog_open'
   // a batch step that had to change something was delivered and changed nothing: look again, or retry in the foreground
   | 'no_effect'
+  // an act or intent was delivered and what it was to show could not be checked: nothing is known against it, so look, do not send it again
+  | 'inconclusive'
   // infrastructure
   | 'unavailable' | 'no_grant' | 'vla_unavailable'
 

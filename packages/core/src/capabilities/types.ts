@@ -141,7 +141,15 @@ export interface ActRequest {
   mods?: string[]
   text?: string
   keys?: string[]
-  /** For `action`: a named accessibility action such as `menu`, `scroll_to`, `expand`. For `dialog`: `accept` or `dismiss`. */
+  /**
+   * For `action`: one of the element's own accessibility actions (`menu` is AXShowMenu), or a state verb, which
+   * reaches a state and reads it back: `check`, `uncheck`, `expand`, `collapse`, `select`, `clear`, `scroll_to`.
+   * `select` is the element's own selected state (a row, a tab, a cell through its row), not a dropdown's option.
+   * A verb the element does not take is refused with `detail.reason: "unsupported_action"`, not retryable, in a
+   * sentence that names the way that works. Where the element's state could not be read, `expand`, `collapse` and
+   * `select` send nothing and are refused with `detail.reason: "state_unknown"`, retryable.
+   * For choose, text names the option.
+   */
   name?: string
   dx?: number
   dy?: number
@@ -157,6 +165,26 @@ export interface BlockedBy { window?: number; title?: string; app?: string; bund
 export type ActEffect = 'changed' | 'no_effect' | 'unknown'
 export const ACT_EFFECTS: readonly ActEffect[] = ['changed', 'no_effect', 'unknown']
 
+/** What the action `choose` came to: the option it meant, how that was chosen, and what the control shows now. */
+export interface Choice {
+  /** The option in full, as the list writes it. */
+  chosen: string
+  /** What the control showed afterwards. */
+  valueAfter: string
+  /** The control itself read the option as chosen afterwards: its value, a row that reads selected, or text it wrote into its field. Text the act typed there does not count. False is a choice nobody saw land: look before choosing again. */
+  verified: boolean
+  /** `ax_press`, `ax_select` or `click`: the one step that took the option. `none` when nothing was pressed. */
+  delivery: string
+  /** The control read the option as chosen and nothing was sent, not even to open its list. */
+  already?: true
+  /** How its list was opened, when it had to be: `ax_show_menu`, `ax_press`, `focus` or `click`. */
+  opened?: string
+  /** Present, and false, only while something this act opened is still open. */
+  closed?: false
+  /** The option's text was typed into the control's field to narrow its list. */
+  filtered?: true
+}
+
 export interface ActResult {
   clipboardChanged?: boolean
   restoration?: string
@@ -170,8 +198,43 @@ export interface ActResult {
    * moved), or `unknown` (nothing to watch, as on a custom canvas). Delivery is `methodUsed`; this is the verdict.
    */
   effect?: ActEffect
+  /**
+   * A state verb found its target already so: nothing needed doing. The effect is `no_effect`, and this tells it
+   * apart from a write or a press that was sent and changed nothing. `scroll_to` always asks the app to scroll, so
+   * it never says it.
+   */
+  already?: boolean
+  /**
+   * The state a state verb read back: `check` and `uncheck`, `expand` and `collapse`, `select`, `scroll_to`.
+   * `visible` is whether the element's frame meets the window's and that of every parent up to the window (a row its
+   * list hides is not visible), read once it has come into view or after half a second. It is left out where the
+   * frames cannot say: one could not be read, the frame misses a parent that is not a scroll area and may not clip,
+   * or it is a point thick or thinner, which is what a browser reports for an element its list hides.
+   */
+  checked?: boolean
+  expanded?: boolean
+  selected?: boolean
+  visible?: boolean
+  /**
+   * Why a state verb read nothing back, with `effect: "unknown"`: `state_unknown`, the element's state did not read
+   * once the verb was sent. One thing was sent and nothing after it: read the element before sending anything again.
+   */
+  reason?: string
   /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
   focusRestored?: boolean
+  /** A `type` aimed at a field clicked the middle of that field once, to bring the keyboard to it. */
+  focusClick?: boolean
+  /**
+   * False when the keys went although the app did not name the field as its keyboard focus: it said it has no focused
+   * element, or named only the page or window the field is in. Read the field before relying on it. Absent when the
+   * app named the field.
+   */
+  focusConfirmed?: boolean
+  /**
+   * After a click for focus on a field that held text: true when the caret was then put at the end of that text,
+   * false when it could not be and the typed text went in where the click left the caret.
+   */
+  caretAtEnd?: boolean
   /** System-chrome windows opened by this act (e.g. Control Center popping open from a Menubar click). */
   chromeOpened?: number[]
   /** System-chrome windows closed by this act. */
@@ -180,6 +243,24 @@ export interface ActResult {
   blockedBy?: BlockedBy
   /** The element the act was aimed at. `secure` marks a password field, which the helper leaves unnamed. */
   acted?: { role?: string; label?: string; secure?: boolean }
+  /**
+   * For a click on a ref inside web content, the ways tried before the one in `methodUsed`, in order: `ax` (a
+   * press), `ax_focus_key` (keyboard focus, then the role's key) or `event` (a pointer event), each with what came
+   * of it, such as `still_closed`, `refused` or `not_key_window`. Absent when the first way answered.
+   */
+  tried?: { method: string; result: string }[]
+  /**
+   * What `effect` rests on. For `changed`, the kinds of evidence that changed; for `no_effect`, the kinds that
+   * stayed the same where a change was due (the picture around a pointer click, the state the act was aimed at);
+   * for `unknown`, kinds that changed without settling it (after a drag sent as window events, whose release may
+   * not have arrived). Absent when nothing could be compared. The kinds: `state`, `label` and `gone` (the element
+   * acted on), `pixels` (the picture around the point), `window_pixels` (the picture of the window away from it),
+   * `focus`, `chrome` (a window above the app layer), `menu`, `windows` (another window of the app came or went),
+   * `window_closed`, `window_minimized`, `window_frame`, `title` and `sort`.
+   */
+  basis?: string[]
+  /** What `choose` chose. */
+  choice?: Choice
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }

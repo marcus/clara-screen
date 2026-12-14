@@ -4,6 +4,7 @@ import { CapabilityRegistry } from '../src/capabilities/registry.ts'
 import { DesktopSession } from '../src/router/session.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
 import type { ApprovalRequest, AuditEntry, Effect, HelperEvent, HelperPort, TargetFacts, PolicyConfig } from '../src/index.ts'
+import { describeMenuItem, readMenuBar } from './menu-bar.ts'
 
 const caller = { id: 'fixture', name: 'Test' }
 const press = { window: 1, act: 'press', target: { ref: 'e1' } } as const
@@ -117,6 +118,49 @@ test('target facts still take a label that the audit leaves out for reading like
   }
 })
 
+test('choose shows the host the control and the option as the caller wrote it, and takes no option text that is not one line', async () => {
+  const choose = { window: 1, act: 'action', name: 'choose', target: { ref: 'e1' }, text: 'Delete account' } as const
+  const f = fixture('prompt')
+  await f.session.act(caller, choose)
+  const facts = f.approvals[0]?.facts
+  assert.deepEqual([facts?.act, facts?.action, facts?.option, facts?.label, facts?.ref], ['action', 'choose', 'Delete account', 'Send', 'e1'])
+  assert.equal(f.classified[0]?.option, 'Delete account')
+  assert.equal(f.reads[0]?.text, 'Delete account', 'the helper checks the same text it will be sent')
+  // The option is the request's own word, bound by the request: the helper compares what it reads from the screen.
+  assert.deepEqual([f.acts[0]?.text, f.acts[0]?.name, 'option' in (f.acts[0]?.expected_facts as object)], ['Delete account', 'choose', false])
+  assert.doesNotMatch(JSON.stringify(f.audit), /Delete account|Send|Compose/)
+
+  const intent = fixture('deny')
+  const refused = await intent.session.intent(caller, { window: 1, verb: 'choose', target: { ref: 'e1' }, text: 'Delete account' })
+  assert.deepEqual([refused.error?.code, intent.classified[0]?.option, intent.acts.length, intent.classified.length], ['policy_denied', 'Delete account', 0, 1])
+
+  // Other semantic verbs say nothing of an option, and one written another way is still choose.
+  const other = fixture('allow')
+  await other.session.act(caller, { window: 1, act: 'action', name: 'expand', target: { ref: 'e1' } })
+  assert.deepEqual([other.classified[0]?.action, 'option' in other.classified[0]!], ['expand', false])
+  await other.session.act(caller, { ...choose, name: 'Choose' })
+  assert.equal(other.classified[1]?.option, 'Delete account')
+
+  // Option text is text, whatever characters it holds. It is the caller's own word and not read from the screen, so
+  // nothing in it is taken for a URL or a path, and nothing in it is split.
+  const accented = String.fromCharCode(0xe9)
+  for (const text of ['a.m./p.m.', 'ferry.example/timetable', 'https://ferry.example/timetable', '/dev/disk1', 'Decks > Upper', 'C:\\Decks\\Upper', '50% / half', 'x'.repeat(200), accented.repeat(200)]) {
+    const fine = fixture('allow')
+    await fine.session.act(caller, { ...choose, text })
+    assert.deepEqual([fine.classified[0]?.option, fine.acts[0]?.text, fine.reads[0]?.text], [text, text, text], text.slice(0, 30))
+    await fine.session.close()
+  }
+  // One line, and no longer than the helper takes: 200 characters, 800 bytes. Refused before anything is read.
+  const stacked = ('e' + String.fromCharCode(0x301).repeat(5)).repeat(100)   // 100 characters, 1,100 bytes
+  for (const text of [undefined, '', '   ', 'two\nlines', 'two\rlines', 'a\ttab', 'x'.repeat(201), accented.repeat(401), stacked, 7]) {
+    const bad = fixture('allow')
+    await assert.rejects(bad.session.act(caller, { ...choose, text } as never), { code: 'bad_request' }, String(text).slice(0, 30))
+    assert.deepEqual([bad.acts.length, bad.classified.length, bad.reads.length], [0, 0, 0])
+    await bad.session.close()
+  }
+  await Promise.all([f, intent, other].map(x => x.session.close()))
+})
+
 test('menu denial is terminal across routes', async () => {
   const f = fixture('deny')
   const result = await f.session.intent(caller, { window: 1, verb: 'menu', path: ['Send'] })
@@ -125,6 +169,58 @@ test('menu denial is terminal across routes', async () => {
   assert.equal(f.acts.length, 0)
   assert.equal(f.classified.length, 1)
   await f.session.close()
+})
+
+test('a menu path is classified once, as the item its names lead to, and that item is the one pressed', async () => {
+  // "Column" is a kind of chart under Insert > Chart before it is a submenu of Format.
+  const bar = [
+    'm10 AXMenuBarItem "Insert" cancel,press,pick',
+    '  m11 AXMenu "Insert" cancel',
+    '    m12 AXMenuItem "Chart" cancel,press,pick',
+    '      m13 AXMenu "Chart" cancel',
+    '        m14 AXMenuItem "Column" cancel,press,pick',
+    'm20 AXMenuBarItem "Format" cancel,press,pick',
+    '  m21 AXMenu "Format" cancel',
+    '    m22 AXMenuItem "Column" cancel,press,pick',
+    '      m23 AXMenu "Column" cancel',
+    '        m24 AXMenuItem "AutoFit Selection" cancel,press,pick',
+  ].join('\n')
+  const window = { window: 1, pid: 2, bundle: 'example.test', frame: { x: 0, y: 0, width: 100, height: 80 } }
+  const classified: TargetFacts[] = [], acts: Record<string, any>[] = []
+  let effect: Effect = 'allow'
+  const helper: HelperPort = {
+    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true } }),
+    onEvent: () => () => {},
+    async request(op, fields: Record<string, any> = {}) {
+      if (op === 'window_info') return { window }
+      if (op === 'windows') return { windows: [window] }
+      if (op === 'ax_tree') return { ...readMenuBar(bar, fields), generation: 1 }
+      // As the helper does: a menu item is described by the items above it, whatever names led to it.
+      if (op === 'describe') return { window: 1, pid: 2, bundle: window.bundle, generation: 1, title: 'Timetable', secure: false, ...describeMenuItem(bar, fields.target.ref), ref: fields.target.ref }
+      if (op === 'act') acts.push(fields)
+      return {}
+    },
+  }
+  const policy = new PolicyEngine({}, { classify: facts => { classified.push(facts); return effect } })
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper }), policy, userActive: () => false })
+  const path = ['Format', 'Column', 'AutoFit Selection']
+
+  const chosen = await session.intent(caller, { window: 1, verb: 'menu', path })
+  assert.equal(chosen.ok, true)
+  assert.deepEqual(classified.map(f => [f.act, f.ref, f.menuPath]), [['press', 'm24', path]], 'Format and Column are read, not pressed, so there is nothing else to classify')
+  assert.deepEqual(acts.map(a => [a.act, a.target.ref, a.expected_facts.menuPath, a.generation]), [['press', 'm24', path, 1]], 'delivery is pinned to the facts of that same item')
+
+  // A name that is not in its menu leads to no item: nothing is described, classified or pressed.
+  const typo = await session.intent(caller, { window: 1, verb: 'menu', path: ['Format', 'Colunm', 'AutoFit Selection'] })
+  assert.equal(typo.error?.code, 'not_found')
+  assert.equal(typo.error?.detail?.pressed, false)
+  assert.deepEqual(typo.triedBackends, ['ax'])
+  effect = 'deny'
+  const denied = await session.intent(caller, { window: 1, verb: 'menu', path })
+  assert.equal(denied.error?.code, 'policy_denied')
+  assert.equal(classified.length, 2)
+  assert.equal(acts.length, 1)
+  await session.close()
 })
 
 test('hidden windows never reach describe', async () => {

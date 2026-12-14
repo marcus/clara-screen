@@ -234,13 +234,15 @@ final class PointClickEffectTests: XCTestCase {
     XCTAssertEqual(try act(at)["effect"] as? String, "changed")
   }
 
-  func testAClickByRefReadsNeitherChromeNorMenuNorFocus() throws {
+  func testAClickByRefReadsNeitherChromeNorMenu() throws {
+    // Keyboard focus is read around a press by ref (EffectEvidenceTests); the windows above the app layer and the
+    // menu walk are not.
     runner.refs.observe(7, size: mac.windows[7]!.frame.size)
-    mac.focused = "a"
-    mac.onPress = { [unowned self] _ in mac.chrome.insert(777); mac.focused = "b"; mac.openMenuElement = "menu" }
+    mac.onPress = { [unowned self] _ in mac.chrome.insert(777); mac.openMenuElement = "menu" }
     let r = try act(.ref(runner.refs.ref(for: "ok", window: 7)))
     XCTAssertEqual(r["method_used"] as? String, "ax")
     XCTAssertEqual(r["effect"] as? String, "unknown", "an accessibility press reports its own success")
+    XCTAssertNil(r["basis"], "nothing it rests on")
     XCTAssertNil(r["chrome_opened"]); XCTAssertEqual(mac.chromeReads, 0)
     XCTAssertFalse(mac.log.contains("open-menu?"))
   }

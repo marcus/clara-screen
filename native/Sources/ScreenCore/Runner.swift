@@ -122,17 +122,33 @@ public protocol Platform: AnyObject {
   func perform(_ e: Element, action: String, timeout: TimeInterval) -> AXOutcome
   /// Writes AXValue typed for the element: 1 or 0 for a checkbox, a number for a slider, text otherwise.
   func setValue(_ e: Element, _ s: String) -> AXOutcome
+  /// The same write as the other kind of value where a control can take two (a number input's text for its number,
+  /// ValueCoercion.coerce); unsupported where it takes one.
+  func setValue(_ e: Element, _ s: String, otherKind: Bool) -> AXOutcome
   func insertText(_ e: Element, _ s: String) -> AXOutcome
   func setAttribute(_ e: Element, _ name: String, _ v: AXAttrValue) -> AXOutcome
   func setFocused(_ e: Element) -> Bool
   func setSelected(_ e: Element) -> Bool
   /// The element's value; nil for a secure field.
   func value(_ e: Element) -> String?
+  /// The text selected in a field, empty when only a caret is there; nil when it cannot be read. Never asked of a
+  /// secure field. Read before keys go, to tell text typed over an identical selection from keys that were dropped.
+  func selectedText(_ e: Element) -> String?
+  /// Puts the caret after the last character of a field's text through accessibility and reads it back: true only
+  /// when the app then says the caret is there. Never asked of a secure field.
+  func caretToEnd(_ e: Element) -> Bool
   /// Value (never a secure field's), selected, expanded and focused, for the before-and-after check; nil when gone.
   func state(_ e: Element) -> AXState?
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>?
   func parent(_ e: Element) -> Element?
+  /// An element's role and frame and nothing else, for a walk up its parents; nil when it is gone or does not answer.
+  func box(_ e: Element) -> (role: String, frame: CGRect?)?
   func children(_ e: Element) -> [Element]
+  /// The elements a control names as its own though they sit elsewhere: a combo box's list (aria-controls, aria-owns).
+  func linkedElements(_ e: Element) -> [Element]
+  /// Role, name and children in one read, for a wide look through a page; nil when the element is gone. The name is
+  /// the title or description, or a static text's string: never the value of a field.
+  func glance(_ e: Element) -> (role: String, name: String, children: [Element])?
   /// Selects `child` through its table, outline or list's selected rows or children.
   func selectChild(_ child: Element, in parent: Element) -> AXOutcome
   /// The menu the app has open for `window` (a context menu or pop-up button's menu), or nil.
@@ -152,6 +168,9 @@ public protocol Platform: AnyObject {
   func frontmostWindow(pid: Int32) -> UInt32?
   /// True when the app's focused window is `w` itself or an attached sheet owned by `w`.
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool
+  /// What the app says about its keyboard focus by window, for an app that names no focused window: the window of
+  /// its focused element, its focused and main windows, and its windows on screen (KeyTarget.resolve).
+  func keyFocus(pid: Int32) -> KeyFocus
   func activate(pid: Int32) -> Bool
   func raise(window: WindowInfo) -> Bool
   func pointer() -> CGPoint
@@ -170,6 +189,9 @@ public protocol Platform: AnyObject {
   func isFocusedSecure(pid: Int32) -> Bool
   /// True when the element sits inside a browser's web area, where AXShowMenu opens the page's context menu.
   func isInsideWebArea(_ e: Element) -> Bool
+  /// True when the element names `attribute` among its own. Asked for AXExpanded outright, WebKit answers "not
+  /// expanded" for any element, so only one that lists it says whether it is open.
+  func listsAttribute(_ e: Element, _ attribute: String) -> Bool
 
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
   /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists).
@@ -184,6 +206,9 @@ public protocol Platform: AnyObject {
   /// Replaces a text field's whole value without a key window: selects all of it through AXSelectedTextRange, reads
   /// the selection back, then writes AXSelectedText. Follows vercel-labs/agent-desktop (Apache-2.0), cell_editor.rs.
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome
+  /// Whether the element reports the whole of its text as selected, which is what Select All leaves in the field
+  /// that has the keyboard; nil when it reports no selection. Never asked of a password field.
+  func selectionCovers(_ e: Element) -> Bool?
   /// The window an element says it is in (through any sheet to its owner); nil when it cannot say, or sits in a menu
   /// or popover with a window of its own.
   func elementWindowID(_ e: Element) -> UInt32?
@@ -194,6 +219,16 @@ public protocol Platform: AnyObject {
   func sheetHost(_ e: Element) -> UInt32?
   /// The app's focused element, for telling whether a click by point moved the keyboard focus; nil when unknown.
   func focusedElement(pid: Int32) -> Element?
+  /// The app's own windows on screen (ordinary ones, sheets, floating panels and dialogs), for telling whether an
+  /// action opened or closed one. One window-server read.
+  func appWindows(pid: Int32) -> Set<UInt32>
+  /// The app's answer for its focused element, with a read that failed kept apart from an app that says it has
+  /// none (FocusReading.read): typing into a named field is decided on it.
+  func focusReading(pid: Int32) -> FocusReading<Element>
+  /// What an element says is its own although it is not inside it: the option it names as its active one, and what
+  /// it owns, such as the list that holds that option. A browser names the option as the app's focused element
+  /// while the keyboard stays in the field (FieldFocus.judge). Empty when it names nothing of the kind.
+  func ownedElements(_ e: Element) -> [Element]
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
@@ -272,7 +307,13 @@ public extension Platform {
     return ShortcutInventory(ShortcutSource()).match(root: .init(ax: bar as! AXUIElement), combo: combo)
   }
 
+  func linkedElements(_ e: Element) -> [Element] { [] }
+  func glance(_ e: Element) -> (role: String, name: String, children: [Element])? {
+    guard let i = info(e) else { return nil }
+    return (i.role, i.label.isEmpty && i.role == "AXStaticText" ? i.value ?? "" : i.label, children(e))
+  }
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>? { nil }
+  func box(_ e: Element) -> (role: String, frame: CGRect?)? { info(e).map { ($0.role, $0.frame) } }
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
   func elementPid(_ e: Element) -> Int32? { nil }
   func isMenuBar(_ w: WindowInfo) -> Bool { StatusBar.isMenuBar(w, displays: []) }
@@ -280,18 +321,29 @@ public extension Platform {
   func frontmostWindow(pid: Int32) -> UInt32? { nil }
   func finishCursor(agent: Agent, interrupted: Bool) {}
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
+  func keyFocus(pid: Int32) -> KeyFocus { .unreadable }
   func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {
     pasteText(text, pid: pid)
   }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
+  func listsAttribute(_ e: Element, _ attribute: String) -> Bool { false }
+  func setValue(_ e: Element, _ s: String, otherKind: Bool) -> AXOutcome {
+    otherKind ? .unsupported("the element takes one kind of value") : setValue(e, s)
+  }
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome { .unsupported("no selection write") }
+  func selectionCovers(_ e: Element) -> Bool? { nil }
   func elementWindowID(_ e: Element) -> UInt32? { nil }
   func elementWindowIDs(_ e: Element) -> Set<UInt32> { elementWindowID(e).map { [$0] } ?? [] }
   func sheetHost(_ e: Element) -> UInt32? { nil }
   func focusedElement(pid: Int32) -> Element? { nil }
+  func focusReading(pid: Int32) -> FocusReading<Element> { focusedElement(pid: pid).map(FocusReading.named) ?? .nothing }
+  func ownedElements(_ e: Element) -> [Element] { [] }
+  func selectedText(_ e: Element) -> String? { nil }
+  func caretToEnd(_ e: Element) -> Bool { false }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
+  func appWindows(pid: Int32) -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
   /// With nobody to ask (a test, a platform with no screen of its own), the request stands.
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision { .allowOnce }
@@ -305,6 +357,7 @@ final class Delivery {
   var restoration: String?
   var combosSent = 0
   var typed = 0   // characters whose key went down
+  var menuSeen = false     // the click ladder saw a menu of the app's open where its control still read closed
 }
 
 public final class Runner<P: Platform> {
@@ -371,7 +424,10 @@ public final class Runner<P: Platform> {
     case renewed, noPrompt = "no_prompt", idle, timedGrant = "timed_grant", allowOnce = "allow_once", allowTimed = "allow_timed"
   }
   /// One held foreground lease: whether the user approved it at the prompt, and what it brought forward over which app.
-  private struct ForegroundHold { let agent: Agent; var reason: String?; var approved: Bool; var took = false; var back: Int32?; var brought: Int32?; var tookAt: Date? }
+  private struct ForegroundHold { let agent: Agent; var reason: String?; var approved: Bool; var took = false; var back: Int32?; var brought: Int32?; var tookAt: Date?; var keyBack: KeyBack? }
+  /// A window raised over the key window of its own app, in the app where the user was: `over` is that key window,
+  /// `raised` the window the agent raised last, `at` when the first one came up.
+  private struct KeyBack { let pid: Int32; var raised: UInt32; let over: UInt32; let at: Date }
   private let foregroundLock = NSLock()
   private let promptLock = NSLock()              // one prompt on screen at a time
   private var foregroundGrants: [String: Date] = [:]      // agent id -> when its "Allow 60s" runs out
@@ -512,11 +568,22 @@ public final class Runner<P: Platform> {
     if let info = elementInfo, info.role == "AXMenuItem", let combo = info.shortcut?.combo {
       try Keys.refuseBlocked(combo)
     }
+    if let element, let info = elementInfo { try checkMenuBarItem(element, info, a, w, foreground: foreground) }
     if a.confirm, !AXTree.confirmRoles.contains(elementInfo?.role ?? "") {
       throw ScreenError(.badRequest, "confirm needs a text field, combo box or stepper")
     }
+    // choose acts on a control that holds options and on nothing else. Said here, before the cursor moves, before
+    // the window comes forward and before anything is sent.
+    if a.op == .action, a.action.flatMap(Semantic.parse) == .choose, let element, let info = elementInfo {
+      try refuseUnlessItHoldsOptions(element, info, a.target)
+    }
     let globalPoint = try point(a.target, element: elementInfo, window: w)
-    var plan = try Methods.choose(a, actions: elementInfo?.actions ?? [])
+    // A plain left click on a ref inside web content is a ladder of ways rather than one (ClickLadder). Its control
+    // is what gets pressed, focused and read for the effect: the ref, or the pressable element just above it.
+    let ladder = try webClick(a, element, elementInfo)
+    var ladderBefore: AXState?
+    var ladderOpened = false
+    var plan: Plan = try ladder == nil ? Methods.choose(a, actions: elementInfo?.actions ?? []) : .webClick
 
     if let p = globalPoint, let top = platform.topWindow(at: p), top.id != w.id, platform.isHidden(bundle: top.bundle) {
       throw ScreenError(.hiddenApp, "\(top.app) is over that point and hidden from agents")
@@ -575,8 +642,8 @@ public final class Runner<P: Platform> {
     // read (a walk of up to 120 accessibility nodes) and wait for a menu to animate in. A left click's pop-up menu is
     // a window above the app layer, which the chrome read before and after already catches.
     let contextClick = pointClick && (a.button == .right || a.mods.contains(.ctrl))
-    // Only clicks by point sent as events get the before-and-after check: an accessibility press reports its own
-    // success, and a ref's click is aimed at a known element.
+    // Only a click or a drag sent as pointer events has its picture compared before and after, by point or by ref:
+    // nothing else says whether the view took it. An accessibility press is judged by what accessibility reads.
     var before: (thumb: [UInt8], region: [UInt8])?
     // Background events can make an AppKit app order the window front without activating it (seen on the first
     // event click into a freshly launched app). Nothing here can lower another app's window without reordering
@@ -585,13 +652,12 @@ public final class Runner<P: Platform> {
     // The same app's windows (and Open and Save panels) already in front of the target: a modal dialog among them takes
     // the input, which the reply names as blocked_by instead of a bare no_effect.
     let blockersBefore = a.op.isInput ? platform.blockers(w) : []
-    let probeBefore = { if isPointTarget, let lp = probePoint { before = self.platform.effectProbe(window: w, around: lp) } }
+    let probeBefore = { if let lp = probePoint { before = self.platform.effectProbe(window: w, around: lp) } }
 
     var methodUsed = "ax"
     var extra: JSON = [:]
-    var typeTarget: (element: P.Element, before: String?)?
+    var typeTarget: TypeTarget?
     var pastedType = false
-    var attemptedTypePaste = false
     var menuItems: [String?] = []   // per key combination: the menu item it pressed, or nil when sent as events
     let pointerBefore = foreground ? platform.pointer() : nil
 
@@ -608,6 +674,7 @@ public final class Runner<P: Platform> {
     var targeted = false   // the action was aimed at the state read, so no change means no effect
     var acted = elementInfo   // what the action was aimed at, named in the reply
     let semantic = plan == .axAction ? a.action.flatMap(Semantic.parse) : nil
+    var menuReleased: Bool?   // choose put up a menu, which held the desktop's keyboard: whether it is closed again
     if let element, [.axPress, .axAction, .axSetValue, .axInsertText, .axFocus].contains(plan) { stateBefore = platform.state(element) }
     // Escape with a menu open: AXCancel closes it in the background, where a key event needs the key window.
     var openMenu: P.Element?
@@ -628,11 +695,33 @@ public final class Runner<P: Platform> {
     }
 
     // A click on system chrome shows in other windows, not its own: the menu bar looks the same with Control Center open.
-    // A click by point in an app window can too: a context menu is a window of its own above the app layer, and
-    // neither it nor a move of keyboard focus need change a pixel near the point.
-    let chromeBefore: Set<UInt32>? = w.systemChrome || pointClick ? platform.chromeWindows() : nil
-    let menuBefore: Bool? = contextClick ? platform.openMenu(window: w) != nil : nil
-    let focusedBefore: P.Element? = pointClick ? platform.focusedElement(pid: w.pid) : nil
+    // A click sent as pointer events in an app window can too: a context menu is a window of its own above the app
+    // layer, and neither it nor a move of keyboard focus need change a pixel near the point. A click by ref that
+    // goes as pointer events is judged as one by point is.
+    let refPointer = !isPointTarget && (a.op == .click || a.op == .press) && (plan == .events || plan == .foreground)
+    var pointerClick = pointClick || refPointer
+    let context = contextClick || (refPointer && (a.button == .right || a.mods.contains(.ctrl)))
+    var chromeBefore: Set<UInt32>? = w.systemChrome || pointerClick ? platform.chromeWindows() : nil
+    let menuBefore: Bool? = context ? platform.openMenu(window: w) != nil : nil
+    // An accessibility press says it was delivered, not what it did, so the app's focused element is read around it
+    // too: focus that went to something else is a sign of what it did. A focus act is judged by where the keyboard
+    // ended up.
+    let pressedByRef = element != nil && semantic == nil && [.axPress, .axShowMenu, .axAction, .webClick].contains(plan)
+    var focusedBefore: P.Element? = pointerClick || pressedByRef || plan == .axFocus ? platform.focusedElement(pid: w.pid) : nil
+    // Another window of the app that opens or closes (a sheet, a dialog, a document a double click opened) shows a
+    // click or a press did something where the picture near the point and the pressed element's state do not.
+    let othersBefore: Set<UInt32>? = pointerClick || pressedByRef ? platform.appWindows(pid: w.pid).subtracting([w.id]) : nil
+    // A click that becomes a pointer event only after accessibility refused it is watched from then on, as any
+    // pointer click is from the start.
+    func watchPointer() {
+      guard !pointerClick else { return }
+      pointerClick = true
+      chromeBefore = platform.chromeWindows()
+      focusedBefore = platform.focusedElement(pid: w.pid)
+      probeBefore()
+    }
+    // What a point click's accessibility pick acted on, with its state before, and whether focus was what it set.
+    var picked: (element: P.Element, info: NodeInfo, before: AXState?, focus: Bool)?
 
     // A queued action and the cursor glide can both outlast the original observation.
     if let expected = a.expectedFacts {
@@ -643,13 +732,15 @@ public final class Runner<P: Platform> {
       try checkCancelled(start, a, foreground)
     }
     sent = true
+    // A set_value that goes by the keyboard alone gets the keyboard onto its field itself (setValue).
+    let keysOnly = plan == .axSetValue && elementInfo.map { ValueLadder.ways(method: a.method, role: $0.role, secure: $0.secure, inWeb: false).first == .keys } == true
     // Safari accepts AXValue and AXConfirm outside an editing session without navigating. Focus the field before
     // the write so its editor handles the confirmation. Typing by events already focuses the ref before typing.
-    if a.confirm, plan == .axSetValue || plan == .axInsertText, let element {
+    if a.confirm, !keysOnly, plan == .axSetValue || plan == .axInsertText, let element {
       if !foreground, elementInfo?.actions.contains("AXConfirm") != true { try checkKeyWindow(w) }
       d.left = true
       guard platform.setFocused(element) else { throw ScreenError(.failed, "the field refused focus for submission") }
-    } else if plan == .axSetValue, let element, let info = elementInfo,
+    } else if plan == .axSetValue, !keysOnly, let element, let info = elementInfo,
               stateBefore?.focused != true, stateBefore?.value != a.text,
               isToolbarSearch(element, info, window: w) {
       // SwiftUI .searchable accepts AXValue outside an editing session but only updates its binding
@@ -662,6 +753,18 @@ public final class Runner<P: Platform> {
       }
     }
     switch plan {
+    case .axAction where semantic == .choose:
+      // A dropdown brought to an option by its text: its own ladder, in ChooseOption.swift. With method foreground
+      // the window comes forward first, as for any foreground act, and the pointer goes back where it was.
+      if foreground {
+        methodUsed = "foreground"
+        focusReport.took = try bringForward(w, keyboard: true, d, agent: lease.agent.id, since: start)
+      }
+      defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
+      let r = try runChoose(a, element!, elementInfo!, window: w, start: start, foreground: foreground, d)
+      axEffect = r.effect; menuReleased = r.menuReleased
+      if r.sentEvents, !foreground { methodUsed = "event" }
+      for (k, v) in r.extra { extra[k] = v }
     case .axAction where semantic != nil:
       let r = try runSemantic(semantic!, element!, elementInfo!, before: stateBefore, window: w, d)
       axEffect = r.effect; for (k, v) in r.extra { extra[k] = v }
@@ -686,6 +789,7 @@ public final class Runner<P: Platform> {
           try refuseSecure(under.map(\.info))
           if under.isEmpty || under.contains(where: { $0.element == element! }) {
             var c = a; c.op = .click; c.button = .left; c.mods = []
+            watchPointer()
             try sendPointer(c, w, p, start: start, foreground: false, d)
             methodUsed = "event"; extra["fallback"] = "event"
           } else {
@@ -699,84 +803,27 @@ public final class Runner<P: Platform> {
       }
       targeted = plan == .axPress && Self.toggles(elementInfo!)
     case .axSetValue:
-      let text = a.text ?? ""
-      d.left = true
-      try write(platform.setValue(element!, text), "the value")
-      targeted = true
-      // WebKit HTML inputs can return ok on AXValue writes while ignoring them. Replacing the selection through
-      // AXSelectedTextRange and AXSelectedText needs no key window, so it goes first; then focus + atomic paste
-      // (to avoid macOS Text Replacement expansion) or char-by-char events with readback verification.
-      if a.method == .auto, let info = elementInfo, AXTree.textRoles.contains(info.role), !info.secure,
-         stateBefore != nil, let before = Optional(stateBefore?.value ?? ""), !Self.sameText(before, text),
-         Self.sameText(platform.value(element!) ?? "", before), !text.isEmpty,
-         platform.replaceTextViaSelection(element!, text) == .ok, waitForText(element!, text) {
-        extra["fallback"] = "selected_text"
-      } else if a.method == .auto, let info = elementInfo, AXTree.textRoles.contains(info.role), !info.secure,
-         stateBefore != nil, let before = Optional(stateBefore?.value ?? ""), !Self.sameText(before, text),
-         Self.sameText(platform.value(element!) ?? "", before),
-         (try? checkKeyWindow(w)) != nil, platform.setFocused(element!) {
-        platform.pause(0.05)   // let WebKit re-validate Edit > Select All / Paste after taking focus
-        var ready = before.isEmpty
-        if !ready, (try? checkKeyWindow(w)) != nil, let selectAll = (try? Keys.parseSequence("cmd+a"))?.first {
-          ready = platform.triggerMenuShortcut(pid: w.pid, combo: selectAll) != nil
-        }
-        if ready {
-          if text.isEmpty {
-            if (try? checkKeyWindow(w)) != nil, let del = (try? Keys.parseSequence("delete"))?.first {
-              var delAct = a; delAct.op = .keys; delAct.keys = [del]
-              _ = try sendEvents(delAct, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
-              methodUsed = "event"; extra["fallback"] = "events"
-            }
-          } else {
-            let movesFocus = text.contains(where: Self.movesFocus)
-            var landed = false
-            var attemptedPaste = false
-            if !movesFocus, (try? checkKeyWindow(w)) != nil {
-              try checkCancelled(start, a, false)
-              if let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
-                attemptedPaste = true
-                methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
-                if waitForText(element!, text) {
-                  landed = true
-                } else if let afterPaste = platform.value(element!) {
-                  if Self.sameText(afterPaste, before) {
-                    // Paste left the field unchanged; clear paste metadata and fall back to char-by-char events.
-                    methodUsed = "ax"; extra["fallback"] = nil; extra["menu_item"] = nil
-                  } else if platform.replaceTextViaSelection(element!, text) == .ok, waitForText(element!, text) {
-                    methodUsed = "ax"; extra["fallback"] = "selected_text"; extra["menu_item"] = nil; extra["repaired"] = true
-                    landed = true
-                  } else {
-                    throw Self.valueMismatch(expected: text, actual: afterPaste)
-                  }
-                } else {
-                  // Value could not be read back after paste; avoid double-entering via events.
-                  landed = true
-                }
-              }
-            }
-            if !landed, (try? checkKeyWindow(w)) != nil {
-              var stillReady = !attemptedPaste || before.isEmpty
-              if !stillReady, let selectAll = (try? Keys.parseSequence("cmd+a"))?.first {
-                stillReady = platform.triggerMenuShortcut(pid: w.pid, combo: selectAll) != nil
-              }
-              if stillReady, (try? checkKeyWindow(w)) != nil {
-                var typed = a; typed.op = .type
-                _ = try sendEvents(typed, w, element: element, globalPoint: globalPoint, start: start, foreground: false, d)
-                platform.pause(a.settle)
-                methodUsed = "event"; extra["fallback"] = "events"; extra["menu_item"] = nil
-                if !movesFocus, let afterEvents = platform.value(element!),
-                   !Self.sameText(afterEvents, text), !Self.sameText(afterEvents, before) {
-                  if platform.replaceTextViaSelection(element!, text) == .ok, waitForText(element!, text) {
-                    methodUsed = "ax"; extra["fallback"] = "selected_text"; extra["repaired"] = true
-                  } else {
-                    throw Self.valueMismatch(expected: text, actual: afterEvents)
-                  }
-                }
-              }
-            }
+      // The value goes by the ways its field takes and the method allows, and the field is read back after each
+      // (ValueLadder, setValue). With method foreground the keys go with the window in front, and the pointer goes
+      // back where it was after a click for focus.
+      defer { if extra["focus_click"] != nil, let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
+      let wrote: (method: String, effect: Effect?)
+      do {
+        wrote = try setValue(a, w, element!, elementInfo, before: stateBefore, at: globalPoint, start: start, d, &extra) {
+          focusReport.took = try self.bringForward(w, keyboard: true, d, agent: lease.agent.id, since: start)
+          if !w.systemChrome, let p = globalPoint, let top = self.platform.topWindow(at: p), top.pid != w.pid {
+            throw ScreenError(.failed, "\(top.app) is still in front of the target after raising it", retryable: true)
           }
         }
+      } catch var refused as ScreenError {
+        // A refusal still says what was pressed or clicked to bring the focus to the field.
+        for key in ["focus_press", "focus_click"] where extra[key] != nil { refused.extra[key] = true }
+        if refused.extra["focus_click"] != nil { refused.retryable = false }
+        throw refused
       }
+      methodUsed = wrote.method
+      axEffect = wrote.effect
+      targeted = true
     case .axInsertText:
       // Only a certain refusal falls back to replacing the value; an uncertain insert may have landed already.
       // A secure field's value is never read, so it is never rebuilt from it.
@@ -812,6 +859,20 @@ public final class Runner<P: Platform> {
         }
         axEffect = platform.openMenu(window: w) == nil ? .changed : .unknown
       }
+    case .webClick:
+      let c = ladder!
+      if c.above {
+        acted = c.info
+        extra["picked"] = Self.named(c.info)
+      }
+      if c.rungs.first == .press { try checkHeader(c.control, c.info) }
+      ladderBefore = platform.state(c.control)
+      let answer = try climb(c, a, w, ref: element!, at: globalPoint, before: ladderBefore, start: start, d, beforePointer: watchPointer)
+      methodUsed = answer.rung.rawValue
+      if !answer.outcome.earlier.isEmpty { extra["tried"] = answer.outcome.earlier.map(\.json) }
+      if answer.outcome.pointerIsFallback { extra["fallback"] = "event" }
+      ladderOpened = answer.seen == .opened
+      targeted = Self.toggles(c.info)
     case .pickThenEvents:
       let p = globalPoint!
       let allCands = platform.pickCandidates(pid: w.pid, at: p)
@@ -822,13 +883,15 @@ public final class Runner<P: Platform> {
       let cands = allCands.filter { $0.window == w.id || (w.systemChrome && $0.window == nil) }
       var handled = false
       var webMenu = false
-      if let (i, how) = AXTree.pick(cands.map { ($0.info, $0.selectable, $0.focusable) }, right: a.button == .right, showMenu: a.method == .ax) {
+      if let (i, how) = AXTree.pick(cands.map { ($0.info, $0.selectable, $0.focusable) }, right: a.button == .right, showMenu: a.method == .ax,
+                                    inPage: { platform.isInsideWebArea(cands[$0].element) }) {
         let e = cands[i].element
         if a.expectedFacts != nil, platform.policyHit(w, at: p)?.element != e {
           throw ScreenError(.staleRef, "the point resolved to a different control")
         }
         watchPid = owner(e)
         handled = true
+        picked = (e, cands[i].info, platform.state(e), how == .focus)
         switch how {
         case .press:
           // A press the element certainly did not take goes as events instead; an uncertain one is never sent again.
@@ -862,7 +925,6 @@ public final class Runner<P: Platform> {
         try checkKeyWindow(w)
         typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: false, start: start, foreground: false, d)
-        attemptedTypePaste = paste.attempted
         if paste.pasted {
           pastedType = true
           methodUsed = "ax_menu"; extra["fallback"] = "paste"
@@ -882,15 +944,23 @@ public final class Runner<P: Platform> {
         // Typing by ref into a window that is not the app's key window: accessibility focus alone leaves the keyboard
         // where it was, so the middle of the field gets a window-targeted click, then the key window is read again.
         guard a.op == .type, let element, let info = elementInfo,
-              try focusFieldByClick(a, w, element, info, start: start, d), (try? checkKeyWindow(w)) != nil else { throw refused }
+              try focusFieldByClick(a, w, element, info, start: start, d) else { throw refused }
+        // The click went. A window that is still not key gets no key, and the refusal says that a click did go. When
+        // the app names another window, the click was seen to change nothing, so another way may be tried. When it
+        // does not say which window has its keyboard, what the click did is not known.
+        do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground {
+          var after = still.extra
+          after["focus_click"] = true
+          if after["reason"] == nil { after["reason"] = keysGoToAnotherWindow(w) ? "focus_elsewhere" : "delivery_unknown" }
+          throw ScreenError(.needsForeground, "\(still.detail); the field was clicked once, so read the window first", retryable: false, extra: after)
+        }
         extra["focus_click"] = true
       }
       d.left = true
-      if let element, !platform.setFocused(element) { throw ScreenError(.failed, "the element refused focus") }
+      if let element { try focusForKeys(a, w, element, elementInfo, start: start, foreground: false, d, &extra) }
       if a.op == .type {
         typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: false, d)
-        attemptedTypePaste = paste.attempted
         if paste.pasted {
           pastedType = true
           methodUsed = "ax_menu"; extra["fallback"] = "paste"
@@ -920,14 +990,18 @@ public final class Runner<P: Platform> {
         }
         throw ScreenError(.failed, "\(top.app) is still in front of the target after raising it", retryable: true)
       }
-      if let element, a.op == .type || a.op == .keys { _ = platform.setFocused(element) }
+      // A type into a text field gets its focus from the ladder below, which writes nothing to a field the app
+      // already names. Everything else keeps the write.
+      if let element, a.op == .type || a.op == .keys, !Self.confirmsFocus(a, elementInfo) { _ = platform.setFocused(element) }
       // Put the pointer back, unless the user has taken the mouse meanwhile.
       defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
+      if let element, Self.confirmsFocus(a, elementInfo) {
+        try focusForKeys(a, w, element, elementInfo, start: start, foreground: true, d, &extra)
+      }
       probeBefore()
       if a.op == .type {
         typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: true, d)
-        attemptedTypePaste = paste.attempted
         if paste.pasted {
           pastedType = true
           extra["fallback"] = "paste"
@@ -955,10 +1029,17 @@ public final class Runner<P: Platform> {
       platform.pause(a.settle)
     }
 
-    // Typing by events into a text field: on a ref, if its value did not change, try AXSelectedText, then
-    // clipboard-preserving Edit > Paste (never for secure fields). When char-by-char events did change the field,
-    // check readback for corruption (such as macOS Text Replacement expanding mid-stream), repairing via selection
-    // when empty or failing honestly with value_mismatch.
+    // What the ladder's click did, from its control's state before and after.
+    if let ladder { axEffect = Effect.ax(before: ladderBefore, after: platform.state(ladder.control), targeted: targeted) }
+
+    // Typing by events into a text field is read back. Once the keys have gone nothing else carries the text: an
+    // insert or a paste on top of keys that left the field as it was could land the text twice. A one-line field
+    // always shows what is typed into it, so one that reads as before is a miss and the caller reads the window; a
+    // text area need not (a terminal, a code editor), so it stays no_effect. When the keys did change the field,
+    // the readback is checked for corruption (such as macOS Text Replacement expanding mid-stream, or dropped
+    // keys). A field that was empty is repaired through its selection, but only while the app names it as its
+    // keyboard focus: the repair writes the whole text, and keys that went on to another element have left part of
+    // it there. Anything else fails honestly with value_mismatch.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
     if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
        !text.contains(where: Self.movesFocus), let target = typeTarget, let before = target.before {
@@ -966,28 +1047,25 @@ public final class Runner<P: Platform> {
       if stillSameTarget {
         var after = platform.value(target.element)
         func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
-        if plan == .focusThenEvents, let element {
-          if unchanged(), platform.insertText(element, text) == .ok {
-            methodUsed = "ax"; extra["fallback"] = "insert_text"
-            after = platform.value(element)
-          }
-          if unchanged(), a.method == .auto, !attemptedTypePaste,
-             (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
-            methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
-            after = platform.value(element)
-          }
+        if d.typed > 0, unchanged(), !TypedReadback.typedOver(before: before, typed: text, selected: target.selected),
+           mirrorsTyping(target.element, elementInfo) {
+          // A slow app gets half a second to show the keys before they count as lost.
+          after = waitForChange(target.element, from: before) ?? after
+          if unchanged() { throw Self.typedNowhere(pasted: false) }
         }
         if (methodUsed == "event" || methodUsed == "foreground"),
            let current = after, !unchanged(),
-           Self.isCorruptedTypeReadback(before: before, text: text, after: current) {
-          if before.isEmpty, a.method != .event,
+           let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "") {
+          var watch = FieldWatch<P.Element>()
+          let focus = fieldFocus(target.element, pid: w.pid, &watch)
+          if before.isEmpty, a.method != .event, focus == .onField,
              platform.replaceTextViaSelection(target.element, text) == .ok, waitForText(target.element, text) {
             if !foreground { methodUsed = "ax"; extra["fallback"] = "selected_text" }
             extra["repaired"] = true
             after = platform.value(target.element)
           } else {
-            let maxExpected = before.isEmpty ? nil : Self.normalizeLineEnds(before).count + Self.normalizeLineEnds(text).count
-            throw Self.valueMismatch(expected: text, actual: current, maxExpected: maxExpected)
+            let movedTo = focus == .elsewhere ? watch.other.flatMap { platform.info($0) }.map(Self.called) : nil
+            throw Self.valueMismatch(expected: text, actual: current, wrong, app: w.app, movedTo: movedTo)
           }
         }
         if after != nil { axEffect = unchanged() ? .noEffect : .changed }
@@ -1058,30 +1136,66 @@ public final class Runner<P: Platform> {
     }
     if let after = platform.window(w.id), after.title != w.title { reply["window_title"] = after.title }
 
-    var effect: Effect
-    if let axEffect { effect = axEffect }
-    else if let element, let stateBefore {
-      effect = Effect.ax(before: stateBefore, after: platform.state(element), targeted: targeted, focus: plan == .axFocus)
-    } else if before != nil, platform.window(w.id) == nil {
-      // The click closed its window (a popover's item, an alert's button): nothing is left to compare, and that is a change.
-      effect = .changed
-    } else if let before, let lp = probePoint, let after = platform.effectProbe(window: w, around: lp) {
-      let t = Effect.differs(before.thumb, after.thumb)
-      // The region is colour, so a thin selection outline shows; a grayscale one is compared as before.
-      let r = before.region.count == Effect.rgbRegionBytes
-        ? Effect.differsRGB(before.region, after.region) : Effect.differs(before.region, after.region, fraction: 0.01)
-      if t == nil && r == nil { effect = .unknown }
-      else { effect = (t == true || r == true) ? .changed : .noEffect }
-    } else { effect = .unknown }
+    // What the act changed, and what says so (Evidence). First the act's own reading: the state of the element it
+    // was aimed at, or what a typed field holds.
+    var evidence = Evidence()
+    if let axEffect {
+      evidence.add(axEffect, plan == .axCancelMenu ? .menu : plan == .foreground && a.op == .focus ? .focus : .state)
+    } else if let element, let stateBefore {
+      let read = Effect.ax(before: stateBefore, after: platform.state(element), targeted: targeted, focus: plan == .axFocus)
+      if plan == .axFocus {
+        // Where the keyboard is now: on another element than before or, where the app could not say before, on the
+        // element asked for or inside it.
+        let now = platform.focusedElement(pid: w.pid)
+        let moved = now.map { n in focusedBefore.map { $0 != n } ?? isInside(n, element) } ?? false
+        let verdict = Effect.focusAct(flag: read, hadFocus: stateBefore.focused == true, appFocusMoved: moved)
+        if let kind = verdict.basis { evidence.add(verdict.effect, kind) }
+      } else {
+        evidence.add(read, .state)
+      }
+    }
+    // What the ladder saw open while it looked stands, whatever its control reads once things have settled: the
+    // control's own state, or a menu of the app's where the control still read closed.
+    if ladderOpened { evidence.changed(d.menuSeen ? .menu : .state) }
+    // A point click that accessibility pressed, selected or focused is read at what it acted on. Only a change
+    // counts: an element that reads the same may have answered somewhere else.
+    if let picked {
+      evidence.add(Effect.ax(before: picked.before, after: platform.state(picked.element), targeted: false, focus: picked.focus), .state)
+    }
+    // A click or a drag sent as pointer events: the picture before and after.
+    if let before, let lp = probePoint {
+      if platform.window(w.id) == nil {
+        // The click closed its window (a popover's item, an alert's button): nothing is left to compare, and that is a change.
+        evidence.changed(.windowClosed)
+      } else if let after = platform.effectProbe(window: w, around: lp) {
+        var picture = Effect.picture(before: before, after: after)
+        // A view can paint its answer after the settle time: a picture that reads the same gets two more looks
+        // before it counts as no effect.
+        for _ in 0..<Effect.lateLooks where picture == .same {
+          platform.pause(Effect.lateLookGap)
+          guard let again = platform.effectProbe(window: w, around: lp) else { break }
+          picture = Effect.picture(before: before, after: again)
+        }
+        switch picture {
+        case .near, .window:
+          let kind: Basis = picture == .near ? .pixels : .windowPixels
+          // The release of a drag sent as window events may never reach the view, and a drag that started and is
+          // still held changes the picture too: it settles nothing. The real pointer's release always arrives.
+          if a.op == .drag, methodUsed == "event" { evidence.unsettled(kind) } else { evidence.changed(kind) }
+        case .same: evidence.same(.pixels)
+        case .unreadable: break
+        }
+      }
+    }
     // A drag that moved or resized its own window (by the title bar, by an edge) leaves the window's pixels as they
     // were: the frame says what changed.
-    if effect != .changed, a.op == .drag, let after = platform.window(w.id), after.frame != w.frame { effect = .changed }
+    if a.op == .drag, let now = platform.window(w.id), now.frame != w.frame { evidence.changed(.windowFrame) }
     if let chromeBefore {
       var after = platform.chromeWindows()
       // A panel animates in or out (Control Center: about 0.2 s to open, 0.35 s to close): a few more looks before
       // the action is called ineffective. A context menu is quicker, and only a context click waits for one.
-      if after == chromeBefore, effect != .changed {
-        let (looks, gap) = w.systemChrome ? (8, 0.05) : (contextClick ? (4, 0.03) : (0, 0))
+      if after == chromeBefore, evidence.effect != .changed {
+        let (looks, gap) = w.systemChrome ? (8, 0.05) : (context ? (4, 0.03) : (0, 0))
         for _ in 0..<looks {
           platform.pause(gap)
           if menuBar { restoreFocus() }
@@ -1090,27 +1204,65 @@ public final class Runner<P: Platform> {
         }
       }
       if let c = StatusBar.changes(before: chromeBefore, after: after) {
-        effect = .changed
+        evidence.changed(.chrome)
         if !c.opened.isEmpty { reply["chrome_opened"] = c.opened.map(Int.init) }
         if !c.closed.isEmpty { reply["chrome_closed"] = c.closed.map(Int.init) }
       }
     }
     // What pixels near the point miss: a menu that opened, or keyboard focus that moved to another element. Focus
-    // that appeared or went (one read nil) counts only against a definite no_effect, since a failed read looks the same.
-    if effect != .changed, menuBefore == false, platform.openMenu(window: w) != nil { effect = .changed }
-    if effect != .changed, pointClick {
+    // that appeared or went (one read nil) counts only against a definite no_effect, since a failed read looks the
+    // same. Focus is still read when all that changed so far is elsewhere, so the verdict says everything it rests on.
+    if evidence.effect != .changed, menuBefore == false, platform.openMenu(window: w) != nil { evidence.changed(.menu) }
+    if !evidence.changedAtTarget, pointerClick {
       let focusedAfter = platform.focusedElement(pid: w.pid)
-      if let focusedBefore, let focusedAfter { if focusedBefore != focusedAfter { effect = .changed } }
-      else if effect == .noEffect, (focusedBefore == nil) != (focusedAfter == nil) { effect = .changed }
+      if let focusedBefore, let focusedAfter { if focusedBefore != focusedAfter { evidence.changed(.focus) } }
+      else if evidence.effect == .noEffect, (focusedBefore == nil) != (focusedAfter == nil) { evidence.changed(.focus) }
     }
+    // Another window of the app came or went while the target stayed on screen. That counts against a state or a
+    // picture that stayed the same, too.
+    if !evidence.changedAtTarget, let othersBefore {
+      let now = platform.appWindows(pid: w.pid)
+      if now.contains(w.id), now.subtracting([w.id]) != othersBefore { evidence.changed(.windows) }
+    }
+    // An accessibility press or action says it was delivered, not what it did. Where the state of what it pressed
+    // says nothing, that element and its window are read once more: an element that is gone or renamed, a window
+    // that closed, was minimized, moved or retitled, and keyboard focus that went to something else each show it did
+    // something. None of them missing shows that it did not.
+    let aimed: (element: P.Element, info: NodeInfo, before: AXState?)? = picked.map { ($0.element, $0.info, $0.before) }
+      ?? ladder.map { ($0.control, $0.info, ladderBefore) }
+      ?? (pressedByRef ? element.flatMap { e in elementInfo.map { (e, $0, stateBefore) } } : nil)
+    if evidence.effect == .unknown, evidence.unsettled.isEmpty, methodUsed == "ax" || methodUsed == "ax_focus_key", let aimed {
+      if let now = platform.window(w.id) {
+        switch platform.liveInfo(aimed.element) {
+        // Gone only where it answered before the act: an element that never did says nothing by not answering now.
+        case .gone: if aimed.before != nil { evidence.changed(.gone) }
+        case .ok(let info): if info.label != aimed.info.label { evidence.changed(.label) }
+        case .denied, .unresponsive: break
+        }
+        if now.minimized { evidence.changed(.windowMinimized) }
+        if now.frame != w.frame { evidence.changed(.windowFrame) }
+        if now.title != w.title { evidence.changed(.title) }
+      } else {
+        evidence.changed(.windowClosed)
+      }
+      // Focus on what was pressed, inside it or around it is the press itself, not what it led to.
+      if !pointerClick, let focusedBefore, let now = platform.focusedElement(pid: w.pid), now != focusedBefore,
+         !isInside(now, aimed.element), !isInside(aimed.element, now) {
+        evidence.changed(.focus)
+      }
+    }
+    var effect = evidence.effect, basis = evidence.basis
     if let header, methodUsed == "ax" {
       reply["column_header"] = true
       if let after = platform.columnHeader(header.element) {
         effect = header.before.effect(after: after)
         if let direction = after.direction { reply["sort_direction"] = direction }
       } else { effect = .unknown }
+      basis = effect == .unknown ? [] : [.sort]
     }
     reply["effect"] = effect.rawValue
+    // What the verdict rests on, when it rests on anything.
+    if !basis.isEmpty { reply["basis"] = basis.map(\.rawValue) }
     if !blockersBefore.isEmpty {
       // Where the input went: keys to the keyboard's owner; a pointer event to whatever is under its point. An
       // accessibility press reaches its element through any window in front, so only a modal one can block it.
@@ -1121,9 +1273,16 @@ public final class Runner<P: Platform> {
         reply["blocked_by"] = b.json
       }
     }
-    reply["took_focus"] = focusReport.took
+    // A menu holds the whole desktop's keyboard while it is up, whichever app stays in front: that is focus taken
+    // too, and given back only once the menu is closed.
+    let tookFocus = focusReport.took || menuReleased != nil
+    reply["took_focus"] = tookFocus
     // Foreground focus belongs to the lease. Only foregroundEnded can report its handback.
-    if !foreground && focusReport.took { reply["focus_restored"] = focusReport.restored }
+    if !foreground && tookFocus {
+      let frontIsBack = !focusReport.took || focusReport.restored
+      let menuIsGone = menuReleased ?? true
+      reply["focus_restored"] = frontIsBack && menuIsGone
+    }
     for (k, v) in extra { reply[k] = v }
     return reply
   }
@@ -1161,6 +1320,7 @@ public final class Runner<P: Platform> {
     if isFront(w, keyboard: keyboard) { return false }
     let panel = w.bundle == Stacking.openSavePanelBundle
     let before = platform.focusedPid()
+    let keyBefore = otherKeyWindow(w)   // the window of this app that has the keyboard now, when it is another one
     func arrived() -> Bool {
       if panel { return isFront(w, keyboard: keyboard) }
       return platform.focusedPid() == w.pid && (!keyboard || otherKeyWindow(w) == nil)
@@ -1187,6 +1347,7 @@ public final class Runner<P: Platform> {
     }
     // Even a failed keyboard raise may already have activated the process. Record it before the key-window check.
     if before != w.pid { noteForegroundTook(agent: agent, brought: w.pid, over: before, since: start) }
+    if let keyBefore { noteKeyWindowTaken(agent: agent, pid: w.pid, raised: w.id, over: keyBefore, front: before, since: start) }
     if keyboard, let k = otherKeyWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
         throw ScreenError(.failed, "\(b.phrase) is in front of window \(w.id) and has its keyboard; nothing was sent. Act in window \(b.window.id) instead",
@@ -1281,24 +1442,57 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// Restore the previous app unless the user switched away or clicked into the agent's app.
+  /// A foreground act by `agent` raised `raised` over `over`, the key window of its app `pid`. That is the user's
+  /// window when the app is where the user was: in front at the time (`front`), or the app this hold first came
+  /// over. Then it is kept, to be made the key window again when the hold ends. The first such window is kept, and
+  /// the window raised last. An app the hold itself brought forward over another keeps the order the agent left:
+  /// putting a window back inside an app in the background would raise it over the app the user is in.
+  private func noteKeyWindowTaken(agent: String, pid: Int32, raised: UInt32, over: UInt32, front: Int32?, since start: Date) {
+    foregroundLock.withLock {
+      for (id, var h) in foregroundHolds where h.agent.id == agent && (h.took ? h.back : front) == pid {
+        if h.keyBack?.pid == pid { h.keyBack?.raised = raised }
+        else if h.keyBack == nil { h.keyBack = KeyBack(pid: pid, raised: raised, over: over, at: start) }
+        foregroundHolds[id] = h
+      }
+    }
+  }
+
+  /// Makes `k.over` its app's key window again, as a hold ends. Only while the app is still in front with the window
+  /// the agent raised (or a sheet of it) as its key window, and the user did nothing since that could have chosen
+  /// another window. True when it is the key window afterwards.
+  private func keyWindowBack(_ k: KeyBack) -> Bool {
+    guard platform.focusedPid() == k.pid, let key = platform.focusedWindow(pid: k.pid) else { return false }
+    if key == k.over { return true }
+    guard key == k.raised || (platform.window(k.raised).map { platform.ownsFocusedWindow($0) } ?? false),
+          leases.foregroundLease == nil, leases.switchInput(since: k.at, front: k.pid, target: k.pid) == .none,
+          let over = platform.window(k.over), !over.minimized else { return false }
+    _ = platform.raise(window: over)
+    platform.pause(0.15)
+    return platform.focusedWindow(pid: k.pid) == k.over
+  }
+
+  /// Restore the previous app unless the user switched away or clicked into the agent's app, and then the window
+  /// that was the key window there, when the agent raised another window of that app over it (keyWindowBack).
   /// Notify the user when a lease took the foreground or received explicit approval.
   @discardableResult
   public func foregroundEnded(_ l: Lease) -> Bool? {
     // Before anything else: a dropped or expired lease never leaves a button held down.
     if l.foreground { releasePointer(forLease: l.id) }
     guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return nil }
-    guard h.took || h.approved else { return nil }
+    guard h.took || h.keyBack != nil || h.approved else { return nil }
     defer { platform.notifyForegroundDone(agent: h.agent, reason: h.reason) }
-    guard h.took else { return nil }
-    guard let back = h.back, let brought = h.brought, !platform.isLocked() else { return false }
+    guard h.took || h.keyBack != nil else { return nil }
+    guard !platform.isLocked() else { return false }
+    func keyBack() -> Bool { h.keyBack.map(keyWindowBack) ?? true }
+    guard h.took else { return keyBack() }
+    guard let back = h.back, let brought = h.brought else { return false }
     let front = platform.focusedPid()
-    if front == back { return true }
+    if front == back { return keyBack() }
     if front == brought, leases.foregroundLease == nil,
        leases.switchInput(since: h.tookAt ?? .distantPast, front: back, target: brought) == .none {
       _ = platform.activate(pid: back)
       platform.pause(0.15)
-      return platform.focusedPid() == back
+      return platform.focusedPid() == back && keyBack()
     }
     return false
   }
@@ -1629,7 +1823,7 @@ public final class Runner<P: Platform> {
   /// Moves keyboard focus into a text field of a window that is not key, with a window-targeted click at its middle.
   /// Only a plain text field, and only when that field (not a button, link or send control over it) is what is under
   /// the point in this window. True when the click went.
-  private func focusFieldByClick(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, _ d: Delivery) throws -> Bool {
+  private func focusFieldByClick(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, foreground: Bool = false, _ d: Delivery) throws -> Bool {
     guard AXTree.textRoles.contains(info.role), !info.secure, let f = info.frame else { return false }
     let p = WindowSpace.center(f)
     guard w.frame.contains(p) else { return false }
@@ -1642,9 +1836,272 @@ public final class Runner<P: Platform> {
     d.left = true
     _ = platform.setFocused(e)
     var c = a; c.op = .click; c.button = .left; c.count = 1; c.mods = []
-    try sendPointer(c, w, p, start: start, foreground: false, d)
+    try sendPointer(c, w, p, start: start, foreground: foreground, d)
     platform.pause(0.1)
     return true
+  }
+
+  // MARK: the click ladder in web content
+
+  /// What a plain left click on a ref inside web content will try, read before anything is sent.
+  private struct WebClick {
+    /// What is pressed, focused and read for its state: the ref, or the pressable element just above it.
+    let control: P.Element
+    let info: NodeInfo
+    /// The control is an element above the ref, such as the link around a text.
+    let above: Bool
+    /// The control is a place to type: focus is all a click does there.
+    let caret: Bool
+    let rungs: [ClickLadder.Rung]
+  }
+
+  /// Whether the element is a field that text goes into (ClickLadder.isField).
+  private func isField(_ e: P.Element, _ i: NodeInfo) -> Bool {
+    ClickLadder.isField(role: i.role, subrole: i.subrole, listsSelection: platform.listsAttribute(e, "AXSelectedTextRange"))
+  }
+
+  /// Whether a field sits just inside the element, as in a combo box built around its text field.
+  private func holdsField(_ e: P.Element, levels: Int = 2) -> Bool {
+    guard levels > 0 else { return false }
+    return platform.children(e).prefix(8).contains { child in
+      guard let info = platform.info(child) else { return false }
+      return isField(child, info) || holdsField(child, levels: levels - 1)
+    }
+  }
+
+  /// Whether the element is a place to type (ClickLadder.takesCaret).
+  private func takesCaret(_ e: P.Element, _ i: NodeInfo) -> Bool {
+    ClickLadder.takesCaret(role: i.role, subrole: i.subrole, listsSelection: platform.listsAttribute(e, "AXSelectedTextRange"),
+                           holdsField: holdsField(e))
+  }
+
+  /// A role and a name for a reply: `link "Fare rules"`.
+  static func named(_ i: NodeInfo) -> String {
+    AXTree.shortRole(i.role) + (i.label.isEmpty ? "" : " \"\(AXTree.clean(i.label, 40))\"")
+  }
+
+  /// The ladder for this act, or nil when it is not a plain left click on a ref inside web content, which goes the
+  /// way it always has. Under a guarded act policy saw the ref itself, so nothing above it is pressed in its place.
+  private func webClick(_ a: ActRequest, _ element: P.Element?, _ info: NodeInfo?) throws -> WebClick? {
+    guard let element, let info, a.op == .click || a.op == .press, a.button == .left, a.count == 1, a.mods.isEmpty,
+          a.method != .foreground, platform.isInsideWebArea(element) else { return nil }
+    var control = element, controlInfo = info, above = false
+    if !info.actions.contains("AXPress"), a.expectedFacts == nil {
+      var chain: [(element: P.Element, info: NodeInfo)] = [], current = element
+      while chain.count < ClickLadder.ancestorLevels, let parent = platform.parent(current), let node = platform.info(parent) {
+        chain.append((parent, node)); current = parent
+        if ClickLadder.pageRoles.contains(node.role) { break }
+      }
+      if let i = ClickLadder.pressableAncestor(of: info.frame, above: chain.map(\.info)) {
+        (control, controlInfo, above) = (chain[i].element, chain[i].info, true)
+      }
+    }
+    let caret = takesCaret(control, controlInfo)
+    let keyed = ClickLadder.activationKey(role: controlInfo.role, subrole: controlInfo.subrole, takesCaret: caret) != nil
+    let rungs = ClickLadder.plan(.init(method: a.method, pressable: controlInfo.actions.contains("AXPress"), keyed: keyed))
+    guard !rungs.isEmpty else {
+      throw ScreenError(.failed, "the element has no accessibility action for this click", extra: ["reason": "unsupported_action"])
+    }
+    return WebClick(control: control, info: controlInfo, above: above, caret: caret, rungs: rungs)
+  }
+
+  /// Whether `e` is `container` or sits inside it, at most `levels` up.
+  private func isInside(_ e: P.Element, _ container: P.Element, levels: Int = 6) -> Bool {
+    var current = e
+    for _ in 0...levels {
+      if current == container { return true }
+      guard let parent = platform.parent(current) else { return false }
+      current = parent
+    }
+    return false
+  }
+
+  /// Walks the ladder for one click and returns the rung that answered. Throws when none did. A rung that may have
+  /// acted ends it as an uncertain press always has, so nothing is pressed twice. A control that still says it is
+  /// closed after the last rung says so, and a click that nothing could send says why. Every rung tried is named.
+  private func climb(_ c: WebClick, _ a: ActRequest, _ w: WindowInfo, ref element: P.Element, at point: CGPoint?,
+                     before: AXState?, start: Date, _ d: Delivery, beforePointer: () -> Void) throws -> (rung: ClickLadder.Rung, seen: ClickLadder.Seen, outcome: ClickLadder.Outcome) {
+    // Only a control that lists AXExpanded and reads closed says afterwards whether the click opened it, and only
+    // where opening is what a click is for.
+    let saysClosed = ClickLadder.opens(role: c.info.role, expanded: before?.expanded, takesCaret: c.caret,
+                                       listsExpanded: platform.listsAttribute(c.control, "AXExpanded"))
+    func look() -> ClickLadder.Seen {
+      guard saysClosed else { return .unjudged }
+      for _ in 0..<ClickLadder.looks {
+        platform.pause(ClickLadder.lookGap)
+        let seen = ClickLadder.seen(expanded: platform.state(c.control)?.expanded)
+        if seen != .stillClosed { return seen }
+      }
+      // A pop-up's list can be a menu of the app's rather than part of the page.
+      guard platform.openMenu(window: w) != nil else { return .stillClosed }
+      d.menuSeen = true
+      return .opened
+    }
+    var pressed = AXOutcome.ok
+    var cover: NodeInfo?
+    let outcome = try ClickLadder.walk(c.rungs) { rung in
+      // The user arriving between two rungs stops the ladder, like any other input.
+      try checkCancelled(start, a, false)
+      switch rung {
+      case .press:
+        d.left = true
+        pressed = platform.perform(c.control, action: "AXPress", timeout: 2)
+        try refuseDenied(pressed)
+        switch pressed {
+        case .ok: return .delivered(look())
+        case .unsupported: return .refused
+        case .failed, .stillRunning: return .uncertain
+        }
+      case .focusKey:
+        // Keys go to the app's key window. Checked before focusing, so a rung that cannot go moves nothing.
+        guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
+        // A press often leaves keyboard focus on the control already. Focus is written only when it is not there,
+        // since the write can bring the app forward for a moment.
+        var focus = platform.focusedElement(pid: w.pid)
+        if focus.map({ isInside($0, c.control) }) != true {
+          d.left = true
+          guard platform.setFocused(c.control) else { return .skipped(.focusRefused) }
+          platform.pause(0.08)
+          focus = platform.focusedElement(pid: w.pid)
+        }
+        // A key goes to whatever has the focus, so one is sent only when focus is seen on the control or inside it.
+        guard let focus, isInside(focus, c.control) else { return .skipped(.focusElsewhere) }
+        let held = focus == c.control ? c.info : platform.info(focus)
+        guard held?.secure != true, !platform.isFocusedSecure(pid: w.pid) else { return .skipped(.secureFocus) }
+        guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
+        let typing = focus == c.control ? c.caret : held.map { takesCaret(focus, $0) } ?? false
+        guard let key = held.flatMap({ ClickLadder.activationKey(role: $0.role, subrole: $0.subrole, takesCaret: typing) }).flatMap({ Keys.named[$0] }) else {
+          // Focus alone opens some controls. Otherwise nothing has pressed this one.
+          return saysClosed && look() == .opened ? .delivered(.opened) : .skipped(.noKey)
+        }
+        try checkCancelled(start, a, false)
+        d.left = true
+        // A key that went down always comes up.
+        for k in Keys.events(Keys.Combo(mods: [], keyCode: key, char: nil)) {
+          platform.post(.key(k), pid: w.pid, window: w, foreground: false)
+          platform.pause(0.001)
+        }
+        return .delivered(look())
+      case .pointer:
+        guard let point else { return .skipped(.noPosition) }
+        guard inWindow(point, w) else { return .skipped(.outsideWindow) }
+        // The event lands on whatever is under the ref's middle in this window: never a password field, and never
+        // another control that covers the ref.
+        let under = platform.pickCandidates(pid: w.pid, at: point).filter { $0.window == nil || $0.window == w.id }
+        if under.contains(where: \.info.secure) { return .skipped(.secureField) }
+        guard under.isEmpty || under.contains(where: { $0.element == element || $0.element == c.control }) else {
+          cover = under.first?.info
+          return .skipped(.covered)
+        }
+        // From here the click is a pointer event, judged by what shows afterwards.
+        beforePointer()
+        try sendPointer(a, w, point, start: start, foreground: false, d)
+        return .delivered(look())
+      }
+    }
+
+    var extra: JSON = outcome.tried.count > 1 ? ["tried": outcome.tried.map(\.json)] : [:]
+    let name = Self.named(c.info)
+    switch outcome.end {
+    case .delivered(let rung, let seen):
+      return (rung, seen, outcome)
+    case .uncertain:
+      try check(pressed, "AXPress")
+      throw ScreenError(.failed, "press may have happened; read the element before retrying")
+    case .stillClosed:
+      let sent = outcome.tried.filter { if case .delivered = $0.result { return true }; return false }.map(\.rung.words)
+      extra["reason"] = "still_closed"
+      extra["tried"] = outcome.tried.map(\.json)
+      let what = "\(name) still reads closed after \(sent.joined(separator: ", "))"
+      if a.method == .ax {
+        throw ScreenError(.failed, "\(what); nothing opened it through accessibility", retryable: false, extra: extra)
+      }
+      throw ScreenError(.needsForeground, "\(what) in the background; retry with method foreground", retryable: false, extra: extra)
+    case .nothingSent:
+      switch outcome.tried.last?.result {
+      case .refused?:
+        do { try check(pressed, "AXPress") } catch var e as ScreenError {
+          e.extra.merge(extra) { mine, _ in mine }
+          if e.extra["reason"] == nil { e.extra["reason"] = "unsupported_action" }
+          throw e
+        }
+        throw ScreenError(.failed, "press is not supported here", extra: ["reason": "unsupported_action"])
+      case .skipped(.outsideWindow)?:
+        throw ScreenError(.badRequest, "target point is outside the window; scroll it into view first", retryable: false, extra: extra)
+      case .skipped(.noPosition)?:
+        throw ScreenError(.badRequest, "no point for \(a.op.rawValue)", extra: extra)
+      case .skipped(.secureField)?:
+        extra["reason"] = "secure_field"
+        throw ScreenError(.failed, "a password field is under that point; nothing was clicked", extra: extra)
+      case .skipped(.secureFocus)?:
+        extra["reason"] = "secure_field"
+        throw ScreenError(.failed, "keyboard focus is in a password field, so no key was sent; nothing was pressed", extra: extra)
+      case .skipped(.covered)?:
+        extra["reason"] = "covered"
+        let over = cover.map(Self.named) ?? "another element"
+        throw ScreenError(.failed, "\(over) is over the middle of \(name); nothing was clicked. Scroll it clear or close what covers it; a click by point goes to whatever is there", extra: extra)
+      default:
+        extra["reason"] = "unsupported_action"
+        let ways = outcome.tried.map { "\($0.rung.rawValue) \($0.result.word)" }.joined(separator: ", ")
+        throw ScreenError(.failed, "nothing pressed \(name) through accessibility (\(ways))", extra: extra)
+      }
+    }
+  }
+
+  /// Gets the keyboard onto the text field a `type` names before any key goes, and notes in the reply how it got
+  /// there. The app's own answer decides (FocusStep.next). A field it already names as its focus is typed into with
+  /// nothing written, since Safari comes forward for a moment on every AXFocused write to a web field. Otherwise the
+  /// field is focused through accessibility, and clicked at its middle when it refuses that or the app goes on
+  /// naming another element (after that click the caret is put at the end of what the field holds, `caret_at_end`
+  /// in the reply). An app that still names another element gets no keys, and neither does one that named
+  /// another element and then names nothing. An app that does not answer where its focus is gets no key at any
+  /// point: a read that failed is not an app with nothing focused. `focus_confirmed: false` in the reply means the
+  /// app did not name the field (it said it has no focused element, or named only something the field is inside),
+  /// so the keys went on the strength of the write or the click alone.
+  /// Anything else keeps the old rule (`confirmsFocus`): focus it, and fail if it refuses.
+  private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
+                            foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
+    guard Self.confirmsFocus(a, info), let info else {
+      if !platform.setFocused(e) { throw ScreenError(.failed, "the element refused focus") }
+      return
+    }
+    var wrote: Bool?
+    var clicked = extra["focus_click"] != nil
+    var watch = FieldWatch<P.Element>()
+    var focus = fieldFocus(e, pid: w.pid, &watch)
+    // An app that did not answer is asked again for a moment before anything is decided on it.
+    if focus == .unread { focus = settledFieldFocus(e, pid: w.pid, &watch) }
+    while true {
+      switch FocusStep.next(focus, wrote: wrote, clicked: clicked, namedOther: watch.other != nil) {
+      case .type:
+        if focus != .onField {
+          extra["focus_confirmed"] = false
+          // An app that names nothing was not waited for: give the write a moment to land.
+          if focus == .nothing, wrote == true, !clicked { platform.pause(0.05) }
+        }
+        // A click for focus leaves the caret where it landed, in the middle of what the field holds, and the text
+        // would go in there. It is meant to follow what is there: the caret is put at the end, and the reply says
+        // whether it could be. An empty field has no middle.
+        if clicked, platform.value(e)?.isEmpty != true { extra["caret_at_end"] = platform.caretToEnd(e) }
+        return
+      case .axFocus:
+        let took = platform.setFocused(e)
+        wrote = took
+        focus = took ? settledFieldFocus(e, pid: w.pid, &watch) : fieldFocus(e, pid: w.pid, &watch)
+        if focus == .unread, !took { focus = settledFieldFocus(e, pid: w.pid, &watch) }
+      case .click:
+        guard try focusFieldByClick(a, w, e, info, start: start, foreground: foreground, d) else {
+          if wrote == false { throw Self.focusRefused(info) }
+          throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
+        }
+        clicked = true
+        extra["focus_click"] = true
+        focus = settledFieldFocus(e, pid: w.pid, &watch)
+      case .refuse:
+        if focus == .unread { throw focusUnread(w, info, clicked: clicked) }
+        throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
+      }
+    }
   }
 
   func point(_ t: Target?, element: NodeInfo?, window w: WindowInfo) throws -> CGPoint? {
@@ -1666,21 +2123,30 @@ public final class Runner<P: Platform> {
     try check(platform.perform(e, action: action, timeout: action == "AXShowMenu" ? 0.5 : 2), action)
   }
 
-  /// Throws for an action that did not certainly happen. An uncertain failure says so, since sending it again could
-  /// do it twice.
+  /// Throws for an action that did not certainly happen. An uncertain failure says so, in words and as
+  /// `reason: delivery_unknown`, since sending it again could do it twice. A refusal that is certain carries
+  /// `reason: unsupported_action`. A caller that has another way to do the same thing tells the two apart by the
+  /// reason, without reading the words. Showing an element is the one action that names no reason when it is
+  /// uncertain: twice is the same as once, so a caller may go on and scroll another way.
   private func check(_ r: AXOutcome, _ action: String) throws {
     try refuseDenied(r)
+    let uncertain: JSON = action == "AXScrollToVisible" ? [:] : ["reason": "delivery_unknown"]
     switch r {
     case .ok: return
     case .stillRunning:
       // An open menu blocks AXShowMenu until it closes, so that counts as done; a stuck press does not.
       if action == "AXShowMenu" { return }
-      throw ScreenError(.timeout, "\(AXTree.shortAction(action)) did not return within 2 s; read the element before retrying")
-    case .unsupported(let why): throw ScreenError(.failed, "\(AXTree.shortAction(action)) is not supported here (\(why))")
-    case .failed(let why): throw ScreenError(.failed, "\(AXTree.shortAction(action)) failed (\(why)); it may have happened, so read the element before retrying")
+      throw ScreenError(.timeout, "\(AXTree.shortAction(action)) did not return within 2 s; read the element before retrying", extra: uncertain)
+    case .unsupported(let why):
+      throw ScreenError(.failed, "\(AXTree.shortAction(action)) is not supported here (\(why))", extra: ["reason": "unsupported_action"])
+    case .failed(let why):
+      throw ScreenError(.failed, "\(AXTree.shortAction(action)) failed (\(why)); it may have happened, so read the element before retrying",
+                        extra: uncertain)
     }
   }
 
+  /// Throws for a write that did not certainly happen. One the app answered with an error after it was sent may have
+  /// landed, and says so as a reason: the same text sent another way, as keys, would be there twice.
   private func write(_ r: AXOutcome, _ what: String) throws {
     try refuseDenied(r)
     switch r {
@@ -1690,7 +2156,8 @@ public final class Runner<P: Platform> {
     case .unsupported(let why) where r.isNotSettable("AXValue"):
       throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written", retryable: true, extra: ["reason": "not_settable"])
     case .unsupported(let why): throw ScreenError(.failed, "the element refused \(what) (\(why))")
-    case .failed(let why): throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying")
+    case .failed(let why):
+      throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying", extra: ["reason": "delivery_unknown"])
     }
   }
 
@@ -1733,12 +2200,15 @@ public final class Runner<P: Platform> {
     return nil
   }
 
+  /// The text control a `type` goes into, with what it held and what was selected in it before anything was sent.
+  typealias TypeTarget = (element: P.Element, before: String?, selected: String?)
+
   /// Only text controls support paste and readback. Browsers can enable Paste even when a page or canvas
   /// has keyboard focus and expects individual keystrokes.
-  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> (element: P.Element, before: String?)? {
-    func textControl(_ e: P.Element, _ info: NodeInfo) -> (element: P.Element, before: String?)? {
+  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> TypeTarget? {
+    func textControl(_ e: P.Element, _ info: NodeInfo) -> TypeTarget? {
       guard info.enabled, !info.secure, AXTree.textRoles.contains(info.role) else { return nil }
-      return (e, platform.value(e))
+      return (e, platform.value(e), platform.selectedText(e))
     }
     if let element, let info { return textControl(element, info) }
     if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
@@ -1749,9 +2219,11 @@ public final class Runner<P: Platform> {
 
   /// Reserve proactive paste for likely replacement triggers and non-ASCII input. Ordinary typing should
   /// leave clipboard history alone and avoid bracketed paste in terminals.
-  /// Returns `pasted: true` when paste was delivered (either confirmed changed, replaced an identical selection,
-  /// or unreadable so events must not double-send), or `pasted: false` when events should run instead.
-  private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: (element: P.Element, before: String?)?,
+  /// Returns `pasted: true` when paste was pressed (confirmed changed, replaced an identical selection, unreadable,
+  /// or not shown by a text area: events must not double-send), or `pasted: false` when events should run instead:
+  /// no paste was pressed. One that was pressed and does not show in a one-line field throws, and keys never follow
+  /// a pressed paste.
+  private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: TypeTarget?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
     guard a.op == .type, a.method != .event, !w.systemChrome, let target,
           let text = a.text, text.count > 1, !text.contains(where: Self.movesFocus),
@@ -1769,25 +2241,292 @@ public final class Runner<P: Platform> {
       }
       // If value is unreadable now, avoid double-sending via events.
       if platform.value(target.element) == nil { return (true, true, path, nil) }
-      // Replacing a selected substring identical to `text` leaves the field value unchanged; never double-type it.
-      if Self.normalizeLineEnds(before).contains(Self.normalizeLineEnds(text)) {
+      // Replacing a selection identical to `text` leaves the field value unchanged; never double-type it. That the
+      // text occurs somewhere in the field does not show that: the selection read before the paste does.
+      if TypedReadback.typedOver(before: before, typed: text, selected: target.selected) {
         return (true, true, path, false)
       }
-      return (true, false, nil, nil)
+      // The paste was pressed and the field does not show it. A one-line field would have: the paste went to
+      // whatever has the keyboard, or nowhere. A text area need not show it. Either way no key follows it, since
+      // keys sent now would go where the paste went.
+      if mirrorsTyping(target.element, nil) { throw Self.typedNowhere(pasted: true) }
+      return (true, true, path, false)
     }
     return (true, true, path, nil)
   }
 
-  /// Whether char-by-char typing into a text field produced corrupted readback (such as macOS Text Replacement
-  /// expanding a trigger mid-stream and appending the remaining characters). For an empty field, the whole value
-  /// must match `text`; for a non-empty field where caret/selection is unknown, growing by more characters than
-  /// `text` proves mid-stream expansion.
-  static func isCorruptedTypeReadback(before: String, text: String, after: String) -> Bool {
-    let normAfter = normalizeLineEnds(after)
-    let normText = normalizeLineEnds(text)
-    if before.isEmpty { return normAfter != normText }
-    let normBefore = normalizeLineEnds(before)
-    return normAfter.count > normBefore.count + normText.count
+  // MARK: set_value
+
+  /// What the field that was aimed at holds, set against the value asked for (ValueVerdict). Read again up to
+  /// `looks` times, 50 ms apart, while it does not show the value: a write can show a moment late, and one that did
+  /// land must not be typed over. `held` is what the field read before anything was sent.
+  private func readValue(_ e: P.Element, _ info: NodeInfo, wanted: String, since held: String?, looks: Int) -> ValueVerdict {
+    guard ValueMatch.compares(role: info.role, subrole: info.subrole, secure: info.secure) else { return .unreadable }
+    var left = looks
+    while true {
+      let verdict = ValueVerdict.judge(before: held, after: platform.value(e), wanted: wanted, role: info.role, subrole: info.subrole)
+      if verdict == .holds || verdict == .unreadable || left <= 0 { return verdict }
+      platform.pause(0.05)
+      left -= 1
+    }
+  }
+
+  /// Puts a value into a field by the ways its role and the method allow (ValueLadder.ways), reading the field that
+  /// was aimed at after each. The first way that leaves the value there ends it. A field that reads as it did
+  /// before, or holds something else, after the last way is a refusal and never ok; with `confirm` the caller's
+  /// check refuses it instead, before anything is submitted. `front` brings the window forward for the keys of
+  /// method foreground. Returns the method the reply names, and the effect where the field's own value decides it.
+  private func setValue(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, before: AXState?, at point: CGPoint?,
+                        start: Date, _ d: Delivery, _ extra: inout JSON, front: () throws -> Void) throws -> (method: String, effect: Effect?) {
+    let text = a.text ?? "", foreground = a.method == .foreground
+    guard let info else {
+      d.left = true
+      try write(platform.setValue(e, text), "the value")
+      return ("ax", nil)
+    }
+    let inWeb = platform.isInsideWebArea(e)
+    let compares = ValueMatch.compares(role: info.role, subrole: info.subrole, secure: info.secure)
+    let was = compares ? before?.value : nil
+    let ways = ValueLadder.ways(method: a.method, role: info.role, secure: info.secure, inWeb: inWeb)
+    let already = was.map { ValueMatch.same($0, text, role: info.role, subrole: info.subrole) } ?? false
+    // A field that holds the value already is left alone where a write is more than a write: in a web page it can
+    // land in another field, through a text view's selection it counts as an edit, and by keys it is typed again.
+    if already, inWeb || ways.first != .value { return ("ax", a.confirm ? nil : .noEffect) }
+
+    // In a web page a value written to an input goes to whichever field has the page's focus (WebKit), or nowhere.
+    // So the field is pressed first, which moves that focus without bringing the app forward. What the app then
+    // names as its focus in this window is kept: a password field stops the write, since the value could go there
+    // unseen, and another text field is read again after the write.
+    var onPage = !inWeb
+    var rival: (element: P.Element, info: NodeInfo, before: String?)?
+    if inWeb, !info.secure, AXTree.textRoles.contains(info.role), ways.first != .keys {
+      let focused = platform.state(e)?.focused
+      onPage = focused == true
+      if ValueLadder.pressesFirst(role: info.role, secure: info.secure, inWeb: inWeb, focused: focused, actions: info.actions) {
+        d.left = true
+        let pressed = platform.perform(e, action: "AXPress", timeout: 2)
+        try refuseDenied(pressed)
+        if pressed == .ok {
+          onPage = true
+          extra["focus_press"] = true
+          platform.pause(0.03)
+        }
+      }
+      if let other = platform.focusedElement(pid: w.pid), other != e, platform.elementWindowIDs(other).contains(w.id),
+         let otherInfo = platform.info(other) {
+        if otherInfo.secure { throw Self.focusOnPassword(w, info, foreground: foreground) }
+        if AXTree.textRoles.contains(otherInfo.role) { rival = (other, otherInfo, platform.value(other)) }
+      }
+    }
+    /// A write that left this field without the value and put it in the field the app named instead.
+    func refuseLanding(_ verdict: ValueVerdict) throws {
+      guard let rival, WriteLanding.judge(verdict: verdict, wanted: text, rivalBefore: rival.before, rivalAfter: platform.value(rival.element),
+                                          rivalRole: rival.info.role) == .elsewhere else { return }
+      throw Self.wroteElsewhere(field: info, other: rival.info)
+    }
+
+    var method = "ax"
+    var last = ValueVerdict.ignored
+    var keysRefused: ScreenError?   // what stopped the keyboard before any key went, as a repair
+    ladder: for way in ways {
+      switch way {
+      case .value, .otherKind:
+        d.left = true
+        let r = platform.setValue(e, text, otherKind: way == .otherKind)
+        if way == .otherKind {
+          // A control with one kind of value has nothing more to offer.
+          try refuseDenied(r)
+          if case .unsupported = r { continue }
+        } else if case .unsupported = r, foreground, ways.contains(.keys) {
+          continue   // not settable: with the window in front the keys carry it
+        } else {
+          try write(r, "the value")
+        }
+        last = readValue(e, info, wanted: text, since: was, looks: 5)
+        try refuseLanding(last)
+      case .selection:
+        // In a web page the selection is the page's own: only for a field that has its focus. An empty text is not
+        // a repair this way, as before; a text view is cleared by it.
+        guard onPage, !text.isEmpty || ways.first == .selection else { continue }
+        d.left = true
+        guard platform.replaceTextViaSelection(e, text) == .ok else { continue }
+        last = readValue(e, info, wanted: text, since: was, looks: 10)
+        if last == .holds, ways.first != .selection { extra["fallback"] = "selected_text" }
+        try refuseLanding(last)
+      case .keys:
+        let repair = ways.first != .keys
+        let held = compares ? platform.value(e) : nil
+        // It holds the value by now (a write that showed late), or before anything went: no key is sent.
+        if let held, ValueMatch.same(held, text, role: info.role, subrole: info.subrole) { last = .holds; break ladder }
+        do {
+          if foreground { try front() }
+          else {
+            do { try checkKeyWindow(w) } catch let refused as ScreenError where refused.code == .needsForeground {
+              // As for a type by ref, a click in the field can make its window the key one. Only where the caller
+              // asked for the keys: a repair does not reach into a window that is not key.
+              guard !repair, try focusFieldByClick(a, w, e, info, start: start, d), (try? checkKeyWindow(w)) != nil else { throw refused }
+              extra["focus_click"] = true
+            }
+          }
+          d.left = true
+          var typed = a; typed.op = .type
+          try focusForKeys(typed, w, e, info, start: start, foreground: foreground, d, &extra)
+          platform.pause(0.05)   // let WebKit re-validate Edit > Select All and Paste after taking focus
+          // What the field holds is selected, so that the paste, the keys or Delete replace it and nothing else.
+          if held?.isEmpty != true { try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
+          else if !AXTree.textRoles.contains(info.role) {
+            // An empty stepper's field has nothing to select. The focus ladder above is for text fields, so what
+            // the app names as its focus is looked at here.
+            _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
+          }
+        } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0 {
+          keysRefused = refused
+          break ladder
+        }
+        let r = try replaceByKeys(a, w, e, info, held: held, at: point, start: start, d, &extra, repair: repair)
+        method = r.method
+        last = r.verdict
+      }
+      if last == .holds || last == .unreadable { break }
+      // A text field that changed and holds other text rewrites what it is given: sending it again changes nothing.
+      if last == .other, AXTree.textRoles.contains(info.role) { break }
+    }
+
+    // With confirm the caller's check has the last word, before anything is submitted.
+    if a.confirm { return (method, nil) }
+    switch last {
+    case .holds: return (method, already || !d.left ? .noEffect : .changed)
+    case .unreadable: return (method, nil)
+    case .ignored, .other:
+      let now = platform.value(e)
+      if let keysRefused { throw Self.notTyped(info, verdict: last, expected: text, actual: now, why: keysRefused) }
+      if last == .other, let now {
+        throw AXTree.textRoles.contains(info.role) ? Self.valueMismatch(expected: text, actual: now) : Self.holdsAnother(info, empty: now.isEmpty)
+      }
+      throw Self.writeIgnored(info, method: a.method, inWeb: inWeb)
+    }
+  }
+
+  /// Selects what the app's keyboard focus holds: its Select All menu item, or with the window in front, where no
+  /// menu lists one, the key itself. False when there is neither.
+  private func selectAll(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, at point: CGPoint?, start: Date, _ d: Delivery) throws -> Bool {
+    let foreground = a.method == .foreground
+    guard let combo = (try? Keys.parseSequence("cmd+a"))?.first else { return false }
+    if !foreground { try checkKeyWindow(w) }
+    try checkCancelled(start, a, foreground)
+    if platform.triggerMenuShortcut(pid: w.pid, combo: combo) != nil {
+      d.left = true
+      return true
+    }
+    guard foreground else { return false }
+    var keys = a; keys.op = .keys; keys.keys = [combo]
+    try sendEvents(keys, w, element: e, globalPoint: point, start: start, foreground: true, d)
+    return true
+  }
+
+  /// Text fields have just gone through focusForKeys. Give a stepper time to answer too.
+  private func replacementFocus(_ e: P.Element, in w: WindowInfo, _ info: NodeInfo, clicked: Bool, foreground: Bool) throws -> FieldFocus {
+    var watch = FieldWatch<P.Element>()
+    let focus = AXTree.textRoles.contains(info.role) ? fieldFocus(e, pid: w.pid, &watch) : settledFieldFocus(e, pid: w.pid, &watch)
+    if focus == .unread { throw focusUnread(w, info, clicked: clicked) }
+    if focus == .elsewhere || (focus == .nothing && watch.other != nil) {
+      throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
+    }
+    return focus
+  }
+
+  /// Selects what the field holds, so that a paste, keys or Delete replace it. Select All goes to whatever has the
+  /// keyboard, and what follows it replaces everything there, so that has to be this field. A text field is taken
+  /// to be it when the app names it as its keyboard focus, or when after Select All the field itself reports the
+  /// whole of its text selected. A stepper's field has to report that selection, and is not given a Select All
+  /// when it reports none: on a control that does not edit text (a date's month), Select All selects the page
+  /// around it. Without that, nothing follows the Select All, which has changed a selection at most.
+  private func selectField(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, at point: CGPoint?, start: Date, clicked: Bool, _ d: Delivery) throws {
+    let text = AXTree.textRoles.contains(info.role)
+    let focus = try replacementFocus(e, in: w, info, clicked: clicked, foreground: a.method == .foreground)
+    if !text, platform.selectionCovers(e) == nil { throw Self.selectionUnconfirmed(w, info, pressed: false) }
+    guard try selectAll(a, w, e, at: point, start: start, d) else {
+      throw ScreenError(.needsForeground, "\(w.app) has no Select All to press in the background, so the text in \(Self.called(info)) could not be replaced; nothing was typed; retry with method foreground",
+                        retryable: true)
+    }
+    if text, focus == .onField { return }
+    for look in 0..<4 {
+      if platform.selectionCovers(e) == true { return }
+      if look < 3 { platform.pause(0.03) }
+    }
+    throw Self.selectionUnconfirmed(w, info, pressed: true)
+  }
+
+  /// The keyboard way of a set_value, once the keyboard is on the field and what the field held is selected
+  /// (selectField): Edit > Paste where the method uses the pasteboard, else the keys, and the field read
+  /// back. A paste that does not show is followed by the keys only after selecting again, so a paste that lands late
+  /// is replaced and never added to. Text that is not in the field afterwards is a refusal, since nothing may send
+  /// it again. `held` is what the field read just before; `repair` is whether accessibility writes went first.
+  private func replaceByKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, held: String?, at point: CGPoint?,
+                             start: Date, _ d: Delivery, _ extra: inout JSON, repair: Bool) throws -> (method: String, verdict: ValueVerdict) {
+    let text = a.text ?? "", foreground = a.method == .foreground
+    let plain = foreground ? "foreground" : "event"
+    /// The field holds other text: one more replacement through its selection where accessibility may be used,
+    /// else the mismatch, in lengths.
+    func settle(_ verdict: ValueVerdict, method: String) throws -> (method: String, verdict: ValueVerdict) {
+      guard verdict == .other else { return (method, verdict) }
+      let now = platform.value(e) ?? ""
+      var watch = FieldWatch<P.Element>()
+      if a.method != .event, fieldFocus(e, pid: w.pid, &watch) == .onField,
+         platform.replaceTextViaSelection(e, text) == .ok,
+         readValue(e, info, wanted: text, since: now, looks: 10) == .holds {
+        extra["fallback"] = "selected_text"; extra["menu_item"] = nil; extra["repaired"] = true
+        return (foreground ? plain : "ax", .holds)
+      }
+      throw Self.valueMismatch(expected: text, actual: now)
+    }
+    /// Keys went and the field reads as before. A one-line field shows what is typed into it, so that is a miss;
+    /// a text view or a stepper's field need not, so there it is only not known.
+    func unseen() -> ScreenError { mirrorsTyping(e, info) ? Self.typedNowhere(pasted: false) : Self.keysUnseen(info) }
+
+    if text.isEmpty {
+      guard let delete = (try? Keys.parseSequence("delete"))?.first else { return (plain, .ignored) }
+      var keys = a; keys.op = .keys; keys.keys = [delete]
+      try sendEvents(keys, w, element: e, globalPoint: point, start: start, foreground: foreground, d)
+      if repair { extra["fallback"] = "events" }
+      platform.pause(a.settle)
+      let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
+      if verdict == .ignored { throw unseen() }
+      return try settle(verdict, method: plain)
+    }
+
+    let movesFocus = text.contains(where: Self.movesFocus)
+    var pasted = false
+    // The pasteboard is used where it was before: as the repair of method auto, and in front for the text a `type`
+    // there would paste (an address, a letter outside ASCII). Never under event.
+    let pastes = a.method == .auto || (foreground && text.count > 1 && text.contains(where: { $0 == "@" || !$0.isASCII }))
+    if pastes, !movesFocus, foreground || (try? checkKeyWindow(w)) != nil {
+      try checkCancelled(start, a, foreground)
+      if let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
+        d.left = true
+        pasted = true
+        extra["fallback"] = "paste"; extra["menu_item"] = path
+        let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
+        // A paste that cannot be read back is never typed on top of.
+        if verdict != .ignored { return try settle(verdict, method: foreground ? plain : "ax_menu") }
+      }
+    }
+    // The paste was not taken, or not yet: whatever the field holds then is selected before the keys, under the
+    // same rule as the first time.
+    if pasted {
+      do { try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
+      catch let refused as ScreenError where refused.code == .needsForeground || refused.code == .failed { throw Self.typedNowhere(pasted: true) }
+    }
+    var typed = a; typed.op = .type
+    try sendEvents(typed, w, element: e, globalPoint: point, start: start, foreground: foreground, d)
+    platform.pause(a.settle)
+    extra["menu_item"] = nil
+    extra["fallback"] = repair || pasted ? "events" : nil
+    // A Tab or a Return moves on from the field, so its value says nothing then.
+    if movesFocus { return (plain, .unreadable) }
+    let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
+    if verdict == .ignored { throw unseen() }
+    return try settle(verdict, method: plain)
   }
 
   /// Honest failure when a text field's readback does not match what was written. Never includes the text itself.
@@ -1806,11 +2545,43 @@ public final class Runner<P: Platform> {
 
   /// Each verb is idempotent: a target already in the wanted state is left alone and reported as no effect. Writes
   /// come first; a press follows only when the write was certainly refused or certainly ignored and the state still
-  /// differs, and an uncertain write stops after reading the state back, so nothing is done twice.
+  /// differs, and an uncertain write stops after reading the state back, so nothing is done twice. Where the state
+  /// does not read once something was sent, nothing more is sent and the reply is `unknown` with
+  /// `reason: state_unknown`.
+  /// The reply says `already: true` when there was nothing to do, which tells that apart from a write or a press that
+  /// was sent and changed nothing, and carries the state read back: `checked`, `expanded`, `selected` or `visible`.
+  /// `scroll_to` always asks the app to scroll, so it has no nothing-to-do case and never says `already`; it reads
+  /// `visible` once the element has come into view, or after half a second, and leaves it out where the frames of
+  /// the element and its parents cannot say.
+  /// An element that does not take the verb is refused with `reason: unsupported_action` and is never retryable:
+  /// nothing was done, the same call would be refused again, and the sentence names the way that works. A state that
+  /// could not be read is refused before anything is sent with `reason: state_unknown`, and may be sent again.
   /// Follows vercel-labs/agent-desktop (Apache-2.0): toggle_state.rs, chain_disclosure_steps.rs, select/, scroll_into_view.rs.
   private func runSemantic(_ verb: Semantic, _ e: P.Element, _ info: NodeInfo, before: AXState?, window w: WindowInfo, _ d: Delivery) throws -> (effect: Effect, extra: JSON) {
     let name = verb.rawValue
     func effect() -> Effect { Effect.ax(before: before, after: platform.state(e), targeted: true) }
+    /// The element does not take the verb. Only where nothing was done: a write or a press the app accepted and
+    /// then ignored was sent, and fails without this reason.
+    func unsupported(_ detail: String) -> ScreenError {
+      ScreenError(.failed, detail, retryable: false, extra: ["reason": "unsupported_action"])
+    }
+    /// The state could not be read, so nothing is known about the element and nothing was sent: not the certain
+    /// refusal. The same call may be sent again, and the reason says why.
+    func unread() -> ScreenError {
+      ScreenError(.failed, "the element's state could not be read, so \(name) sent nothing; read the element before retrying",
+                  retryable: true, extra: ["reason": "state_unknown"])
+    }
+    let role = AXTree.shortRole(info.role)
+    let hasPress = info.actions.contains("AXPress")
+    /// The verdict and the state under `key`, from one read of the element after the verb ran. Where the state did
+    /// not read and so nothing says what the verb did, the answer names why: `reason: state_unknown`.
+    func readBack(_ key: String, _ state: KeyPath<AXState, Bool?>) -> (effect: Effect, extra: JSON) {
+      let after = platform.state(e)
+      let effect = Effect.ax(before: before, after: after, targeted: true)
+      var extra: JSON = [:]
+      if let value = after?[keyPath: state] { extra[key] = value } else if effect == .unknown { extra["reason"] = "state_unknown" }
+      return (effect, extra)
+    }
     /// Settles an uncertain write by reading back: done if the state is what was wanted, else it fails as uncertain.
     func settle(_ r: AXOutcome, _ reached: () -> Bool) throws -> Bool {
       try refuseDenied(r)
@@ -1822,7 +2593,8 @@ public final class Runner<P: Platform> {
         throw ScreenError(.failed, "\(name) failed (\(why)); it may have happened, so read the element before retrying")
       }
     }
-    /// A write the app took may show a moment later: wait up to half a second before deciding it was ignored.
+    /// A write or a press the app took may show a moment later (a page in a browser takes both in another process):
+    /// wait up to half a second before deciding it was ignored.
     func waitFor(_ reached: () -> Bool) -> Bool {
       for _ in 0..<10 { if reached() { return true }; platform.pause(0.05) }
       return reached()
@@ -1850,11 +2622,13 @@ public final class Runner<P: Platform> {
     }
     switch verb {
     case .check, .uncheck:
-      guard Self.toggles(info) else { throw ScreenError(.failed, "\(name) needs a checkbox, switch or radio button, not \(AXTree.shortRole(info.role))") }
+      guard Self.toggles(info) else {
+        throw unsupported("\(name) needs a checkbox, switch or radio button, not \(role)" + (hasPress ? "; press it instead" : ""))
+      }
       let want = verb == .check
       let reached = { self.platform.state(e)?.checked == want }
-      if before?.checked == want { return (.noEffect, [:]) }
-      if !want, info.role == "AXRadioButton" { throw ScreenError(.failed, "a radio button is unchecked by checking another") }
+      if before?.checked == want { return (.noEffect, ["already": true, "checked": want]) }
+      if !want, info.role == "AXRadioButton" { throw unsupported("a radio button is unchecked by checking another") }
       d.left = true
       // Chromium reports AXValue settable on a web tab (AXRadioButton, subrole AXTabButton) and crashes when it is
       // written, so a tab is only ever pressed. Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state_radio.rs.
@@ -1866,39 +2640,47 @@ public final class Runner<P: Platform> {
         throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) refused the value (AXValue is not settable) and has no press; nothing was done",
                           retryable: false, extra: ["reason": "unsupported_action"])
       }
+      // One request, one activation: a press follows a write only where the value read back says the write did
+      // nothing. Where no value reads, nothing says so, and what was sent is all that is sent: a press after a write
+      // that landed would flip the box back. The answer is then unknown, with the reason.
+      let blind = { self.platform.state(e)?.value == nil }
       // A written value some controls ignore (AppKit buttons) is pressed instead, while it still differs.
-      if !(wrote && waitFor(reached)) {
+      if !(wrote && (blind() || waitFor(reached))) {
         guard try pressIfStill(reached, e, info) else {
-          throw ScreenError(.failed, wrote ? "the \(AXTree.shortRole(info.role)) ignored the value and has no press" : "the \(AXTree.shortRole(info.role)) refused the value and has no press")
+          if wrote { throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) ignored the value and has no press") }
+          throw unsupported("the \(role) refused the value and has no press; nothing was done. Click it instead")
         }
+        if !blind() { _ = waitFor(reached) }   // the press is judged like the write: once it shows, or after half a second
       }
-      return (effect(), [:])
+      return readBack("checked", \.checked)
     case .expand, .collapse:
       let want = verb == .expand
       let reached = { self.platform.state(e)?.expanded == want }
       guard let now = before?.expanded else {
-        throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) has no expanded state; press it instead")
+        if before == nil { throw unread() }
+        throw unsupported("\(role) has no expanded state" + (hasPress ? "; press it instead" : " and no press; aim at the control that opens it instead"))
       }
-      if now == want { return (.noEffect, [:]) }
+      if now == want { return (.noEffect, ["already": true, "expanded": want]) }
       d.left = true
       // The element's own AXExpand or AXCollapse, then a write of AXDisclosing or AXExpanded (refused unless settable),
       // then a press of the element, then its disclosure triangle: a row's sits in a cell, one level further down.
       // Follows vercel-labs/agent-desktop (Apache-2.0), chain_disclosure_steps.rs.
       var done = false
+      var took = false   // the app accepted an action or a write, whatever came of it
       let verbAction = want ? "AXExpand" : "AXCollapse"
       if info.actions.contains(verbAction) {
         let r = platform.perform(e, action: verbAction, timeout: 2)
         try refuseDenied(r)
         switch r {
         case .unsupported: break
-        case .ok, .stillRunning: done = waitFor(reached)
+        case .ok, .stillRunning: took = true; done = waitFor(reached)
         case .failed(let why):
           done = waitFor(reached)
           if !done { throw ScreenError(.failed, "\(name) failed (\(why)); it may have happened, so read the element before retrying") }
         }
       }
       for attr in ["AXDisclosing", "AXExpanded"] where !done {
-        if try settle(platform.setAttribute(e, attr, .bool(want)), reached) { done = waitFor(reached) }
+        if try settle(platform.setAttribute(e, attr, .bool(want)), reached) { took = true; done = waitFor(reached) }
       }
       var pressed = false   // a press went through without changing the state: reported as no effect
       if !done, !reached(), info.actions.contains("AXPress") {
@@ -1912,55 +2694,232 @@ public final class Runner<P: Platform> {
           if let r = try pressAndJudge(triangle, reached) { done = r; pressed = true }
         }
       }
-      if !done, !reached(), !pressed { throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot be \(name)ed") }
-      return (effect(), [:])
+      if !done, !reached(), !pressed {
+        let detail = "\(role) cannot be \(want ? "expanded" : "collapsed")"
+        if took { throw ScreenError(.failed, detail) }
+        throw unsupported("\(detail) through accessibility; nothing was done. Click the control that \(want ? "opens" : "closes") it instead")
+      }
+      return readBack("expanded", \.expanded)
     case .select:
       let parentEl = platform.parent(e)
       let row = (info.role == "AXCell" && parentEl.flatMap { platform.info($0)?.role } == "AXRow") ? parentEl : nil
       let rowBefore = row.flatMap { platform.state($0) }
-      let reached = { self.platform.state(e)?.selected == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
-      if before?.selected == true || rowBefore?.selected == true { return (.noEffect, [:]) }
+      // A tab or a radio button with no AXSelected says which one is chosen by its value.
+      let byValue = info.role == "AXRadioButton" && before?.selected == nil
+      let own = { (s: AXState?) -> Bool? in s?.selected ?? (byValue ? s?.checked : nil) }
+      // Nothing says whether it is selected: a press would be a click, not a selection, and nothing could be read back.
+      guard own(before) != nil || rowBefore?.selected != nil else {
+        if before == nil || (row != nil && rowBefore == nil) { throw unread() }
+        // What takes the selection instead: the row the element sits in where that row has a selected state (a label
+        // has no press, and a press on a link would follow it), else its own press.
+        var up = parentEl, inRow = false
+        for _ in 0..<4 where !inRow {
+          guard let p = up else { break }
+          inRow = platform.box(p)?.role == "AXRow" && platform.state(p)?.selected != nil
+          up = platform.parent(p)
+        }
+        throw unsupported("\(role) has no selected state" + (inRow ? "; select the row it is in instead" : hasPress ? "; press it instead"
+          : " and no press; aim at the row or the control it belongs to instead"))
+      }
+      let reached = { own(self.platform.state(e)) == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
+      if own(before) == true || rowBefore?.selected == true { return (.noEffect, ["already": true, "selected": true]) }
       d.left = true
       var done = false
+      var took = false   // the app accepted a write, whatever came of it
       var selectedViaRow = false
+      func wrote(_ r: AXOutcome) throws -> Bool {
+        guard try settle(r, reached) else { return false }
+        took = true
+        return waitFor(reached)
+      }
       if let row {
         // AppKit NSOutlineView/NSTableView selection lives on the enclosing AXRow, not the AXCell.
-        done = try settle(platform.setAttribute(row, "AXSelected", .bool(true)), reached) && waitFor(reached)
+        done = try wrote(platform.setAttribute(row, "AXSelected", .bool(true)))
         if done { selectedViaRow = true }
       }
+      if !done { done = try wrote(platform.setAttribute(e, "AXSelected", .bool(true))) }
+      if !done, let parent = parentEl { done = try wrote(platform.selectChild(e, in: parent)) }
       if !done {
-        done = try settle(platform.setAttribute(e, "AXSelected", .bool(true)), reached) && waitFor(reached)
+        guard try pressIfStill(reached, e, info) else {
+          let detail = "\(role) cannot be selected"
+          if took { throw ScreenError(.failed, detail) }
+          throw unsupported("\(detail) through accessibility; nothing was done. Click it instead")
+        }
+        _ = waitFor(reached)
       }
-      if !done, let parent = parentEl {
-        done = try settle(platform.selectChild(e, in: parent), reached) && waitFor(reached)
-      }
-      if !done {
-        guard try pressIfStill(reached, e, info) else { throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot be selected") }
-      }
+      // Selected when the element or its row says so.
+      var extra: JSON = [:]
+      if reached() { extra["selected"] = true }
+      else if let still = own(platform.state(e)) ?? row.flatMap({ platform.state($0)?.selected }) { extra["selected"] = still }
+      var moved = effect()
       if let row, selectedViaRow || (before?.selected == nil && platform.state(e)?.selected == nil) {
-        return (Effect.ax(before: rowBefore, after: platform.state(row), targeted: true), [:])
+        moved = Effect.ax(before: rowBefore, after: platform.state(row), targeted: true)
       }
-      return (effect(), [:])
+      if extra["selected"] == nil, moved == .unknown { extra["reason"] = "state_unknown" }   // nothing read back
+      return (moved, extra)
     case .clear:
-      if !info.secure, before?.value == "" { return (.noEffect, [:]) }
+      if !info.secure, before?.value == "" { return (.noEffect, ["already": true]) }
       d.left = true
       let r = platform.setAttribute(e, "AXValue", .string(""))
       if r.isNotSettable("AXValue") { try write(r, "the value") }   // a read-only value says so, with its reason
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
-      guard try settle(r, { self.platform.state(e)?.value == "" }) else { throw ScreenError(.failed, "the element refused the value") }
+      let emptied = { self.platform.state(e)?.value == "" }
+      guard try settle(r, emptied) else {
+        throw unsupported("the element refused the value; nothing was written. Where it takes typing, select its text and type over it instead")
+      }
+      // No value reads back: nothing to wait for, and the answer says why it is unknown.
+      if platform.state(e)?.value == nil { return (.unknown, ["reason": "state_unknown"]) }
+      _ = waitFor(emptied)
       return (effect(), [:])
+    case .choose:
+      // run() sends choose to runChoose, which needs the request's text and method.
+      throw ScreenError(.badRequest, "choose needs text: the option to choose, as the list writes it")
     case .scrollTo:
       guard info.actions.contains("AXScrollToVisible") else {
-        throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead",
-                          retryable: false, extra: ["reason": "unsupported_action"])
+        throw unsupported("\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead")
       }
       let frame = info.frame
+      /// The element's frame now, and whether it is in view: the frame meets the window's and that of every parent
+      /// up to the window, so a row its list hides is not in view. Out of view where it misses the window or a scroll
+      /// area above it. nil where the frames cannot say: one of them could not be read, the parents end before a
+      /// window, the frame misses a parent that is not a scroll area (a box on a page that clips its rows and one
+      /// that lets them show past its edge read the same), or it is a point thick or thinner, which is what a
+      /// browser that clips its own frames reports for an element its list hides, and what a rule across a page is.
+      func look() -> (frame: CGRect?, visible: Bool?) {
+        guard let f = platform.box(e)?.frame else { return (nil, nil) }
+        guard f.width > 0, f.height > 0 else { return (f, nil) }
+        guard f.intersects(platform.window(w.id)?.frame ?? w.frame) else { return (f, false) }
+        var sure = min(f.width, f.height) > 1
+        var top = false   // the walk reached the window, or what else the element is shown in
+        var x = e
+        for _ in 0..<64 {
+          guard let p = platform.parent(x) else { break }
+          x = p
+          guard let b = platform.box(p) else { sure = false; continue }
+          if b.role == "AXWindow" || b.role == "AXApplication" || AXTree.surfaceRoles.contains(b.role) { top = true; break }
+          guard let pf = b.frame else { sure = false; continue }
+          if b.role == "AXScrollArea" {
+            if pf.isEmpty || !f.intersects(pf) { return (f, false) }
+          } else if !pf.isEmpty, !f.intersects(pf) {
+            sure = false
+          }
+        }
+        return (f, sure && top ? true : nil)
+      }
+      // Always sent, also to an element that reads in view: a frame read before the action may be an old one (a page
+      // in a browser moves a moment after it answers), and asking again costs an element in view nothing.
       d.left = true
       try check(platform.perform(e, action: "AXScrollToVisible", timeout: 2), "AXScrollToVisible")
-      let after = platform.info(e)?.frame
-      let visible = after.map { $0.intersects(platform.window(w.id)?.frame ?? w.frame) } ?? false
-      let moved: Effect = (frame == nil || after == nil) ? .unknown : (frame == after ? .noEffect : .changed)
-      return (moved, ["visible": visible])
+      // The scroll may show a moment later: until the element is seen in view, wait up to half a second for it.
+      var now: (frame: CGRect?, visible: Bool?) = (nil, nil)
+      _ = waitFor { now = look(); return now.visible == true }
+      let moved: Effect = (frame == nil || now.frame == nil) ? .unknown : (frame == now.frame ? .noEffect : .changed)
+      // Never `already`: the app was asked. `visible` is left out where the frames could not say.
+      return (moved, now.visible.map { ["visible": $0] } ?? [:])
+    }
+  }
+
+  /// choose is for a dropdown: one of OptionControl's roles, or a text field that names a list of its own or says
+  /// whether it is expanded. On anything else a press, a focus or a click would be that control's own command (a
+  /// button's action, a checkbox ticked, a link followed), so it is refused with the role that was found, and
+  /// nothing is sent.
+  private func refuseUnlessItHoldsOptions(_ e: P.Element, _ info: NodeInfo, _ target: Target?) throws {
+    if info.secure {
+      throw ScreenError(.failed, "choose does not act on a password field; nothing was done", retryable: false, extra: ["reason": "secure_field"])
+    }
+    if OptionControl.roles.contains(info.role) { return }
+    if OptionControl.fieldRoles.contains(info.role) {
+      if platform.state(e)?.expanded != nil { return }
+      if platform.linkedElements(e).contains(where: { OptionControl.listRoles.contains(self.platform.info($0)?.role ?? "") }) { return }
+    }
+    var what = "the target"
+    if case let .ref(r)? = target { what = r }
+    let name = info.label.isEmpty ? "" : " \"\(AXTree.clean(info.label, 40))\""
+    throw ScreenError(.badRequest, "choose acts on a control that holds options: \(OptionControl.named). \(what) is a \(AXTree.shortRole(info.role))\(name); nothing was sent",
+                      retryable: false, extra: ["reason": "not_a_dropdown", "role": info.role])
+  }
+
+  /// What may lie over an element at a point and still leave a click there to the element: its text, its picture,
+  /// a cell or a group that only lays it out.
+  private static var passiveRoles: Set<String> { ["AXStaticText", "AXImage", "AXCell", "AXGroup", "AXLayoutArea", "AXUnknown"] }
+
+  /// `choose`: brings a dropdown to the option `a.text` names. The match rule and the flow are OptionFlow's; this lends
+  /// the driver the runner's guards and senders. Method ax sends no key and no pointer event; method foreground has
+  /// the window in front already and may open a menu, which takes the keyboard. Returns the reply's fields, whether
+  /// events were sent, and whether a menu it put up is closed again (nil when none opened).
+  private func runChoose(_ a: ActRequest, _ e: P.Element, _ info: NodeInfo, window w: WindowInfo, start: Date, foreground: Bool, _ d: Delivery)
+      throws -> (effect: Effect, extra: JSON, sentEvents: Bool, menuReleased: Bool?) {
+    let want = try OptionFlow.wanted(a.text)
+    let events = a.method != .ax
+    /// Keys as their own acts, through the same guards. They go to whatever holds the keyboard in the window, so
+    /// they are sent as keys with no target are: the sender then refuses text where a password field has the
+    /// focus. An Escape is no text to the sender, so the driver asks that itself before it sends one. The counts
+    /// of a type or keys act are not this verb's to report: its reply says how the option was chosen.
+    func send(_ edit: (inout ActRequest) throws -> Void) throws {
+      var c = a
+      c.target = nil; c.mods = []; c.confirm = false
+      try edit(&c)
+      let typed = d.typed, combos = d.combosSent
+      defer { d.typed = typed; d.combosSent = combos }
+      _ = try sendEvents(c, w, element: nil, globalPoint: nil, start: start, foreground: foreground, d)
+    }
+    let hooks = AXOptionDriver<P>.Hooks(
+      willSend: { try self.checkCancelled(start, a, foreground) },
+      didSend: { d.left = true },
+      refuseDenied: { try self.refuseDenied($0) },
+      keysReach: {
+        guard events else {
+          throw ScreenError(.failed, "method ax sends no keys, so nothing was typed into the control. Send choose again without method ax",
+                            retryable: false, extra: ["reason": "unsupported_action"])
+        }
+        if !foreground {
+          // Keys in the background go to the app's key window. Where that is another window, or the app names
+          // none, nothing is typed, and the refusal says so in a word and names the way that works: with the
+          // window in front the keys reach it. A window in front that holds the keyboard keeps its own sentence.
+          do { return try self.checkKeyWindow(w) } catch var refused as ScreenError {
+            if refused.extra["reason"] == nil { refused.extra["reason"] = "key_window" }
+            guard refused.code == .needsForeground, refused.extra["blocked_by"] == nil else { throw refused }
+            throw ScreenError(.needsForeground, "keys sent in the background would not be sure to reach window \(w.id): \(w.app)'s keyboard focus is in another window, or it names none. "
+                              + "So nothing was typed into the control. Send choose again with method foreground", extra: refused.extra)
+          }
+        }
+        if w.systemChrome { return }
+        let owner = w.bundle == Stacking.openSavePanelBundle ? self.platform.keyboardFocusPid() : self.platform.focusedPid()
+        guard owner == w.pid, self.otherKeyWindow(w) == nil else {
+          throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so no more keys were sent", extra: ["reason": "focus_changed"])
+        }
+      },
+      type: { text in try send { $0.op = .type; $0.text = text } },
+      key: { name in
+        let combo = try Keys.parseCombo(name)
+        try send { $0.op = .keys; $0.keys = [combo] }
+      },
+      click: { target, p in
+        guard events, self.inWindow(p, w) else { return false }
+        // Whatever is under the point takes the click: never a password field, and only the element meant. What
+        // lies over it there is hit first, so it may only be the element's own text or picture: a button, a radio
+        // button or a field inside it would take the click for itself.
+        let under = self.platform.pickCandidates(pid: w.pid, at: p).filter { $0.window == nil || $0.window == w.id }
+        try self.refuseSecure(under.map(\.info))
+        guard let at = under.firstIndex(where: { $0.element == target }) else { return false }
+        guard under[..<at].allSatisfy({ Self.passiveRoles.contains($0.info.role) }) else { return false }
+        var c = a
+        c.op = .click; c.button = .left; c.count = 1; c.mods = []; c.confirm = false
+        try self.sendPointer(c, w, p, start: start, foreground: foreground, d)
+        return true
+      })
+    let driver = AXOptionDriver(platform: platform, window: w, element: e, info: info, want: want, foreground: foreground, hooks: hooks)
+    do {
+      // A host that approved this text approved one option: only an option that is the text is chosen.
+      let out = try OptionFlow.run(driver, want: want, exact: a.expectedFacts != nil)
+      return (out.effect, out.json, driver.sentEvents, driver.menuReleased)
+    } catch var refused as ScreenError {
+      // A menu this call put up held the keyboard, also when the option was not there.
+      if let released = driver.menuReleased {
+        refused.extra["took_focus"] = true
+        if !foreground, !released { refused.extra["focus_restored"] = false }
+      }
+      throw refused
     }
   }
 
@@ -1999,9 +2958,15 @@ public final class Runner<P: Platform> {
     // mid-sequence. Keep the same foreground allowance for apps that cannot identify their key window.
     func checkContinuation() throws {
       if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
-      if !foreground { try checkKeyWindow(w); return }
+      if !foreground {
+        // A look the app does not answer is not a keyboard that moved. It is told apart here, before the check
+        // that would report both as the window having lost the keyboard.
+        if platform.focusedWindow(pid: w.pid) == nil, keyWindowByLadder(w) == nil { throw Self.lookUnanswered(w, d) }
+        try checkKeyWindow(w); return
+      }
       if w.systemChrome { return }
       let owner = w.bundle == Stacking.openSavePanelBundle ? platform.keyboardFocusPid() : platform.focusedPid()
+      guard let owner else { throw Self.lookUnanswered(w, d) }
       guard owner == w.pid, otherKeyWindow(w) == nil else {
         throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so the remaining keys were not sent",
                           extra: ["reason": "focus_changed"])
@@ -2016,8 +2981,9 @@ public final class Runner<P: Platform> {
       // Typing into wherever the app's focus is, rather than a named field, never starts in a password field.
       if element == nil, platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
       var moved = false
-      for ch in a.text ?? "" {
-        if moved { try checkContinuation() }
+      for (i, ch) in (a.text ?? "").enumerated() {
+        // Every few characters too: a dialog that opens midway takes the keyboard without a Tab or Return.
+        if TypingWatch.looks(before: i, afterFocusMove: moved) { try checkContinuation() }
         // A key that went down always comes up, even when the action is cancelled between them.
         for k in Keys.textEvents(String(ch)) {
           if k.down { try post(.key(k), w, start, a, foreground: foreground, d); d.typed += 1 }
@@ -2088,7 +3054,7 @@ public final class Runner<P: Platform> {
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
   /// typing never lands in another window of the same app, perhaps the one the user is typing in.
   private func checkKeyWindow(_ w: WindowInfo) throws {
-    guard let k = platform.focusedWindow(pid: w.pid) else {
+    guard let k = platform.focusedWindow(pid: w.pid) ?? keyWindowByLadder(w) else {
       throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground")
     }
     if k != w.id, !platform.ownsFocusedWindow(w) {
@@ -2098,6 +3064,73 @@ public final class Runner<P: Platform> {
       }
       throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so keys would go there; retry with method foreground")
     }
+  }
+
+  /// A command of the app's menu bar acts on the key window, as keys do (checkKeyWindow), and is refused while that
+  /// is another window, with the reason `key_window` for a caller to act on. A press on the item cannot bring the
+  /// window forward, and a window that was brought forward gives the keyboard back when its foreground hold ends
+  /// (keyWindowBack), so the way on is the focus and the press in one hold.
+  ///
+  /// Unlike keys, the other window is told apart. A press by accessibility reaches its item through any window in
+  /// front, so only a modal one stands in the way, and the way on is in it. A second document that merely has the
+  /// keyboard is no blocker: "act in that window instead" is no way on for a command meant for this one.
+  ///
+  /// An app that does not say which window is key is taken at what is in front, as it is for foreground input
+  /// (isFront): the frontmost window of the front app. Otherwise bringing the window forward would be no way on.
+  private func checkKeyWindowForMenu(_ w: WindowInfo) throws {
+    let way = "within one foreground hold, bring this window forward (act focus, method foreground) and press again"
+    guard let k = platform.focusedWindow(pid: w.pid) else {
+      if platform.focusedPid() == w.pid, w.onscreen, !w.minimized, platform.frontmostWindow(pid: w.pid) == w.id { return }
+      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so a menu command could act on another window; \(way)",
+                        extra: ["reason": "key_window"])
+    }
+    guard k != w.id, !platform.ownsFocusedWindow(w) else { return }
+    if let b = platform.blockers(w).first(where: { $0.modal && !$0.window.systemChrome }) {
+      throw ScreenError(.needsForeground, "\(b.phrase) is in front of window \(w.id) and has its keyboard; act in window \(b.window.id) instead",
+                        extra: ["blocked_by": b.json])
+    }
+    throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so a menu command would act there; \(way)",
+                      extra: ["reason": "key_window"])
+  }
+
+  /// The menu items a menu item hangs from, outermost first: the menu bar item, then the item of each submenu on the
+  /// way down. Read off the element's own ancestors, so it is the path that is there, whatever names led to the
+  /// element. `describe` gives it to a classifier as `menuPath`, and `checkMenuBarItem` refuses by it, so the two
+  /// cannot name different menus. `step` runs before each read.
+  func menuItemsAbove(_ e: P.Element, step: () throws -> Void = {}) throws -> [NodeInfo] {
+    var above: [NodeInfo] = [], current = e
+    for _ in 0..<15 {
+      try step()
+      guard let parent = platform.parent(current) else { break }
+      guard let item = platform.info(parent) else { throw ScreenError(.staleRef, "the menu above the target could not be read; look again") }
+      if item.role == "AXMenuItem" || item.role == "AXMenuBarItem" { above.insert(item, at: 0) }
+      else if item.role != "AXMenu" { break }
+      current = parent
+    }
+    return above
+  }
+
+  /// An item of an app's menu bar is not a control of the window this act names. Two checks follow from where it
+  /// sits. Only a menu that hangs from a menu bar item counts: a context menu or a pop-up button's menu is the
+  /// window's own. Only an act on a ref comes here: a click by point or a key is not looked up in the menu bar.
+  ///  - The Apple menu is the Mac's, not the app's. Restart, Shut Down and Sleep carry no shortcut for the session
+  ///    shortcut check to catch, so the menu and everything in it is refused by where it sits, whatever the method.
+  ///  - A command acts on the app's key window, which can be another document than this one, so Close, Save or
+  ///    Export would land there. The key window is checked as it is for keys and for a shortcut's menu item, unless
+  ///    the act itself brings the window forward. What acts on no window is let through: opening a menu from the
+  ///    bar, opening a submenu, and cancelling.
+  private func checkMenuBarItem(_ e: P.Element, _ info: NodeInfo, _ a: ActRequest, _ w: WindowInfo, foreground: Bool) throws {
+    guard info.role == "AXMenuItem" || info.role == "AXMenuBarItem" else { return }
+    guard let top = try menuItemsAbove(e).first ?? (info.role == "AXMenuBarItem" ? info : nil), top.role == "AXMenuBarItem" else { return }
+    if AXTree.isAppleMenu(top) {
+      throw ScreenError(.badRequest, "the Apple menu is the Mac's, not \(w.app)'s (Restart, Shut Down, Log Out); nothing in it is pressed by ref",
+                        retryable: false, extra: ["reason": "apple_menu"])
+    }
+    // A status item's menu is reached through the menu bar's own window, which is nobody's key window.
+    guard !w.systemChrome, info.role == "AXMenuItem", !foreground, [.press, .click, .action].contains(a.op) else { return }
+    if a.op == .action, a.action.flatMap({ AXTree.resolveAction($0, in: info.actions) }) == "AXCancel" { return }
+    if platform.children(e).contains(where: { platform.info($0)?.role == "AXMenu" }) { return }
+    try checkKeyWindowForMenu(w)
   }
 
   private func inWindow(_ p: CGPoint, _ w: WindowInfo) -> Bool {
@@ -2203,7 +3236,7 @@ public final class Runner<P: Platform> {
   func describe(_ a: ActRequest, _ w: WindowInfo, _ info: NodeInfo?) -> String {
     let verb: String = switch a.op {
     case .press, .click: a.button == .right ? "right-clicking" : (a.count == 2 ? "double-clicking" : "clicking")
-    case .action: "doing \(a.action.map { AXTree.shortAction($0) } ?? "an action") on"
+    case .action: a.action.flatMap(Semantic.parse) == .choose ? "choosing in" : "doing \(a.action.map { AXTree.shortAction($0) } ?? "an action") on"
     case .drag: "dragging"
     case .scroll: "scrolling"
     case .type: "typing into"

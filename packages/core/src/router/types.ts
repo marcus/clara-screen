@@ -11,8 +11,8 @@ export const STRATEGIES: readonly Strategy[] = ['auto', 'ax', 'cdp', 'vla', 'eve
 /** One way of carrying out an intent. `vla+cdp` is the pointer model driving a page; `vla+foreground` the real pointer. */
 export type RouteStep = 'ax' | 'cdp' | 'vla' | 'vla+cdp' | 'vla+foreground' | 'window_event' | 'foreground'
 
-export type IntentVerb = 'click' | 'drag' | 'set_field' | 'menu' | 'scroll_until'
-export const INTENT_VERBS: readonly IntentVerb[] = ['click', 'drag', 'set_field', 'menu', 'scroll_until']
+export type IntentVerb = 'click' | 'drag' | 'set_field' | 'menu' | 'scroll_until' | 'choose'
+export const INTENT_VERBS: readonly IntentVerb[] = ['click', 'drag', 'set_field', 'menu', 'scroll_until', 'choose']
 
 /** The order `auto` tries, per verb. A drag never goes through window-targeted events: macOS drops them. */
 export const AUTO_ROUTES: Readonly<Record<IntentVerb, readonly RouteStep[]>> = {
@@ -21,6 +21,10 @@ export const AUTO_ROUTES: Readonly<Record<IntentVerb, readonly RouteStep[]>> = {
   set_field: ['ax', 'cdp', 'window_event', 'foreground'],
   menu: ['ax', 'vla', 'foreground'],
   scroll_until: ['ax', 'cdp', 'window_event', 'foreground'],
+  // One helper verb both times. In the background it takes the option in one step (a press, a row selected, a
+  // click) and refuses, having sent nothing, where a menu would have to open; the foreground route is that same
+  // verb with the window in front. It follows only a refusal that says nothing was sent.
+  choose: ['ax', 'foreground'],
 }
 
 /**
@@ -58,6 +62,8 @@ export interface ClickIntent extends IntentBase { verb: 'click'; target: TargetI
 export interface DragIntent extends IntentBase { verb: 'drag'; from: TargetInput; to: TargetInput }
 export interface SetFieldIntent extends IntentBase { verb: 'set_field'; target: TargetInput; text: string; submit?: boolean }
 export interface MenuIntent extends IntentBase { verb: 'menu'; path: string[] }
+/** Brings a dropdown (a pop-up button, a page's select, a combo box, a list) to the option that `text` names. */
+export interface ChooseIntent extends IntentBase { verb: 'choose'; target: TargetInput; text: string }
 export interface ScrollUntilIntent extends IntentBase {
   verb: 'scroll_until'
   /** What to scroll. Defaults to the middle of the window or page. */
@@ -68,7 +74,7 @@ export interface ScrollUntilIntent extends IntentBase {
   /** Lines per step for events, 100 CSS pixels per unit for a page. */
   step?: number
 }
-export type Intent = ClickIntent | DragIntent | SetFieldIntent | MenuIntent | ScrollUntilIntent
+export type Intent = ClickIntent | DragIntent | SetFieldIntent | MenuIntent | ScrollUntilIntent | ChooseIntent
 
 export type RouteErrorCode = ScreenErrorCode | 'not_found' | 'no_route' | 'blocked' | 'failed'
 type RouteDetail = Record<string, unknown> & Partial<Pick<VlaRunResult, 'view' | 'partialDelivery' | 'dragStart' | 'dragEnd' | 'displacement'>> & {
@@ -81,7 +87,10 @@ export interface RouteAttempt {
   backend: RouteStep; ok: boolean; ms: number; code?: RouteErrorCode; message?: string
   /** Model runs from a failed route when another attempt owns the final receipt. */
   vla?: VlaRunResult[]
-  /** A foreground model refusal before it could return runs, retained across fallback. */
+  /**
+   * What a failed attempt leaves behind when another route ends the intent: a foreground model refusal before it
+   * could return runs, and what the attempt did to the pasteboard (`clipboardChanged`, `restoration`).
+   */
   detail?: RouteDetail
 }
 export interface RouteSkip { backend: RouteStep; reason: string }
