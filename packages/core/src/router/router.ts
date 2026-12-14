@@ -191,6 +191,13 @@ function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown 
 const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'options_unread'])
 /** The reasons with which the text itself is the trouble: it fits no option, several, or only part of one. Every route would read the same list. */
 const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'option_ambiguous', 'option_inexact'])
+/**
+ * The helper's reasons for which a value goes on to its next route: none of the text was sent. The control read as
+ * it did before a write, with nothing sent after it (`write_ignored`), or its text could not be shown to be
+ * selected, so nothing was typed over it (`selection_unconfirmed`). The same call would end the same way, so the
+ * helper does not call these retryable. One up to 0.2.1 did, and is read the same way.
+ */
+const VALUE_GOES_ON: ReadonlySet<string> = new Set(['write_ignored', 'selection_unconfirmed'])
 
 /** `verify` is the caller's check after an act. `found.offscreen`: the act's target was found out of view and stayed there, so the check looks there too. */
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: (found?: { offscreen?: boolean }) => Promise<Verification>; systemChrome?: boolean }
@@ -228,6 +235,10 @@ function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
   // A request the helper's port never wrote did nothing: the helper is not running, or went away before the line went out.
   if (neverWritten(outcome)) return false
+  // The helper names the refusals after which none of a value's text was sent, and another route may put the value
+  // there. Never one that names input it sent on the way (a click for the keyboard, typed characters, pressed keys):
+  // what that did is the caller's to read first.
+  if (outcome.detail?.helper && VALUE_GOES_ON.has(String(outcome.detail.reason)) && !sentInput(outcome.detail)) return false
   // choose names the refusals after which no option was sent and another route may still choose.
   if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
@@ -1012,14 +1023,20 @@ export class IntentRouter {
       const outcome = await then(result), pasteboard = pasteboardOf(result)
       return outcome.ok || !Object.keys(pasteboard).length ? outcome : { ...outcome, detail: { ...outcome.detail, ...pasteboard } }
     }
+    // Whether the typing routes replace what the field holds, where typing adds to it: the helper says that it can
+    // replace a field's text by keys (`set_value_keys`), and the target is an element. A point has no element to
+    // replace the text of.
+    const replaces = () => !t.point && r.helper?.port.state().hello?.capabilities?.set_value_keys === true
     const typeRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step)
         ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' as const })
-        // Keys for no text are no keys, and a submit after them would send what the field still holds.
-        ?? (text === '' ? { reason: `${step} types the text, and an empty text types nothing: it cannot empty a field`, code: 'bad_request' as const } : undefined)
-        // Not attempted, so nobody is asked for the foreground on the way to a refusal.
-        ?? (ignored ? { reason: `the field holds text, and ${step} types at the caret, which would add to it` } : undefined),
+        // Keys for no text are no keys, and a submit after them would send what the field still holds. A helper that
+        // replaces by keys empties the field itself: it selects what the field holds and deletes it.
+        ?? (text === '' && !replaces() ? { reason: `${step} types the text, and an empty text types nothing: it cannot empty a field`, code: 'bad_request' as const } : undefined)
+        // Not attempted, so nobody is asked for the foreground on the way to a refusal. A helper that replaces by
+        // keys types over what the field holds, so there the route is the way on.
+        ?? (ignored && !replaces() ? { reason: `the field holds text, and ${step} types at the caret, which would add to it` } : undefined),
       run: async () => {
         const hit = t.point ? undefined : await this.axRef(window, t, ctx, { prefer: FIELD_ROLES })
         const target: ActTarget | undefined = t.point ? { point: t.point } : hit ? { ref: hit.ref } : undefined
@@ -1029,6 +1046,14 @@ export class IntentRouter {
           const click = await backend!.click(window, target, ctx.lease ? { lease: ctx.lease } : {})
           if (click.blockedBy) return this.acted(click)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
+        }
+        const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }
+        // Typing adds to what a field holds. A helper that can replace it by keys is asked for that. It reads the
+        // field itself, before and after: one that holds the text by now gets no key (and, with submit, is
+        // submitted), one that holds other text has it selected and typed over, and ok means the field holds the
+        // text. So nothing is read here first, and what the field held after an ignored write does not stop it.
+        if ('ref' in target && replaces()) {
+          return sent(backend!.setValue(window, target.ref, text, options), replaced => this.acted(replaced, intent.submit ? { ref: target.ref, ...hit?.found } : { ...hit?.found }))
         }
         // The field read empty when its write was checked. An approval can lie between that and this route, so the
         // field is looked at once more, and typed into only if it still reads empty.
@@ -1040,12 +1065,8 @@ export class IntentRouter {
           // The write showed late and in another form, or somebody else is in the field. Nothing is typed.
           if (now !== '') return spent('ax', target.ref, ignored, now)
         }
-        // Typing adds to what a field holds. A helper that can replace it by keys is asked for that, and reads the
-        // field back itself: ok from it means the field holds the text.
-        const replaces = 'ref' in target && r.helper?.port.state().hello?.capabilities?.set_value_keys === true
-        const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }
-        return sent(replaces ? backend!.setValue(window, target.ref, text, options) : backend!.type(window, text, { target, ...options }), async typed => {
-          const outcome = this.acted(typed, intent.submit && replaces ? { ref: target.ref, ...hit?.found } : { ...hit?.found })
+        return sent(backend!.type(window, text, { target, ...options }), async typed => {
+          const outcome = this.acted(typed, { ...hit?.found })
           // A Tab or a Return in the text moves on from the field, and so does a submit: its value says nothing then.
           if (ignored === undefined || !outcome.ok || !('ref' in target) || intent.submit || /[\t\r\n]/.test(text)) return outcome
           const seen = await look(target.ref)

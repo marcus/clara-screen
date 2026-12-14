@@ -363,6 +363,11 @@ final class Delivery {
   var combosSent = 0
   var typed = 0   // characters whose key went down
   var menuSeen = false     // the click ladder saw a menu of the app's open where its control still read closed
+  /// One look at the app's keyboard focus while text goes into a text field named by ref: what the app names, by
+  /// role and label, when that is another element than the field. Set once the keyboard is on the field.
+  var look: (() -> String?)?
+  /// What such a look named in place of the field, the first time one did. Part of the text may be there.
+  var strayed: String?
 }
 
 public final class Runner<P: Platform> {
@@ -837,7 +842,11 @@ public final class Runner<P: Platform> {
       }
       methodUsed = wrote.method
       axEffect = wrote.effect
-      targeted = true
+      // A write is aimed at the value it leaves, so a value that reads as before shows that nothing happened. Keys
+      // that left the field's value out of the answer (a Tab or a Return in the text moves on from the field) are
+      // not: a field that sends its text and empties on Return reads as it did before, and so does a text area that
+      // never shows what it holds. There the effect is unknown unless the element is seen to have changed.
+      targeted = !(wrote.effect == nil && d.typed > 0)
     case .axInsertText:
       // Only a certain refusal falls back to replacing the value; an uncertain insert may have landed already.
       // A secure field's value is never read, so it is never rebuilt from it.
@@ -967,17 +976,13 @@ public final class Runner<P: Platform> {
       } catch let refused as ScreenError where refused.code == .needsForeground {
         // Typing by ref into a window that is not the app's key window: accessibility focus alone leaves the keyboard
         // where it was, so the middle of the field gets a window-targeted click, then the key window is read again.
-        guard a.op == .type, let element, let info = elementInfo,
+        // Only where the app names another window as the one with its keyboard. One that does not say which window
+        // has it gets no focus write and no click: nothing read after them would tell where the keys go, so the
+        // refusal stays the one that sent nothing.
+        guard a.op == .type, let element, let info = elementInfo, keysGoToAnotherWindow(w),
               try focusFieldByClick(a, w, element, info, start: start, d) else { throw refused }
-        // The click went. A window that is still not key gets no key, and the refusal says that a click did go. When
-        // the app names another window, the click was seen to change nothing, so another way may be tried. When it
-        // does not say which window has its keyboard, what the click did is not known.
-        do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground {
-          var after = still.extra
-          after["focus_click"] = true
-          if after["reason"] == nil { after["reason"] = keysGoToAnotherWindow(w) ? "focus_elsewhere" : "delivery_unknown" }
-          throw ScreenError(.needsForeground, "\(still.detail); the field was clicked once, so read the window first", retryable: false, extra: after)
-        }
+        // The click went. A window that is still not key gets no key, and the refusal says that a click did go.
+        do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground { throw stillNotKey(w, still) }
         extra["focus_click"] = true
       }
       d.left = true
@@ -1059,20 +1064,26 @@ public final class Runner<P: Platform> {
     // Typing by events into a text field is read back. Once the keys have gone nothing else carries the text: an
     // insert or a paste on top of keys that left the field as it was could land the text twice. A one-line field
     // always shows what is typed into it, so one that reads as before is a miss and the caller reads the window; a
-    // text area need not (a terminal, a code editor), so it stays no_effect. When the keys did change the field,
-    // the readback is checked for corruption (such as macOS Text Replacement expanding mid-stream, or dropped
-    // keys). A field that was empty is repaired through its selection, but only while the app names it as its
-    // keyboard focus: the repair writes the whole text, and keys that went on to another element have left part of
-    // it there. Anything else fails honestly with value_mismatch.
+    // text area need not (a terminal, a code editor that keeps its text out of its accessibility value), so its
+    // silence says nothing about the keys and the effect is unknown, never no_effect: that word is for input that
+    // was seen to change nothing, as keys typed over a selection that already was the text. When the keys did
+    // change the field, the readback is checked for corruption (such as macOS Text Replacement expanding
+    // mid-stream, or dropped keys). A field that was empty is repaired through its selection, but only while the
+    // app names it as its keyboard focus, and only if it named no other element at any look while the keys went
+    // (every few characters and after the last): the repair writes the whole text, and keys that went to another
+    // element have left part of it there, also when the keyboard is back on the field by now. Anything else fails
+    // honestly with value_mismatch.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
+    var unshown: P.Element?   // the text area the keys went to, when it reads as it did before
     if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
        !text.contains(where: Self.movesFocus), let target = typeTarget, let before = target.before {
       let stillSameTarget = element != nil || platform.focusedElement(pid: w.pid) == target.element
       if stillSameTarget {
         var after = platform.value(target.element)
         func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
-        if d.typed > 0, unchanged(), !TypedReadback.typedOver(before: before, typed: text, selected: target.selected),
-           mirrorsTyping(target.element, elementInfo) {
+        let over = TypedReadback.typedOver(before: before, typed: text, selected: target.selected)
+        let mirrors = mirrorsTyping(target.element, elementInfo)
+        if d.typed > 0, unchanged(), !over, mirrors {
           // A slow app gets half a second to show the keys before they count as lost.
           after = waitForChange(target.element, from: before) ?? after
           if unchanged() { throw Self.typedNowhere(pasted: false) }
@@ -1082,22 +1093,32 @@ public final class Runner<P: Platform> {
            let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "") {
           var watch = FieldWatch<P.Element>()
           let focus = fieldFocus(target.element, pid: w.pid, &watch)
-          if before.isEmpty, a.method != .event, focus == .onField,
+          if before.isEmpty, a.method != .event, focus == .onField, d.strayed == nil,
              platform.replaceTextViaSelection(target.element, text) == .ok, waitForText(target.element, text) {
             if !foreground { methodUsed = "ax"; extra["fallback"] = "selected_text" }
             extra["repaired"] = true
             after = platform.value(target.element)
           } else {
             let movedTo = focus == .elsewhere ? watch.other.flatMap { platform.info($0) }.map(Self.called) : nil
-            throw Self.valueMismatch(expected: text, actual: current, wrong, app: w.app, movedTo: movedTo)
+            throw Self.valueMismatch(expected: text, actual: current, wrong, app: w.app, movedTo: movedTo, strayedTo: d.strayed)
           }
         }
-        if after != nil { axEffect = unchanged() ? .noEffect : .changed }
+        if after != nil {
+          if !unchanged() { axEffect = .changed }
+          else if over || mirrors || d.typed == 0 { axEffect = .noEffect }
+          else { axEffect = .unknown; unshown = target.element }
+        }
       }
     }
 
     if a.confirm, let element, let info = elementInfo {
       try checkCancelled(start, a, foreground)
+      // Keys that a text area does not show may be in it or not. Nothing is submitted on that, and the refusal
+      // says what is known: the keys went.
+      if unshown == element {
+        let unseen = Self.keysUnseen(info)
+        throw ScreenError(unseen.code, "nothing was submitted: \(unseen.detail)", retryable: unseen.retryable, extra: unseen.extra)
+      }
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
         throw ScreenError(.failed, "the field did not accept the text; nothing was submitted")
       }
@@ -2104,7 +2125,8 @@ public final class Runner<P: Platform> {
   /// another element and then names nothing. An app that does not answer where its focus is gets no key at any
   /// point: a read that failed is not an app with nothing focused. `focus_confirmed: false` in the reply means the
   /// app did not name the field (it said it has no focused element, or named only something the field is inside),
-  /// so the keys went on the strength of the write or the click alone.
+  /// so the keys went on the strength of the write or the click alone. The field's own AXFocused is not taken as
+  /// that confirmation: an element can say it is focused without holding the keyboard (FieldFocus.judge).
   /// Anything else keeps the old rule (`confirmsFocus`): focus it, and fail if it refuses.
   private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
                             foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
@@ -2128,8 +2150,21 @@ public final class Runner<P: Platform> {
         }
         // A click for focus leaves the caret where it landed, in the middle of what the field holds, and the text
         // would go in there. It is meant to follow what is there: the caret is put at the end, and the reply says
-        // whether it could be. An empty field has no middle.
-        if clicked, platform.value(e)?.isEmpty != true { extra["caret_at_end"] = platform.caretToEnd(e) }
+        // whether it could be. An empty field has no middle. A field whose value cannot be read has no end that can
+        // be named, so nothing is written to its caret and the reply says that it was not moved.
+        if clicked {
+          switch platform.value(e) {
+          case nil: extra["caret_at_end"] = false
+          case let held? where !held.isEmpty: extra["caret_at_end"] = platform.caretToEnd(e)
+          default: break
+          }
+        }
+        // From here the keys go. What the app names while they do is looked at again every few characters and
+        // after the last, with what the looks so far have learned about the field.
+        d.look = { [self] in
+          guard fieldFocus(e, pid: w.pid, &watch) == .elsewhere else { return nil }
+          return watch.other.flatMap { platform.info($0) }.map(Self.called) ?? "another element"
+        }
         return
       case .axFocus:
         let took = platform.setFocused(e)
@@ -2308,7 +2343,7 @@ public final class Runner<P: Platform> {
   /// Returns `pasted: true` when paste was pressed (confirmed changed, replaced an identical selection, unreadable,
   /// or not shown by a text area: events must not double-send), or `pasted: false` when events should run instead:
   /// no paste was pressed. One that was pressed and does not show in a one-line field throws, and keys never follow
-  /// a pressed paste.
+  /// a pressed paste. `changed` is nil where the field's value does not say what the paste did.
   private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: TypeTarget?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
     guard a.op == .type, a.method != .event, !w.systemChrome, let target,
@@ -2333,10 +2368,10 @@ public final class Runner<P: Platform> {
         return (true, true, path, false)
       }
       // The paste was pressed and the field does not show it. A one-line field would have: the paste went to
-      // whatever has the keyboard, or nowhere. A text area need not show it. Either way no key follows it, since
-      // keys sent now would go where the paste went.
+      // whatever has the keyboard, or nowhere. A text area need not show it, so what the paste did there is not
+      // known (no effect is named). Either way no key follows it, since keys sent now would go where the paste went.
       if mirrorsTyping(target.element, nil) { throw Self.typedNowhere(pasted: true) }
-      return (true, true, path, false)
+      return (true, true, path, nil)
     }
     return (true, true, path, nil)
   }
@@ -2400,7 +2435,7 @@ public final class Runner<P: Platform> {
       }
       if let other = platform.focusedElement(pid: w.pid), other != e, platform.elementWindowIDs(other).contains(w.id),
          let otherInfo = platform.info(other) {
-        if otherInfo.secure { throw Self.focusOnPassword(w, info, foreground: foreground) }
+        if otherInfo.secure { throw Self.focusOnPassword(w, info) }
         if AXTree.textRoles.contains(otherInfo.role) { rival = (other, otherInfo, platform.value(other)) }
       }
     }
@@ -2449,9 +2484,12 @@ public final class Runner<P: Platform> {
           else {
             do { try checkKeyWindow(w) } catch let refused as ScreenError where refused.code == .needsForeground {
               // As for a type by ref, a click in the field can make its window the key one. Only where the caller
-              // asked for the keys: a repair does not reach into a window that is not key.
-              guard !repair, try focusFieldByClick(a, w, e, info, start: start, d), (try? checkKeyWindow(w)) != nil else { throw refused }
+              // asked for the keys (a repair does not reach into a window that is not key), and only where the app
+              // names another window as the one with its keyboard: one that does not say gets no click.
+              guard !repair, keysGoToAnotherWindow(w), try focusFieldByClick(a, w, e, info, start: start, d) else { throw refused }
               extra["focus_click"] = true
+              // The click went. A window that is still not key gets no key, and the refusal says that a click did go.
+              do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground { throw stillNotKey(w, still) }
             }
           }
           d.left = true
@@ -2522,53 +2560,88 @@ public final class Runner<P: Platform> {
   }
 
   /// Selects what the field holds, so that a paste, keys or Delete replace it. Select All goes to whatever has the
-  /// keyboard, and what follows it replaces everything there, so that has to be this field. A text field is taken
-  /// to be it when the app names it as its keyboard focus, or when after Select All the field itself reports the
-  /// whole of its text selected. A stepper's field has to report that selection, and is not given a Select All
-  /// when it reports none: on a control that does not edit text (a date's month), Select All selects the page
-  /// around it. Without that, nothing follows the Select All, which has changed a selection at most.
+  /// keyboard, and what follows it replaces everything there, so that has to be shown to be this field, in one of
+  /// two ways.
+  ///
+  /// A text field the app names as its keyboard focus is it, when the app still names it after the Select All: a
+  /// menu item pressed for it can move the focus.
+  ///
+  /// Anything else shows it by its own selection, which the Select All has to change: not the whole of its text
+  /// before, the whole of it after. A field that reports the whole selected beforehand says nothing by reporting
+  /// it afterwards, since it would with the keyboard somewhere else too, so its caret is put at the end first, and
+  /// one that keeps its selection then is not given a Select All. Neither is one that reports no selection at all:
+  /// on a control that does not edit text (a date's month), Select All selects the page around it. A stepper's
+  /// field always goes this way, since the app naming it does not show that it edits text.
+  ///
+  /// Where it is not shown, nothing follows the Select All, which has changed a selection at most.
   private func selectField(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, at point: CGPoint?, start: Date, clicked: Bool, _ d: Delivery) throws {
-    let text = AXTree.textRoles.contains(info.role)
     let focus = try replacementFocus(e, in: w, info, clicked: clicked, foreground: a.method == .foreground)
-    if !text, platform.selectionCovers(e) == nil { throw Self.selectionUnconfirmed(w, info, pressed: false) }
+    let named = AXTree.textRoles.contains(info.role) && focus == .onField
+    if !named {
+      switch platform.selectionCovers(e) {
+      case nil: throw Self.selectionUnconfirmed(w, info, .unreported)
+      case true?:
+        d.left = true
+        guard platform.caretToEnd(e), platform.selectionCovers(e) == false else { throw Self.selectionUnconfirmed(w, info, .kept) }
+      case false?: break
+      }
+    }
     guard try selectAll(a, w, e, at: point, start: start, d) else {
       throw ScreenError(.needsForeground, "\(w.app) has no Select All to press in the background, so the text in \(Self.called(info)) could not be replaced; nothing was typed; retry with method foreground",
                         retryable: true)
     }
-    if text, focus == .onField { return }
+    var watch = FieldWatch<P.Element>()
+    var after = fieldFocus(e, pid: w.pid, &watch)
+    // An app that named the field gets a moment to name it again after the press of a menu item.
+    if named { for _ in 0..<3 where after != .onField { platform.pause(0.03); after = fieldFocus(e, pid: w.pid, &watch) } }
+    if after == .elsewhere {
+      throw Self.selectionUnconfirmed(w, info, .wentElsewhere(watch.other.flatMap { platform.info($0) }.map(Self.called) ?? "another element"))
+    }
+    if named {
+      if after == .onField { return }
+      throw Self.selectionUnconfirmed(w, info, .unnamed)
+    }
     for look in 0..<4 {
       if platform.selectionCovers(e) == true { return }
       if look < 3 { platform.pause(0.03) }
     }
-    throw Self.selectionUnconfirmed(w, info, pressed: true)
+    throw Self.selectionUnconfirmed(w, info, .unshown)
   }
 
   /// The keyboard way of a set_value, once the keyboard is on the field and what the field held is selected
   /// (selectField): Edit > Paste where the method uses the pasteboard, else the keys, and the field read
-  /// back. A paste that does not show is followed by the keys only after selecting again, so a paste that lands late
-  /// is replaced and never added to. Text that is not in the field afterwards is a refusal, since nothing may send
-  /// it again. `held` is what the field read just before; `repair` is whether accessibility writes went first.
+  /// back. A paste that was pressed is the last thing sent, whatever the field reads then: keys after it would go
+  /// where the paste went, and on top of a paste that shows late. Text that is not in the field afterwards is a
+  /// refusal, since nothing may send it again. `held` is what the field read just before; `repair` is whether
+  /// accessibility writes went first.
   private func replaceByKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, held: String?, at point: CGPoint?,
                              start: Date, _ d: Delivery, _ extra: inout JSON, repair: Bool) throws -> (method: String, verdict: ValueVerdict) {
     let text = a.text ?? "", foreground = a.method == .foreground
     let plain = foreground ? "foreground" : "event"
     /// The field holds other text: one more replacement through its selection where accessibility may be used,
-    /// else the mismatch, in lengths.
+    /// else the mismatch, in lengths. Not once the app named another element while the keys went: that write
+    /// puts the whole text in the field, and part of it may be in the other element already.
     func settle(_ verdict: ValueVerdict, method: String) throws -> (method: String, verdict: ValueVerdict) {
       guard verdict == .other else { return (method, verdict) }
       let now = platform.value(e) ?? ""
       var watch = FieldWatch<P.Element>()
-      if a.method != .event, fieldFocus(e, pid: w.pid, &watch) == .onField,
+      if a.method != .event, d.strayed == nil, fieldFocus(e, pid: w.pid, &watch) == .onField,
          platform.replaceTextViaSelection(e, text) == .ok,
          readValue(e, info, wanted: text, since: now, looks: 10) == .holds {
         extra["fallback"] = "selected_text"; extra["menu_item"] = nil; extra["repaired"] = true
         return (foreground ? plain : "ax", .holds)
       }
+      if let strayed = d.strayed { throw Self.valueMismatch(expected: text, actual: now, .differs, app: w.app, strayedTo: strayed) }
       throw Self.valueMismatch(expected: text, actual: now)
     }
-    /// Keys went and the field reads as before. A one-line field shows what is typed into it, so that is a miss;
-    /// a text view or a stepper's field need not, so there it is only not known.
-    func unseen() -> ScreenError { mirrorsTyping(e, info) ? Self.typedNowhere(pasted: false) : Self.keysUnseen(info) }
+    /// Keys or a paste went and the field reads as before. A one-line field shows what goes into it, so that is a
+    /// miss; a text view or a stepper's field need not, so there it is only not known. The refusal names all that
+    /// was sent: what the field held was selected first, unless it read empty (setValue).
+    func unseen(pasted: Bool = false) -> ScreenError {
+      let selectedFirst = held?.isEmpty != true
+      return mirrorsTyping(e, info) ? Self.typedNowhere(pasted: pasted, selectedFirst: selectedFirst)
+                                    : Self.keysUnseen(info, pasted: pasted, selectedFirst: selectedFirst)
+    }
 
     if text.isEmpty {
       guard let delete = (try? Keys.parseSequence("delete"))?.first else { return (plain, .ignored) }
@@ -2582,7 +2655,6 @@ public final class Runner<P: Platform> {
     }
 
     let movesFocus = text.contains(where: Self.movesFocus)
-    var pasted = false
     // The pasteboard is used where it was before: as the repair of method auto, and in front for the text a `type`
     // there would paste (an address, a letter outside ASCII). Never under event.
     let pastes = a.method == .auto || (foreground && text.count > 1 && text.contains(where: { $0 == "@" || !$0.isASCII }))
@@ -2590,24 +2662,19 @@ public final class Runner<P: Platform> {
       try checkCancelled(start, a, foreground)
       if let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
         d.left = true
-        pasted = true
         extra["fallback"] = "paste"; extra["menu_item"] = path
+        // No key follows a paste that was pressed, as for a `type`. One that does not show went to whatever has
+        // the keyboard, or nowhere, or shows late, and the caller reads the window before anything more is sent.
         let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
-        // A paste that cannot be read back is never typed on top of.
-        if verdict != .ignored { return try settle(verdict, method: foreground ? plain : "ax_menu") }
+        if verdict == .ignored { throw unseen(pasted: true) }
+        return try settle(verdict, method: foreground ? plain : "ax_menu")
       }
     }
-    // The paste was not taken, or not yet: whatever the field holds then is selected before the keys, under the
-    // same rule as the first time.
-    if pasted {
-      do { try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
-      catch let refused as ScreenError where refused.code == .needsForeground || refused.code == .failed { throw Self.typedNowhere(pasted: true) }
-    }
+    // No paste was pressed: the keys carry the text.
     var typed = a; typed.op = .type
     try sendEvents(typed, w, element: e, globalPoint: point, start: start, foreground: foreground, d)
     platform.pause(a.settle)
-    extra["menu_item"] = nil
-    extra["fallback"] = repair || pasted ? "events" : nil
+    extra["fallback"] = repair ? "events" : nil
     // A Tab or a Return moves on from the field, so its value says nothing then.
     if movesFocus { return (plain, .unreadable) }
     let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
@@ -3076,7 +3143,13 @@ public final class Runner<P: Platform> {
       var moved = false
       for (i, ch) in (a.text ?? "").enumerated() {
         // Every few characters too: a dialog that opens midway takes the keyboard without a Tab or Return.
-        if TypingWatch.looks(before: i, afterFocusMove: moved) { try checkContinuation() }
+        if TypingWatch.looks(before: i, afterFocusMove: moved) {
+          try checkContinuation()
+          // The same look asks which element has the keyboard, where a text field was named. Nothing stops on the
+          // answer, since an app can name a popup of the field's for a moment while the keys still reach the
+          // field. It is kept for the read-back, which repairs nothing once another element was named.
+          if d.strayed == nil { d.strayed = d.look?() }
+        }
         // A key that went down always comes up, even when the action is cancelled between them.
         for k in Keys.textEvents(String(ch)) {
           if k.down { try post(.key(k), w, start, a, foreground: foreground, d); d.typed += 1 }
@@ -3090,6 +3163,8 @@ public final class Runner<P: Platform> {
           if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
         }
       }
+      // And once after the last key, so that a text shorter than the gap between two looks gets one too.
+      if d.typed > 0, d.strayed == nil { d.strayed = d.look?() }
     case .keys:
       // Checked before the menu route too: a menu command acts on the app's key window (cmd+w closes it).
       if !foreground { try checkKeyWindow(w) }

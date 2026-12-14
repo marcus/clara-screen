@@ -119,13 +119,18 @@ public enum FieldFocus: Equatable {
   /// stays in the box, so focus on it, or inside it, is focus on the field. `cut` says that a walk up the tree
   /// stopped at its bound before it reached the top: then nothing shows that the focus is off the field's branch,
   /// and the answer is `around`, never `elsewhere`. No depth may refuse typing.
-  public static func judge<E: Equatable>(field: E, focused: FocusReading<E>, above: [E], under: [E], owned: [E] = [], cut: Bool = false) -> FieldFocus {
+  ///
+  /// `ownedEditor` says that what the app names, in something the field owns, is itself a place to type: the
+  /// filter field of a popup the box opened. Keys go into that and not into the field, so it is focus on another
+  /// element, whatever ties the two.
+  public static func judge<E: Equatable>(field: E, focused: FocusReading<E>, above: [E], under: [E], owned: [E] = [], cut: Bool = false,
+                                         ownedEditor: Bool = false) -> FieldFocus {
     switch focused {
     case .unread: return .unread
     case .nothing: return .nothing
     case .named(let focused):
       if focused == field || above.contains(field) { return .onField }
-      if owned.contains(focused) || above.contains(where: { owned.contains($0) }) { return .onField }
+      if owned.contains(focused) || above.contains(where: { owned.contains($0) }) { return ownedEditor ? .elsewhere : .onField }
       return under.contains(focused) || cut ? .around : .elsewhere
     }
   }
@@ -293,7 +298,12 @@ extension Runner {
     watch.under = under; watch.owned = owned
     let above: (elements: [P.Element], cut: Bool) = under.elements.contains(focused) ? ([], false)
       : holders(of: focused) { $0 == field || owned.contains($0) || under.elements.contains($0) }
-    let focus = FieldFocus.judge(field: field, focused: reading, above: above.elements, under: under.elements, owned: owned, cut: under.cut || above.cut)
+    // What the app names in something the field owns is asked for its role, and only there: a text field of its
+    // own takes the keys itself.
+    let inOwned = !owned.isEmpty && (owned.contains(focused) || above.elements.contains(where: { owned.contains($0) }))
+    let editor = inOwned && platform.info(focused).map { AXTree.textRoles.contains($0.role) } == true
+    let focus = FieldFocus.judge(field: field, focused: reading, above: above.elements, under: under.elements, owned: owned,
+                                 cut: under.cut || above.cut, ownedEditor: editor)
     if focus == .elsewhere { watch.other = focused }
     return focus
   }
@@ -384,6 +394,17 @@ extension Runner {
     return key != w.id && !platform.ownsFocusedWindow(w)
   }
 
+  /// The refusal for a window that is still not the app's key window after the click that was sent to make it so.
+  /// No key went. A click is input, so the refusal says that one went (`focus_click`) and is not retryable. When
+  /// the app names another window, the click was seen to change nothing, so another way may be tried. When it no
+  /// longer says which window has its keyboard, what the click did is not known.
+  func stillNotKey(_ w: WindowInfo, _ still: ScreenError) -> ScreenError {
+    var after = still.extra
+    after["focus_click"] = true
+    if after["reason"] == nil { after["reason"] = keysGoToAnotherWindow(w) ? "focus_elsewhere" : "delivery_unknown" }
+    return ScreenError(.needsForeground, "\(still.detail); the field was clicked once, so read the window first", retryable: false, extra: after)
+  }
+
   /// A look during input that was not answered: the app did not say where its keyboard is. That is not a keyboard
   /// that moved, so the reply does not say it did. It says how far the input got, and nothing more is sent.
   static func lookUnanswered(_ w: WindowInfo, _ d: Delivery) -> ScreenError {
@@ -395,23 +416,33 @@ extension Runner {
 
   /// Text that went out and does not show in the one-line field it was meant for. It may have happened somewhere,
   /// so nothing sends it again by another path, and the caller reads the window first. After a paste the reply
-  /// names the one route that does not paste, for a field that takes keys and no paste.
-  static func typedNowhere(pasted: Bool) -> ScreenError {
+  /// names the one route that does not paste, for a field that takes keys and no paste. `selectedFirst`: a Select
+  /// All went before it, as for a value that replaces what the field holds (selectedFirst).
+  static func typedNowhere(pasted: Bool, selectedFirst: Bool = false) -> ScreenError {
     let what = pasted ? "Edit > Paste was pressed and the field reads as it did before: the text went somewhere else or was not taken"
                       : "the keys were sent and the field reads as it did before: the text went somewhere else or was dropped"
     let next = pasted ? "read the window, and send it again with method event only if the text is nowhere in it"
                       : "read the window before typing again"
     var extra: JSON = ["reason": "delivery_unknown"]
     if pasted { extra["fallback"] = "paste" }
-    return ScreenError(.failed, "\(what); \(next)", retryable: false, extra: extra)
+    return ScreenError(.failed, "\(what); \(next)\(Self.selectedFirst(selectedFirst))", retryable: false, extra: extra)
+  }
+
+  /// What a refusal for input that does not show adds when a Select All went before that input, so that it names
+  /// everything that was sent. What the Select All selected may still be selected, and the next key would replace
+  /// it.
+  static func selectedFirst(_ went: Bool) -> String {
+    went ? "; Select All was pressed first, and what it selected may still be selected" : ""
   }
 
   /// The failure for a field that changed and does not hold what was typed. Lengths only, never the text. In the
   /// `grew` and `lost` cases `expected_length` is an upper bound (what the field held plus what was typed), not the
   /// length of the text, which is `typed_length`. `movedTo` is the element the app names as its keyboard focus now,
   /// by role and label, when that is not the field: the keys went on to it, so that is what the reply says in place
-  /// of a guess about Text Replacement.
-  static func valueMismatch(expected: String, actual: String, _ wrong: TypedReadback.Mismatch, app: String = "", movedTo: String? = nil) -> ScreenError {
+  /// of a guess about Text Replacement. `strayedTo` is the element it named at a look while the keys went, when it
+  /// names the field again by now.
+  static func valueMismatch(expected: String, actual: String, _ wrong: TypedReadback.Mismatch, app: String = "", movedTo: String? = nil,
+                            strayedTo: String? = nil) -> ScreenError {
     let e: ScreenError
     switch wrong {
     case .differs: e = valueMismatch(expected: expected, actual: actual)
@@ -421,8 +452,9 @@ extension Runner {
       e = ScreenError(.failed, "the field changed and does not hold the typed text (\(now) chars now, \(typed) typed); keys were dropped, or input formatting or macOS Text Replacement altered them",
                       retryable: false, extra: ["reason": "value_mismatch", "expected_length": most, "actual_length": now, "typed_length": typed])
     }
-    guard let movedTo, let cut = e.detail.range(of: "; ") else { return e }
-    let cause = "\(app) now has its keyboard focus on \(movedTo), so part of the text may have gone there; read the window before typing again"
+    guard let other = movedTo ?? strayedTo, let cut = e.detail.range(of: "; ") else { return e }
+    let seen = movedTo != nil ? "now has its keyboard focus on \(other)" : "had its keyboard focus on \(other) while the text was typed"
+    let cause = "\(app) \(seen), so part of the text may have gone there; read the window before typing again"
     return ScreenError(e.code, String(e.detail[..<cut.upperBound]) + cause, retryable: e.retryable, extra: e.extra)
   }
 }

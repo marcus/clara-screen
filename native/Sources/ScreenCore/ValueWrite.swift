@@ -140,15 +140,30 @@ public enum ValueLadder {
 
 // MARK: the runner's refusals
 
+/// Why a Select All could not be shown to have selected the field it was meant for (Runner.selectField).
+public enum SelectionDoubt: Equatable {
+  /// The field reports no text selection, so nothing it could report afterwards would show it. No Select All went.
+  case unreported
+  /// It reported the whole of its text selected beforehand and kept that when its caret was moved. No Select All went.
+  case kept
+  /// Select All went, and the field does not report the whole of its text selected.
+  case unshown
+  /// Select All went, and the app, which named the field as its keyboard focus before, does not name it after.
+  case unnamed
+  /// Select All went, and the app names another element as its keyboard focus after it: that one, by role and label.
+  case wentElsewhere(String)
+}
+
 extension Runner {
-  /// The refusal for a control that reads as it did before a write, with nothing else sent. The same call is safe
-  /// to send again, and another way of sending the value is safe to try. In a web page the value may sit in a
-  /// field that could not be told (the one with the page's focus), and the refusal says so.
+  /// The refusal for a control that reads as it did before a write, with nothing else sent. The write was seen to
+  /// change nothing, and the same call would be ignored the same way, so it is not one to send again: the refusal
+  /// names the other way that is left, which is safe to try. In a web page the value may sit in a field that could
+  /// not be told (the one with the page's focus), and the refusal says so.
   static func writeIgnored(_ info: NodeInfo, method: InputMethod, inWeb: Bool = false) -> ScreenError {
     let hint = ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: method)
     let page = inWeb && AXTree.textRoles.contains(info.role) ? "; a web page can put a written value in the field that has its focus, so read the page too" : ""
     return ScreenError(.failed, "\(called(info)) did not take the value: it reads as it did before, and nothing else was sent; \(hint)\(page)",
-                       retryable: true, extra: ["reason": "write_ignored"])
+                       retryable: false, extra: ["reason": "write_ignored"])
   }
 
   /// The refusal for a slider, a stepper or a checkbox that changed and does not hold what was sent: it snapped to
@@ -160,11 +175,15 @@ extension Runner {
                        retryable: false, extra: ["reason": "value_mismatch"])
   }
 
-  /// The refusal for keys that went to a text view or a stepper's field which reads as it did before. Such a
-  /// control need not show what is typed into it, so the text may be there; nothing may send it again.
-  static func keysUnseen(_ info: NodeInfo) -> ScreenError {
-    ScreenError(.failed, "the keys were sent and \(called(info)) reads as it did before; not every control shows what is typed into it, so read the window before sending anything more",
-                retryable: false, extra: ["reason": "delivery_unknown"])
+  /// The refusal for keys, or a paste, that went to a text view or a stepper's field which reads as it did before.
+  /// Such a control need not show what goes into it, so the text may be there; nothing may send it again. It names
+  /// what was sent: the paste where one was pressed (never keys after it), and a Select All that went first.
+  static func keysUnseen(_ info: NodeInfo, pasted: Bool = false, selectedFirst: Bool = false) -> ScreenError {
+    var extra: JSON = ["reason": "delivery_unknown"]
+    if pasted { extra["fallback"] = "paste" }
+    let what = pasted ? "Edit > Paste was pressed and \(called(info)) reads as it did before; not every control shows what is pasted into it"
+                      : "the keys were sent and \(called(info)) reads as it did before; not every control shows what is typed into it"
+    return ScreenError(.failed, "\(what), so read the window before sending anything more\(Self.selectedFirst(selectedFirst))", retryable: false, extra: extra)
   }
 
   /// The refusal for a value that went into another field of a web page than the one it was written to. Nothing
@@ -177,7 +196,10 @@ extension Runner {
   }
 
   /// The refusal for a value an accessibility write did not leave in the field, when the keyboard could not take
-  /// over: `why` is what stopped the keys before any went. The same call is safe to send again. Lengths only.
+  /// over: `why` is what stopped the keys before any went. Its code, its reason and whether the same call may be
+  /// sent again are `why`'s, since they say what to do next: `needs_foreground` means that with the window in
+  /// front the keys can go, and a refusal that would be the same every time (the field refuses focus, it reports
+  /// no selection) stays one. Where `why` names no reason it is `write_ignored`. Lengths only.
   static func notTyped(_ info: NodeInfo, verdict: ValueVerdict, expected: String, actual: String?, why: ScreenError) -> ScreenError {
     var extra = why.extra
     let what: String
@@ -189,27 +211,39 @@ extension Runner {
       if extra["reason"] == nil { extra["reason"] = "write_ignored" }
       what = "did not take the accessibility write"
     }
-    return ScreenError(why.code, "\(called(info)) \(what), and it could not be typed instead: \(why.detail)", retryable: true, extra: extra)
+    return ScreenError(why.code, "\(called(info)) \(what), and it could not be typed instead: \(why.detail)",
+                       retryable: why.retryable ?? (why.code == .needsForeground), extra: extra)
   }
 
   /// The refusal for a field whose text could not be shown to be selected, so that keys would replace it and
-  /// nothing else. `pressed`: Select All went, the app does not name the field as its keyboard focus, and the field
-  /// does not report its text selected. Not pressed: a stepper's field that reports no text selection at all.
-  /// What follows a Select All replaces everything in whatever has the keyboard, so nothing followed, and the same
-  /// call is safe to send again.
-  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, pressed: Bool) -> ScreenError {
+  /// nothing else (SelectionDoubt). What follows a Select All replaces everything in whatever has the keyboard,
+  /// so nothing followed. The same call would end the same way, so it is not one to send again, and each case
+  /// names what to do: the field's other actions, a click on it, or a read of the window once a Select All went.
+  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, _ doubt: SelectionDoubt) -> ScreenError {
     let field = called(info)
-    let what = pressed
-      ? "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; click \(field) and send the value again"
-      : "\(field) reports no text selection, so what it holds could not be selected and typed over; nothing was typed; \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
-    return ScreenError(.failed, what, retryable: true, extra: ["reason": "selection_unconfirmed"])
+    let what: String
+    switch doubt {
+    case .unreported where !AXTree.textRoles.contains(info.role):
+      what = "\(field) reports no text selection, so what it holds could not be selected and typed over; nothing was typed; \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
+    case .unreported:
+      what = "\(w.app) does not say that \(field) has the keyboard, and \(field) reports no text selection that would show it, so no Select All was pressed and nothing was typed; click \(field) and send the value again"
+    case .kept:
+      what = "\(field) reported its text selected before any Select All and kept that when its caret was moved, so a Select All could not be shown to reach it; none was pressed and nothing was typed; click \(field) and send the value again"
+    case .unshown:
+      what = "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; click \(field) and send the value again"
+    case .unnamed:
+      what = "\(w.app) named \(field) as its keyboard focus before Select All and does not after it, so nothing was typed; read the window, then click \(field) and send the value again"
+    case .wentElsewhere(let other):
+      what = "after Select All \(w.app) has its keyboard focus on \(other), not on \(field), so nothing was typed; read the window before sending anything more"
+    }
+    return ScreenError(.failed, what, retryable: false, extra: ["reason": "selection_unconfirmed"])
   }
 
   /// The refusal for a write that would reach a password field: the app names one as its focus, and a web page
-  /// sends a written value to the field with the focus. Nothing was written.
-  static func focusOnPassword(_ w: WindowInfo, _ info: NodeInfo, foreground: Bool) -> ScreenError {
-    ScreenError(foreground ? .failed : .needsForeground,
-                "\(w.app) has its keyboard focus in a password field, where a value written to \(called(info)) in a web page would go; nothing was written. Click \(called(info)) first" + (foreground ? "" : ", or retry with method foreground"),
-                retryable: true, extra: ["reason": "focus_elsewhere"])
+  /// sends a written value to the field with the focus. Nothing was written. The same call would be stopped again,
+  /// with the window in front too, so it is not one to send again, and it names the click that moves the focus.
+  static func focusOnPassword(_ w: WindowInfo, _ info: NodeInfo) -> ScreenError {
+    ScreenError(.failed, "\(w.app) has its keyboard focus in a password field, where a value written to \(called(info)) in a web page would go; nothing was written. Click \(called(info)) first, then send the value again",
+                retryable: false, extra: ["reason": "secure_field"])
   }
 }

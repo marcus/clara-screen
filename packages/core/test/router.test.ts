@@ -1139,24 +1139,110 @@ test('set_field replaces by keys where the helper can, and stops when a value we
   assert.deepEqual([elsewhere.ok, elsewhere.error?.retryable, elsewhere.error?.detail?.reason, elsewhere.error?.detail?.landedIn, elsewhere.triedBackends, d.desktop.acts()],
     [false, false, 'wrong_field', { role: 'textField', label: 'Name' }, ['ax'], ['set_value:auto']])
 
-  // A write the helper saw the field ignore changed nothing, and it says so as a refusal that is safe to send again.
-  // The next route replaces the text by keys, with a postcondition too: nothing was delivered that could double.
-  const e = sessionFor()
-  e.desktop.hello = { ...e.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
-  let held = ''
-  const request = e.desktop.request.bind(e.desktop)
-  e.desktop.request = async (op, fields) => {
-    const reply = await request(op, fields)
-    return op === 'ax_tree' ? { ...reply, text: String(reply.text).replace('value=""', `value="${held}"`) } : reply
+  // A write the helper saw the field ignore changed nothing, and it says so by its reason. The next route replaces
+  // the text by keys, with a postcondition too: nothing was delivered that could double. The same call would be
+  // ignored again, so the helper does not call it retryable; one up to 0.2.1 did, and is read the same way.
+  const ignoring = (refusal: () => ScreenRefusal) => {
+    const made = sessionFor()
+    made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+    let held = ''
+    const request = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'ax_tree' ? { ...reply, text: String(reply.text).replace('value=""', `value="${held}"`) } : reply
+    }
+    made.desktop.onAct = f => {
+      if (f.method !== 'event') throw refusal()
+      held = f.text
+      return { method_used: 'event', effect: 'changed' }
+    }
+    return made
   }
-  e.desktop.onAct = f => {
-    if (f.method !== 'event') throw new ScreenRefusal('unavailable', 'textField "Subject" did not take the value: it reads as it did before, and nothing else was sent', { retryable: true, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
-    held = f.text
-    return { method_used: 'event', effect: 'changed' }
+  const subject = { verb: 'set_field', window: MAIL, target: 'Subject', text: 'Ada Harbour', expect: { ax: { exactName: 'Subject', value: 'Ada Harbour' }, waitMs: 0 } } as const
+  const unwritten = 'textField "Subject" did not take the value: it reads as it did before, and nothing else was sent'
+  // The same for the refusal that names what kept the keys from following the ignored write: the field's text could
+  // not be shown to be selected, so none of the text was sent.
+  const untyped = 'textField "Subject" did not take the accessibility write, and it could not be typed instead'
+  const unsent = {
+    write_ignored: unwritten,
+    selection_unconfirmed: `${untyped}: textField "Subject" reports no text selection that would show it, so no Select All was pressed and nothing was typed`,
   }
-  const checked = await e.session.intent(alice, { verb: 'set_field', window: MAIL, target: 'Subject', text: 'Ada Harbour', expect: { ax: { exactName: 'Subject', value: 'Ada Harbour' }, waitMs: 0 } })
-  assert.deepEqual([checked.ok, checked.backendUsed, checked.triedBackends, checked.verification?.outcome, e.desktop.acts()], [true, 'window_event', ['ax', 'window_event'], 'verified', ['set_value:auto', 'set_value:event']])
-  await e.session.close()
+  for (const [reason, message] of Object.entries(unsent)) {
+    for (const retryable of [false, true]) {
+      const e = ignoring(() => new ScreenRefusal('unavailable', message, { retryable, detail: { helper: true, helperCode: 'failed', reason } }))
+      const checked = await e.session.intent(alice, subject)
+      assert.deepEqual([checked.ok, checked.backendUsed, checked.triedBackends, checked.verification?.outcome, e.desktop.acts()], [true, 'window_event', ['ax', 'window_event'], 'verified', ['set_value:auto', 'set_value:event']], `${reason}, retryable ${retryable}`)
+      await e.session.close()
+    }
+  }
+  // A field that refused the keyboard keeps the reading a refused focus has: it is checked before another route.
+  const refused = ignoring(() => new ScreenRefusal('unavailable', `${untyped}: textField "Subject" refused keyboard focus and could not be clicked for it, so nothing was typed`, { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'focus_refused' } }))
+  const ended = await refused.session.intent(alice, subject)
+  assert.deepEqual([ended.ok, ended.triedBackends, ended.verification?.outcome, refused.desktop.acts()], [false, ['ax'], 'failed', ['set_value:auto']])
+  await refused.session.close()
+  // Once a click went for the keyboard on the way, input was sent. The intent ends there, and the check is run.
+  const clicked = ignoring(() => new ScreenRefusal('needs_foreground', `${unwritten}; the field was clicked once`, { retryable: false, detail: { helper: true, helperCode: 'needs_foreground', reason: 'write_ignored', focusClick: true } }))
+  const stopped = await clicked.session.intent(alice, subject)
+  assert.deepEqual([stopped.ok, stopped.error?.code, stopped.triedBackends, stopped.verification?.outcome, clicked.desktop.acts()], [false, 'needs_foreground', ['ax'], 'failed', ['set_value:auto']])
+  await clicked.session.close()
+
+  // A typing route that sent none of the text goes on in the same way: with the window in front the app can name
+  // the field, which the route behind it could not show.
+  const f = setup()
+  f.desktop.hello = { ...f.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+  f.desktop.onAct = act => {
+    if (act.method === 'foreground') return { method_used: 'foreground', effect: 'changed' }
+    const reason = act.method === 'event' ? 'selection_unconfirmed' : 'write_ignored'
+    throw new ScreenRefusal('unavailable', act.method === 'event' ? 'Mail does not say that textField "Subject" has the keyboard, and textField "Subject" did not show its text selected after Select All, so nothing was typed over it' : unwritten,
+      { retryable: false, detail: { helper: true, helperCode: 'failed', reason } })
+  }
+  let checks = 0
+  const wentOn = await f.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Ada Harbour' }, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+  assert.deepEqual([wentOn.ok, wentOn.backendUsed, wentOn.triedBackends, f.desktop.acts(), checks], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'set_value:event', 'set_value:foreground'], 1])
+})
+
+test('set_field empties a field, and types over one that kept its text, on the typing routes of a helper that replaces by keys', async () => {
+  const able = () => { const made = setup(); made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }; return made }
+  // An empty text. The helper's keyboard way selects what the field holds and deletes it, so the routes that send
+  // a set_value are not skipped for it, and the strategy a refusal names is one that can run.
+  const a = able()
+  a.desktop.only('foreground')
+  const emptied = await a.router.setField(MAIL, { ref: 'e5' }, '')
+  assert.deepEqual([emptied.ok, emptied.backendUsed, emptied.triedBackends, a.desktop.acts()], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'set_value:event', 'set_value:foreground']])
+  assert.deepEqual(a.desktop.of('act').at(-1), { window: MAIL, act: 'set_value', target: { ref: 'e5' }, text: '', method: 'foreground' })
+  const b = able()
+  const pinned = await b.router.setField(MAIL, 'Subject', '', { strategy: 'foreground' })
+  assert.deepEqual([pinned.ok, pinned.backendUsed, b.desktop.acts()], [true, 'foreground', ['set_value:foreground']])
+  // A point has no element to empty, so there the routes stand aside as before.
+  const c = able()
+  const byPoint = await c.router.setField(MAIL, { point: { x: 20, y: 70 } }, '', { strategy: 'event' })
+  assert.deepEqual([byPoint.ok, byPoint.error?.code, c.desktop.of('act')], [false, 'bad_request', []])
+
+  // With submit the helper refuses to submit a field that did not take the accessibility write. One that holds
+  // other text is not left there: the next route sends the same set_value by keys, which types over what the field
+  // holds and submits. Typing at the caret would have added to it, so an older helper's routes still stand aside.
+  const field = (made: ReturnType<typeof setup>, held: string) => {
+    const state = { value: held }
+    const request = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'ax_tree' && fields?.ref === 'e5' ? { ...reply, element: { ref: 'e5', role: 'AXTextField', value: state.value, valueTruncated: false } } : reply
+    }
+    made.desktop.onAct = f => {
+      if (f.method !== 'event') throw new ScreenRefusal('unavailable', 'the field did not accept the text; nothing was submitted', { retryable: false, detail: { helper: true, helperCode: 'failed' } })
+      state.value = f.act === 'set_value' ? f.text : state.value + f.text
+      return { method_used: 'event', effect: 'unknown' }
+    }
+    return { ...made, state, router: new IntentRouter(made.registry, { scrollSettleMs: 0, focusSettleMs: 0, sleep: async () => {} }) }
+  }
+  const d = field(able(), 'Ferry Aurora')
+  const submitted = await d.router.setField(MAIL, 'Subject', 'Ferry Borealis', { submit: true })
+  assert.deepEqual([submitted.ok, submitted.backendUsed, submitted.triedBackends, d.desktop.acts(), d.state.value], [true, 'window_event', ['ax', 'window_event'], ['set_value:ax', 'set_value:event'], 'Ferry Borealis'])
+  assert.deepEqual(d.desktop.of('act').at(-1), { window: MAIL, act: 'set_value', target: { ref: 'e5' }, text: 'Ferry Borealis', confirm: true, method: 'event' })
+  const old = field(setup(), 'Ferry Aurora')
+  const left = await old.router.setField(MAIL, 'Subject', 'Ferry Borealis', { submit: true })
+  assert.deepEqual([left.ok, left.triedBackends, old.desktop.acts(), old.state.value], [false, ['ax'], ['set_value:ax'], 'Ferry Aurora'])
+  assert.deepEqual(left.skipped.slice(-2).map(s => s.backend), ['window_event', 'foreground'])
 })
 
 test('set_field does not type after a write that may have happened: the text would be in the field twice', async () => {

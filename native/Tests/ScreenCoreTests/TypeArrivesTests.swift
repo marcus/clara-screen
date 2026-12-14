@@ -514,6 +514,30 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(mac.values["combo"], "fen")
   }
 
+  /// What a field owns can be a place to type of its own: a popup the box opened, whose filter field has the
+  /// keyboard. Keys go into that filter, so focus there is focus on another element, and nothing is typed into it
+  /// in the box's name.
+  func testAFieldOfItsOwnInsideWhatTheFieldOwnsIsAnotherElement() {
+    for target in ["combo", "area"] {
+      setUp()
+      mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Port", value: "", frame: CGRect(x: 380, y: 200, width: 200, height: 24))
+      mac.nodes["popup"] = NodeInfo(role: "AXGroup", label: "Port finder")
+      mac.nodes["search"] = NodeInfo(role: "AXTextField", label: "Filter ports", value: "")
+      mac.parents["search"] = "popup"   // the popup is not inside the box: it hangs off the page
+      mac.values[target] = ""; mac.values["search"] = ""
+      mac.owned[target] = ["popup"]
+      mac.focused = "search"
+      mac.candidates = [(target, mac.nodes[target]!, false, true, 7)]
+      keysLand { "search" }   // the keyboard is in the filter field, and stays there
+      let e = error { try self.act(.type, self.ref(target)) { $0.text = "fen" } }
+      XCTAssertEqual(e?.code, .needsForeground, target)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere", target)
+      XCTAssertTrue(e?.detail.contains("kept its keyboard focus on textField \"Filter ports\"") == true, e?.detail ?? "nothing was refused")
+      XCTAssertEqual(keysPosted, "", "no key went to the filter field: \(target)")
+      XCTAssertEqual(mac.values["search"], "", target)
+    }
+  }
+
   /// No depth refuses typing. A field far down a page whose app names only the page is typed into as any field of
   /// that page is, and a walk that stops at its bound is "cannot tell", not "another element".
   func testAFieldFarDownThePageIsNotRefusedForItsDepth() throws {
@@ -637,6 +661,21 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(front["focus_click"] as? Bool, true)
     XCTAssertEqual(front["caret_at_end"] as? Bool, true)
     XCTAssertEqual(mac.values["field"], "harbour master")
+  }
+
+  /// A value that cannot be read is not an empty one: its end cannot be named, so nothing is written to the caret,
+  /// and the reply does not say that the caret is at the end.
+  func testAFieldWhoseValueCannotBeReadGetsNoCaretWriteAfterTheClick() throws {
+    XCTAssertNil(mac.value("field"), "the field's value is not readable here")
+    mac.focused = "other"
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.focused = "field" } }
+    mac.onCaretToEnd = { _ in true }   // the app would take a caret write and report it done
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["focus_click"] as? Bool, true)
+    XCTAssertEqual(r["caret_at_end"] as? Bool, false, "an end that cannot be named was not reached")
+    XCTAssertFalse(mac.log.contains("caret-to-end field"), "no caret write goes to a field that cannot be read")
+    XCTAssertEqual(keysPosted, "hi")
   }
 
   func testAFieldTheAppAlreadyNamesIsTypedIntoWithNothingWritten() throws {
@@ -821,10 +860,10 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertTrue(e?.detail.hasSuffix("; the field was clicked once, so read the window first") ?? false, e?.detail ?? "")
     XCTAssertEqual(clicks, 1)
     XCTAssertEqual(keysPosted, "")
-    // An app that does not say which window has its keyboard, before the click or after it: what the click did is
-    // not known.
+    // An app that named another window and, after the click, does not say which window has its keyboard: what the
+    // click did is not known.
     mac.posted = []
-    mac.keyWindow = nil
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.keyWindow = nil } }
     let unsaid = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
     XCTAssertEqual(unsaid?.code, .needsForeground)
     XCTAssertEqual(unsaid?.extra["focus_click"] as? Bool, true)
@@ -835,12 +874,35 @@ final class TypeArrivesTests: XCTestCase {
     // With nothing safe to click the refusal is the one it was, and says nothing of a click.
     mac.keyWindow = 8
     mac.posted = []
+    mac.onPost = nil
     mac.candidates = []
     let untouched = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
     XCTAssertEqual(untouched?.code, .needsForeground)
     XCTAssertNil(untouched?.extra["focus_click"])
     XCTAssertEqual(untouched?.retryable, true)
     XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// The click is for a window the app says is not its key one. An app that does not say which window has its
+  /// keyboard gets no focus write and no click: nothing read after them would tell where the keys go.
+  func testAnAppThatDoesNotSayWhichWindowHasItsKeyboardGetsNoFocusWriteAndNoClick() {
+    for answersNone in [false, true] {   // the read fails, or the app answers "none" all round and has two windows
+      setUp()
+      mac.values["field"] = ""
+      mac.keyWindow = nil
+      if answersNone { mac.keyFocusReply = KeyFocus(element: .none, focused: .none, main: .none, onScreen: [7, 8]) }
+      mac.focused = "field"
+      mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]   // the field could be clicked
+      keysLand { "field" }
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+      XCTAssertEqual(e?.code, .needsForeground, "\(answersNone)")
+      XCTAssertEqual(e?.retryable, true, "nothing was sent: \(answersNone)")
+      XCTAssertNil(e?.extra["focus_click"], "\(answersNone)")
+      XCTAssertEqual(e?.detail, "Target does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground")
+      XCTAssertFalse(mac.log.contains("focus field"), "no focus write: \(answersNone)")
+      XCTAssertEqual(clicks, 0, "\(answersNone)")
+      XCTAssertEqual(keysPosted, "", "\(answersNone)")
+    }
   }
 
   // MARK: 5. what the field says afterwards (pure)
@@ -988,8 +1050,9 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(try act(.type, nil) { $0.text = "xyz" }["effect"] as? String, "unknown")
   }
 
-  func testATextAreaThatReadsAsBeforeIsNoEffectAndNothingFollowsTheKeys() throws {
-    // A terminal or a code editor need not repeat the keys in its value, so its silence is not a miss.
+  func testATextAreaThatReadsAsBeforeIsUnknownAndNothingFollowsTheKeys() throws {
+    // A terminal or a code editor need not repeat the keys in its value, so its silence is not a miss. It is not
+    // a sign that the keys changed nothing either: the effect is unknown, never no_effect.
     XCTAssertTrue(TypedReadback.mirrors(role: "AXTextField"))
     XCTAssertTrue(TypedReadback.mirrors(role: "AXSearchField"))
     XCTAssertTrue(TypedReadback.mirrors(role: "AXComboBox"))
@@ -999,15 +1062,31 @@ final class TypeArrivesTests: XCTestCase {
     mac.focused = "area"
     mac.onPaste = { _ in XCTFail("nothing is pasted after keys"); return "Edit > Paste" }
     let r = try act(.type, ref("area")) { $0.text = "xyz" }
-    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["effect"] as? String, "unknown")
+    XCTAssertNil(r["basis"], "nothing that was read says what the keys did")
     XCTAssertEqual(r["method_used"] as? String, "event")
     XCTAssertEqual(keysPosted, "xyz")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("insert ") || $0.hasPrefix("paste ") || $0.hasPrefix("replace-selection ") },
                    "the text is never sent a second time by another path")
+    // Keys that went over a selection which already was the text are seen to change nothing: that is no_effect.
+    mac.values["area"] = "xyz"
+    mac.selections["area"] = "xyz"
+    XCTAssertEqual(try act(.type, ref("area")) { $0.text = "xyz" }["effect"] as? String, "no_effect")
+    mac.values["area"] = "$ "
+    mac.selections["area"] = nil
+    // With a submit asked for, nothing is submitted on keys that do not show, and the refusal says that they went.
+    mac.posted = []
+    let held = error { try self.act(.type, self.ref("area")) { $0.text = "xyz"; $0.confirm = true } }
+    XCTAssertEqual(held?.code, .failed)
+    XCTAssertEqual(held?.retryable, false)
+    XCTAssertEqual(held?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(held?.extra["typed_chars"] as? Int, 3)
+    XCTAssertEqual(held?.detail, "nothing was submitted: the keys were sent and textArea \"Log\" reads as it did before; not every control shows what is typed into it, so read the window before sending anything more")
+    XCTAssertEqual(keysPosted, "xyz", "no Return followed")
     // The same with no target, in the background and in the foreground.
-    XCTAssertEqual(try act(.type, nil) { $0.text = "xyz" }["effect"] as? String, "no_effect")
+    XCTAssertEqual(try act(.type, nil) { $0.text = "xyz" }["effect"] as? String, "unknown")
     try foregroundLease()
-    XCTAssertEqual(try act(.type, nil) { $0.text = "xyz"; $0.method = .foreground }["effect"] as? String, "no_effect")
+    XCTAssertEqual(try act(.type, nil) { $0.text = "xyz"; $0.method = .foreground }["effect"] as? String, "unknown")
   }
 
   func testAOneLineFieldThatLostAKeyIsAMismatchByLengthsOnly() throws {
@@ -1083,6 +1162,75 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertFalse(secure?.detail.contains("Passphrase") ?? true, "a password field is never named by its label")
     XCTAssertFalse(secure?.extra.values.contains { "\($0)".contains("Passphrase") } ?? true)
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
+  }
+
+  /// The case the look at the read-back alone let through: the keyboard goes to another field while the keys go
+  /// and is back on the named one by the time it is read. A look in between named the other field, so the whole
+  /// text is not written on top of the part that is there.
+  func testKeysThatWentToAnotherElementAndCameBackAreNotRepairedEither() throws {
+    mac.values["field"] = ""; mac.values["other"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok   // the field would take a whole-text write through its selection
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      self.mac.values[downs <= 3 ? "field" : "other", default: ""] += s
+      if downs == 3 { self.mac.focused = "other" }
+      if downs == 9 { self.mac.focused = "field" }   // back with the last key
+    }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "Aft cabin" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "the field value did not match expected text (3 chars vs 9 expected); Target had its keyboard focus on textField \"Search\" while the text was typed, so part of the text may have gone there; read the window before typing again")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "the text is not written a second time")
+    XCTAssertEqual(mac.values["field"], "Aft")
+    XCTAssertEqual(mac.values["other"], " cabin")
+    // A text shorter than the gap between two looks is looked at once after its last key: here the keyboard is
+    // back on the field only after that, while the app is given time to show the keys.
+    setUp()
+    mac.values["field"] = ""; mac.values["other"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    downs = 0
+    var ups = 0, pausesSinceLastKey = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e else { return }
+      guard k.down, let s = k.unicode else { ups += 1; return }
+      downs += 1
+      self.mac.values[downs == 1 ? "field" : "other", default: ""] += s
+      if downs == 1 { self.mac.focused = "other" }
+    }
+    mac.onPause = { [unowned self] in
+      guard ups == 3 else { return }
+      pausesSinceLastKey += 1
+      if pausesSinceLastKey == 2 { self.mac.focused = "field" }   // the first is the last key's own, the second the settle time
+    }
+    let short = error { try self.act(.type, self.ref("field")) { $0.text = "ada" } }
+    XCTAssertEqual(short?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertTrue(short?.detail.contains("had its keyboard focus on textField \"Search\" while the text was typed") == true, short?.detail ?? "nothing was refused")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
+    XCTAssertEqual(mac.values["field"], "a")
+    XCTAssertEqual(mac.values["other"], "da")
+    XCTAssertEqual(mac.focused, "field", "the keyboard was back on the field when it was read")
+    // The app naming something the field owns while the keys go is the field: its text is still repaired.
+    setUp()
+    mac.nodes["list"] = NodeInfo(role: "AXList", label: "Suggestions")
+    mac.owned["field"] = ["list"]
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      if downs != 2 { self.mac.values["field", default: ""] += s }   // one key is dropped
+      self.mac.focused = downs < 9 ? "list" : "field"                // a list of suggestions is named while the keys go
+    }
+    let r = try act(.type, ref("field")) { $0.text = "Aft cabin" }
+    XCTAssertEqual(r["repaired"] as? Bool, true)
+    XCTAssertEqual(mac.values["field"], "Aft cabin")
   }
 
   func testOnlyAFieldTheAppStillNamesIsRepairedThroughItsSelection() throws {
@@ -1161,7 +1309,7 @@ final class TypeArrivesTests: XCTestCase {
     mac.focused = "area"
     mac.onPaste = { _ in "Edit > Paste" }
     let quiet = try act(.type, ref("area")) { $0.text = "abc@example.test" }
-    XCTAssertEqual(quiet["effect"] as? String, "no_effect")
+    XCTAssertEqual(quiet["effect"] as? String, "unknown", "what the paste did is not known, and the reply does not say it changed nothing")
     XCTAssertEqual(quiet["fallback"] as? String, "paste")
     XCTAssertEqual(quiet["method_used"] as? String, "ax_menu")
     XCTAssertTrue(mac.posted.isEmpty, "the paste was pressed, so no key carries the text again")
