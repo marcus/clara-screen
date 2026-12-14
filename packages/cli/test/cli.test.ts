@@ -2158,7 +2158,8 @@ test('the reported case is refused on every surface: a name beside a type is not
 test('a key of another kind at a value that asks for nothing is let through: a client that writes every key out is not refused', async () => {
   const { helper, rt } = await runtime(noApps)
   // False, nothing in a string or a list, and the default. Each ran before the kinds were checked, and the helper is
-  // sent what it was sent then.
+  // sent what it was sent then, but for keys and a path with nothing in them. Those its own parser refuses beside
+  // any act, once the lease is taken: they go as if they had been left out, which is what they asked for.
   const filled: Record<string, unknown>[] = [
     { act: 'click', window: 11, target: 'ref:e3', confirm: false },
     { act: 'type', window: 11, text: 'Harbour', button: 'left', count: 1 },
@@ -2167,7 +2168,19 @@ test('a key of another kind at a value that asks for nothing is let through: a c
     { act: 'focus', window: 11, target: 'ref:e3', keys: '', mods: [], button: 'left', count: 1 },
   ]
   for (const call of filled) await callTool(rt, 'desktop_act', call)
-  assert.deepEqual(helper.of('act').map(({ lease, hidden_bundles, ...sent }) => sent), filled.map(call => ({ ...call, ...(call.target ? { target: { ref: 'e3' } } : {}) })))
+  const arrives = ({ keys, path, ...call }: Record<string, unknown>) => ({ ...call, ...(call.act === 'keys' ? { keys } : {}), ...(call.target ? { target: { ref: 'e3' } } : {}) })
+  assert.deepEqual(helper.of('act').map(({ lease, hidden_bundles, ...sent }) => sent), filled.map(arrives))
+  // Beside every kind of act, and in a drag of its own that has a to: neither key reaches the helper, and nothing else is lost.
+  for (const [kind, [call]] of Object.entries(KINDS.desktop_act!.calls)) {
+    for (const hollow of [{ path: [] }, ...(kind === 'keys' ? [] : [{ keys: [] }, { keys: '' }, { keys: [], path: [] }])]) {
+      helper.calls = []
+      const whole: Record<string, unknown> = { act: kind, window: 11, ...call, ...hollow }
+      await callTool(rt, 'desktop_act', whole)
+      const [sent] = helper.of('act')
+      assert.deepEqual(Object.keys(sent!).filter(key => key !== 'lease' && key !== 'hidden_bundles').sort(), Object.keys(whole).filter(key => !(key in hollow)).sort(), `${kind} ${JSON.stringify(hollow)}`)
+    }
+    try { await rt.session.release(rt.caller, 11) } catch { /* this kind took no lease */ }
+  }
   const click = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', submit: false, text: '', path: [], targetText: '', direction: 'down' }) as { ok: boolean; backendUsed?: string }
   assert.deepEqual([click.ok, click.backendUsed], [true, 'ax'])
   // In a later step of a batch it no longer stops the batch before step one.

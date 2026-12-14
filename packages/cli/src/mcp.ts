@@ -898,6 +898,11 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       // One string is a list of one, for the helper and a page alike. The helper reads a string itself and a page
       // pressed it letter by letter. It is not split here: how a written sequence divides is the helper's to say.
       if (args.act === 'keys' && typeof picked.keys === 'string') picked.keys = [picked.keys]
+      // Keys with nothing in them beside another act, and a path with nothing in it, ask for nothing and were let
+      // through (kindKeys). The helper refuses both wherever they are, once the lease is taken, so they go as if
+      // they had been left out: the call that was let through is the call that arrives.
+      if (args.act !== 'keys' && (picked.keys === '' || (Array.isArray(picked.keys) && !picked.keys.length))) delete picked.keys
+      if (Array.isArray(picked.path) && !picked.path.length) delete picked.path
       for (const key of ['target', 'to']) if (picked[key] !== undefined) picked[key] = actTargetOf(picked[key], key)
       if (picked.path !== undefined) {
         if (!Array.isArray(picked.path)) throw bad('path is a list of targets')
