@@ -12,7 +12,7 @@
  */
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, ApprovalResponse, AuditSink, Caller, ScreenErrorCode } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, CHROMIUM_BUNDLES, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, UNIDENTIFIED_BROWSER, bundlePattern, insideHiddenDefaults, stricter, isActClass, isChromiumBundle } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, CHROMIUM_BUNDLES, CHROMIUM_CHANNEL_PREFIXES, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, UNIDENTIFIED_BROWSER, bundlePattern, insideHiddenDefaults, stricter, isActClass, isChromiumBundle } from './profiles.ts'
 import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
 
 export interface PolicyPorts {
@@ -104,13 +104,12 @@ export class PolicyEngine {
 
   /**
    * An app without a bundle id can be seen but never driven: there is no identity to allow or check it by.
-   * `unplaced` is for a page whose browser is not identified, which is held to this app's rule without being known
-   * to be the app: an app that is hidden by default then stays hidden, whatever the policy file says of it.
+   * Keep the optional page flag for callers. Built-in restrictions apply equally to known and unidentified apps.
    */
-  access(bundle: string | undefined, unplaced = false): BundleAccess { return this.rule(bundle, unplaced).access }
+  access(bundle: string | undefined, _unplaced = false): BundleAccess { return this.rule(bundle).access }
 
   /**
-   * The bundle id whose rule governs a page served over DevTools that has no native window: the browser's own when
+   * The bundle id or family pattern whose rule governs a page served over DevTools that has no native window: the browser's own when
    * it is known. Otherwise the strictest rule wins among the Chromium-family browsers, the builds of them the policy
    * names, and every app that listens on the endpoint, so a browser nobody can name is never driven more freely
    * than one the user restricted. With no such rule it is the generic Chromium id, as it was for every page before.
@@ -120,6 +119,13 @@ export class PolicyEngine {
   pageBundle(browser: { bundle?: string; listeners?: readonly string[] }): string {
     if (browser.bundle) return browser.bundle
     const named = this.rules.map(rule => rule.bundle).filter(isChromiumBundle)
+    // An exact exception for the stable build can leave its channels under a broader vendor rule.
+    // Include the most specific family covering each channel prefix, even if no channel was named.
+    const families = this.rules.filter(rule => rule.family)
+    for (const prefix of CHROMIUM_CHANNEL_PREFIXES) {
+      const family = decisive(families, prefix)
+      if (family) named.push(family.bundle)
+    }
     return [UNIDENTIFIED_BROWSER, ...(browser.listeners ?? []), ...CHROMIUM_BUNDLES, ...named]
       .reduce((a, b) => STRICTEST_LAST.indexOf(this.access(b, true)) > STRICTEST_LAST.indexOf(this.access(a, true)) ? b : a)
   }
@@ -136,7 +142,9 @@ export class PolicyEngine {
   private missableRule(heldAs: string, act: boolean): { bundle?: string; access: BundleAccess } | undefined {
     const strictness = (access: BundleAccess): number => STRICTEST_LAST.indexOf(access)
     const held = strictness(this.access(heldAs, true))
+    // A weaker rule wholly inside the built-in list cannot decide a call, even while lookup is pending.
     const written = this.rules
+      .filter(rule => rule.access === 'hidden' || !insideHiddenDefaults(rule))
       .filter(rule => !isChromiumBundle(rule.bundle) && strictness(rule.access) > held && (act || rule.access === 'hidden'))
       .reduce<{ bundle: string; access: BundleAccess } | undefined>((a, b) => a && strictness(a.access) >= strictness(b.access) ? a : b, undefined)
     return written ?? (held < strictness('hidden') ? { access: 'hidden' } : undefined)
@@ -167,7 +175,7 @@ export class PolicyEngine {
   }
 
   /** Pure and synchronous: what policy says, before anyone is asked. */
-  evaluate(request: PolicyRequest): PolicyDecision { return this.decideFor(request, this.rule(request.bundle, request.unidentified !== undefined)) }
+  evaluate(request: PolicyRequest): PolicyDecision { return this.decideFor(request, this.rule(request.bundle)) }
 
   /**
    * The denial for a caller whose profile denies a class whatever the app is, or undefined when some app could be
@@ -291,7 +299,7 @@ export class PolicyEngine {
     return decision
   }
 
-  private rule(bundle: string | undefined, unplaced = false): BundleRule {
+  private rule(bundle: string | undefined): BundleRule {
     if (!bundle) return { bundle: '', access: 'look', source: 'default' }
     const id = bundle.toLowerCase()
     // The built-in list first: it holds against every rule, however exactly that rule names the app.

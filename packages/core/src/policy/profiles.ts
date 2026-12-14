@@ -40,11 +40,11 @@ export const CHROMIUM_BUNDLES: readonly string[] = Object.freeze([
 export const UNIDENTIFIED_BROWSER = 'org.chromium.Chromium'
 
 /** Opera names its channels in the id itself, with no dot before them: OperaNext, OperaDeveloper, OperaGX. */
-const OPERA = 'com.operasoftware.opera'
+export const CHROMIUM_CHANNEL_PREFIXES = Object.freeze([...CHROMIUM_BUNDLES.map(bundle => bundle.toLowerCase() + '.'), 'com.operasoftware.opera'])
 
 export const isChromiumBundle = (bundle: string): boolean => {
   const id = bundle.toLowerCase()
-  return id.startsWith(OPERA) || CHROMIUM_BUNDLES.some(known => id === known.toLowerCase() || id.startsWith(`${known.toLowerCase()}.`))
+  return CHROMIUM_BUNDLES.some(known => id === known.toLowerCase()) || CHROMIUM_CHANNEL_PREFIXES.some(prefix => id.startsWith(prefix))
 }
 
 /**
