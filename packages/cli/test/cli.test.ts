@@ -1469,6 +1469,36 @@ test('a state verb step that read back the state it names passes requireEffect: 
   assert.match(skillSource, /a step that read back the state its verb names passes `requireEffect`, and one that read back the other state fails it/)
 })
 
+test('a state verb step that read back no state goes by its effect, as any act does: a scroll_to that leaves visible out', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  let effect = 'unknown'
+  helper.act = f => f.act === 'type' ? { method_used: 'event', effect: 'changed' } : { method_used: 'ax', effect }
+  const verb = (name: string) => ({ tool: 'desktop_act', args: { act: 'action', window: 11, target: 'ref:e3', name } })
+  const type = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }
+  // Where the frames cannot say whether the element is in view, the helper leaves visible out: nothing was read
+  // back, so nothing passes the step but its effect. It stops where an act of the element's own stops.
+  const seen = async (name: string, requireEffect: unknown) => {
+    const batch = await callTool(rt, 'desktop_batch', { steps: [{ ...verb(name), ...(requireEffect === undefined ? {} : { requireEffect }) }, type] }) as any
+    const error = batch.results[0].error
+    return [batch.ok, batch.completed, batch.failedAt, batch.unverified, batch.results[0].result?.visible, error?.code, error?.message]
+  }
+  const want: Record<string, [ok: boolean, okChanged: boolean, unverified: number[] | undefined]> = {
+    no_effect: [false, false, [0]], unknown: [true, false, [0]], changed: [true, true, undefined],
+  }
+  for (effect of Object.keys(want)) {
+    const [ok, okChanged, unverified] = want[effect]!
+    for (const requireEffect of [true, 'changed', undefined]) {
+      const got = await seen('scroll_to', requireEffect)
+      assert.deepEqual(got, await seen('AXPress', requireEffect), `${effect} ${requireEffect}`)
+      assert.equal(got[0], requireEffect === undefined ? true : requireEffect === true ? ok : okChanged, `${effect} ${requireEffect}`)
+      if (got[0]) assert.deepEqual(got[3], unverified, `${effect} ${requireEffect}`)
+      else assert.equal(got[5], 'no_effect', `${effect} ${requireEffect}`)
+    }
+  }
+  await rt.session.close()
+})
+
 test('a state verb step that read back the other state does not pass requireEffect, whatever the effect', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

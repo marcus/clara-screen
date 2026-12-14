@@ -233,6 +233,14 @@ enum AX {
 
   static func info(_ e: AXUIElement) -> NodeInfo? { try? infoResult(e).get() }
 
+  private static let boxAttrList = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute]
+  private static let boxAttrs = boxAttrList as CFArray
+  /// An element's role and frame in one round trip, for a walk up its parents.
+  static func box(_ e: AXUIElement) -> (role: String, frame: CGRect?)? {
+    guard let v = copyAttributes(e, boxAttrList, boxAttrs), v.count == boxAttrList.count else { return nil }
+    return (v[0] as? String ?? "AXUnknown", frame(v[1], v[2]))
+  }
+
   /// Sample rows, their first cells and the text nodes inside those cells. Ask for
   /// values separately so neither a secure field nor its children are ever read.
   static func sortSample(_ rows: [AXUIElement]) -> [[String]]? {

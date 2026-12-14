@@ -176,8 +176,10 @@ export interface ActResult {
   already?: boolean
   /**
    * The state a state verb read back: `check` and `uncheck`, `expand` and `collapse`, `select`, `scroll_to`.
-   * `visible` is whether the element's frame meets the window's, read once it has come into view or after half a
-   * second. A scroll area that clips the element inside the window is not looked at.
+   * `visible` is whether the element's frame meets the window's and that of every parent up to the window (a row its
+   * list hides is not visible), read once it has come into view or after half a second. It is left out where the
+   * frames cannot say: one could not be read, the frame misses a parent that is not a scroll area and may not clip,
+   * or it is a point thick or thinner, which is what a browser reports for an element its list hides.
    */
   checked?: boolean
   expanded?: boolean

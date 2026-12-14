@@ -132,6 +132,8 @@ public protocol Platform: AnyObject {
   func state(_ e: Element) -> AXState?
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>?
   func parent(_ e: Element) -> Element?
+  /// An element's role and frame and nothing else, for a walk up its parents; nil when it is gone or does not answer.
+  func box(_ e: Element) -> (role: String, frame: CGRect?)?
   func children(_ e: Element) -> [Element]
   /// Selects `child` through its table, outline or list's selected rows or children.
   func selectChild(_ child: Element, in parent: Element) -> AXOutcome
@@ -273,6 +275,7 @@ public extension Platform {
   }
 
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>? { nil }
+  func box(_ e: Element) -> (role: String, frame: CGRect?)? { info(e).map { ($0.role, $0.frame) } }
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
   func elementPid(_ e: Element) -> Int32? { nil }
   func isMenuBar(_ w: WindowInfo) -> Bool { StatusBar.isMenuBar(w, displays: []) }
@@ -1797,7 +1800,8 @@ public final class Runner<P: Platform> {
   /// The reply says `already: true` when there was nothing to do, which tells that apart from a write or a press that
   /// was sent and changed nothing, and carries the state read back: `checked`, `expanded`, `selected` or `visible`.
   /// `scroll_to` always asks the app to scroll, so it has no nothing-to-do case and never says `already`; it reads
-  /// `visible` once the element has come into view, or after half a second.
+  /// `visible` once the element has come into view, or after half a second, and leaves it out where the frames of
+  /// the element and its parents cannot say.
   /// An element that does not take the verb is refused with `reason: unsupported_action` and is never retryable:
   /// nothing was done, and the same call would be refused again.
   /// Follows vercel-labs/agent-desktop (Apache-2.0): toggle_state.rs, chain_disclosure_steps.rs, select/, scroll_into_view.rs.
@@ -1982,18 +1986,43 @@ public final class Runner<P: Platform> {
         throw unsupported("\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead")
       }
       let frame = info.frame
-      // In view: the element's frame meets the window's. A scroll area that clips it inside the window is not looked at.
-      let inView = { (f: CGRect?) -> Bool in f.map { $0.intersects(self.platform.window(w.id)?.frame ?? w.frame) } ?? false }
+      /// The element's frame now, and whether it is in view: the frame meets the window's and that of every parent
+      /// up to the window, so a row its list hides is not in view. Out of view where it misses the window or a scroll
+      /// area above it. nil where the frames cannot say: one of them could not be read, the parents end before a
+      /// window, the frame misses a parent that is not a scroll area (a box on a page that clips its rows and one
+      /// that lets them show past its edge read the same), or it is a point thick or thinner, which is what a
+      /// browser that clips its own frames reports for an element its list hides, and what a rule across a page is.
+      func look() -> (frame: CGRect?, visible: Bool?) {
+        guard let f = platform.box(e)?.frame else { return (nil, nil) }
+        guard f.width > 0, f.height > 0 else { return (f, nil) }
+        guard f.intersects(platform.window(w.id)?.frame ?? w.frame) else { return (f, false) }
+        var sure = min(f.width, f.height) > 1
+        var top = false   // the walk reached the window, or what else the element is shown in
+        var x = e
+        for _ in 0..<64 {
+          guard let p = platform.parent(x) else { break }
+          x = p
+          guard let b = platform.box(p) else { sure = false; continue }
+          if b.role == "AXWindow" || b.role == "AXApplication" || AXTree.surfaceRoles.contains(b.role) { top = true; break }
+          guard let pf = b.frame else { sure = false; continue }
+          if b.role == "AXScrollArea" {
+            if pf.isEmpty || !f.intersects(pf) { return (f, false) }
+          } else if !pf.isEmpty, !f.intersects(pf) {
+            sure = false
+          }
+        }
+        return (f, sure && top ? true : nil)
+      }
       // Always sent, also to an element that reads in view: a frame read before the action may be an old one (a page
       // in a browser moves a moment after it answers), and asking again costs an element in view nothing.
       d.left = true
       try check(platform.perform(e, action: "AXScrollToVisible", timeout: 2), "AXScrollToVisible")
-      // The scroll may show a moment later: while the element is out of view, wait up to half a second for it.
-      _ = waitFor { inView(self.platform.info(e)?.frame) }
-      let after = platform.info(e)?.frame
-      let moved: Effect = (frame == nil || after == nil) ? .unknown : (frame == after ? .noEffect : .changed)
-      // Never `already`: the app was asked.
-      return (moved, ["visible": inView(after)])
+      // The scroll may show a moment later: until the element is seen in view, wait up to half a second for it.
+      var now: (frame: CGRect?, visible: Bool?) = (nil, nil)
+      _ = waitFor { now = look(); return now.visible == true }
+      let moved: Effect = (frame == nil || now.frame == nil) ? .unknown : (frame == now.frame ? .noEffect : .changed)
+      // Never `already`: the app was asked. `visible` is left out where the frames could not say.
+      return (moved, now.visible.map { ["visible": $0] } ?? [:])
     }
   }
 

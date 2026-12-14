@@ -672,8 +672,17 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertNil(r["already"])
   }
 
+  /// A window for the elements `scroll_to` is sent to: `visible` is said only where the walk up the parents reaches one.
+  func underWindow(_ elements: String...) {
+    mac.nodes["win"] = NodeInfo(role: "AXWindow", frame: mac.windows[7]!.frame)
+    mac.nodes["app"] = NodeInfo(role: "AXApplication")
+    mac.parents["win"] = "app"
+    for e in elements { mac.parents[e] = "win" }
+  }
+
   func testScrollTo() throws {
     mac.nodes["far"] = NodeInfo(role: "AXButton", label: "Far", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 2000, width: 60, height: 30))
+    underWindow("far")
     mac.onPerform = { [unowned self] e in if e == "far" { mac.nodes["far"]!.frame = CGRect(x: 150, y: 300, width: 60, height: 30) } }
     let r = try verb("far", "scroll_to")
     XCTAssertTrue(mac.log.contains("perform far AXScrollToVisible"))
@@ -684,6 +693,7 @@ final class AXBorrowRunnerTests: XCTestCase {
   func testAScrollToThatShowsAMomentAfterTheActionIsReadOnceItShows() throws {
     // A page in a browser answers the action at once and moves a moment later.
     mac.nodes["far"] = NodeInfo(role: "AXButton", label: "Far", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 2000, width: 60, height: 30))
+    underWindow("far")
     var pauses = 0
     mac.onPerform = { [unowned self] e in
       guard e == "far" else { return }
@@ -702,6 +712,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
     // One the action never brings into view is given the half second, then read where it is.
     mac.nodes["far"] = NodeInfo(role: "AXButton", label: "Far", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 2000, width: 60, height: 30))
+    underWindow("far")
     var r = try verb("far", "scroll_to")
     XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to come into view")
     XCTAssertEqual(r["effect"] as? String, "no_effect")
@@ -710,6 +721,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     // One in view is still asked, since a frame read before the action may be an old one, and is not waited for.
     // It is no effect and visible, never already: something was sent.
     mac.nodes["near"] = NodeInfo(role: "AXButton", label: "Near", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 300, width: 60, height: 30))
+    underWindow("far", "near")
     mac.onPause = nil; pauses = 0
     r = try verb("near", "scroll_to")
     XCTAssertTrue(mac.log.contains("perform near AXScrollToVisible"))
@@ -717,6 +729,95 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "no_effect")
     XCTAssertEqual(r["visible"] as? Bool, true)
     XCTAssertNil(r["already"])
+  }
+
+  /// A row of a list that shows y 150 to 300, in a window that shows y 100 to 500.
+  func listed(_ row: CGRect, list: NodeInfo? = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 150, y: 150, width: 300, height: 150))) {
+    mac.nodes["item"] = NodeInfo(role: "AXButton", label: "Rack 40", actions: ["AXPress", "AXScrollToVisible"], frame: row)
+    mac.nodes["list"] = list
+    underWindow("list")
+    mac.parents["item"] = "list"
+  }
+  let hidden = CGRect(x: 150, y: 420, width: 60, height: 30)   // inside the window, below what the list shows
+  let shown = CGRect(x: 150, y: 200, width: 60, height: 30)
+
+  func testScrollToDoesNotCallARowItsListHidesVisible() throws {
+    var pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
+    listed(hidden)
+    let r = try verb("item", "scroll_to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform item AXScrollToVisible" }.count, 1)
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["visible"] as? Bool, false, "inside the window, and its list hides it")
+    XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to come into view")
+    // A list with no size shows nothing of it.
+    listed(hidden, list: NodeInfo(role: "AXScrollArea", frame: CGRect(x: 150, y: 420, width: 300, height: 0)))
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, false)
+    // A list further up hides it just as well, whatever sits between.
+    listed(hidden, list: NodeInfo(role: "AXGroup", frame: CGRect(x: 150, y: 400, width: 300, height: 80)))
+    mac.nodes["outer"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 150, y: 150, width: 300, height: 150))
+    mac.parents["list"] = "outer"; mac.parents["outer"] = "win"
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, false)
+  }
+
+  func testScrollToReadsARowOnceItComesIntoItsListsView() throws {
+    var pauses = 0
+    listed(hidden)
+    mac.onPerform = { [unowned self] e in
+      guard e == "item" else { return }
+      mac.onPause = { pauses += 1; if pauses == 2 { self.mac.nodes["item"]!.frame = self.shown } }
+    }
+    let r = try verb("item", "scroll_to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform item AXScrollToVisible" }.count, 1, "asked once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertGreaterThanOrEqual(pauses, 2, "waited while its list hid it")
+    XCTAssertLessThan(pauses, 10, "read once it showed, not after the whole wait")
+  }
+
+  func testScrollToLeavesVisibleOutWhereAParentDoesNotSayItsFrame() throws {
+    // The row reads in view, and nothing says what its list shows: not guessed, in either direction.
+    for list in [NodeInfo(role: "AXScrollArea"), NodeInfo(role: "AXGroup"), nil] {
+      listed(shown, list: list)
+      let r = try verb("item", "scroll_to")
+      XCTAssertTrue(mac.log.contains("perform item AXScrollToVisible"))
+      XCTAssertNil(r["visible"], "\(list?.role ?? "a parent that cannot be read")")
+      XCTAssertEqual(r["effect"] as? String, "no_effect")
+    }
+    // Nor where the parents end before a window: what is above was not looked at.
+    listed(shown)
+    mac.parents["list"] = nil
+    XCTAssertNil(try verb("item", "scroll_to")["visible"])
+    // A list that does say it, under a window: said. The application above the window has no frame and is not asked.
+    listed(shown)
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, true)
+  }
+
+  func testScrollToLeavesVisibleOutWhereFramesCannotSay() throws {
+    // Outside a parent that is not a scroll area: a box on a page that clips its rows and one that lets them show
+    // past its edge read the same.
+    listed(hidden, list: NodeInfo(role: "AXGroup", frame: CGRect(x: 150, y: 150, width: 300, height: 150)))
+    var r = try verb("item", "scroll_to")
+    XCTAssertNil(r["visible"])
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    // A parent with no size has no box to be outside of, and says nothing.
+    listed(shown, list: NodeInfo(role: "AXGroup", frame: CGRect(x: 150, y: 150, width: 300, height: 0)))
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, true)
+    // A frame one point thick, at the edge of its list: what a browser that clips its own frames reports for a row
+    // the list hides, and what a rule across a page reports too. Not said until the row reads whole.
+    var pauses = 0
+    listed(CGRect(x: 150, y: 299, width: 60, height: 1))
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
+    r = try verb("item", "scroll_to")
+    XCTAssertNil(r["visible"])
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to read whole")
+    pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1; if pauses == 2 { self.mac.nodes["item"]!.frame = self.shown } } }
+    r = try verb("item", "scroll_to")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertLessThan(pauses, 10)
   }
 
   func testAppActionsStillResolve() throws {
