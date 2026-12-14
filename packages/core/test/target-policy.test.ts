@@ -12,8 +12,9 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
   const state = {
     ref: 'e1', label: 'Send', generation: 1, missing: false, secure: false, host: 'example.test', approvals: [] as ApprovalRequest[],
     classified: [] as TargetFacts[], audit: [] as AuditEntry[], trail: [] as AuditEntry[], change: () => {},
-    reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[],
+    reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[], leases: [] as Record<string, unknown>[],
     emit: (_event: HelperEvent): void => {},
+    tree: undefined as (() => string) | undefined,
   }
   const helper: HelperPort = {
     state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true } }),
@@ -22,7 +23,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
       const window = { window: 1, pid: 2, bundle, frame: { x: 0, y: 0, width: 100, height: 80 } }
       if (op === 'window_info') return { window }
       if (op === 'windows') return { windows: [window] }
-      if (op === 'ax_tree') return { window: 1, generation: 1, refs: 1, unique_ref: 'e1', text: 'e1 AXMenuItem "Send"' }
+      if (op === 'ax_tree') return { window: 1, generation: 1, refs: 1, unique_ref: 'e1', text: state.tree?.() ?? 'e1 AXMenuItem "Send"' }
       if (op === 'describe') {
         state.reads.push(fields)
         if (state.missing) return {}
@@ -41,6 +42,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
         state.acts.push(fields)
         return { acted: { role: 'menuItem', label: state.label } }
       }
+      if (op === 'lease_set') state.leases.push(fields)
       return {}
     },
   }
@@ -269,6 +271,50 @@ test('a click in picture pixels is described, approved and sent at one window po
   const intent = await f.session.intent(caller, { verb: 'click', window: 1, target: { shotPoint: { shot: 'shot_c', x: 50, y: 40 } } })
   assert.deepEqual([intent.ok, intent.error?.code, intent.attempts.length, f.approvals.length, f.acts.length], [false, 'stale_shot', 1, 4, 2])
   await f.session.close()
+})
+
+test('under a classifier a picture that went stale during the question is refused before the foreground is asked for', async () => {
+  const f = fixture('act.sensitive')
+  const foreground = () => f.leases.filter(l => l.foreground === true).length
+  const picture = (id: string) => f.session.shots.add({ id, caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 2 })
+  const click = (shot: string) => f.session.act(caller, { window: 1, act: 'click', target: { shot, x: 50, y: 40 }, method: 'foreground' })
+  // With nobody touching the window, the foreground is asked for after the yes, and the click goes out.
+  picture('shot_a')
+  await click('shot_a')
+  assert.deepEqual([f.approvals.length, foreground(), f.acts.length], [1, 1, 1])
+  // The owner scrolls the window while the question is up: the helper is not asked for the foreground at all.
+  await new Promise(r => setTimeout(r, 5))
+  picture('shot_b')
+  f.change = () => f.emit({ event: 'user_input', kind: 'scroll', window: 1, pid: 2 })
+  await assert.rejects(click('shot_b'), { code: 'stale_shot' })
+  assert.deepEqual([f.approvals.length, foreground(), f.acts.length], [2, 1, 1])
+  // An intent is held to the same.
+  await new Promise(r => setTimeout(r, 5))
+  picture('shot_c')
+  const intent = await f.session.intent(caller, { verb: 'click', window: 1, target: { shotPoint: { shot: 'shot_c', x: 50, y: 40 } }, strategy: 'foreground' })
+  assert.deepEqual([intent.ok, intent.error?.code, f.approvals.length, foreground(), f.acts.length], [false, 'stale_shot', 3, 1, 1])
+  await f.session.close()
+})
+
+test('under a classifier a scroll_until goes on by the container it took from a picture, step after step, and the picture is stale for the call after', async () => {
+  for (const strategy of [undefined, 'foreground'] as const) {
+    const f = fixture('allow')
+    // "Sailing 40" comes into view after three scroll steps.
+    f.tree = () => ['e1 AXWindow "Sailings"', `  e8 AXStaticText "Sailing ${f.acts.length + 1}"`, ...(f.acts.length >= 3 ? ['  e9 AXStaticText "Sailing 40"'] : [])].join('\n')
+    f.session.shots.add({ id: 'shot_a', caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 1_000 })
+    const container = { shotPoint: { shot: 'shot_a', x: 50, y: 40 } }
+    const result = await f.session.intent(caller, { verb: 'scroll_until', window: 1, targetText: 'Sailing 40', container, ...(strategy ? { strategy } : {}) })
+    // Every step is described, checked and sent by itself, at the point the picture gave when the intent began.
+    const method = strategy ?? 'event', point = { point: { x: 25, y: 20 } }
+    assert.deepEqual([result.ok, result.backendUsed, result.detail?.steps, result.error?.code], [true, strategy ?? 'window_event', 3, undefined])
+    assert.deepEqual(f.acts.map(a => [a.act, a.method, a.target]), Array(3).fill(['scroll', method, point]))
+    assert.equal(f.reads.length, 6)
+    // Its scrolling made the picture stale for what comes next.
+    await assert.rejects(f.session.act(caller, { window: 1, act: 'click', target: { shot: 'shot_a', x: 50, y: 40 } }), { code: 'stale_shot', message: /^your own scroll moved the content of window 1 after shot shot_a/ })
+    const again = await f.session.intent(caller, { verb: 'scroll_until', window: 1, targetText: 'Sailing 99', container })
+    assert.deepEqual([again.ok, again.error?.code, f.acts.length, f.reads.length], [false, 'stale_shot', 3, 6])
+    await f.session.close()
+  }
 })
 
 test('sensitive classification preserves foreground refusal and unattended profile rules', async () => {

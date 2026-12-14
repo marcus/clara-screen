@@ -106,6 +106,9 @@ export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
 
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
+/** An act whose reply was lost may have been delivered, even when the transport permits reconnecting. */
+export const replyLost = (error: unknown): boolean => error instanceof ScreenRefusal && (error.code === 'timeout' || error.code === 'unavailable')
+
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
  * pre-delivery refusal makes another route safe while checking a mutation. */
 function possiblyDelivered(outcome: Outcome): boolean {
@@ -615,6 +618,10 @@ export class IntentRouter {
     const settle = this.options.scrollSettleMs ?? 80
     const lease = ctx.lease ? { lease: ctx.lease } : {}
 
+    // A scroll whose reply was lost may have moved the content: it counts, as it does for a `scroll` act.
+    const sent = async <T>(scroll: Promise<T>): Promise<T> => {
+      try { return await scroll } catch (error) { if (replyLost(error)) ctx.scrolled?.(); throw error }
+    }
     const visibleInAx = async (): Promise<boolean> => (await r.ax!.findAll(window, { text: targetText }, { fresh: true })).length > 0
     const centre = async (): Promise<Point | undefined> => {
       const frame = ctx.frame ?? (await r.helper!.windows()).find(w => w.window === window)?.frame
@@ -631,7 +638,7 @@ export class IntentRouter {
         for (let steps = 0; steps <= maxSteps; steps++) {
           if (await visibleInAx()) return ok({ found: true, steps })
           if (steps === maxSteps) break
-          const result = await backend!.scroll(window, point, 0, sign * (intent.step ?? 5), lease)
+          const result = await sent(backend!.scroll(window, point, 0, sign * (intent.step ?? 5), lease))
           if (result.blockedBy) return this.acted(result)
           ctx.scrolled?.()
           await this.sleep(settle)
@@ -652,7 +659,7 @@ export class IntentRouter {
         const state = await cdp.textState(targetText, container?.selector)
         if (state.visible) return ok({ found: true, steps })
         if (steps === maxSteps || !wheel) break
-        await cdp.wheel(state.x, state.y, 0, px)
+        await sent(cdp.wheel(state.x, state.y, 0, px))
         ctx.scrolled?.()
         await this.sleep(settle)
         const after = await cdp.textState(targetText, container?.selector)
@@ -674,7 +681,7 @@ export class IntentRouter {
         run: async () => {
           const node = await r.ax!.find(window, { text: targetText })
           if (!node) return notFound(`"${targetText}" in the accessibility tree`)
-          const shown = await r.ax!.scrollTo(window, node.ref, ctx.lease)
+          const shown = await sent(r.ax!.scrollTo(window, node.ref, ctx.lease))
           if (!shown.blockedBy) ctx.scrolled?.()
           return this.acted(shown, { found: true, steps: 0, ref: node.ref })
         },
@@ -687,9 +694,9 @@ export class IntentRouter {
         skip: async () => await this.vlaSkip() ?? (r.cdpFor(window) || (this.helperWindow(window) && r.ax) ? undefined : { reason: `nothing can show window ${window} to a pointer model and check the result` }),
         run: async () => {
           const cdp = r.cdpFor(window)
-          const run = await this.vlaRun(await this.surfaceFor(intent, cdp ? 'cdp' : 'event', ctx), [intent.hint ?? `Scroll ${intent.direction ?? 'down'} until "${targetText}" is visible`], intent, 'status')
-          // The model was asked to scroll: whatever it reports, the content may be somewhere else now.
-          ctx.scrolled?.()
+          const surface = await this.surfaceFor(intent, cdp ? 'cdp' : 'event', ctx)
+          // The model was asked to scroll: whatever it reports, and however its run ends, the content may be somewhere else now.
+          const run = await this.vlaRun(surface, [intent.hint ?? `Scroll ${intent.direction ?? 'down'} until "${targetText}" is visible`], intent, 'status').finally(() => { ctx.scrolled?.() })
           if (run.results.some(r => r.partialDelivery)) return this.vlaOutcome(run)
           const seen = cdp ? (await cdpLoop(cdp, false)).ok : await visibleInAx()
           return seen ? ok({ found: true, vla: run.results }) : fail('not_found', `the pointer model stopped (${run.results.at(-1)?.outcome ?? 'no result'}) and "${targetText}" is not visible`, { detail: { vla: run.results } })

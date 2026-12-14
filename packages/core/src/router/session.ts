@@ -35,6 +35,7 @@ import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, Shot
 import { actAudit, actRefusal } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
+import { replyLost } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
 export interface SessionOptions {
@@ -772,6 +773,15 @@ export class DesktopSession {
   private async browserTold(window: number): Promise<boolean> {
     const page = this.registry.cdpFor(window)
     return page !== undefined && (await page.browserNow()).undecided !== true
+  }
+
+  /**
+   * The window read again, whatever was read before: after a wait for a person it may have another size, and what
+   * is aimed by a picture is judged against the window as it is when the input goes out.
+   */
+  private windowAgain(window: number): Promise<WindowInfo> {
+    this.windowCache.delete(window)
+    return this.windowInfo(window)
   }
 
   /**
@@ -1686,11 +1696,14 @@ export class DesktopSession {
    * A pixel of an earlier look as a point in the window as it is now, for input that will be sent there. Refused as
    * stale when the window changed since the picture, when its owner used it since as far as the helper said, and when
    * a scroll sent through this tool moved its content since. That last one is certain: it waits for no report.
+   * `own` holds the pictures that the intent asking has marked by its own scrolling. It took its aims from them when
+   * it began, as the content was then, and goes on by them: scrolling is what it was asked to do. They are stale for
+   * every call after it.
    */
-  private pixel(p: ShotPoint, info: WindowInfo, caller: Caller): Point {
+  private pixel(p: ShotPoint, info: WindowInfo, caller: Caller, own?: ReadonlySet<string>): Point {
     const shot = this.shots.get(p.shot)
     const point = windowPoint(shot, p, info, this.usedAt.get(info.window), info.generation)
-    if (shot.scrolled !== undefined) {
+    if (shot.scrolled !== undefined && !own?.has(shot.id)) {
       const whose = shot.scrolled === caller.id ? 'your own scroll' : 'a scroll by another caller'
       throw new ScreenRefusal('stale_shot', `${whose} moved the content of window ${info.window} after shot ${shot.id}; look again`, { retryable: true, detail: { window: info.window, reason: 'scrolled' } })
     }
@@ -1705,7 +1718,7 @@ export class DesktopSession {
     return input
   }
 
-  private spec(input: TargetInput, info: WindowInfo, caller: Caller): TargetInput {
+  private spec(input: TargetInput, info: WindowInfo, caller: Caller, own?: ReadonlySet<string>): TargetInput {
     if (typeof input !== 'object' || input === null) return input
     if (!input.shotPoint) {
       // A point that is all the target says is judged. One given beside a name or a ref is only what a route falls back on.
@@ -1713,7 +1726,7 @@ export class DesktopSession {
       return input
     }
     const { shotPoint, ...rest } = input
-    return { ...rest, point: this.pixel(shotPoint, info, caller) } satisfies TargetSpec
+    return { ...rest, point: this.pixel(shotPoint, info, caller, own) } satisfies TargetSpec
   }
 
   /**
@@ -1779,13 +1792,17 @@ export class DesktopSession {
     const guarded = this.policy.requiresFacts
     // What this act aims by is settled before a person is asked, and the pictures among it are checked again each
     // time something was waited for: the answer, the window's lease, the foreground. What the owner did to the
-    // window meanwhile makes them stale.
+    // window meanwhile makes them stale. So does another size: the window is read again after a wait for a person,
+    // and `current` is the window as last read.
     const aims = [target, to, ...(path ?? [])].filter((t): t is PointInput => isObject(t) && ('shot' in t || 'point' in t))
-    const stillGood = (): void => { for (const aim of aims) this.target(aim, info, caller) }
     if (request.act === 'dialog') {
       if (request.name !== 'accept' && request.name !== 'dismiss') throw new ScreenRefusal('bad_request', 'a dialog act needs name accept or dismiss, and takes text for a prompt')
       if (method && method !== 'cdp') throw new ScreenRefusal('bad_request', `a dialog act goes to the page over DevTools: it takes no method but cdp, and ${method} was given`)
     }
+    const pictures = aims.some(t => 'shot' in t)
+    let current = info
+    const stillGood = (): void => { for (const aim of aims) this.target(aim, current, caller) }
+    let asked = false
     if (guarded) {
       this.preflight(caller, info, foreground, sensitive)
       if (method === 'cdp' || info.window < 0 || request.act === 'dialog') this.unsupportedTarget()
@@ -1799,6 +1816,7 @@ export class DesktopSession {
           this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: actRefusal(request, error), detail: actAudit(request, guarded) })
           throw error
         }
+        asked = true
       })
     }
     // Said after the rules have had their say: whether a window has a page is something about the window.
@@ -1809,6 +1827,9 @@ export class DesktopSession {
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
     try {
+      // A person may have been asked, and the lease may have been waited for. After an answer the window is read
+      // again whatever was read before. Else a reading that is still fresh is used as it is.
+      if (pictures && !guarded) current = await (asked ? this.windowAgain(request.window) : this.windowInfo(request.window))
       let resolved: ActTarget | undefined
       if (isObject(target) && 'exactName' in target) {
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
@@ -1825,18 +1846,25 @@ export class DesktopSession {
         }
         resolved = { ref: tree.uniqueRef }
         rest.generation ??= tree.generation
-      } else if (target) resolved = this.target(target, info, caller)
+      } else if (target) resolved = this.target(target, current, caller)
       const points = {
         ...(resolved ? { target: resolved } : {}),
-        ...(to ? { to: this.target(to, info, caller) } : {}),
-        ...(path ? { path: path.map(p => this.target(p, info, caller)) } : {}),
+        ...(to ? { to: this.target(to, current, caller) } : {}),
+        ...(path ? { path: path.map(p => this.target(p, current, caller)) } : {}),
       }
       const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
-      if (foreground && !guarded) leave = await this.enterForeground(caller, describe)
-      // The helper may have asked the owner for the foreground, and a postcondition may have read the window first.
+      if (foreground && !guarded) {
+        const taken = !this.leases.holds('foreground', caller.id)
+        leave = await this.enterForeground(caller, describe)
+        // The helper may have asked the owner for the foreground: the window is read again after that wait.
+        if (taken && pictures) current = await this.windowAgain(request.window)
+      }
+      // A postcondition may have read the window first, too.
       if (!guarded) stillGood()
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
+        // A picture that went stale while a person was asked is refused before the foreground is asked for.
+        stillGood()
         await this.announce(lease)
         if (foreground) leave = await this.enterForeground(caller, facts.act)
         stillGood()
@@ -1850,7 +1878,7 @@ export class DesktopSession {
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
-        const lost = error instanceof ScreenRefusal && ['timeout', 'unavailable'].includes(error.code)
+        const lost = replyLost(error)
         if (lost && scrolls) this.shots.noteScroll(request.window, caller.id)
         if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
@@ -1871,7 +1899,7 @@ export class DesktopSession {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
         if (typeof menu === 'string') result.matchedMenu = menu
       }
-      const hint = this.pointHint(caller, info, [target, to, ...(path ?? [])])
+      const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
       this.leases.touch(request.window)
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: actAudit(request, guarded, result) })
@@ -2063,26 +2091,48 @@ export class DesktopSession {
     // What a person is asked about a route that takes the front. The rule that asks and the class can be the same as
     // for the background routes, so the words say what is new. A menu path is walked through accessibility there too.
     const describeInFront = `${describe}, brought to the front${intent.verb === 'menu' ? '' : ', with the real pointer or keyboard'}`
-    const stillGood = (): void => { this.withPoints(intent, info, caller) }
     const allow = (actionClass: ActionClass) => this.authorize(caller, actionClass, info, undefined, undefined, approved)
+    // The pictures this intent aims by are checked again each time a route waited for a person: what the owner did
+    // to the window meanwhile makes them stale. The points were made from them once, above, and stay as they are.
+    // Its own scrolling does not end it: the pictures that marks are stale for the calls after this one.
+    // Another size makes them stale too: an intent that aims by a picture has the window read again after each
+    // wait, and `current` is the window as last read.
+    const own = new Set<string>()
+    const aims = intent as { target?: unknown; from?: unknown; to?: unknown; container?: unknown }
+    const pictures = [aims.target, aims.from, aims.to, aims.container].some(t => isObject(t) && 'shotPoint' in t)
+    let current = info
+    const stillGood = (): void => { this.withPoints(intent, current, caller, own) }
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       pageFrame: () => this.pageFrame(caller, info),
-      scrolled: () => { this.shots.noteScroll(intent.window, caller.id) },
+      scrolled: () => { for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
       gate: async step => {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
         if (guarded) this.preflight(caller, info, foreground)
         if (step.startsWith('vla')) await allow('observe.pixels')
         else if (step !== 'cdp') await allow('observe.ax')
-        if (!guarded) await this.authorize(caller, this.actClass(info, foreground), info, foreground ? describeInFront : describe, undefined, foreground ? approvedInFront : approved, stillGood)
-        if (!guarded) stillGood()
+        if (!guarded) {
+          // The window's lease, or the route before this one, may have been waited for. A reading of the window that
+          // is still fresh is used as it is.
+          if (pictures) current = await this.windowInfo(intent.window)
+          // Before a person is asked, as for an act, and again after the answer, against the window as it is then.
+          let asked = false
+          await this.authorize(caller, this.actClass(info, foreground), info, foreground ? describeInFront : describe, undefined, foreground ? approvedInFront : approved, () => { stillGood(); asked = true })
+          if (asked && pictures) current = await this.windowAgain(intent.window)
+          stillGood()
+        }
         await this.announce(lease)
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
+        const taken = !guarded && !this.leases.holds('foreground', caller.id)
         const leave = guarded ? undefined : await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
-        // The helper may have asked the owner for the foreground. A picture that went stale meanwhile gives it back.
-        try { stillGood() } catch (error) { ctx.foregroundLease = undefined; await leave?.(); throw error }
+        // The helper may have asked the owner for the foreground. A picture that went stale meanwhile, or a window
+        // that has another size now, gives it back.
+        try {
+          if (taken && pictures) current = await this.windowAgain(intent.window)
+          stillGood()
+        } catch (error) { ctx.foregroundLease = undefined; await leave?.(); throw error }
         return async receipt => {
           ctx.foregroundLease = undefined
           foregroundUsed = this.foregroundOf(leave ?? guardedLeave) ?? foregroundUsed
@@ -2106,6 +2156,8 @@ export class DesktopSession {
       surface: this.registry.surface,
       helper: guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, routeForeground)
+        // As for an act: stale after the answer is refused before the foreground is asked for.
+        stillGood()
         await this.announce(lease)
         if (routeForeground && !guardedLeave) {
           guardedLeave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
@@ -2115,8 +2167,7 @@ export class DesktopSession {
     }), { now: this.options.now }) : this.router
     const result = await router.run(routed, ctx)
     // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
-    const aims = intent as { target?: unknown; from?: unknown; to?: unknown; container?: unknown }
-    const hint = result.ok ? this.pointHint(caller, info, [aims.target, aims.from, aims.to, aims.container]) : undefined
+    const hint = result.ok ? this.pointHint(caller, current, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint
     const dialog = this.registry.cdpFor(intent.window)?.dialog
     if (dialog) result.dialog = dialog
@@ -2139,11 +2190,11 @@ export class DesktopSession {
     return result
   }
 
-  private withPoints(intent: Intent, info: WindowInfo, caller: Caller): Intent {
+  private withPoints(intent: Intent, info: WindowInfo, caller: Caller, own?: ReadonlySet<string>): Intent {
     switch (intent.verb) {
-      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info, caller) }
-      case 'drag': return { ...intent, from: this.spec(intent.from, info, caller), to: this.spec(intent.to, info, caller) }
-      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info, caller) } : intent
+      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info, caller, own) }
+      case 'drag': return { ...intent, from: this.spec(intent.from, info, caller, own), to: this.spec(intent.to, info, caller, own) }
+      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info, caller, own) } : intent
       default: return intent
     }
   }

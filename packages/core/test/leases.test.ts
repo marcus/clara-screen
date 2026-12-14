@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import fs, { mkdtempSync, rmSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -308,6 +309,109 @@ test('a scroll marks the window shots of its window as showing content that has 
   assert.equal(shots.get('after').scrolled, undefined)
   shots.noteScroll(7, 'b')
   assert.deepEqual([shots.get('mine').scrolled, shots.get('after').scrolled], ['a', 'b'])
+})
+
+test('a scroll mark reaches the shots file from the process that holds the picture, and from one that does not', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shots-'))
+  const store = () => new Shots({ path: join(dir, 'shots.json'), now: () => 1_000 })
+  try {
+    // The process that took the picture scrolls: the mark is on its copy, and in the file for the next process.
+    const taker = store()
+    taker.add(shot({ id: 'mine' }))
+    assert.deepEqual(taker.noteScroll(7, 'a'), ['mine'])
+    assert.deepEqual([taker.get('mine').scrolled, store().get('mine').scrolled], ['a', 'a'])
+    // A process that never held the picture scrolls: it says which pictures its scroll marked, once.
+    taker.add(shot({ id: 'next' }))
+    const other = store()
+    assert.deepEqual(other.noteScroll(7, 'b'), ['next'])
+    assert.deepEqual(other.noteScroll(7, 'b'), [])
+    assert.deepEqual(['mine', 'next'].map(id => store().get(id).scrolled), ['a', 'b'])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+/** Counts every stat and read of the file system until `restore`, and gives one moment right after the next read. */
+function watchFiles() {
+  const io = { stat: 0, read: 0, afterRead: undefined as (() => void) | undefined }
+  const stat = fs.statSync, read = fs.readFileSync
+  fs.statSync = ((...args: unknown[]) => { io.stat += 1; return (stat as (...a: unknown[]) => unknown)(...args) }) as typeof fs.statSync
+  fs.readFileSync = ((...args: unknown[]) => {
+    io.read += 1
+    const out = (read as (...a: unknown[]) => unknown)(...args)
+    const then = io.afterRead
+    io.afterRead = undefined
+    then?.()
+    return out
+  }) as typeof fs.readFileSync
+  syncBuiltinESMExports()
+  const during = <T>(body: () => T): [T, number, number] => { io.stat = 0; io.read = 0; return [body(), io.stat, io.read] }
+  return Object.assign(io, { during, restore: () => { fs.statSync = stat; fs.readFileSync = read; syncBuiltinESMExports() } })
+}
+
+test('a mark another process made reaches a process that already holds the picture, at the cost of one stat when nothing changed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shots-'))
+  const store = () => new Shots({ path: join(dir, 'shots.json'), now: () => 1_000 })
+  const io = watchFiles()
+  try {
+    const server = store()
+    server.add(shot({ id: 'mine' }))
+    // Nothing changed since its own write: a picture is judged with one stat and no read, by its id and as the newest.
+    assert.deepEqual(io.during(() => server.get('mine').scrolled), [undefined, 1, 0])
+    assert.deepEqual(io.during(() => server.newest('a', 7)?.id), ['mine', 1, 0])
+    // Another process scrolls the window. The one that holds the picture reads the file once and has the mark.
+    const line = store()
+    assert.deepEqual(line.noteScroll(7, 'b'), ['mine'])
+    const [mark, , reads] = io.during(() => server.get('mine').scrolled)
+    assert.deepEqual([mark, reads], ['b', 1])
+    assert.deepEqual(io.during(() => server.get('mine').scrolled), ['b', 1, 0])
+    // Its own scroll after that marks what is not marked yet, and leaves the first mark as it is.
+    server.add(shot({ id: 'next' }))
+    assert.deepEqual(server.noteScroll(7, 'a'), ['next'])
+    assert.deepEqual(io.during(() => [server.get('mine').scrolled, server.get('next').scrolled]), [['b', 'a'], 2, 0])
+    assert.deepEqual(['mine', 'next'].map(id => store().get(id).scrolled), ['b', 'a'])
+    // A scroll here right after one there, with no picture judged in between: the first mark stays, and this scroll
+    // does not count the picture as one it marked.
+    server.add(shot({ id: 'third' }))
+    assert.deepEqual(line.noteScroll(7, 'b'), ['third'])
+    assert.deepEqual(server.noteScroll(7, 'a'), [])
+    assert.equal(server.get('third').scrolled, 'b')
+    // The hint a caller was given travels the same way.
+    line.noteHint(line.get('third'))
+    assert.deepEqual([server.newest('a', 7)?.id, server.newest('a', 7)?.hinted], ['third', true])
+    // No file: nothing to stat.
+    const alone = new Shots({ now: () => 1_000 })
+    alone.add(shot({ id: 'kept' }))
+    assert.deepEqual(io.during(() => alone.get('kept').id), ['kept', 0, 0])
+  } finally { io.restore(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('writing a picture again never drops a mark another process made, and a write that another process got ahead of starts over', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shots-'))
+  const store = () => new Shots({ path: join(dir, 'shots.json'), now: () => 1_000 })
+  const io = watchFiles()
+  try {
+    // The copy held here is written again (the caller was given the hint) after another process marked the picture.
+    const server = store()
+    const held = server.add(shot({ id: 'mine' }))
+    store().noteScroll(7, 'b')
+    server.noteHint(held)
+    assert.deepEqual([held.scrolled, held.hinted], ['b', true])
+    assert.deepEqual([store().get('mine').scrolled, store().get('mine').hinted], ['b', true])
+    // The same for a copy of the picture that the store writing it does not hold.
+    const copy = shot({ id: 'mine' })
+    store().noteHint(copy)
+    assert.deepEqual([copy.scrolled, store().get('mine').scrolled], ['b', 'b'])
+
+    // Another process writes between this one's read and its rename: this one starts over, and both changes are in the file.
+    const line = store()
+    io.afterRead = () => { line.add(shot({ id: 'theirs', caller: 'b', window: 8 })) }
+    server.add(shot({ id: 'next' }))
+    assert.equal(io.afterRead, undefined, 'the other process wrote in between')
+    assert.deepEqual(['mine', 'theirs', 'next'].map(id => store().get(id).id), ['mine', 'theirs', 'next'])
+    // The same for a scroll mark: the picture the other process added in between is marked too.
+    io.afterRead = () => { line.add(shot({ id: 'late', caller: 'b' })) }
+    assert.deepEqual(server.noteScroll(7, 'a').sort(), ['late', 'next'])
+    assert.deepEqual(['next', 'late', 'theirs'].map(id => store().get(id).scrolled), ['a', 'a', undefined])
+  } finally { io.restore(); rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('a window shot maps pixels to window points and survives a move', () => {
