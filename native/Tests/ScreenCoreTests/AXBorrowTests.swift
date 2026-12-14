@@ -176,8 +176,12 @@ final class AXBorrowTreeTests: XCTestCase {
           return XCTFail("\(c): the write is not sent, and that is certain")
         }
         XCTAssertFalse(r.isNotSettable("AXValue"), "\(c) says nothing about the attribute")
+        // An app that was busy or failed the call may answer the next time. Any other error is its standing answer.
+        XCTAssertEqual(r.isSettableUnknown("AXValue"), c == AXCode.failure || c == AXCode.cannotComplete, "\(c)")
+        XCTAssertFalse(r.isSettableUnknown("AXSelected"), "\(c): asked about another attribute")
       }
     }
+    XCTAssertFalse(AXOutcome.notSettable("AXValue").isSettableUnknown("AXValue"), "a no is an answer")
   }
 
   func testValueCoercion() {
@@ -320,16 +324,17 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("set pw") })
   }
 
-  /// A read-only field: macOS says its value is not settable, so the write is never sent.
-  func testAValueThatIsNotSettableSaysSoAndIsSafeToSendAgain() {
+  /// A read-only field: macOS says its value is not settable, so the write is never sent. The same call would be
+  /// refused again, so it is not retryable, and the sentence names the way that can work.
+  func testAValueThatIsNotSettableSaysSoAndNamesKeys() {
     mac.setResult = .notSettable("AXValue")
     mac.attrResults["AXValue"] = .notSettable("AXValue")
     mac.insertResult = .unsupported("AXError -25205")
     func refused(_ what: String, _ e: ScreenError?) {
       XCTAssertEqual(e?.code, .failed, what)
       XCTAssertEqual(e?.extra["reason"] as? String, "not_settable", what)
-      XCTAssertEqual(e?.retryable, true, "\(what): nothing was written, so the same call is safe to send again")
-      XCTAssertTrue(e?.detail.hasSuffix("(AXValue is not settable); nothing was written") == true, e?.detail ?? what)
+      XCTAssertEqual(e?.retryable, false, "\(what): the same call would be refused again")
+      XCTAssertTrue(e?.detail.hasSuffix("(AXValue is not settable); nothing was written. Send key events instead: type or keys") == true, e?.detail ?? what)
       XCTAssertFalse(e?.detail.contains("private") == true, "\(what): what was to be typed never goes in an error")
     }
     refused("set_value", error { try self.act(.setValue, "field") { $0.text = "private words" } })
@@ -338,33 +343,63 @@ final class AXBorrowRunnerTests: XCTestCase {
     refused("clear a password field", error { try self.verb("pw", "clear") })
     XCTAssertEqual(mac.values["field"], "abc", "the field keeps its text")
     XCTAssertTrue(mac.posted.isEmpty, "no keys went in its place")
-    // Any other refused write keeps its own words, with no reason, and is not called safe to repeat.
+    // Any other refused write is certain too, and is not the read-only one: the element does not take this write.
     mac.setResult = .unsupported("AXError -25205")
     let other = error { try self.act(.setValue, "field") { $0.text = "x" } }
-    XCTAssertEqual(other?.detail, "the element refused the value (AXError -25205)")
-    XCTAssertNil(other?.extra["reason"])
+    XCTAssertEqual(other?.detail, "the element refused the value (AXError -25205); nothing was written. Use another target or value, or key events")
+    XCTAssertEqual(other?.extra["reason"] as? String, "unsupported_action")
     XCTAssertEqual(other?.retryable, false)
-    // So does one whose words only end the same way: the outcome is compared whole, for the attribute that was written.
+    // So is one whose words only end the same way: the outcome is compared whole, for the attribute that was written.
     mac.setResult = .unsupported("the selection is not settable")
     let alike = error { try self.act(.setValue, "field") { $0.text = "x" } }
-    XCTAssertEqual(alike?.detail, "the element refused the value (the selection is not settable)")
-    XCTAssertNil(alike?.extra["reason"])
+    XCTAssertEqual(alike?.detail, "the element refused the value (the selection is not settable); nothing was written. Use another target or value, or key events")
+    XCTAssertEqual(alike?.extra["reason"] as? String, "unsupported_action")
     XCTAssertEqual(alike?.retryable, false)
     XCTAssertTrue(AXOutcome.notSettable("AXValue").isNotSettable("AXValue"))
     XCTAssertFalse(AXOutcome.notSettable("AXSelected").isNotSettable("AXValue"))
   }
 
-  /// macOS did not answer whether the value can be written: nothing is said about the field and nothing is promised.
+  /// The app did not answer whether the value can be written: nothing is known about the field and nothing was sent,
+  /// so the same call may be sent again.
+  func testAValueThatWasNotAskedAboutMayBeSentAgain() {
+    mac.insertResult = .unsupported("AXError -25205")
+    for code in [AXCode.cannotComplete, AXCode.failure] {
+      let why = "macOS did not say whether AXValue is settable: AXError \(code)"
+      let unasked = AXOutcome.unwritable(code, settable: false, "AXValue")!
+      mac.setResult = unasked
+      mac.attrResults["AXValue"] = unasked
+      for (what, written, e) in [("set_value", "the value", error { try self.act(.setValue, "field") { $0.text = "private words" } }),
+                                 ("type", "the text", error { try self.act(.type, "field") { $0.text = "private words"; $0.method = .ax } }),
+                                 ("clear", "the value", error { try self.verb("field", "clear") })] {
+        XCTAssertEqual(e?.code, .failed, what)
+        XCTAssertEqual(e?.extra["reason"] as? String, "settable_unknown", what)
+        XCTAssertEqual(e?.retryable, true, "\(what): nothing was sent, and the app may answer the next time")
+        XCTAssertEqual(e?.detail, "\(written) was not written (\(why)); nothing was sent", what)
+      }
+    }
+    XCTAssertEqual(mac.values["field"], "abc", "the field keeps its text")
+    XCTAssertTrue(mac.posted.isEmpty, "no keys went in its place")
+    // A box with no press that could not be asked about is not called one that does not take the verb.
+    mac.nodes["lamp"] = NodeInfo(role: "AXCheckBox", label: "Lit", value: "0", actions: [], frame: mac.nodes["box"]!.frame)
+    mac.values["lamp"] = "0"
+    let lamp = error { try self.verb("lamp", "check") }
+    XCTAssertEqual(lamp?.extra["reason"] as? String, "settable_unknown")
+    XCTAssertEqual(lamp?.retryable, true)
+    XCTAssertEqual(lamp?.detail, "the checkBox was not written (macOS did not say whether AXValue is settable: AXError -25200) and has no press; nothing was done")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+  }
+
+  /// Any other failed question says nothing about the field either, and is not one to send again.
   func testAValueThatCouldNotBeAskedAboutIsNotCalledReadOnly() {
-    for (code, why) in [(AXCode.cannotComplete, "macOS did not say whether AXValue is settable: AXError -25204"),
+    for (code, why) in [(AXCode.notImplemented, "macOS did not say whether AXValue is settable: AXError -25208"),
                         (AXCode.invalidUIElement, "the element is gone"), (AXCode.attributeUnsupported, "the element has no AXValue")] {
       let unasked = AXOutcome.unwritable(code, settable: false, "AXValue")!
       mac.setResult = unasked
       mac.attrResults["AXValue"] = unasked
       let e = error { try self.act(.setValue, "field") { $0.text = "private words" } }
       XCTAssertEqual(e?.code, .failed, why)
-      XCTAssertEqual(e?.detail, "the element refused the value (\(why))")
-      XCTAssertNil(e?.extra["reason"], why)
+      XCTAssertEqual(e?.detail, "the element refused the value (\(why)); nothing was written. Use another target or value, or key events")
+      XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action", why)
       XCTAssertEqual(e?.retryable, false, why)
       // Nor is a clear of that field. What else a refused clear says is the verb's own business.
       let cleared = error { try self.verb("field", "clear") }
@@ -558,7 +593,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       XCTAssertEqual(e?.code, .failed, name)
       XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action", "\(name): the reason scroll_to gives for an element that does not take it")
       XCTAssertEqual(e?.retryable, false, "\(name): the same call would be refused again")
-      XCTAssertEqual(e?.detail, "the checkBox refused the value (AXValue is not settable) and has no press; nothing was done")
+      XCTAssertEqual(e?.detail, "the checkBox refused the value (AXValue is not settable) and has no press; nothing was done. Click it instead")
     }
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
     // A read-only box that has a press is pressed, as before.

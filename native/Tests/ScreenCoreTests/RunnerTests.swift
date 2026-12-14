@@ -1565,7 +1565,8 @@ final class SafetyTests: XCTestCase {
     let e = error { try self.act(.type, nil) { $0.text = "hunter2" } }
     XCTAssertEqual(e?.code, .failed)
     XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
-    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.retryable, false, "the same call would be refused again")
+    XCTAssertEqual(e?.detail, "keyboard focus is in a password field, so typing stopped; nothing more was typed. Name the field you mean by its ref to type into it")
     XCTAssertNil(e?.extra["typed_chars"])
     XCTAssertFalse(e!.detail.contains("hunter2"))
     XCTAssertTrue(mac.posted.isEmpty)
@@ -1654,6 +1655,150 @@ final class SafetyTests: XCTestCase {
     XCTAssertEqual(ev?.extra["reason"] as? String, "secure_field")
     XCTAssertTrue(mac.posted.isEmpty)
     XCTAssertFalse(mac.log.contains("focus pw"))
+  }
+
+  /// A refusal that sent nothing says why, and `retryable` says whether the same call may work if it is sent again:
+  /// false with the way that works where it would be refused again, true where the app may answer the next time.
+  /// A refusal that is not retryable and names no reason is left for input that may have arrived.
+  func testARefusalThatSentNothingNamesItsReasonAndWhetherTheSameCallMayWork() throws {
+    let at = Target.point(CGPoint(x: 100, y: 110))
+    let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+    let lamp = NodeInfo(role: "AXCheckBox", label: "Lit", value: "0", actions: [], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
+    let cases: [(name: String, reason: String, again: Bool, says: String, run: () throws -> Any)] = [
+      ("a disabled control", "disabled", false, "is disabled; nothing was done",
+       { self.mac.nodes["ok"]!.enabled = false; return try self.act(.click, self.ref("ok")) }),
+      ("a click by point on a password field", "secure_field", false, "nothing was clicked. Name the field by its ref to act on it",
+       { self.mac.candidates = [("pw", pw, false, true, 7)]; return try self.act(.click, at) }),
+      ("typing with the keyboard in a password field", "secure_field", false, "nothing more was typed. Name the field you mean by its ref to type into it",
+       { self.mac.focusedSecure = { true }; return try self.act(.type, nil) { $0.text = "x" } }),
+      ("a key with the keyboard in a password field", "secure_field", false, "nothing more was typed. Name the field you mean by its ref to type into it",
+       { self.mac.focusedSecure = { true }; return try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("a") } }),
+      ("a read-only value", "not_settable", false, "nothing was written. Send key events instead: type or keys",
+       { self.mac.setResult = .notSettable("AXValue"); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),
+      ("a write the element does not take", "unsupported_action", false, "nothing was written. Use another target or value, or key events",
+       { self.mac.setResult = .unsupported("AXError -25205"); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),
+      ("a box with a read-only value and no press", "unsupported_action", false, "nothing was done. Click it instead",
+       { self.mac.nodes["lamp"] = lamp; self.mac.values["lamp"] = "0"; self.mac.attrResults["AXValue"] = .notSettable("AXValue")
+         return try self.act(.action, self.ref("lamp")) { $0.action = "check" } }),
+      ("an element that cannot scroll itself into view", "unsupported_action", false, "scroll its container instead",
+       { try self.act(.action, self.ref("ok")) { $0.action = "scroll_to" } }),
+      ("nothing to press by accessibility under a point", "unsupported_action", false, "nothing was done. Use method auto or event, or a ref",
+       { try self.act(.click, at) { $0.method = .ax } }),
+      ("a double click by accessibility", "unsupported_action", false, "use a ref or method auto",
+       { try self.act(.click, at) { $0.method = .ax; $0.count = 2 } }),
+      ("a session shortcut", "blocked_shortcut", false, "session shortcuts are never sent",
+       { try self.act(.keys, nil) { $0.keys = [Keys.Combo(mods: [.cmd, .ctrl], keyCode: 12, char: nil)] } }),
+      ("a value the app would not answer for", "settable_unknown", true, "nothing was sent",
+       { self.mac.setResult = .settableUnknown("AXValue", AXCode.cannotComplete); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),
+    ]
+    for c in cases {
+      setUp()
+      let e = error(c.run)
+      XCTAssertNotNil(e, "\(c.name): refused")
+      XCTAssertEqual(e?.extra["reason"] as? String, c.reason, c.name)
+      XCTAssertEqual(e?.retryable, c.again, c.name)
+      XCTAssertTrue(e?.detail.hasSuffix(c.says) == true, "\(c.name): \(e?.detail ?? "")")
+      XCTAssertTrue(mac.posted.isEmpty, "\(c.name): no event went out")
+      XCTAssertFalse(mac.log.contains { l in ["perform", "insert", "paste", "menu ", "replace-selection", "focus "].contains { l.hasPrefix($0) } }, "\(c.name): \(mac.log)")
+    }
+  }
+
+  /// `needs_foreground` is read by its code: with `retryable: true` nothing was sent, the same act works with the
+  /// window in front, and the sentence names the method to send it with. A window that is in the way is named
+  /// instead, since the foreground would be refused for it too. Once a click for focus has gone out, the refusal is
+  /// not retryable, and it says that the click went and what is known of it.
+  func testNeedsForegroundSentNothingAndNamesMethodForeground() throws {
+    let menus = FakeAX(nodes: [
+      "bar": (NodeInfo(role: "AXMenuBar"), ["undo", "redo"]),
+      "undo": (NodeInfo(role: "AXMenuItem", label: "Undo", enabled: false, shortcut: MenuShortcut(char: "Z")), []),
+      "redo": (NodeInfo(role: "AXMenuItem", label: "Redo", shortcut: MenuShortcut(char: "Y")), []),
+    ])
+    let cases: [(name: String, says: String, run: () throws -> Any)] = [
+      ("keys while another window of the app is key", "so keys would go there; retry with method foreground",
+       { self.mac.keyWindow = 8; return try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }),
+      ("typing while the app names no key window", "so keys could go elsewhere; retry with method foreground",
+       { self.mac.keyWindow = nil; return try self.act(.type, nil) { $0.text = "x" } }),
+      ("a drag", "drags only work in the foreground; retry with method foreground",
+       { try self.act(.drag, .point(CGPoint(x: 20, y: 20))) { $0.to = .point(CGPoint(x: 80, y: 80)) } }),
+      ("a value that is written and whose Return needs the key window", "so keys would go there; retry with method foreground",
+       { self.mac.keyWindow = 8; self.mac.nodes["field"]!.actions = ["AXConfirm"]; self.mac.performResults["AXConfirm"] = .unsupported("refused")
+         return try self.act(.setValue, self.ref("field")) { $0.text = "5"; $0.confirm = true } }),
+      ("a shortcut whose menu item is disabled", "Menu item Undo is disabled. Check the command before retrying with method foreground.",
+       { self.mac.unpressedMenu = menus; return try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+z") } }),
+      ("a shortcut whose menu item could not be pressed", "could not be pressed through accessibility. Check the command before retrying with method foreground.",
+       { self.mac.unpressedMenu = menus; return try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+y") } }),
+    ]
+    for c in cases {
+      setUp()
+      let e = error(c.run)
+      XCTAssertEqual(e?.code, .needsForeground, c.name)
+      XCTAssertEqual(e?.retryable, true, c.name)
+      XCTAssertTrue(e?.detail.hasSuffix(c.says) == true, "\(c.name): \(e?.detail ?? "")")
+      XCTAssertFalse(e?.detail.contains("foreground: true") == true, "\(c.name): \(e?.detail ?? "")")
+      XCTAssertTrue(mac.posted.isEmpty, "\(c.name): no event went out")
+    }
+    setUp()
+    let alert = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
+    mac.keyWindow = 9
+    mac.blockerList = [Blocker(window: alert, modal: true)]
+    let blocked = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }
+    XCTAssertEqual(blocked?.code, .needsForeground)
+    XCTAssertEqual(blocked?.retryable, true)
+    XCTAssertEqual((blocked?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
+    XCTAssertTrue(blocked?.detail.hasSuffix("act in window 9 instead") == true, blocked?.detail ?? "")
+    XCTAssertFalse(blocked?.detail.contains("foreground") == true, blocked?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    setUp()
+    mac.keyWindow = 8
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    let clicked = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(clicked?.code, .needsForeground)
+    XCTAssertEqual(clicked?.retryable, false, "the click for focus went out")
+    XCTAssertEqual(clicked?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(clicked?.extra["reason"] as? String, "focus_elsewhere", "the app names another window, so the click was seen to change nothing")
+    XCTAssertTrue(clicked?.detail.hasSuffix("the field was clicked once, so read the window first") == true, clicked?.detail ?? "")
+    XCTAssertFalse(mac.posted.isEmpty)
+  }
+
+  /// A focus write the element refused is all that went: nothing was pressed, clicked, typed or written, and the
+  /// same call would be refused again. The refusal says so with a reason, and names another way to the keyboard.
+  func testARefusedFocusNamesItsReasonAndAnotherWay() throws {
+    let at = Target.point(CGPoint(x: 100, y: 110))
+    let click = "the element refused focus; no key was sent. Click it first: keys sent with no target then go to it"
+    let cases: [(name: String, says: String, run: () throws -> Any)] = [
+      ("a focus by ref", "the element refused focus; nothing was pressed or typed. Click it instead",
+       { try self.act(.focus, self.ref("field")) }),
+      ("a click by point that would focus the field under it", "field refused focus; nothing was clicked. Click it with method event instead",
+       { self.mac.candidates = [("field", self.mac.nodes["field"]!, false, true, 7)]; return try self.act(.click, at) }),
+      ("keys aimed at a ref", click,
+       { try self.act(.keys, self.ref("field")) { $0.keys = try! Keys.parseSequence("return") } }),
+      ("a type at a row", click,
+       { self.mac.nodes["row"] = NodeInfo(role: "AXRow", frame: CGRect(x: 150, y: 300, width: 200, height: 20)); self.mac.refusesFocus = ["row"]
+         return try self.act(.type, self.ref("row")) { $0.text = "pi" } }),
+      ("a type into a password field", "the element refused focus; no key was sent. Use set_value, which needs no keyboard focus",
+       { self.mac.nodes["pw"] = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: CGRect(x: 150, y: 240, width: 200, height: 24))
+         self.mac.candidates = [("pw", self.mac.nodes["pw"]!, false, true, 7)]; self.mac.refusesFocus = ["pw"]
+         return try self.act(.type, self.ref("pw")) { $0.text = "abc" } }),
+      // A toolbar search field that takes the focus write and still is not editing.
+      ("a search field that did not start editing", "the search field did not enter editing mode; nothing was written. Click in it first, then send the value again",
+       { self.mac.refusesFocus = []; self.mac.nodes["field"]!.subrole = "AXSearchField"
+         self.mac.nodes["group"] = NodeInfo(role: "AXGroup"); self.mac.nodes["toolbar"] = NodeInfo(role: "AXToolbar")
+         self.mac.parents = ["field": "group", "group": "toolbar"]
+         return try self.act(.setValue, self.ref("field")) { $0.text = "find" } }),
+    ]
+    for c in cases {
+      setUp()
+      mac.refusesFocus = ["field"]
+      let e = error(c.run)
+      XCTAssertEqual(e?.code, .failed, c.name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_refused", c.name)
+      XCTAssertEqual(e?.retryable, false, c.name)
+      XCTAssertEqual(e?.detail, c.says, c.name)
+      XCTAssertTrue(mac.posted.isEmpty, "\(c.name): no event went out")
+      XCTAssertEqual(mac.log.filter { $0.hasPrefix("focus ") }.count, 1, "\(c.name): one focus write, \(mac.log)")
+      XCTAssertFalse(mac.log.contains { l in ["perform", "insert", "paste", "set ", "menu ", "replace-selection"].contains { l.hasPrefix($0) } }, "\(c.name): \(mac.log)")
+      XCTAssertNil(mac.values["field"], c.name)
+    }
   }
 
   func testOnlyElementsOfTheNamedWindowArePicked() throws {

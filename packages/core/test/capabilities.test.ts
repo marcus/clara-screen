@@ -195,18 +195,26 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.equal(off.state().connected, false)
   assert.equal(refusalFromHelper({ error: 'locked', detail: 'the screen is locked or asleep' }).code, 'locked')
   // `unavailable` alone reads as an outage, so the reason of a helper `failed` leads its sentence and its detail.
-  const readOnly = refusalFromHelper({ error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written', retryable: true, reason: 'not_settable' })
-  assert.deepEqual([readOnly.code, readOnly.message, readOnly.retryable, Object.keys(readOnly.detail!)[0], readOnly.detail?.helperCode],
-    ['unavailable', 'not_settable: the element refused the value (AXValue is not settable); nothing was written', true, 'reason', 'failed'])
-  assert.match(JSON.stringify({ error: readOnly.toJSON() }), /^\{"error":\{"code":"unavailable","message":"not_settable: .*"retryable":true,"detail":\{"reason":"not_settable","helper":true/)
-  // A sentence that already has the reason's word says it once, and the reason still leads the detail.
+  const stuck = refusalFromHelper({ error: 'failed', detail: 'the checkBox refused the value and has no press; nothing was done. Click it instead', retryable: false, reason: 'unsupported_action' })
+  assert.deepEqual([stuck.code, stuck.message, stuck.retryable, Object.keys(stuck.detail!)[0], stuck.detail?.helperCode],
+    ['unavailable', 'unsupported_action: the checkBox refused the value and has no press; nothing was done. Click it instead', false, 'reason', 'failed'])
+  assert.match(JSON.stringify({ error: stuck.toJSON() }), /^\{"error":\{"code":"unavailable","message":"unsupported_action: .*"retryable":false,"detail":\{"reason":"unsupported_action","helper":true/)
+  // A sentence that already has the reason's words says them once, and the reason still leads the detail. The words
+  // of a reason are its own with spaces: `not_settable` is said by "is not settable".
+  const said = 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys'
+  const readOnly = refusalFromHelper({ error: 'failed', detail: said, retryable: false, reason: 'not_settable' })
+  assert.deepEqual([readOnly.code, readOnly.message, readOnly.retryable, Object.keys(readOnly.detail!)[0], readOnly.detail?.reason], ['unavailable', said, false, 'reason', 'not_settable'])
   const greyed = refusalFromHelper({ error: 'failed', detail: 'e3 (button "OK") is disabled; nothing was done', retryable: false, reason: 'disabled' })
   assert.deepEqual([greyed.code, greyed.message, Object.keys(greyed.detail!)[0], greyed.detail?.reason], ['unavailable', 'e3 (button "OK") is disabled; nothing was done', 'reason', 'disabled'])
   // A code that says what happened keeps the helper's sentence, and so does a failure that gave no reason.
   const dimmed = refusalFromHelper({ error: 'needs_foreground', detail: 'Menu item File > Print is disabled.', reason: 'disabled' })
   assert.deepEqual([dimmed.code, dimmed.message, Object.keys(dimmed.detail!)[0]], ['needs_foreground', 'Menu item File > Print is disabled.', 'reason'])
-  const plain = refusalFromHelper({ error: 'failed', detail: 'the element refused focus' })
-  assert.deepEqual([plain.code, plain.message, Object.keys(plain.detail!)], ['unavailable', 'the element refused focus', ['helper', 'helperCode']])
+  const plain = refusalFromHelper({ error: 'failed', detail: 'the field did not accept the text; nothing was submitted' })
+  assert.deepEqual([plain.code, plain.message, Object.keys(plain.detail!)], ['unavailable', 'the field did not accept the text; nothing was submitted', ['helper', 'helperCode']])
+  // A reason whose words the sentence has in another order still leads it.
+  const unfocused = refusalFromHelper({ error: 'failed', detail: 'the element refused focus; nothing was pressed or typed. Click it instead', retryable: false, reason: 'focus_refused' })
+  assert.deepEqual([unfocused.message, unfocused.retryable, unfocused.detail?.reason],
+    ['focus_refused: the element refused focus; nothing was pressed or typed. Click it instead', false, 'focus_refused'])
   const noWin = refusalFromHelper({ error: 'no_window', detail: 'no ax', window: 42, frame: { x: 10, y: 20, width: 300, height: 200 }, app: 'Audacity', title: 'Export', fallback: 'look', system_chrome: false })
   assert.deepEqual([noWin.code, noWin.detail?.window, noWin.detail?.frame, noWin.detail?.app, noWin.detail?.title, noWin.detail?.fallback, noWin.detail?.systemChrome],
     ['no_window', 42, { x: 10, y: 20, width: 300, height: 200 }, 'Audacity', 'Export', 'look', false])

@@ -499,8 +499,10 @@ public final class Runner<P: Platform> {
             "generation": refs.observe(id, size: after.size).generation]
   }
 
-  /// Runs one action. A failure carries `retryable` (nothing left the helper, so the same call is safe to send again)
-  /// and progress counts for partial text or key sequences.
+  /// Runs one action. A failure carries `retryable` and progress counts for partial text or key sequences. A refusal
+  /// that knows the same call would be refused again says `retryable: false` itself, with a `reason` that tells a
+  /// caller nothing was sent. One that does not say gets `retryable` here, from delivery: true when nothing left the
+  /// helper. A failure that is not retryable and names no reason is read as input that may have arrived.
   public func act(_ a: ActRequest) throws -> JSON {
     let d = Delivery()
     do {
@@ -753,8 +755,10 @@ public final class Runner<P: Platform> {
       if !foreground { try checkKeyWindow(w) }
       try checkCancelled(start, a, foreground)
       d.left = true
+      // Only the focus write went. A field that has the keyboard already skips this step, so a click in it is the way on.
       guard platform.setFocused(element), platform.state(element)?.focused == true else {
-        throw ScreenError(.failed, "the search field did not enter editing mode")
+        throw ScreenError(.failed, "the search field did not enter editing mode; nothing was written. Click in it first, then send the value again",
+                          retryable: false, extra: ["reason": "focus_refused"])
       }
     }
     switch plan {
@@ -841,7 +845,10 @@ public final class Runner<P: Platform> {
       targeted = true
     case .axFocus:
       d.left = true
-      guard platform.setFocused(element!) else { throw ScreenError(.failed, "the element refused focus") }
+      // The focus write is the one way a focus by ref has, so the same call would be refused again.
+      guard platform.setFocused(element!) else {
+        throw ScreenError(.failed, "the element refused focus; nothing was pressed or typed. Click it instead", retryable: false, extra: ["reason": "focus_refused"])
+      }
       targeted = true
     case .axCancelMenu:
       watchPid = owner(openMenu)
@@ -908,7 +915,11 @@ public final class Runner<P: Platform> {
           if platform.isInsideWebArea(e) { handled = false; webMenu = true }
           else { try perform(e, "AXShowMenu", d) }
         case .select: d.left = true; guard platform.setSelected(e) else { throw ScreenError(.failed, "row refused selection") }
-        case .focus: d.left = true; guard platform.setFocused(e) else { throw ScreenError(.failed, "field refused focus") }
+        case .focus:
+          d.left = true
+          guard platform.setFocused(e) else {
+            throw ScreenError(.failed, "field refused focus; nothing was clicked. Click it with method event instead", retryable: false, extra: ["reason": "focus_refused"])
+          }
         }
         if handled {
           acted = cands[i].info
@@ -917,7 +928,10 @@ public final class Runner<P: Platform> {
       }
       if webMenu { extra["fallback"] = "event" }
       if !handled {
-        if a.method == .ax, !webMenu { throw ScreenError(.failed, "nothing actionable under that point") }
+        if a.method == .ax, !webMenu {
+          throw ScreenError(.failed, "nothing actionable under that point; nothing was done. Use method auto or event, or a ref",
+                            retryable: false, extra: ["reason": "unsupported_action"])
+        }
         plan = .events
         methodUsed = "event"
         probeBefore()
@@ -1833,10 +1847,12 @@ public final class Runner<P: Platform> {
     return false
   }
 
-  /// Refuses a click whose point is on a password field: nothing is clicked or typed there blind.
+  /// Refuses a click whose point is on a password field: nothing is clicked or typed there blind. The same point
+  /// would be refused again, so it is not retryable: the field takes input when it is named by its ref.
   private func refuseSecure(_ infos: [NodeInfo]) throws {
     if infos.contains(where: \.secure) {
-      throw ScreenError(.failed, "a password field is under that point; nothing was clicked", extra: ["reason": "secure_field"])
+      throw ScreenError(.failed, "a password field is under that point; nothing was clicked. Name the field by its ref to act on it",
+                        retryable: false, extra: ["reason": "secure_field"])
     }
   }
 
@@ -2082,7 +2098,7 @@ public final class Runner<P: Platform> {
   private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
                             foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
     guard Self.confirmsFocus(a, info), let info else {
-      if !platform.setFocused(e) { throw ScreenError(.failed, "the element refused focus") }
+      if !platform.setFocused(e) { throw Self.keyboardRefused(a, info) }
       return
     }
     var wrote: Bool?
@@ -2122,6 +2138,16 @@ public final class Runner<P: Platform> {
         throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
       }
     }
+  }
+
+  /// The refusal for an element that would not take the keyboard by a focus write, where no click is tried for it:
+  /// keys aimed at a ref, text typed at a row or a page, a password field. No key went, and the same call would be
+  /// refused again. Keys sent with no target go to whatever has the keyboard, so the way on is a click on the
+  /// element and then those. Text is never typed into a password field that way (secureFocus): its value is written.
+  private static func keyboardRefused(_ a: ActRequest, _ info: NodeInfo?) -> ScreenError {
+    let text = a.op == .type || a.keys.contains(where: Keys.isTextKey)
+    let way = info?.secure == true && text ? "Use set_value, which needs no keyboard focus" : "Click it first: keys sent with no target then go to it"
+    return ScreenError(.failed, "the element refused focus; no key was sent. \(way)", retryable: false, extra: ["reason": "focus_refused"])
   }
 
   func point(_ t: Target?, element: NodeInfo?, window w: WindowInfo) throws -> CGPoint? {
@@ -2171,11 +2197,20 @@ public final class Runner<P: Platform> {
     try refuseDenied(r)
     switch r {
     case .ok, .stillRunning: return
-    // A read-only attribute: the write was never sent, so the same call is safe to send again. `left` was set before
-    // asking, and at most a focus for a confirm came first, which the same call repeats.
+    // A read-only attribute: the write was never sent (`left` was set before asking, and at most a focus for a confirm
+    // came first), and the same call would be refused again, so it is not retryable. The reason says that nothing was
+    // written, which leaves keys as a way in that sends nothing twice.
     case .unsupported(let why) where r.isNotSettable("AXValue"):
-      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written", retryable: true, extra: ["reason": "not_settable"])
-    case .unsupported(let why): throw ScreenError(.failed, "the element refused \(what) (\(why))")
+      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. Send key events instead: type or keys",
+                        retryable: false, extra: ["reason": "not_settable"])
+    // Not asked: the app did not answer whether the attribute can be written. Nothing is known about it and nothing
+    // was sent, and the app may answer the next time, so this one may be sent again.
+    case .unsupported(let why) where r.isSettableUnknown("AXValue"):
+      throw ScreenError(.failed, "\(what) was not written (\(why)); nothing was sent", retryable: true, extra: ["reason": "settable_unknown"])
+    // Any other certain refusal: the element does not take this write, and would not the next time.
+    case .unsupported(let why):
+      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. Use another target or value, or key events",
+                        retryable: false, extra: ["reason": "unsupported_action"])
     case .failed(let why):
       throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying", extra: ["reason": "delivery_unknown"])
     }
@@ -2657,8 +2692,12 @@ public final class Runner<P: Platform> {
       // A box whose value is read-only and that has no press does not take the verb, as an element without
       // AXScrollToVisible does not take scroll_to: nothing was sent, and the same call would be refused again.
       if r?.isNotSettable("AXValue") == true, !info.actions.contains("AXPress"), !reached() {
-        throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) refused the value (AXValue is not settable) and has no press; nothing was done",
-                          retryable: false, extra: ["reason": "unsupported_action"])
+        throw unsupported("the \(role) refused the value (AXValue is not settable) and has no press; nothing was done. Click it instead")
+      }
+      // Where the app did not answer the question, nothing is known about the box, and the same call may be sent again.
+      if case .unsupported(let why)? = r, r?.isSettableUnknown("AXValue") == true, !info.actions.contains("AXPress"), !reached() {
+        throw ScreenError(.failed, "the \(role) was not written (\(why)) and has no press; nothing was done",
+                          retryable: true, extra: ["reason": "settable_unknown"])
       }
       // One request, one activation: a press follows a write only where the value read back says the write did
       // nothing. Where no value reads, nothing says so, and what was sent is all that is sent: a press after a write
@@ -2781,7 +2820,8 @@ public final class Runner<P: Platform> {
       if !info.secure, before?.value == "" { return (.noEffect, ["already": true]) }
       d.left = true
       let r = platform.setAttribute(e, "AXValue", .string(""))
-      if r.isNotSettable("AXValue") { try write(r, "the value") }   // a read-only value says so, with its reason
+      // A value that is read-only, or one the app did not answer for, says so with its reason.
+      if r.isNotSettable("AXValue") || r.isSettableUnknown("AXValue") { try write(r, "the value") }
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
       let emptied = { self.platform.state(e)?.value == "" }
       guard try settle(r, emptied) else {
@@ -2964,10 +3004,12 @@ public final class Runner<P: Platform> {
   /// Tab and Return move focus on, perhaps into a password field.
   static func movesFocus(_ ch: Character) -> Bool { ch == "\t" || ch == "\n" || ch == "\r" || ch == "\r\n" }
 
-  /// Typing stopped because keyboard focus is in a password field. The text is never repeated.
+  /// Typing stopped because keyboard focus is in a password field. The text is never repeated, and the same call
+  /// would stop again, so it is not retryable: typing goes into a password field only when the field is named.
   private func secureFocus(_ d: Delivery) -> ScreenError {
-    ScreenError(.failed, "keyboard focus is in a password field, so typing stopped" + (d.typed > 0 ? " after \(d.typed) characters" : "") + "; nothing more was typed",
-                extra: ["reason": "secure_field"])
+    ScreenError(.failed, "keyboard focus is in a password field, so typing stopped" + (d.typed > 0 ? " after \(d.typed) characters" : "")
+                  + "; nothing more was typed. Name the field you mean by its ref to type into it",
+                retryable: false, extra: ["reason": "secure_field"])
   }
 
   /// Returns, for keys, the menu item each combination pressed (nil for one sent as events).
@@ -3054,7 +3096,7 @@ public final class Runner<P: Platform> {
               continue
             }
             let reason = hit.disabled ? "is disabled" : "could not be pressed through accessibility"
-            throw ScreenError(d.combosSent == 0 ? .needsForeground : .failed, "Menu item \(hit.path) \(reason). Check the command before using foreground.",
+            throw ScreenError(d.combosSent == 0 ? .needsForeground : .failed, "Menu item \(hit.path) \(reason). Check the command before retrying with method foreground.",
                               extra: ["reason": hit.disabled ? "disabled" : "unpressed", "matched_menu": hit.path])
           }
           try checkCancelled(start, a, foreground)

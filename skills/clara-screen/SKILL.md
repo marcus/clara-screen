@@ -13,12 +13,12 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 **Stop immediately** on any `blocker`, including in `error.detail.blocker`, or if you see a permission prompt (`tcc_modal`), Gatekeeper, login or CAPTCHA. Tell the user what needs attention. Never dismiss or bypass security prompts. A blocker is described in full the first time and on every result or batch step that failed. A later result that succeeded carries only its `kind`, which still means stop. `desktop_health` has the app and window.
 
-An `unavailable` error that carries `error.detail.reason` comes from a running helper that refused that one act, and its message says why. What to do next depends on the reason:
+**Read a refusal** by `error.detail.reason` first, then by `error.retryable`. A running helper gives the reason with `unavailable` when it refuses one act, and the message names the way that works:
 
-- `disabled` or `unsupported_action`: the same call gets the same answer. Change the target or the act, or first do what enables the control.
-- `not_settable` (a read-only value): nothing was written, so another way is safe to try, such as `type` into the field.
-- `secure_field` (a password field under the point or holding the keyboard): do not repeat the call.
-- `value_mismatch` or `focus_changed`: text was already sent. Do not send it again. Read the field first.
+- `disabled`, `not_settable`, `unsupported_action`, `secure_field`, `covered` or `focus_refused`: nothing was sent, and the same call would be refused again, whatever `retryable` says. Change it as the message says. A code that names what to change, such as `bad_request` or `stale_ref`, is read the same way.
+- `delivery_unknown`, `value_mismatch`, `focus_changed` or `wrong_field`, or a count in `typedChars` or `combosSent`: input was sent. Read the window before sending anything again.
+- `no_effect`, `still_closed`, `write_ignored`, or `focus_elsewhere` with `focusClick: true`: input was sent and changed nothing. Take the other way the message names.
+- Otherwise `retryable: true` means that nothing was sent: send the call again, and with `needs_foreground` send it with `method: "foreground"`. `retryable: false` with no reason means that input may have arrived: read the window first.
 
 ## Work in the background first
 

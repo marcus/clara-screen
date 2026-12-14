@@ -43,6 +43,12 @@ public extension AXOutcome {
   static func notSettable(_ attribute: String) -> AXOutcome { .unsupported("\(attribute) is not settable") }
   func isNotSettable(_ attribute: String) -> Bool { self == .notSettable(attribute) }
 
+  /// The question got no answer. Compared whole, like `notSettable`, and only for the two errors of an app that was
+  /// busy or failed the call: that app may answer the next time, so the same request may be sent again. Any other
+  /// error to the question is the element's standing answer, and asking again would get it again.
+  static func settableUnknown(_ attribute: String, _ code: Int32) -> AXOutcome { .unsupported("macOS did not say whether \(attribute) is settable: AXError \(code)") }
+  func isSettableUnknown(_ attribute: String) -> Bool { [AXCode.failure, AXCode.cannotComplete].contains { self == .settableUnknown(attribute, $0) } }
+
   /// What the answer to "can this attribute be written" proves about a write: nil when it may be sent. Only macOS
   /// saying no is a statement about the attribute. A question that failed says nothing about it (the element is gone,
   /// the app did not answer), so that outcome is a refusal of its own and never the read-only one. The write is not
@@ -53,7 +59,7 @@ public extension AXOutcome {
     case AXCode.apiDisabled: return .denied
     case AXCode.invalidUIElement: return .unsupported("the element is gone")
     case AXCode.attributeUnsupported: return .unsupported("the element has no \(attribute)")
-    default: return .unsupported("macOS did not say whether \(attribute) is settable: AXError \(code)")
+    default: return .settableUnknown(attribute, code)
     }
   }
 }
