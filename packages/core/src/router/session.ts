@@ -13,7 +13,7 @@ import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint, raisedDialog, sentPartWay } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint, raisedDialog, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
@@ -2758,7 +2758,7 @@ export class DesktopSession {
       const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       try {
         result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
-          ? await this.actOnPage(caller, info, { ...rest, ...points })
+          ? await untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points }))
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
@@ -2920,7 +2920,9 @@ export class DesktopSession {
         window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event', foregroundLease, roi: request.roi,
       })
       const { endRule, timeoutMs, warmup, trace, noProgress } = request
-      results = await vla.runSequence(surface, instructions, { endRule, timeoutMs, warmup, trace, noProgress })
+      // A page takes the model's steps past the helper, so a stop is asked about before each of them here.
+      const onto = surface
+      results = await untilStopped(() => this.whyEnded(caller, [lease]), () => vla.runSequence(onto, instructions, { endRule, timeoutMs, warmup, trace, noProgress }))
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
@@ -3064,7 +3066,7 @@ export class DesktopSession {
         stillGood()
       }),
     }), { now: this.options.now }) : this.router
-    const result = await router.run(routed, ctx)
+    const result = await untilStopped(() => this.whyEnded(caller, [lease]), () => router.run(routed, ctx))
     // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
     const hint = result.ok ? this.pointHint(caller, current, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint

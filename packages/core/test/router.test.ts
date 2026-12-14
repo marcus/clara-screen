@@ -3610,6 +3610,48 @@ test('the wait to learn whether the person is idle ends with a cancel at once, a
   await cancelled.session.close()
 })
 
+test('a pointer model run on a page ends at a stop: the button that is down comes up, and no step of this or a later instruction is taken', async () => {
+  const three = { window: MAIL, instructions: ['Click card 1', 'Click card 2', 'Click card 3'] }
+  /** A run of three clicks, one for each instruction, with the stop coming as the page takes the first event of a kind. */
+  const run = async (how: string, at: string) => {
+    const page = fakePage()
+    const { desktop, session } = sessionFor({ page: page.cdp, vla: pointerModel().vla, config: { defaultProfile: 'unattended' } })
+    const cancel = new AbortController()
+    const stopNow = (): void => {
+      if (how === 'Stop on the agent') desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+      else if (how === 'the stop key') { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }
+      else cancel.abort()
+    }
+    const mouse = page.cdp.mouse.bind(page.cdp), screenshot = page.cdp.screenshot.bind(page.cdp)
+    let seen = 0, frames = 0
+    Object.assign(page.cdp, {
+      mouse: async (type: string, x: number, y: number) => { await mouse(type, x, y); if (type === at && ++seen === 1) stopNow() },
+      // The first picture warms the model up, and the second is the one it first answers.
+      screenshot: async () => { if (at === 'frame' && ++frames === 2) stopNow(); return screenshot() },
+    })
+    const ended = await session.during(() => session.vla(alice, three), cancel.signal).then(() => undefined, (e: unknown) => e)
+    await session.close()
+    assert.ok(ended instanceof ScreenRefusal, `${how}: ${String(ended)}`)
+    return { code: ended.code, retryable: ended.retryable, reason: ended.detail?.reason, partialDelivery: ended.detail?.partialDelivery, releasedByCleanup: ended.detail?.releasedByCleanup, pointer: page.log.filter(l => l.startsWith('mouse')).map(l => l.split(' ')[0]) }
+  }
+  // The stop comes with the button down. It is let go where it is, the refusal says a press went out, and the
+  // pointer does not move again: the second and third instructions press nothing.
+  for (const [how, reason] of [['Stop on the agent', 'agent_stopped'], ['the stop key', 'all_stopped'], ['a cancel', 'cancelled']] as const) {
+    assert.deepEqual(await run(how, 'mousePressed'), { code: 'stopped', retryable: false, reason, partialDelivery: true, releasedByCleanup: true, pointer: ['mouseMoved', 'mouseMoved', 'mousePressed', 'mouseMoved', 'mouseReleased'] }, how)
+  }
+  // The stop comes before anything was pressed: nothing is, and a cancelled call may be made again as it is.
+  assert.deepEqual(await run('Stop on the agent', 'mouseMoved'), { code: 'stopped', retryable: false, reason: 'agent_stopped', partialDelivery: undefined, releasedByCleanup: undefined, pointer: ['mouseMoved'] })
+  assert.deepEqual(await run('a cancel', 'mouseMoved'), { code: 'stopped', retryable: true, reason: 'cancelled', partialDelivery: undefined, releasedByCleanup: undefined, pointer: ['mouseMoved'] })
+  // The stop comes while the model looks at the page, before its first step: the pointer does not move at all.
+  assert.deepEqual(await run('Stop on the agent', 'frame'), { code: 'stopped', retryable: false, reason: 'agent_stopped', partialDelivery: undefined, releasedByCleanup: undefined, pointer: [] })
+  // With no stop, the same call clicks three times.
+  const page = fakePage()
+  const { session } = sessionFor({ page: page.cdp, vla: pointerModel().vla, config: { defaultProfile: 'unattended' } })
+  assert.deepEqual((await session.vla(alice, three)).map(r => r.outcome), Array(3).fill('released:left'))
+  assert.equal(page.log.filter(l => l.startsWith('mousePressed')).length, 3)
+  await session.close()
+})
+
 test('input that ended because its lease did says why: the person\'s stop, with what had been delivered, or the foreground limit', async () => {
   const clock = { now: 1_000_000 }
   const { desktop, session } = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })

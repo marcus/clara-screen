@@ -3,6 +3,7 @@
  * Everything here is in the background, including drags and wheel scrolling, so it is the preferred route for web
  * content. One CdpBackend is one page target; attach as many as there are pages to drive in parallel.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { ScreenRefusal } from '../types.ts'
 import type { Frame, PageDialog, Point } from '../types.ts'
 import type { AxSurface } from './ax-backend.ts'
@@ -120,8 +121,40 @@ const ASK_AGAIN_MS = 3_000
  * that hangs, or a browser that is slow twice.
  */
 const LOOKUP_WAIT_MS = 3_000
-/** Refusals of a call that was never written to the page: the connection could not be made. */
+/** Refusals of a call that was never written to the page: the connection could not be made, or a stop came first. */
 const unwritten = new WeakSet<ScreenRefusal>()
+/** What the running call asks before it writes input to a page: the refusal of a stop that has come since it began. */
+const stops = new AsyncLocalStorage<() => ScreenRefusal | undefined>()
+/** Refusals of input that was not written to a page because of a stop. */
+const stopped = new WeakSet<ScreenRefusal>()
+
+/**
+ * Runs `run` with `stop` asked before each piece of input it writes to a page that starts something: a button or a
+ * key going down, text, a wheel, and each step of a pointer model's run. Once `stop` answers with a refusal, that
+ * input is not written and the refusal is what the call ends with, with what went out before it (`combosSent`,
+ * `typedChars`). Input that only lets go is never asked: a key or a button that went down before the stop comes up.
+ *
+ * Input to a page goes past the helper, which is what ends input in flight in a window when its lease ends. This is
+ * how a person's stop, or a client's cancel, ends it on a page.
+ */
+export function untilStopped<T>(stop: () => ScreenRefusal | undefined, run: () => Promise<T>): Promise<T> { return stops.run(stop, run) }
+
+/** Ends input that is about to be written with the stop of the call it is part of, when there is one. */
+function refuseAfterStop(): void {
+  const stop = stops.getStore()?.()
+  if (!stop) return
+  unwritten.add(stop); stopped.add(stop)
+  throw stop
+}
+
+/** Whether a call presses, types or scrolls, as against moving the pointer or letting go of what is held. */
+function startsInput(method: string, params: Record<string, unknown>): boolean {
+  if (!method.startsWith('Input.')) return false
+  if (method === 'Input.dispatchMouseEvent') return params.type === 'mousePressed' || params.type === 'mouseWheel'
+  if (method === 'Input.dispatchKeyEvent') return params.type !== 'keyUp'
+  if (method === 'Input.dispatchTouchEvent') return params.type === 'touchStart'
+  return true
+}
 
 /** Whether a call that failed may have reached the page. Not one that was never written, and not one the browser answered by refusing it. */
 function mayHaveArrived(error: unknown): boolean {
@@ -138,6 +171,12 @@ function mayHaveArrived(error: unknown): boolean {
  */
 export function sentPartWay(error: unknown, sent: { method?: string; combosSent?: number; typedChars?: number } = {}): ScreenRefusal {
   const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('unavailable', error instanceof Error ? error.message : String(error))
+  // A stop came before the next input was written, so nothing is in doubt: it stays the stop it is, with what went out.
+  if (stopped.has(refusal)) {
+    const kept = new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, ...sent } })
+    stopped.add(kept)
+    return kept
+  }
   const said = refusal.detail?.reason === 'delivery_unknown'
   return new ScreenRefusal(refusal.code, said ? refusal.message : `${refusal.message}. The input may have reached the page: read the page again before sending it again`,
     { retryable: false, detail: { ...refusal.detail, reason: 'delivery_unknown', ...sent } })
@@ -484,6 +523,8 @@ export class CdpBackend implements CapabilityBackend {
       }
     }
     if (!this.socket) throw new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true })
+    // Asked last, with nothing to wait for between the answer and the write.
+    if (startsInput(method, params)) refuseAfterStop()
     const socket = this.socket
     if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); return undefined as T }
     const id = ++this.next
@@ -866,6 +907,8 @@ export class CdpVlaSurface implements VlaSurface {
   setCaptureRect(rect: CaptureRect | undefined): void { this.captureRect = rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : undefined }
 
   async captureJpeg(): Promise<Uint8Array> {
+    // A run that a stop ended does not go on watching the page for a step it will not take.
+    refuseAfterStop()
     // The model was trained on frames that show the pointer, and a headless page draws none. It is drawn at its place
     // in the whole page, so cropping the unclipped frame puts it at that place less the crop origin.
     if (this.drawCursor) await this.cdp.evaluate(`${CURSOR}(${this.state.x / this.scale}, ${this.state.y / this.scale})`)
@@ -933,6 +976,9 @@ export class CdpVlaSurface implements VlaSurface {
 
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
     const s = this.state, released = new Set<MouseButton>()
+    // A run that a stop ended takes no further step, a move of the pointer included. One that only lets go of what
+    // is held is still taken, so the run ends with no button down.
+    if (!((s.left || s.right) && !left && !right && !scrollTicks)) refuseAfterStop()
     s.x = clamp(x, 0, this.width - 1); s.y = clamp(y, 0, this.height - 1)
     const cx = s.x / this.scale, cy = s.y / this.scale
     await this.cdp.mouse('mouseMoved', cx, cy, { buttons: (s.left ? 1 : 0) | (s.right ? 2 : 0) })
