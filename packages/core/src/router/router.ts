@@ -1091,8 +1091,8 @@ export class IntentRouter {
             const outcome = this.acted(replaced, intent.submit ? { ref: target.ref, ...hit?.found } : { ...hit?.found })
             // Keys or a paste went and the helper saw the field read as before: one up to 0.2.2 says `no_effect`
             // for a text that ends a line. A write that found the field holding the value sent nothing.
-            const quiet = replaced.effect === 'no_effect' && (replaced.methodUsed !== 'ax' || replaced.raw.fallback !== undefined)
-            return outcome.ok && !intent.submit && quiet ? notShown(outcome) : outcome
+            const noEffect = replaced.effect === 'no_effect' && (replaced.methodUsed !== 'ax' || replaced.raw.fallback !== undefined)
+            return outcome.ok && !intent.submit && noEffect ? notShown(outcome) : outcome
           })
         }
         // From here on the text is typed at the caret, beside what the field holds.
@@ -1129,12 +1129,12 @@ export class IntentRouter {
           // A submit moves on from the field: its value says nothing then.
           if (!outcome.ok || intent.submit) return outcome
           // The helper saw the field read as before, after keys that went out.
-          const quiet = typed.effect === 'no_effect'
+          const noEffect = typed.effect === 'no_effect'
           // A Tab or a Return in the text moves on from the field too, or sends what it holds: the field is not
           // read then, and one that reads as before to the helper settles as little.
-          if (ignored === undefined || ref === undefined || /[\t\r\n]/.test(text)) return quiet ? notShown(outcome) : outcome
+          if (ignored === undefined || ref === undefined || /[\t\r\n]/.test(text)) return noEffect ? notShown(outcome) : outcome
           const seen = await look(ref)
-          if (!seen || seen === 'never') return quiet ? notShown(outcome) : outcome
+          if (!seen || seen === 'never') return noEffect ? notShown(outcome) : outcome
           // The field did not hold the text before the keys and holds it now: they changed it, whatever the helper saw.
           if (seen.holds) return { ...outcome, detail: { ...outcome.detail, effect: 'changed' } }
           // It reads as it did before the keys. A one-line field would show them, so there they went somewhere else

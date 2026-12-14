@@ -1908,7 +1908,11 @@ export class DesktopSession {
     // the helper's events keep both current. What a helper said last stands while it cannot be reached: a screen
     // that was locked is not taken to be unlocked on no word at all.
     const port = this.registry.helper?.port
-    if (port && !port.state().connected) await port.connect?.().catch(() => false)
+    if (port && !port.state().connected) {
+      await port.connect?.().catch(() => false)
+      const interrupted = this.stopOf(caller)
+      if (interrupted) throw interrupted
+    }
     const hello = port?.state().hello
     if (hello?.armed === false) throw allStopped()
     if (hello?.locked === true) throw screenLocked()

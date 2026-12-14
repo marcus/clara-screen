@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { ScreenRefusal } from '../src/types.ts'
 import { CdpBackend } from '../src/capabilities/index.ts'
 
 const CHROME_PATHS = [
@@ -55,8 +56,19 @@ export async function headlessChrome(): Promise<TestChrome> {
       })
       proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)) })
     })
+    // Chrome can announce its port before the first tab is ready. Retry discovery only, never a page action.
+    const firstTab = async (): Promise<CdpBackend> => {
+      for (let attempt = 0; ; attempt++) {
+        try { return await CdpBackend.discover(`http://127.0.0.1:${port}`) }
+        catch (error) {
+          if (attempt >= 3 || proc.exitCode !== null || proc.signalCode !== null || !(error instanceof ScreenRefusal)
+              || (error.code !== 'no_window' && !error.retryable)) throw error
+          await sleep(100 * (attempt + 1))
+        }
+      }
+    }
     const open = async (html: string): Promise<CdpBackend> => {
-      const page = await CdpBackend.discover(`http://127.0.0.1:${port}`)
+      const page = await firstTab()
       pages.push(page)
       const url = `data:text/html;base64,${Buffer.from(html).toString('base64')}`
       await page.send('Page.navigate', { url })

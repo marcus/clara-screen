@@ -4973,6 +4973,19 @@ test('starting or quitting an app asks a helper it has not connected to yet whet
     assert.deepEqual([stopped.connects(), launched], [1, []])
     await stopped.session.close()
   }
+  // A stop during the last connection attempt still precedes the launcher's write.
+  for (const change of [open, quit]) {
+    const cancel = new AbortController()
+    let attempts = 0
+    const pending = unconnected(() => {
+      if (++attempts === 2) cancel.abort()
+      return undefined
+    })
+    await assert.rejects(pending.session.during<unknown>(() => change(pending.session), cancel.signal),
+      (e: unknown) => refusal('stopped')(e) && (e as ScreenRefusal).detail?.reason === 'cancelled')
+    assert.deepEqual([attempts, launched], [2, []])
+    await pending.session.close()
+  }
   // Armed, a helper that says nothing of it, and one that cannot be reached have no stop to keep.
   for (const reach of [() => ({ helper_version: '1.0.0', armed: true }), () => ({ helper_version: '1.0.0' }), () => undefined]) {
     const free = unconnected(reach)
