@@ -1124,12 +1124,17 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
 }
 
 /**
- * The helper's refusal of an open whose window could not be told from the browser's others, as a caller hears it:
- * `inconclusive`, like any call that went out and cannot say what came of it. Anything else is passed on as it is.
+ * Two refusals of an open by the helper, as a caller hears them. One whose window could not be told from the
+ * browser's others is `inconclusive`, like any call that went out and cannot say what came of it. One that was
+ * held back because an agent holds the foreground is `busy`, as a lease that is held is: nothing was sent, and
+ * `retryable` is the helper's word (false for the caller that holds the foreground itself, which is told to open
+ * the page with `activate`). Anything else is passed on as it is.
  */
 function unconfirmedOpen(error: unknown): unknown {
-  if (!(error instanceof ScreenRefusal) || error.detail?.reason !== 'open_url_unconfirmed') return error
-  return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
+  if (!(error instanceof ScreenRefusal)) return error
+  if (error.detail?.reason === 'open_url_unconfirmed') return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
+  if (error.detail?.reason === 'foreground_held') return new ScreenRefusal('busy', error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: error.detail })
+  return error
 }
 
 /**
@@ -2082,9 +2087,13 @@ export class DesktopSession {
    * (by its source the Chromium family does), so the helper refuses a new window `user_active` while the person is
    * in its way, and watches for the browser under this call's launch watch from right before it asks for the
    * window: what the watch saw is in the reply, and in the refusal of a call that got that far. Only a browser
-   * that is the app in front has its own front window put back in front of the new one. With `activate` the
-   * browser comes forward with the page, under the foreground lease. A browser that is not running is started
-   * first, as `open` starts any app; the windows it shows by itself are a person's.
+   * that is the app in front has its own front window put back in front of the new one. While an agent holds the
+   * foreground nothing watches for an app that comes forward, so the helper refuses a new window in the Chromium
+   * family then (`busy`, `detail.reason: "foreground_held"`), the caller's own hold included. With `activate` the
+   * browser comes forward with the page, under the foreground lease: the lease is taken before the browser is
+   * started or asked, so under another caller's hold the call waits for it and is refused `busy` without it. A
+   * browser that is not running is started first, as `open` starts any app; the windows it shows by itself are a
+   * person's.
    */
   private async openPage(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     // Read first, with nothing looked up: what is no address a browser opens asks nothing of anyone.

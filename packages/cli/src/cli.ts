@@ -62,8 +62,11 @@ Commands
                                         (--no-reuse asks for a new one; three of its own at most, CLARA_SCREEN_OWN_WINDOWS)
                                         without --activate the browser is not asked to come forward. a new window can bring a
                                         Chromium-family browser forward all the same, so it waits for five idle seconds
-                                        (user_active), and unexpectedActivation says when it happened. frontRestored: false:
-                                        the new window is in front of the browser's others, as in a browser that is behind
+                                        (user_active), and unexpectedActivation says when it happened. while an agent holds the
+                                        foreground that browser is asked for no window either (busy, reason foreground_held):
+                                        again once the foreground is free, or with --activate under this caller's own hold.
+                                        frontRestored: false: the new window is in front of the browser's others, as in a
+                                        browser that is behind
                                         occluded: the window is wholly covered, and a Chromium-family browser then has no page
                                         to read. only http and https; this Mac, link-local addresses and the policy file's
                                         protectedHosts are refused. the first open in a browser makes macOS ask a person
