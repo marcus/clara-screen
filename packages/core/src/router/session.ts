@@ -1533,7 +1533,6 @@ export class DesktopSession {
     const info = await this.windowInfo(window)
     const actionClass = this.actClass(info, false)
     await this.authorize(caller, actionClass, info, 'Move or resize window ' + window)
-    const heldBefore = this.leases.holds(window, caller.id)
     const lease = await this.lease(caller, window)
     try {
       const reply = await this.requireHelper().request('window_frame', {
@@ -1553,7 +1552,7 @@ export class DesktopSession {
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window } })
-      if (leftNothing(thrown)) await this.giveBack(caller, lease, heldBefore)
+      if (leftNothing(thrown)) await this.giveBack(caller, lease)
       // A change refused while it was being made names what a person must clear, as a refused act does.
       throw await this.withBlocker(error, window)
     } finally {
@@ -1592,7 +1591,6 @@ export class DesktopSession {
     await this.authorize(caller, actionClass, info, `${action} window ${window}${info.app ? ` of ${info.app}` : ''}`)
     // A close reads the app's other windows too, to tell what it opened instead of closing.
     if (action === 'close') await this.authorize(caller, 'observe.metadata', info)
-    const heldBefore = this.leases.holds(window, caller.id)
     const lease = await this.lease(caller, window)
     try {
       // What its app shows before the press. The window itself may be one the list leaves out (untitled on another
@@ -1630,7 +1628,7 @@ export class DesktopSession {
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window, action } })
-      if (leftNothing(thrown)) await this.giveBack(caller, lease, heldBefore)
+      if (leftNothing(thrown)) await this.giveBack(caller, lease)
       throw error
     } finally {
       this.windowCache.delete(window)
@@ -1846,14 +1844,13 @@ export class DesktopSession {
     // Every input takes a lease first, so a stopped caller is refused here whichever way the input would have gone.
     this.refuseStopped(caller)
     const call = calls.getStore()
-    const previous = this.leases.get(window)
     // A cancelled call does not go on waiting in line, and one that was stopped while it waited hears the same as any other.
     const lease = await this.leases.acquire(window, caller, timeoutMs, call?.cancelled).catch(error => { this.refuseStopped(caller); throw error })
     // The holder is about to use its lease, and it goes on resting on it for as long as the call this is part of runs.
     this.inUse(lease)
     call?.leases.add(lease)
     try { await this.announce(lease, reason) } catch (error) {
-      if (previous !== lease && this.leases.get(window) === lease) this.leases.release(window, caller.id)
+      this.leases.returnUnused(lease)
       throw this.explain(caller, error, lease)
     }
     return lease
@@ -1866,13 +1863,13 @@ export class DesktopSession {
   /**
    * A call that was refused before any of its input went out did nothing in its window, so a lease it took for
    * itself is given back, and the helper is told before the refusal is returned: the caller holds what it held
-   * before the call (`heldBefore`), and the window is free for whoever asks next. A call that sent input, or may
+   * before the call, including any hold shared with a concurrent call. A call that sent input, or may
    * have, keeps the window, so that its caller can look at what the input left. So does a call its client
    * cancelled: it keeps what it took, as `during` says.
    */
-  private async giveBack(caller: Caller, lease: Lease, heldBefore: boolean): Promise<void> {
-    if (heldBefore || this.leases.get(lease.key) !== lease || this.stopOf(caller)) return
-    await this.release(caller, lease.key)
+  private async giveBack(caller: Caller, lease: Lease): Promise<void> {
+    if (this.stopOf(caller) || !this.leases.returnUnused(lease)) return
+    await this.handbacks.get(lease)
   }
   /** The refusal for a caller that may send nothing now: the person stopped it, or its client cancelled this call. */
   private stopOf(caller: Caller): ScreenRefusal | undefined {
@@ -2455,8 +2452,8 @@ export class DesktopSession {
       if (changed(expected.generation, actual.generation) || expected.frame.width !== actual.frame.width || expected.frame.height !== actual.frame.height) {
         throw new ScreenRefusal('stale_generation', `The newly opened window changed generation or size: now ${namedWindows([actual])}.`, { detail: { candidates: candidatesOf([actual]) } })
       }
-      // The helper lists a holder by its id as another client may read it (one short line), so that is what is compared.
-      if ('heldBy' in actual && actual.heldBy && actual.heldBy !== listedAs(caller)) throw new ScreenRefusal('busy', 'Another caller holds the newly opened window.')
+      // Older helpers list the full ID. Current helpers display a shortened name. The helper still arbitrates the lease.
+      if ('heldBy' in actual && actual.heldBy && actual.heldBy !== caller.id && actual.heldBy !== listedAs(caller)) throw new ScreenRefusal('busy', 'Another caller holds the newly opened window.')
     }
     const settleMs = Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS)
     /** The window to bind: the one bound before while it is listed, else the one new window that stays. `shownMs` is how long it took to show. */
@@ -2484,7 +2481,6 @@ export class DesktopSession {
       const start = performance.now()
       const { child, shownMs } = await find(waitBudget(waitMs))
       check(bound ?? child, child)
-      const held = this.leases.holds(child.window, caller.id)
       const lease = await this.lease(caller, child.window, 0)
       try {
         const again = await candidates()
@@ -2513,7 +2509,7 @@ export class DesktopSession {
         if (took) took.bindingMs = Math.max(0, Math.round(performance.now() - start - shownMs))
         return resolved
       } catch (error) {
-        if (!held && this.leases.get(child.window) === lease) await this.release(caller, child.window)
+        await this.giveBack(caller, lease)
         throw error
       }
     }
@@ -2854,7 +2850,6 @@ export class DesktopSession {
     if (request.act === 'dialog' && !this.registry.cdpFor(request.window)) {
       throw new ScreenRefusal('bad_request', `a dialog act answers a JavaScript dialog on a page attached over DevTools, and window ${request.window} has no page attached. In a native window a dialog is a window or sheet of its own: press its button`)
     }
-    const heldBefore = this.leases.holds(request.window, caller.id)
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
@@ -2975,7 +2970,7 @@ export class DesktopSession {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined) } })
       // Refused before anything went out, and nothing was scrolled into view for it: the window is as it was.
-      if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease, heldBefore)
+      if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease)
       throw await this.withBlocker(error, request.window)
     } finally {
       const restored = await leave?.()
@@ -3084,12 +3079,11 @@ export class DesktopSession {
     if (!vla?.configured) throw new ScreenRefusal('vla_unavailable', 'no pointer model endpoint is configured', { detail: { reason: 'unconfigured' } })
     const health = await vla.health()
     if (!health.available) throw new ScreenRefusal('vla_unavailable', `the pointer model is not reachable (${health.reason ?? 'unknown'})`, { retryable: true, detail: { reason: health.reason, ...health.detail } })
-    const heldBefore = this.leases.holds(request.window, caller.id)
     const lease = await this.lease(caller, request.window)
     let foregroundLease: string | undefined
     // The foreground refused (the person said no, another caller has it): the model took no step in the window.
     const leave = foreground ? await this.enterForeground(caller, `pointer model in ${info.app ?? info.title ?? `window ${request.window}`}`, held => { foregroundLease = held.id })
-      .catch(async error => { await this.giveBack(caller, lease, heldBefore); throw error }) : undefined
+      .catch(async error => { await this.giveBack(caller, lease); throw error }) : undefined
     let surface: VlaSurface | undefined
     let refusal: Record<string, unknown> | undefined
     let results: VlaRunResult[] = []
@@ -3108,7 +3102,7 @@ export class DesktopSession {
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
       // The model's view of the window could not be opened, so it took no step in it.
-      if (!surface) await this.giveBack(caller, lease, heldBefore)
+      if (!surface) await this.giveBack(caller, lease)
       if (foreground && error instanceof ScreenRefusal) {
         refusal = { tookFocus: false, focusRestored: null, ...error.detail }
         throw new ScreenRefusal(error.code, error.message, { retryable: error.retryable, detail: refusal })
@@ -3137,7 +3131,6 @@ export class DesktopSession {
     let lease: Lease
     let routed: Intent
     let verify: CheckedRoute['verify']
-    const heldBefore = this.leases.holds(intent.window, caller.id)
     let leased: Lease | undefined
     // Policy decides every route and every read again, but a person answers once per kind of thing in one intent:
     // a yes covers the later routes of the same kind, and a no ends the intent. Input that takes the front or the
@@ -3158,7 +3151,7 @@ export class DesktopSession {
       if (intent.expect !== undefined) verify = await this.prepareVerification(caller, info, intent.expect, 'target' in intent ? intent.target : undefined, approved)
     } catch (error) {
       // Refused before a route was looked at: nothing was sent.
-      if (leased) await this.giveBack(caller, leased, heldBefore)
+      if (leased) await this.giveBack(caller, leased)
       const result = refused(error)
       // A prompt only a person can clear is named even when nothing was attempted.
       const blocker = await this.blockerNow(Number.isInteger(intent.window) ? intent.window : undefined)
@@ -3261,7 +3254,7 @@ export class DesktopSession {
     // Use the same native routes with a per-call delivery guard. Opaque CDP and model
     // operations cannot bind their next input to the target that was approved.
     if (guarded && (!this.registry.helper || info.window < 0)) {
-      await this.giveBack(caller, lease, heldBefore)
+      await this.giveBack(caller, lease)
       const result = refused(new ScreenRefusal('policy_denied', 'Target policy requires native actions'))
       const blocker = await this.blockerNow(intent.window)
       if (blocker) result.blocker = blocker
@@ -3297,7 +3290,7 @@ export class DesktopSession {
       if (why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
     }
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
-    if (!routeRan) await this.giveBack(caller, lease, heldBefore)
+    if (!routeRan) await this.giveBack(caller, lease)
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',

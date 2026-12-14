@@ -4071,6 +4071,39 @@ test('a hold is for a caller that could act in the window: one that policy lets 
   await session.close()
 })
 
+test('an unused lease is returned only when every overlapping acquisition sent nothing', async () => {
+  for (const order of ['refusal first', 'typing first', 'both refused'] as const) {
+    const { session, desktop } = sessionFor()
+    const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
+    const finish = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
+    const request = desktop.request.bind(desktop)
+    let next = 0
+    desktop.request = async (op, fields) => {
+      if (op !== 'act') return request(op, fields)
+      const index = next++
+      started[index]!.resolve()
+      await finish[index]!.promise
+      if (!index || order === 'both refused') throw refusalFromHelper({ ok: false, error: 'stale_ref', detail: 'stale', retryable: true })
+      return { method_used: 'event' }
+    }
+    const click = () => session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' } })
+    const first = assert.rejects(click(), refusal('stale_ref'))
+    await started[0]!.promise
+    const second = order === 'both refused' ? assert.rejects(click(), refusal('stale_ref'))
+      : session.act(alice, { act: 'type', window: MAIL, method: 'event', text: 'hello' })
+    await started[1]!.promise
+    const early = order === 'typing first' ? 1 : 0
+    finish[early]!.resolve()
+    await (early ? second : first)
+    assert.equal(desktop.of('lease_clear').length, 0, order)
+    finish[1 - early]!.resolve()
+    await Promise.all([first, second])
+    assert.equal(session.leases.holds(MAIL, alice.id), order !== 'both refused', order)
+    assert.equal(desktop.of('lease_clear').length, order === 'both refused' ? 1 : 0, order)
+    await session.close()
+  }
+})
+
 test('a call that is refused before any of its input went out leaves no lease behind: its caller holds what it held before', async () => {
   const stale = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stale_ref', detail: 'e3 was read 62 s ago and refs last 60 s; read the window again', retryable: true })
   const tooBusy = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'failed', detail: 'the helper has too many requests in flight; try again shortly', retryable: true })
@@ -8994,6 +9027,18 @@ test('owner-linked panels require a fresh generation and cannot change identity 
 // A window of the app that owns MAIL, as an act in MAIL would open it.
 const opened = (window: number, title: string, width = 480, height = 320) => ({ window, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title, frame: { x: 40, y: 60, width, height }, onscreen: true })
 const without = (desktop: Desktop, window: number): void => { desktop.windows = desktop.windows.filter(w => w.window !== window) }
+
+test('new window binding accepts raw and displayed holder IDs from different helper versions', async () => {
+  const owner = { ...alice, id: 'agent  "long" ' + 'a'.repeat(45) }
+  for (const holder of [owner.id, listedAs(owner), 'other']) {
+    const { desktop, session } = sessionFor({ openSettleMs: 0 })
+    const bind = await session.watchOpened(owner, MAIL)
+    desktop.windows.push({ ...opened(72, 'Sheet'), held_by: holder })
+    if (holder === 'other') await assert.rejects(bind(0), refusal('busy'))
+    else assert.equal((await bind(0)).window, 72)
+    await session.close()
+  }
+})
 
 test('a new window is bound when it stays: one that went is passed over, and one still growing is waited for', async () => {
   // A menu on its way out is listed first and the sheet a moment later: the sheet is the window that stays.

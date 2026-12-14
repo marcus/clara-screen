@@ -58,6 +58,9 @@ export class Leases {
   private queues = new Map<LeaseKey, Waiter[]>()
   private options: LeaseOptions
   private endings = new Set<(lease: Lease, reason: EndReason) => void>()
+  // One claim per acquisition, including joins before either caller resumes after await.
+  // Successful calls keep their claims until explicit release or expiry.
+  private claims = new WeakMap<Lease, number>()
   private count = 0
   constructor(options: LeaseOptions = {}) { this.options = options }
 
@@ -79,7 +82,10 @@ export class Leases {
    */
   acquire(key: LeaseKey, caller: Caller, timeoutMs = 0, cancelled?: AbortSignal): Promise<Lease> {
     const current = this.held.get(key)
-    if (current?.caller.id === caller.id) return Promise.resolve(current)
+    if (current?.caller.id === caller.id) {
+      this.claims.set(current, (this.claims.get(current) ?? 1) + 1)
+      return Promise.resolve(current)
+    }
     const queue = this.queues.get(key) ?? []
     const queued = queue.findIndex(w => w.caller.id === caller.id)
     if (queued >= 0) return Promise.reject(new ScreenRefusal('busy', `${leaseLabel(key)} is already being waited for by this caller`, { retryable: true, detail: { holder: current && shownName(current.caller), position: queued + 1 } }))
@@ -116,6 +122,18 @@ export class Leases {
     if (waiting) throw new ScreenRefusal('others_waiting', `${waiting} waiting for ${leaseLabel(key)}; release it when done instead`, { detail: { waiting } })
     lease.renewed = this.now()
     return lease
+  }
+
+  /** Undo one acquisition that sent nothing. A concurrent or earlier user still owns the same lease. */
+  returnUnused(lease: Lease): boolean {
+    if (this.held.get(lease.key) !== lease) return false
+    const remaining = (this.claims.get(lease) ?? 1) - 1
+    if (remaining > 0) {
+      this.claims.set(lease, remaining)
+      return false
+    }
+    this.end(lease.key, 'released')
+    return true
   }
 
   /** The holder gives a lease back. Refused as `not_held` for anyone else, so one caller cannot free another's window. */
