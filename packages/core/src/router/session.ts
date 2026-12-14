@@ -211,7 +211,10 @@ export interface WindowFrameResult {
 export interface AxOptions extends AxTreeOptions {
   /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
   waitMs?: number
-  /** With `waitMs`: wait until nothing matches instead. Only a fresh, complete read with no match says so. */
+  /**
+   * With `waitMs`: wait until nothing matches instead. Only a fresh, complete read with no match says so. A read is
+   * of what is in view: an element scrolled out of the window is not read, and one with no size is not listed.
+   */
   gone?: boolean
 }
 export interface AxResult {
@@ -221,6 +224,12 @@ export interface AxResult {
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
   /** A `gone` wait held. `windowClosed`: the window itself went, and took the element with it. */
   gone?: true; windowClosed?: true
+  /**
+   * How many elements the read left out, at least: rows of a long list, table or outline scrolled out of view, which
+   * it did not read, and matches that did not fit `maxBytes` (then `truncated` is set too). Beside `gone` it means
+   * that what went may only have scrolled away.
+   */
+  omitted?: number
   /**
    * No look of a `gone` wait found a match: it had gone before the wait began, it had not shown yet when the wait gave
    * up looking for it (NEVER_SEEN_MS, or `waitMs` if that is less), or the filter never matched.
@@ -1138,8 +1147,9 @@ export class DesktopSession {
       if (!matched) throw new ScreenRefusal('timeout', 'The last read found no match, but it was cached, cut short or timed out and cannot show that it is gone. Give ref to read a smaller part, or raise maxBytes.', {
         retryable: true, detail: { ...detail, ...(result.cached ? { cached: true } : {}), ...(result.timedOut ? { timedOut: true } : {}) },
       })
-      // What stayed, so the caller need not read again to see it. A widget collapsed to a line is in the tree all
-      // the same and is never called gone: the refusal says that it may only look so.
+      // What stayed, so the caller need not read again to see it. A widget collapsed to a line is listed all the
+      // same, so the wait does not call it gone: the refusal says that it may only look so. One with no size at all
+      // is not listed by a read, and does count as gone.
       const lines = matchLines(result.text, result.refs)
       const hidden = !result.truncated && lines.length >= result.refs && lines.every(collapsed)
       throw new ScreenRefusal('timeout', 'A matching element was still there when the AX wait budget ended.' + (hidden ? ' What is left is at most one point high or wide, so it may be hidden rather than removed.' : ''), {
@@ -1179,6 +1189,7 @@ export class DesktopSession {
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
+      ...(Number(reply.raw.omitted) > 0 ? { omitted: Number(reply.raw.omitted) } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
     }
   }

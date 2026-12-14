@@ -223,7 +223,7 @@ export const TOOLS: readonly ToolDef[] = [
     name: 'desktop_ax',
     description: 'Read a window as text with element refs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
-      gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read has no match, or the window closes (windowClosed). neverSeen in the reply: no look found a match. A timeout says what is still there.' } } },
+      gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. omitted: rows out of view, not read.' } } },
   },
   {
     name: 'desktop_act',

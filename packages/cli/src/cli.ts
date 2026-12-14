@@ -54,9 +54,10 @@ Commands
                                         --skeleton lists only the containers; --fresh reads past the helper's cache;
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
-                                        --gone waits for no match instead: only a fresh, complete read with none counts,
-                                        or the window closing. neverSeen in the answer: no look found a match, in the
-                                        second the wait gives one to show (less with a shorter --wait-ms).
+                                        --gone waits for no match instead: only a fresh, complete read of what is in view
+                                        with none counts, or the window closing. neverSeen in the answer: no look found a
+                                        match, in the second the wait gives one to show (less with a shorter --wait-ms).
+                                        omitted: rows scrolled out of view that were not read
                                         A timeout says what is still there
                                         --max-bytes is the budget for the text (512 to 65536)
   intent <click|drag|set_field|menu|scroll_until> --window N

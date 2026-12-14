@@ -1439,6 +1439,14 @@ test('an AX gone wait holds only on a fresh, complete read with no match, and a 
       return true
     })
   }
+  // A read lists what is in view. Rows of a long list that it did not read are counted in the answer: the element
+  // may be among them, which is not the same as gone.
+  helper.tree = () => ({ text: '… at least 40 more elements not listed; scroll, or use query or ref\n', refs: 0, cached: false, omitted: 40 })
+  const below = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
+  assert.deepEqual([below.gone, below.omitted, below.truncated], [true, 40, false])
+  assert.equal(((await callTool(rt, 'desktop_ax', { window: 11, query: 'Saving' })) as any).omitted, 40, 'a plain read says so too')
+  helper.tree = () => none
+  assert.equal('omitted' in ((await callTool(rt, wait.name, { ...wait.args, waitMs: 0 })) as object), false, 'nothing left out, nothing said')
   // Time up with the element there: the refusal carries the lines, so no second read is needed to see what stayed.
   helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."\ne9 AXStaticText "Saving a copy"', refs: 2, cached: false })
   await assert.rejects(callTool(rt, wait.name, { ...wait.args, waitMs: 0 }), (e: any) => {
