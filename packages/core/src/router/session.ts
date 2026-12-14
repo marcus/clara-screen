@@ -2091,7 +2091,7 @@ export class DesktopSession {
           if (!(error instanceof ScreenRefusal)) throw error
           const window = opened.window.window
           throw new ScreenRefusal(error.code, `${error.message}. The page was sent to window ${window} before the interruption. Check it before opening the page again`, {
-            retryable: false, detail: { ...error.detail, window, app },
+            retryable: false, detail: { ...error.detail, window, app, pageSent: true },
           })
         }
         await launcher.launch(app, { activate: true })
@@ -2106,9 +2106,10 @@ export class DesktopSession {
       const unknown = refusal instanceof ScreenRefusal && (refusal.code === 'inconclusive' || refusal.detail?.reason === 'delivery_unknown')
       // A refusal that names a window says one of this caller's is there, with or without the page.
       const named = refusal instanceof ScreenRefusal && typeof refusal.detail?.window === 'number' ? { window: refusal.detail.window } : {}
+      const pageSent = refusal instanceof ScreenRefusal ? refusal.detail?.pageSent : undefined
       this.record('screen.open', caller, {
-        actionClass, bundle, effect: unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal),
-        detail: { app, host: address.host, activate, ...named, ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
+        actionClass, bundle, effect: pageSent === true ? 'partial' : unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal),
+        detail: { app, host: address.host, activate, ...named, ...(typeof pageSent === 'boolean' ? { pageSent } : {}), ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
       })
       throw refusal
     } finally { await leave?.() }

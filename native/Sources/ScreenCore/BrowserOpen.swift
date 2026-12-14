@@ -212,6 +212,7 @@ public final class BrowserOpener {
     var extra = stop.extra
     extra["window"] = Int(window)
     extra["app"] = t.name
+    extra["page_sent"] = false
     let said = stop.detail.isEmpty ? stop.code.rawValue : stop.detail
     return ScreenError(stop.code, "\(said). \(t.name) had made window \(window) for this caller by then, and the page was not sent into it: the window is this caller's and shows no page",
                        retryable: stop.retryable, extra: extra)
@@ -360,7 +361,9 @@ public final class BrowserOpener {
             var extra = stop.extra
             extra["window"] = Int(own.window)
             extra["app"] = t.name
-            throw ScreenError(stop.code, "\(stop.detail). The page was sent to window \(own.window) before the interruption. The window was not raised. Check it before opening the page again",
+            extra["page_sent"] = true
+            let said = stop.detail.isEmpty ? stop.code.rawValue : stop.detail
+            throw ScreenError(stop.code, "\(said). The page was sent to window \(own.window) before the interruption. The window was not raised. Check it before opening the page again",
                               retryable: false, extra: extra)
           }
           try? scripting.bringToFront(pid: t.pid, window: own.scripting)

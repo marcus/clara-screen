@@ -518,10 +518,10 @@ test('the focus watch rides with the open, and what it saw reaches the caller, r
   // the stop, it names the window the caller now has, and the trail has both.
   const cut = watching()
   cut.helper.during = f => cut.helper.emit({ event: 'took_focus', launch: f.launch, restored: true })
-  cut.helper.onOpen = () => { throw helperSaid('stopped', 'screen control is stopped. Google Chrome had made window 100 for this caller by then, and the page was not sent into it: the window is this caller\'s and shows no page', '', { window: 100, app: 'Google Chrome' }) }
+  cut.helper.onOpen = () => { throw helperSaid('stopped', 'screen control is stopped. Google Chrome had made window 100 for this caller by then, and the page was not sent into it: the window is this caller\'s and shows no page', '', { window: 100, app: 'Google Chrome', page_sent: false }) }
   const stopped = await refusalOf(cut.session.open(alice, { url: 'https://example.com/', app: 'Google Chrome' }))
   assert.deepEqual([stopped.code, stopped.detail?.window, stopped.detail?.tookFocus, stopped.detail?.focusRestored, /shows no page/.test(stopped.message)], ['stopped', 100, true, true, true])
-  assert.deepEqual(cut.audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.detail?.window, e.detail?.tookFocus, e.detail?.focusRestored]), [['refused', 100, true, true]])
+  assert.deepEqual(cut.audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.detail?.window, e.detail?.pageSent, e.detail?.tookFocus, e.detail?.focusRestored]), [['refused', 100, false, true, true]])
   // Refused before the helper was asked for the page at all: there is nothing to watch for, and the watch is ended.
   const early = watching()
   const hello = early.helper.hello
@@ -565,11 +565,13 @@ test('a browser that is not running is started as any app is, and its own window
 
 test('a stop or lock during navigation prevents the final browser activation', async () => {
   for (const locked of [false, true]) {
-    const { helper, session, launched } = browsing()
+    const { helper, session, launched, audit } = browsing()
     helper.during = () => { helper.hello = { ...helper.hello, locked, armed: locked } }
     const error = await refusalOf(session.open(alice, { url: 'https://example.com/', activate: true }))
     assert.deepEqual([error.code, error.retryable, error.detail?.window], [locked ? 'locked' : 'stopped', false, 100])
     assert.match(error.message, /page was sent/)
+    const record = audit.find(e => e.event === 'screen.open')
+    assert.deepEqual([record?.effect, record?.detail?.pageSent, error.detail?.pageSent], ['partial', true, true])
     assert.deepEqual([launched, helper.of('open_url').length, helper.of('lease_clear').length], [[], 1, 1])
     await session.close()
   }

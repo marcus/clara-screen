@@ -190,6 +190,7 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(landedIn ? { landedIn } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(typeof message.window === 'number' ? { window: message.window } : {}),
+      ...(typeof message.page_sent === 'boolean' ? { pageSent: message.page_sent } : {}),
       ...(message.frame && typeof message.frame === 'object' ? { frame: frameOf(message.frame) } : {}),
       ...(typeof message.app === 'string' ? { app: message.app } : {}),
       ...(typeof message.title === 'string' ? { title: message.title } : {}),
