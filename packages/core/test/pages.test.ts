@@ -148,6 +148,25 @@ test('a box that was a password box stays withheld when the page makes it a text
   assert.deepEqual((await other.outline()).text, 'input "Passphrase" secure filled 10,10 200x24')
 })
 
+test('a credential field that only a label names is read by the label\'s text', async () => {
+  const labelled = (attrs: Record<string, string>, value: string, label: string) => Object.assign(field(attrs, value), { labels: [{ innerText: label }] })
+  const page = formPage([
+    labelled({ type: 'password' }, 'harbour-9-gull', 'Passphrase'),
+    labelled({ autocomplete: 'one-time-code' }, '', 'Code from the desk'),
+    labelled({ type: 'password', placeholder: 'Twelve letters or more' }, 'reef-7-wren', 'New passphrase'),
+    labelled({}, '', 'Passenger'),
+  ])
+  assert.deepEqual((await page.outline()).text.split('\n'), [
+    'input "Passphrase" secure filled 10,10 200x24',
+    'input "Code from the desk" secure empty 10,40 200x24',
+    'input "Twelve letters or more" secure filled 10,70 200x24',
+    'input "" 10,100 200x24',
+  ], 'the label names a credential field that nothing else names; what named a field before still does, and any other field reads as before')
+  // The name the outline prints is one its filters take: the whole name, and text in it.
+  assert.equal((await page.outline({ exactName: 'Passphrase' })).text, 'input "Passphrase" secure filled 10,10 200x24')
+  assert.deepEqual([(await page.outline({ query: 'from the desk' })).total, (await page.outline({ query: 'harbour' })).total], [1, 0])
+})
+
 test('a real page keeps a typed passphrase, one-time code and card number out of the outline and out of a search by name', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
@@ -216,6 +235,14 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
     const unread = await chrome.open(`<!doctype html><title>Ferry booking</title><form><input id="pass" type="password" placeholder="Passphrase"></form>`)
     await unread.send('Runtime.evaluate', { expression: `(() => { const e = document.getElementById('pass'); e.value = 'harbour-9-gull'; e.type = 'text' })()` })
     assert.match((await unread.outline()).text, /^input "harbour-9-gull" /)
+
+    // A password box that only a label names is read by the label's text. A field that is not one reads as before.
+    const odd = await chrome.open(`<!doctype html><title>Ferry booking</title><form>
+      <label for="pw">Passphrase</label><input id="pw" type="password">
+      <label for="who">Passenger</label><input id="who"></form>`)
+    await odd.evaluate('document.getElementById("pw").value = "harbour-9-gull"')
+    const named = (await odd.outline()).text.split('\n').map(line => line.replace(/ \d+,\d+ \d+x\d+$/, ''))
+    assert.deepEqual(named.slice(0, 4), ['label "Passphrase"', 'input "Passphrase" secure filled', 'label "Passenger"', 'input ""'])
   } finally {
     await chrome.stop()
   }

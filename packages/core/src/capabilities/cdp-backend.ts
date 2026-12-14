@@ -263,9 +263,10 @@ const LOCATE = `(q => {
 
 /**
  * Interactive elements of a page, one per line, in the shape of an AX read. A credential field is `secure filled` or
- * `secure empty`, never its value. The filters are applied to every element before the cut: `query` is text a line
- * contains, `role` a role as LOCATE takes it or a tag name, `exactName` the whole name. `lines` are the first that
- * fit in `maxBytes`, and `total` counts every element that passed the filters.
+ * `secure empty`, never its value. Its value cannot name it as another field's does, so when nothing else names it,
+ * its label does. The filters are applied to every element before the cut: `query` is text a line contains, `role`
+ * a role as LOCATE takes it or a tag name, `exactName` the whole name. `lines` are the first that fit in `maxBytes`,
+ * and `total` counts every element that passed the filters.
  */
 const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
@@ -281,7 +282,7 @@ const OUTLINE = `(o => {
     if (!(r.width > 0 && r.height > 0)) continue;
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
-    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : e.value) || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
+    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : e.value) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
     if (typeof o.exactName === 'string' && name !== o.exactName) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;
