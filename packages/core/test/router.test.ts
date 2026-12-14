@@ -5189,7 +5189,7 @@ test('a call that is refused before any of its input went out leaves no lease be
     ['a reason that would be refused again, after one of the keys went', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'a password field has the keyboard now; the other keys were not sent', retryable: false, reason: 'secure_field', combos_sent: 1 })],
     ['a shortcut whose menu item is disabled, which the foreground is asked for next', () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'Save is disabled in the menu bar', retryable: false, reason: 'disabled' })],
     // May be sent again is not the same as sent nothing: these went out, and say so by their reason or their code.
-    // (A helper up to 0.2.1 says `retryable: true` for the first two.)
+    // (A helper up to 0.2.2 says `retryable: true` for the first two.)
     ['a value the control ignored', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'e3 kept its value; the write was ignored', retryable: true, reason: 'write_ignored' })],
     ['a Select All that could not be shown to have selected', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'the text in e3 could not be shown to be selected', retryable: true, reason: 'selection_unconfirmed' })],
     ['a value that is written and not submitted', () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'nothing was submitted: the window is not the key window', retryable: true })],
