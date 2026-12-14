@@ -285,8 +285,8 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // choose names the refusals after which no option was sent and another route may still choose.
   if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
-  // Something else is over the target, so the pointer event was not sent. The same call would be refused again.
-  if (outcome.detail?.helper && outcome.detail.reason === 'covered') return false
+  // The cover stopped the pointer, but an earlier press or key may already have reached the app.
+  if (outcome.detail?.helper && outcome.detail.reason === 'covered') return deliveredWays(outcome.detail).length > 0
   return !TERMINAL.has(outcome.code)
 }
 

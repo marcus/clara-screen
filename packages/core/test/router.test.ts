@@ -442,6 +442,17 @@ test('something over the target ends the intent: no route clicks what covers it'
   const unread = await c.router.run({ verb: 'click', window: MAIL, target: { ref: 'e8' } }, { verify })
   assert.deepEqual([unread.ok, unread.triedBackends, unread.error?.detail?.reason, unread.verification, checks], [false, ['ax', 'window_event'], 'covered', undefined, 0])
 
+  // A cover can also appear after a press reached the control. Check what happened exactly once,
+  // without retrying the click or turning the refusal into a success.
+  const sent = setup()
+  sent.desktop.onAct = () => { throw refusalFromHelper({
+    error: 'failed', reason: 'covered', retryable: false, detail: 'a press was delivered before the cover appeared',
+    tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'event', result: 'covered', delivered: false }],
+  }) }
+  const partial = await sent.router.run({ verb: 'click', window: MAIL, target: { ref: 'e8' } }, { verify })
+  assert.deepEqual([partial.ok, partial.error?.detail?.reason, partial.error?.retryable, partial.verification?.outcome, checks, sent.desktop.acts()],
+    [false, 'covered', false, 'verified', 1, ['press:ax']])
+
   // A refusal that sent nothing lets the next route try, also where the intent carries a check: nothing to press
   // is not a delivery, though the same call would be refused again.
   const d = sessionFor()
