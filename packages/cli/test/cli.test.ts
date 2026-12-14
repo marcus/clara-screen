@@ -45,6 +45,17 @@ async function run(...argv: string[]): Promise<{ code: number; out: string; err:
   return { code, out: text, err: err.join('\n'), json }
 }
 
+/**
+ * Runs a command line that must be refused as it is read, where it can do nothing should that refusal ever be lost:
+ * no installed app for `setup` or `launch-at-login` to start, and a surface on which `open` and `quit` have no
+ * launcher. On this surface's default they would ask the real one for the app that was named.
+ */
+async function runRefused(...argv: string[]): Promise<{ code: number; out: string; err: string }> {
+  const out: string[] = [], err: string[] = [], nowhere = join(scratch, 'no-apps')
+  const code = await main([...OFF, '--surface', 'headless-cdp', ...argv], line => out.push(line), line => err.push(line), { system: nowhere, user: nowhere })
+  return { code, out: out.join('\n'), err: err.join('\n') }
+}
+
 /** Runs the real file with node, the way a person or an agent would. */
 function shell(file: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => execFile(process.execPath, [file, ...args], { env: ENV, timeout: 20_000 }, (error, stdout, stderr) => resolve({ code: error ? Number((error as { code?: number }).code ?? 1) : 0, stdout, stderr })))
@@ -2407,7 +2418,7 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
 })
 
 test('a command refuses an option it does not take, with the nearest it does, and exits 2', async () => {
-  const stray = async (...argv: string[]) => { const result = await run(...OFF, ...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err }
+  const stray = async (...argv: string[]) => { const result = await runRefused(...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err }
   assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --on-screen-only and the options every command does\nRun clara-screen help for the commands.')
   assert.match(await stray('ax', '--window', '11', '--exact_name', 'Save'), /ax does not take --exact_name \(did you mean --exact-name\?\)\. It takes --window, --query, /)
   assert.match(await stray('ax', '--window', '11', '--exactName', 'Save', '--refresh', '1'), /--exactName \(did you mean --exact-name\?\), --refresh \(did you mean --fresh\?\)/)
@@ -2446,7 +2457,7 @@ test('a command refuses an option it does not take, with the nearest it does, an
 })
 
 test('a word a command does not take, a value on a switch and an aim given twice are refused, not dropped', async () => {
-  const stray = async (...argv: string[]) => { const result = await run(...OFF, ...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err.split('\n')[0] }
+  const stray = async (...argv: string[]) => { const result = await runRefused(...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err.split('\n')[0] }
   // The word was dropped and every window listed, with exit 0.
   assert.equal(await stray('windows', 'Timetable'), 'clara-screen: windows takes no word after it, not Timetable. Filter by app with --app')
   assert.equal(await stray('call', 'desktop_windows', '{"app":"Timetable"}'), 'clara-screen: call takes one word after it, the tool, not {"app":"Timetable"}. The tool\'s arguments go in --args \'{...}\'')
@@ -2470,6 +2481,12 @@ test('a word a command does not take, a value on a switch and an aim given twice
   assert.equal(await stray('health', '--force=maybe'), 'clara-screen: --force expects true or false')
   assert.equal(await stray('look', '--window', '11', '--annotate=yes'), 'clara-screen: --annotate expects true or false')
   assert.equal(await stray('windows', '--on-screen-only=0'), 'clara-screen: --on-screen-only expects true or false')
+  // Nothing is not a number: it was read as 0, and sent as that count, that distance or that window.
+  assert.equal(await stray('act', 'click', '--window', '11', '--target', 'e3', '--count', ''), 'clara-screen: --count must be a number')
+  assert.equal(await stray('act', 'scroll', '--window', '11', '--target', 'point:1,2', '--dy', ' '), 'clara-screen: --dy must be a number')
+  assert.equal(await stray('look', '--window', ''), 'clara-screen: --window must be a number')
+  assert.equal(await stray('ax', '--window', '11', '--query', 'Save', '--wait-ms='), 'clara-screen: --wait-ms must be a number')
+  assert.deepEqual(toolCall(['act', 'scroll'], { window: '11', target: 'point:1,2', dx: '0', dy: ' 3 ' }).args, { act: 'scroll', window: 11, target: { point: { x: 1, y: 2 } }, dx: 0, dy: 3 }, 'a 0 that is written is a 0')
   // --from is another name for --target on an act drag: with both, the second was dropped. No other act has a start.
   assert.equal(await stray('act', 'drag', '--window', '11', '--target', 'e1', '--from', 'e2', '--to', 'e3'), 'clara-screen: act takes --target or --from, another name for it, not both')
   assert.equal(await stray('act', 'click', '--window', '11', '--from', 'e1'), 'clara-screen: act click does not take --from, the start of a drag. Aim with --target')

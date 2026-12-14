@@ -239,8 +239,9 @@ function installOptions({ positional, flags }: Parsed) {
 const number = (flags: Parsed['flags'], name: string): number | undefined => {
   const v = text(flags, name)
   if (v === undefined) return undefined
+  // Nothing, or a blank, is not a number: Number reads it as 0, which is a count, a wait or a window of its own.
   const n = Number(v)
-  if (!Number.isFinite(n)) throw new UsageError(`--${name} must be a number`)
+  if (!v.trim() || !Number.isFinite(n)) throw new UsageError(`--${name} must be a number`)
   return n
 }
 const json = (value: string, name: string): unknown => { try { return JSON.parse(value) } catch { throw new UsageError(`--${name} must be JSON`) } }
