@@ -651,6 +651,9 @@ const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(k
 const aims = (keys: readonly string[]): Record<string, string> => Object.fromEntries(keys.map(key => [key, 'target']))
 /** What spelling cannot tell about a key a tool does not take: the other tool's word for what to do, or an aim given beside target instead of in it. */
 const MEANT: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  // A wait is waitMs on the two tools that wait for a match, whatever the others call theirs, and a title is asked for by a part of it.
+  desktop_windows: { title: 'titleContains', timeoutMs: 'waitMs' },
+  desktop_ax: { timeoutMs: 'waitMs' },
   desktop_act: { ...aims(ACT_TARGET), verb: 'act', from: 'target' },
   desktop_intent: { ...aims(INTENT_TARGET), act: 'verb' },
 }

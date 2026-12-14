@@ -2361,6 +2361,9 @@ test('a refusal names the key plainly meant: a typo, another spelling, an aim be
   assert.deepEqual(await meant('desktop_ax', { window: 11, exactname: 'Save', waitms: 100, Fresh: true }), { exactname: 'exactName', waitms: 'waitMs', Fresh: 'fresh' })
   assert.deepEqual(await meant('desktop_look', { window: 11, crops: '0,0,10,10', annotated: true }), { crops: 'crop', annotated: 'annotate' })
   assert.deepEqual(await meant('desktop_open', { app: 'Timetable', timeout: 500 }), { timeout: 'timeoutMs' })
+  // A wait is waitMs on the two tools that wait for a match, and a title is asked for by a part of it.
+  assert.deepEqual(await meant('desktop_windows', { title: 'Export', timeoutMs: 500 }), { title: 'titleContains', timeoutMs: 'waitMs' })
+  assert.deepEqual(await meant('desktop_ax', { window: 11, query: 'Save', timeoutMs: 500 }), { timeoutMs: 'waitMs' })
   assert.deepEqual(await meant('desktop_batch', { steps: [{ tool: 'desktop_health' }], continue_on_error: true }), { continue_on_error: 'continueOnError' })
   // The aim of an act is its target: a ref beside it would be lost, and the keys would go to whatever has the focus.
   const aimless = await refusal(callTool(rt, 'desktop_act', { act: 'type', window: 11, text: 'two returns, please', ref: 'e5' }))
