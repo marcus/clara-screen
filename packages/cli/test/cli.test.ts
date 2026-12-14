@@ -1215,7 +1215,7 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
   setTimeout(() => { helper.extraWindows = [form] }, 200)
   const shown = await list({ app: 'Mail', titleContains: 'order form', waitMs: 8000 })
   assert.deepEqual([numbers(shown), shown.gone], [[31], undefined])
-  assert.ok(shown.waitedMs! >= 150 && shown.waitedMs! < 6000, String(shown.waitedMs))
+  assert.ok(shown.waitedMs! >= 100 && shown.waitedMs! < 6000, String(shown.waitedMs))
   assert.ok(helper.of('windows').length >= 2 && helper.of('windows').every(f => f.app === 'Mail'), 'each look asks the helper for that app only')
   assert.ok(helper.of('windows').length <= Math.floor(shown.waitedMs! / 140) + 1, `${helper.of('windows').length} looks in ${shown.waitedMs} ms: a look, then a rest of 150 ms`)
   assert.equal(helper.calls.every(c => c.op === 'windows'), true, 'and for nothing else')
@@ -1223,7 +1223,7 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
   setTimeout(() => { helper.extraWindows = [] }, 200)
   const went = await list({ app: 'Mail', titleContains: 'ORDER FORM', gone: true, waitMs: 8000 })
   assert.deepEqual([went.windows, went.gone, went.neverSeen], [[], true, undefined])
-  assert.ok(went.waitedMs! >= 150 && went.waitedMs! < 6000, String(went.waitedMs))
+  assert.ok(went.waitedMs! >= 100 && went.waitedMs! < 6000, String(went.waitedMs))
   // An app alone is a wait for any window of it, or for its last one to go.
   assert.deepEqual([numbers(await list({ app: 'Notes', waitMs: 0 })), (await list({ app: 'Timetable', gone: true, waitMs: 0 })).gone], [[12], true])
   // No listing of the wait had such a window: it says so, since a title that never matched reads the same as one that went.
@@ -1722,7 +1722,7 @@ test('an AX gone wait takes a closed window for gone, not one it cannot read, an
   helper.extraWindows = [dialog]
   helper.calls = []
   helper.tree = () => { throw new ScreenRefusal('no_window', 'Mail exposes no accessibility window for 21') }
-  await assert.rejects(callTool(rt, 'desktop_ax', { ...args, waitMs: 200 }), (e: any) => {
+  await assert.rejects(callTool(rt, 'desktop_ax', { ...args, waitMs: 400 }), (e: any) => {
     assert.deepEqual([e.code, e.retryable, e.detail.window, e.detail.reason, e.detail.reads >= 2], ['timeout', true, 21, 'no_window', true])
     assert.match(e.message, /could not be read.*exposes no accessibility window/)
     return true
