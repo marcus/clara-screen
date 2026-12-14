@@ -119,6 +119,8 @@ export const CONNECTION_LOST = 'connection_lost'
 const WENT_AWAY = 'Clara Screen went away'
 const NOT_RUNNING = 'Clara Screen is not running'
 const NOT_CONNECTED = 'Clara Screen is not connected'
+/** What the port says of a request it never wrote, beside the sentence that says why: nothing was sent. */
+const NOT_SENT = 'not_sent'
 
 /**
  * Whether a request reached the helper and its answer never came: the helper did not answer in time, or the
@@ -132,12 +134,12 @@ export function replyLost(error: unknown): boolean {
 
 /**
  * Whether a request was never written to the helper: the helper is not running, or it went away before the line went
- * out. The port says so itself, in these words, and calls it retryable: nothing was done, whatever was asked. A reply
- * that was lost is not this (see `replyLost`), and neither is anything the helper answered.
+ * out. The port says so itself, by the reason `not_sent`, and calls it retryable: nothing was done, whatever was
+ * asked. Its sentence says which of the three it was and is not read here. A reply that was lost is not this (see
+ * `replyLost`), and neither is anything the helper answered.
  */
-export function neverWritten(refusal: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> }): boolean {
-  if (refusal.code !== 'unavailable' || refusal.retryable !== true || refusal.detail?.helper === true) return false
-  return refusal.message === NOT_CONNECTED || refusal.message.startsWith(`${NOT_RUNNING} (`) || refusal.message.startsWith(`${WENT_AWAY} before `)
+export function neverWritten(refusal: { code: string; retryable?: boolean; detail?: Record<string, unknown> }): boolean {
+  return refusal.code === 'unavailable' && refusal.retryable === true && refusal.detail?.helper !== true && refusal.detail?.reason === NOT_SENT
 }
 
 /**
@@ -146,8 +148,8 @@ export function neverWritten(refusal: { code: string; message: string; retryable
  * would go the same way again. So it says what was sent and why, and it is marked as an act that was kept from
  * pasting. `typesOver`: the helper replaces a field's text by keys (`set_value_keys`), so for a value that went as
  * the plain write `event` is a way on, and the sentence names it; an older one answers that with the plain write
- * again. Only what the helper answered: a request that was never written keeps its words, which `neverWritten`
- * reads, and so does a reply that was lost.
+ * again. Only what the helper answered: a request that was never written is passed on as it is, with the reason
+ * that `neverWritten` reads, and so is a reply that was lost.
  */
 function sentInPlaceOfAuto(error: unknown, method: string, typesOver: boolean): unknown {
   if (!(error instanceof ScreenRefusal) || error.detail?.helper !== true) return error
@@ -331,7 +333,7 @@ export class SocketHelperPort implements HelperPort {
   async request(op: string, fields: Record<string, unknown> = {}, timeoutMs = REQUEST_MS): Promise<HelperReply> {
     // Nothing has been written yet, so connecting first cannot send this call twice.
     if (!this.ready && !(await this.connect())) {
-      throw new ScreenRefusal('unavailable', `${NOT_RUNNING} (${this.error ?? 'no connection'}) at ${this.path}`, { retryable: true })
+      throw new ScreenRefusal('unavailable', `${NOT_RUNNING} (${this.error ?? 'no connection'}) at ${this.path}`, { retryable: true, detail: { reason: NOT_SENT } })
     }
     return this.send(op, fields, timeoutMs)
   }
@@ -388,7 +390,7 @@ export class SocketHelperPort implements HelperPort {
 
   private send(op: string, fields: Record<string, unknown>, timeoutMs: number): Promise<HelperReply> {
     const socket = this.socket
-    if (!socket) return Promise.reject(new ScreenRefusal('unavailable', NOT_CONNECTED, { retryable: true }))
+    if (!socket) return Promise.reject(new ScreenRefusal('unavailable', NOT_CONNECTED, { retryable: true, detail: { reason: NOT_SENT } }))
     const id = ++this.next
     const line = JSON.stringify({ ...fields, id, op }) + '\n'
     // Match the native socket's request limit before an oversized write can drop the connection.
@@ -413,7 +415,7 @@ export class SocketHelperPort implements HelperPort {
       // neighbours, and that write's error does not say which of them arrived whole: it is left to `failAll()`.
       const alone = socket.writableLength === 0
       socket.write(line, error => {
-        if (error && alone) this.pending.get(id)?.reject(new ScreenRefusal('unavailable', `${WENT_AWAY} before ${name} was sent (${(error as NodeJS.ErrnoException).code ?? error.message})`, { retryable: true }))
+        if (error && alone) this.pending.get(id)?.reject(new ScreenRefusal('unavailable', `${WENT_AWAY} before ${name} was sent (${(error as NodeJS.ErrnoException).code ?? error.message})`, { retryable: true, detail: { reason: NOT_SENT } }))
       })
     })
   }

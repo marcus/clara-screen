@@ -380,7 +380,7 @@ test('a lost reply to an op that puts input on the desktop is not retryable and 
   // A helper that was never reached was never sent the act: that is still safe to try again.
   const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
   const unreached = await none.request('act', { act: 'type', text: 'Harbour' }).catch(e => e) as ScreenRefusal
-  assert.deepEqual(shape(unreached), ['unavailable', true, undefined, undefined])
+  assert.deepEqual(shape(unreached), ['unavailable', true, 'not_sent', undefined])
   assert.match(unreached.message, /^Clara Screen is not running \(/)
   assert.equal(neverWritten(unreached), true)
   // And so is a refusal the helper itself sent: it says what happened. That is an answer, not a request left unwritten.
@@ -403,27 +403,34 @@ test('an act the socket refused to write was never sent, so it stays retryable',
     await port.request('windows')
     // The next request is written into the dead connection. The write fails under the client, so nothing was sent.
     const never = await port.request('act', { act: 'type', window: 11, text: 'Harbour Island' }).catch(e => e)
-    assert.deepEqual(shape(never), ['unavailable', true, undefined])
+    assert.deepEqual(shape(never), ['unavailable', true, { reason: 'not_sent' }])
     assert.match((never as ScreenRefusal).message, /^Clara Screen went away before the act was sent \(E[A-Z]+\)$/)
     assert.deepEqual(seen, ['hello', 'windows'], 'no helper was sent the act')
     // A read says the same under its own name, and the port connects again for the next call.
     assert.equal(await port.connect(), true)
     await port.request('windows')
     const read = await port.request('ax_tree', { window: 11 }).catch(e => e)
-    assert.deepEqual(shape(read), ['unavailable', true, undefined])
+    assert.deepEqual(shape(read), ['unavailable', true, { reason: 'not_sent' }])
     assert.match((read as ScreenRefusal).message, /^Clara Screen went away before ax_tree was sent \(E[A-Z]+\)$/)
 
     // A port that was closed refuses the write before it starts: that act was not sent either.
     assert.equal(await port.connect(), true)
     port.close()
     const closed = await port.request('act', { act: 'press', window: 11 }).catch(e => e)
-    assert.deepEqual(shape(closed), ['unavailable', true, undefined])
+    assert.deepEqual(shape(closed), ['unavailable', true, { reason: 'not_sent' }])
     assert.match((closed as ScreenRefusal).message, /^Clara Screen went away before the act was sent \(ERR_STREAM_DESTROYED\)$/)
     assert.deepEqual(seen.filter(op => op === 'act'), [])
     // The port says which of its refusals these are: the router asks before it reads a postcondition.
     assert.deepEqual([never, read, closed].map(e => neverWritten(e)), [true, true, true])
-    // The third of the port's sentences for it, for a socket that is gone before the request is made.
-    assert.equal(neverWritten(new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true })), true)
+    // The third place it says so is a request made with no socket at all. Nothing in the port's own flow gets there,
+    // so its private send is called as it is.
+    const bare = new SocketHelperPort({ path: helper.path }) as unknown as { send(op: string, fields: Record<string, unknown>, timeoutMs: number): Promise<unknown> }
+    const unconnected = await bare.send('act', { act: 'press', window: 11 }, 50).catch(e => e) as ScreenRefusal
+    assert.deepEqual([shape(unconnected), unconnected.message, neverWritten(unconnected)], [['unavailable', true, { reason: 'not_sent' }], 'Clara Screen is not connected', true])
+    // The reason says it, not the words: one of the sentences without it is not taken for a request left unwritten,
+    // and a refusal the helper sent is an answer whatever reason it names.
+    assert.equal(neverWritten(new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true })), false)
+    assert.equal(neverWritten(refusalFromHelper({ error: 'failed', detail: 'nothing was sent', retryable: true, reason: 'not_sent' })), false)
   } finally { port.close(); await helper.close() }
 })
 
@@ -620,7 +627,7 @@ test('an act that was never written stays retryable with an expect: nothing is c
     // port's own, and the same call is safe to send again.
     leave = true
     const typed = await session.act(caller, { act: 'type', window: 11, text: 'Harbour Island', expect: { ax: { exactName: 'Passenger', valueChanged: true }, waitMs: 100 } }).catch(e => e) as ScreenRefusal
-    assert.deepEqual([typed.code, typed.retryable, typed.detail?.reason, acts], ['unavailable', true, undefined, []])
+    assert.deepEqual([typed.code, typed.retryable, typed.detail?.reason, acts], ['unavailable', true, 'not_sent', []])
     assert.match(typed.message, unsent)
 
     // An intent without an expect goes on to its next route, which finds the helper back and clicks once.
@@ -637,14 +644,16 @@ test('an act that was never written stays retryable with an expect: nothing is c
     assert.match(checked.attempts[0]!.message ?? '', unsent)
     assert.equal(checked.verification?.outcome, 'verified')
 
-    // The helper stays away: every route after the first is refused before it writes, in the port's other words for
-    // it. The intent's error is that refusal as it is, retryable, with or without an expect.
+    // The helper stays away: the next route is refused before it writes, in the port's other words for it. The
+    // intent's error is that refusal as it is, retryable, with or without an expect. The route that takes the front
+    // is not asked for: the port tries the helper once more for it, and it is still away.
     for (const expect of [undefined, { ax: { exactName: 'Book', exists: true }, waitMs: 100 }]) {
       acts = []; leave = true; back = false
       const away = await session.intent(caller, { verb: 'click', window: 11, target: 'Book', ...(expect ? { expect } : {}) })
-      assert.deepEqual([away.ok, away.error?.code, away.error?.retryable, away.error?.detail?.reason, away.verification, acts], [false, 'unavailable', true, undefined, undefined, []], JSON.stringify(expect))
+      assert.deepEqual([away.ok, away.error?.code, away.error?.retryable, away.error?.detail?.reason, away.verification, acts], [false, 'unavailable', true, 'not_sent', undefined, []], JSON.stringify(expect) ?? 'no expect')
       assert.match(away.error?.message ?? '', /^Clara Screen is not running \(/)
       assert.match(away.attempts[0]!.message ?? '', unsent)
+      assert.deepEqual([away.triedBackends, away.skipped.find(s => s.backend === 'foreground')?.reason], [['ax', 'window_event'], 'Clara Screen is still not running, so the front was not asked for'], JSON.stringify(expect) ?? 'no expect')
       await listen()
     }
   } finally { await session.close(); real.close(); await helper.close() }
@@ -900,9 +909,9 @@ test('an act that may not paste goes as asked to a helper that reads paste false
     const asSaid = await ignores(request)
     assert.deepEqual([asSaid?.detail?.pasteWithheld, asSaid?.message.includes('in place of auto')], [undefined, false])
   }
-  // A request that was never written keeps the words it is known by.
-  const unwritten = await refusing(() => new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }))({ ...field, act: 'type', text: address, paste: false })
-  assert.deepEqual([unwritten?.message, neverWritten(unwritten!), unwritten?.detail], ['Clara Screen is not connected', true, undefined])
+  // A request that was never written keeps the reason it is known by, and its words.
+  const unwritten = await refusing(() => new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true, detail: { reason: 'not_sent' } }))({ ...field, act: 'type', text: address, paste: false })
+  assert.deepEqual([unwritten?.message, neverWritten(unwritten!), unwritten?.detail], ['Clara Screen is not connected', true, { reason: 'not_sent' }])
 
   // ax and event never paste, so they go as asked and nothing is marked.
   for (const method of ['ax', 'event'] as const) {

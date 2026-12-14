@@ -469,6 +469,8 @@ export class IntentRouter {
     // Ways of clicking that an earlier route's refusal lists as delivered. A route that would send the same thing
     // again is passed over, so an intent adds no activation to what the act already limited.
     const delivered = new Set<string>()
+    // The route before this one found the helper away and wrote nothing (see neverWritten).
+    let away = false
     for (const step of plan) {
       const route = routes[step]
       if (!route) continue
@@ -488,6 +490,12 @@ export class IntentRouter {
         skipped.push({ backend: step, reason: skip.reason })
         // What an explicit strategy reports when its route cannot even be attempted.
         if (!skipError || skip.code === 'vla_unavailable') skipError = { code: skip.code ?? 'unavailable', message: skip.reason }
+        continue
+      }
+      // A route that takes the front asks a person for it first. Right after a route that found the helper away, it
+      // is asked for only when the helper answers again: its input could not be sent either.
+      if (away && (step === 'foreground' || step === 'vla+foreground') && !(await this.helperThere())) {
+        skipped.push({ backend: step, reason: 'Clara Screen is still not running, so the front was not asked for' })
         continue
       }
       // Keep each trace once, even when another backend takes over the result.
@@ -559,6 +567,7 @@ export class IntentRouter {
       attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message, ...(Object.keys(pasteboard).length ? { detail: pasteboard } : {}) })
       for (const sent of deliveredWays(outcome.detail)) delivered.add(sent)
       error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
+      away = neverWritten(outcome)
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
       if (ctx.guarded && ['policy_denied', 'approval_denied', 'approval_unavailable', 'stale_ref', 'stale_generation', 'no_grant', 'timeout'].includes(outcome.code)) break
@@ -617,6 +626,13 @@ export class IntentRouter {
   // Shared pieces
 
   private helperWindow(window: number): boolean { return window >= 0 && this.registry.helper !== undefined }
+
+  /** Whether the helper answers now. A port that lost its connection tries once to connect again. */
+  private async helperThere(): Promise<boolean> {
+    const port = this.registry.helper?.port
+    if (!port) return false
+    try { return await port.connect?.() ?? port.state().connected } catch { return false }
+  }
 
   /**
    * What a click by the accessibility route that reported `no_effect` had nothing to do for, marked on its receipt:
