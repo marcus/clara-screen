@@ -1,0 +1,58 @@
+name: Hosted proofs
+
+# A fixed shell around native/proof/hosted/run.sh. What is looked at, built
+# and proven on the runner is decided by that script and the files beside it
+# (native/proof/README.md), so this file does not change when they do.
+#
+# The job reads the repository, sets up the Node version CI uses, runs that
+# one script on a disposable hosted macOS runner and keeps one folder of
+# results. It holds no secret and no write permission.
+#
+# It starts when a pull request changes this file or something under
+# native/proof/hosted, and when started by hand, so no other pull request
+# waits for a runner behind it.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/hosted-proofs.yml
+      - native/proof/hosted/**
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Runner image
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-26
+          - macos-15
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ${{ inputs.image || 'macos-latest' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+      - name: Run native/proof/hosted/run.sh
+        run: bash native/proof/hosted/run.sh "$RUNNER_TEMP/hosted-proofs"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hosted-proofs
+          path: ${{ runner.temp }}/hosted-proofs
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30
