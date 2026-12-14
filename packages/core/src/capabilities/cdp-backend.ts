@@ -274,6 +274,11 @@ const LOCATE = `(q => {
  * its label does. The filters are applied to every element before the cut: `query` is text a line contains, `role`
  * a role as LOCATE takes it or a tag name, `exactName` the whole name. `lines` are the first that fit in `maxBytes`,
  * and `total` counts every element that passed the filters.
+ *
+ * This reads the top document's own tree: nothing inside a frame or a shadow root is listed, and LOCATE finds
+ * nothing there. A read that goes into them must take its test from SECRET_FIELD and never from the markup alone:
+ * run it in each frame's document, since what is kept of a password box is kept with its document, and note and
+ * watch the boxes of each shadow root as well, since neither `querySelectorAll` nor the watcher crosses into one.
  */
 const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
