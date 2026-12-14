@@ -33,7 +33,7 @@ import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
-import { actAudit, actRefusal } from './act-audit.ts'
+import { actAudit, actRefusal, refusalAudit } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, revealAndTrack, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
@@ -911,6 +911,9 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
  * Each client (an MCP server, a CLI process) has a lease table of its own, so only the helper sees two of them
  * after one window. Its refusal of a window another client holds is the `busy` a window held in this process gets:
  * retryable, with the holder and the time its lease has left unless it is renewed.
+ *
+ * The sentence is the helper's, and as a `busy` it is one the audit trail keeps (act-audit.ts, OWN_WORDS). It gives
+ * the window's number, the other caller's name and the seconds left, and nothing a window shows.
  */
 function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
   if (!(error instanceof ScreenRefusal) || error.code !== 'not_leased' || typeof error.detail?.holderId !== 'string') return undefined
@@ -1490,7 +1493,7 @@ export class DesktopSession {
       return { window, ok: matched, before, after, requested, moved, resized, effect, ...(blocker ? { blocker } : {}) }
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease)
-      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window } })
+      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: refusalAudit(error), detail: { window } })
       // A change refused while it was being made names what a person must clear, as a refused act does.
       throw await this.withBlocker(error, window)
     } finally {
@@ -1565,7 +1568,7 @@ export class DesktopSession {
       return { window, ok, action, closed, minimized, effect, ...(opened ? { windows: opened } : {}) }
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease)
-      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window, action } })
+      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: refusalAudit(error), detail: { window, action } })
       throw error
     } finally {
       this.windowCache.delete(window)
@@ -1630,7 +1633,7 @@ export class DesktopSession {
       await launcher.launch(app, { activate })
     } catch (error) {
       await watch?.cancel()
-      this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
+      this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(error), detail: { app, activate } })
       throw error
     } finally { await leave?.() }
     // The first window of a starting app may be its splash screen: the answer is what stays, by the rule a batch
@@ -1698,7 +1701,7 @@ export class DesktopSession {
     }
     if (!launcher.quit) throw new ScreenRefusal('unavailable', 'this launcher cannot quit apps', { detail: { reason: 'no_quit' } })
     try { await this.launchStop(caller); await launcher.quit(bundle) } catch (error) {
-      this.record('screen.quit', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app } })
+      this.record('screen.quit', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(error), detail: { app } })
       throw error
     }
     const deadline = Date.now() + Math.max(0, request.timeoutMs ?? QUIT_TIMEOUT_MS)
@@ -3023,7 +3026,7 @@ export class DesktopSession {
       // A prompt only a person can clear is named even when nothing was attempted.
       const blocker = await this.blockerNow(Number.isInteger(intent.window) ? intent.window : undefined)
       if (blocker) result.blocker = blocker
-      this.record('intent.result', caller, { effect: 'refused', reason: this.policy.requiresFacts ? result.error?.code : result.error?.message, detail: { verb: intent.verb, window: intent.window, code: result.error?.code } })
+      this.record('intent.result', caller, { effect: 'refused', reason: this.policy.requiresFacts ? result.error?.code : result.error && refusalAudit(result.error, intent), detail: { verb: intent.verb, window: intent.window, code: result.error?.code } })
       return result
     }
     const guarded = this.policy.requiresFacts
@@ -3152,7 +3155,7 @@ export class DesktopSession {
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',
-      ...(result.error ? { reason: guarded ? result.error.code : result.error.message } : {}),
+      ...(result.error ? { reason: guarded ? result.error.code : refusalAudit(result.error, intent) } : {}),
       detail: { verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs, ...(result.blocker ? { blocker: result.blocker.kind } : {}) },
     })
     return result

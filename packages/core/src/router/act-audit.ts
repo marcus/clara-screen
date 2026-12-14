@@ -86,10 +86,17 @@ const ADDRESS_OR_PATH: readonly RegExp[] = [
 /** Whether a text reads like an address or a path. It takes a text of any length, which is how its test times it. */
 export const readsLikeAddressOrPath = (text: string): boolean => ADDRESS_OR_PATH.some(test => test.test(text))
 
-/** On-screen text short enough for a log line, or nothing when it should not be kept at all. */
+/**
+ * On-screen text short enough for a log line, or nothing when it should not be kept at all.
+ *
+ * A label that goes on past what is read is judged by its start alone, and a path can be told only by its end: a
+ * folder and a long file name, with the extension past the part read. So a label that long is not kept when the
+ * part read has a slash in it.
+ */
 function shortLabel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
-  const text = lead(value)
+  const read = lead(value, AUDIT_LABEL_READ + 1), text = read.slice(0, AUDIT_LABEL_READ)
+  if (read.length > AUDIT_LABEL_READ && text.includes('/')) return undefined
   return text && !readsLikeAddressOrPath(text) ? clip(text) : undefined
 }
 
@@ -342,4 +349,20 @@ export function actRefusal(request: SessionActRequest, error: unknown): string {
     const code = codeWord(error.code) ?? 'refused', reason = codeWord(detail.reason)
     return reason ? `${code}: ${reason}` : code
   } catch { return 'refused' }
+}
+
+/**
+ * Why anything else was refused, as an ordinary session's trail keeps it: an intent, a window moved or closed, an
+ * app started or asked to quit. The rule is the one for an act (actRefusal), since the same helper and the same
+ * page write these sentences. `error` is what was thrown, or the error a result carries: an intent that fails
+ * answers with one and throws nothing. `request` is what the caller sent, for the refs it may be quoted by.
+ */
+export function refusalAudit(error: unknown, request: object = {}): string {
+  let refused = error
+  try {
+    if (!(error instanceof Error) && isObject(error) && typeof error.code === 'string' && typeof error.message === 'string') {
+      refused = new ScreenRefusal(error.code as ScreenRefusal['code'], error.message, isObject(error.detail) ? { detail: error.detail } : {})
+    }
+  } catch { /* judged as it came */ }
+  return actRefusal(request as SessionActRequest, refused)
 }
