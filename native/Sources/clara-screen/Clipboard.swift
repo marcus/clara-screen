@@ -35,15 +35,21 @@ struct Clipboard {
   // AppKit's pasteboard is not built for two threads: a change count read on one thread while another declares
   // types or restores can crash inside AppKit. Requests run on several threads, and the reads of the count around
   // every act do not take the gate. So every use of a board in this process goes through `onBoard`. It is held
-  // for one call or one short sequence, never across a send, a paste press or a sleep, and it is recursive
-  // because one sequence calls another.
+  // for one call or one short sequence, never across a send, a paste press or a sleep. No section calls another
+  // today; the lock is recursive so that one that ever does cannot wait for itself.
   //
-  // A section is short unless it reads data: a large board, or one whose owner supplies its data late, can take
-  // seconds to save. Only an operation that holds the gate reads data, and it waits for the lock. Everything else
-  // (the count around an act, the checks before a paste) gives up after `moment`, so no caller's act ever waits
-  // for another caller's clipboard.
+  // A section is short unless it reads data from an owner that supplies it late: AppKit waits for such an owner,
+  // up to two minutes for one that never answers. Only an operation that holds the gate reads data, and it waits
+  // for the lock. Everything else (the count around an act, the checks before a paste, a Copy in this app's own
+  // windows) waits `moment` at most, and not at all behind a section that has already run that long, so no
+  // caller's act is held up by another caller's clipboard.
   private static let boardLock = NSRecursiveLock()
   static let moment: TimeInterval = 0.05
+  /// When the section that holds the board began, and how deep it is nested. Its own small lock: it is read by
+  /// callers that must not wait for the board.
+  private static let clock = NSLock()
+  private static var heldSince: TimeInterval?
+  private static var depth = 0
   private let board: NSPasteboard
   private let maxBytes: Int
   private let pause: () -> Void
@@ -62,22 +68,54 @@ struct Clipboard {
 
   static func onBoard<T>(_ body: () throws -> T) rethrows -> T {
     boardLock.lock()
-    defer { boardLock.unlock() }
+    entered()
+    defer { left(); boardLock.unlock() }
     return try body()
   }
 
   /// As `onBoard` for a caller that does not hold the gate: nil when an operation keeps the board longer than
-  /// `moment`.
+  /// `moment`. A section that has already run that long is reading late data and will not end soon, so nothing
+  /// queues behind it: the answer is nil at once.
   static func onBoardIfFree<T>(_ body: () throws -> T) rethrows -> T? {
-    guard boardLock.lock(before: Date().addingTimeInterval(moment)) else { return nil }
-    defer { boardLock.unlock() }
+    guard !heldLong, boardLock.lock(before: Date().addingTimeInterval(moment)) else { return nil }
+    entered()
+    defer { left(); boardLock.unlock() }
     return try body()
   }
 
+  private static func entered() {
+    clock.lock(); defer { clock.unlock() }
+    if depth == 0 { heldSince = ProcessInfo.processInfo.systemUptime }
+    depth += 1
+  }
+
+  private static func left() {
+    clock.lock(); defer { clock.unlock() }
+    depth -= 1
+    if depth == 0 { heldSince = nil }
+  }
+
+  private static var heldLong: Bool {
+    clock.lock(); defer { clock.unlock() }
+    guard let heldSince else { return false }
+    return ProcessInfo.processInfo.systemUptime - heldSince > moment
+  }
+
+  /// Copy of a selection in one of this app's own windows, from the menu or by its shortcut. AppKit writes the
+  /// general pasteboard for it on the main thread, so it takes the board as every other use in this process does.
+  /// False when an agent's operation holds the board: nothing was copied then, and the main thread did not wait.
+  @MainActor static func copySelection(from sender: Any?) -> Bool {
+    copySelection { NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: sender) }
+  }
+
+  /// The copy itself is `send`, so that a test can stand in for AppKit.
+  static func copySelection(_ send: () -> Bool) -> Bool { onBoardIfFree(send) ?? false }
+
   private var boardCount: Int { Self.onBoard { board.changeCount } }
 
-  /// How often this thread has itself replaced a board's contents. `trackingChanges` falls back on it when it
-  /// cannot look at the count, so an act's own paste is reported whatever another caller is doing.
+  /// How often this thread has itself replaced a board's contents, or had an app replace them with a Copy it
+  /// sent. `trackingChanges` falls back on it when it cannot look at the count, so an act's own paste or copy is
+  /// reported whatever another caller is doing.
   private static var ownWrites: Int {
     get { Thread.current.threadDictionary["clara-screen.clipboard.writes"] as? Int ?? 0 }
     set { Thread.current.threadDictionary["clara-screen.clipboard.writes"] = newValue }
@@ -130,7 +168,9 @@ struct Clipboard {
     case .success(let was): (original, saved) = was
     }
     do { try sendCopy() } catch {
-      return .failure(Failure(.sendFailed, boardCount == original ? .unchanged : .skippedChanged))
+      guard boardCount != original else { return .failure(Failure(.sendFailed, .unchanged)) }
+      Self.ownWrites += 1
+      return .failure(Failure(.sendFailed, .skippedChanged))
     }
 
     // AppKit can advance the count multiple times during a single Copy. Pin
@@ -142,6 +182,7 @@ struct Clipboard {
       observed = boardCount
     }
     guard observed != original else { return .failure(Failure(.timeout)) }
+    Self.ownWrites += 1   // The Copy this thread sent changed the board, whether or not it is put back below.
     pause() // Give the owner a chance to finish supplying the declared data.
     let copied = Self.onBoard { board.changeCount == observed ? contents(includeTypes: includeTypes) : nil }
     guard let result = copied else { return .failure(Failure(.changed, .skippedChanged)) }

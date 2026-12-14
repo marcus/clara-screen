@@ -340,6 +340,57 @@ final class ClipboardTests: XCTestCase {
     }
   }
 
+  // A section that reads late data can hold the board for seconds. Once it has outlasted a moment, nothing queues
+  // behind it: twenty acts beside it take no time at all, where each used to wait a moment twice.
+  func testAnActDoesNotQueueBehindALongClipboardOperation() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      let letGo = holdBoard()
+      defer { letGo() }
+      Thread.sleep(forTimeInterval: Clipboard.moment * 2)
+      let start = Date()
+      for _ in 0..<20 { XCTAssertNil(try clipboard.trackingChanges { [:] }["clipboard_changed"]) }
+      XCTAssertLessThan(Date().timeIntervalSince(start), Clipboard.moment * 4)
+    }
+  }
+
+  // A Copy that this thread sent changed the board. When it is not put back (the board changed again), the act
+  // still says so, also when the count cannot be read by then.
+  func testAnActReportsItsOwnCopyWhenItCannotLookAtTheCount() throws {
+    try withBoard { board in
+      var pauses = 0
+      let clipboard = Clipboard(on: board, pause: {
+        pauses += 1
+        if pauses == 1 { board.clearContents(); board.setString("another's", forType: .string) }
+      })
+      var letGo: (() -> Void)?
+      defer { letGo?() }
+      let result = try clipboard.trackingChanges {
+        let copy = clipboard.copy { board.clearContents(); board.setString("copied", forType: .string) }
+        guard case .failure(let failure) = copy else { XCTFail("the board changed again, so the copy is not read"); return [:] }
+        XCTAssertEqual(failure.restoration, .skippedChanged)
+        letGo = self.holdBoard()
+        return [:]
+      }
+      XCTAssertEqual(result["clipboard_changed"] as? Bool, true)
+    }
+  }
+
+  // AppKit writes the general pasteboard for a Copy in this app's own windows, on the main thread. It takes the
+  // board like every other use, and does not wait for an agent's operation.
+  func testACopyInThisAppsWindowsTakesTheBoard() throws {
+    var sent = 0
+    let send = { sent += 1; return true }
+    let letGo = holdBoard()
+    let start = Date()
+    XCTAssertFalse(Clipboard.copySelection(send))
+    XCTAssertEqual(sent, 0, "nothing reaches AppKit while another thread is on the board")
+    XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    letGo()
+    XCTAssertTrue(Clipboard.copySelection(send))
+    XCTAssertEqual(sent, 1)
+  }
+
   func testThrowIsRedactedAndNestedAccessFailsWithoutBlocking() throws {
     enum Synthetic: Error { case refused(String) }
     try withBoard { board in
