@@ -510,13 +510,10 @@ export class DesktopSession {
     const pages = await this.registry.virtualWindows()
     let real: WindowInfo[] = []
     if (helper) {
-      // A host with pages still lists them when the helper is away.
-      try { real = await helper.windows(options) } catch (error) { if (!pages.length) throw error }
+      // A host with pages still lists them when the helper is away. Not in a list of one app's own windows: those
+      // are native ones, a page is no answer to whether the app shows any, and the helper's refusal is (`goesOn`).
+      try { real = await helper.windows(options) } catch (error) { if (!this.goesOn(options?.ownerBundle, pages)) throw error }
     }
-    // An app's own windows are native ones, and a page is no answer to whether it shows any. The helper is asked
-    // again, so that a refusal the lines above let pass is the answer here. Not for an app this session has just
-    // started or asked to quit (`sent`): the news is then what the launcher did, and the list goes on as it was.
-    if (helper && options?.ownerBundle && !this.sent.has(options.ownerBundle) && pages.length && !real.length) real = await helper.windows(options)
     const all = [...real, ...pages]
     const at = this.now()
     this.windowCache.clear()
@@ -578,6 +575,16 @@ export class DesktopSession {
    */
   private afterSend(bundle: string): { now(): void; [Symbol.dispose](): void } {
     return { now: () => { this.sent.add(bundle) }, [Symbol.dispose]: () => { this.sent.delete(bundle) } }
+  }
+
+  /**
+   * Whether a list goes on without the helper's half when the helper cannot give it. A list of everything does
+   * when there are pages to list. A list of one app's own windows (`owner`) does only once this session has started
+   * that app or asked it to quit (`sent`), on a host with attached pages, where it went on before. That is asked
+   * of the registry and not of `pages`, so it holds whether or not that list has pages in it.
+   */
+  private goesOn(owner: string | undefined, pages: WindowInfo[]): boolean {
+    return owner ? this.sent.has(owner) && this.registry.cdpWindows().some(w => w < 0) : pages.length > 0
   }
 
   /**
