@@ -3413,13 +3413,118 @@ test('a check after an act on a target that stayed out of view looks where the a
   assert.equal('offscreen' in b.desktop.of('ax_tree').at(-1)!, false)
   await b.session.close()
 
-  // A check that names something else is not widened by this: what is out of view is still not looked at.
+  // A check that names something else finds nothing of it in view and looks past it too: the button exists, out of
+  // view, and the check says both.
   const c = far()
   c.desktop.onAct = f => ({ method_used: f.method })
   const other = await c.session.intent(alice, { window: MAIL, verb: 'click', target: { ref: 'e3' }, expect })
-  assert.deepEqual([other.ok, other.verification?.outcome === 'verified', c.desktop.acts()], [false, false, ['press:ax']])
-  assert.equal(c.desktop.of('ax_tree').some(t => t.offscreen), false)
+  assert.deepEqual([other.ok, other.verification?.outcome, other.verification?.ref, other.verification?.offscreen, c.desktop.acts()], [true, 'verified', 'e9', true, ['press:ax']])
+  assert.deepEqual(c.desktop.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
   await c.session.close()
+})
+
+test('a check that finds nothing of its element in view looks once past it: what only scrolled out of view is not gone', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  const gone = { ax: { exactName: 'Send order', role: 'button', exists: false }, waitMs: 0 }
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  /** A page with elements below the fold. `there` says whether the button is among them when the check looks. */
+  const far = (there: boolean, past: Record<string, unknown> = {}, first: Record<string, unknown> = {}) => {
+    const rig = sessionFor()
+    rig.desktop.tree = (_window, f) => f.offscreen && there ? `${TREE}\n${below}` : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    const request = rig.desktop.request.bind(rig.desktop)
+    rig.desktop.request = async (op, fields = {}) => {
+      const reply = await request(op, fields)
+      return op === 'ax_tree' ? { ...reply, ...((fields as Record<string, any>).offscreen ? past : first) } : reply
+    }
+    return rig
+  }
+  const reads = (rig: ReturnType<typeof far>) => rig.desktop.of('ax_tree').map(t => t.offscreen ?? false)
+
+  // The press scrolled the page. The button is out of view now, and still there: the check fails, and says where it is.
+  const a = far(true)
+  const still = await a.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([still.ok, still.error?.code, still.verification?.outcome, still.verification?.checks], [false, 'no_effect', 'failed', { exists: 'failed' }])
+  assert.deepEqual([still.verification?.matches, still.verification?.ref, still.verification?.offscreen], [1, 'e9', true])
+  assert.deepEqual(reads(a), [false, true])
+  // The other way round holds for the same reason: it exists, though not in view.
+  const exists = await a.session.act(alice, { ...press, expect: { ax: { exactName: 'Send order', role: 'button' }, waitMs: 0 } })
+  assert.deepEqual([exists.ok, exists.verification?.outcome, exists.verification?.ref, exists.verification?.offscreen], [true, 'verified', 'e9', true])
+  await a.session.close()
+
+  // The press removed it: the look past the view is what shows that.
+  const b = far(false)
+  const removed = await b.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([removed.ok, removed.verification?.outcome, removed.verification?.matches, 'offscreen' in removed.verification!], [true, 'verified', 0, false])
+  assert.deepEqual(reads(b), [false, true])
+  await b.session.close()
+
+  // A look past the view that stopped at a limit cannot show that the element is gone, and one that ran out of time settles nothing.
+  for (const [past, reason] of [[{ truncated: true }, 'truncated'], [{ timed_out: true }, 'timed_out'], [{ cached: true }, 'cached']] as const) {
+    const c = far(false, past)
+    const open = await c.session.act(alice, { ...press, expect: gone })
+    assert.deepEqual([open.ok, open.error?.code, open.verification?.outcome, open.verification?.reason], [false, 'inconclusive', 'inconclusive', reason], reason)
+    await c.session.close()
+  }
+  // What a cut look did find is there all the same.
+  const d = far(true, { truncated: true })
+  const found = await d.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([found.verification?.outcome, found.verification?.matches, found.verification?.offscreen], ['failed', 1, true])
+  await d.session.close()
+
+  // One read, as before: where the element is in view, where the read left nothing outside the window (or the
+  // helper does not count that), and where the first read was itself cut short.
+  const e = far(true)
+  e.desktop.tree = () => `${TREE}\n  e9 AXButton "Send order" press @20,300 120×24`
+  const near = await e.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([near.verification?.outcome, near.verification?.ref, 'offscreen' in near.verification!, reads(e)], ['failed', 'e9', false, [false]])
+  await e.session.close()
+  const g = far(true)
+  g.desktop.outside = 0
+  const whole = await g.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([whole.ok, whole.verification?.outcome, reads(g)], [true, 'verified', [false]])
+  await g.session.close()
+  const h = far(true, {}, { truncated: true })
+  const cut = await h.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([cut.verification?.outcome, cut.verification?.reason, reads(h)], ['inconclusive', 'truncated', [false]])
+  await h.session.close()
+
+  // A wait goes on looking both ways until the check holds.
+  const k = far(true)
+  let looks = 0
+  k.desktop.tree = (_window, f) => f.offscreen && ++looks < 3 ? `${TREE}\n${below}` : TREE
+  const waited = await k.session.act(alice, { ...press, expect: { ...gone, waitMs: 2000 } })
+  assert.deepEqual([waited.ok, waited.verification?.outcome, waited.verification?.reads], [true, 'verified', 3])
+  assert.deepEqual(reads(k), [false, true, false, true, false, true])
+  await k.session.close()
+})
+
+test('a check by ref on an element out of view reads its state there', async () => {
+  // A row a list has scrolled away: read by its ref, nothing of it is in view, and the read says so.
+  const row = (selected: boolean) => `e9 AXRow "Pier 4" press${selected ? ' selected' : ''} offscreen @20,860 300×24`
+  const rig = sessionFor()
+  rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  let selected = false
+  const request = rig.desktop.request.bind(rig.desktop)
+  rig.desktop.request = async (op, fields = {}) => {
+    const f = fields as Record<string, any>
+    if (op !== 'ax_tree' || f.ref !== 'e9') return request(op, fields)
+    rig.desktop.calls.push({ op, fields })
+    return f.offscreen
+      ? { text: row(selected), refs: 1, truncated: false, window: MAIL, generation: 1, element: { ref: 'e9', role: 'AXRow', label: 'Pier 4', selected } }
+      : { text: '… at least 1 more element out of view; scroll, or read with offscreen\n', refs: 0, truncated: false, window: MAIL, generation: 1, offscreen: 1 }
+  }
+  rig.desktop.onAct = f => { if (f.name === 'select') selected = true; return { method_used: 'ax', effect: 'changed' } }
+  const chosen = await rig.session.act(alice, { window: MAIL, act: 'action', name: 'select', target: { ref: 'e9' }, expect: { ax: { selected: true }, waitMs: 0 } })
+  assert.deepEqual([chosen.ok, chosen.verification?.outcome, chosen.verification?.checks, chosen.verification?.ref, chosen.verification?.offscreen], [true, 'verified', { exists: 'verified', selected: 'verified' }, 'e9', true])
+  assert.deepEqual(rig.desktop.of('ax_tree').filter(t => t.ref === 'e9').map(t => t.offscreen ?? false), [false, true])
+  // And one that is not in that state fails the check: it is not left open.
+  selected = false
+  rig.desktop.onAct = () => ({ method_used: 'ax', effect: 'no_effect' })
+  const not = await rig.session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e9' }, expect: { ax: { selected: true }, waitMs: 0 } })
+  assert.deepEqual([not.ok, not.verification?.outcome, not.verification?.checks.selected], [false, 'failed', 'failed'])
+  await rig.session.close()
 })
 
 test('a pointer model saying it is done scrolling is not believed without the check', async () => {

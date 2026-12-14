@@ -17,7 +17,7 @@ import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from 
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
-import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, AxTreeReply, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -114,15 +114,21 @@ export interface Verification {
   reason?: string
   /** Rows of a long table or outline the read did not list. A check that found its element holds all the same. */
   omitted?: number
+  /**
+   * The element the check read lies outside the visible part of the window. Nothing of it was in view, so the check
+   * looked past it: an element that has scrolled out of view is still there, and `exists: false` fails on it.
+   */
+  offscreen?: true
   /** The window was gone when the check was made. That verifies `ax.exists: false` and `window.closed: true`. */
   closed?: true
   sheetInParentWindow?: number
 }
 
-type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean }
+type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean; offscreen?: true }
 /**
- * What one read shows of the element an `expect.ax` names. `unread`: nothing, and why. Otherwise what it found, and
+ * What one look shows of the element an `expect.ax` names. `unread`: nothing, and why. Otherwise what it found, and
  * `cut` when the read left part of the window out: it then shows what is there, and cannot show what is not.
+ * `offscreen`: what it found lies outside the visible part of the window.
  */
 type AxLook = { unread: string; sheet?: number } | (AxObservation & { cut?: 'truncated' | 'omitted'; omitted?: number })
 type OwnerSnapshot = { owner: WindowInfo; windows: WindowInfo[] }
@@ -2677,22 +2683,39 @@ export class DesktopSession {
   }
 
   /**
-   * One fresh read for an `expect.ax`. A read that settles nothing says which kind it was. A read that left part of
+   * One fresh look for an `expect.ax`. A read that settles nothing says which kind it was. A read that left part of
    * the window out (rows of a long table it did not list, or a text cut at the size limit) still shows what it
    * found: that is `cut`, and only what the read cannot show (that an element is gone, or after a cut text that it is
    * the only one) is left open.
+   *
+   * The look is at what is in view. Where that shows nothing of the element and says it left elements outside the
+   * visible part of the window, the element may only have scrolled out of view, so the look goes on past it, once:
+   * a button a press scrolled away is not gone, and a row out of view has a state to read. Only a whole first read
+   * counts, as for a named target (leftOutOfView), and only a helper that reads past the view counts what it left.
+   * `beyond` starts there: the act's target was found out of view and stayed there.
    */
   private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string, beyond = false): Promise<AxLook> {
     const ax = this.registry.ax
     if (!ax || info.window < 0) return { unread: 'not_native' }
     const { exactName, role } = query
-    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(beyond ? { offscreen: true } : {}) })
-    // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
-    const sheet = tree.raw.sheet_in_parent_window
-    if (sheet) return { unread: 'sheet_in_parent_window', ...(Number.isInteger(sheet) ? { sheet } : {}) }
-    if (tree.window !== info.window) return { unread: 'another_window' }
-    if (tree.raw.cached) return { unread: 'cached' }
-    if (tree.raw.timed_out) return { unread: 'timed_out' }
+    const read = (past: boolean) => ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(past ? { offscreen: true } : {}) })
+    const unread = (tree: AxTreeReply): AxLook | undefined => {
+      // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
+      const sheet = tree.raw.sheet_in_parent_window
+      if (sheet) return { unread: 'sheet_in_parent_window', ...(Number.isInteger(sheet) ? { sheet } : {}) }
+      if (tree.window !== info.window) return { unread: 'another_window' }
+      if (tree.raw.cached) return { unread: 'cached' }
+      if (tree.raw.timed_out) return { unread: 'timed_out' }
+      return undefined
+    }
+    let tree = await read(beyond)
+    let settlesNothing = unread(tree)
+    if (settlesNothing) return settlesNothing
+    if (!beyond && tree.refs === 0 && tree.offscreen && !tree.truncated) {
+      tree = await read(true)
+      settlesNothing = unread(tree)
+      if (settlesNothing) return settlesNothing
+    }
     const nodes = parseAxText(tree.text)
     if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs) return { unread: 'unreadable' }
     const omitted = Number(tree.raw.omitted) > 0 ? Number(tree.raw.omitted) : 0
@@ -2702,8 +2725,10 @@ export class DesktopSession {
       (!role || normaliseRole(n.role) === normaliseRole(role)) && (!exactName || n.label === exactName))
     // The native exact-name filter also matches folded punctuation and AX subroles.
     if (!matches.length && (tree.refs || ref)) return { unread: ref ? 'unreadable' : 'inexact_match' }
+    // Found, and all of it outside the visible part of the window: said beside the verdict, which holds either way.
+    const away = matches.length > 0 && matches.every(n => n.offscreen) ? { offscreen: true as const } : {}
     // A cut text may have lost another match: the one it kept is there, and is not known to be the one meant.
-    if (matches.length !== 1 || tree.truncated) return { matches: matches.length, ...partial }
+    if (matches.length !== 1 || tree.truncated) return { matches: matches.length, ...partial, ...away }
     const node = matches[0]!
     const flags = node.rest.replace(/"(?:[^"\\]|\\.)*"/g, '').split(/\s+/)
     let value = node.value
@@ -2732,7 +2757,7 @@ export class DesktopSession {
       if (value === '1' || value === 'true') selected = true
       if (value === '0' || value === 'false') selected = false
     }
-    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial }
+    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial, ...away }
   }
 
   /**
@@ -2761,7 +2786,7 @@ export class DesktopSession {
       // `final`: no later read can say anything else (the read was refused, or the window has gone), so a wait ends here.
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'> & { final?: true }> => {
         const checks: Verification['checks'] = {}
-        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'closed' | 'sheetInParentWindow'> = {}
+        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'offscreen' | 'closed' | 'sheetInParentWindow'> = {}
         // Why the first check that could not be made could not. A check that was made is a verdict, and needs no reason.
         let reason: string | undefined
         const settle = (check: string, verdict: Verdict, why: string) => { checks[check] = verdict; if (verdict === 'inconclusive') reason ??= why }
@@ -2808,7 +2833,7 @@ export class DesktopSession {
               for (const check of ['exists', ...state]) settle(check, 'inconclusive', look.unread)
             } else {
               const hit = look
-              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {})
+              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {}, hit.offscreen ? { offscreen: true } : {})
               // A read that found the element shows it is there, whatever it left out. One that found nothing shows
               // that it is gone only when it left nothing out.
               settle('exists', hit.matches > 0 || !hit.cut ? compare(hit.matches > 0, ax.exists ?? true) : 'inconclusive', hit.cut ?? 'read_failed')
