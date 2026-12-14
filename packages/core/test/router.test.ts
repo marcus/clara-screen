@@ -1276,6 +1276,97 @@ test('a picture is checked again after the helper gave the foreground: input whi
   await session.close()
 })
 
+test('the window is read again after a wait for a person, so a picture of the size it had before is stale', async () => {
+  let clock = 10_000
+  let whileAsked = (): void => {}
+  const asked: ApprovalRequest[] = []
+  const { desktop, session } = sessionFor({
+    now: () => clock,
+    config: { bundles: { 'com.apple.Mail': 'prompt' } },
+    approvals: { requestApproval: async request => { asked.push(request); whileAsked(); return { approved: true } } },
+  })
+  // The clock stands still, so a reading of a window never gets old by itself here, and the helper announces no change.
+  const size = (window: number, width: number, height: number, x = 0): void => {
+    const i = desktop.windows.findIndex(w => w.window === window)
+    desktop.windows[i] = { ...desktop.windows[i]!, frame: { x, y: 0, width, height } }
+  }
+  const later = (): void => { clock += 2_000 }
+  const reads = (): number => desktop.of('window_info').length
+  const changed = (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).retryable === true && /^window \d+ changed after shot/.test((e as Error).message)
+  const pixel = (shot: string) => ({ shot, x: 400, y: 300 })
+
+  // An approval. The window is resized while the person is asked, and nobody touches its content.
+  const first = await session.look(alice, { window: MAIL })
+  whileAsked = () => size(MAIL, 500, 400)
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: pixel(first.shot), method: 'event' }), changed)
+  assert.deepEqual([asked.length, desktop.of('act').length], [1, 0])
+  // An intent is held to the same, and tries no other route.
+  later(); size(MAIL, 800, 600)
+  const second = await session.look(alice, { window: MAIL })
+  const stopped = await session.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: pixel(second.shot) } })
+  assert.deepEqual([stopped.ok, stopped.error?.code, stopped.triedBackends, asked.length, desktop.of('act').length], [false, 'stale_shot', ['window_event'], 2, 0])
+  // A window that only moved keeps its pictures: the click goes out at the picture's point.
+  later(); size(MAIL, 800, 600)
+  const third = await session.look(alice, { window: MAIL })
+  whileAsked = () => size(MAIL, 800, 600, 40)
+  await session.act(alice, { act: 'click', window: MAIL, target: pixel(third.shot), method: 'event' })
+  assert.deepEqual([asked.length, desktop.of('act').map(a => a.target)], [3, [{ point: { x: 200, y: 150 } }]])
+  // An act that aims by nothing of a picture has nothing to judge against the window's size: it is not read again.
+  whileAsked = () => {}
+  let read = reads()
+  await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 40, y: 30 } }, method: 'event' })
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual([asked.length, desktop.of('act').length, reads()], [5, 3, read])
+
+  // The foreground, in a window no rule asks about. The helper asks the owner for it, and the window is resized meanwhile.
+  const fourth = await session.look(alice, { window: NOTES })
+  desktop.onLease = fields => { if (fields.foreground) size(NOTES, 500, 300); return {} }
+  await assert.rejects(session.act(alice, { act: 'click', window: NOTES, target: pixel(fourth.shot), method: 'foreground' }), changed)
+  assert.deepEqual([desktop.of('act').length, session.leases.get('foreground')], [3, undefined], 'not sent, and the foreground was given back')
+  later(); size(NOTES, 600, 400)
+  const fifth = await session.look(alice, { window: NOTES })
+  const front = await session.intent(alice, { verb: 'click', window: NOTES, target: { shotPoint: pixel(fifth.shot) }, strategy: 'foreground' })
+  assert.deepEqual([front.ok, front.error?.code, desktop.of('act').length, session.leases.get('foreground')], [false, 'stale_shot', 3, undefined])
+  desktop.onLease = () => ({})
+
+  // The window's lease. Another caller holds the window, and it is resized before he lets go. By then the reading
+  // the act or the intent began with is old, so the window is read again.
+  for (const form of ['act', 'intent'] as const) {
+    later(); size(NOTES, 600, 400)
+    const queued = await session.look(alice, { window: NOTES })
+    session.release(alice, NOTES)
+    await session.act(bob, { act: 'press', window: NOTES, target: { ref: 'e3' } })
+    const sent = desktop.of('act').length
+    const waiting = form === 'act'
+      ? session.act(alice, { act: 'click', window: NOTES, target: pixel(queued.shot), method: 'event' }).then(() => 'sent', (e: Error) => e.message)
+      : session.intent(alice, { verb: 'click', window: NOTES, target: { shotPoint: pixel(queued.shot) }, strategy: 'event' }).then(r => r.error?.message ?? 'sent')
+    await sleep(10)
+    assert.deepEqual(session.leases.waiting(NOTES).map(c => c.id), ['agent-a'])
+    later(); size(NOTES, 500, 300)
+    session.release(bob, NOTES)
+    assert.match(await waiting, /^window 12 changed after shot/, form)
+    assert.equal(desktop.of('act').length, sent, form)
+  }
+
+  // Nothing was waited for: the reading the act began with is the one it is judged by.
+  later(); size(NOTES, 600, 400)
+  const sixth = await session.look(alice, { window: NOTES })
+  const click = (method: 'event' | 'foreground') => session.act(alice, { act: 'click', window: NOTES, target: pixel(sixth.shot), method })
+  read = reads()
+  await click('event')
+  assert.equal(reads(), read)
+  // Taking the foreground for one act is a wait, and costs one reading. Inside a hold that has it already there is none.
+  await click('foreground')
+  assert.equal(reads(), read + 1)
+  await session.withForegroundHold(alice, async () => {
+    await click('foreground')
+    read = reads()
+    await click('foreground')
+    assert.equal(reads(), read)
+  })
+  await session.close()
+})
+
 test('a bare point outside the window that fits the last picture is refused with the way to send a pixel, every time', async () => {
   const asked: ApprovalRequest[] = []
   const { desktop, session } = sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })

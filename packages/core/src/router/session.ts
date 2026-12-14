@@ -526,6 +526,15 @@ export class DesktopSession {
   }
 
   /**
+   * The window read again, whatever was read before: after a wait for a person it may have another size, and what
+   * is aimed by a picture is judged against the window as it is when the input goes out.
+   */
+  private windowAgain(window: number): Promise<WindowInfo> {
+    this.windowCache.delete(window)
+    return this.windowInfo(window)
+  }
+
+  /**
    * One window from the helper, without listing them all: a command that names its window starts with nothing
    * cached, and the whole list costs seconds. Undefined when this is not the helper's to answer (a page's window,
    * no helper) or the helper does not have the op, and the list is read instead. A refusal that is about the window
@@ -1315,9 +1324,13 @@ export class DesktopSession {
     const guarded = this.policy.requiresFacts
     // What this act aims by is settled before a person is asked, and the pictures among it are checked again each
     // time something was waited for: the answer, the window's lease, the foreground. What the owner did to the
-    // window meanwhile makes them stale.
+    // window meanwhile makes them stale. So does another size: the window is read again after a wait for a person,
+    // and `current` is the window as last read.
     const aims = [target, to, ...(path ?? [])].filter((t): t is PointInput => isObject(t) && ('shot' in t || 'point' in t))
-    const stillGood = (): void => { for (const aim of aims) this.target(aim, info, caller) }
+    const pictures = aims.some(t => 'shot' in t)
+    let current = info
+    const stillGood = (): void => { for (const aim of aims) this.target(aim, current, caller) }
+    let asked = false
     if (guarded) {
       this.preflight(caller, info, foreground, sensitive)
       if (method === 'cdp' || info.window < 0) this.unsupportedTarget()
@@ -1331,12 +1344,16 @@ export class DesktopSession {
           this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
           throw error
         }
+        asked = true
       })
     }
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
     try {
+      // A person may have been asked, and the lease may have been waited for. After an answer the window is read
+      // again whatever was read before. Else a reading that is still fresh is used as it is.
+      if (pictures && !guarded) current = await (asked ? this.windowAgain(request.window) : this.windowInfo(request.window))
       let resolved: ActTarget | undefined
       if (isObject(target) && 'exactName' in target) {
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
@@ -1353,15 +1370,20 @@ export class DesktopSession {
         }
         resolved = { ref: tree.uniqueRef }
         rest.generation ??= tree.generation
-      } else if (target) resolved = this.target(target, info, caller)
+      } else if (target) resolved = this.target(target, current, caller)
       const points = {
         ...(resolved ? { target: resolved } : {}),
-        ...(to ? { to: this.target(to, info, caller) } : {}),
-        ...(path ? { path: path.map(p => this.target(p, info, caller)) } : {}),
+        ...(to ? { to: this.target(to, current, caller) } : {}),
+        ...(path ? { path: path.map(p => this.target(p, current, caller)) } : {}),
       }
       const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
-      if (foreground && !guarded) leave = await this.enterForeground(caller, describe)
-      // The helper may have asked the owner for the foreground, and a postcondition may have read the window first.
+      if (foreground && !guarded) {
+        const taken = !this.leases.holds('foreground', caller.id)
+        leave = await this.enterForeground(caller, describe)
+        // The helper may have asked the owner for the foreground: the window is read again after that wait.
+        if (taken && pictures) current = await this.windowAgain(request.window)
+      }
+      // A postcondition may have read the window first, too.
       if (!guarded) stillGood()
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
@@ -1399,7 +1421,7 @@ export class DesktopSession {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
         if (typeof menu === 'string') result.matchedMenu = menu
       }
-      const hint = this.pointHint(caller, info, [target, to, ...(path ?? [])])
+      const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
       this.leases.touch(request.window)
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
@@ -1546,8 +1568,13 @@ export class DesktopSession {
     // The pictures this intent aims by are checked again each time a route waited for a person: what the owner did
     // to the window meanwhile makes them stale. The points were made from them once, above, and stay as they are.
     // Its own scrolling does not end it: the pictures that marks are stale for the calls after this one.
+    // Another size makes them stale too: an intent that aims by a picture has the window read again after each
+    // wait, and `current` is the window as last read.
     const own = new Set<string>()
-    const stillGood = (): void => { this.withPoints(intent, info, caller, own) }
+    const aims = intent as { target?: unknown; from?: unknown; to?: unknown; container?: unknown }
+    const pictures = [aims.target, aims.from, aims.to, aims.container].some(t => isObject(t) && 'shotPoint' in t)
+    let current = info
+    const stillGood = (): void => { this.withPoints(intent, current, caller, own) }
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       scrolled: () => { for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
@@ -1558,16 +1585,26 @@ export class DesktopSession {
         if (step.startsWith('vla')) await this.authorize(caller, 'observe.pixels', info)
         else if (step !== 'cdp') await this.authorize(caller, 'observe.ax', info)
         if (!guarded) {
-          // Before a person is asked, as for an act, and again after the answer.
-          await this.authorize(caller, this.actClass(info, foreground), info, describe, undefined, stillGood)
+          // The window's lease, or the route before this one, may have been waited for. A reading of the window that
+          // is still fresh is used as it is.
+          if (pictures) current = await this.windowInfo(intent.window)
+          // Before a person is asked, as for an act, and again after the answer, against the window as it is then.
+          let asked = false
+          await this.authorize(caller, this.actClass(info, foreground), info, describe, undefined, () => { stillGood(); asked = true })
+          if (asked && pictures) current = await this.windowAgain(intent.window)
           stillGood()
         }
         await this.announce(lease)
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
+        const taken = !guarded && !this.leases.holds('foreground', caller.id)
         const leave = guarded ? undefined : await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
-        // The helper may have asked the owner for the foreground. A picture that went stale meanwhile gives it back.
-        try { stillGood() } catch (error) { ctx.foregroundLease = undefined; await leave?.(); throw error }
+        // The helper may have asked the owner for the foreground. A picture that went stale meanwhile, or a window
+        // that has another size now, gives it back.
+        try {
+          if (taken && pictures) current = await this.windowAgain(intent.window)
+          stillGood()
+        } catch (error) { ctx.foregroundLease = undefined; await leave?.(); throw error }
         return async receipt => {
           ctx.foregroundLease = undefined
           const restored = await (leave ?? guardedLeave)?.()
@@ -1599,8 +1636,7 @@ export class DesktopSession {
     }), { now: this.options.now }) : this.router
     const result = await router.run(routed, ctx)
     // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
-    const aims = intent as { target?: unknown; from?: unknown; to?: unknown; container?: unknown }
-    const hint = result.ok ? this.pointHint(caller, info, [aims.target, aims.from, aims.to, aims.container]) : undefined
+    const hint = result.ok ? this.pointHint(caller, current, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
