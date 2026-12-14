@@ -1385,12 +1385,16 @@ final class AXBorrowRunnerTests: XCTestCase {
   }
 
   /// A page "page" with a combo box "combo" that names no list of its own. Keys typed while the field has the
-  /// keyboard go into it, and `listAfter` pauses after the last of them the page draws the list "menu" with the
-  /// cabins that hold the text (never, when nil). A press on a row writes its words into the field and takes the
-  /// list away. The page also writes a line that holds the field's text, and draws that line again as a new
-  /// element at every pause. The page is a WebKit one unless `chromium`: a focus written to its field brings the
-  /// app to the front, and a selection written to the field is answered and changes nothing.
-  private func comboPage(_ cabins: [String], holds text: String = "", listAfter: Int? = 1, chromium: Bool = false, presses: Bool = true) {
+  /// keyboard go into it, and `listAfter` pauses after the page last heard text go into the field it draws the list
+  /// "menu" with the cabins that hold the text (never, when nil). A press on a row writes its words into the field
+  /// and takes the list away. The page also writes a line that holds the field's text, and draws that line again
+  /// as a new element at every pause. The page is a WebKit one unless `chromium`: a focus written to its field
+  /// brings the app to the front, a selection written to the field is answered and changes nothing, a press on
+  /// the field gives it the page's focus and brings nothing forward (unless `pressFocuses` is false), and a value
+  /// written to a field is typed by the page into the field that has its focus, or nowhere, which the page hears
+  /// as it hears keys.
+  private func comboPage(_ cabins: [String], holds text: String = "", listAfter: Int? = 1, chromium: Bool = false, presses: Bool = true,
+                         pressFocuses: Bool = true) {
     let below = { [slot] (n: Int) in slot.offsetBy(dx: 0, dy: CGFloat(30 * n)) }
     mac.nodes["page"] = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
     mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Cabin class", value: text, actions: presses ? ["AXPress"] : [], frame: slot)
@@ -1403,8 +1407,20 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.selectionResult = chromium ? .unsupported("no selection write") : .ok
     mac.ignoresSelectionWrite = !chromium
     mac.focused = nil
-    mac.onFocus = { [unowned self] e in mac.focused = e }
+    // A new page: a list that the page before it left up is gone with that page.
+    for old in Array(mac.nodes.keys) where old == "menu" || old.hasPrefix("menu.") { mac.nodes[old] = nil; mac.parents[old] = nil }
+    var pageFocus: String?   // the field that has the page's focus, whichever app is in front
+    let takesPageFocus = { [unowned self] (e: String) in
+      guard !chromium else { return }
+      pageFocus = e
+      mac.states[e, default: AXState()].focused = true
+    }
+    mac.onFocus = { [unowned self] e in mac.focused = e; takesPageFocus(e) }
     var ticks = 0, heardAt: Int?, line = "status"
+    mac.writesLandIn = chromium ? nil : { _ in
+      if pageFocus != nil { heardAt = ticks }
+      return pageFocus
+    }
     let status = { [unowned self] in
       mac.nodes[line] = nil; mac.parents[line] = nil
       line = "status.\(ticks)"
@@ -1429,6 +1445,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       }
     }
     mac.onPress = { [unowned self] e in
+      if e == "combo", pressFocuses { takesPageFocus(e) }
       guard e.hasPrefix("menu."), let i = Int(e.dropFirst(5)) else { return }
       mac.values["combo"] = cabins[i]
       for gone in ["menu"] + cabins.indices.map({ "menu.\($0)" }) { mac.nodes[gone] = nil; mac.parents[gone] = nil }
@@ -1525,12 +1542,15 @@ final class AXBorrowRunnerTests: XCTestCase {
   func testAFieldOfAWebKitPageIsNotGivenTheKeyboardFocusFromTheBackground() throws {
     // A browser on WebKit comes to the front when a field of its page is given the keyboard focus through
     // accessibility. A background route does not take the front: the focus is not written, nothing is typed, and
-    // the refusal names the call that does both. The press, which moves nothing to the front, is still tried.
-    comboPage(["Inside cabin", "Suite"])
+    // the refusal names the call that does both. The press, which moves nothing to the front, is still tried. Here
+    // it leaves the page's focus where it was, so no value is written to the field either: the page would type it
+    // somewhere else.
+    comboPage(["Inside cabin", "Suite"], pressFocuses: false)
     var e = error { try self.choose("combo", "Suite") }
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertEqual(e?.extra["reason"] as? String, "takes_front")
     XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("set ") }, "\(mac.log)")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") }, "nothing came to the front, so nothing is handed back")
     XCTAssertEqual(mac.front, 100)
     XCTAssertEqual(performed("combo"), 1)
@@ -1562,7 +1582,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertTrue(e?.detail.hasSuffix("So nothing was typed into the control. Send choose again with method foreground. Nothing was sent.") == true, e?.detail ?? "")
 
     // Method ax sends no keys, and says so as before. The browser stays behind for it as well.
-    comboPage(["Inside cabin", "Suite"])
+    comboPage(["Inside cabin", "Suite"], pressFocuses: false)
     mac.keyWindow = 7; mac.log = []
     e = error { try self.choose("combo", "Suite") { $0.method = .ax } }
     XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action")
@@ -1570,35 +1590,148 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
 
-    // A field that has the keyboard focus already needs none written: the text is typed where it is, behind.
-    comboPage(["Inside cabin", "Suite"])
+    // A field that has the keyboard focus already needs none written, in any browser: the text is typed where it is.
+    comboPage(["Inside cabin", "Suite"], chromium: true)
     mac.focused = "combo"; mac.log = []; mac.posted = []
     let r = try choose("combo", "Suite")
     XCTAssertEqual(r["chosen"] as? String, "Suite")
     XCTAssertEqual(typed(), "Suite")
     XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
-
   }
 
   func testAFieldOfAWindowThatIsInFrontAlreadyIsGivenTheFocusAsBefore() throws {
     // The same field of a WebKit page, in a window that is the key window of the app in front: there is no front
-    // left to take, so the route that asks for none gives the field the focus and types.
-    comboPage(["Inside cabin", "Suite"])
+    // left to take, so the route that asks for none gives the field the focus. The field then says that it has
+    // the focus, and takes the text as its value.
+    comboPage(["Inside cabin", "Suite"], pressFocuses: false)
     mac.front = 200
     let r = try choose("combo", "Inside")
     XCTAssertEqual(r["chosen"] as? String, "Inside cabin")
-    XCTAssertEqual(r["method_used"] as? String, "event")
-    XCTAssertEqual(typed(), "Inside")
     XCTAssertTrue(mac.log.contains("focus combo"))
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") }, ["set combo Inside"])
+    XCTAssertEqual(typed(), "")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
 
     // Another window of that app has the keyboard: the focus would bring this one over it, and is not written.
-    comboPage(["Inside cabin", "Suite"])
+    comboPage(["Inside cabin", "Suite"], pressFocuses: false)
     mac.values["combo"] = ""; mac.keyWindow = 9; mac.log = []; mac.posted = []
     let e = error { try self.choose("combo", "Inside") }
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
     XCTAssertEqual(typed(), "")
+  }
+
+  func testAFieldOfAWebKitPageThatHasThePagesFocusTakesTheTextAsItsValue() throws {
+    // A browser on WebKit hands a value written to a field of its page to the page's editor, which types it into
+    // the field that has the page's focus. The press that choose sends first gives the field that focus and brings
+    // nothing forward. So behind, the text goes in as the field's value: the page hears it and draws its list, the
+    // option is pressed, and no key is sent, no keyboard focus is written and the browser stays where it is.
+    comboPage(["Inside cabin", "Outside cabin", "Suite"], listAfter: 4)
+    let r = try choose("combo", "Inside")
+    XCTAssertEqual(r["chosen"] as? String, "Inside cabin")
+    XCTAssertEqual(r["filtered"] as? Bool, true)
+    XCTAssertEqual(r["delivery"] as? String, "ax_press")
+    XCTAssertEqual(r["verified"] as? Bool, true, "the page wrote the option into the field")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["took_focus"] as? Bool, false)
+    XCTAssertEqual(mac.values["combo"], "Inside cabin")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") }, ["set combo Inside"])
+    XCTAssertEqual(performed("menu.0"), 1)
+    XCTAssertTrue(mac.posted.isEmpty, "no key and no click")
+    XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
+    XCTAssertEqual(mac.front, 100)
+
+    // Method ax sends no key, and needs none here.
+    comboPage(["Inside cabin", "Outside cabin", "Suite"])
+    mac.log = []; mac.posted = []
+    let quiet = try choose("combo", "Outside") { $0.method = .ax }
+    XCTAssertEqual(quiet["chosen"] as? String, "Outside cabin")
+    XCTAssertEqual(quiet["verified"] as? Bool, true)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+
+    // What the field held is replaced, as the page's editor does it: keys go into an empty field only.
+    comboPage(["Inside cabin", "Outside cabin", "Suite"], holds: "Out")
+    mac.log = []; mac.posted = []
+    let over = try choose("combo", "Inside")
+    XCTAssertEqual(over["chosen"] as? String, "Inside cabin")
+    XCTAssertEqual(mac.values["combo"], "Inside cabin")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // The field holds the wanted text, typed before and never chosen. Written as a value it is typed again, which
+    // the page hears: the list comes up for it and the option is pressed.
+    comboPage(["Inside cabin", "Outside cabin", "Suite"], holds: "Suite")
+    mac.log = []; mac.posted = []
+    let again = try choose("combo", "Suite")
+    XCTAssertEqual(again["chosen"] as? String, "Suite")
+    XCTAssertEqual(again["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("menu.2"), 1)
+    XCTAssertEqual(again["verified"] as? Bool, false, "the field held these words before")
+    XCTAssertEqual(again["effect"] as? String, "changed", "the list went away on the press")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // A text that fits two options is refused with both. The text stays in the field, as text typed by keys does
+    // in such a page, and so does the list it brought up: no second value is written to take the text out, since a
+    // page hears that as typing too and may list for it again. The refusal says both.
+    comboPage(["Inside cabin", "Inside suite", "Suite"])
+    mac.log = []; mac.posted = []
+    let two = error { try self.choose("combo", "Inside") }
+    XCTAssertEqual(two?.extra["reason"] as? String, "option_ambiguous")
+    XCTAssertEqual(two?.extra["candidates"] as? [String], ["Inside cabin", "Inside suite"])
+    XCTAssertEqual(mac.values["combo"], "Inside")
+    XCTAssertEqual(two?.extra["value_after"] as? String, "Inside")
+    XCTAssertEqual(two?.extra["closed"] as? Bool, false)
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") }, ["set combo Inside"])
+    XCTAssertTrue(mac.posted.isEmpty, "no key and no click")
+    XCTAssertTrue(two?.detail.hasSuffix("Name one in full. A list this call opened may still be open: close it before going on. The control now shows \"Inside\".") == true,
+                  two?.detail ?? "")
+
+    // A page that types the value nowhere: the field reads as it did. What is left is the keyboard focus, which
+    // stays unwritten behind, and the refusal names the call that has the window in front.
+    comboPage(["Inside cabin", "Suite"])
+    mac.writesLandIn = { _ in nil }
+    mac.log = []; mac.posted = []
+    let nowhere = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(nowhere?.code, .needsForeground)
+    XCTAssertEqual(nowhere?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(nowhere?.retryable, false, "a press and a write went out")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") }, ["set combo Suite"])
+    XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertTrue(nowhere?.detail.hasSuffix("Send choose again with method foreground. Nothing was chosen.") == true, nowhere?.detail ?? "")
+
+    // The app names a password field as its keyboard focus. A value could go there unseen, so none is written,
+    // whatever this field says of itself.
+    comboPage(["Inside cabin", "Suite"])
+    mac.focusedSecure = { true }
+    mac.log = []; mac.posted = []
+    let secret = error { try self.choose("combo", "Suite") }
+    mac.focusedSecure = { false }
+    XCTAssertEqual(secret?.extra["reason"] as? String, "takes_front")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("set ") }, "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // A field of a Chromium page is typed into by keys, also where it says it has the focus: a value written there
+    // is reported to the page as a finished change, which a page may act on.
+    comboPage(["Inside cabin", "Suite"], chromium: true)
+    mac.states["combo"]?.focused = true; mac.focused = "combo"
+    mac.log = []; mac.posted = []
+    let keys = try choose("combo", "Suite")
+    XCTAssertEqual(keys["chosen"] as? String, "Suite")
+    XCTAssertEqual(typed(), "Suite")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("set ") }, "\(mac.log)")
+
+    // With the window in front the text is typed by keys, as before, and no value is written.
+    comboPage(["Inside cabin", "Suite"])
+    mac.log = []; mac.posted = []
+    try inFront()
+    let front = try choose("combo", "Inside") { $0.method = .foreground }
+    XCTAssertEqual(front["chosen"] as? String, "Inside cabin")
+    XCTAssertEqual(typed(), "Inside")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("set ") }, "\(mac.log)")
   }
 
   func testAListThePageTookAwayIsNotCalledOpenBecauseItStillAnswers() throws {

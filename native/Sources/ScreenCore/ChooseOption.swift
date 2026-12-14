@@ -96,8 +96,9 @@ public protocol OptionDriver: AnyObject {
   var heldBack: ScreenError? { get }
   /// Why nothing was listed for the text although the field holds it. Said where no option could be read at all.
   var unlisted: ScreenError? { get }
-  /// Types into the control's own text field, as a combo box's filter. Never into a closed list: keys there move
-  /// through its options. How it was typed, or nil when nothing here takes typing.
+  /// Types into the control's own text field, as a combo box's filter: by a write the field's app enters as typing
+  /// where there is one, else by keys. Never into a closed list: keys there move through its options. How it was
+  /// typed, or nil when nothing here takes typing.
   func filter(_ text: String) throws -> String?
   /// Chooses the option at `index` of the last `options()` in one step that can land on no other option, and sends
   /// such a step once. Returns how it was chosen.
@@ -623,6 +624,17 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
                 extra: ["reason": "takes_front"])
   }
 
+  /// Whether a value written to `e` now is typed by its page into `e` itself. A browser on WebKit hands a value
+  /// written to a field of its page to the page's editor, which clears and types into the field that has the page's
+  /// focus: the page hears that as it hears keys, and it takes no key, no keyboard focus and no window in front. So
+  /// only a field of a WebKit page that says it has the focus. Written to any other field, the text would be typed
+  /// into the one that has it, or nowhere. A Chromium page sets the value and reports a finished change with it,
+  /// as when a field is left, and a page may act on that: its field is typed into by keys instead.
+  private func entersValueAsTyping(_ e: P.Element) -> Bool {
+    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
+    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId") && platform.state(e)?.focused == true
+  }
+
   /// Whether the options were read from rows that have a selected state of their own. A menu item's is only the
   /// highlight under the pointer.
   private var rowsSelect: Bool { source == .ownList || source == .linked || source == .page }
@@ -991,11 +1003,10 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     // reads afterwards cannot tell: only a list that comes up shows that it did something.
     let held = Runner<P>.sameText(before, text)
     stirred = true; typedFilter = true
-    // The field's whole text is replaced through its selection where the field allows it: no key window is needed.
-    try hooks.willSend()
-    let replaced = platform.replaceTextViaSelection(field, text)
-    if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
-    if replaced == .ok, settle(300, { Runner<P>.sameText(self.platform.value(field) ?? "", text) }) {
+    let holdsText = { Runner<P>.sameText(self.platform.value(field) ?? "", text) }
+    /// The text is in the field by a write that took no key. Where the field held it before, what the field reads
+    /// cannot tell that the write did anything, so the refusal for a field that then lists nothing is made ready.
+    func written() -> String {
       if held {
         unlisted = ScreenError(.failed, "the field already held \"\(OptionFlow.short(text))\" and listed no options for it, and none came up when the same text was written again. "
                                  + "Empty the field first (set_field with no text), then choose again",
@@ -1004,6 +1015,24 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       stirredPage()
       return "typed"
     }
+    // Behind, a field of a WebKit page that has the page's focus takes the text as its value. The page types it
+    // there in place of what the field held and hears it as it hears keys: no key goes, no keyboard focus is
+    // written, and the browser stays where it is. Not while the app names a password field as its keyboard focus:
+    // a value could go there unseen. With the window in front the text is typed by keys, as before.
+    if !foreground, entersValueAsTyping(field), !platform.isFocusedSecure(pid: w.pid) {
+      try hooks.willSend()
+      let entered = platform.setValue(field, text, otherKind: false)
+      try hooks.refuseDenied(entered)
+      if case .unsupported = entered {} else {
+        left(); typedInto = (field, before)
+        if settle(300, holdsText) { return written() }
+      }
+    }
+    // The field's whole text is replaced through its selection where the field allows it: no key window is needed.
+    try hooks.willSend()
+    let replaced = platform.replaceTextViaSelection(field, text)
+    if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
+    if replaced == .ok, settle(300, holdsText) { return written() }
     // Keys, where they reach this window, and only into a field that is empty. What a field holds is replaced,
     // never added to, and nothing here selects it all: an app's Select All shortcut may be another command.
     guard (platform.value(field) ?? "").isEmpty else {
