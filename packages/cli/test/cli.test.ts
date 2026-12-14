@@ -1485,6 +1485,34 @@ test('an AX gone wait holds only on a fresh, complete read with no match, and a 
   rt.session.close()
 })
 
+test('a batch refuses a wait written on the step when the step is not for a new window: it would not wait', async () => {
+  const { helper, rt } = await runtime()
+  const key = { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['return'] } }
+  const said = async (...steps: object[]) => { const e = await refusal(callTool(rt, 'desktop_batch', { steps })); assert.equal(e.code, 'bad_request'); return e.message }
+  const where = 'waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for'
+  const inArgs = `${where}. A wait for a match or a listing goes in args`
+  // A listing and a read take their wait in args. Beside tool and args it was dropped: the step looked once, and the
+  // batch went on to the next act as if it had waited.
+  assert.equal(await said({ tool: 'desktop_windows', args: { app: 'Mail', titleContains: 'export' }, waitMs: 5000 }, key), `steps[0]: ${inArgs}`)
+  assert.equal(await said(key, { tool: 'desktop_windows', args: { app: 'Mail', gone: true }, waitMs: 5000 }, key), `steps[1]: ${inArgs}`)
+  assert.equal(await said(key, { tool: 'desktop_ax', args: { window: 11, query: 'Saving', gone: true }, waitMs: 5000 }, key), `steps[1]: ${inArgs}`)
+  assert.equal(await said({ tool: 'desktop_ax', args: { window: 11, query: 'Saved' }, waitMs: 5000 }, key), `steps[0]: ${inArgs}`)
+  // Written both ways, the step's is still one that nothing reads.
+  assert.equal(await said({ tool: 'desktop_windows', args: { app: 'Mail', titleContains: 'export', waitMs: 200 }, waitMs: 5000 }, key), `steps[0]: ${inArgs}`)
+  // A tool with no wait of its own is told only what the step's is for.
+  assert.equal(await said(key, { tool: 'desktop_look', args: { window: 11 }, waitMs: 500 }), `steps[1]: ${where}`)
+  assert.equal(await said({ ...key, waitMs: 0 }), `steps[0]: ${where}`)
+  assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []], 'no step of any of them ran')
+  // With no budget anywhere, gone says where one goes.
+  for (const [tool, args] of [['desktop_ax', { window: 11, query: 'Saving', gone: true }], ['desktop_windows', { app: 'Mail', gone: true }]] as const) {
+    assert.match((await refusal(callTool(rt, tool, args))).message, /^gone is a wait: give waitMs beside it, /, tool)
+  }
+  // In args the wait is the tool's, and it holds the batch: the key after it is not sent.
+  const held = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_windows', args: { app: 'Mail', titleContains: 'export', waitMs: 0 } }, key] }) as any
+  assert.deepEqual([held.ok, held.failedAt, helper.of('act').length], [false, 0, 0])
+  await rt.session.close()
+})
+
 test('a gone wait that has not seen its match goes on looking for a second before it says so, and a batch lists that step', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
   const helper = new ScriptedHelper()

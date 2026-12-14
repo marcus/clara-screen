@@ -652,7 +652,7 @@ export class DesktopSession {
   async waitWindows(caller: Caller, options: WindowsWait): Promise<WindowsWaitResult> {
     const { waitMs, gone, ...filter } = options
     if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
-    if (waitMs === undefined) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs, the time to wait for no matching window (0 looks once)')
+    if (waitMs === undefined) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs beside it, the time to wait for no matching window (0 looks once)')
     waitBudget(waitMs)
     if (titleFilter(filter) === undefined && !(typeof filter.app === 'string' && filter.app.trim())) {
       throw new ScreenRefusal('bad_request', 'a window wait needs app or titleContains: say which window to wait for')
@@ -1066,7 +1066,7 @@ export class DesktopSession {
     const readQuery: AxTreeOptions = { ...query, agent: caller }
     if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
     if (waitMs === undefined) {
-      if (gone) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs, the time to wait for no match (0 looks once)')
+      if (gone) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs beside it, the time to wait for no match (0 looks once)')
       await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
       return this.readAx(readQuery)
     }
