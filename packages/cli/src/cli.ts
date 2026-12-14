@@ -29,7 +29,7 @@ Commands
   windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone]
                                         filter by app name or bundle id, or by part of the title. Skip off-screen windows
                                         for a faster list. --wait-ms 5000 waits for a window that fits to exist, or with
-                                        --gone for none to be left: timedOut in the answer, and exit 1, when the time ran out.
+                                        --gone for none to be left. A timeout fails, and says which windows are still there
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area

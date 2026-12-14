@@ -1185,7 +1185,7 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
 
   const { helper, rt } = await runtime()
   const form = { window: 31, bundle: 'com.apple.Mail', app: 'Mail', title: 'Order Form: Café Harbour', frame: { x: 0, y: 0, width: 520, height: 420 }, onscreen: true }
-  const list = async (args: Record<string, unknown>) => callTool(rt, 'desktop_windows', args) as Promise<{ windows: { window: number }[]; waitedMs?: number; timedOut?: boolean; gone?: boolean; neverSeen?: boolean }>
+  const list = async (args: Record<string, unknown>) => callTool(rt, 'desktop_windows', args) as Promise<{ windows: { window: number }[]; waitedMs?: number; gone?: boolean; neverSeen?: boolean }>
   const numbers = (reply: { windows: { window: number }[] }) => reply.windows.map(w => w.window)
   // With no wait it is one more filter: part of the title, read without case or accents.
   helper.extraWindows = [form]
@@ -1199,7 +1199,7 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
   helper.calls = []
   setTimeout(() => { helper.extraWindows = [form] }, 200)
   const shown = await list({ app: 'Mail', titleContains: 'order form', waitMs: 8000 })
-  assert.deepEqual([numbers(shown), shown.timedOut, shown.gone], [[31], undefined, undefined])
+  assert.deepEqual([numbers(shown), shown.gone], [[31], undefined])
   assert.ok(shown.waitedMs! >= 150 && shown.waitedMs! < 6000, String(shown.waitedMs))
   assert.ok(helper.of('windows').length >= 2 && helper.of('windows').every(f => f.app === 'Mail'), 'each look asks the helper for that app only')
   assert.ok(helper.of('windows').length <= Math.floor(shown.waitedMs! / 140) + 1, `${helper.of('windows').length} looks in ${shown.waitedMs} ms: a look, then a rest of 150 ms`)
@@ -1207,7 +1207,7 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
   // And it closes a moment later: gone waits until no window matches.
   setTimeout(() => { helper.extraWindows = [] }, 200)
   const went = await list({ app: 'Mail', titleContains: 'ORDER FORM', gone: true, waitMs: 8000 })
-  assert.deepEqual([went.windows, went.gone, went.timedOut, went.neverSeen], [[], true, undefined, undefined])
+  assert.deepEqual([went.windows, went.gone, went.neverSeen], [[], true, undefined])
   assert.ok(went.waitedMs! >= 150 && went.waitedMs! < 6000, String(went.waitedMs))
   // An app alone is a wait for any window of it, or for its last one to go.
   assert.deepEqual([numbers(await list({ app: 'Notes', waitMs: 0 })), (await list({ app: 'Timetable', gone: true, waitMs: 0 })).gone], [[12], true])
@@ -1216,18 +1216,19 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
   assert.deepEqual(await list({ app: 'Timetable', gone: true, waitMs: 0 }).then(r => [r.windows, r.gone, r.neverSeen]), [[], true, true])
   assert.equal(helper.of('windows').length, 1, 'no time to look again: the one listing answers')
 
-  // Time up: the list as it stands, marked, and a failed call, so a script or a batch stops there.
-  const none = await list({ app: 'Mail', titleContains: 'order form', waitMs: 0 })
-  assert.deepEqual([none.windows, none.timedOut, none.gone, toolFailed('desktop_windows', none)], [[], true, undefined, true])
+  // Time up is a timeout, as for an element: a refusal that can be tried again, with the windows as they stand.
+  const none = await refusal(list({ app: 'Mail', titleContains: 'order form', waitMs: 0 }))
+  assert.deepEqual(none.toJSON(), { code: 'timeout', message: 'No matching window appeared within the wait budget.', retryable: true, detail: { waitedMs: none.detail!.waitedMs, windows: [] } })
   helper.extraWindows = [form]
-  const stays = await list({ titleContains: 'order form', gone: true, waitMs: 0 })
-  assert.deepEqual([numbers(stays), stays.timedOut, stays.gone, toolFailed('desktop_windows', stays)], [[31], true, undefined, true], 'what is still there')
+  const stays = await refusal(list({ titleContains: 'order form', gone: true, waitMs: 0 }))
+  assert.deepEqual([stays.code, stays.message, stays.retryable, (stays.detail!.windows as { window: number; title: string }[]).map(w => [w.window, w.title])],
+    ['timeout', 'A matching window was still there when the wait budget ended.', true, [[31, 'Order Form: Café Harbour']]], 'what is still there')
   assert.equal(toolFailed('desktop_windows', await list({ app: 'Mail' })), false)
   const late = (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_windows', arguments: { app: 'Mail', titleContains: 'Timetable', waitMs: 0 } } }))!.result as any
-  assert.deepEqual([late.isError, late.structuredContent.windows, late.structuredContent.timedOut], [true, [], true])
+  assert.deepEqual([late.isError, late.structuredContent.error.code, late.structuredContent.error.detail.windows], [true, 'timeout', []])
   const gate = (titleContains: string) => [{ tool: 'desktop_windows', args: { app: 'Mail', titleContains, waitMs: 0 } }, { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['return'] } }]
   const stopped = await callTool(rt, 'desktop_batch', { steps: gate('Timetable') }) as any
-  assert.deepEqual([stopped.ok, stopped.failedAt, stopped.stopped, stopped.results[0].result.timedOut, helper.of('act').length], [false, 0, true, true, 0])
+  assert.deepEqual([stopped.ok, stopped.failedAt, stopped.stopped, stopped.results[0].error.code, helper.of('act').length], [false, 0, true, 'timeout', 0])
   const passed = await callTool(rt, 'desktop_batch', { steps: gate('order form') }) as any
   assert.deepEqual([passed.ok, passed.completed, numbers(passed.results[0].result), helper.of('act').length], [true, 2, [31], 1])
 
@@ -1255,9 +1256,9 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
   const memory = new MemoryHelper()
   t.mock.method(OffHelperPort.prototype, 'request', memory.request.bind(memory))
   const missed = await run(...OFF, 'windows', '--app', 'Mail', '--title-contains', 'Timetable', '--wait-ms', '0', '--compact')
-  assert.deepEqual([missed.code, missed.json.windows, missed.json.timedOut], [1, [], true])
+  assert.deepEqual([missed.code, missed.json.error.code, missed.json.error.detail.windows], [1, 'timeout', []])
   const found = await run(...OFF, 'windows', '--title-contains', 'inbox', '--wait-ms', '0', '--compact')
-  assert.deepEqual([found.code, found.json.windows.map((w: { window: number }) => w.window), found.json.timedOut], [0, [11], undefined])
+  assert.deepEqual([found.code, found.json.windows.map((w: { window: number }) => w.window), found.json.error], [0, [11], undefined])
 })
 
 test('a window wait ends at once when the helper cannot list, and never takes a list without it for an answer', async () => {
@@ -1282,12 +1283,12 @@ test('a window wait ends at once when the helper cannot list, and never takes a 
   await assert.rejects(callTool(both, 'desktop_windows', { app: 'Mail', gone: true, waitMs: 0 }), refusedAs('locked'))
   await assert.rejects(callTool(both, 'desktop_windows', { app: 'Mail', waitMs: 20000 }), refusedAs('locked'))
   locked = false
-  assert.equal((await callTool(both, 'desktop_windows', { app: 'Mail', gone: true, waitMs: 0 }) as { timedOut?: boolean }).timedOut, true)
+  await assert.rejects(callTool(both, 'desktop_windows', { app: 'Mail', gone: true, waitMs: 0 }), refusedAs('timeout'))
   await both.session.close()
   // A host with pages and no helper has only its pages to wait for.
   const headless = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: POLICY })
-  const page = await callTool(headless, 'desktop_windows', { app: 'CDP page', waitMs: 0 }) as { windows: { window: number }[]; timedOut?: boolean }
-  assert.deepEqual([page.windows.map(w => w.window), page.timedOut], [[-1], undefined])
+  const page = await callTool(headless, 'desktop_windows', { app: 'CDP page', waitMs: 0 }) as { windows: { window: number }[] }
+  assert.deepEqual(page.windows.map(w => w.window), [-1])
   await headless.session.close()
 })
 
@@ -1566,7 +1567,12 @@ test('a gone wait that has not seen its match goes on looking for a second befor
   const tooLate = await windows(closes)
   assert.deepEqual([tooLate.gone, tooLate.neverSeen, tooLate.waitedMs], [true, true, NEVER_SEEN_MS])
   await onClock(t, new Promise(resolve => setTimeout(resolve, 300)))
+  // Time up, to the millisecond: the last look is taken when the budget ends, and the refusal has what it found.
+  const stayed = await refusal(windows({ ...closes, waitMs: 2000 }))
+  assert.deepEqual([stayed.code, stayed.detail!.waitedMs, (stayed.detail!.windows as { window: number }[]).map(w => w.window)], ['timeout', 2000, [31]])
   helper.extraWindows = []
+  const absent = await refusal(windows({ app: 'Mail', titleContains: 'order form', waitMs: 2000 }))
+  assert.deepEqual([absent.code, absent.detail], ['timeout', { waitedMs: 2000, windows: [] }])
 
   // In a batch: a key, the wait, a key. The status shows 400 ms after the first key and stays 2 s. The second key
   // goes out when the status has gone, not before it showed.

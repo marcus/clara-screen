@@ -241,11 +241,9 @@ export interface WindowsWait extends WindowsFilter {
   gone?: boolean
 }
 export interface WindowsWaitResult {
-  /** The windows that match when the wait ends. After a `gone` wait that ran out of time: the ones still there. */
+  /** The windows that match when the wait ends: the ones that showed, or none after a `gone` wait. */
   windows: WindowInfo[]
   waitedMs: number
-  /** The time ran out first. Not a refusal: the list is the answer, and it is the caller's to read. */
-  timedOut?: true
   /** A `gone` wait held: a listing the helper gave in full has no matching window. */
   gone?: true
   /** No listing of a `gone` wait had a matching window: as for an element, see `AxResult.neverSeen`. */
@@ -645,9 +643,9 @@ export class DesktopSession {
    * a window an act of the caller's did not open (`$new` is for those): a page that opens one by itself, a dialog
    * that closes when its work is done.
    *
-   * The time running out is not a refusal. The answer is then the list as it stands (empty, or after a `gone` wait
-   * what is still there) with `timedOut`. A helper that cannot list does end the wait, with its refusal: a locked
-   * screen is not waited out, and a list without the helper's windows cannot show that one has gone.
+   * The time running out is a `timeout` refusal, as for `ax`: its detail has `windows`, the list as it stands (empty,
+   * or after a `gone` wait what is still there). A helper that cannot list ends the wait at once with its refusal: a
+   * locked screen is not waited out, and a list without the helper's windows cannot show that one has gone.
    */
   async waitWindows(caller: Caller, options: WindowsWait): Promise<WindowsWaitResult> {
     const { waitMs, gone, ...filter } = options
@@ -673,7 +671,10 @@ export class DesktopSession {
       // is sooner, before it says that it never saw one.
       const unseenFor = seen ? 0 : Math.min(left, NEVER_SEEN_MS - elapsed())
       if (gone && !windows.length && unseenFor <= 0) return { windows, waitedMs: elapsed(), gone: true, ...(seen ? {} : { neverSeen: true as const }) }
-      if (left <= 0) return { windows, waitedMs: elapsed(), timedOut: true }
+      // Time up is a refusal, as for an element. After a gone wait its detail has the windows that are still there.
+      if (left <= 0) throw new ScreenRefusal('timeout', gone ? 'A matching window was still there when the wait budget ended.' : 'No matching window appeared within the wait budget.', {
+        retryable: true, detail: { waitedMs: elapsed(), windows },
+      })
       await sleep(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : [])))
     }
   }

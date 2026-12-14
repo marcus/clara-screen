@@ -192,7 +192,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_windows',
-    description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). waitMs waits for a window that fits app and titleContains, or with gone until none is left: the reply adds waitedMs, and timedOut, which fails the call, when the time ran out.',
+    description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). waitMs waits for a window that fits app and titleContains, or with gone until none is left: the reply adds waitedMs. A timeout fails the call, with the windows as they stand in error.detail.windows.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
       titleContains: { type: 'string', description: 'Only windows whose title contains this, in any case.' },
@@ -295,8 +295,6 @@ export function toolFailed(name: string, result: unknown): boolean {
   if (name === 'desktop_intent' || name === 'desktop_act' || name === 'desktop_window') return (result as { ok?: boolean }).ok === false
   if (name === 'desktop_vla') return ((result as { results?: { ok?: boolean }[] }).results ?? []).some(r => r.ok === false)
   if (name === 'desktop_batch') return (result as { ok?: boolean }).ok === false
-  // A window wait whose time ran out answers with the list as it stands. As a step it is a gate: what follows waited for it.
-  if (name === 'desktop_windows') return (result as { timedOut?: boolean }).timedOut === true
   return false
 }
 
