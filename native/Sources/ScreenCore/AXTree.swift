@@ -19,6 +19,9 @@ public struct NodeInfo {
   public var selected: Bool?
   /// Showing what is under it, or not: an outline row, a web element that can open (`AXTree.expandedState`).
   public var expanded: Bool?
+  /// A row that answered "not expanded" and has not been asked whether it can open. A web view answers that for a
+  /// row that cannot open too, so `expanded` stays nil until a read whose text hangs on it asks (`AXTree.settled`).
+  public var mayBeCollapsed = false
   /// An outline row's depth below the top rows, which are at 0.
   public var level: Int?
   /// A menu item's mark: a check mark on one that is on.
@@ -27,10 +30,12 @@ public struct NodeInfo {
   public var running = false
   public init(role: String, subrole: String = "", label: String = "", value: String? = nil, actions: [String] = [],
               frame: CGRect? = nil, enabled: Bool = true, focused: Bool = false, shortcut: MenuShortcut? = nil,
-              selected: Bool? = nil, expanded: Bool? = nil, level: Int? = nil, mark: String? = nil, running: Bool = false) {
+              selected: Bool? = nil, expanded: Bool? = nil, level: Int? = nil, mark: String? = nil, running: Bool = false,
+              mayBeCollapsed: Bool = false) {
     self.role = role; self.subrole = subrole; self.label = label; self.value = value; self.actions = actions
     self.frame = frame; self.enabled = enabled; self.focused = focused; self.shortcut = shortcut
     self.selected = selected; self.expanded = expanded; self.level = level; self.mark = mark; self.running = running
+    self.mayBeCollapsed = mayBeCollapsed
     if secure { self.value = nil }
   }
   /// A password field, by role or subrole. Its value and selected text are never read or shown, and nothing inside it
@@ -72,12 +77,22 @@ public protocol AXSource {
   /// How many times `children` got no answer since the source was made: the app was too busy to say, so an element
   /// read as having none may have some. A walk compares this before and after.
   var unanswered: Int { get }
+  /// Whether a row that answered "not expanded" can open at all, which makes it collapsed (`NodeInfo.mayBeCollapsed`).
+  /// It is a request of its own, so a walk asks it only of a row whose line it writes, or whose line hangs on it.
+  func canOpen(_ e: Element) -> Bool
+  /// How many rows a table or outline has, and how many of them are selected, each counted without reading them.
+  /// Nil where the source cannot count.
+  func countRows(_ e: Element) -> Int?
+  func countSelectedRows(_ e: Element) -> Int?
 }
 
 /// Sources that read every child at once (test fakes, menus) leave these out; collections are then read whole.
 public extension AXSource {
   func childCount(_ e: Element) -> Int? { nil }
   var unanswered: Int { 0 }
+  func canOpen(_ e: Element) -> Bool { false }
+  func countRows(_ e: Element) -> Int? { nil }
+  func countSelectedRows(_ e: Element) -> Int? { nil }
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]? { nil }
   func visibleRows(_ e: Element) -> [Element]? { nil }
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>? {
@@ -669,15 +684,36 @@ public enum AXTree {
   }
 
   /// Whether a row or cell with no name is in a state its line would show: selected, expanded or collapsed. A level
-  /// alone is not one, or every row of a sidebar below its headings would take a line.
+  /// alone is not one, or every row of a sidebar below its headings would take a line. It is asked of a row or cell
+  /// with no value (`isEmptyRowOrCell`), so there is no value that says the state in the word's place.
   static func isInAState(_ i: NodeInfo) -> Bool {
-    (i.selected == true && !valueSaysState(i)) || i.expanded != nil
+    i.selected == true || i.expanded != nil
+  }
+
+  /// What a batched read says of an element's expansion with no request more: open, or nothing, and of a row that
+  /// answered "not expanded" that the question is open (`NodeInfo.mayBeCollapsed`).
+  public static func expansionRead(role: String, disclosing: Bool?, expanded: Bool?) -> (expanded: Bool?, mayBeCollapsed: Bool) {
+    // Taken as if the row listed the attribute, a false is a row that is collapsed if it can open.
+    let said = expandedState(role: role, disclosing: disclosing, expanded: expanded) { true }
+    return (said == false ? nil : said, said == false)
+  }
+
+  /// `info` with the question of `NodeInfo.mayBeCollapsed` answered: a row that answered "not expanded" is collapsed
+  /// when it can open (`canOpen`, asked of such a row alone), and in no such state when it cannot.
+  static func settled(_ info: NodeInfo, canOpen: () -> Bool) -> NodeInfo {
+    guard info.mayBeCollapsed else { return info }
+    var i = info
+    i.mayBeCollapsed = false
+    if i.expanded == nil, canOpen() { i.expanded = false }
+    return i
   }
 
   /// Whether an element shows what is under it, from what the app answers for AXDisclosing and AXExpanded. Either one
   /// true is expanded. A false proves nothing alone: an AppKit outline row answers AXDisclosing false whether it is
   /// closed or has nothing under it, and WebKit answers AXExpanded false for any element asked. So only a row is
   /// collapsed, and only when it lists AXExpanded among its attributes: `listsExpanded`, asked of such a row alone.
+  /// A live read does not ask that for every row it meets: it notes the row (`NodeInfo.mayBeCollapsed`), and the
+  /// walk asks where a line shows the answer (`settled`).
   /// Stricter than `AXState.expanded`, which an `expand` acts on: that takes a false as it comes, and the verb asks
   /// whether the element lists AXExpanded only inside a page.
   public static func expandedState(role: String, disclosing: Bool?, expanded: Bool?, listsExpanded: () -> Bool) -> Bool? {
@@ -992,10 +1028,31 @@ public enum AXTree {
     var inDialog = false   // under a sheet, dialog or alert
     // Reserve whole-line boundaries for a scoped footer. Spend those bytes on descendants if
     // the complete read fits. Never remove the requested root to make room for a notice.
-    var removable: [(start: String.Index, refs: Int, marks: Int, cuts: Int)] = []
-    func appendLine(_ line: String, root: Bool = false) {
-      if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count, cuts.count)) }
+    var removable: [(start: String.Index, refs: Int, marks: Int, cuts: Int, stateOnly: Bool)] = []
+    // The lines of rows and cells listed only for their state that end the text so far: nothing that names what
+    // they hold is listed under them yet. A line that does not fit takes them back with it (`takeBack`), so a read
+    // that is cut there does not end on a row that shows nothing.
+    var pending: [(start: String.Index, refs: Int, marks: Int, cuts: Int, removable: Int, last: String?)] = []
+    // The table or outline whose rows are being walked, for what is said once of all of them.
+    var rows: (of: S.Element, indent: Int, asked: Bool, allSelected: Bool)?
+    /// `stateOnly`: the line is a row's or a cell's that is listed only for its state.
+    func appendLine(_ line: String, root: Bool = false, stateOnly: Bool = false) {
+      if stateOnly { pending.append((out.endIndex, refs, marks.count, cuts.count, removable.count, lastRef)) }
+      else { pending.removeAll() }
+      if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count, cuts.count, stateOnly)) }
       out += line
+    }
+    /// Takes back the lines in `pending`: the line that did not fit would have been the first to name something
+    /// under them. Returns how many lines it took.
+    func takeBack() -> Int {
+      guard let first = pending.first else { return 0 }
+      let taken = refs - first.refs
+      out.removeSubrange(first.start...)
+      refs = first.refs; lastRef = first.last
+      marks.removeLast(marks.count - first.marks); cuts.removeLast(cuts.count - first.cuts)
+      removable.removeLast(removable.count - first.removable)
+      pending.removeAll()
+      return taken
     }
     // The elements the walk is under, the root's first: with `above`, the parents of the one it is looking at.
     var under: [Above] = []
@@ -1010,6 +1067,7 @@ public enum AXTree {
       return inView(info.frame, viewport: clip, above: parents) == false
     }
     func walk(_ e: S.Element, _ info: NodeInfo, depth: Int, raw: Int, indent: Int, limit: Int, parentLabel: String?, context: String?) {
+      var info = info   // what its line says can hang on two things asked later: see `settle` and `rows`
       if stopped || capHit { return }
       visited += 1
       if visited > nodeLimit { truncated = true; stopped = true; nodeHit = true; return }
@@ -1036,6 +1094,38 @@ public enum AXTree {
       defer { clip = inheritedClip }
       let zero = !options.allowZeroFrame && empty
       let cut = zero && away
+      // Whether a row that answered "not expanded" can open, and so is collapsed, is a request of its own
+      // (`AXSource.canOpen`). It is asked here, and only of a row whose line is written or of one with no name, which
+      // is listed only if it is: a lookup by name, a search for other elements and a row left out cost none.
+      func settle() { info = settled(info) { source.canOpen(e) } }
+      // Every row of a table or outline selected is said once, in a line under the table, and not again on each
+      // row and on the cells in it: select all would nearly double a listing otherwise. The table is asked for its
+      // two counts when the walk meets its first selected row, so one with nothing selected costs nothing. Only a
+      // listing does this: a search lists each match with its state, and a read kept to a page lists nothing of a
+      // table outside it.
+      let inListing = !filtering && !(options.webOnly && !inWeb)
+      if inListing, info.selected == true, info.role == "AXRow" || info.role == "AXCell", var table = rows {
+        if !table.asked, info.role == "AXRow" {
+          table.asked = true
+          if let n = source.countRows(table.of), n > 1, source.countSelectedRows(table.of) == n {
+            table.allSelected = true
+            rows = table
+            let note = String(repeating: "  ", count: min(table.indent, 16)) + "… all \(n) rows selected\n"
+            // A read that is already cut lists nothing more: its rows are counted as the line would have shown them.
+            if !counting {
+              if out.utf8.count + note.utf8.count <= limit {
+                appendLine(note)
+              } else {
+                // No room for the line: the listing ends here, as it does at a row that does not fit.
+                if limit < budget { capHit = true; return }
+                truncated = true; counting = true
+              }
+            }
+          }
+          rows = table
+        }
+        if table.allSelected { info.selected = nil }
+      }
       let listable: Bool
       if zero && !cut { listable = false }
       else if options.webOnly && !inWeb { listable = false }
@@ -1043,14 +1133,23 @@ public enum AXTree {
       // A search leaves out the text that only repeats the name of the listed element it is in, when that element
       // is the one to act on: the text inside a link that matched takes no press, so the link alone is the match.
       else if filtering { listable = options.matches(info) && !isRedundantChild(info, parentLabel: parentLabel) }
-      else { listable = listedInTree(info, parentLabel: parentLabel) }
+      else {
+        if isEmptyRowOrCell(info), !isInAState(info) { settle() }
+        listable = listedInTree(info, parentLabel: parentLabel)
+      }
       if cut, listable, !options.offscreen { outside += 1 }
       let show = listable && (!cut || options.offscreen)
       var nextIndent = indent
       var listed: String?
+      // Where its own line stands in `pending`, when it is listed only for its state: out of it when the walk
+      // leaves the element.
+      var pendingAt: Int?
+      defer { if let pendingAt, pending.count > pendingAt { pending.removeLast(pending.count - pendingAt) } }
       if show && counting {
         omitted += 1
       } else if show {
+        settle()
+        let info = info
         let r = ref(e, info)
         let requested = raw == 0 && options.includeRoot
         let lineIndent = filtering ? 0 : indent, lineContext = options.showsContext ? context : nil
@@ -1071,12 +1170,16 @@ public enum AXTree {
         }
         if l.label?.byRoom == true || l.value?.byRoom == true { valueClipped = true }
         if out.utf8.count + l.text.utf8.count > limit {
+          // A row or cell above it that is listed only for its state would be left with nothing under it.
+          let taken = takeBack()
           if limit < budget { capHit = true; return }
           // The byte limit: list nothing more, but keep walking to count what is left.
-          truncated = true; counting = true; omitted += 1
+          truncated = true; counting = true; omitted += 1 + taken
         } else {
           let start = out.utf8.count
-          appendLine(l.text, root: raw == 0); refs += 1; nextIndent += filtering ? 0 : 1; listed = r
+          let stateOnly = raw > 0 && !filtering && isEmptyRowOrCell(info)
+          if stateOnly { pendingAt = pending.count }
+          appendLine(l.text, root: raw == 0, stateOnly: stateOnly); refs += 1; nextIndent += filtering ? 0 : 1; listed = r
           lastRef = r
           if l.cuts > 0 {
             // What a read without `full` shows whole when the bytes are left over (see `widen`).
@@ -1126,6 +1229,11 @@ public enum AXTree {
       let childContext = contextName(info) ?? context
       let cap = !filtering && options.capCollections && collectionRoles.contains(info.role)
       let childLimit = cap ? min(limit, out.utf8.count + Int(Double(maxBytes) * options.collectionShare)) : limit
+      // What is said once of all of a table's rows goes under its line, before the first of them. A table inside
+      // one of its cells has rows of its own.
+      let hasRows = info.role == "AXTable" || info.role == "AXOutline", outerRows = rows
+      if hasRows { rows = (of: e, indent: nextIndent, asked: false, allSelected: false) }
+      defer { if hasRows { rows = outerRows } }
       if pagedRoles.contains(info.role), let paged = pagedSource(e) {
         walkPaged(e, paged, info: info, depth: childDepth, raw: raw, indent: nextIndent, limit: limit, childLimit: childLimit,
                   cap: cap, listed: listed, parentLabel: childParentLabel, context: childContext)
@@ -1144,7 +1252,11 @@ public enum AXTree {
           // Only this collection's own cap is noted here; an outer one's (or none) passes up.
           guard cap, childLimit < limit else { return }
           capHit = false
-          let omittedRows = kids.count - i - (out.utf8.count > before ? 1 : 0)
+          // What the cap left out, in rows where the collection has rows: its other children (a web table's columns
+          // and its header group) are none. The child it stopped in is one of them when nothing of it is listed.
+          let rowsOnly = kids.contains { $0.1.role == "AXRow" }
+          let counts = { (k: NodeInfo) in !rowsOnly || k.role == "AXRow" }
+          let omittedRows = kids[(i + 1)...].filter { counts($0.1) }.count + (out.utf8.count > before || !counts(ci) ? 0 : 1)
           let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… \(omittedRows) more rows omitted; use query or maxBytes\n"
           if out.utf8.count + note.utf8.count > limit {
             if limit < budget { capHit = true; return }
@@ -1174,6 +1286,17 @@ public enum AXTree {
                    limit: Int, childLimit: Int, cap: Bool, listed: String?, parentLabel: String?, context: String?) {
       var page = paged.rows ?? [], at = 0, read = page.count, walked = 0
       var failed = false
+      // Of the children walked, the rows. A collection read through its children holds more than rows (a web table's
+      // are its rows, then its columns and a header group), and what a note calls rows are rows.
+      var rowsWalked = 0
+      /// What is left unread, for a note: rows (`rows` true), where the collection was read through its children and
+      /// can count its rows (asked here, so only for a note), and children otherwise. One read as its visible rows
+      /// has its total in rows already.
+      func left() -> (count: Int, rows: Bool) {
+        let unread = max(0, paged.total - walked)
+        guard paged.rows == nil, let rowTotal = source.countRows(e) else { return (unread, false) }
+        return (max(0, min(unread, rowTotal - rowsWalked)), true)
+      }
       while !stopped, !counting {
         if at == page.count {
           guard paged.rows == nil, read < paged.total else { break }
@@ -1193,12 +1316,15 @@ public enum AXTree {
            f.minY >= clip.maxY || (info.role == "AXBrowser" && f.minX >= clip.maxX) {
           walked -= 1; break
         }
+        if ci.role == "AXRow" { rowsWalked += 1 }
         let before = out.utf8.count
         walk(c, ci, depth: depth, raw: raw + 1, indent: indent, limit: childLimit, parentLabel: parentLabel, context: context)
         if capHit {
           guard cap, childLimit < limit else { return }
           capHit = false
-          let omittedRows = paged.total - walked + (out.utf8.count > before ? 0 : 1)
+          // The child the cap stopped in is left out too when nothing of it is listed.
+          let rest = left()
+          let omittedRows = rest.count + (out.utf8.count > before || (rest.rows && ci.role != "AXRow") ? 0 : 1)
           let note = String(repeating: "  ", count: min(indent, 16)) + "… \(omittedRows) more rows omitted; use query or maxBytes\n"
           if out.utf8.count + note.utf8.count > limit {
             if limit < budget { capHit = true; return }
@@ -1218,9 +1344,13 @@ public enum AXTree {
       let away = !failed && !counting && !stopped
       if away { rowsOutside += unread }
       if !filtering, !counting, !stopped {
+        // The note says rows, so it counts rows, and is not written where only the collection's other children
+        // are left. The counts above are of everything left unread, as they were.
+        let rowsLeft = left().count
+        guard rowsLeft > 0 else { return }
         let how = failed ? "could not be read; scroll" + (listed.map { " or read with ref " + $0 } ?? "")
           : "not read; scroll or read with " + (listed.map { "ref " + $0 + " and " } ?? "") + "offscreen"
-        let note = String(repeating: "  ", count: min(indent, 16)) + "… \(unread) more rows \(how)\n"
+        let note = String(repeating: "  ", count: min(indent, 16)) + "… \(rowsLeft) more rows \(how)\n"
         if out.utf8.count + note.utf8.count <= limit { appendLine(note) }
       }
     }
@@ -1283,7 +1413,11 @@ public enum AXTree {
     }
     var tail = footer()
     if scoped {
-      while truncated, out.utf8.count + tail.utf8.count > budget, let last = removable.popLast() {
+      // A line taken out for the footer can leave the row or cell above it, listed only for its state, with nothing
+      // under it: that one goes too.
+      var squeezed = false
+      while truncated, let last = removable.last, out.utf8.count + tail.utf8.count > budget || (squeezed && last.stateOnly) {
+        removable.removeLast(); squeezed = true
         out.removeSubrange(last.start...)
         omitted += refs - last.refs
         refs = last.refs
@@ -1368,6 +1502,8 @@ public enum AXTree {
     var visited = 1
     let flags = SkeletonFlags()
     var seen: Set<S.Element> = [root]
+    // Tables and outlines asked whether every row of theirs is selected, which a listing says once (see `render`).
+    var selectAll: [S.Element: Bool] = [:]
     // As in `render`: the elements the walk is under, and the one test for what is out of view.
     var under: [Above] = []
     func isAway(_ info: NodeInfo, _ clip: CGRect?) -> Bool {
@@ -1379,8 +1515,9 @@ public enum AXTree {
       }
       return inView(info.frame, viewport: clip, above: parents) == false
     }
-    func walk(_ e: S.Element, _ info: NodeInfo, raw: Int, level: Int, parentLabel: String?, inheritedClip: CGRect?) -> (Int, Int) {
+    func walk(_ e: S.Element, _ info: NodeInfo, raw: Int, level: Int, parentLabel: String?, inheritedClip: CGRect?, table: S.Element?) -> (Int, Int) {
       let clip = childClip(info, in: inheritedClip)
+      let table = info.role == "AXTable" || info.role == "AXOutline" ? e : table
       var total = 0, actionable = 0
       if raw + 1 > maxRawDepth || info.secure || flags.stopped { return (0, 0) }
       under.append(Above(info))
@@ -1417,11 +1554,12 @@ public enum AXTree {
       } else {
         ordered = orderWithInfo(children, parent: info, source: source)
       }
-      for (c, ci) in ordered where seen.insert(c).inserted {
+      for (c, read) in ordered where seen.insert(c).inserted {
         if flags.stopped { break }
         visited += 1
         if visited > maxNodes { flags.stopped = true; break }
         if options.expired() { flags.stopped = true; flags.timedOut = true; break }
+        var ci = read
         let away = isAway(ci, clip)
         // As in `render`: an empty frame is not listed and what is under it is read; in a page it is out of view.
         let empty = ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false
@@ -1430,7 +1568,18 @@ public enum AXTree {
         let zero = !options.allowZeroFrame && empty
         let cut = zero && away
         let hidden = zero && !(cut && options.offscreen)
-        let listable = (!zero || cut) && listedInTree(ci, parentLabel: parentLabel)
+        // What a listing lists or counts as out of view: not an empty frame outside a page, which shows nowhere.
+        let counted = !zero || cut
+        // Counted as a listing shows it (see `render`): rows that are all selected say so once and not each, and a
+        // row with no name counts when it is collapsed, which is asked of that row alone, and only where it can count.
+        if let table, ci.selected == true, ci.role == "AXRow" || ci.role == "AXCell" {
+          if selectAll[table] == nil, ci.role == "AXRow" {
+            selectAll[table] = source.countRows(table).map { $0 > 1 && source.countSelectedRows(table) == $0 } ?? false
+          }
+          if selectAll[table] == true { ci.selected = nil }
+        }
+        if counted, isEmptyRowOrCell(ci), !isInAState(ci) { ci = settled(ci) { source.canOpen(c) } }
+        let listable = counted && listedInTree(ci, parentLabel: parentLabel)
         if cut, listable, !options.offscreen { flags.outside += 1 }
         let shown = !hidden && listable
         if shown { total += 1; if isActionable(ci) { actionable += 1 } }
@@ -1440,7 +1589,7 @@ public enum AXTree {
         var index: Int?
         if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1, away: away)) }
         let (t, a) = walk(c, ci, raw: raw + 1, level: container ? level + 1 : level,
-                          parentLabel: nextParentLabel(ci, shown: shown, parentLabel: parentLabel), inheritedClip: clip)
+                          parentLabel: nextParentLabel(ci, shown: shown, parentLabel: parentLabel), inheritedClip: clip, table: table)
         if let index { entries[index].total = t; entries[index].actionable = a }
         total += t; actionable += a
       }
@@ -1449,9 +1598,10 @@ public enum AXTree {
       total += unreadRows
       return (total, actionable)
     }
-    let rootInfo = source.info(root)
+    // The root's own line is written, so a row asked for by ref says whether it is collapsed.
+    let rootInfo = settled(source.info(root)) { source.canOpen(root) }
     entries.append(Entry(element: root, info: rootInfo, level: 0))
-    let (t, a) = walk(root, rootInfo, raw: 0, level: 0, parentLabel: nil, inheritedClip: clip)
+    let (t, a) = walk(root, rootInfo, raw: 0, level: 0, parentLabel: nil, inheritedClip: clip, table: nil)
     entries[0].total = t; entries[0].actionable = a
     var out = "", refs = 0, marks: [(ref: String, frame: CGRect)] = [], left = 0, truncated = flags.stopped
     let listedEntries = entries.enumerated().filter { $0.offset == 0 || $0.element.total > 0 }.map(\.element)
