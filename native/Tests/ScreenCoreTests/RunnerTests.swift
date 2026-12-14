@@ -17,6 +17,23 @@ final class FakeMac: Platform {
   var values: [String: String] = [:]
   var log: [String] = []
   var posted: [InputEvent] = []
+  /// Whether input has reached this Mac since a test last cleared the flag: a key, a pointer event that presses, drags
+  /// or scrolls, a menu command or a paste that was pressed, a row that was asked to select itself, or an
+  /// accessibility action or write that was not refused outright. Not a focus, a raise, a caret move or a pointer
+  /// that only moved. `sentChecked` holds an act's answer to it.
+  ///
+  /// It is kept by thread. An act sends on the thread it was called on, so of two acts that run at once, one waiting
+  /// for the app the other is in, each is held to its own input and not to the other's.
+  var inputSeen: Bool {
+    get { Thread.current.threadDictionary[FakeMac.inputSeenKey] as? Bool ?? false }
+    set { Thread.current.threadDictionary[FakeMac.inputSeenKey] = newValue }
+  }
+  private static let inputSeenKey = "FakeMac.inputSeen"
+  private func input(_ r: AXOutcome) -> AXOutcome {
+    if case .unsupported = r { return r }
+    if !r.isDenied { inputSeen = true }
+    return r
+  }
   var onPost: ((InputEvent) -> Void)?
   var pointerAt = CGPoint(x: 1, y: 1)
 
@@ -46,7 +63,7 @@ final class FakeMac: Platform {
     let r = performResults[action] ?? axResult
     if r == .ok, action == "AXPress" { onPress?(e) }
     if r == .ok, action == "AXCancel", (openMenuElement == e && menuCancelCloses) || parents[e] == openMenuElement { openMenuElement = nil }
-    return r
+    return input(r)
   }
   var onPress: ((String) -> Void)?
   var setResult: AXOutcome = .ok
@@ -55,7 +72,7 @@ final class FakeMac: Platform {
   func setValue(_ e: String, _ s: String) -> AXOutcome {
     log.append("set \(e) \(s)")
     if setResult == .ok && !ignoreSetValue { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
-    return setResult
+    return input(setResult)
   }
   /// What a control holds after the first kind of value is written to it, where that is not the value: "" for a
   /// web number input, which a number empties. Such a control takes the other kind as written, unless
@@ -68,18 +85,18 @@ final class FakeMac: Platform {
     if let left = firstKindLeaves[e] {
       log.append("\(otherKind ? "set-other" : "set") \(e) \(s)")
       values[e] = otherKind ? (otherKindLeaves[e] ?? s) : left
-      return .ok
+      return input(.ok)
     }
     if otherKind {
       log.append("set-other \(e) \(s)")
       guard ValueCoercion.numberRoles.contains(nodes[e]?.role ?? "") else { return .unsupported("one kind of value") }
       if setResult == .ok && !ignoreSetValue { values[e] = s }
-      return setResult
+      return input(setResult)
     }
     if let landing = writesLandIn {
       log.append("set \(e) \(s)")
       if setResult == .ok, let there = landing(e) { values[there] = s }
-      return setResult
+      return input(setResult)
     }
     return setValue(e, s)
   }
@@ -98,11 +115,11 @@ final class FakeMac: Platform {
   func selectWholeText(_ e: String) -> Bool {
     log.append("select-whole \(e)")
     let took = onSelectWhole?(e) ?? false
-    if took { wholeSelected.insert(e) }
+    if took { wholeSelected.insert(e); inputSeen = true }
     return took
   }
   func insertText(_ e: String, _ s: String) -> AXOutcome {
-    log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return insertResult
+    log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return input(insertResult)
   }
   /// Attribute writes: a result per attribute name (default ok), and whether the app takes an ok write.
   var attrResults: [String: AXOutcome] = [:]
@@ -123,7 +140,7 @@ final class FakeMac: Platform {
       }
       states[e] = s
     }
-    return r
+    return input(r)
   }
   var landsWhenUncertain = false
   var headers: [String: ColumnHeaderState<String>] = [:]
@@ -159,10 +176,12 @@ final class FakeMac: Platform {
   func selectChild(_ child: String, in parent: String) -> AXOutcome {
     log.append("select-child \(child) in \(parent)")
     if selectChildResult == .ok { states[child, default: AXState()].selected = true }
-    return selectChildResult
+    return input(selectChildResult)
   }
   var openMenuElement: String?
-  func openMenu(window: WindowInfo) -> String? { log.append("open-menu?"); return openMenuElement }
+  /// Called each time the open menu is asked for, before the answer: a test opens one from here that no act opened.
+  var onMenuAsked: (() -> Void)?
+  func openMenu(window: WindowInfo) -> String? { log.append("open-menu?"); onMenuAsked?(); return openMenuElement }
   var onFocus: ((String) -> Void)?
   /// Elements that refuse an AXFocused write, as custom editors and some web inputs do.
   var refusesFocus: Set<String> = []
@@ -171,7 +190,7 @@ final class FakeMac: Platform {
     if refusesFocus.contains(e) { return false }
     onFocus?(e); if stealFocusOnFocus { front = 200 }; return true
   }
-  func setSelected(_ e: String) -> Bool { log.append("select \(e)"); return true }
+  func setSelected(_ e: String) -> Bool { log.append("select \(e)"); inputSeen = true; return true }
   func value(_ e: String) -> String? { nodes[e]?.secure == true ? nil : values[e] }
   /// The text selected in a field. A field the test says nothing about cannot be read, as before this was asked.
   var selections: [String: String] = [:]
@@ -187,6 +206,7 @@ final class FakeMac: Platform {
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
     posted.append(e); log.append(foreground ? "fg-event" : "event")
+    if case .mouse(.move, _, _, _, _, _) = e {} else { inputSeen = true }   // a move with no button held presses nothing
     if case .key(let k) = e, k.down { allSelected = k.flags.contains(.maskCommand) ? (k.keyCode == 0 || allSelected) : false }
     onPost?(e)
     // After the test's own look at the key: a key that goes into a text ends a selection written to a field.
@@ -234,7 +254,14 @@ final class FakeMac: Platform {
   func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)") }
   func finishCursor(agent: Agent, interrupted: Bool) { cursorInterruptions.append(interrupted) }
   var onPause: (() -> Void)?
-  func pause(_ seconds: Double) { onPause?() }
+  /// Every pause in order, by its length in seconds: what was waited for, and how long. Kept under a lock: a test
+  /// that leaves the runner's late-focus watch running has that watch pause on a thread of its own.
+  var paused: [Double] { pauseLock.withLock { pauses } }
+  var elapsedPause: Double { pauseLock.withLock { pausedSeconds } }
+  private var pausedSeconds: Double = 0
+  private var pauses: [Double] = []
+  private let pauseLock = NSLock()
+  func pause(_ seconds: Double) { pauseLock.withLock { pauses.append(seconds); pausedSeconds += seconds }; onPause?() }
   /// Menu items by key equivalent; a hit is logged and its path returned.
   var menu: [(MenuShortcut, String)] = []
   var unpressedMenu: FakeAX?
@@ -257,6 +284,7 @@ final class FakeMac: Platform {
     log.append("menu \(hit.1)")
     if hit.1.hasSuffix("Select All") { allSelected = true }
     onMenuPress?(hit.1)
+    inputSeen = true
     return hit.1
   }
   /// Whether the app's focused element is a password field, asked after each Tab or Return too.
@@ -264,6 +292,12 @@ final class FakeMac: Platform {
   func isFocusedSecure(pid: Int32) -> Bool { log.append("secure?"); return focusedSecure() }
   var webArea: Set<String> = []
   func isInsideWebArea(_ e: String) -> Bool { webArea.contains(e) }
+  /// Each window an act asked for web content in, what that changes (a page that comes back into the tree), and
+  /// whether the page was waited for.
+  var webContentAsks: [UInt32] = []
+  var onWebContent: ((WindowInfo) -> Void)?
+  var webContentWaits = false
+  func askForWebContent(in w: WindowInfo) -> Bool { webContentAsks.append(w.id); onWebContent?(w); return webContentWaits }
   /// The attributes an element names as its own, whatever a read of their value answers.
   var listed: [String: Set<String>] = [:]
   func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }
@@ -271,7 +305,7 @@ final class FakeMac: Platform {
   func pasteText(_ text: String, pid: Int32) -> String? {
     log.append("paste \(text)")
     let pressed = onPaste?(text)
-    if pressed != nil { allSelected = false; wholeSelected = [] }
+    if pressed != nil { allSelected = false; wholeSelected = []; inputSeen = true }
     return pressed
   }
   /// Whole-text replacement through AXSelectedTextRange and AXSelectedText; refused unless a test allows it.
@@ -283,7 +317,7 @@ final class FakeMac: Platform {
   func replaceTextViaSelection(_ e: String, _ s: String) -> AXOutcome {
     log.append("replace-selection \(e) \(s)")
     if selectionResult == .ok, !ignoresSelectionWrite { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
-    return selectionResult
+    return input(selectionResult)
   }
   /// The window each element says it is in; absent means it cannot say.
   var elementWindows: [String: UInt32] = [:]
@@ -341,7 +375,7 @@ final class RunnerTests: XCTestCase {
 
   func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   func ref(_ e: String) -> Target {
     runner.refs.observe(7, size: mac.windows[7]!.frame.size)
@@ -944,7 +978,7 @@ final class RunnerTests: XCTestCase {
   }
   func dockAct(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: op, window: 20); a.lease = "D"; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   func dockRef(_ e: String) -> Target {
     runner.refs.observe(20, size: mac.windows[20]!.frame.size)
@@ -990,7 +1024,7 @@ final class RunnerTests: XCTestCase {
   }
   func menuBarClick(_ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: .click, window: 30); a.lease = "M"; a.target = .point(CGPoint(x: 2811, y: 15)); edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
 
   func testAClickOnTheMenuBarThatOpensAPanelChangedSomething() throws {
@@ -1113,6 +1147,7 @@ final class RunnerTests: XCTestCase {
     let before = refusal { try self.act(.setValue, self.ref("stepper")) { $0.text = "5"; $0.confirm = true } }
     XCTAssertEqual(before?.code, .needsForeground)
     XCTAssertEqual(before?.retryable, true)
+    XCTAssertEqual(before?.extra["input_sent"] as? Bool, false)
     XCTAssertNil(mac.values["stepper"], "nothing was written")
     XCTAssertTrue(mac.posted.isEmpty)
     // AXConfirm offered but certainly refused: the value is written, Return cannot go to this window, and the
@@ -1122,6 +1157,7 @@ final class RunnerTests: XCTestCase {
     let after = refusal { try self.act(.setValue, self.ref("stepper")) { $0.text = "5"; $0.confirm = true } }
     XCTAssertEqual(after?.code, .needsForeground)
     XCTAssertEqual(after?.retryable, true)
+    XCTAssertEqual(after?.extra["input_sent"] as? Bool, true, "the value went in, and the same call may still go again")
     XCTAssertTrue(after?.detail.hasPrefix("nothing was submitted") == true)
     XCTAssertEqual(mac.values["stepper"], "5")
     XCTAssertTrue(mac.posted.isEmpty, "Return never went to the sibling window")
@@ -1327,6 +1363,24 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  /// The refusal names its reason: the keys would go to another window, as `key_window` says wherever it comes.
+  func testAPanelWhoseSiblingKeepsTheKeyboardSaysKeyWindow() throws {
+    var a = try openPanelLease()
+    mac.keyboardPid = 30442
+    mac.keyWindow = 57774
+    mac.raiseTakesKey = false
+    mac.activateWorks = false
+    a.op = .type
+    a.keys = []
+    a.text = "sample"
+    let e = error { try self.runner.act(a) }
+    XCTAssertEqual(e?.detail, "window 57774 still has the keyboard instead of panel 57773. Nothing was sent")
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.extra["reason"] as? String, "key_window")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   func testPanelConfirmAcknowledgementAloneLeavesSubmissionUnknown() throws {
     var a = try openPanelLease()
     a.op = .setValue
@@ -1528,7 +1582,7 @@ final class SafetyTests: XCTestCase {
 
   func act(_ op: ActOp, _ target: Target?, window: UInt32 = 7, lease: String = "L", _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: op, window: window); a.lease = lease; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   /// A ref as an ax_tree read gives it: with the role and label the agent saw.
   func ref(_ e: String, window: UInt32 = 7) -> Target {
@@ -2242,7 +2296,7 @@ final class AuditActionTests: XCTestCase {
   }
   func act(_ op: ActOp, _ target: Target?, lease: String = "L", _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: op, window: 7); a.lease = lease; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   func verb(_ e: String, _ name: String) throws -> JSON { try act(.action, ref(e)) { $0.action = name } }
   func error(_ f: () throws -> Any) -> ScreenError? {

@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   AxBackend, CapabilityRegistry, CdpBackend, CdpVlaSurface, EventBackend, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, VlaBackend,
-  axBounds, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, choiceTarget, countCutTexts, listCdpTargets, matchAxNodes, pagePoint, parseAxText, refusalFromHelper,
+  axBounds, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, choiceTarget, countCutTexts, countingSent, listCdpTargets, matchAxNodes, noteSent, pagePoint, parseAxText, refusalFromHelper,
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
@@ -380,7 +380,7 @@ test('a lost reply to an op that puts input on the desktop is not retryable and 
   // A helper that was never reached was never sent the act: that is still safe to try again.
   const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
   const unreached = await none.request('act', { act: 'type', text: 'Harbour' }).catch(e => e) as ScreenRefusal
-  assert.deepEqual(shape(unreached), ['unavailable', true, undefined, undefined])
+  assert.deepEqual(shape(unreached), ['unavailable', true, 'not_sent', undefined])
   assert.match(unreached.message, /^Clara Screen is not running \(/)
   assert.equal(neverWritten(unreached), true)
   // And so is a refusal the helper itself sent: it says what happened. That is an answer, not a request left unwritten.
@@ -403,27 +403,34 @@ test('an act the socket refused to write was never sent, so it stays retryable',
     await port.request('windows')
     // The next request is written into the dead connection. The write fails under the client, so nothing was sent.
     const never = await port.request('act', { act: 'type', window: 11, text: 'Harbour Island' }).catch(e => e)
-    assert.deepEqual(shape(never), ['unavailable', true, undefined])
+    assert.deepEqual(shape(never), ['unavailable', true, { reason: 'not_sent' }])
     assert.match((never as ScreenRefusal).message, /^Clara Screen went away before the act was sent \(E[A-Z]+\)$/)
     assert.deepEqual(seen, ['hello', 'windows'], 'no helper was sent the act')
     // A read says the same under its own name, and the port connects again for the next call.
     assert.equal(await port.connect(), true)
     await port.request('windows')
     const read = await port.request('ax_tree', { window: 11 }).catch(e => e)
-    assert.deepEqual(shape(read), ['unavailable', true, undefined])
+    assert.deepEqual(shape(read), ['unavailable', true, { reason: 'not_sent' }])
     assert.match((read as ScreenRefusal).message, /^Clara Screen went away before ax_tree was sent \(E[A-Z]+\)$/)
 
     // A port that was closed refuses the write before it starts: that act was not sent either.
     assert.equal(await port.connect(), true)
     port.close()
     const closed = await port.request('act', { act: 'press', window: 11 }).catch(e => e)
-    assert.deepEqual(shape(closed), ['unavailable', true, undefined])
+    assert.deepEqual(shape(closed), ['unavailable', true, { reason: 'not_sent' }])
     assert.match((closed as ScreenRefusal).message, /^Clara Screen went away before the act was sent \(ERR_STREAM_DESTROYED\)$/)
     assert.deepEqual(seen.filter(op => op === 'act'), [])
     // The port says which of its refusals these are: the router asks before it reads a postcondition.
     assert.deepEqual([never, read, closed].map(e => neverWritten(e)), [true, true, true])
-    // The third of the port's sentences for it, for a socket that is gone before the request is made.
-    assert.equal(neverWritten(new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true })), true)
+    // The third place it says so is a request made with no socket at all. Nothing in the port's own flow gets there,
+    // so its private send is called as it is.
+    const bare = new SocketHelperPort({ path: helper.path }) as unknown as { send(op: string, fields: Record<string, unknown>, timeoutMs: number): Promise<unknown> }
+    const unconnected = await bare.send('act', { act: 'press', window: 11 }, 50).catch(e => e) as ScreenRefusal
+    assert.deepEqual([shape(unconnected), unconnected.message, neverWritten(unconnected)], [['unavailable', true, { reason: 'not_sent' }], 'Clara Screen is not connected', true])
+    // The reason says it, not the words: one of the sentences without it is not taken for a request left unwritten,
+    // and a refusal the helper sent is an answer whatever reason it names.
+    assert.equal(neverWritten(new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true })), false)
+    assert.equal(neverWritten(refusalFromHelper({ error: 'failed', detail: 'nothing was sent', retryable: true, reason: 'not_sent' })), false)
   } finally { port.close(); await helper.close() }
 })
 
@@ -485,13 +492,14 @@ test('an act whose reply is lost ends an intent: no other route sends the input 
   } finally { await session.close(); port.close(); await helper.close() }
 })
 
-test('a lost reply to a scroll names no reason, so scroll_until goes on: it moved the view and pressed nothing', async () => {
+test('a scroll whose connection went names no reason, so scroll_until goes on; one not answered in time may still run, and ends it', async () => {
   const shape = (e: unknown) => { const r = e as ScreenRefusal; return [r.code, r.retryable, r.detail] }
   const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
   const head = 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24'
   // What the fake helper took, and which of the acts it takes are lost: the connection drops before the reply.
   // `tree` is what a read lists, of the part in view or past it, and `outside` how many elements a read in view left out.
-  let acts: string[] = [], lose: (n: number) => boolean = () => true, tree: (past: boolean) => string = () => head, outside = 0, quiet = false
+  // `quiet` says which acts it takes and never answers, with the connection left as it is.
+  let acts: string[] = [], lose: (n: number) => boolean = () => true, tree: (past: boolean) => string = () => head, outside = 0, quiet: (n: number) => boolean = () => false
   const helper = await socketHelper((message, socket) => {
     switch (message.op) {
       case 'hello': return { ok: true, grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true, ax_offscreen: true } }
@@ -499,29 +507,36 @@ test('a lost reply to a scroll names no reason, so scroll_until goes on: it move
       case 'ax_tree': return { ok: true, text: tree(message.offscreen === true), refs: 3, truncated: false, window: 11, generation: 1, ...(outside ? { offscreen: outside } : {}) }
       case 'act':
         acts.push(`${message.act}${message.name ? ':' + message.name : ''}/${message.method ?? 'auto'}`)
-        if (quiet) return undefined
+        if (quiet(acts.length)) return undefined
         if (lose(acts.length)) { socket.destroy(); return undefined }
         return { ok: true, method_used: message.method ?? 'event', effect: 'changed' }
       default: return { ok: true }
     }
   })
   const port = new SocketHelperPort({ path: helper.path })
-  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: port }), userActive: () => false })
+  // The port as the session has it. `brief` cuts the 30 s it gives an act to 300 ms, for an act that gets no answer.
+  let brief = false
+  const hurried: HelperPort = { request: (op, fields, timeoutMs) => port.request(op, fields, brief && op === 'act' ? 300 : timeoutMs), state: () => port.state(), onEvent: listener => port.onEvent(listener), connect: () => port.connect() }
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: hurried }), userActive: () => false })
   const caller = { id: 'agent-a', name: 'Agent A' }
   try {
     // The plumbing: a wheel scroll and scroll_to are still not the same call to send again without a look, in the
-    // words of any act, but they name no delivery_unknown. Shown twice is shown once. The name is read as the helper
-    // reads it, and the element's own action that shows it is the same scroll.
+    // words of any act, but with the connection gone they name no delivery_unknown. Shown twice is shown once. The
+    // name is read as the helper reads it, and the element's own action that shows it is the same scroll.
     const gone = 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again'
     for (const scroll of [{ act: 'scroll', dy: 5 }, { act: 'action', name: 'scroll_to' }, { act: 'action', name: 'Scroll-To' }, { act: 'action', name: 'AXScrollToVisible' }, { act: 'action', name: 'ScrollToVisible' }]) {
       const lost = await port.request('act', { window: 11, ...scroll }).catch(e => e) as ScreenRefusal
       assert.deepEqual([shape(lost), lost.message], [['unavailable', false, { op: 'act' }], gone], JSON.stringify(scroll))
     }
-    quiet = true
-    const slow = await port.request('act', { window: 11, act: 'scroll', dy: 5 }, 40).catch(e => e) as ScreenRefusal
-    assert.deepEqual(shape(slow), ['timeout', false, { op: 'act' }])
-    assert.equal(slow.message, 'Clara Screen did not answer the act within 0 s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again')
-    quiet = false
+    // One that was not answered in time is another matter. The helper is still there and may run it yet, so it names
+    // delivery_unknown as any input does: a scroll that lands after the next read moves what that read found.
+    quiet = () => true
+    for (const scroll of [{ act: 'scroll', dy: 5 }, { act: 'action', name: 'scroll_to' }]) {
+      const slow = await port.request('act', { window: 11, ...scroll }, 40).catch(e => e) as ScreenRefusal
+      assert.deepEqual(shape(slow), ['timeout', false, { reason: 'delivery_unknown', op: 'act' }], JSON.stringify(scroll))
+      assert.equal(slow.message, 'Clara Screen did not answer the act within 0 s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again')
+    }
+    quiet = () => false
     // Every other act names it: an action that is not a scroll, and one that pages a scroll area, which twice is two pages.
     for (const other of [{ act: 'action', name: 'check' }, { act: 'action', name: 'AXScrollDownByPage' }, { act: 'action' }, { act: 'press' }, { act: 'drag' }, { act: 'type', text: 'Harbour' }]) {
       assert.deepEqual(shape(await port.request('act', { window: 11, ...other }).catch(e => e)), ['unavailable', false, { reason: 'delivery_unknown', op: 'act' }], JSON.stringify(other))
@@ -552,6 +567,29 @@ test('a lost reply to a scroll names no reason, so scroll_until goes on: it move
     acts = []; lose = () => true; outside = 0; tree = () => head
     const click = await session.intent(caller, { verb: 'click', window: 11, target: 'Book' })
     assert.deepEqual([click.ok, click.triedBackends, click.error?.detail?.reason, acts], [false, ['ax'], 'delivery_unknown', ['press/ax']])
+
+    // With an expect an intent checks at the lost scroll and ends there, as it does at any input that may have
+    // landed. Its answer says what the check found, though the scroll names no reason.
+    acts = []; lose = n => n === 1
+    tree = () => `${head}\n  e9 AXStaticText "Sailing 40" 10,900 200x20`
+    const checked = await session.intent(caller, { verb: 'scroll_until', window: 11, targetText: 'Sailing 40', expect: { ax: { exactName: 'Sailing 40', exists: true }, waitMs: 100 } })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.detail, checked.verification?.outcome, acts], [false, ['ax'], { op: 'act' }, 'verified', ['action:scroll_to/ax']])
+    assert.equal(checked.error?.message, `${gone}. The check that was asked for passed.`)
+
+    // The second wheel step is taken and not answered in time. The helper may run it after the next route has read
+    // the window, so the intent ends there: no route scrolls on, and the text is not called found by a read that the
+    // late step then moves away from.
+    brief = true
+    acts = []; lose = () => false; quiet = n => n === 2
+    tree = () => `${head}\n  e9 AXStaticText "Sailing ${acts.length >= 3 ? 40 : acts.length}" 10,300 200x20`
+    const held = await session.intent(caller, { verb: 'scroll_until', window: 11, targetText: 'Sailing 40' })
+    assert.deepEqual([held.ok, held.triedBackends, held.error?.code, held.error?.retryable, held.error?.detail?.reason, acts], [false, ['ax', 'window_event'], 'timeout', false, 'delivery_unknown', ['scroll/event', 'scroll/event']])
+    // So does a click whose scroll into view was not answered in time: a point read before that scroll lands is
+    // another place once it has.
+    acts = []; quiet = n => n === 1; outside = 5
+    tree = past => acts.length ? `${head}\n  e9 AXButton "Send order" press @20,300 120×24` : past ? `${head}\n  e9 AXButton "Send order" press offscreen @20,860 120×24` : head
+    const unshown = await session.intent(caller, { verb: 'click', window: 11, target: { name: 'Send order', role: 'button' } })
+    assert.deepEqual([unshown.ok, unshown.triedBackends, unshown.error?.detail?.reason, acts], [false, ['ax'], 'delivery_unknown', ['action:scroll_to/ax']])
   } finally { await session.close(); port.close(); await helper.close() }
 })
 
@@ -589,7 +627,7 @@ test('an act that was never written stays retryable with an expect: nothing is c
     // port's own, and the same call is safe to send again.
     leave = true
     const typed = await session.act(caller, { act: 'type', window: 11, text: 'Harbour Island', expect: { ax: { exactName: 'Passenger', valueChanged: true }, waitMs: 100 } }).catch(e => e) as ScreenRefusal
-    assert.deepEqual([typed.code, typed.retryable, typed.detail?.reason, acts], ['unavailable', true, undefined, []])
+    assert.deepEqual([typed.code, typed.retryable, typed.detail?.reason, acts], ['unavailable', true, 'not_sent', []])
     assert.match(typed.message, unsent)
 
     // An intent without an expect goes on to its next route, which finds the helper back and clicks once.
@@ -606,14 +644,16 @@ test('an act that was never written stays retryable with an expect: nothing is c
     assert.match(checked.attempts[0]!.message ?? '', unsent)
     assert.equal(checked.verification?.outcome, 'verified')
 
-    // The helper stays away: every route after the first is refused before it writes, in the port's other words for
-    // it. The intent's error is that refusal as it is, retryable, with or without an expect.
+    // The helper stays away: the next route is refused before it writes, in the port's other words for it. The
+    // intent's error is that refusal as it is, retryable, with or without an expect. The route that takes the front
+    // is not asked for: the port tries the helper once more for it, and it is still away.
     for (const expect of [undefined, { ax: { exactName: 'Book', exists: true }, waitMs: 100 }]) {
       acts = []; leave = true; back = false
       const away = await session.intent(caller, { verb: 'click', window: 11, target: 'Book', ...(expect ? { expect } : {}) })
-      assert.deepEqual([away.ok, away.error?.code, away.error?.retryable, away.error?.detail?.reason, away.verification, acts], [false, 'unavailable', true, undefined, undefined, []], JSON.stringify(expect))
+      assert.deepEqual([away.ok, away.error?.code, away.error?.retryable, away.error?.detail?.reason, away.verification, acts], [false, 'unavailable', true, 'not_sent', undefined, []], JSON.stringify(expect) ?? 'no expect')
       assert.match(away.error?.message ?? '', /^Clara Screen is not running \(/)
       assert.match(away.attempts[0]!.message ?? '', unsent)
+      assert.deepEqual([away.triedBackends, away.skipped.find(s => s.backend === 'foreground')?.reason], [['ax', 'window_event'], 'Clara Screen is still not running, so the front was not asked for'], JSON.stringify(expect) ?? 'no expect')
       await listen()
     }
   } finally { await session.close(); real.close(); await helper.close() }
@@ -869,9 +909,9 @@ test('an act that may not paste goes as asked to a helper that reads paste false
     const asSaid = await ignores(request)
     assert.deepEqual([asSaid?.detail?.pasteWithheld, asSaid?.message.includes('in place of auto')], [undefined, false])
   }
-  // A request that was never written keeps the words it is known by.
-  const unwritten = await refusing(() => new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }))({ ...field, act: 'type', text: address, paste: false })
-  assert.deepEqual([unwritten?.message, neverWritten(unwritten!), unwritten?.detail], ['Clara Screen is not connected', true, undefined])
+  // A request that was never written keeps the reason it is known by, and its words.
+  const unwritten = await refusing(() => new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true, detail: { reason: 'not_sent' } }))({ ...field, act: 'type', text: address, paste: false })
+  assert.deepEqual([unwritten?.message, neverWritten(unwritten!), unwritten?.detail], ['Clara Screen is not connected', true, { reason: 'not_sent' }])
 
   // ax and event never paste, so they go as asked and nothing is marked.
   for (const method of ['ax', 'event'] as const) {
@@ -886,13 +926,20 @@ test('an act that may not paste goes as asked to a helper that reads paste false
   for (const text of [address, 'Zo\u00eb Harbour', 'caf\u00e9', '\u{1F6F3} 07:40']) {
     const front = await send({ set_value_keys: true }, { ...field, act: 'type', text, paste: false, method: 'foreground' })
     assert.deepEqual([front.sent, front.refused?.code, front.refused?.retryable, front.refused?.detail], [[], 'unavailable', false, { reason: 'needs_clipboard', helperVersion: '0.2.0' }], text)
-    assert.match(front.refused!.message, /^the running Clara Screen helper \(0\.2\.0\) pastes this text when it is sent in front .* nothing was sent\. Send it with method event .*, or allow the clipboard class for this caller, or update the app$/)
+    assert.match(front.refused!.message, /^the running Clara Screen helper \(0\.2\.0\) may paste this text when it is sent in front .* nothing was sent\. Send it with method event \(strategy event for an intent\), which types it in the background, or in front in pieces with each @ and each letter outside ASCII as a piece of its own, which is typed, or allow the clipboard class for this caller, or update the app$/)
     assert.ok(!front.refused!.message.includes(text), 'the text is never in a refusal')
     const value = await send({ set_value_keys: true }, { ...field, act: 'set_value', text, paste: false, method: 'foreground' })
     assert.deepEqual([value.sent, value.refused?.detail?.reason], [[], 'needs_clipboard'], text)
   }
-  // Text it types there goes as asked: plain ASCII, one character, and text with a Tab or a Return in it.
-  for (const text of [plain, '@', '\u00e9', `${address}\n`, `${address}\tAda`, '']) {
+  // Text it types there goes as asked: plain ASCII, one character, and text with a Tab or a Return in it. One
+  // character is what the helper counts as one: a code point, also one of two units, and one with accents, a
+  // variation selector or a skin tone on it. Two letters are two, and so is an accent after something it does not
+  // join (a character that takes no width is a control to the helper), or with a second character after it.
+  for (const text of ['\u00e9\u00e9', 'e\u0301@', '\u200b\u0301']) {
+    const front = await send({ set_value_keys: true }, { ...field, act: 'type', text, paste: false, method: 'foreground' })
+    assert.deepEqual([front.sent, front.refused?.detail?.reason], [[], 'needs_clipboard'], JSON.stringify(text))
+  }
+  for (const text of [plain, '@', '\u00e9', '\u{1F6F3}', 'e\u0301', 'e\u0301\u0302', '@\u0301', '\u2764\ufe0f', '\u{1F44D}\u{1F3FD}', `${address}\n`, `${address}\tAda`, '']) {
     const front = await send({ set_value_keys: true }, { ...field, act: 'type', text, paste: false, method: 'foreground' })
     assert.deepEqual([front.sent.length, front.refused, front.result?.pasteWithheld], [1, undefined, undefined], JSON.stringify(text))
   }
@@ -905,6 +952,107 @@ test('an act that may not paste goes as asked to a helper that reads paste false
   assert.deepEqual(allowed.sent, [{ ...field, act: 'type', text: address, method: 'foreground' }])
   const auto = await send({}, { ...field, act: 'set_value', text: address })
   assert.deepEqual([auto.sent, auto.result?.pasteWithheld], [[{ ...field, act: 'set_value', text: address }], undefined])
+})
+
+test('a text that goes by keys is waited for as long as its keys may take: at 5 ms a character, 6,000 characters were the fewest that outlasted the 30 s every act had', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // A helper that types as the app does by its source, 5 ms a character, and takes a millisecond more to answer.
+  // One text it never answers.
+  let taken = 0
+  const helper = await socketHelper(async message => {
+    if (message.op === 'hello') return { ok: true, capabilities: { act_no_paste: true, set_value_keys: true } }
+    if (message.op !== 'act') return { ok: true }
+    taken += 1
+    if (String(message.text).startsWith('quiet')) return undefined
+    await new Promise(r => setTimeout(r, String(message.text).length * 5 + 1))
+    return { ok: true, method_used: 'event', effect: 'changed' }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  const client = new HelperClient(port)
+  const turns = async (until: () => boolean) => { for (let i = 0; i < 2_000 && !until(); i += 1) await new Promise<void>(r => setImmediate(r)) }
+  // A call, once the scripted helper has it, and what it had said after the clock moved on by so much.
+  const begin = async (call: Promise<unknown>) => {
+    const state: { said?: string } = {}
+    const before = taken
+    void call.then(() => { state.said = 'answered' }, (e: ScreenRefusal) => { state.said = `${e.code} ${String(e.detail?.reason)}: ${e.message}` })
+    await turns(() => taken > before)
+    assert.equal(taken, before + 1, 'the act reached the helper')
+    return state
+  }
+  const after = async (state: { said?: string }, ms: number) => { t.mock.timers.tick(ms); await turns(() => state.said !== undefined); return state.said }
+  const lost = (seconds: number) => `timeout delivery_unknown: Clara Screen did not answer the act within ${seconds} s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again`
+  const typed = (length: number, start = '') => ({ act: 'type' as const, window: 7, text: start.padEnd(length, 'x') })
+  try {
+    // The wait every request has, which was the wait of every act: 5,999 characters are typed and answered before
+    // it ends, and 6,000 are not. The helper has sent the last key by then, and the caller is told that nobody knows.
+    assert.equal(await after(await begin(port.request('act', typed(5_999))), 29_996), 'answered')
+    assert.equal(await after(await begin(port.request('act', typed(6_000))), 30_000), lost(30))
+    // The same text through the client: the wait is 30 s and 12 ms a character, so the answer is the helper's.
+    assert.equal(await after(await begin(client.act(typed(6_000))), 30_001), 'answered')
+    // 10,000 characters are the most the helper takes in one act.
+    assert.equal(await after(await begin(client.act(typed(10_000))), 50_001), 'answered')
+    // A value that policy keeps from being pasted, in a field that ignores what accessibility writes: the repair
+    // types it, at the same pace.
+    assert.equal(await after(await begin(client.act({ act: 'set_value', window: 7, target: { ref: 'e5' }, text: 'x'.repeat(10_000), paste: false })), 50_001), 'answered')
+    // A helper that does not answer is given up on once the keys have had their time, and not a millisecond before.
+    const silent = await begin(client.act(typed(6_000, 'quiet')))
+    assert.equal(await after(silent, 101_999), undefined)
+    assert.equal(await after(silent, 1), lost(102))
+  } finally { port.close(); await helper.close() }
+})
+
+test('the wait and the lease of an act cover its keys: 12 ms a character and 60 ms more for a Tab or a Return, for an act that can type', async () => {
+  // A port that remembers how long each act was to be waited for. None: the wait every request has.
+  class Timed extends MemoryHelper {
+    waits: (number | undefined)[] = []
+    override async request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
+      if (op === 'act') this.waits.push(timeoutMs)
+      return super.request(op, fields)
+    }
+  }
+  const port = new Timed()
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, act_no_paste: true, set_value_keys: true } }
+  const client = new HelperClient(port)
+  const kept: unknown[][] = []
+  client.keepLease = async (...asked) => { kept.push([...asked, port.of('act').length]) }
+  const field = { window: 11, target: { ref: 'e5' }, lease: 'L1' }
+  const wait = async (request: Parameters<HelperClient['act']>[0], timeoutMs?: number) => { await client.act(request, timeoutMs); return port.waits.at(-1) }
+
+  // An act that types nothing has the wait it had, and nobody is asked about its lease.
+  assert.deepEqual([await wait({ ...field, act: 'press' }), await wait({ ...field, act: 'keys', keys: ['cmd+a'] }), await wait({ ...field, act: 'type', text: '' }), kept], [undefined, undefined, undefined, []])
+  // A text: by its length, whatever is in it, and by the Tabs and Returns in it. A line ending of two characters is one Return.
+  assert.equal(await wait({ ...field, act: 'type', text: 'Hello' }), 30_060)
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), method: 'event' }), 102_000)
+  assert.equal(await wait({ ...field, act: 'type', text: 'a\tb\r\nc\n' }), 30_000 + 7 * 12 + 3 * 60)
+  // The lease is asked about before the act goes, with the time of the keys, and whether the act goes in front.
+  assert.deepEqual(kept, [['L1', 60, false, 3], ['L1', 72_000, false, 4], ['L1', 264, false, 5]])
+  kept.length = 0
+  assert.equal(await wait({ ...field, act: 'type', text: 'Hello', method: 'foreground' }), 30_060)
+  assert.deepEqual(kept, [['L1', 60, true, 6]])
+  // A value can go by keys under every method but ax, the plain write, which sends none.
+  for (const method of [undefined, 'auto', 'event', 'foreground'] as const) {
+    assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), ...(method ? { method } : {}) }), 102_000, String(method))
+  }
+  assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), method: 'ax' }), undefined)
+  // So does a text under it: accessibility puts it in at once.
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), method: 'ax' }), undefined)
+  // Ten minutes of keys at most. Within the 10,000 characters the helper takes in one act, only a text of Tabs and Returns comes to that.
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(10_000) }), 30_000 + 120_000)
+  assert.equal(await wait({ ...field, act: 'type', text: '\n'.repeat(10_000) }), 30_000 + 600_000)
+  // A helper from before `paste: false` gets a value as the plain write: no key, and the wait it had.
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+  assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), paste: false }), undefined)
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), paste: false }), 102_000)
+  // A wait the caller of the client names is the wait, and an act that names no lease asks nobody.
+  kept.length = 0
+  assert.equal(await wait({ ...field, act: 'type', text: 'Hello' }, 1_234), 1_234)
+  assert.equal(await wait({ window: 11, act: 'type', text: 'Hello' }), 30_060)
+  assert.deepEqual(kept.map(k => k.slice(0, 3)), [['L1', 60, false]])
+  // A lease that cannot be made to last ends the act before it is sent.
+  client.keepLease = async () => { throw new ScreenRefusal('not_held', 'the lease ended before the helper could grant it') }
+  const acts = port.of('act').length
+  await assert.rejects(client.act({ ...field, act: 'type', text: 'Hello' }), refusal('not_held'))
+  assert.equal(port.of('act').length, acts)
 })
 
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
@@ -1338,6 +1486,46 @@ test('offscreen and in go only to a helper whose hello says it reads them, and t
   // Nothing outside the window, or a helper that does not count it: nothing is made up here.
   const none = new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: '', refs: 0, truncated: false, window: 11, offscreen: 0 } : {}))
   assert.equal('offscreen' in await none.axTree({ window: 11 }), false)
+})
+
+test('a read of a browser window without its page carries why, and its closing line is no element', async () => {
+  const toolbar = 'e2 AXButton "Back" press @6,46 34×34\ne7 AXTextField "Address and search bar" value="ferry.example/timetable" press @194,51 823×24\n'
+  const asked = '… no page in this read: Ferry Desk was not giving its pages to accessibility and has been asked for them; read again\n'
+  const hidden = "… no page in this read: other windows cover this window, and Ferry Desk does not build a page's accessibility tree while its window is not showing; show part of the window, or read the page over DevTools\n"
+  let reply: Record<string, unknown> = {}
+  const port = new MemoryHelper(op => op === 'ax_tree' ? { refs: 2, truncated: false, window: 11, generation: 4, ...reply } : {})
+  const client = new HelperClient(port)
+
+  // The helper asked the app again and the page had not come when its wait ended: the same read may find it.
+  reply = { text: toolbar + asked, no_page: { reason: 'page_asked', retryable: true } }
+  const again = await client.axTree({ window: 11 })
+  assert.deepEqual(again.noPage, { reason: 'page_asked', retryable: true })
+  assert.equal(again.truncated, false, 'what the read lists is all the tree has')
+  // The window is covered: the same read would find the same, and the windows over it are named.
+  reply = { text: toolbar + hidden, no_page: { reason: 'page_hidden', retryable: false, occluded_by: [31, 32] } }
+  assert.deepEqual((await client.axTree({ window: 11 })).noPage, { reason: 'page_hidden', retryable: false, occludedBy: [31, 32] })
+  // Not on screen at all: nothing covers it.
+  reply = { text: toolbar + hidden, no_page: { reason: 'page_hidden', retryable: false } }
+  assert.deepEqual((await client.axTree({ window: 11 })).noPage, { reason: 'page_hidden', retryable: false })
+  // A helper from before this, a window that has its page, and a reply that names no reason: nothing is made up.
+  for (const said of [{}, { no_page: null }, { no_page: {} }, { no_page: { retryable: true } }, { no_page: 'page_hidden' }]) {
+    reply = { text: toolbar, ...said }
+    assert.equal('noPage' in await client.axTree({ window: 11 }), false, JSON.stringify(said))
+  }
+  // Only window numbers count as what covers it, and only a true counts as retryable.
+  reply = { text: toolbar + hidden, no_page: { reason: 'page_hidden', retryable: 'no', occluded_by: [31, 'x', -2, 0, 32.5] } }
+  assert.deepEqual((await client.axTree({ window: 11 })).noPage, { reason: 'page_hidden', retryable: false, occludedBy: [31] })
+
+  // Each closing line is a note. It is no element, and no name finds it: not the app's, and not a word of it.
+  for (const note of [asked, hidden]) {
+    assert.deepEqual(parseAxText(note), [], note)
+    assert.deepEqual(parseAxText(toolbar + note).map(n => n.ref), ['e2', 'e7'], note)
+    for (const text of ['Ferry Desk', 'page', 'DevTools', 'accessibility']) assert.deepEqual(matchAxNodes(parseAxText(toolbar + note), { text }), [], `${text}: ${note}`)
+    assert.equal(countCutTexts(toolbar + note), 0, 'its ellipsis is not a cut text')
+  }
+  // What such a read does list is found by name as ever.
+  reply = { text: toolbar + hidden, no_page: { reason: 'page_hidden', retryable: false } }
+  assert.equal((await new AxBackend(client).find(11, { name: 'Back' }))?.ref, 'e2')
 })
 
 test('a search that finds nothing in view looks once past it, for a caller that can act on what is there', async () => {
@@ -2246,6 +2434,194 @@ test('a front watch that was read holds nothing up: it hears what the helper fin
   assert.ok(Date.now() - began >= 2_000, 'not before the helper has stopped looking')
 })
 
+// Whether input went out: what an act and an intent answer as `sent`
+
+test('input is counted for the call it is part of: by every call around it, and by no call beside it', async () => {
+  // Outside a counting call there is nothing to tell.
+  noteSent()
+  assert.equal(await countingSent(async said => said()), false, 'what was sent before the call is not its own')
+  assert.equal(await countingSent(async said => { noteSent(); return said() }), true)
+  // An act inside an intent, a step inside a batch: both count it.
+  const nested = await countingSent(async outer => {
+    const before = outer()
+    const inner = await countingSent(async said => { await Promise.resolve(); noteSent(); return said() })
+    return [before, inner, outer()]
+  })
+  assert.deepEqual(nested, [false, true, true])
+  // Two calls that run at once do not see each other's input, however their turns fall.
+  let go!: () => void
+  const gate = new Promise<void>(resolve => { go = resolve })
+  const quiet = countingSent(async said => { await gate; await new Promise(resolve => setTimeout(resolve, 5)); return said() })
+  const busy = countingSent(async said => { await gate; noteSent(); return said() })
+  go()
+  assert.deepEqual(await Promise.all([quiet, busy]), [false, true])
+  // A call that fails still knows what went out before it failed.
+  let told: (() => boolean) | undefined
+  await assert.rejects(countingSent(async said => { told = said; noteSent(); throw new Error('later') }), /later/)
+  assert.equal(told?.(), true)
+})
+
+test('the helper says whether an act sent input, on its reply and on its refusal: the client takes it at its word', async () => {
+  let reply: HelperReply = {}
+  let thrown: ScreenRefusal | undefined
+  const client = new HelperClient(new MemoryHelper(() => { if (thrown) throw thrown; return reply }))
+  const press = { window: 11, lease: 'L1', act: 'press', target: { ref: 'e3' } } as const
+  const acted = (request: Parameters<HelperClient['act']>[0] = press) => countingSent(async said => {
+    try { return [(await client.act(request)).sent, said()] } catch (error) { return [(error as ScreenRefusal).sent, said()] }
+  })
+
+  reply = { method_used: 'ax', effect: 'changed', input_sent: true }
+  assert.deepEqual(await acted(), [true, true])
+  // A state verb that found things as wanted, and a window that was only brought forward.
+  reply = { method_used: 'ax', effect: 'no_effect', already: true, checked: true, input_sent: false }
+  assert.deepEqual(await acted({ ...press, act: 'action', name: 'check' }), [false, false])
+  reply = { method_used: 'foreground', took_focus: true, input_sent: false }
+  assert.deepEqual(await acted({ window: 11, lease: 'L1', act: 'focus', method: 'foreground' }), [false, false])
+
+  // On a refusal it is `sent`, beside `retryable`, and the two are not the same thing: the act had begun (the
+  // keyboard was moved to the field) and nothing was typed, or a value was written and the act may be sent again.
+  thrown = refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, input_sent: false })
+  assert.deepEqual([thrown.sent, thrown.retryable, thrown.toJSON().sent], [false, false, false])
+  assert.deepEqual(await acted(), [false, false])
+  thrown = refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'nothing was submitted: window 12 has the keyboard', retryable: true, input_sent: true })
+  assert.deepEqual([thrown.sent, thrown.retryable], [true, true])
+  assert.deepEqual(await acted(), [true, true])
+  // A refusal that is worded again, for an act that went by another method than the one it asked for, keeps what the
+  // helper said. This helper is older than `paste: false`, so text that may not be pasted goes as `event`.
+  const typed = { window: 11, lease: 'L1', act: 'type', text: 'Pier 9', paste: false } as const
+  const reworded = () => client.act(typed).then(() => assert.fail('the act was not refused'), (error: unknown) => error as ScreenRefusal)
+  thrown = refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, typed_chars: 2, input_sent: true })
+  const part = await reworded()
+  assert.deepEqual([/in place of auto/.test(part.message), part.sent, part.retryable, part.detail?.typedChars], [true, true, false, 2])
+  thrown = refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, input_sent: false })
+  assert.deepEqual([(await reworded()).sent, await acted(typed)], [false, [false, false]])
+  // The count of a refused key sequence has the name `sent` on the wire, and stays where it was.
+  const sequence = refusalFromHelper({ ok: false, error: 'failed', detail: 'key 3 of 4 was refused', retryable: false, index: 2, count: 4, sent: 2, combos_sent: 2, input_sent: true })
+  assert.deepEqual([sequence.sent, sequence.detail?.sent, sequence.detail?.combosSent], [true, 2, 2])
+  // A refusal of anything but an act says nothing of it, and neither does its JSON.
+  const read = refusalFromHelper({ ok: false, error: 'stale_ref', detail: 'e3 was read 62 s ago', retryable: true })
+  assert.deepEqual([read.sent, 'sent' in read.toJSON(), Object.keys(new ScreenRefusal('busy', 'held').toJSON())], [undefined, false, ['code', 'message']])
+  assert.deepEqual(new ScreenRefusal('timeout', 'late', { sent: true, retryable: false }).toJSON(), { code: 'timeout', message: 'late', retryable: false, sent: true })
+})
+
+test('a helper that does not say whether input went out is read by what it answered, and what is not known counts as sent', async () => {
+  let reply: HelperReply = {}
+  let fails: (() => unknown) | undefined
+  const client = new HelperClient(new MemoryHelper(() => { if (fails) throw fails(); return reply }))
+  const press = { window: 11, lease: 'L1', act: 'press', target: { ref: 'e3' } } as const
+  // Whether the call counted input, and whether the result itself said so: it says only what the helper said.
+  const went = (request: Parameters<HelperClient['act']>[0] = press) => countingSent(async said => {
+    const result = await client.act(request).catch(() => undefined)
+    assert.equal(result !== undefined && 'sent' in result, false)
+    return said()
+  })
+  const refused = (fields: Record<string, unknown>) => { fails = () => refusalFromHelper({ ok: false, ...fields }); return went() }
+
+  // An answered act was sent, but for the two that send nothing: a state verb or a choose that found things as
+  // wanted, and a focus that names no element.
+  reply = { method_used: 'ax', effect: 'changed' }
+  assert.equal(await went(), true)
+  reply = { method_used: 'ax', effect: 'no_effect', already: true, checked: true }
+  assert.equal(await went({ ...press, act: 'action', name: 'check' }), false)
+  reply = { chosen: 'Suite', value_after: 'Suite', verified: true, delivery: 'none', already: true, effect: 'no_effect' }
+  assert.equal(await went({ ...press, act: 'action', name: 'choose', text: 'Suite' }), false)
+  reply = { method_used: 'foreground', took_focus: true }
+  assert.equal(await went({ window: 11, lease: 'L1', act: 'focus', method: 'foreground' }), false)
+  assert.equal(await went({ window: 11, lease: 'L1', act: 'focus', target: { ref: 'e5' } }), true, 'a focus by ref is the act')
+
+  // A refusal is read by what that helper did say: a count or a mark of input first, then the flag, which it sets
+  // from whether the act had begun.
+  const nothing: [string, Record<string, unknown>][] = [
+    ['before the act was looked at', { error: 'stale_ref', detail: 'e3 was read 62 s ago' }],
+    ['nothing had left the helper', { error: 'user_active', detail: 'The user is using this window', retryable: true }],
+    ['the window has to come forward', { error: 'needs_foreground', detail: 'window 12 has the keyboard, not window 11', retryable: true }],
+    ['a reason beside the flag', { error: 'failed', detail: 'the state could not be read', retryable: true, reason: 'state_unknown' }],
+    ['a press the element has no action for', { error: 'failed', detail: 'press is not supported here (AXError -25205)', retryable: true, reason: 'unsupported_action' }],
+    // The pasteboard's count moves when anyone copies, so it is no mark of input.
+    ['a pasteboard that moved meanwhile', { error: 'user_active', detail: 'The user is using this window', retryable: true, clipboard_changed: true }],
+  ]
+  for (const [what, fields] of nothing) assert.equal(await refused(fields), false, what)
+  const something: [string, Record<string, unknown>][] = [
+    ['text that stopped part-way', { error: 'user_active', detail: 'The user is using this window', retryable: false, typed_chars: 3 }],
+    ['keys that stopped part-way', { error: 'failed', detail: 'key 3 was refused', retryable: false, combos_sent: 2 }],
+    ['a click that went for the keyboard', { error: 'needs_foreground', detail: 'another field kept the keyboard', retryable: true, reason: 'focus_elsewhere', focus_click: true }],
+    ['a way of clicking that was delivered, whatever the flag beside it', { error: 'needs_foreground', detail: 'the press was delivered and the control still reads closed', retryable: true, reason: 'still_closed', tried: [{ method: 'ax', result: 'no_change', delivered: true }] }],
+    ['a value that was written before its Return was held back', { error: 'needs_foreground', detail: 'nothing was submitted: window 12 has the keyboard, not window 11', retryable: true }],
+    ['a value write the control ignored, from a helper that called it retryable', { error: 'failed', detail: 'the control kept its value', retryable: true, reason: 'write_ignored' }],
+    ['a Select All that may have gone, from the same helper', { error: 'failed', detail: 'the text could not be shown to be selected', retryable: true, reason: 'selection_unconfirmed' }],
+    ['an app with no Select All, where the field\'s own selection may have been written first', { error: 'needs_foreground', detail: 'Browser has no Select All to press in the background; nothing was typed; retry with method foreground', retryable: true, reason: 'no_select_all' }],
+    ['a press whose answer is not known', { error: 'timeout', detail: 'press did not return within 2 s', retryable: false, reason: 'delivery_unknown' }],
+    ['an act that had begun and names no reason', { error: 'failed', detail: 'press failed (cannot complete); it may have happened', retryable: false }],
+    // That helper does not say how far an act got once it had begun, and a reason does not settle it: a dropdown
+    // that was opened first and a value that was written first give the same ones. Not known counts as sent.
+    ['an act that had begun, with a reason', { error: 'failed', detail: 'the element refused the value', retryable: false, reason: 'not_settable' }],
+    ['a choose that opened the list and found the option disabled', { error: 'failed', detail: 'option "Suite" is disabled', retryable: false, reason: 'disabled', opened: 'ax_press' }],
+  ]
+  for (const [what, fields] of something) assert.equal(await refused(fields), true, what)
+
+  // The port's own words: a request that was never written sent nothing, and one whose reply was lost may have run.
+  fails = () => new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true })
+  assert.equal(await went(), false)
+  fails = () => new ScreenRefusal('timeout', 'Clara Screen did not answer the act within 30 s', { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } })
+  assert.equal(await went(), true)
+  // What is no refusal at all says nothing either way, so it is not known.
+  fails = () => new TypeError('not a reply')
+  assert.equal(await went(), true)
+})
+
+test('an act that was written and never answered counts as sent, however its answer was lost: one that was never written does not', async () => {
+  const seen: any[] = []
+  const helper = await socketHelper((message, socket) => {
+    seen.push(message)
+    if (message.op === 'hello') return { ok: true }
+    if (message.text === 'drop') socket.destroy()
+    return undefined
+  })
+  const written = async (is: (message: any) => boolean) => { while (!seen.some(is)) await new Promise(resolve => setTimeout(resolve, 2)) }
+  const type = (text: string) => ({ window: 11, lease: 'L1', act: 'type', text }) as const
+  // The refusal the act ended with, and whether the call it was part of counts input as sent.
+  const after = (port: SocketHelperPort, request: Parameters<HelperClient['act']>[0], timeoutMs?: number) => countingSent(async said => {
+    const error = await new HelperClient(port).act(request, timeoutMs).then(() => undefined, (e: unknown) => e as ScreenRefusal)
+    return [error?.code, error?.retryable, said()]
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  const closing = new SocketHelperPort({ path: helper.path })
+  try {
+    // The helper did not answer in time, and the helper went away with the act pending.
+    assert.deepEqual(await after(port, type('late'), 40), ['timeout', false, true])
+    assert.deepEqual(await after(port, type('drop')), ['unavailable', false, true])
+    // This side closed the connection with an act pending, and with a scroll, whose refusal names no reason.
+    const pending = [after(closing, type('held')), after(closing, { window: 11, lease: 'L1', act: 'scroll', dy: 3 })]
+    await written(m => m.text === 'held')
+    await written(m => m.act === 'scroll')
+    closing.close()
+    assert.deepEqual(await Promise.all(pending), [['unavailable', false, true], ['unavailable', false, true]])
+    // A helper that is not there was never written to.
+    const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
+    assert.deepEqual(await after(none, type('unsent')), ['unavailable', true, false])
+  } finally { port.close(); closing.close(); await helper.close() }
+})
+
+test('a live pointer step counts as input when it presses, holds or scrolls: a bare move does not, and a step the helper refused was not made', async () => {
+  let refuse: ScreenRefusal | undefined
+  const client = new HelperClient(new MemoryHelper(() => { if (refuse) throw refuse; return { took_focus: false, left: false, right: false } }))
+  const step = (extra: { left?: boolean; right?: boolean; scrollDy?: number } = {}) => countingSent(async said => {
+    await client.pointerStep({ window: 11, lease: 'F1', x: 40, y: 60, left: false, right: false, ...extra }).catch(() => {})
+    return said()
+  })
+  assert.equal(await step(), false, 'the pointer only moved')
+  assert.equal(await step({ left: true }), true)
+  assert.equal(await step({ right: true }), true)
+  assert.equal(await step({ scrollDy: 3 }), true)
+  refuse = refusalFromHelper({ ok: false, error: 'failed', detail: 'Notes is in front of that point; nothing was pressed', retryable: true })
+  assert.equal(await step({ left: true }), false)
+  refuse = new ScreenRefusal('timeout', 'Clara Screen did not answer the pointer action within 30 s', { retryable: false, detail: { reason: 'delivery_unknown', op: 'pointer_step' } })
+  assert.deepEqual([await step({ left: true }), await step()], [true, false], 'a press whose reply was lost may have gone; a move is a move')
+  // As the port words it for a step that was pending when this side closed the connection.
+  refuse = new ScreenRefusal('unavailable', 'the helper connection was closed. The pointer action may have taken effect: read the window again before sending it again', { retryable: false, detail: { reason: 'delivery_unknown', op: 'pointer_step' } })
+  assert.equal(await step({ right: true }), true)
+})
+
 // CDP
 
 class FakeSocket implements WebSocketLike {
@@ -2273,6 +2649,33 @@ class FakeSocket implements WebSocketLike {
 
 // Who serves this page is asked of nobody, this machine's resolver included, unless a test says how.
 const page = (socket: FakeSocket, extra: object = {}) => new CdpBackend({ wsUrl: 'ws://page/1', webSocket: () => socket, identify: async () => ({ reason: 'the endpoint is on another machine' }), ...extra })
+
+test('input written to a page counts as sent for the call it is part of: a press, a key, text, a wheel and the answer to a dialog, not a read or a bare move', async () => {
+  const socket = new FakeSocket()
+  socket.respond = m => m.method === 'Runtime.evaluate' ? { result: { value: 1 } } : m.method === 'Bad.method' ? { error: { code: -32601, message: "'Bad.method' wasn't found" } } : {}
+  const cdp = page(socket)
+  const after = (run: () => Promise<unknown>) => countingSent(async said => { await run().catch(() => {}); return said() })
+  assert.equal(await after(() => cdp.evaluate('1')), false, 'a read')
+  assert.equal(await after(() => cdp.send('Bad.method')), false)
+  assert.equal(await after(() => cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 })), false, 'the pointer moved with no button held')
+  assert.equal(await after(() => cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 5, y: 5, button: 'left', buttons: 1, clickCount: 1 })), true)
+  assert.equal(await after(() => cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 5, y: 5, deltaX: 0, deltaY: 120 })), true)
+  assert.equal(await after(() => cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', text: 'a' })), true)
+  assert.equal(await after(() => cdp.send('Input.insertText', { text: 'Pier 9' })), true)
+  assert.equal(await after(() => cdp.send('Page.handleJavaScriptDialog', { accept: true })), true)
+  // A whole click is a move and then a press: counted.
+  assert.equal(await after(() => cdp.click(40, 60)), true)
+  // A key that only comes up is written without waiting for its answer, and is counted as it goes.
+  assert.equal(await after(() => cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a' }, false)), true)
+  cdp.close()
+  // Input whose answer never comes was written all the same, and a read that is never answered was a read.
+  const silent = new FakeSocket()
+  silent.respond = m => m.method.startsWith('Input.') || m.method === 'Runtime.evaluate' ? undefined : {}
+  const unanswered = page(silent, { timeoutMs: 30 })
+  assert.equal(await after(() => unanswered.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 5, y: 5, button: 'left', buttons: 1, clickCount: 1 })), true)
+  assert.equal(await after(() => unanswered.evaluate('document.title')), false)
+  unanswered.close()
+})
 
 test('cdp sends id-matched commands: screenshot, click, wheel, insertText, evaluate', async () => {
   const socket = new FakeSocket()

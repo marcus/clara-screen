@@ -971,7 +971,7 @@ type Sent = { id: number; method: string; params: Record<string, any> }
 /** A DevTools socket that is not there: replies are scripted, events are pushed, and everything sent is remembered. */
 class DialogSocket implements WebSocketLike {
   sent: Sent[] = []
-  /** What to answer a call with. Undefined leaves it unanswered, as a page held by a dialog does. */
+  /** What to answer a call with. Undefined leaves it unanswered, as a page held by a dialog does. `{ error }` is the browser refusing the call. */
   respond: (message: Sent) => unknown = () => ({})
   private listeners: Record<string, ((event: any) => void)[]> = {}
   addEventListener(type: string, listener: (event: any) => void): void {
@@ -985,7 +985,7 @@ class DialogSocket implements WebSocketLike {
     this.sent.push(message)
     const result = this.respond(message)
     if (result === undefined) this.unanswered.push(message.id)
-    else queueMicrotask(() => this.emit('message', { data: JSON.stringify({ id: message.id, result }) }))
+    else queueMicrotask(() => this.emit('message', { data: JSON.stringify({ id: message.id, ...(result !== null && typeof result === 'object' && 'error' in result ? { error: result.error } : { result }) }) }))
   }
   /** The page is let go: what was waiting on it is answered. */
   release(): void { for (const id of this.unanswered.splice(0)) this.emit('message', { data: JSON.stringify({ id, result: {} }) }) }
@@ -1246,6 +1246,13 @@ class OneWindow implements HelperPort {
   }
 }
 
+/** The same desktop as a command finds it that has not spoken to the helper yet: what the helper says is known once it is asked. */
+class Unasked extends OneWindow {
+  private asked = false
+  state(): HelperState { return this.asked ? super.state() : { connected: false, socket: 'memory' } }
+  async connect(): Promise<boolean> { this.asked = true; return true }
+}
+
 /** What a page with one button answers: where the button is, the size of the page, its title and address, its outline. */
 const onePage = (call: PageCall): unknown => {
   if (call.method === 'Page.captureScreenshot') return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64') }
@@ -1292,6 +1299,7 @@ test('a stop reaches input in flight on a page: text ends at its next character 
     await assert.rejects(session.during(() => session.act(agent, { act: 'type', window, text: 'north pier', target: { point: { x: 60, y: 22 } } }), cancel.signal), (error: unknown) => {
       assert.ok(error instanceof ScreenRefusal, `${how}: ${String(error)}`)
       assert.deepEqual([error.code, error.retryable, error.detail], ['stopped', false, { reason, method: KEY, typedChars: 3, pressesSent: 1, releasesSent: 1 }], how)
+      assert.equal(error.sent, true, how)
       assert.doesNotMatch(error.message, /may have reached the page/, how)
       return true
     })
@@ -1307,8 +1315,11 @@ test('a stop reaches input in flight on a page: text ends at its next character 
     const session = new DesktopSession({ registry, userActive: () => false })
     const input = () => heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))
     // An intent's route over DevTools: the stop comes as the pointer moves to the button, and the press is not sent.
+    // The pointer moved and nothing was pressed, so no input went out, and the intent says so beside a stop that is
+    // not one to send again.
     const routed = await session.intent(agent, { verb: 'click', window, target: { selector: '#book' }, strategy: 'cdp' })
     assert.deepEqual([routed.ok, routed.error?.code, routed.error?.retryable, routed.error?.detail?.reason, routed.triedBackends, input()], [false, 'stopped', retryable, reason, ['cdp'], ['mouseMoved']], how)
+    assert.equal(routed.sent, false, how)
     // And nothing of that caller reaches the page afterwards, by an act, a DevTools method or an intent.
     const code = (run: Promise<unknown>) => run.then(() => 'ok', (error: unknown) => error instanceof ScreenRefusal ? `${error.code} ${error.detail?.reason}` : String(error))
     assert.deepEqual([
@@ -1329,6 +1340,7 @@ test('a stop reaches input in flight on a page: text ends at its next character 
   const set = await session.intent(agent, { verb: 'set_field', window, target: { selector: '#name' }, text: 'Bo Reed', strategy: 'cdp' })
   assert.deepEqual([set.ok, set.error?.code, set.error?.retryable, set.error?.detail, heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))],
     [false, 'stopped', false, { reason: 'agent_stopped', pressesSent: 1, releasesSent: 1, typedChars: 0 }, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+  assert.equal(set.sent, true, 'the click went out')
   await session.close()
   // A scroll that looks for text, stopped as the page takes its first step: the step moved the page, the next is not
   // sent, and the refusal says how many went out.
@@ -1339,6 +1351,7 @@ test('a stop reaches input in flight on a page: text ends at its next character 
   const sought = await looking.intent(agent, { verb: 'scroll_until', window: shelf.attachCdp(list.page), targetText: 'Sailing 21:10', strategy: 'cdp' })
   assert.deepEqual([sought.ok, sought.error?.code, sought.error?.retryable, sought.error?.detail, list.heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))],
     [false, 'stopped', false, { reason: 'agent_stopped', steps: 1 }, ['mouseWheel']])
+  assert.equal(sought.sent, true, 'the first step of the wheel went out')
   await looking.close()
 })
 
@@ -1356,17 +1369,18 @@ test('a stop that ends a drag on a page once its button is down says that the bu
     const error = await session.during(() => session.act(agent, { ...drag, window: registry.attachCdp(page) }), cancel.signal).then(() => undefined, (thrown: unknown) => thrown)
     await session.close()
     assert.ok(error instanceof ScreenRefusal, `${how}: ${String(error)}`)
-    return [error.code, error.retryable, error.detail, sockets[0]!.sent.filter(call => call.method === 'Input.dispatchMouseEvent').map(call => `${call.params.type} ${call.params.x}`)]
+    return [error.code, error.retryable, error.sent, error.detail, sockets[0]!.sent.filter(call => call.method === 'Input.dispatchMouseEvent').map(call => `${call.params.type} ${call.params.x}`)]
   }
   const mouse = (type: string, buttons: number, nth: number) => { let seen = 0; return (call: PageCall) => call.method === 'Input.dispatchMouseEvent' && call.params.type === type && call.params.buttons === buttons && ++seen === nth }
   // The stop comes as the page takes the fourth move with the button down, at 50 of the way from 10 to 130. The
   // button comes up there: a shorter drag than was asked for, which the refusal says went out.
   const short = ['mouseMoved 10', 'mousePressed 10', 'mouseMoved 20', 'mouseMoved 30', 'mouseMoved 40', 'mouseMoved 50', 'mouseReleased 50']
-  assert.deepEqual(await run('Stop on the agent', mouse('mouseMoved', 1, 4)), ['stopped', false, { reason: 'agent_stopped', pressesSent: 1, releasesSent: 1 }, short])
+  assert.deepEqual(await run('Stop on the agent', mouse('mouseMoved', 1, 4)), ['stopped', false, true, { reason: 'agent_stopped', pressesSent: 1, releasesSent: 1 }, short])
   // A cancel says of itself that its call may be made again. Not this one: the page has had a drag of it.
-  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 1, 4)), ['stopped', false, { reason: 'cancelled', pressesSent: 1, releasesSent: 1 }, short])
-  // One that comes as the pointer moves to where the drag starts, before the button goes down, wrote no press: it is the cancel as it is.
-  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 0, 1)), ['stopped', true, { reason: 'cancelled' }, ['mouseMoved 10']])
+  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 1, 4)), ['stopped', false, true, { reason: 'cancelled', pressesSent: 1, releasesSent: 1 }, short])
+  // One that comes as the pointer moves to where the drag starts, before the button goes down, wrote no press: it is
+  // the cancel as it is, and it says that no input went out.
+  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 0, 1)), ['stopped', true, false, { reason: 'cancelled' }, ['mouseMoved 10']])
 })
 
 test('the session reports a dialog on the act that raised it, lists it, refuses the page until it is answered, and counts the answer as input', async () => {
@@ -1378,7 +1392,7 @@ test('the session reports a dialog on the act that raised it, lists it, refuses 
   const dialog = { type: 'confirm', message: 'Cancel the booking?' }
 
   const click = await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } } })
-  assert.deepEqual(click, { methodUsed: 'cdp', raw: {}, dialog, pressesSent: 1, releasesSent: 1 })
+  assert.deepEqual(click, { methodUsed: 'cdp', raw: {}, dialog, pressesSent: 1, releasesSent: 1, sent: true })
   // Listed with the page, which keeps the title and the size it last gave.
   assert.deepEqual(await session.windows(agent), [{ window, frame: { x: 0, y: 0, width: 800, height: 600 }, bundle: 'com.example.harbor', app: 'CDP page', title: 'Ferry booking', dialog, onScreen: true }])
 
@@ -1404,7 +1418,7 @@ test('the session reports a dialog on the act that raised it, lists it, refuses 
   assert.deepEqual(socket.calls(), [])
 
   const answered = await session.act(agent, { act: 'dialog', window, name: 'dismiss' })
-  assert.deepEqual(answered, { methodUsed: 'cdp', raw: {}, answered: { ...dialog, accepted: false } })
+  assert.deepEqual(answered, { methodUsed: 'cdp', raw: {}, answered: { ...dialog, accepted: false }, sent: true })
   assert.deepEqual((await session.windows(agent))[0]?.dialog, undefined)
   assert.equal(await code(session.act(agent, { act: 'dialog', window, name: 'dismiss' })), 'bad_request', 'there is none to answer now')
 
@@ -1477,7 +1491,7 @@ test('an act that a dialog ends says how far it got: whole beside the dialog, in
   await assert.rejects(typing(keyDown('o')).typed, endedPartWay({ ...aim, typedChars: 2 }))
   await assert.rejects(typing(keyDown('d')).typed, endedPartWay({ ...aim, typedChars: 7 }))
   const sent = typing(keyDown('Enter'))
-  assert.deepEqual(await sent.typed, { methodUsed: 'cdp', raw: {}, dialog: SAVED, ...aim, typedChars: 7, confirmed: 'return' })
+  assert.deepEqual(await sent.typed, { methodUsed: 'cdp', raw: {}, dialog: SAVED, ...aim, typedChars: 7, confirmed: 'return', sent: true })
   assert.deepEqual(lines(sent.trail), [['ok', undefined]])
 
   // Three key combinations, the second of which a dialog ends.
@@ -1485,9 +1499,9 @@ test('an act that a dialog ends says how far it got: whole beside the dialog, in
   await assert.rejects(keys.session.act(agent, { act: 'keys', window: keys.window, keys: ['tab', 'cmd+s', 'return'] }), endedPartWay({ combosSent: 2 }))
   // All of them, and a scroll, which is one piece of input.
   const all = watched(dialogAt(keyDown('s')))
-  assert.deepEqual(await all.session.act(agent, { act: 'keys', window: all.window, keys: ['tab', 'cmd+s'] }), { methodUsed: 'cdp', raw: {}, dialog: SAVED, combosSent: 2 })
+  assert.deepEqual(await all.session.act(agent, { act: 'keys', window: all.window, keys: ['tab', 'cmd+s'] }), { methodUsed: 'cdp', raw: {}, dialog: SAVED, combosSent: 2, sent: true })
   const wheel = watched(dialogAt(mouseEvent('mouseWheel')))
-  assert.deepEqual(await wheel.session.act(agent, { act: 'scroll', window: wheel.window, target: at, dy: 3 }), { methodUsed: 'cdp', raw: {}, dialog: SAVED })
+  assert.deepEqual(await wheel.session.act(agent, { act: 'scroll', window: wheel.window, target: at, dy: 3 }), { methodUsed: 'cdp', raw: {}, dialog: SAVED, sent: true })
 
   // An intent's route over DevTools can be several pieces of input too. A field is clicked and then given its text:
   // a dialog that the click raises keeps the text out, and the intent says that the click went out and the text did not.
@@ -1648,6 +1662,18 @@ test('a caller that leaves answers no dialog it may not answer: it is left open,
   desk.emit({ event: 'agent_stop', agent: agent.id, leases: [] })
   made.socket.calls()
   assert.deepEqual([await session.leaveDialogs(agent), made.socket.calls()], [{ dismissed: [], left: [{ window, ...dialog, reason: 'stopped' }] }, []])
+  // Everything is stopped, and this command has not spoken to the helper: it only read a page with no window, which
+  // opened a dialog by itself. It asks the helper first, as an act does before it takes its lease, and sends nothing.
+  const quiet = new Unasked()
+  quiet.hello = { ...quiet.hello, armed: false }
+  const lone = dialogPage()
+  const apart = new CapabilityRegistry({ helper: quiet })
+  const far = apart.attachCdp(lone.page)
+  const oneShot = new DesktopSession({ registry: apart, userActive: () => false })
+  await lone.page.viewport()
+  lone.socket.event('Page.javascriptDialogOpening', SIGN_OUT)
+  lone.socket.calls()
+  assert.deepEqual([quiet.state().connected, await oneShot.leaveDialogs(agent), lone.socket.calls(), quiet.state().connected], [false, { dismissed: [], left: [{ window: far, ...SIGN_OUT, reason: 'stopped' }] }, [], true])
 
   // A page that shows in a real window: a dialog the page or a person raised there can be answered there, and is
   // left for whoever it was meant for. One that this session's own click raised is dismissed.
@@ -1734,6 +1760,134 @@ test('an answer to a dialog whose reply is lost is not one to send again, says w
   const gone = await lost(socket => { socket.close(); return undefined })
   assert.deepEqual([gone.refused?.code, gone.refused?.retryable, gone.refused?.detail], ['unavailable', false, detail])
   assert.match(gone.refused!.message, words)
+})
+
+test('an answer that the browser has no dialog for clears the dialog this connection held, and says that nothing was answered', async () => {
+  const dialog = { type: 'confirm', message: 'Cancel the booking?' }
+  const socket = new DialogSocket()
+  // The dialog went before the answer came: an earlier answer had landed, or a person answered it in the window.
+  socket.respond = m => m.method === 'Page.handleJavaScriptDialog' ? { error: { code: -32602, message: 'No dialog is showing' } } : onePage(m)
+  const made = watched({ socket, page: new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', title: 'Ferry booking', webSocket: () => socket }) })
+  await made.session.ax(agent, { window: made.window })
+  socket.event('Page.javascriptDialogOpening', dialog)
+  const gone = await made.session.act(agent, { act: 'dialog', window: made.window, name: 'accept' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([gone?.code, gone?.retryable, gone?.detail], ['bad_request', false, { reason: 'no_dialog', dialog }])
+  assert.match(gone!.message, /^the dialog is no longer open: .* Nothing was answered now, and the page is not held by it\. Read the page$/)
+  // The page is not held on this connection any more: it is read, and lists no dialog.
+  assert.deepEqual([made.page.dialog, await code(made.session.ax(agent, { window: made.window })), (await made.session.windows(agent))[0]?.dialog], [undefined, 'ok', undefined])
+  // An answer sent by its method name clears it the same way, and is refused in the browser's own words.
+  socket.event('Page.javascriptDialogOpening', dialog)
+  assert.equal(await code(made.session.cdp(agent, { window: made.window, method: 'Page.handleJavaScriptDialog', params: { accept: true } })), 'bad_request')
+  assert.equal(made.page.dialog, undefined)
+  // With no dialog known, the refusal says where one from before the connection is answered.
+  const none = await made.session.act(agent, { act: 'dialog', window: made.window, name: 'dismiss' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([none?.code, none?.retryable, none?.detail], ['bad_request', false, { reason: 'no_dialog' }])
+  assert.match(none!.message, /one that was open before this connection is answered in the browser window, or cleared by reloading the page \(cdp Page\.reload\)\./)
+})
+
+test('the audit line of an answer to a dialog says accept or dismiss and the kind of dialog, and nothing the dialog said', async () => {
+  const prompt = { type: 'prompt', message: 'Your code is 481516. Type the passphrase for the 9:40 sailing', defaultPrompt: 'tide-4-kelp' }
+  const { socket, session, window, trail } = watched(dialogPage(prompt, { then: { type: 'beforeunload', message: '' } }))
+  await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } } })
+  await session.act(agent, { act: 'dialog', window, name: 'accept', text: 'reef-7-wren' })
+  // Text given with an answer that does not use it has no length on the line: it did not go to the page.
+  await session.act(agent, { act: 'dialog', window, name: 'dismiss', text: 'reef-7-wren' })
+  assert.deepEqual(acts(trail).slice(1), [
+    ['ok', undefined, { window, act: 'dialog', methodUsed: 'cdp', answer: 'accept', dialog: 'prompt', textLength: 11 }],
+    ['ok', undefined, { window, act: 'dialog', methodUsed: 'cdp', answer: 'dismiss', dialog: 'beforeunload' }],
+  ])
+  // An answer sent by its method name says the same two words on its own line.
+  socket.event('Page.javascriptDialogOpening', { type: 'confirm', message: 'Send the code 481516 again?' })
+  await session.cdp(agent, { window, method: 'Page.handleJavaScriptDialog', params: { accept: false } })
+  assert.deepEqual(trail.filter(e => e.event === 'screen.cdp').map(e => e.detail), [{ window, method: 'Page.handleJavaScriptDialog', answer: 'dismiss', dialog: 'confirm' }])
+  const kept = JSON.stringify(trail)
+  for (const said of ['481516', 'passphrase', 'tide-4-kelp', 'reef-7-wren']) assert.equal(kept.includes(said), false, said)
+})
+
+test('a person asked to approve an answer is told which answer and what kind of dialog, and the answer goes to that dialog only', async () => {
+  const dialog = { type: 'confirm', message: 'Cancel the booking?' }
+  const asking = (answersInWindow = false) => {
+    const made = dialogPage()
+    const asked: string[] = []
+    const approvals = { requestApproval: async (request: { targetDescription?: string }) => {
+      asked.push((request.targetDescription ?? '').replace(/ in .*$/, ''))
+      // The person answers the dialog in the window before saying yes, and the page opens its next one.
+      if (answersInWindow) { made.socket.event('Page.javascriptDialogClosed', { result: true }); made.socket.event('Page.javascriptDialogOpening', SIGN_OUT) }
+      return { approved: true }
+    } }
+    return { ...watched(made, { policy: { bundles: { 'com.example.harbor': 'prompt' } }, approvals }), asked }
+  }
+  const first = asking()
+  await first.session.ax(agent, { window: first.window })
+  first.socket.event('Page.javascriptDialogOpening', dialog)
+  assert.deepEqual([(await first.session.act(agent, { act: 'dialog', window: first.window, name: 'dismiss' })).answered, first.asked], [{ ...dialog, accepted: false }, ['dismiss confirm']])
+  const filled = asking()
+  await filled.session.ax(agent, { window: filled.window })
+  filled.socket.event('Page.javascriptDialogOpening', { type: 'prompt', message: 'Passenger name', defaultPrompt: 'Ada' })
+  await filled.session.act(agent, { act: 'dialog', window: filled.window, name: 'accept' })
+  assert.deepEqual(filled.asked, ['accept prompt'])
+
+  // The dialog the yes was for is gone when the yes comes, and the page shows another: that one is not answered.
+  const moved = asking(true)
+  await moved.session.ax(agent, { window: moved.window })
+  moved.socket.event('Page.javascriptDialogOpening', dialog)
+  moved.socket.calls()
+  const changed = await moved.session.act(agent, { act: 'dialog', window: moved.window, name: 'accept' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([changed?.code, changed?.retryable, changed?.detail, moved.asked, moved.socket.calls().includes('Page.handleJavaScriptDialog'), moved.page.dialog],
+    ['bad_request', false, { reason: 'dialog_changed', dialog: SIGN_OUT }, ['accept confirm'], false, SIGN_OUT])
+})
+
+test('a dialog says its words up to a limit, a prompt accepted with no text still returns all of what it held, and the question before leaving a page says which answer leaves', async () => {
+  const long = 'Sailing '.repeat(12_500)
+  const { socket, page } = dialogPage()
+  await page.viewport()
+  socket.event('Page.javascriptDialogOpening', { type: 'prompt', message: long, defaultPrompt: long })
+  assert.deepEqual([page.dialog?.message.length, page.dialog?.defaultPrompt?.length, page.dialog?.message.endsWith('Sailing Sailing …')], [1025, 1025, true])
+  // Every refusal while it is open carries the dialog: some two thousand characters, not two hundred thousand.
+  const refused = await page.evaluate('1').then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([refused?.code, JSON.stringify(refused?.detail).length < 2_500, refused!.message.length < 400], ['dialog_open', true, true])
+  socket.calls()
+  await page.answerDialog(true)
+  assert.equal(socket.sent.find(m => m.method === 'Page.handleJavaScriptDialog')?.params.promptText, long)
+  // The limit counts characters, not halves of one.
+  socket.event('Page.javascriptDialogOpening', { type: 'alert', message: '\u{1F6A2}'.repeat(2_000) })
+  assert.deepEqual([Array.from(page.dialog!.message).length, page.dialog!.message.endsWith('\u{1F6A2}…')], [1025, true])
+  await page.answerDialog(true)
+  // A short message is whole.
+  socket.event('Page.javascriptDialogOpening', SAVED)
+  assert.deepEqual(page.dialog, SAVED)
+  await page.answerDialog(true)
+
+  socket.event('Page.javascriptDialogOpening', { type: 'beforeunload', message: '' })
+  await assert.rejects(page.evaluate('1'), (error: unknown) => error instanceof ScreenRefusal && /until it is answered: act dialog with name accept to leave the page or dismiss to stay on it$/.test(error.message))
+})
+
+test('a method sent to a page by its name is not written after a stop, whatever the method, and one that only lets go is', async () => {
+  for (const [method, params] of [['Page.navigate', { url: 'https://ferry.example/' }], ['Page.reload', {}], ['DOM.getDocument', {}]] as const) {
+    const cancel = new AbortController()
+    const { page, heard } = scriptedPage(onePage)
+    const registry = new CapabilityRegistry({ helper: new OneWindow() })
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const send = page.send.bind(page)
+    // The cancel comes once the call has its window and its lease, as the method is about to be written.
+    page.send = async (name, sent, reply) => { if (name === method) cancel.abort(); return send(name, sent, reply) }
+    try {
+      await assert.rejects(session.during(() => session.cdp(agent, { window, method, params }), cancel.signal), (error: unknown) => error instanceof ScreenRefusal && error.code === 'stopped' && error.detail?.reason === 'cancelled', method)
+      assert.ok(!heard().flat().includes(method), method)
+    } finally { await session.close() }
+  }
+
+  const stop = (): ScreenRefusal => new ScreenRefusal('stopped', 'The user stopped Agent A', { retryable: false, detail: { reason: 'agent_stopped' } })
+  const { page, heard } = scriptedPage(() => ({}))
+  // Asked before every method: nothing is written but what lets go of a key or a button.
+  await assert.rejects(untilStopped(stop, () => page.send('Page.navigate', { url: 'https://ferry.example/' }), true), refusal('stopped'))
+  await untilStopped(stop, () => page.send(KEY, { type: 'keyUp', key: 'a' }), true)
+  await untilStopped(stop, () => page.mouse('mouseReleased', 1, 1), true)
+  // Within an act it is asked before input only, as before: a read goes on.
+  await untilStopped(stop, () => page.send('Runtime.evaluate', { expression: '1' }))
+  await assert.rejects(untilStopped(stop, () => page.send(KEY, { type: 'keyDown', key: 'a' })), refusal('stopped'))
+  assert.deepEqual(heard(), [['up a', 'mouseReleased', 'Runtime.evaluate']])
 })
 
 test('an act that went to a window says the dialog it raised on the page that shows there, where the page\'s connection heard it open', async () => {

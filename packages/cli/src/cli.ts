@@ -62,8 +62,11 @@ Commands
                                         (--no-reuse asks for a new one; three of its own at most, CLARA_SCREEN_OWN_WINDOWS)
                                         without --activate the browser is not asked to come forward. a new window can bring a
                                         Chromium-family browser forward all the same, so it waits for five idle seconds
-                                        (user_active), and unexpectedActivation says when it happened. frontRestored: false:
-                                        the new window is in front of the browser's others, as in a browser that is behind
+                                        (user_active), and unexpectedActivation says when it happened. while an agent holds the
+                                        foreground that browser is asked for no window either (busy, reason foreground_held):
+                                        again once the foreground is free, or with --activate under this caller's own hold.
+                                        frontRestored: false: the new window is in front of the browser's others, as in a
+                                        browser that is behind
                                         occluded: the window is wholly covered, and a Chromium-family browser then has no page
                                         to read. only http and https; this Mac, link-local addresses and the policy file's
                                         protectedHosts are refused. the first open in a browser makes macOS ask a person
@@ -178,11 +181,14 @@ Commands
          --keys takes combinations separated by commas or spaces. A comma straight after a plus is the comma key: "cmd+,"
          use space for the space bar. Page scroll requires a point and accepts --mods shift
          native scroll with no --target scrolls at the middle of the window
-         --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a page that is slow to show it
-         it is refused over DevTools (--method cdp, or a headless page), where no effect is read
+         --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a window that is slow
+         to show a change, such as a browser window. Over DevTools (--method cdp, or a headless page) no effect is
+         read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again, and focusNote beside a false says why not: an
          app the user went to or clicked in, or a window the app opened or the user chose, is left alone on purpose
+         sent on the reply, and error.sent on a refusal, say whether any input went into the app: false means the
+         same call can go again as it is, and true or no sent means read the window first. An intent says it too
          act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
          question before leaving a page) on a page attached over DevTools. An act that went out whole before it
          returns it as dialog, with what it wrote (pressesSent, releasesSent, typedChars, combosSent). One that
@@ -230,6 +236,8 @@ Commands
                                         already and selected still stops: a tab that was selected says nothing of where they go
                                         a click that says stillClosed stops there too, whatever its effect: the control still reads
                                         closed, so nothing shows where those keys would go
+                                        a click by point or pointer event that only moved keyboard focus stops too: the keys would go
+                                        wherever the keyboard is. Each of these stops names detail.reason click_unseen
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
+import { CapabilityRegistry, CdpBackend, VlaBackend, noteSent } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, PageLayout } from '../src/capabilities/index.ts'
 import { readMenuBar } from './menu-bar.ts'
 import { pointerModel } from './pointer-model.ts'
@@ -69,6 +69,10 @@ class Desktop implements HelperPort {
   /** Decides each lease the helper is told about: return a reply, or throw a refusal (a person saying no to the foreground). */
   onLease: (fields: Record<string, any>) => HelperReply = () => ({})
   actDelayMs = 0
+  /** Whether the helper takes a new connection, for a port that is asked. Left out, the port has no such call. */
+  connect?: () => Promise<boolean>
+  /** How long each act was to be waited for, as the port was told. None: the wait every request has. */
+  waits: (number | undefined)[] = []
   running = new Map<number, number>()
   maxTogether = 0
   maxPerWindow = 0
@@ -77,8 +81,9 @@ class Desktop implements HelperPort {
   private listeners = new Set<(e: HelperEvent) => void>()
   private seq = 0
 
-  async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+  async request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
     this.calls.push({ op, fields })
+    if (op === 'act') this.waits.push(timeoutMs)
     const f = fields as Record<string, any>
     switch (op) {
       case 'hello': return this.hello
@@ -138,21 +143,26 @@ class Desktop implements HelperPort {
 /** Where a page shows in Mail's 800 by 600 window, as the helper's tree lists it: below a toolbar 80 points high. */
 const WEB_AREA = 'e9 AXWebArea "Board" menu @0,80 800×520 in Group "Board"'
 
-/** A page whose answers are scripted. Methods are replaced on a real CdpBackend, so the router sees the real type. */
+/**
+ * A page whose answers are scripted. Methods are replaced on a real CdpBackend, so the router sees the real type.
+ * Each one that stands for input says so as the real one does when it writes to the page (noteSent), which is what
+ * an act or an intent answers as `sent`.
+ */
 function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; visibleAfter?: number; stuck?: boolean; present?: boolean; bundle?: string; layout?: Partial<PageLayout> } = {}) {
   const log: string[] = []
   let wheels = 0
   const at = (x: number, y: number): CdpLocated => ({ x, y, frame: { x, y, width: 0, height: 0 } })
   const cdp = Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: script.bundle ?? 'com.google.Chrome', title: 'Board', webSocket: () => { throw new Error('the fake page has no socket') } }), {
     locate: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : q.point ? at(q.point.x, q.point.y) : at(100, 50); log.push(`locate ${q.selector ?? q.name ?? q.text ?? 'point'}${found ? '' : ' (none)'}`); return found },
-    click: async (x: number, y: number, options: { button?: string; count?: number } = {}) => { log.push(`click ${x},${y}${options.button === 'right' ? ' right' : ''}${(options.count ?? 1) > 1 ? ` x${options.count}` : ''}`) },
-    drag: async (from: { x: number; y: number }, to: { x: number; y: number }) => { log.push(`drag ${from.x},${from.y}>${to.x},${to.y}`) },
-    focus: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : at(1, 1); log.push(`focus ${q.selector ?? q.name ?? q.text ?? (q.point ? `${q.point.x},${q.point.y}` : undefined)}${found ? '' : ' (none)'}`); return Boolean(found) },
-    insertText: async (text: string) => { log.push(`insert ${text}`) },
-    type: async (text: string, options: { confirm?: boolean } = {}) => { log.push(`type ${text}${options.confirm ? ' and Return' : ''}`) },
-    key: async (key: string) => { log.push(`key ${key}`) },
-    keys: async (keys: string | readonly string[]) => { log.push(`keys ${keys}`) },
-    wheel: async (_x: number, _y: number, _dx: number, dy: number) => { wheels += 1; log.push(`wheel ${dy}`) },
+    click: async (x: number, y: number, options: { button?: string; count?: number } = {}) => { noteSent(); log.push(`click ${x},${y}${options.button === 'right' ? ' right' : ''}${(options.count ?? 1) > 1 ? ` x${options.count}` : ''}`) },
+    drag: async (from: { x: number; y: number }, to: { x: number; y: number }) => { noteSent(); log.push(`drag ${from.x},${from.y}>${to.x},${to.y}`) },
+    // The real one clicks the element it finds.
+    focus: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : at(1, 1); if (found) noteSent(); log.push(`focus ${q.selector ?? q.name ?? q.text ?? (q.point ? `${q.point.x},${q.point.y}` : undefined)}${found ? '' : ' (none)'}`); return Boolean(found) },
+    insertText: async (text: string) => { noteSent(); log.push(`insert ${text}`) },
+    type: async (text: string, options: { confirm?: boolean } = {}) => { noteSent(); log.push(`type ${text}${options.confirm ? ' and Return' : ''}`) },
+    key: async (key: string) => { noteSent(); log.push(`key ${key}`) },
+    keys: async (keys: string | readonly string[]) => { noteSent(); log.push(`keys ${keys}`) },
+    wheel: async (_x: number, _y: number, _dx: number, dy: number) => { noteSent(); wheels += 1; log.push(`wheel ${dy}`) },
     textState: async () => ({ present: script.present ?? false, visible: script.visibleAfter !== undefined && wheels >= script.visibleAfter, scrollTop: script.stuck ? 0 : wheels * 400, scrollLeft: 0, x: 640, y: 400 }),
     viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
     // In a real window: what WEB_AREA below says of it, unless the script says otherwise.
@@ -160,9 +170,9 @@ function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; vi
     pageInfo: async () => ({ title: 'Board', url: 'https://kanban.example/' }),
     screenshot: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
     evaluate: async () => 'button "Save" 10,10 80x24\nlink "Help" 10,40 40x16',
-    mouse: async (type: string, x: number, y: number) => { log.push(`${type} ${x},${y}`) },
+    mouse: async (type: string, x: number, y: number) => { if (type !== 'mouseMoved') noteSent(); log.push(`${type} ${x},${y}`) },
     blocker: async () => undefined,
-    send: async (method: string) => { log.push(`send ${method}`); return { ok: true } },
+    send: async (method: string) => { if (method.startsWith('Input.')) noteSent(); log.push(`send ${method}`); return { ok: true } },
   })
   return { cdp, log }
 }
@@ -3800,6 +3810,31 @@ test('a hidden app is refused everywhere and never reaches the helper', async ()
   assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends], [false, 'hidden_app', []])
 })
 
+test('a read of a browser window without its page says why in its result, and is not cut short', async () => {
+  const { desktop, session } = sessionFor()
+  const toolbar = 'e2 AXButton "Back" press @6,46 34×34\n'
+  const note = '… no page in this read: Ferry Desk was not giving its pages to accessibility and has been asked for them; read again\n'
+  // The helper's reply, with what it says of the page beside the text.
+  let noPage: Record<string, unknown> | undefined = { reason: 'page_asked', retryable: true }
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    return op === 'ax_tree' && noPage ? { ...reply, no_page: noPage } : reply
+  }
+  desktop.tree = toolbar + note
+  const read = await session.ax(alice, { window: MAIL })
+  assert.deepEqual(read.noPage, { reason: 'page_asked', retryable: true })
+  assert.equal(read.truncated, false, 'what it lists is all the tree has')
+  assert.ok(read.text.endsWith(note), 'and the text says the same to a reader of the text alone')
+  // A window that other windows cover: they are named, as a look names them.
+  noPage = { reason: 'page_hidden', retryable: false, occluded_by: [NOTES] }
+  assert.deepEqual((await session.ax(alice, { window: MAIL, fresh: true })).noPage, { reason: 'page_hidden', retryable: false, occludedBy: [NOTES] })
+  // The page is there, or the helper is one from before it said: the result has no such field.
+  noPage = undefined
+  desktop.tree = toolbar
+  assert.equal('noPage' in await session.ax(alice, { window: MAIL, fresh: true }), false)
+})
+
 test('the readonly profile observes but denies every act', async () => {
   const { desktop, session } = sessionFor({ config: { defaultProfile: 'readonly' } })
   assert.equal((await session.windows(alice)).length, 4)
@@ -4000,6 +4035,39 @@ test('an intent asks a person once per kind of action, and a no ends it', async 
   const secure = await twoChecks.session.intent(alice, { verb: 'click', window: MAIL, target: { ref: 'e3' } })
   assert.deepEqual([secure.ok, secure.error?.code, secure.triedBackends, asked.map(r => r.actionClass)], [false, 'approval_denied', ['ax'], ['act.background', 'act.sensitive']])
   assert.equal(twoChecks.desktop.of('act').length, 0)
+})
+
+test('a route that takes the front is not asked for while the helper is still away', async () => {
+  const asked: string[] = []
+  const prompting = () => sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true, by: 'reviewer' } } } })
+  // The port's own refusal for an act it never wrote: the helper had gone before the line went out.
+  const unsent = () => new ScreenRefusal('unavailable', 'Clara Screen is not running (ENOENT) at /tmp/screen.sock', { retryable: true, detail: { reason: 'not_sent' } })
+  for (const expect of [undefined, { ax: { exactName: 'Save', exists: true }, waitMs: 20 }]) {
+    asked.length = 0
+    const away = prompting()
+    away.desktop.onAct = () => { throw unsent() }
+    away.desktop.connect = async () => false
+    const refused = await away.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', ...(expect ? { expect } : {}) })
+    // One question, for the routes that stay in the background. Nobody is asked to let the app come forward for a
+    // click that cannot be sent, and the error is the port's own, safe to send again.
+    assert.deepEqual([refused.ok, refused.triedBackends, refused.error?.retryable, refused.error?.detail?.reason, refused.verification, asked],
+      [false, ['ax', 'window_event'], true, 'not_sent', undefined, ['act.background']], JSON.stringify(expect) ?? 'no expect')
+    assert.deepEqual(refused.skipped.filter(s => s.backend === 'foreground'), [{ backend: 'foreground', reason: 'Clara Screen is still not running, so the front was not asked for' }])
+  }
+  // A helper that is back by then takes the click in front, and the question is asked as before.
+  asked.length = 0
+  const back = prompting()
+  back.desktop.onAct = f => { if (f.method !== 'foreground') throw unsent(); return { method_used: 'foreground' } }
+  back.desktop.connect = async () => true
+  const sent = await back.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([sent.ok, sent.backendUsed, sent.triedBackends, asked], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['act.background', 'act.foreground']])
+  // A refusal of any other kind leaves the route as it was: the helper answered, and the window is wanted in front.
+  asked.length = 0
+  const covered = prompting()
+  covered.desktop.only('foreground')
+  covered.desktop.connect = async () => false
+  const front = await covered.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([front.ok, front.backendUsed, asked], [true, 'foreground', ['act.background', 'act.foreground']])
 })
 
 test('sensitive apps, look-only apps and profile bindings are honoured per call', async () => {
@@ -5076,7 +5144,8 @@ test('a window another client holds is busy here too: the holder and when its ho
   await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), told)
   assert.equal(desktop.of('act').length, 2)
 
-  // A refusal that names no holder is passed on as the helper gave it.
+  // A refusal that names no holder is passed on as the helper gave it. An older helper says this of the
+  // foreground that another client holds.
   desktop.onLease = () => { throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by "Agent Z"' }) }
   await assert.rejects(session.lease(alice, 'foreground'), refusal('not_leased'))
   await session.close()
@@ -5101,6 +5170,32 @@ test('a window another client holds is busy here too: the holder and when its ho
     assert.deepEqual([asked, made.desktop.of('lease_set').slice(before.sets).map(l => l.foreground ? 'foreground' : l.window), made.desktop.of('act').length - before.acts], [[], [MAIL], 0], profile)
     await made.session.close()
   }
+})
+
+test('the foreground another client holds is busy as a window is: the holder and when its hold lapses are named, nothing is sent, and it is not held here', async () => {
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'unattended' } })
+  // What the helper answers while another client (a second MCP server, another CLI process) holds the foreground.
+  const taken = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by "Agent Z" through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 })
+  const told = (e: unknown): boolean => {
+    const r = e as ScreenRefusal
+    return refusal('busy')(e) && r.retryable === true && /foreground lease held by "Agent Z" through another client\. The hold lapses in 42 s unless it is renewed/.test(r.message)
+      && r.detail?.reason === 'other_client' && r.detail?.holder === 'Agent Z' && r.detail?.holderId === 'agent-z' && r.detail?.expiresInMs === 42_000
+  }
+  desktop.onLease = f => { if (f.foreground) throw taken(); return {} }
+  // A hold on the foreground, an act in front and an intent that is to go in front are each told so.
+  await assert.rejects(session.lease(alice, 'foreground'), told)
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, method: 'foreground' }), told)
+  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' })
+  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.error?.retryable, viaIntent.error?.detail?.reason, viaIntent.error?.detail?.holder, viaIntent.error?.detail?.expiresInMs],
+    [false, 'busy', true, 'other_client', 'Agent Z', 42_000])
+  assert.deepEqual([desktop.of('act').length, session.leases.holds('foreground', alice.id)], [0, false], 'nothing was sent, and the foreground is not held here either')
+  // The next caller in this process is told about the same holder.
+  await assert.rejects(session.lease(bob, 'foreground'), told)
+  // Once the other client lets go, the foreground is hers for the asking.
+  desktop.onLease = () => ({})
+  await session.lease(alice, 'foreground')
+  assert.equal(session.leases.holds('foreground', alice.id), true)
+  await session.close()
 })
 
 test('a hold is for a caller that could act in the window: one that policy lets do nothing there is refused, and keeps nobody out', async () => {
@@ -5289,12 +5384,24 @@ test('a call that is refused before any of its input went out leaves no lease be
       desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: "the element's state could not be read, so check sent nothing", retryable: true, reason: 'state_unknown' }) }
       await session.act(alice, press)
     }, 'unavailable'],
+    // The same refusal named no reason before, and left the window free then too.
+    ['a panel whose sibling kept the keyboard', async ({ desktop, session }) => {
+      desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'window 57774 still has the keyboard instead of panel 57773. Nothing was sent', retryable: true, reason: 'key_window' }) }
+      await session.act(alice, { act: 'type', window: MAIL, text: 'sample', method: 'foreground' })
+    }, 'unavailable'],
     ['a name that nothing in the window has', ({ session }) => session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'No such button' } }), 'stale_ref'],
     ['a scroll that names its point under the wrong key', ({ session }) => session.act(alice, { act: 'scroll', window: MAIL, dy: 3, to: { point: { x: 1, y: 1 } } }), 'bad_request'],
     ['the person says no to the foreground', async ({ desktop, session }) => {
       desktop.onLease = f => { if (f.foreground) throw refusalFromHelper({ ok: false, error: 'user_denied', detail: 'The user declined foreground control', retryable: false }); return {} }
       await session.act(alice, { ...press, method: 'foreground' })
     }, 'user_denied'],
+    ['the foreground that another client holds', async ({ desktop, session }) => {
+      desktop.onLease = f => {
+        if (f.foreground) throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by "Agent Z" through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 })
+        return {}
+      }
+      await session.act(alice, { ...press, method: 'foreground' })
+    }, 'busy'],
     ['a window move the helper has no room for', async ({ desktop, session }) => {
       const request = desktop.request.bind(desktop)
       desktop.request = async (op, fields = {}) => {
@@ -5457,6 +5564,59 @@ test('what the helper was told of a lease is told again once the connection to i
   await session.act(alice, { ...press, method: 'foreground' })
   assert.deepEqual(told().slice(5), ['lease_set foreground', `lease_set ${MAIL}`, 'lease_set foreground', 'act'])
   await session.close()
+})
+
+test('the helper is told a lease that lasts the keys of a text typed under it, and the act is waited for as long: a long text is cut short at neither end', async () => {
+  const field = { window: MAIL, target: { ref: 'e5' } } as const
+  // Each time the helper was told of a lease: which one, and for how long from then.
+  const made = () => {
+    const clock = { now: 1_000_000 }
+    const built = sessionFor({ now: () => clock.now })
+    const told: [unknown, number][] = []
+    built.desktop.onLease = f => { told.push([f.foreground ? 'foreground' : f.window, f.expires - clock.now]); return {} }
+    return { ...built, clock, told }
+  }
+  const { desktop, session, registry, clock, told } = made()
+  await session.act(alice, { ...field, act: 'type', text: 'Hello' })
+  assert.deepEqual([told, desktop.waits], [[[MAIL, 60_000]], [30_060]])
+  // 21 s of that minute are left. A short text fits in them beside the 20 s every act is sure of: nothing is told again.
+  clock.now += 39_000
+  await session.act(alice, { ...field, act: 'type', text: 'Hello' })
+  assert.equal(told.length, 1)
+  // 6,000 characters may take 72 s, and the helper stops at the next key once its copy of a lease has run out. So
+  // it is told again before the act goes, for its minute and the keys, and the act is waited for 30 s and the keys.
+  desktop.onAct = f => { assert.equal(told.length, 2, 'told before the act went'); return { method_used: f.method ?? 'auto' } }
+  await session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000) })
+  assert.deepEqual([told.slice(1), desktop.waits.at(-1)], [[[MAIL, 132_000]], 102_000])
+  // What it was told then stands for what comes after.
+  clock.now += 30_000
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual([told.length, desktop.waits.at(-1)], [2, undefined])
+  // The client asks the session that is there. One that has closed is asked nothing.
+  assert.equal(typeof registry.helper!.keepLease, 'function')
+  await session.close()
+  assert.equal(registry.helper!.keepLease, undefined)
+
+  // A value: its repair by keys is not known of before it is sent, so its lease and its wait are for the keys too.
+  // An intent's routes go through the same client.
+  const value = made()
+  value.desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'changed' })
+  const set = await value.session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'x'.repeat(4_000) })
+  assert.deepEqual([set.ok, value.desktop.acts(), value.told, value.desktop.waits], [true, ['set_value:auto'], [[MAIL, 60_000], [MAIL, 108_000]], [78_000]])
+  await value.session.close()
+
+  // In front the act needs the foreground lease as well, so the helper is told about both. In the background it
+  // needs the window's alone, and a foreground the caller holds is left as it is.
+  const front = made()
+  await front.session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000), method: 'foreground' })
+  assert.deepEqual(front.told, [[MAIL, 60_000], ['foreground', 60_000], [MAIL, 132_000], ['foreground', 132_000]])
+  await front.session.close()
+  const behind = made()
+  await behind.session.hold(alice, 'foreground')
+  await behind.session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000), method: 'event' })
+  assert.deepEqual(behind.told, [['foreground', 60_000], [MAIL, 60_000], [MAIL, 132_000]])
+  await behind.session.close()
 })
 
 test('a holder is named to another caller as data: one short line in quotation marks, and never a sentence of its own', async () => {
@@ -6369,6 +6529,50 @@ test('the helper\'s own refusal while everything is stopped is said as that stop
   }
   await assert.rejects(clip.session.clipboard(alice, { action: 'read' }), stoppedAs('all_stopped'))
   await clip.session.close()
+})
+
+test('an intent whose input the helper refused while everything is stopped is told that stop as an act is: with its reason, with what had been delivered, and not as a call to make again', async () => {
+  // What the helper says of input that was in flight at the stop key: `stopped` in its own words, with no reason,
+  // and `retryable` from whether any of that input had left it.
+  const unsent = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stopped', detail: 'Screen control is stopped. The user can re-arm it', retryable: true })
+  const partWay = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stopped', detail: 'Screen control is stopped. The user can re-arm it', retryable: false, typed_chars: 3 })
+  const click = { verb: 'click', window: MAIL, target: 'Save' } as const
+  const field = { verb: 'set_field', window: MAIL, target: 'Subject', text: 'north pier' } as const
+  const said = (r: Awaited<ReturnType<DesktopSession['intent']>>) => [r.ok, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.typedChars]
+  // The helper tells its clients of the stop key before it ends their leases, so the stop is read before the
+  // refusal of a route's input. The router ends at that refusal and passes it on, and the intent says the stop.
+  for (const [intent, refused, typed] of [[click, unsent, undefined], [field, partWay, 3]] as const) {
+    const told = sessionFor({ config: { defaultProfile: 'unattended' } })
+    told.desktop.onAct = () => { told.desktop.hello = { ...told.desktop.hello, armed: false }; told.desktop.emit({ event: 'stop_key', reason: 'key' }); throw refused() }
+    const result = await told.session.intent(alice, intent)
+    assert.deepEqual([...said(result), told.desktop.of('act').length], [false, 'stopped', false, 'all_stopped', typed, 1], intent.verb)
+    // The same intent again is refused as that stop before any route is asked for.
+    const again = await told.session.intent(alice, intent)
+    assert.deepEqual([...said(again), told.desktop.of('act').length], [false, 'stopped', false, 'all_stopped', undefined, 1], intent.verb)
+    await told.session.close()
+  }
+  // A client that has not heard of a stop passes on what the helper said: it does not know which stop it was.
+  const unheard = sessionFor({ config: { defaultProfile: 'unattended' } })
+  unheard.desktop.onAct = () => { throw partWay() }
+  assert.deepEqual([...said(await unheard.session.intent(alice, field)), unheard.desktop.of('act').length], [false, 'stopped', false, undefined, 3, 1])
+  await unheard.session.close()
+  // The foreground limit is not what the helper said: a refusal that is a stop is explained by a stop only.
+  const clock = { now: 1_000_000 }
+  const limited = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })
+  const ended: string[] = []
+  limited.session.leases.onEnd((lease, reason) => { ended.push(`${lease.key} ${reason}`) })
+  limited.desktop.onAct = f => {
+    if (f.method !== 'foreground') return { method_used: 'auto' }
+    // The route's input is in use to the end, so no lease is idle: the foreground runs into its limit of two minutes.
+    clock.now += 121_000
+    limited.session.leases.touch('foreground')
+    limited.session.leases.touch(MAIL)
+    limited.session.sweep()
+    throw unsent()
+  }
+  const front = await limited.session.intent(alice, { ...click, strategy: 'foreground' })
+  assert.deepEqual([said(front), ended.slice(0, 1)], [[false, 'stopped', true, undefined, undefined], ['foreground expired']])
+  await limited.session.close()
 })
 
 test('a stop that comes while a person is asked about the read that looks a name up ahead of an intent\'s routes: no route asks anybody or sends anything', async () => {
@@ -7857,6 +8061,60 @@ test('the test for an address or a path reads a long text in time that grows in 
     const took = performance.now() - started
     assert.ok(took < within, `${JSON.stringify(text.slice(0, 8))} and on for ${text.length} characters took ${Math.round(took)} ms`)
   }
+})
+
+test('an act\'s answer holds the label of the element it acted on to 512 bytes and says how many that leaves out, in the helper\'s own reply too', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  const answer = async (label: string, extra: Record<string, unknown> = {}) => {
+    desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'staticText', label, ...extra } })
+    return session.act(alice, press)
+  }
+  // The helper names the element whole. A megabyte of label was a megabyte of answer.
+  const long = await answer('Harbour '.repeat(131_072))
+  assert.deepEqual([long.acted?.role, long.acted?.label, long.acted?.labelLeft], ['staticText', 'Harbour '.repeat(64), 1_048_576 - 512])
+  assert.ok(JSON.stringify(long).length < 4_096, `${JSON.stringify(long).length} bytes`)
+  // The helper's own reply beside it holds the same element, so a surface that leaves out of `raw` what a field
+  // says already still leaves it out.
+  assert.deepEqual(long.raw.acted, long.acted)
+  // The trail's line was written from the whole label, before the answer was held. A label that goes on past what
+  // a line reads, with a slash in that part, is left off the line: it may be a path. What is held of this one can
+  // be read to its end, and a line written from that would have kept it.
+  const slashed = await answer(`Clients/${'€'.repeat(300)}`)
+  assert.deepEqual([slashed.acted?.label, slashed.acted?.labelLeft], [`Clients/${'€'.repeat(168)}`, 908 - 512])
+  assert.deepEqual(audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.acted, { role: 'staticText' })
+  // A label that fits is as it was: no new key, and the helper's reply as it came.
+  const fits = await answer('x'.repeat(512))
+  assert.deepEqual([fits.acted, fits.raw.acted], [{ role: 'staticText', label: 'x'.repeat(512) }, { role: 'staticText', label: 'x'.repeat(512) }])
+  const over = await answer('x'.repeat(513))
+  assert.deepEqual([over.acted?.label, over.acted?.labelLeft], ['x'.repeat(512), 1])
+  // Cut between characters, never inside one: a letter of two bytes, a flag of eight.
+  const accented = await answer('x' + 'é'.repeat(300))
+  assert.deepEqual([accented.acted?.label, accented.acted?.labelLeft], ['x' + 'é'.repeat(255), 601 - 511])
+  const flag = '\u{1F1EE}\u{1F1F8}'
+  const flags = await answer('x' + flag.repeat(100))
+  assert.deepEqual([flags.acted?.label, flags.acted?.labelLeft], ['x' + flag.repeat(63), 801 - 505])
+  // A password field has no name to cut, and keeps its mark.
+  const secure = await answer('', { secure: true })
+  assert.deepEqual(secure.acted, { role: 'staticText', label: '', secure: true })
+})
+
+test('an intent\'s answer holds that label the same way, in its detail and in the error of a choice that was sent and changed nothing', async () => {
+  const long = 'Timetable '.repeat(100)
+  const held = { label: long.slice(0, 512), labelLeft: 488 }
+  const { desktop, session } = sessionFor()
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'button', label: long } })
+  const clicked = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([clicked.ok, clicked.detail?.acted], [true, { role: 'button', ...held }])
+  // One that fits is as it was.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'button', label: 'Save' } })
+  assert.deepEqual((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).detail?.acted, { role: 'button', label: 'Save' })
+  // A choice that was sent and not seen to change anything says what it was sent to in its error.
+  const deck = sessionFor()
+  deck.desktop.tree = DECK
+  deck.desktop.onAct = () => chose({ effect: 'no_effect', verified: false, value_after: 'Main deck', acted: { role: 'popUpButton', label: long } })
+  const still = await deck.session.intent(alice, { verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })
+  assert.deepEqual([still.ok, still.error?.code, still.error?.detail?.acted], [false, 'no_effect', { role: 'popUpButton', ...held }])
 })
 
 test('health names what works, what is in the way and who holds what', async () => {
@@ -11563,4 +11821,138 @@ test('a bare point is never read as a pixel of a picture taken after an act: onl
     await assert.rejects(later.session.act(alice, { window: MAIL, act: 'click', target: { point: { x: 1000, y: 700 } } }),
       (e: unknown) => refusal('bad_point')(e) && (e as ScreenRefusal).message.includes(`shot:${look.shot}:1000,700`))
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+// Whether input went out: `sent` on an act, on an intent and on a refusal
+
+test('an act says whether it put input into the app: at the top of its result, and on its refusal beside retryable', async () => {
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' } } as const
+  const type = { act: 'type', window: MAIL, target: { ref: 'e5' }, text: 'Pier 9' } as const
+  const refused = (call: Promise<unknown>): Promise<ScreenRefusal> => call.then(() => { throw new Error('the act was not refused') }, (error: unknown) => { assert.ok(error instanceof ScreenRefusal, String(error)); return error })
+  const { desktop, session } = sessionFor()
+
+  // The helper says it, and the act has it at the top of its result.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', input_sent: true })
+  assert.equal((await session.act(alice, press)).sent, true)
+  // A state verb that found things as wanted sent nothing.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'no_effect', already: true, checked: true, input_sent: false })
+  const already = await session.act(alice, { ...press, act: 'action', name: 'check' })
+  assert.deepEqual([already.sent, already.already, already.effect], [false, true, 'no_effect'])
+  // A helper that does not say is read by what it answered: an answered act was sent.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed' })
+  assert.equal((await session.act(alice, press)).sent, true)
+
+  // Refused before the helper was asked for the act: for what the call asked, for a name nothing has, for a window
+  // that is not there, by policy. Nothing was sent, and each says so.
+  const strict = sessionFor({ config: { defaultProfile: 'readonly' } })
+  const before: [string, () => Promise<unknown>, string][] = [
+    ['a scroll that names its point under the wrong key', () => session.act(alice, { act: 'scroll', window: MAIL, dy: 3, to: { point: { x: 1, y: 1 } } }), 'bad_request'],
+    ['a name that nothing in the window has', () => session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'No such button' } }), 'stale_ref'],
+    ['a window that is not there', () => session.act(alice, { act: 'click', window: 999, target: { point: { x: 1, y: 1 } } }), 'no_window'],
+    ['an act that policy does not allow', () => strict.session.act(alice, press), 'policy_denied'],
+  ]
+  for (const [what, call, code] of before) {
+    const error = await refused(call())
+    assert.deepEqual([error.code, error.sent], [code, false], what)
+  }
+  assert.deepEqual([desktop.of('act').length, strict.desktop.of('act').length], [3, 0], 'none of them reached the helper')
+  await strict.session.close()
+
+  // Refused by the helper. Its flag says whether the act had begun, and `sent` whether input went out: here the
+  // keyboard was moved to the field, and the person took the window before a character went.
+  desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, input_sent: false }) }
+  const none = await refused(session.act(alice, type))
+  assert.deepEqual([none.code, none.retryable, none.sent], ['user_active', false, false])
+  // And here three characters went first.
+  desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, typed_chars: 3, input_sent: true }) }
+  const some = await refused(session.act(alice, type))
+  assert.deepEqual([some.retryable, some.sent, some.detail?.typedChars], [false, true, 3])
+  assert.deepEqual(Object.keys(some.toJSON()), ['code', 'message', 'retryable', 'sent', 'detail'], 'beside retryable in what a caller is sent')
+
+  // A refusal that is made again on the way out, to name what a person must clear, still says it, either way.
+  desktop.windows.push(PROMPT)
+  const named = await refused(session.act(alice, type))
+  assert.deepEqual([(named.detail?.blocker as { kind: string } | undefined)?.kind, named.sent], ['tcc_modal', true])
+  desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'the element refused the value (read-only); nothing was written', retryable: false, reason: 'not_settable', input_sent: false }) }
+  const unwritten = await refused(session.act(alice, { ...type, act: 'set_value' }))
+  assert.deepEqual([(unwritten.detail?.blocker as { kind: string } | undefined)?.kind, unwritten.retryable, unwritten.sent], ['tcc_modal', false, false])
+  desktop.windows.pop()
+
+  // A reply that was lost: the act may have run, so it counts as sent.
+  desktop.onAct = () => { throw new ScreenRefusal('timeout', 'Clara Screen did not answer the act within 30 s', { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } }) }
+  const lost = await refused(session.act(alice, press))
+  assert.deepEqual([lost.code, lost.sent], ['timeout', true])
+  // With a check asked for, an act whose input may have gone answers instead of throwing. It says so at the top of
+  // its result, once: the error in that result is the helper's refusal without the `sent` it came with.
+  desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'press may have happened; read the element before retrying', retryable: false, reason: 'delivery_unknown', input_sent: true }) }
+  const checked = await session.act(alice, { ...press, expect: { ax: { exactName: 'Subject', exists: true }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.error?.code, checked.error?.detail?.reason, checked.sent, 'sent' in checked.error!], [false, 'unavailable', 'delivery_unknown', true, false])
+  await session.close()
+
+  // What an earlier step of the act sent is not lost when a later one is refused. The element was scrolled into
+  // view, and then the press was refused with nothing sent: the refusal alone would say that nothing went.
+  const far = sessionFor()
+  far.desktop.hello = { ...far.desktop.hello, capabilities: { skylight_post: true, act_no_paste: true, ax_offscreen: true } }
+  far.desktop.outside = 2
+  far.desktop.tree = (_, f) => f.offscreen ? `${TREE}\n  e9 AXButton "Send order" press offscreen @20,860 120×24` : TREE
+  far.desktop.onAct = f => {
+    if (f.name === 'scroll_to') return { method_used: 'ax', visible: true, input_sent: true }
+    throw refusalFromHelper({ ok: false, error: 'failed', detail: 'e9 (button "Send order") is disabled; nothing was done', retryable: false, reason: 'disabled', input_sent: false })
+  }
+  const scrolled = await refused(far.session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'Send order' } }))
+  assert.deepEqual([scrolled.detail?.reason, scrolled.sent, far.desktop.of('act').map(a => a.name ?? a.act)], ['disabled', true, ['scroll_to', 'press']])
+  await far.session.close()
+})
+
+test('an intent says whether any of its routes put input into the app, whichever route ended it', async () => {
+  // One route, and it went through.
+  const { session } = sessionFor()
+  const done = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([done.ok, done.backendUsed, done.sent], [true, 'ax', true])
+  await session.close()
+
+  // Refused before a route was looked at.
+  const strict = sessionFor({ config: { defaultProfile: 'readonly' } })
+  const denied = await strict.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([denied.ok, denied.error?.code, denied.triedBackends, denied.sent, 'sent' in denied.error!], [false, 'policy_denied', [], false, false])
+  await strict.session.close()
+
+  // Every route was refused, and each of them had sent nothing.
+  const none = sessionFor()
+  none.desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'the window is covered; nothing was sent', retryable: true, input_sent: false }) }
+  const unsent = await none.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([unsent.ok, unsent.sent, none.desktop.of('act').length > 1], [false, false, true])
+  await none.session.close()
+
+  // The route that ended the intent sent nothing, and an earlier one had pressed: the answer counts both. Read off
+  // the last refusal alone, this intent would say that nothing went.
+  const mixed = sessionFor()
+  mixed.desktop.onAct = f => {
+    if (f.method === 'ax') {
+      throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'the press was delivered and the control still reads closed', retryable: false, reason: 'still_closed', input_sent: true, tried: [{ method: 'ax', result: 'no_change', delivered: true }] })
+    }
+    throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'the window is covered; nothing was sent', retryable: true, input_sent: false })
+  }
+  const both = await mixed.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([both.ok, both.error?.retryable, both.error?.detail?.reason, both.sent, both.triedBackends[0], both.triedBackends.length > 1], [false, true, undefined, true, 'ax', true])
+  await mixed.session.close()
+
+  // Text that stopped part-way ends the intent there.
+  const cut = sessionFor()
+  cut.desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, typed_chars: 3, input_sent: true }) }
+  const half = await cut.session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Pier 9' })
+  assert.deepEqual([half.ok, half.error?.code, half.error?.detail?.typedChars, half.sent], [false, 'user_active', 3, true])
+  await cut.session.close()
+
+  // A route that goes to a page counts what the page was sent.
+  const web = setup({ page: fakePage().cdp })
+  const onPage = await web.router.drag(MAIL, { selector: '#card' }, { selector: '#done' })
+  assert.deepEqual([onPage.ok, onPage.backendUsed, onPage.sent, web.desktop.of('act').length], [true, 'cdp', true, 0])
+
+  // The router alone, with no session around it, says it too.
+  const { router, desktop } = setup()
+  assert.equal((await router.click(MAIL, 'Save')).sent, true)
+  desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'the window is covered; nothing was sent', retryable: true, input_sent: false }) }
+  assert.equal((await router.click(MAIL, 'Save')).sent, false)
+  assert.equal((await router.run({ verb: 'click', window: MAIL } as Parameters<IntentRouter['run']>[0])).sent, false, 'refused for what it asked')
 })

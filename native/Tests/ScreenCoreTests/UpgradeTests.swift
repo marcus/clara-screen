@@ -302,7 +302,7 @@ final class MenuRoutingTests: XCTestCase {
   }
   func keys(_ s: String, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: .keys, window: 7); a.lease = "L"; a.keys = try Keys.parseSequence(s); edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
 
   func testBackgroundCmdComboIsPressedInTheMenuBar() throws {

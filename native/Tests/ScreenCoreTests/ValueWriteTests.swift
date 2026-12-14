@@ -29,7 +29,7 @@ final class ValueWriteTests: XCTestCase {
 
   private func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   private func set(_ e: String, _ text: String, _ method: InputMethod = .auto, confirm: Bool = false) throws -> JSON {
     try act(.setValue, ref(e)) { $0.text = text; $0.method = method; $0.confirm = confirm }

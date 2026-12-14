@@ -118,6 +118,15 @@ export interface IntentResult {
   skipped: RouteSkip[]
   elapsedMs: number
   /**
+   * Whether any route put input into the app: a key, a pointer event that presses or scrolls, an accessibility
+   * action, a menu command, a write of a value, of text or of a selection, the answer to a page's dialog. `false`
+   * says that nothing was sent, whatever the routes answered, so the same intent can be sent again as it is. `true`
+   * says that input went out, or that it is not known whether it did: read the window before sending anything
+   * again. It is counted over every route that was tried, so a failed intent whose first route typed half a text
+   * says `true` although the route that ended it sent nothing.
+   */
+  sent: boolean
+  /**
    * Something only a person can clear. Set whenever one is on the desktop, whatever came of the intent: a consent
    * prompt that is up while a press went through is still worth stopping for.
    */

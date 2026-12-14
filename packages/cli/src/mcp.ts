@@ -14,17 +14,24 @@ import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
-  SocketHelperPort, VlaBackend, callerColour, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
+  SocketHelperPort, VlaBackend, callerColour, countingSent, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
-import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
-import { HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
+import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
-export const VERSION = '0.3.3'
-export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
+export const VERSION = '0.3.4'
+/**
+ * The revisions of the protocol the server speaks, the latest first. A client that asks for one of them is answered
+ * with it, and one that asks for any other with the first. Beyond 2025-06-18, 2025-11-25 asks this of a server that
+ * offers tools over stdio and no tasks: tool names of letters, digits, `_`, `-` and `.`; input schemas that read as
+ * JSON Schema 2020-12, the default where a schema names no dialect; a bad argument answered as a failed tool result
+ * and not as a protocol error; and a call that asks to run as a task run as any other call.
+ */
+export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 
 // Runtime: what both the CLI and the server are built on
 
@@ -292,7 +299,7 @@ export const TOOLS: readonly ToolDef[] = [
         mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since. Refused over DevTools (method cdp, or a headless page), where no act is held to one.' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect. Refused over DevTools (method cdp, or a headless page), where no effect is read.' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a window that is slow to show a change, such as a browser window, reads no_effect. Over DevTools (method cdp, or a headless page) no effect is read, so a wait is refused there: use expect with waitMs.' },
         afterShot: AFTER_SHOT,
       },
     },
@@ -304,7 +311,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts. With url it opens a web page in a browser window of your own instead: app is then the browser (Safari when left out; Safari Technology Preview, Chrome, Chromium, Edge and Brave also work, and another is refused with reason browser_unsupported). Without activate the browser is not asked to come forward. A new window can bring it forward all the same (by its source a Chromium-family browser does), so the call is refused user_active while the person is using that browser, or the Mac at all when the browser is of the Chromium family: send it again after five idle seconds. unexpectedActivation with focusRestored says that the browser did come forward and whether the person\'s app has the front again. frontRestored: false: your window is in front of the browser\'s other windows, which is how a browser that is not the app in front is left. The reply has window (desktop_windows marks it own), url as the browser was given it, and reused when the page went into a window you opened there before (reuse: false asks for a new one; 3 of your own at most unless the host set another number, then reason window_cap until one is closed). occluded: the window is wholly covered, and note says what that means for reading it. Only http and https addresses with no user name in them are opened (reason url_scheme_refused); this Mac, link-local addresses and the policy file\'s protectedHosts are refused (reason url_host_refused). The first page in a browser makes macOS ask a person whether Clara Screen may control it; until they allow it the call is no_grant with reason no_automation. inconclusive with reason open_url_unconfirmed: a window may have opened and is not yours. Do not open the page again: list the windows.',
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts. With url it opens a web page in a browser window of your own instead: app is then the browser (Safari when left out; Safari Technology Preview, Chrome, Chromium, Edge and Brave also work, and another is refused with reason browser_unsupported). Without activate the browser is not asked to come forward. A new window can bring it forward all the same (by its source a Chromium-family browser does), so the call is refused user_active while the person is using that browser, or the Mac at all when the browser is of the Chromium family: send it again after five idle seconds. While an agent holds the foreground a Chromium-family browser is asked for no window either (busy with reason foreground_held): send it again once the foreground is free, or with activate when the hold is your own. unexpectedActivation with focusRestored says that the browser did come forward and whether the person\'s app has the front again. frontRestored: false: your window is in front of the browser\'s other windows, which is how a browser that is not the app in front is left. The reply has window (desktop_windows marks it own), url as the browser was given it, and reused when the page went into a window you opened there before (reuse: false asks for a new one; 3 of your own at most unless the host set another number, then reason window_cap until one is closed). occluded: the window is wholly covered, and note says what that means for reading it. Only http and https addresses with no user name in them are opened (reason url_scheme_refused); this Mac, link-local addresses and the policy file\'s protectedHosts are refused (reason url_host_refused). The first page in a browser makes macOS ask a person whether Clara Screen may control it; until they allow it the call is no_grant with reason no_automation. inconclusive with reason open_url_unconfirmed: a window may have opened and is not yours. Do not open the page again: list the windows.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle. With url: the browser, Safari when left out.' }, url: { type: 'string', description: 'An http or https address to open in a browser window of your own, such as https://example.com/page.' }, reuse: { type: 'boolean', description: 'With url: false always opens a new window. Default: the page goes into the newest window you opened in that browser, when you have one.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
@@ -314,7 +321,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default, and so does a click by point, or one sent to an element as a pointer event, that only moved keyboard focus: the keys would go wherever the keyboard is. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. Each of these stops names detail.reason click_unseen. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
@@ -358,7 +365,7 @@ export function toolFailed(name: string, result: unknown): boolean {
 }
 
 export const MAX_BATCH_STEPS = 200
-export interface BatchStepResult { tool: string; window?: number; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> } }
+export interface BatchStepResult { tool: string; window?: number; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> } }
 export interface BatchResult {
   ok: boolean
   /** Steps that ran and succeeded. */
@@ -507,16 +514,18 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   }
   // A read or a step in another window does not remove the dependency. The next input in this window decides.
   const keyboardNext = new Set<number | '$new'>()
-  // The clicks and presses that keys naming no target follow in their window. One of them that had nothing to do
-  // meets its requirement, this rule's or the caller's, only when what it found is the keyboard where those keys
-  // go, and one that left its control closed does not meet it, whatever else was seen to change (effectMissed).
-  const beforeKeys = new Set<object>()
+  // The clicks and presses that keys naming no target follow in their window, with how each is aimed: by a point,
+  // or by an element. Those keys go wherever the keyboard is, so such a step meets its requirement, this rule's or
+  // the caller's, only when it was seen at its target: one that had nothing to do when what it found is the
+  // keyboard where those keys go, one that changed something when that is more than keyboard focus that moved, and
+  // one that left its control closed not at all, whatever else was seen to change (effectMissed).
+  const beforeKeys = new Map<object, 'point' | 'element'>()
   for (const call of calls.toReversed()) {
     if (call.tool !== 'desktop_act' && call.tool !== 'desktop_intent') continue
     const window = isOpened(call.args.window) ? '$new' : Number(call.args.window)
     const action = call.tool === 'desktop_act' ? call.args.act : call.args.verb
     if (keyboardNext.has(window) && (action === 'click' || action === 'press')) {
-      beforeKeys.add(call)
+      beforeKeys.set(call, aimsByPoint(call.tool, call.args) ? 'point' : 'element')
       if (!call.args.expect && call.requireEffect === undefined) call.requireEffect = true
     }
     if ((action === 'type' || action === 'keys') && call.args.target === undefined) keyboardNext.add(window)
@@ -547,6 +556,9 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       if (cancelled?.aborted) break
       const t0 = Date.now()
       let entry: BatchStepResult
+      // Whether the step's tool was called. An act or an intent says what it sent itself. One that is refused here
+      // before that (the window it was to act in never opened, the hold on the foreground was lost) sent nothing.
+      let called = false
       try {
         await beforeStep()
         const input = { ...call.args }
@@ -574,6 +586,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           // given back.
           if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
+        called = true
         // Only the session knows whether a step got far enough for a picture.
         const result = await callTool(runtime, call.tool, input, cancelled, batchShot)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
@@ -589,7 +602,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           const state = stateRead(call.tool, call.args, result)
           const missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
-            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, beforeKeys.has(call)) : undefined
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, beforeKeys.get(call)) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
           // A click that left its control closed is listed whatever else was seen to change: that does not show
           // that the click did what it was sent for.
@@ -603,6 +616,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         // is listed: that the thing came and went is not something this wait saw.
         if (entry.ok && isObject(result) && result.neverSeen === true) unverified.push(i)
       } catch (error) {
+        if (!called && isMutation(call.tool) && error instanceof ScreenRefusal) error.sent ??= false
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
       if (!entry.ok) entry = await blockerOnFailedStep(runtime, entry, call.args.window)
@@ -723,35 +737,65 @@ function stateRead(tool: string, args: Args, result: unknown): StateRead | undef
   const got = result[field]
   return typeof got === 'boolean' ? { verb, field, got, reached: got === want } : undefined
 }
+/** What an act's verdict rests on: `basis` on an act result, `detail.basis` on an intent's. Nothing where the reply names none. */
+function basisOf(result: unknown): string[] | undefined {
+  const r = result as { basis?: unknown; detail?: { basis?: unknown } } | null
+  const basis = r?.basis ?? r?.detail?.basis
+  return Array.isArray(basis) ? basis.filter((kind): kind is string => typeof kind === 'string') : undefined
+}
+/** The ways of a click that the app answers itself: a press through accessibility, and the key of a control in a page. */
+const PRESSED: ReadonlySet<string> = new Set(['ax', 'ax_focus_key'])
+/** Whether a click or press step is aimed by a point (a window point, or a pixel of a picture) and not by an element. */
+function aimsByPoint(tool: string, args: Args): boolean {
+  try {
+    const aim = tool === 'desktop_intent' ? intentTargetOf(args.target) : actTargetOf(args.target)
+    return isObject(aim) && (aim.point !== undefined || aim.shot !== undefined || aim.shotPoint !== undefined)
+  } catch { return false }
+}
 /**
  * Why a step that was delivered does not meet its requirement, or nothing when it does. `keysNext`: the step is a
- * click or a press, and keys that name no target follow it in its window. Two things are a miss there that are none
- * elsewhere: a step that only found its target selected, and a click that left its control closed.
+ * click or a press, and keys that name no target follow it in its window. It says how the step is aimed. Every
+ * miss of such a step names `reason: "click_unseen"`, since those keys are held back for it, and three things are
+ * a miss there that are none elsewhere: a step that only found its target selected, a click that left its control
+ * closed, and a click of which all that was seen at its target is keyboard focus that moved, unless it named an
+ * element and was pressed through accessibility.
  */
-function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext = false): ScreenRefusal | undefined {
+function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext?: 'point' | 'element'): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
+  const unseen = keysNext ? { reason: 'click_unseen' } : {}
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
-    { retryable: false, detail: { step, effect, incidentalChange: true } })
+    { retryable: false, detail: { step, effect, ...unseen, incidentalChange: true } })
   // A state verb goes by the state it read back. The one it is for passes under either form, moved or not: a
   // scroll_to always asks the app, so an element that was in view answers no_effect and visible. The other one did
   // not do what the step was for, whatever moved: that is a miss under either form.
   if (state?.reached) return undefined
   const other = state?.reached === false
+  const r = (result ?? {}) as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
+  const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
   // The click was delivered and its control still reads closed. Whatever else was seen to change meanwhile does not
   // show that it opened, and keys that name no target are sent for what it was to open: a list that did not come
   // up leaves them to whatever has the keyboard. So before such keys the effect beside it does not count.
-  const closed = !other && keysNext && leftClosed(result)
+  const closed = !other && !!keysNext && leftClosed(result)
   if (!other) {
     // Nothing needed doing, and the helper read the state to know it: that is not a miss. Before keys that name no
     // target it is one all the same, unless what was read is that the field has the keyboard: a tab that was
     // selected already says nothing of where the keys will go.
     if (saidAlready(result) && (!keysNext || hasKeyboard(result))) return undefined
+    // Those keys go wherever the keyboard is. A click at a point can be dropped by the app and still move the
+    // keyboard: a grid can take it and keep the cell it had selected. So focus that moved, with nothing else
+    // changed where the click landed, does not show that the keys would go where it was aimed, and what changed
+    // elsewhere in the window does not either. That holds for a click aimed by a point however it was sent, and for
+    // one that named an element and went to it as a pointer event. An element pressed through accessibility is
+    // answered by the app, and the helper names focus for it only when focus went somewhere else than that element.
+    const at = basisOf(result)?.filter(kind => !ELSEWHERE.has(kind))
+    if (keysNext && !closed && effect === 'changed' && (keysNext === 'point' || !PRESSED.has(how ?? '')) && at?.length === 1 && at[0] === 'focus') {
+      return new ScreenRefusal('no_effect', `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing where it clicked: keyboard focus moved, which does not show that the click arrived. The keys after it have no target and go wherever the keyboard is: look at the window first, or set requireEffect false on the click to let them follow.`,
+        { retryable: false, detail: { step, effect, ...unseen, basis: basisOf(result), ...(how ? { methodUsed: how } : {}) } })
+    }
     if (!closed && (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed'))) return undefined
   }
-  const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
-  const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
-  const blind = !other && keysNext && saidAlready(result)
+  const blind = !other && !!keysNext && saidAlready(result)
   const message = other
     ? `steps[${step}] ran ${state.verb} and read back ${state.field}: ${state.got}. It did not reach the state it is for: look before sending it again.`
     : blind
@@ -765,7 +809,7 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   // or a state verb read back the other state. The same call again would send its input a second time, so it is
   // never retryable. Nor is a press that found its target selected before keys with no target: the same batch would
   // stop at the same step.
-  return new ScreenRefusal('no_effect', message, { retryable: false, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(closed ? { stillClosed: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
+  return new ScreenRefusal('no_effect', message, { retryable: false, detail: { step, effect, ...unseen, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(closed ? { stillClosed: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
 
 /**
@@ -1320,8 +1364,25 @@ function windowLines(windows: readonly Listed[]): string[] {
   ].join(' '))
 }
 
-/** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
+/**
+ * Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result.
+ *
+ * An act and an intent say `sent`, whether input went out, on the result and on a refusal alike. The session says it
+ * for what it ran. A refusal made here, before the session was asked (an argument the tool does not take), sent
+ * nothing, and it says that: a caller reads one field whatever refused the call.
+ */
 export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
+  if (name !== 'desktop_act' && name !== 'desktop_intent') return answerOf(runtime, name, args, cancelled, batchShot)
+  return countingSent(async said => {
+    try { return await answerOf(runtime, name, args, cancelled, batchShot) } catch (error) {
+      if (error instanceof ScreenRefusal && error.sent === undefined) error.sent = said()
+      throw error
+    }
+  })
+}
+
+/** One tool's answer, with the call that restores a minimized window named on its refusal. */
+async function answerOf(runtime: Runtime, name: string, args: Args, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
   try {
     const result = await runTool(runtime, name, args, cancelled, batchShot)
     if (name === 'desktop_intent' && isObject(result) && isObject(result.error) && result.error.code === 'minimized' && typeof result.error.message === 'string') {
@@ -1330,7 +1391,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
     return result
   } catch (error) {
     if (!(error instanceof ScreenRefusal) || error.code !== 'minimized') throw error
-    throw new ScreenRefusal('minimized', await restoreFirst(runtime, error.message, args.window), { retryable: error.retryable, detail: error.detail })
+    throw new ScreenRefusal('minimized', await restoreFirst(runtime, error.message, args.window), { retryable: error.retryable, ...(error.sent !== undefined ? { sent: error.sent } : {}), detail: error.detail })
   }
 }
 
@@ -1398,9 +1459,11 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       if (args.act !== 'keys' && (picked.keys === '' || (Array.isArray(picked.keys) && !picked.keys.length))) delete picked.keys
       if (Array.isArray(picked.path) && !picked.path.length) delete picked.path
       if (args.settleMs !== undefined && args.settleMs !== null) {
-        picked.settleMs = settleOf(args.settleMs)
-        // The session refuses it for a page. Said here in the same words, so that a batch knows before its first step.
-        if (toPage(args)) throw bad(PAGE_SETTLE_ERROR)
+        const settleMs = settleOf(args.settleMs)
+        picked.settleMs = settleMs
+        // The session refuses a wait for a page, which is where a dialog is answered whatever window it names. Said
+        // here in the same words, so that a batch knows before its first step.
+        if (waitsOnPage(settleMs) && (toPage(args) || args.act === 'dialog')) throw bad(PAGE_SETTLE_ERROR)
       }
       for (const key of ['target', 'to']) if (picked[key] !== undefined) picked[key] = actTargetOf(picked[key], key)
       if (picked.path !== undefined) {
@@ -1503,7 +1566,9 @@ const camel = (key: string): string => key.replace(/_([a-z0-9])/g, (_, letter: s
 function actReceipt<T extends { raw: Record<string, unknown> }>(result: T): Omit<T, 'raw'> & { raw?: Record<string, unknown> } {
   const { raw, ...named } = result
   const said: Record<string, unknown> = named
-  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[camel(key)], value))
+  // `sent` is `input_sent` on the wire, where a refused key sequence has a count called `sent` already.
+  const field = (key: string): string => key === 'input_sent' ? 'sent' : camel(key)
+  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[field(key)], value))
   return left.length ? { ...named, raw: Object.fromEntries(left) } : named
 }
 

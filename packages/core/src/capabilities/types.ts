@@ -194,6 +194,13 @@ export interface Choice {
 }
 
 export interface ActResult {
+  /**
+   * Whether the act put input into the app, where the backend says: a key, a pointer event, a scroll, an
+   * accessibility action, a menu command, a write of a value, of text or of a selection. The helper says it on every
+   * reply (`input_sent`). False after a state verb that found things as wanted, and after a focus that names no
+   * element, which only brings the window forward. A session's act always says it: see `SessionActResult`.
+   */
+  sent?: boolean
   clipboardChanged?: boolean
   restoration?: string
   methodUsed: string
@@ -257,9 +264,10 @@ export interface ActResult {
   /**
    * The element the act was aimed at: the ref, the element a click by point was pressed on, or the element under
    * the point when the click went there as a pointer event. `secure` marks a password field, which the helper
-   * leaves unnamed.
+   * leaves unnamed. In what a session answers, the label is held to 512 bytes, and `labelLeft` has the bytes that
+   * leaves out, as an element read says it (DesktopSession.act, ACTED_LABEL_BYTES).
    */
-  acted?: { role?: string; label?: string; secure?: boolean }
+  acted?: { role?: string; label?: string; secure?: boolean; labelLeft?: number }
   /**
    * For a click on a ref inside web content, the ways tried before the one in `methodUsed`, in order: `ax` (a
    * press), `ax_focus_key` (keyboard focus, then the role's key) or `event` (a pointer event). `delivered` says

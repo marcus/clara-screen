@@ -10,6 +10,7 @@ import type { AxSurface } from './ax-backend.ts'
 import { identifyBrowser, localProbe, machineProbe } from './cdp-browser.ts'
 import { keyEvents, parseKeys, typingSteps } from './cdp-keys.ts'
 import type { BrowserIdentity } from './cdp-browser.ts'
+import { noteSent } from './sent.ts'
 import { blockerFromPageText, clamp } from './types.ts'
 import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
 
@@ -111,9 +112,21 @@ interface Pending { input?: SentInput; moves?: boolean; resolve(value: any): voi
  */
 function dialogOpen(dialog: PageDialog, raised = false): ScreenRefusal {
   const said = dialog.message ? `: "${dialog.message.length > 200 ? `${dialog.message.slice(0, 200)}…` : dialog.message}"` : ''
-  return new ScreenRefusal('dialog_open', `the page is showing a JavaScript ${dialog.type}${said}. Nothing else reaches the page until it is answered: act dialog with name accept or dismiss${dialog.type === 'prompt' ? ', and text to fill it in' : ''}`, {
+  const answers = dialog.type === 'beforeunload' ? 'accept to leave the page or dismiss to stay on it' : `accept or dismiss${dialog.type === 'prompt' ? ', and text to fill it in' : ''}`
+  return new ScreenRefusal('dialog_open', `the page is showing a JavaScript ${dialog.type}${said}. Nothing else reaches the page until it is answered: act dialog with name ${answers}`, {
     retryable: false, detail: { reason: raised ? 'delivery_unknown' : 'not_sent', dialog, ...(raised ? { raised: true } : {}) },
   })
+}
+
+/**
+ * The most characters of a dialog's message, and of what a prompt came filled with, that a reply, a window list or
+ * a refusal carries. They are the page's words, and a page writes as many as it likes.
+ */
+const MOST_DIALOG_TEXT = 1_024
+/** A dialog's words as they are reported: whole up to the limit, and cut there with a mark. */
+function shown(text: string): string {
+  const chars = Array.from(text.slice(0, MOST_DIALOG_TEXT * 2 + 2))
+  return chars.length > MOST_DIALOG_TEXT ? `${chars.slice(0, MOST_DIALOG_TEXT).join('')}…` : text
 }
 
 /** True for the refusal of input that was written and waiting when a dialog opened (see dialogOpen). */
@@ -145,8 +158,11 @@ const ASK_AGAIN_MS = 3_000
 const LOOKUP_WAIT_MS = 3_000
 /** Refusals of a call that was never written to the page: the connection could not be made, or a stop came first. */
 const unwritten = new WeakSet<ScreenRefusal>()
-/** What the running call asks before it writes input to a page: the refusal of a stop that has come since it began. */
-const stops = new AsyncLocalStorage<() => ScreenRefusal | undefined>()
+/**
+ * What the running call asks before it writes input to a page: the refusal of a stop that has come since it began.
+ * With `every` it asks before whatever it writes, input by its name or not.
+ */
+const stops = new AsyncLocalStorage<{ stop: () => ScreenRefusal | undefined; every: boolean }>()
 /** Refusals of input that was not written to a page because of a stop. */
 const stopped = new WeakSet<ScreenRefusal>()
 
@@ -160,12 +176,16 @@ const stopped = new WeakSet<ScreenRefusal>()
  *
  * Input to a page goes past the helper, which is what ends input in flight in a window when its lease ends. This is
  * how a person's stop, or a client's cancel, ends it on a page.
+ *
+ * `every` is for a method that a caller sends by its name (DesktopSession.cdp): a navigation or a script is not
+ * input by its name and does as much as a click, so the stop is asked before any method is written. What only lets
+ * go is still not asked.
  */
-export function untilStopped<T>(stop: () => ScreenRefusal | undefined, run: () => Promise<T>): Promise<T> { return stops.run(stop, run) }
+export function untilStopped<T>(stop: () => ScreenRefusal | undefined, run: () => Promise<T>, every = false): Promise<T> { return stops.run({ stop, every }, run) }
 
 /** Ends input that is about to be written with the stop of the call it is part of, when there is one. */
 function refuseAfterStop(): void {
-  const stop = stops.getStore()?.()
+  const stop = stops.getStore()?.stop()
   if (!stop) return
   unwritten.add(stop); stopped.add(stop)
   throw stop
@@ -528,6 +548,8 @@ export class CdpBackend implements CapabilityBackend {
   private goingOn = false
   /** The dialog that an answer was last written for (see dialogAnswerUnseen). */
   private answerOut?: PageDialog
+  /** What the open prompt came filled with, whole: an accept that gives no text returns it, however much of it is reported. */
+  private promptDefault?: string
   private dialogClosed: (() => void)[] = []
   /** Settles when the page has answered Page.enable: until then nothing says its own thread is running. */
   private answering?: Promise<void>
@@ -642,7 +664,8 @@ export class CdpBackend implements CapabilityBackend {
   private event(method: string, params: Record<string, any>): void {
     if (method === 'Page.javascriptDialogOpening') {
       const type = ['alert', 'confirm', 'prompt', 'beforeunload'].includes(params.type) ? params.type as PageDialog['type'] : 'alert'
-      const dialog: PageDialog = { type, message: String(params.message ?? ''), ...(type === 'prompt' ? { defaultPrompt: String(params.defaultPrompt ?? '') } : {}) }
+      this.promptDefault = type === 'prompt' ? String(params.defaultPrompt ?? '') : undefined
+      const dialog: PageDialog = { type, message: shown(String(params.message ?? '')), ...(this.promptDefault !== undefined ? { defaultPrompt: shown(this.promptDefault) } : {}) }
       const waiting = [...this.pending.values()].filter(p => !p.own)
       this.openDialog = dialog
       this.raisedHere = this.goingOn || waiting.some(p => p.moves)
@@ -665,8 +688,16 @@ export class CdpBackend implements CapabilityBackend {
     if (typeof message?.method === 'string' && message.id === undefined) { this.event(message.method, message.params ?? {}); return }
     const pending = typeof message?.id === 'number' ? this.pending.get(message.id) : undefined
     if (!pending) return
-    if (message.error) pending.reject(new ScreenRefusal('bad_request', `CDP ${message.error.message ?? JSON.stringify(message.error)}`, { detail: { cdp: message.error } }))
-    else pending.resolve(message.result ?? {})
+    if (message.error) {
+      // The browser had no dialog to give an answer to. The one this connection held is gone: an answer whose reply
+      // was lost had landed, or a person answered it in the window. Held on to, it would refuse every later call.
+      if (pending.own && /no dialog is showing/i.test(String(message.error.message ?? ''))) {
+        this.openDialog = undefined
+        this.answerOut = undefined
+        for (const done of this.dialogClosed.splice(0)) done()
+      }
+      pending.reject(new ScreenRefusal('bad_request', `CDP ${message.error.message ?? JSON.stringify(message.error)}`, { detail: { cdp: message.error } }))
+    } else pending.resolve(message.result ?? {})
   }
 
   /**
@@ -686,19 +717,22 @@ export class CdpBackend implements CapabilityBackend {
     }
     if (!this.socket) throw new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true })
     // Asked last, with nothing to wait for between the answer and the write.
-    if (startsInput(method, params)) refuseAfterStop()
+    if (startsInput(method, params) || (stops.getStore()?.every === true && !method.startsWith('Input.'))) refuseAfterStop()
     // Once written, an answer may land whether or not its reply is seen (dialogAnswerUnseen).
     if (method === 'Page.handleJavaScriptDialog') this.answerOut = this.openDialog
     const socket = this.socket
-    if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); return undefined as T }
-    const id = ++this.next
     const input = sentInput(method, params)
+    // Input that is written is what the act or intent it is part of answers as `sent`, whatever comes of it: counted
+    // here, as it goes, and not where its reply comes off the socket, which is not the caller's turn.
+    if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); if (input) noteSent(); return undefined as T }
+    const id = ++this.next
     return new Promise<T>((resolve, reject) => {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }
       const timer = setTimeout(() => { settle(); reject(unanswered(input, 'timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`)) }, this.timeoutMs)
       // The answer to one dialog is not ended by the next one opening: the browser replies to it whatever the page does.
       this.pending.set(id, { ...(input ? { input } : {}), ...(method.startsWith('Input.') ? { moves: true } : {}), resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer, ...(method === 'Page.handleJavaScriptDialog' ? { own: true } : {}) })
       socket.send(JSON.stringify({ id, method, params }))
+      if (input) noteSent()
     })
   }
 
@@ -1098,12 +1132,18 @@ export class CdpBackend implements CapabilityBackend {
   async answerDialog(accept: boolean, text?: string): Promise<PageDialog> {
     await this.connect()
     const dialog = this.openDialog
-    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened. A single command ends with its connection, and dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch')
+    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened: one that was open before this connection is answered in the browser window, or cleared by reloading the page (cdp Page.reload). A single command ends with its connection, and dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch', { retryable: false, detail: { reason: 'no_dialog' } })
     const closed = new Promise<void>(resolve => { this.dialogClosed.push(resolve) })
-    const promptText = dialog.type === 'prompt' && accept ? text ?? dialog.defaultPrompt : undefined
+    const promptText = dialog.type === 'prompt' && accept ? text ?? this.promptDefault ?? dialog.defaultPrompt : undefined
     this.goingOn = true
     try {
-      await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) })
+      await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) }).catch((error: unknown) => {
+        // The browser had no dialog for it (receive): this answer answered nothing, and the page is not held by one.
+        if (error instanceof ScreenRefusal && error.code === 'bad_request' && this.openDialog !== dialog) {
+          throw new ScreenRefusal('bad_request', 'the dialog is no longer open: it was answered before this answer arrived, by an earlier answer whose reply was lost or by a person in the browser window. Nothing was answered now, and the page is not held by it. Read the page', { retryable: false, detail: { reason: 'no_dialog', dialog } })
+        }
+        throw error
+      })
       await Promise.race([closed, pause(1_000)])
       if (this.openDialog === dialog) this.openDialog = undefined
       // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.

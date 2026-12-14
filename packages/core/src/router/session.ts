@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
@@ -18,9 +18,11 @@ import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
+import type { NoPage } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
+import { countingSent } from '../capabilities/sent.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockedBy, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -293,8 +295,16 @@ export interface ClipboardResult {
   clipboardChanged?: boolean
 }
 
-/** settleMs is the wait before an act's effect is read. Nothing reads one on a page, so taken there it would be dropped. */
-export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs'
+/**
+ * settleMs is the wait before an act's effect is read. Nothing reads one on a page, so a wait asked for there would be
+ * dropped: it is refused, with the ways to wait that work there. See `waitsOnPage` for the two values that pass.
+ */
+export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs: to wait for a slow page, give the act an expect with waitMs or read the page afterwards with waitMs'
+/**
+ * Whether a settleMs asks for a wait that an act on a page would not make. 0 asks for none, and 200 is what a window
+ * gets when it is left out: a client that writes every key out sends them, and they ask a page for nothing.
+ */
+export const waitsOnPage = (settleMs: number | undefined): boolean => settleMs !== undefined && settleMs !== 0 && settleMs !== 200
 /** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
 export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
@@ -324,6 +334,16 @@ export interface ExitDialog extends PageDialog { window: number }
  */
 export interface ExitDialogs { dismissed: ExitDialog[]; left: (ExitDialog & { reason: string })[] }
 export interface SessionActResult extends ActResult {
+  /**
+   * Whether the act put input into the app: a key, a pointer event that presses or scrolls, an accessibility action,
+   * a menu command, a write of a value, of text or of a selection, the answer to a page's dialog. `false` says that
+   * nothing was sent, so the same act can be sent again as it is. `true` says that input went out, or that it is not
+   * known whether it did (a reply was lost): read the window before sending anything again. It counts everything
+   * the act sent, so an element that was scrolled into view first is input as well. Bringing the window forward is
+   * not, nor is moving the keyboard to a field on the way to keys that then did not go. `DesktopSession.act` always
+   * says it, and says it on the refusal when it throws one (`ScreenRefusal.sent`).
+   */
+  sent?: boolean
   /** Advice, not a refusal: the act was sent as asked. Set when a bare point may have been read off a picture whose pixels are not window points. */
   hint?: string
   /** The JavaScript dialog a page is waiting on after this act. Answer it with a `dialog` act before anything else on that page. */
@@ -503,6 +523,16 @@ export interface AxResult {
    * have moved out of view.
    */
   offscreen?: number
+  /**
+   * The window is a Chromium browser's or an Electron app's, and its page is not in this read. `reason` says why:
+   * `page_asked` (`retryable: true`): the app had stopped giving its pages to accessibility and was asked again, so
+   * read again. `page_hidden`: the window is covered by the windows in `occludedBy`, or not on screen, and such an
+   * app builds no page for a window that is not showing, so show part of it (a `window` move is enough) or read
+   * the page over DevTools. The text ends with a line that says the same, where it fits in `maxBytes`. Not
+   * `truncated`: what the read lists is all the tree has, and a name on the page that it does not find is not
+   * shown to be absent.
+   */
+  noPage?: NoPage
   /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
   element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
@@ -745,16 +775,65 @@ function axElement(raw: unknown, limit: number): AxElement | undefined {
   }
 }
 
+/**
+ * The most bytes of the label of the element an act says it acted on, in what a caller is sent: the limit of a
+ * search's only match. The helper names the element whole, however long its label is, and a megabyte of label was a
+ * megabyte of answer. An act's answer says what was acted on. It is not where a document is read.
+ */
+const ACTED_LABEL_BYTES = AX_ONLY_MATCH_BYTES
+
+/**
+ * The element an act says it acted on, as a caller is sent it: its label held to ACTED_LABEL_BYTES, cut between
+ * characters, with `labelLeft` for the bytes that leaves out, as the element of a read says it (axElement). An
+ * element whose label fits is returned as it is, with no new key. This is done where an answer leaves the session
+ * and not where the helper's reply is read: core itself uses the whole label, for the audit line's check that a
+ * label does not show the text that was typed, and to find a field again by its name.
+ */
+function heldActed<T>(acted: T): T {
+  if (!isObject(acted) || typeof acted.label !== 'string') return acted
+  const { text, left } = bounded(acted.label, ACTED_LABEL_BYTES)
+  return left ? { ...acted, label: text, labelLeft: left } : acted
+}
+
 /** How a command went: whether it ended well, what it printed, and whether it was stopped for taking too long. */
 export interface Ran { ok: boolean; stdout: string; stderr: string; timedOut?: true }
 export type Run = (file: string, args: string[]) => Promise<Ran>
+/** How text is written, which says nothing of the host: kept for the launcher's commands and the apps they start. */
+const LOCALE = ['LANG', 'LC_ALL', 'LC_COLLATE', 'LC_CTYPE', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NUMERIC', 'LC_TIME', '__CF_USER_TEXT_ENCODING']
 /**
- * Runs commands with no shell, so an app name is one argument whatever is in it. A command that cannot be started
- * at all is an answer too.
+ * The environment the launcher's commands run in. A command that is run with no environment named gets the host's
+ * whole one, and an app that `open` starts is handed the environment `open` was run with (its manual: "Opened
+ * applications inherit environment variables just as if you had launched the application directly through its full
+ * path"). So an app that is started for an agent would carry what the host carries: its settings, the variables of
+ * whatever started the host, any token or key among them, and variables that change how an app runs, such as
+ * `NODE_OPTIONS`. The commands get what a person's own launch gives an app instead: who the person is and where
+ * their home is, from the account record and not from the host's variables, the system's own path, the temporary
+ * folder macOS keeps for the person, and how text is written. Nothing else of the host's goes with them.
+ */
+export function launchEnvironment(host: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }
+  try {
+    const user = userInfo()
+    env.HOME = user.homedir
+    env.USER = user.username
+    env.LOGNAME = user.username
+    if (user.shell) env.SHELL = user.shell
+  } catch { /* no account record to read: the commands run without these */ }
+  // The folder macOS gives every process of the person's. Any other value is a folder of the host's own.
+  if (host.TMPDIR && /^(?:\/private)?\/var\/folders\//.test(host.TMPDIR)) env.TMPDIR = host.TMPDIR
+  for (const name of LOCALE) {
+    const value = host[name]
+    if (value) env[name] = value
+  }
+  return env
+}
+/**
+ * Runs commands with no shell, so an app name is one argument whatever is in it, and with none of the host's
+ * environment (`launchEnvironment`). A command that cannot be started at all is an answer too.
  */
 export const commandRunner = (timeoutMs = 15_000): Run => (file, args) => new Promise(resolve => {
   try {
-    execFile(file, args, { timeout: timeoutMs }, (error, stdout, stderr) => resolve({
+    execFile(file, args, { timeout: timeoutMs, env: launchEnvironment() }, (error, stdout, stderr) => resolve({
       ok: !error, stdout: String(stdout), stderr: String(stderr).trim() || (error?.message ?? ''),
       // Stopped at the time limit: killed, with no exit code of its own. Output past the buffer is killed too, and says why.
       ...(error?.killed && error.code == null ? { timedOut: true as const } : {}),
@@ -1056,12 +1135,17 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
 }
 
 /**
- * The helper's refusal of an open whose window could not be told from the browser's others, as a caller hears it:
- * `inconclusive`, like any call that went out and cannot say what came of it. Anything else is passed on as it is.
+ * Two refusals of an open by the helper, as a caller hears them. One whose window could not be told from the
+ * browser's others is `inconclusive`, like any call that went out and cannot say what came of it. One that was
+ * held back because an agent holds the foreground is `busy`, as a lease that is held is. Check `pageSent` if the hold changed during navigation.
+ * `retryable` is the helper's word (false after navigation or for the caller holding the foreground and told to open
+ * the page with `activate`). Anything else is passed on as it is.
  */
 function unconfirmedOpen(error: unknown): unknown {
-  if (!(error instanceof ScreenRefusal) || error.detail?.reason !== 'open_url_unconfirmed') return error
-  return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
+  if (!(error instanceof ScreenRefusal)) return error
+  if (error.detail?.reason === 'open_url_unconfirmed') return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
+  if (error.detail?.reason === 'foreground_held') return new ScreenRefusal('busy', error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: error.detail })
+  return error
 }
 
 /**
@@ -1076,21 +1160,27 @@ function withFront(error: unknown, restored: boolean | undefined): unknown {
 
 /**
  * Each client (an MCP server, a CLI process) has a lease table of its own, so only the helper sees two of them
- * after one window. Its refusal of a window another client holds is the `busy` a window held in this process gets:
- * retryable, with the holder and the time its lease has left unless it is renewed.
+ * after one window, or after the foreground. Its refusal of a window or of the foreground that another client holds
+ * is the `busy` that one held in this process gets: retryable, with the holder and the time its lease has left
+ * unless it is renewed. An older helper names no holder for the foreground, and its `not_leased` is passed on.
  *
  * The sentence is the helper's, and as a `busy` it is one the audit trail keeps (act-audit.ts, OWN_WORDS). It gives
- * the window's number, the other caller's name and the seconds left, and nothing a window shows.
+ * the window's number or the word foreground, the other caller's name and the seconds left, and nothing a window
+ * shows.
  */
 function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
   if (!(error instanceof ScreenRefusal) || error.code !== 'not_leased' || typeof error.detail?.holderId !== 'string') return undefined
   const { holder, holderId, expiresInMs } = error.detail
-  // `reason` tells the router that no other route gets around this: the window is not ours to drive.
+  // `reason` tells the router that no other route gets around this: the window, or the foreground, is not ours to drive.
   return new ScreenRefusal('busy', error.message, { retryable: true, detail: { reason: 'other_client', holder: holder ?? holderId, holderId, ...(typeof expiresInMs === 'number' ? { expiresInMs } : {}) } })
 }
 
-/** The helper's reasons for an act it refused with nothing sent and may take the next time (docs/architecture.md, "Read a refusal", kind 1). */
-const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown'])
+/**
+ * The helper's reasons for an act it refused with nothing sent and may take the next time (docs/architecture.md,
+ * "Read a refusal", kind 1). `key_window` is one where it comes from the foreground: a panel whose sibling kept the
+ * keyboard. Behind, it comes with `needs_foreground`, which is not read here at all.
+ */
+const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown', 'key_window'])
 /** Its reasons for one it refused with nothing sent and would refuse again (kind 3). `selection_unconfirmed` is of that kind and is not here: a Select All may have gone before it. Nor is `blocked`, which comes with `needs_foreground`. */
 const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable', 'unsupported_action', 'secure_field', 'covered', 'focus_refused'])
 /**
@@ -1113,6 +1203,19 @@ function leftNothing(error: unknown): boolean {
   if (typedChars || combosSent || partialDelivery === true || focusClick === true || focusPress === true) return false
   if (Array.isArray(tried) && tried.some(way => way?.delivered === true)) return false
   return REFUSED_AGAIN.has(reason) || (error.retryable === true && MAY_BE_SENT_AGAIN.has(reason))
+}
+
+/**
+ * Whether a refusal says of itself that input went out, or may have: a count of what did, a click or a press that
+ * went for the keyboard, a way of clicking that was delivered, part of a drag, or `delivery_unknown`. No answer says
+ * `sent: false` beside one of these.
+ */
+function namesInput(refusal: ScreenRefusal): boolean {
+  const d = refusal.detail
+  if (!d) return false
+  return d.reason === 'delivery_unknown' || d.partialDelivery === true || d.focusClick === true || d.focusPress === true
+    || [d.typedChars, d.combosSent, d.pressesSent].some(n => typeof n === 'number' && n > 0)
+    || (Array.isArray(d.tried) && d.tried.some(way => way?.delivered === true))
 }
 
 type LeaveForeground = () => Promise<boolean | undefined>
@@ -1171,6 +1274,8 @@ export class DesktopSession {
   private usedAt = new Map<number, number>()
   private watchingSince?: number
   private unsubscribe?: () => void
+  /** What this session gave the helper client to ask before an act that types: see `lastTheKeys`. */
+  private keepLease?: (lease: string, keysMs: number, foreground: boolean) => Promise<void>
   private sensitive: Set<string>
   /** Callers inside `withForegroundHold`: how deep, the pictures taken meanwhile, and whether the hold took the foreground lease and so gives it back. */
   private foregroundHolds = new Map<string, ForegroundHold>()
@@ -1204,6 +1309,8 @@ export class DesktopSession {
       // A preference that is on by default: only an explicit `false`, here or in the policy file, switches it off.
       if (options.systemChrome !== undefined) helper.systemChrome = options.systemChrome
       else if (!this.policy.systemChrome) helper.systemChrome = false
+      this.keepLease = (lease, keysMs, foreground) => this.lastTheKeys(lease, keysMs, foreground)
+      helper.keepLease = this.keepLease
       this.unsubscribe = helper.port.onEvent(event => {
         if (event.event === 'user_input') {
           this.lastUserInput = this.now()
@@ -1262,7 +1369,7 @@ export class DesktopSession {
         const info = await this.readablePage(window, page)
         if (!info) { looked(); break }
         const actionClass = this.actClass(info, false)
-        let reason = this.exitRefusal(caller, info, actionClass)
+        let reason = await this.exitRefusal(caller, info, actionClass)
           // An answer went out for it already and was not seen to arrive: it is not answered a second time.
           ?? (page.dialogAnswerUnseen ? 'delivery_unknown'
             : window >= 0 && !page.dialogRaisedHere && !this.raisedByAct.has(dialog) ? 'not_raised_here' : sent >= MOST_EXIT_DIALOGS ? 'more_dialogs' : undefined)
@@ -1298,9 +1405,16 @@ export class DesktopSession {
     } catch { return undefined }
   }
 
-  /** The code of the refusal that an act on this page by `caller` would meet before anything was sent or anyone asked, if it would meet one. */
-  private exitRefusal(caller: Caller, info: WindowInfo, actionClass: ActionClass): string | undefined {
-    try { this.refuseStopped(caller) } catch { return 'stopped' }
+  /**
+   * The code of the refusal that an act on this page by `caller` would meet before anything was sent or anyone
+   * asked, if it would meet one. A stop is asked for as an act asks before it takes its lease (lease): a command
+   * that has not spoken to the helper yet asks it first whether everything is stopped.
+   */
+  private async exitRefusal(caller: Caller, info: WindowInfo, actionClass: ActionClass): Promise<string | undefined> {
+    try {
+      if (this.registry.helper?.port.state().connected === false) await this.refuseStoppedOnceAsked(caller)
+      else this.refuseStopped(caller)
+    } catch { return 'stopped' }
     // A session with a target classifier takes native acts only (unsupportedTarget).
     if (this.policy.requiresFacts) return 'policy_denied'
     const decision = this.policy.evaluate({ caller, actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
@@ -1314,6 +1428,8 @@ export class DesktopSession {
   /** Stops listening to the helper and gives back every lease. */
   async close(): Promise<void> {
     this.unsubscribe?.()
+    const helper = this.registry.helper
+    if (helper && helper.keepLease === this.keepLease) helper.keepLease = undefined
     this.leases.endAll('released')
     this.unsubscribeLeases()
     await Promise.all(Array.from(this.clearing.values(), clear => clear.result))
@@ -1999,9 +2115,13 @@ export class DesktopSession {
    * (by its source the Chromium family does), so the helper refuses a new window `user_active` while the person is
    * in its way, and watches for the browser under this call's launch watch from right before it asks for the
    * window: what the watch saw is in the reply, and in the refusal of a call that got that far. Only a browser
-   * that is the app in front has its own front window put back in front of the new one. With `activate` the
-   * browser comes forward with the page, under the foreground lease. A browser that is not running is started
-   * first, as `open` starts any app; the windows it shows by itself are a person's.
+   * that is the app in front has its own front window put back in front of the new one. While an agent holds the
+   * foreground nothing watches for an app that comes forward, so the helper refuses a new window in the Chromium
+   * family then (`busy`, `detail.reason: "foreground_held"`), the caller's own hold included. With `activate` the
+   * browser comes forward with the page, under the foreground lease: the lease is taken before the browser is
+   * started or asked, so under another caller's hold the call waits for it and is refused `busy` without it. A
+   * browser that is not running is started first, as `open` starts any app; the windows it shows by itself are a
+   * person's.
    */
   private async openPage(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     // Read first, with nothing looked up: what is no address a browser opens asks nothing of anyone.
@@ -2374,13 +2494,21 @@ export class DesktopSession {
    */
   private explain(caller: Caller, error: unknown, ...leases: (Lease | undefined)[]): unknown {
     if (!(error instanceof ScreenRefusal)) return error
-    const bare = error.code === 'stopped' && error.detail?.reason === undefined
-    if (!bare && error.code !== 'not_leased' && error.code !== 'not_held') return error
-    const ended = this.whyEnded(caller, leases)
-    // A refusal that is a stop already is explained by a stop only: the foreground limit is not what the helper said.
-    const why = !bare ? ended : ended?.code === 'stopped' ? ended : this.registry.helper?.port.state().hello?.armed === false ? allStopped() : undefined
+    const why = this.endedBy(caller, error, leases)
     if (!why) return error
     return new ScreenRefusal(why.code, why.message, { ...(why.retryable !== undefined ? { retryable: why.retryable } : {}), detail: { ...error.detail, ...why.detail } })
+  }
+  /**
+   * What a refusal of input is said as instead, by `explain` and for an intent, which answers with its refusal and
+   * throws none: nothing for a refusal that is neither the helper's `not_leased`, this session's `not_held` nor the
+   * helper's bare `stopped`, and nothing when no stop, cancel or foreground limit is known to have ended the input.
+   */
+  private endedBy(caller: Caller, refused: { code: string; detail?: { reason?: unknown } | undefined }, leases: (Lease | undefined)[]): ScreenRefusal | undefined {
+    const bare = refused.code === 'stopped' && refused.detail?.reason === undefined
+    if (!bare && refused.code !== 'not_leased' && refused.code !== 'not_held') return undefined
+    const ended = this.whyEnded(caller, leases)
+    // A refusal that is a stop already is explained by a stop only: the foreground limit is not what the helper said.
+    return !bare ? ended : ended?.code === 'stopped' ? ended : this.registry.helper?.port.state().hello?.armed === false ? allStopped() : undefined
   }
   /** Gives back everything a caller holds: its session ended. */
   end(caller: Caller): void { this.leases.endCaller(caller.id) }
@@ -2442,8 +2570,11 @@ export class DesktopSession {
     this.leases.sweep(); this.shots.prune(this.now())
   }
 
-  /** The helper checks input against its own lease table, so it is told about ours. */
-  private async announce(lease: Lease, reason?: string): Promise<void> {
+  /**
+   * The helper checks input against its own lease table, so it is told about ours, for a minute at a time. `keysMs`
+   * is what the keys of the act about to go under the lease may take: the lease is told to last that much longer.
+   */
+  private async announce(lease: Lease, reason?: string, keysMs = 0): Promise<void> {
     const call = calls.getStore()
     if (call?.cancelled?.aborted) throw cancelledCall()
     const helper = this.registry.helper
@@ -2453,8 +2584,8 @@ export class DesktopSession {
     if (pending) await pending.result
     if (this.leases.get(lease.key) !== lease) throw new ScreenRefusal('not_held', 'the lease ended before the helper could grant it')
     const now = this.now()
-    if ((this.announced.get(lease.id) ?? 0) > now + HELPER_LEASE_MS / 3) return
-    const expires = now + HELPER_LEASE_MS
+    if ((this.announced.get(lease.id) ?? 0) > now + HELPER_LEASE_MS / 3 + keysMs) return
+    const expires = now + HELPER_LEASE_MS + keysMs
     // The foreground is the person's: the helper may ask them first, and shows them why it is wanted.
     const foreground = { foreground: true, ...(reason ? { reason } : {}), ...(this.options.promptForeground !== undefined ? { promptForeground: this.options.promptForeground } : {}) }
     try {
@@ -2468,7 +2599,7 @@ export class DesktopSession {
       }
       const busy = heldByAnotherClient(error)
       if (!busy) throw error
-      // The helper decides between clients. A window it gave to another one is not held here either.
+      // The helper decides between clients. A window, or the foreground, that it gave to another one is not held here either.
       if (this.leases.get(lease.key) === lease) this.leases.end(lease.key, 'revoked')
       throw busy
     }
@@ -2479,6 +2610,21 @@ export class DesktopSession {
       this.forgetHelperLease(lease)
       throw new ScreenRefusal('not_held', 'the lease ended while waiting for the helper')
     }
+  }
+
+  /**
+   * A long text typed by keys can take longer than the helper's copy of a lease has left, and the helper stops at
+   * the next key once that has run out: the act ends as `not_leased` with part of the text typed. So before such
+   * an act the helper is told again about the lease the act names, to last the keys (HelperClient.keepLease), and
+   * for an act in front about the caller's foreground lease too, which input in front needs as well. Whoever sent
+   * the act has told the helper about both already, so this renews them and asks nobody.
+   */
+  private async lastTheKeys(id: string, keysMs: number, foreground: boolean): Promise<void> {
+    const lease = this.leases.all().find(held => held.id === id)
+    if (!lease) return
+    await this.announce(lease, undefined, keysMs)
+    const front = foreground ? this.leases.heldBy(lease.caller.id).find(held => held.key === 'foreground') : undefined
+    if (front) await this.announce(front, undefined, keysMs)
   }
 
   private forgetHelperLease(lease: Lease): void {
@@ -2875,7 +3021,8 @@ export class DesktopSession {
     return {
       ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
-      ...(clipped > 0 ? { clipped } : {}), ...(reply.offscreen ? { offscreen: reply.offscreen } : {}), ...(element ? { element } : {}),
+      ...(clipped > 0 ? { clipped } : {}), ...(reply.offscreen ? { offscreen: reply.offscreen } : {}), ...(reply.noPage ? { noPage: reply.noPage } : {}),
+      ...(element ? { element } : {}),
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
       ...(Number(reply.raw.omitted) > 0 ? { omitted: Number(reply.raw.omitted) } : {}),
@@ -3305,10 +3452,25 @@ export class DesktopSession {
    * caller never has to hold it first. Once the act has its window, its permission and its lease, a refusal names
    * the blocker on the desktop, when there is one, in its detail, and so does the error of a result that answers
    * `ok: false`. A refusal before that (`no_window`, `policy_denied`) names none.
+   *
+   * The result says `sent`, whether the act put input into the app, and a refusal says it too (`ScreenRefusal.sent`).
+   * It is counted as the input is written (capabilities/sent.ts), over everything the act did: what an earlier step
+   * of it sent is not lost when a later one is refused, and a refusal that was rebuilt on the way out still says it.
    */
-  async act(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
+  act(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult & { sent: boolean }> {
+    return countingSent(async said => {
+      try {
+        return Object.assign(await this.acted(caller, request, batchShot), { sent: said() })
+      } catch (thrown) {
+        if (thrown instanceof ScreenRefusal) thrown.sent = said() || thrown.sent === true || namesInput(thrown)
+        throw thrown
+      }
+    })
+  }
+
+  private async acted(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
     this.refuseStopped(caller)
-    if (request.settleMs !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
+    if (waitsOnPage(request.settleMs) && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
     }
     if (request.generation !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
@@ -3325,7 +3487,11 @@ export class DesktopSession {
     const wanted = afterShot === true || this.options.afterShot === true
     let approvedAct = false
     const actionClass = this.actClass(info, foreground, sensitive)
-    const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
+    // The dialog an answer is for: the one the page shows as the answer is asked for. A person who is asked is told
+    // which answer it is and what kind of dialog, and the answer goes to that dialog and no other (below).
+    const answering = request.act === 'dialog' ? this.registry.cdpFor(request.window)?.dialog : undefined
+    const what = request.act === 'dialog' && (rest.name === 'accept' || rest.name === 'dismiss') ? `${rest.name} ${answering?.type ?? 'dialog'}` : request.act
+    const describe = targetDescription ?? `${what} in ${info.app ?? info.title ?? `window ${request.window}`}`
     const guarded = this.policy.requiresFacts
     // What this act aims by is settled before a person is asked, and the pictures among it are checked again each
     // time something was waited for: the answer, the window's lease, the foreground. What the owner did to the
@@ -3445,6 +3611,12 @@ export class DesktopSession {
       const page = this.registry.cdpFor(request.window)
       // What the page was showing before the act. A dialog that is open after it and is not this one opened under it.
       const openBefore = page?.dialog
+      // An answer goes to the dialog it was asked for. While a person was asked, or the window was waited for, the
+      // page may have been answered in its window and have opened another: that one is not answered unseen.
+      if (request.act === 'dialog' && page && page.dialog !== answering) {
+        const was = answering ? 'the dialog this answer was for is no longer the one the page shows' : 'the page showed no dialog when this answer was asked for'
+        throw new ScreenRefusal('bad_request', `${was}${page.dialog ? `: it shows a JavaScript ${page.dialog.type} now` : ''}. Nothing was answered. Read what the page shows (windows lists a dialog), then answer that`, { retryable: false, detail: { reason: 'dialog_changed', ...(page.dialog ? { dialog: page.dialog } : {}) } })
+      }
       // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.
       const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       handed = true
@@ -3459,7 +3631,9 @@ export class DesktopSession {
         // Input of this act went out, and a dialog ended it or opened behind it.
         if (lost && page?.dialog && page.dialog !== openBefore) this.raisedByAct.add(page.dialog)
         if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error
-        result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
+        // The result says `sent` itself, once, for the whole act: its error does not say it again.
+        const { sent: _, ...refusal } = error.toJSON()
+        result = { methodUsed: 'unknown', raw: {}, error: { ...refusal, retryable: false } }
       }
       if (scrolls && !result.error && !result.blockedBy) this.shots.noteScroll(request.window, caller.id)
       // An act that went to the window, by events or by accessibility, can raise a dialog on the page that shows in
@@ -3527,6 +3701,10 @@ export class DesktopSession {
           result.raw = raw
         }
       }
+      // The audit line was written from the whole label of what was acted on. The answer holds it to its limit, in
+      // the helper's own reply too.
+      const acted = heldActed(result?.acted)
+      if (result && acted !== result.acted) { result.acted = acted; result.raw = { ...result.raw, acted } }
     }
   }
 
@@ -3643,14 +3821,16 @@ export class DesktopSession {
     const actionClass = this.actClass(info, false)
     await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
     const lease = await this.lease(caller, request.window)
+    // An answer to a dialog that is sent by its method name leaves the words a dialog act leaves: which answer, to what kind.
+    const answer = request.method === 'Page.handleJavaScriptDialog' ? { answer: request.params?.accept === true ? 'accept' : 'dismiss', ...(page.dialog ? { dialog: page.dialog.type } : {}) } : {}
     // The result is the page's own, so what the watch on the front found is told beside it (`took`).
-    const result = await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {})).catch(error => {
+    const result = await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {}), true).catch(error => {
       if (!replyTaken(error) || !page.dialog) throw error
       this.raisedByAct.add(page.dialog)
       return undefined
     }), (_, taken) => { took?.(taken) })
     this.leases.touch(request.window)
-    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method } })
+    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method, ...answer } })
     return result
   }
 
@@ -3721,7 +3901,7 @@ export class DesktopSession {
     const started = this.now()
     const refused = (error: unknown): IntentResult => {
       const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('bad_request', error instanceof Error ? error.message : String(error))
-      return { ok: false, verb: intent.verb, triedBackends: [], attempts: [], skipped: [], elapsedMs: this.now() - started, error: refusal.toJSON() }
+      return { ok: false, verb: intent.verb, triedBackends: [], attempts: [], skipped: [], elapsedMs: this.now() - started, sent: false, error: refusal.toJSON() }
     }
     let info: WindowInfo
     let lease: Lease
@@ -3898,11 +4078,10 @@ export class DesktopSession {
       const blocker = await this.blockerNow(intent.window)
       if (blocker) result.blocker = blocker
     }
-    // Input that ended because its lease did says why, as an act does.
-    if (result.error && (result.error.code === 'not_leased' || result.error.code === 'not_held')) {
-      const why = this.whyEnded(caller, [lease, foregroundUsed])
-      if (why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
-    }
+    // Input that ended because its lease did says why, as an act does, and so does input that the helper refused
+    // while everything is stopped: a route's refusal is passed on by the router as it came.
+    const why = result.error && this.endedBy(caller, result.error, [lease, foregroundUsed])
+    if (result.error && why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
     // An intent writes no `screen.act` line, so its picture is on this one. A look a person approved for one of its routes covers it.
@@ -3924,6 +4103,11 @@ export class DesktopSession {
         ...shotAudit(result.afterShot),
       },
     })
+    // What the intent's act said it acted on is held to the same limit, wherever the answer has it: in its detail,
+    // and in the detail of the error of an act that was delivered and failed. The routes read it whole.
+    const acted = heldActed(result.detail?.acted), failed = heldActed(result.error?.detail?.acted)
+    if (result.detail && acted !== result.detail.acted) result.detail = { ...result.detail, acted }
+    if (result.error?.detail && failed !== result.error.detail.acted) result.error = { ...result.error, detail: { ...result.error.detail, acted: failed } }
     return result
   }
 

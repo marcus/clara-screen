@@ -37,7 +37,7 @@ final class TextReplacementTests: XCTestCase {
 
   private func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
 
   private func error(_ f: () throws -> Any) -> ScreenError? {

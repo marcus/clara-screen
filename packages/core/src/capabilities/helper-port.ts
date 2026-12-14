@@ -12,6 +12,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
+import { noteSent } from './sent.ts'
 import { ACT_EFFECTS, clamp, RoiPressGuard } from './types.ts'
 import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, Choice, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
 
@@ -20,6 +21,45 @@ export const HELPER_PROTOCOL_VERSION = 1
 const REQUEST_MS = 30_000
 /** A foreground lease may wait for a person to answer the handoff prompt, which the helper gives a minute. */
 export const FOREGROUND_LEASE_MS = 65_000
+/**
+ * What the keys of a typed text are given for each character, on top of the wait every request has. By its source
+ * the helper types a character in 5 ms (it waits 1 ms after the key goes down and 4 ms after it comes up) and looks
+ * at the window once in eight characters, which comes to about 6 ms with the app's answers. This is twice that, so
+ * a busy Mac and an app that is slow to answer a look fit in it.
+ */
+const KEY_MS = 12
+/** What a Tab or a Return is given on top: the helper waits 30 ms after one and looks where the keyboard went. */
+const FOCUS_KEY_MS = 60
+/**
+ * The most that is added to a wait for keys, however long the text. The helper takes at most 10,000 characters in
+ * one act, which is two minutes at KEY_MS: only a text that is mostly Tabs and Returns reaches this.
+ */
+const KEYS_MOST_MS = 10 * 60_000
+
+/**
+ * How long the keys of an act may take, for the wait and for the lease the act goes under: nothing for an act that
+ * types no text. A `type` goes by keys unless the helper pastes it. A `set_value` does under `event` and in front,
+ * and under `auto` where the field ignored what accessibility wrote, which is not known before it is sent. Under
+ * `ax` both write through accessibility and send no key.
+ */
+export function keysMs(request: Pick<ActRequest, 'act' | 'method' | 'text'>): number {
+  if ((request.act !== 'type' && request.act !== 'set_value') || request.method === 'ax') return 0
+  const text = request.text ?? ''
+  // The helper sends a line ending of two characters as one Return.
+  const moves = text.match(/\r\n|[\t\n\r]/g)?.length ?? 0
+  return Math.min(text.length * KEY_MS + moves * FOCUS_KEY_MS, KEYS_MOST_MS)
+}
+
+/**
+ * Whether a text is one character as the helper counts them, which no release pastes: one code point, or a letter,
+ * a digit, a mark of punctuation, a symbol or a space with nothing after it but accents (U+0300 to U+036F),
+ * variation selectors and emoji skin tones, which join what they follow under every version of the rules a helper
+ * can run with. A flag, an emoji joined of several or a syllable joined in another way can be one character there
+ * and counts as more here: that costs a refusal, never a paste.
+ */
+function oneCharacter(text: string): boolean {
+  return [...text].length === 1 || /^[\p{L}\p{N}\p{P}\p{S}\p{Zs}][\u0300-\u036f\ufe00-\ufe0f\u{1f3fb}-\u{1f3ff}]+$/u.test(text)
+}
 const MAX_LINE = 32 * 1024 * 1024
 
 export type HelperReply = Record<string, any>
@@ -103,6 +143,15 @@ const blockedByOf = (raw: unknown): BlockedBy | undefined => {
   return Object.keys(out).length ? out : undefined
 }
 
+/** Why a read has no page in it, from the helper's `no_page`; undefined when it says none or names no reason. */
+const noPageOf = (raw: unknown): NoPage | undefined => {
+  if (!raw || typeof raw !== 'object') return undefined
+  const p = raw as Record<string, unknown>
+  if (typeof p.reason !== 'string' || !p.reason) return undefined
+  const covers = Array.isArray(p.occluded_by) ? p.occluded_by.filter((id): id is number => Number.isInteger(id) && id > 0) : []
+  return { reason: p.reason, retryable: p.retryable === true, ...(covers.length ? { occludedBy: covers } : {}) }
+}
+
 /** The field a written value went into instead of the one it was sent to: its role and label, never what is in it. */
 function landedInOf(raw: unknown): { role: string; label: string } | undefined {
   if (!raw || typeof raw !== 'object') return undefined
@@ -119,6 +168,8 @@ export const CONNECTION_LOST = 'connection_lost'
 const WENT_AWAY = 'Clara Screen went away'
 const NOT_RUNNING = 'Clara Screen is not running'
 const NOT_CONNECTED = 'Clara Screen is not connected'
+/** What the port says of a request it never wrote, beside the sentence that says why: nothing was sent. */
+const NOT_SENT = 'not_sent'
 
 /**
  * Whether a request reached the helper and its answer never came: the helper did not answer in time, or the
@@ -132,12 +183,12 @@ export function replyLost(error: unknown): boolean {
 
 /**
  * Whether a request was never written to the helper: the helper is not running, or it went away before the line went
- * out. The port says so itself, in these words, and calls it retryable: nothing was done, whatever was asked. A reply
- * that was lost is not this (see `replyLost`), and neither is anything the helper answered.
+ * out. The port says so itself, by the reason `not_sent`, and calls it retryable: nothing was done, whatever was
+ * asked. Its sentence says which of the three it was and is not read here. A reply that was lost is not this (see
+ * `replyLost`), and neither is anything the helper answered.
  */
-export function neverWritten(refusal: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> }): boolean {
-  if (refusal.code !== 'unavailable' || refusal.retryable !== true || refusal.detail?.helper === true) return false
-  return refusal.message === NOT_CONNECTED || refusal.message.startsWith(`${NOT_RUNNING} (`) || refusal.message.startsWith(`${WENT_AWAY} before `)
+export function neverWritten(refusal: { code: string; retryable?: boolean; detail?: Record<string, unknown> }): boolean {
+  return refusal.code === 'unavailable' && refusal.retryable === true && refusal.detail?.helper !== true && refusal.detail?.reason === NOT_SENT
 }
 
 /**
@@ -146,15 +197,62 @@ export function neverWritten(refusal: { code: string; message: string; retryable
  * would go the same way again. So it says what was sent and why, and it is marked as an act that was kept from
  * pasting. `typesOver`: the helper replaces a field's text by keys (`set_value_keys`), so for a value that went as
  * the plain write `event` is a way on, and the sentence names it; an older one answers that with the plain write
- * again. Only what the helper answered: a request that was never written keeps its words, which `neverWritten`
- * reads, and so does a reply that was lost.
+ * again. Only what the helper answered: a request that was never written is passed on as it is, with the reason
+ * that `neverWritten` reads, and so is a reply that was lost.
  */
 function sentInPlaceOfAuto(error: unknown, method: string, typesOver: boolean): unknown {
   if (!(error instanceof ScreenRefusal) || error.detail?.helper !== true) return error
   const way = method === 'ax' && typesOver ? '. Method event types the value over what the field holds' : ''
   return new ScreenRefusal(error.code, `${error.message}. It was sent with method ${method} in place of auto: under auto the running helper can paste, and this caller's policy does not allow the clipboard${way}`, {
-    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, pasteWithheld: true },
+    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.sent !== undefined ? { sent: error.sent } : {}), detail: { ...error.detail, pasteWithheld: true },
   })
+}
+
+/**
+ * Whether a request that delivers input may have been carried out although it failed with no answer of the helper's.
+ * Its reply was lost: the helper did not answer in time, or the connection went while the request was pending, also
+ * when it was this side that closed it. The port names the op on the refusal of such a request and calls it not
+ * retryable (`unanswered`), which is how one that was pending at a close is known: `replyLost` goes by the sentence,
+ * and the port adds to it for an op that delivers input. Or it failed in a way that is no refusal at all. A request
+ * that was never written, and one refused on this side before it was, sent nothing.
+ */
+function mayHaveRun(error: unknown): boolean {
+  if (!(error instanceof ScreenRefusal)) return true
+  if (error.detail?.helper === true) return false
+  return replyLost(error) || (error.retryable === false && typeof error.detail?.op === 'string')
+}
+
+/**
+ * The helper's reasons for an act it called retryable, in some release, after a write or a Select All had gone, or
+ * after the field's own selection may have been written (`no_select_all`).
+ */
+const WENT_ALL_THE_SAME: ReadonlySet<unknown> = new Set(['write_ignored', 'selection_unconfirmed', 'no_select_all'])
+
+/**
+ * Whether input went out to the app before an act failed, or may have: what the call it was part of answers as
+ * `sent`. False is a promise that none did, so whatever does not show that is true.
+ *
+ * A helper that says it (`input_sent`, on the refusal as `sent`) is taken at its word. A request that was never
+ * written sent nothing, and one whose reply was lost may have been carried out (`mayHaveRun`). A refusal of an older
+ * helper, which does not say, is read by what that helper did say (docs/architecture.md, "Read a refusal"). A count
+ * or a mark of input says that some went, and so does a way of clicking that it lists as delivered. After that the
+ * flag, which it sets from whether the act had begun: `retryable: true` says that nothing went, but for a value that
+ * was written before its confirming key was held back ("nothing was submitted") and the reasons above. No flag at
+ * all is a refusal from before the act was looked at. With `retryable: false` the act had begun, and that helper
+ * does not say how far it got: a reason there is not read as "nothing went", since a dropdown that was opened first
+ * and a control whose value was written first give the same reasons. So it is not known, which is true.
+ */
+export function sentBefore(error: unknown): boolean {
+  if (!(error instanceof ScreenRefusal)) return true
+  if (error.sent !== undefined) return error.sent
+  const detail = error.detail
+  if (detail?.helper !== true) return mayHaveRun(error)
+  if (Number(detail.typedChars) > 0 || Number(detail.combosSent) > 0 || detail.focusClick === true || detail.focusPress === true) return true
+  // A way of clicking that the refusal lists as delivered went to the app, whatever the flag beside it says.
+  if (Array.isArray(detail.tried) && detail.tried.some(way => way?.delivered === true)) return true
+  if (error.retryable === undefined) return false
+  if (!error.retryable) return true
+  return WENT_ALL_THE_SAME.has(detail.reason) || error.message.startsWith('nothing was submitted')
 }
 
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
@@ -172,6 +270,9 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const lead = reason && code === 'unavailable' && !words(text).includes(words(reason)) ? `${reason}: ` : ''
   return new ScreenRefusal(code, lead + text, {
     ...(typeof message.retryable === 'boolean' ? { retryable: message.retryable } : {}),
+    // Whether input went out before an act was refused. On the wire it is `input_sent`: a refused key sequence has
+    // a count named `sent` there already, which stays in `detail`.
+    ...(typeof message.input_sent === 'boolean' ? { sent: message.input_sent } : {}),
     detail: {
       ...(reason !== undefined ? { reason } : {}),
       helper: true, helperCode,
@@ -286,15 +387,16 @@ interface Sent { op: string; input?: InputOp; scroll?: boolean }
  * ask again. An op that delivers input is not: the helper may have acted before the reply was lost, so the refusal
  * is not retryable and says what to do first. After a timeout the helper is still there and may not have finished:
  * a long type goes out a key at a time, and an act waits its turn behind another in the same app. It checks the
- * lease before each event, so giving the lease back stops it. A scroll keeps the flag and the sentence and names no
- * reason, so an intent goes on to its next route: see `isScroll`. Nothing here applies to a request that was never
- * written: see `send()`.
+ * lease before each event, so giving the lease back stops it. A scroll whose connection went keeps the flag and the
+ * sentence and names no reason, so an intent goes on to its next route: see `isScroll`. One that was not answered in
+ * time names the reason as any input does: the helper may still run it, and then it lands after the next route has
+ * read the window and gone on by what it read. Nothing here applies to a request that was never written: see `send()`.
  */
 function unanswered(sent: Sent, code: ScreenErrorCode, message: string): ScreenRefusal {
   if (!sent.input) return new ScreenRefusal(code, message, { retryable: true })
   const [what, check] = sent.input
   const running = code !== 'timeout' ? '' : sent.op === 'clipboard' || sent.op === 'open_url' ? 'may still be running or ' : 'may still be running (releasing its lease stops it) or '
-  return new ScreenRefusal(code, `${message}. The ${what} ${running}may have taken effect: ${check} before sending it again`, { retryable: false, detail: { ...(sent.scroll ? {} : { reason: 'delivery_unknown' }), op: sent.op } })
+  return new ScreenRefusal(code, `${message}. The ${what} ${running}may have taken effect: ${check} before sending it again`, { retryable: false, detail: { ...(sent.scroll && code !== 'timeout' ? {} : { reason: 'delivery_unknown' }), op: sent.op } })
 }
 
 export class SocketHelperPort implements HelperPort {
@@ -331,7 +433,7 @@ export class SocketHelperPort implements HelperPort {
   async request(op: string, fields: Record<string, unknown> = {}, timeoutMs = REQUEST_MS): Promise<HelperReply> {
     // Nothing has been written yet, so connecting first cannot send this call twice.
     if (!this.ready && !(await this.connect())) {
-      throw new ScreenRefusal('unavailable', `${NOT_RUNNING} (${this.error ?? 'no connection'}) at ${this.path}`, { retryable: true })
+      throw new ScreenRefusal('unavailable', `${NOT_RUNNING} (${this.error ?? 'no connection'}) at ${this.path}`, { retryable: true, detail: { reason: NOT_SENT } })
     }
     return this.send(op, fields, timeoutMs)
   }
@@ -388,7 +490,7 @@ export class SocketHelperPort implements HelperPort {
 
   private send(op: string, fields: Record<string, unknown>, timeoutMs: number): Promise<HelperReply> {
     const socket = this.socket
-    if (!socket) return Promise.reject(new ScreenRefusal('unavailable', NOT_CONNECTED, { retryable: true }))
+    if (!socket) return Promise.reject(new ScreenRefusal('unavailable', NOT_CONNECTED, { retryable: true, detail: { reason: NOT_SENT } }))
     const id = ++this.next
     const line = JSON.stringify({ ...fields, id, op }) + '\n'
     // Match the native socket's request limit before an oversized write can drop the connection.
@@ -413,7 +515,7 @@ export class SocketHelperPort implements HelperPort {
       // neighbours, and that write's error does not say which of them arrived whole: it is left to `failAll()`.
       const alone = socket.writableLength === 0
       socket.write(line, error => {
-        if (error && alone) this.pending.get(id)?.reject(new ScreenRefusal('unavailable', `${WENT_AWAY} before ${name} was sent (${(error as NodeJS.ErrnoException).code ?? error.message})`, { retryable: true }))
+        if (error && alone) this.pending.get(id)?.reject(new ScreenRefusal('unavailable', `${WENT_AWAY} before ${name} was sent (${(error as NodeJS.ErrnoException).code ?? error.message})`, { retryable: true, detail: { reason: NOT_SENT } }))
       })
     })
   }
@@ -533,6 +635,18 @@ export interface AxTreeOptions {
   /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
   agent?: { id: string; name: string; colour?: string }
 }
+/**
+ * Why the page of a Chromium browser's or an Electron app's window is not in a read of the window. Such an app
+ * builds a page's accessibility tree only while it has been asked to, and builds none for a window that is not
+ * showing.
+ *
+ * `page_asked`, `retryable: true`: the app had stopped giving its pages. The helper asked it again and waited, and
+ * the page had not come when the wait ended: the same read may find it.
+ * `page_hidden`, `retryable: false`: the app is giving its pages and the window is not showing, covered by the
+ * windows in `occludedBy` or not on screen at all. The same read would find the same: show part of the window, for
+ * which a move is enough, or read the page over DevTools.
+ */
+export interface NoPage { reason: string; retryable: boolean; occludedBy?: number[] }
 export interface AxTreeReply {
   text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number
   /** Labels and values the text shows only in part, when the helper counts them. */
@@ -546,6 +660,13 @@ export interface AxTreeReply {
    * well, and a reply of theirs that names no dialog cannot be told from one of 0.2.3.
    */
   blockedBy?: BlockedBy
+  /**
+   * On a whole-window read of a Chromium or Electron app's window: the read has no page in it, and why. The text
+   * ends with a line that says the same, where the line fits in `maxBytes`. The read is whole all the same
+   * (`truncated` is about what a limit left out), so a name on the page that it does not find is not shown to be
+   * absent. An older helper never says it.
+   */
+  noPage?: NoPage
   raw: HelperReply
 }
 export interface LeaseSetOptions {
@@ -680,6 +801,13 @@ export class HelperClient {
   private openers = new Map<number, string>()
   /** Helpers that said they keep a front watch and then refused one, by what their hello said they can do. */
   private noFrontWatch = new WeakSet<object>()
+  /**
+   * Asked before an act whose text may go by keys, with the time those keys may take (`keysMs`): whoever told the
+   * helper about the act's lease has it last that long there, and the foreground lease too for an act in front.
+   * The helper ends input under a lease that has run out, at the next key, and a session tells it about a lease
+   * for a minute at a time.
+   */
+  keepLease?: (lease: string, keysMs: number, foreground: boolean) => Promise<void>
   constructor(port: HelperPort, options: HelperClientOptions = {}) { this.port = port; this.systemChrome = options.systemChrome !== false }
 
   request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
@@ -906,6 +1034,7 @@ export class HelperClient {
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
     const blockedBy = options.menubar ? blockedByOf(reply.blocked_by) : undefined
+    const noPage = noPageOf(reply.no_page)
     return {
       text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated, window: Number(reply.window ?? options.window),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
@@ -913,6 +1042,7 @@ export class HelperClient {
       ...(typeof reply.clipped === 'number' ? { clipped: reply.clipped } : {}),
       ...(typeof reply.offscreen === 'number' && reply.offscreen > 0 ? { offscreen: reply.offscreen } : {}),
       ...(blockedBy ? { blockedBy } : {}),
+      ...(noPage ? { noPage } : {}),
       raw: reply,
     }
   }
@@ -923,9 +1053,13 @@ export class HelperClient {
    * before the field would paste all the same, so it gets the act by a method under which no released helper
    * pastes: a `type` under `auto` goes as `event`, a `set_value` under `auto` as `ax` (the plain write, with no
    * repair). `ax` and `event` never paste and go as asked. `foreground` has no such stand-in: there such a helper
-   * pastes a text of more than one character that holds an `@` or a letter outside ASCII and no Tab or Return (a
-   * `set_value` only since `set_value_keys`). For that text nothing is sent, and the refusal says why and names
-   * the ways that work (`reason: needs_clipboard`, not retryable); any other text goes as asked.
+   * can paste a text of more than one character that holds an `@` or a letter outside ASCII and no Tab or Return
+   * (a `set_value` only since `set_value_keys`). For that text nothing is sent, and the refusal says why and names
+   * the ways that work (`reason: needs_clipboard`, not retryable); any other text goes as asked. Whether it would
+   * paste is the helper's to see (a text control has the keyboard, the app has Edit > Paste, macOS lets it read
+   * the pasteboard), so the host goes by the text alone and refuses some that would have been typed. The helper
+   * counts characters where `length` counts units of two bytes, so the text is counted as the helper counts it
+   * (`oneCharacter`).
    */
   protected async prepareAct(request: ActRequest): Promise<ActRequest> {
     if (request.paste !== false || (request.act !== 'type' && request.act !== 'set_value')) return request
@@ -935,10 +1069,10 @@ export class HelperClient {
     if (method === 'auto') return { ...request, method: request.act === 'type' ? 'event' : 'ax' }
     const text = request.text ?? ''
     const pasted = method === 'foreground' && (request.act === 'type' || hello.capabilities?.set_value_keys === true)
-      && text.length > 1 && /@|[^\x00-\x7f]/.test(text) && !/[\t\r\n]/.test(text)
+      && !oneCharacter(text) && /@|[^\x00-\x7f]/.test(text) && !/[\t\r\n]/.test(text)
     if (!pasted) return request
     const version = typeof hello.helper_version === 'string' ? ` (${hello.helper_version})` : ''
-    throw new ScreenRefusal('unavailable', `the running Clara Screen helper${version} pastes this text when it is sent in front (it holds an @ or a letter outside ASCII) and is older than paste: false, which would have it typed. This caller's policy does not allow the clipboard, so nothing was sent. Send it with method event (strategy event for an intent), which types it in the background, or allow the clipboard class for this caller, or update the app`, {
+    throw new ScreenRefusal('unavailable', `the running Clara Screen helper${version} may paste this text when it is sent in front (it holds an @ or a letter outside ASCII) and is older than paste: false, which would have it typed. This caller's policy does not allow the clipboard, so nothing was sent. Send it with method event (strategy event for an intent), which types it in the background, or in front in pieces with each @ and each letter outside ASCII as a piece of its own, which is typed, or allow the clipboard class for this caller, or update the app`, {
       retryable: false, detail: { reason: 'needs_clipboard', ...(typeof hello.helper_version === 'string' ? { helperVersion: hello.helper_version } : {}) },
     })
   }
@@ -947,8 +1081,21 @@ export class HelperClient {
     const { settleMs, ...rest } = await this.prepareAct(request)
     const standsIn = rest.method !== request.method
     const typesOver = standsIn && (await this.hello()).capabilities?.set_value_keys === true
-    const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs)
-      .catch(error => { throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error })
+    // A text that goes by keys takes its time. The lease the act goes under is made to last it, and so is the wait.
+    const keys = keysMs(rest)
+    if (keys && rest.lease) await this.keepLease?.(rest.lease, keys, rest.method === 'foreground')
+    let reply: HelperReply
+    try {
+      reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs ?? (keys ? REQUEST_MS + keys : undefined))
+    } catch (error) {
+      if (sentBefore(error)) noteSent()
+      throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error
+    }
+    // The helper says whether input went out. An older one does not, and its reply is read by what it did: a state
+    // verb or a choose that found things as wanted says `already` and sent nothing, and a focus that names no
+    // element only brought the window forward. Any other act that was answered was sent.
+    const sent = typeof reply.input_sent === 'boolean' ? reply.input_sent as boolean : undefined
+    if (sent ?? !(reply.already === true || (request.act === 'focus' && request.target === undefined))) noteSent()
     const blockedBy = blockedByOf(reply.blocked_by)
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
     const chromeOpened = nums(reply.chrome_opened)
@@ -962,6 +1109,7 @@ export class HelperClient {
     // Every key the helper is known to put on an act reply has a field of the same name in camelCase. A caller that
     // drops `raw` then loses nothing the helper said, and a surface can leave out of `raw` what a field says already.
     return {
+      ...(sent !== undefined ? { sent } : {}),
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
       // A state verb's own words: there was nothing to do, and the state it read back.
@@ -1068,10 +1216,22 @@ export class HelperClient {
    * wanted state and scrolls, and returns at once. Only for a helper whose hello says `capabilities.pointer_step`.
    */
   async pointerStep(options: PointerStepOptions): Promise<PointerStepReply> {
-    const reply = await this.request('pointer_step', defined({
-      window: options.window, lease: options.lease, x: options.x, y: options.y, left: options.left, right: options.right,
-      scroll_dy: options.scrollDy || undefined, scroll_unit: options.scrollDy ? 'line' : undefined,
-    }))
+    // A step that only moves the pointer, with no button down, presses nothing, and moving there again is the same
+    // move: it is not counted as input, as on a page (sentInput in cdp-backend.ts). A step that lets a button go
+    // follows the one that pressed it, which was.
+    const input = options.left || options.right || !!options.scrollDy
+    let reply: HelperReply
+    try {
+      reply = await this.request('pointer_step', defined({
+        window: options.window, lease: options.lease, x: options.x, y: options.y, left: options.left, right: options.right,
+        scroll_dy: options.scrollDy || undefined, scroll_unit: options.scrollDy ? 'line' : undefined,
+      }))
+    } catch (error) {
+      // A step that the helper refused was not made: it checks before it posts. One whose reply was lost may have been.
+      if (input && mayHaveRun(error)) noteSent()
+      throw error
+    }
+    if (input) noteSent()
     return {
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
       ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),

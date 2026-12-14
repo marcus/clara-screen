@@ -14,6 +14,7 @@ import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backen
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
+import { countingSent } from '../capabilities/sent.ts'
 import { fieldHolds } from '../capabilities/ax-backend.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
@@ -160,7 +161,7 @@ export function describeTarget(target: TargetInput): string | undefined {
 }
 
 /** Evidence that is not at the click's target: a window above the app layer, and the picture of the window away from the point. */
-const ELSEWHERE: ReadonlySet<string> = new Set(['chrome', 'window_pixels'])
+export const ELSEWHERE: ReadonlySet<string> = new Set(['chrome', 'window_pixels'])
 
 /**
  * A change elsewhere in the window cannot establish that a left click reached its target: a new title, or a window
@@ -437,13 +438,21 @@ export class IntentRouter {
     return pool.filter(s => steps.includes(s))
   }
 
-  async run(intent: Intent, ctx: CheckedRoute = {}): Promise<IntentResult & { verification?: Verification }> {
+  /**
+   * Runs an intent through its routes. The result says `sent`: whether any of them put input into the app, counted
+   * as the input is written (capabilities/sent.ts) and not read off what the last route answered.
+   */
+  run(intent: Intent, ctx: CheckedRoute = {}): Promise<IntentResult & { verification?: Verification }> {
+    return countingSent(said => this.routed(intent, ctx, said))
+  }
+
+  private async routed(intent: Intent, ctx: CheckedRoute, said: () => boolean): Promise<IntentResult & { verification?: Verification }> {
     const started = this.now()
     const attempts: RouteAttempt[] = [], skipped: RouteSkip[] = []
     const strategy = intent.strategy ?? 'auto'
     let verification: Verification | undefined
     const finish = (result: Partial<IntentResult> & { ok: boolean }): IntentResult => ({
-      verb: intent.verb, triedBackends: attempts.map(a => a.backend), attempts, skipped, elapsedMs: this.now() - started, ...result, ...(verification ? { verification } : {}),
+      verb: intent.verb, triedBackends: attempts.map(a => a.backend), attempts, skipped, elapsedMs: this.now() - started, ...result, sent: said(), ...(verification ? { verification } : {}),
     })
 
     const bad = this.invalid(intent)
@@ -469,6 +478,8 @@ export class IntentRouter {
     // Ways of clicking that an earlier route's refusal lists as delivered. A route that would send the same thing
     // again is passed over, so an intent adds no activation to what the act already limited.
     const delivered = new Set<string>()
+    // The route before this one found the helper away and wrote nothing (see neverWritten).
+    let away = false
     for (const step of plan) {
       const route = routes[step]
       if (!route) continue
@@ -490,6 +501,12 @@ export class IntentRouter {
         if (!skipError || skip.code === 'vla_unavailable') skipError = { code: skip.code ?? 'unavailable', message: skip.reason }
         continue
       }
+      // A route that takes the front asks a person for it first. Right after a route that found the helper away, it
+      // is asked for only when the helper answers again: its input could not be sent either.
+      if (away && (step === 'foreground' || step === 'vla+foreground') && !(await this.helperThere())) {
+        skipped.push({ backend: step, reason: 'Clara Screen is still not running, so the front was not asked for' })
+        continue
+      }
       // Keep each trace once, even when another backend takes over the result.
       if (error?.detail?.vla) attempts.at(-1)!.vla = error.detail.vla
       else if (error?.detail && attempts.at(-1)?.backend === 'vla+foreground') attempts.at(-1)!.detail = error.detail
@@ -502,6 +519,8 @@ export class IntentRouter {
       const t0 = this.now()
       let outcome: Outcome
       let attempted = false
+      // Input that was sent and whose reply was lost. A scroll whose connection went names no reason for that.
+      let lost = false
       let after: void | ((receipt: Outcome) => void | Promise<void>) = undefined
       try {
         after = await ctx.gate?.(step, intent)
@@ -509,6 +528,7 @@ export class IntentRouter {
         outcome = await route.run()
       } catch (thrown) {
         outcome = this.fromThrown(thrown)
+        lost = replyLost(thrown) && !outcome.ok && outcome.retryable === false
         // The helper names the way out of an act, `method foreground`. An intent takes no method: its way out is the strategy.
         if (!outcome.ok && outcome.detail?.helper) outcome = { ...outcome, message: outcome.message.replaceAll('with method foreground', 'with strategy foreground') }
         blocker ??= blockerFromError(thrown, this.registry.surface)
@@ -532,7 +552,7 @@ export class IntentRouter {
           if (!outcome.ok) {
             // For input that was sent and not confirmed, the message says what the check found. What that settles is
             // the caller's to judge: only a check that nothing but the input can satisfy shows that it arrived.
-            const found = outcome.detail?.reason !== 'delivery_unknown' ? undefined
+            const found = outcome.detail?.reason !== 'delivery_unknown' && !lost ? undefined
               : verification.outcome === 'verified' ? 'passed' : verification.outcome === 'failed' ? 'failed' : 'was inconclusive'
             outcome = { ...outcome, terminal: true, retryable: false, ...(found ? { message: `${outcome.message.replace(/[\s.]*$/, '')}. The check that was asked for ${found}.` } : {}) }
           }
@@ -556,6 +576,7 @@ export class IntentRouter {
       attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message, ...(Object.keys(pasteboard).length ? { detail: pasteboard } : {}) })
       for (const sent of deliveredWays(outcome.detail)) delivered.add(sent)
       error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
+      away = neverWritten(outcome)
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
       if (ctx.guarded && ['policy_denied', 'approval_denied', 'approval_unavailable', 'stale_ref', 'stale_generation', 'no_grant', 'timeout'].includes(outcome.code)) break
@@ -614,6 +635,13 @@ export class IntentRouter {
   // Shared pieces
 
   private helperWindow(window: number): boolean { return window >= 0 && this.registry.helper !== undefined }
+
+  /** Whether the helper answers now. A port that lost its connection tries once to connect again. */
+  private async helperThere(): Promise<boolean> {
+    const port = this.registry.helper?.port
+    if (!port) return false
+    try { return await port.connect?.() ?? port.state().connected } catch { return false }
+  }
 
   /**
    * What a click by the accessibility route that reported `no_effect` had nothing to do for, marked on its receipt:

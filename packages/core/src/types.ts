@@ -26,24 +26,33 @@ export type ScreenErrorCode =
   // infrastructure
   | 'unavailable' | 'no_grant' | 'vla_unavailable'
 
-export interface ScreenRefusalOptions { retryable?: boolean; detail?: Record<string, unknown> }
+export interface ScreenRefusalOptions { retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> }
 
 /** A refusal: a code agents act on, a sentence for people, and details such as who holds a window. */
 export class ScreenRefusal extends Error {
   readonly code: ScreenErrorCode
   readonly retryable?: boolean
+  /**
+   * Whether input went out before this refusal: `false` says that none did, `true` that some did or that it is not
+   * known. Every refusal of an act or an intent says it. Whoever sent the input says it first, and the session an
+   * act ran in has the last word, which is why it can be set after the refusal is made. A refusal of anything else
+   * (a read, a lease) leaves it out.
+   */
+  sent?: boolean
   readonly detail?: Record<string, unknown>
   constructor(code: ScreenErrorCode, message: string, options: ScreenRefusalOptions = {}) {
     super(message)
     this.name = 'ScreenRefusal'
     this.code = code
     if (options.retryable !== undefined) this.retryable = options.retryable
+    if (options.sent !== undefined) this.sent = options.sent
     if (options.detail !== undefined) this.detail = options.detail
   }
-  toJSON(): { code: ScreenErrorCode; message: string; retryable?: boolean; detail?: Record<string, unknown> } {
+  toJSON(): { code: ScreenErrorCode; message: string; retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> } {
     return {
       code: this.code, message: this.message,
       ...(this.retryable !== undefined ? { retryable: this.retryable } : {}),
+      ...(this.sent !== undefined ? { sent: this.sent } : {}),
       ...(this.detail !== undefined ? { detail: this.detail } : {}),
     }
   }

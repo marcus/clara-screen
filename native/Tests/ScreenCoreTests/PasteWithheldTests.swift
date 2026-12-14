@@ -13,7 +13,7 @@ final class PasteWithheldTests: XCTestCase {
   /// Text a `type` pastes on its own: it holds an @.
   let address = "ada@harbour.example"
   /// What a refusal adds to its sentence when the keys changed the field and it does not hold the text.
-  let typedNotPasted = "; the text was typed and not pasted, because this caller's policy does not allow the clipboard: with the clipboard class allowed it is pasted whole"
+  let typedNotPasted = "; the text was typed and not pasted, because this caller's policy does not allow the clipboard: with the clipboard class allowed it is pasted whole, which helps where keys were lost or altered on the way and not where the field rewrites what it is given"
 
   /// A window whose one-line field the app names as its keyboard focus. The app takes a paste whole and takes keys
   /// one at a time.
@@ -37,7 +37,7 @@ final class PasteWithheldTests: XCTestCase {
 
   private func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   private func ref(_ e: String) -> Target {
     runner.refs.observe(7, size: mac.windows[7]!.frame.size)
@@ -196,6 +196,81 @@ final class PasteWithheldTests: XCTestCase {
     XCTAssertEqual(kept?.extra["paste_withheld"] as? Bool, true)
     XCTAssertEqual(kept?.detail, (allowed?.detail ?? "") + typedNotPasted)
     XCTAssertFalse(kept?.detail.contains("harbour") ?? true, "the text is never in the sentence")
+  }
+
+  // A text area that already holds text is read back for how much it grew and no more, since it need not repeat
+  // what is typed into it. A text the keys carry only because its paste was held back is held to more: a paste
+  // puts it in whole, so what the area holds now must be what it held with the text in it. With confirm nothing is
+  // submitted on a text that is not.
+  func testATextAreaThatHeldTextMustHoldATextThatWasKeptFromPasting() throws {
+    let text = "Zo\u{00EB} sent \"hi\" to \(address)"
+    /// A log that holds a line already. `takes` is what the app makes of each key.
+    func area(_ takes: @escaping (String) -> String) {
+      setUp()
+      mac.nodes["area"] = NodeInfo(role: "AXTextArea", label: "Log", value: "", frame: CGRect(x: 150, y: 260, width: 300, height: 120))
+      mac.nodes["area"]!.actions = ["AXConfirm"]
+      mac.values["area"] = "Log: "
+      mac.focused = "area"
+      mac.onPaste = { [unowned self] pasted in self.mac.values["area", default: ""] += pasted; return "Edit > Paste" }
+      mac.onPost = { [unowned self] e in
+        if case .key(let k) = e, k.down, let s = k.unicode { self.mac.values["area", default: ""] += takes(s) }
+      }
+    }
+    let dropsLettersOutsideASCII: (String) -> String = { $0.allSatisfy(\.isASCII) ? $0 : "" }
+    let curlsQuotes: (String) -> String = { $0 == "\"" ? "\u{201C}" : $0 }
+
+    // The keys arrive as they were sent: ok, and marked.
+    area { $0 }
+    let arrived = try act(.type, ref("area")) { $0.text = text; $0.paste = false }
+    XCTAssertEqual(arrived["effect"] as? String, "changed")
+    XCTAssertEqual(arrived["paste_withheld"] as? Bool, true)
+    XCTAssertEqual(mac.values["area"], "Log: " + text)
+
+    for (name, takes) in [("drops", dropsLettersOutsideASCII), ("curls", curlsQuotes)] {
+      // Pasted, the text is in the area whole, no key goes, and it is submitted.
+      area(takes)
+      _ = try act(.type, ref("area")) { $0.text = text; $0.confirm = true }
+      XCTAssertEqual(mac.values["area"], "Log: " + text, name)
+      XCTAssertEqual(keysPosted, "", name)
+      XCTAssertTrue(mac.log.contains("perform area AXConfirm"), name)
+
+      // Typed, it is not in the area as it was sent. The answer says so, and with confirm nothing is submitted.
+      for confirm in [false, true] {
+        let what = "\(name), confirm \(confirm)"
+        area(takes)
+        let kept = error { try self.act(.type, self.ref("area")) { $0.text = text; $0.confirm = confirm; $0.paste = false } }
+        XCTAssertEqual(stagings, [], what)
+        XCTAssertEqual(keysPosted, text, what)
+        XCTAssertNotEqual(mac.values["area"], "Log: " + text, what)
+        XCTAssertEqual(kept?.code, .failed, what)
+        XCTAssertEqual(kept?.retryable, false, what)
+        XCTAssertEqual(kept?.extra["reason"] as? String, "value_mismatch", what)
+        XCTAssertEqual(kept?.extra["paste_withheld"] as? Bool, true, what)
+        XCTAssertEqual(kept?.extra["typed_length"] as? Int, text.count, what)
+        XCTAssertTrue(kept?.detail.hasPrefix("the field changed and does not hold the typed text") == true, what)
+        XCTAssertTrue(kept?.detail.hasSuffix(typedNotPasted) == true, what)
+        XCTAssertFalse(kept?.detail.contains("harbour") ?? true, what)
+        XCTAssertFalse(mac.log.contains("perform area AXConfirm"), what)
+      }
+    }
+
+    // A text that no act pastes is read as it was before, also from a caller that may not paste: the area is held
+    // to how much it grew, and the answer carries no mark. So is a text sent by method event, which never pastes.
+    area { $0 == "h" ? "" : $0 }
+    let plain = try act(.type, ref("area")) { $0.text = "sent hi"; $0.paste = false }
+    XCTAssertEqual(plain["effect"] as? String, "changed")
+    XCTAssertNil(plain["paste_withheld"])
+    XCTAssertEqual(mac.values["area"], "Log: sent i")
+    area(dropsLettersOutsideASCII)
+    let byEvent = try act(.type, ref("area")) { $0.text = text; $0.method = .event; $0.paste = false }
+    XCTAssertEqual(byEvent["effect"] as? String, "changed")
+    XCTAssertNil(byEvent["paste_withheld"])
+
+    // The rule by itself: with `whole` the change of a text area must be the text. The bound on growth is as it was.
+    XCTAssertNil(TypedReadback.mismatch(before: "Log: ", typed: "n\u{00E9}e", after: "Log: ne", role: "AXTextArea"))
+    XCTAssertEqual(TypedReadback.mismatch(before: "Log: ", typed: "n\u{00E9}e", after: "Log: ne", role: "AXTextArea", whole: true), .lost(atMost: 8))
+    XCTAssertNil(TypedReadback.mismatch(before: "Log: ", typed: "n\u{00E9}e", after: "Log: n\u{00E9}e", role: "AXTextArea", whole: true))
+    XCTAssertEqual(TypedReadback.mismatch(before: "Log: ", typed: "n\u{00E9}e", after: "Log: n\u{00E9}e and more", role: "", whole: true), .grew(atMost: 8))
   }
 
   func testKeysThatDoNotShowAfterAPasteWasHeldBackAreNotKnownToHaveArrived() {
