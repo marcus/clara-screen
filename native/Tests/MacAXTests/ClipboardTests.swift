@@ -26,6 +26,9 @@ final class ClipboardTests: XCTestCase {
     put(1, .rtf, [1, 2])
     put(1, .html, [3, 4])
     put(2, .png, [5, 6])
+    // Written past AppKit, which hears of it a moment late: let it see both items before a test reads the board.
+    let deadline = Date().addingTimeInterval(2)
+    while board.pasteboardItems?.count != 2, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
   }
 
   private func checkSeed(_ board: NSPasteboard) throws {
@@ -181,6 +184,86 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(failure.code, .changed)
       XCTAssertEqual(failure.restoration, .skippedChanged)
       XCTAssertEqual(board.string(forType: .string), "later")
+    }
+  }
+
+  // A restore goes through Pasteboard Manager, and AppKit hears of that a moment late. Until it has, the next
+  // operation reads the board as it was staged. When restore returns before then, the second of these two fails
+  // within a few rounds and the first in most runs.
+  func testPastesBackToBackKeepTheOwnersText() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      board.setString("the owner's text", forType: .string)
+      let clipboard = Clipboard(on: board)
+      for round in 0..<300 {
+        let paste = try clipboard.paste("staged \(round)") { nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+      }
+      XCTAssertEqual(board.string(forType: .string), "the owner's text")
+    }
+  }
+
+  func testAppKitHasSeenARestoreWhenItReturns() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      for round in 0..<200 {
+        var staged = 0
+        let paste = try clipboard.paste("staged \(round)") { staged = board.changeCount; return nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+        XCTAssertNotEqual(board.changeCount, staged, "round \(round): AppKit still shows the staged board")
+        XCTAssertTrue(board.pasteboardItems?.isEmpty == true, "round \(round): the board was empty before the paste")
+      }
+    }
+  }
+
+  // The count AppKit reports moves when a restore clears the board, and the items go back after that. A read of
+  // the board in between (another request's thread can make one) leaves AppKit holding the part that was back by
+  // then, at the new count. When restore returns on the count alone, the next paste saves that part as the owner's
+  // and the owner loses the rest for good: this fails in the first rounds.
+  func testAReadInsideARestoreDoesNotCostTheOwnerAnItem() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      seed(board)
+      var puts = 0
+      let clipboard = Clipboard(on: board, afterPut: {
+        puts += 1
+        if puts == 1 { _ = board.types }
+      })
+      for round in 0..<60 {
+        puts = 0
+        let paste = try clipboard.paste("staged \(round)") { nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+        XCTAssertEqual(board.pasteboardItems?.map(\.types), [[.rtf, .html], [.png]], "round \(round)")
+      }
+      try checkSeed(board)
+    }
+  }
+
+  // Once the restore has put everything back, someone else may write the board before AppKit has shown it. What
+  // AppKit shows from then on is theirs, so a restore that kept waiting for its own items would wait its whole
+  // quarter second for nothing, on every such paste: these take about that long each when it does.
+  func testAWriteByAnotherRightAfterARestoreDoesNotHoldThePasteUp() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      seed(board)
+      var calls = 0
+      let clipboard = Clipboard(on: board, afterPut: {
+        calls += 1
+        guard calls == 4 else { return }   // three representations went back; the fourth call is "all back"
+        board.clearContents()
+        board.setString("another's", forType: .string)
+      })
+      let clock = ContinuousClock()
+      for round in 0..<8 {
+        calls = 0
+        seed(board)
+        var restoration: Clipboard.Restoration?
+        let took = try clock.measure { restoration = try clipboard.paste("staged \(round)") { nil }.get().restoration }
+        XCTAssertEqual(restoration, .restored, "round \(round)")
+        XCTAssertEqual(board.string(forType: .string), "another's", "round \(round): the later write stands")
+        XCTAssertLessThan(took, .milliseconds(150), "round \(round): waited for items that could not come back")
+      }
     }
   }
 
