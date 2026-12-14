@@ -509,6 +509,12 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   const nothing = await deaf.router.setField(MAIL, 'Subject', 'Ada Harbour')
   assert.deepEqual([nothing.ok, nothing.error?.code, nothing.error?.retryable, nothing.error?.detail, nothing.triedBackends, deaf.desktop.acts()],
     [false, 'unavailable', false, { reason: 'delivery_unknown', methodUsed: 'event', ref: 'e5' }, ['ax', 'window_event'], ['set_value:auto', 'type:event']])
+  // Keys that show late are found at a later look. The field read empty before them and holds the text now, so the
+  // result says changed, whatever the helper saw when it answered.
+  const sluggish = wire(setup(), '', f => ({ method_used: f.act === 'set_value' ? 'ax' : f.method, effect: 'no_effect' }))
+  sluggish.router = new IntentRouter(sluggish.registry, { sleep: async ms => { sluggish.waits.push(ms); if (sluggish.desktop.acts().includes('type:event')) sluggish.field.value = 'Ada Harbour' } })
+  const arrived = await sluggish.router.setField(MAIL, 'Subject', 'Ada Harbour')
+  assert.deepEqual([arrived.ok, arrived.backendUsed, arrived.detail, sluggish.desktop.acts(), sluggish.waits], [true, 'window_event', { methodUsed: 'event', effect: 'changed' }, ['set_value:auto', 'type:event'], [150, 150, 150]])
   // A field that changed and does not hold the text is a mismatch, with both lengths: one that shows the digits it is
   // given as a formatted number. Those keys landed. The same call again does not type them on top: the field holds
   // text now, so it ends at the ignored write.

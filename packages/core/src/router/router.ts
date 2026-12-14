@@ -592,7 +592,10 @@ export class IntentRouter {
           // A Tab or a Return in the text moves on from the field, and so does a submit: its value says nothing then.
           if (ignored === undefined || !outcome.ok || !('ref' in target) || intent.submit || /[\t\r\n]/.test(text)) return outcome
           const seen = await look(target.ref)
-          return !seen || seen.holds ? outcome : spent(typed.methodUsed, target.ref, '', seen.value, typed.methodUsed === 'ax_menu' || typed.raw.fallback === 'paste')
+          if (!seen) return outcome
+          // The field read empty before the keys and holds the text now: they changed it, whatever the helper saw.
+          if (seen.holds) return { ...outcome, detail: { ...outcome.detail, effect: 'changed' } }
+          return spent(typed.methodUsed, target.ref, '', seen.value, typed.methodUsed === 'ax_menu' || typed.raw.fallback === 'paste')
         })
       },
     })
