@@ -770,6 +770,11 @@ interface Call { leases: Set<Lease>; cancelled?: AbortSignal; within?: Call }
 const calls = new AsyncLocalStorage<Call>()
 /** What a call is told once its client has cancelled it. No other call is. */
 const cancelledCall = (): ScreenRefusal => new ScreenRefusal('stopped', 'The client cancelled this call. It sends no more input', { retryable: true, detail: { reason: 'cancelled' } })
+/**
+ * Whether a stop refuses what a class stands for: whatever changes something, and the clipboard, which is the
+ * person's to read as well. Reads of windows go on for a caller that is stopped.
+ */
+const stopRefuses = (actionClass: ActionClass): boolean => isActClass(actionClass) || actionClass === 'clipboard'
 /** What a caller is told while the person has everything stopped, in the helper's own words. */
 const allStopped = (): ScreenRefusal => new ScreenRefusal('stopped', 'Screen control is stopped. The user can re-arm it', { retryable: false, detail: { reason: 'all_stopped' } })
 /** A wait. It ends at once, as `stopped`, when the call it is part of is cancelled. */
@@ -1070,7 +1075,13 @@ export class DesktopSession {
     }
     if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
     const decision = await this.policy.authorize(request)
-    if (decision.effect === 'allow') return
+    if (decision.effect === 'allow') {
+      // A person may have been asked, and takes as long as they take. A yes given after a stop came sends nothing.
+      // An act would be refused again where it takes its lease. A read or a write of the clipboard takes none, so
+      // this is the last check before the helper is asked for it.
+      if (stopRefuses(actionClass)) this.refuseStopped(caller)
+      return
+    }
     const refusal = refusalFor(decision)
     // An act refused on one of the system's own prompts names it: the prompt is why the act was sensitive, and it is a person's to answer.
     // Opening or quitting such an app names no window (window 0), so there is no prompt to point at.
@@ -1758,8 +1769,9 @@ export class DesktopSession {
    * Refuses a caller that may change nothing now: the person stopped it, its client cancelled this call, or the
    * helper this session is connected to says that everything is stopped. Everything that changes something asks
    * this before anything else, and `authorize` asks it again before a person is asked, for a stop that came in
-   * the meantime: nobody is asked to approve what a stop refuses. The helper is asked nothing here. A stop this
-   * client has not heard of is the helper's to refuse, when the input reaches it.
+   * the meantime: nobody is asked to approve what a stop refuses. It asks once more when the person has said yes,
+   * for a stop that came while they were asked. The helper is asked nothing here. A stop this client has not heard
+   * of is the helper's to refuse, when the input reaches it.
    */
   private refuseStopped(caller: Caller): void {
     const stop = this.stopOf(caller)

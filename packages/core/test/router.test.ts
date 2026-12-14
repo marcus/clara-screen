@@ -3607,6 +3607,70 @@ test('a stop of everything that comes while a person is asked about an act: a ye
   await session.close()
 })
 
+test('a stop that comes while a person is asked about the clipboard: a yes afterwards reads nothing and writes nothing', async () => {
+  const cancelled = (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).detail?.reason === 'cancelled'
+  for (const request of [{ action: 'read' }, { action: 'write', text: 'x' }] as const) {
+    const { desktop, session, hooks, asked } = askingSession()
+    // A helper that does what it is asked: what reaches it is read or written.
+    const reached: string[] = []
+    const ask = desktop.request.bind(desktop)
+    desktop.request = async (op, fields = {}) => {
+      if (op !== 'clipboard') return ask(op, fields)
+      reached.push(String(fields.action))
+      return { restoration: 'notRequested', text: 'what the person copied' }
+    }
+    // Stop on the agent's pill instead of an answer, and the question is then answered with a yes. A read or a
+    // write takes no lease, so nothing after the answer would refuse it.
+    hooks.onAsk = () => desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+    await assert.rejects(session.clipboard(alice, request), stoppedAs('agent_stopped'), request.action)
+    // The client cancels the call while the person is asked.
+    const cancel = new AbortController()
+    hooks.onAsk = () => cancel.abort()
+    await assert.rejects(session.during(() => session.clipboard(bob, request), cancel.signal), cancelled, request.action)
+    // The stop key. A helper refuses the clipboard then; a client that has heard of the stop does not ask it.
+    hooks.onAsk = () => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }
+    await assert.rejects(session.clipboard(bob, request), stoppedAs('all_stopped'), request.action)
+    assert.deepEqual([asked, reached], [['clipboard', 'clipboard', 'clipboard'], []], `${request.action}: the person was asked each time, and the clipboard was left alone`)
+    // Armed again, a yes with no stop before it is a yes.
+    desktop.hello = { ...desktop.hello, armed: true }
+    desktop.emit({ event: 'armed', armed: true })
+    hooks.onAsk = () => {}
+    assert.deepEqual([(await session.clipboard(bob, request)).restoration, reached], ['notRequested', [request.action]], request.action)
+    await session.close()
+  }
+})
+
+test('a stop that comes while a person is asked about quitting an app that is not running: the answer is the stop, not that the app has quit', async () => {
+  const quit = (session: DesktopSession, who: Caller) => session.quit(who, { app: 'Ledger', timeoutMs: 0 })
+  // Asked as an act behind the other windows.
+  const behind = askingSession()
+  assert.deepEqual([(await quit(behind.session, bob)).quit, behind.asked], [true, ['act.background']], 'with no stop the app is found not running, which is an answer')
+  behind.hooks.onAsk = () => behind.desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+  await assert.rejects(quit(behind.session, alice), stoppedAs('agent_stopped'))
+  const cancel = new AbortController()
+  behind.hooks.onAsk = () => cancel.abort()
+  await assert.rejects(behind.session.during(() => quit(behind.session, bob), cancel.signal), (e: unknown) => refusal('stopped')(e) && (e as ScreenRefusal).detail?.reason === 'cancelled')
+  // In front, the foreground refuses one step later as it did: the same answer.
+  behind.hooks.onAsk = () => behind.desktop.emit({ event: 'agent_stop', agent: bob.id, leases: [] })
+  await assert.rejects(behind.session.open(bob, { app: 'Ledger', timeoutMs: 0, activate: true }), stoppedAs('agent_stopped'))
+  assert.deepEqual([behind.asked.slice(1), behind.sent().slice(1)], [['act.background', 'act.background', 'act.foreground'], [0, 0, 0]])
+  await behind.session.close()
+
+  // Asked as an act on an app of the sensitive list.
+  const asked: string[] = []
+  let onAsk = (): void => {}
+  const careful = { name: 'careful', effects: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'deny' } } as const
+  const { desktop, session } = sessionFor({
+    launcher: { bundleOf: async () => 'com.example.Ledger', launch: async () => {}, quit: async () => {}, isRunning: async () => false }, openSettleMs: 0,
+    sensitiveBundles: ['com.example.Ledger'], config: { defaultProfile: 'careful', profiles: { careful } },
+    approvals: { requestApproval: async request => { asked.push(request.actionClass); onAsk(); return { approved: true } } },
+  })
+  onAsk = () => desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+  await assert.rejects(quit(session, alice), stoppedAs('agent_stopped'))
+  assert.deepEqual(asked, ['act.sensitive'])
+  await session.close()
+})
+
 test('a stop that comes in the middle of an intent ends it there: its next route asks nobody and sends nothing', async () => {
   const asked: string[] = []
   // Acting behind the other windows is allowed, and taking the front is asked about.
