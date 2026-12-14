@@ -137,6 +137,11 @@ export interface WindowInfo {
   onScreen?: boolean
   /** The window is the frontmost one, when the capability layer says which is. */
   front?: boolean
+  /**
+   * The caller that asks opened this window itself (`open` with a `url`), so it is one of its own: it counts
+   * against the caller's `ownWindows`, and a page it opens next may go into it. Never set for any other caller.
+   */
+  own?: true
   /** Bumped by the capability layer when the window's content structure changes. */
   generation?: number
   /** The window is part of macOS itself (menu bar extras, the Dock, Control Center). Listed unless `systemChrome` is switched off. */

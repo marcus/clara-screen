@@ -161,7 +161,9 @@ fi
 plutil -lint "$info"
 scripts/package-cli.sh "$contents" "$arch"
 codesign "${sign[@]}" --identifier "$bundle_id.node" --entitlements "$here/node.entitlements.plist" "$contents/Helpers/clara-screen-node"
-codesign "${sign[@]}" "$app"
+# The helper asks a browser for a window through Apple events. Under the hardened runtime macOS refuses that
+# without this entitlement, and never asks the person.
+codesign "${sign[@]}" --entitlements "$here/app.entitlements.plist" "$app"
 codesign --verify --deep --strict "$app"
 
 notarize() {

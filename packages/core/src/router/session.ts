@@ -17,7 +17,7 @@ import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from 
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
-import type { AxTreeOptions, AxTreeReply, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, AxTreeReply, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -35,6 +35,7 @@ import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal, awayAudit, refusalAudit } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
+import { refuseHost, webAddress, type AddressProbe } from './web-address.ts'
 import type { CheckedRoute } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
@@ -83,6 +84,13 @@ export interface SessionOptions {
   shotDir?: string
   /** How `open` and `quit` find, start and stop apps. Default: `macLauncher`, Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
   launcher?: AppLauncher
+  /**
+   * How many browser windows of its own a caller may have open at once: the ones `open` with a `url` made for it
+   * and that are still there. From 1 to 64; default 3. One more is refused with what frees a place.
+   */
+  ownWindows?: number
+  /** What the check of a page's address asks of this machine: its addresses, its names, and where a name leads. Default: this machine. */
+  addressProbe?: AddressProbe
   now?(): number
 }
 
@@ -515,8 +523,19 @@ export interface WindowsWaitResult {
 }
 export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
 export interface OpenRequest {
-  /** The app's name as Launch Services knows it (`Numbers`), its bundle id (`com.apple.iWork.Numbers`), or the full path of its bundle, starting with `/`. */
-  app: string
+  /**
+   * The app's name as Launch Services knows it (`Numbers`), its bundle id (`com.apple.iWork.Numbers`), or the full
+   * path of its bundle, starting with `/`. With `url` it is the browser to open the page in, and may be left out:
+   * the page then opens in Safari.
+   */
+  app?: string
+  /**
+   * A web address to open in a browser window of the caller's own (see `DesktopSession.open`). Only `http` and
+   * `https`, with a host and no user name or password in it.
+   */
+  url?: string
+  /** With `url`: whether the page may go into the newest window the caller opened in that browser before. Default true; false always asks for a new window. */
+  reuse?: boolean
   /** Bring it forward. Default: it opens behind whatever is in front. */
   activate?: boolean
   /** How long to wait for a window of it to be listed. */
@@ -538,6 +557,21 @@ export interface OpenResult {
   settled?: boolean
   /** Set when the window list was still changing at the last look (windows coming, going or changing size) and `open` stopped looking: `windows` is that look, and a later listing may differ. Never with `settled`. */
   settling?: true
+  /** With `url`: the window the page is in, one of the caller's own. `windows` holds it alone, marked `own`. */
+  window?: number
+  /** With `url`: the address as the browser was given it, which is how the address parser browsers share reads what was asked for. */
+  url?: string
+  /** With `url`: whether the page went into a window the caller had opened before. */
+  reused?: boolean
+  /** With `url`: the browser was not running and was started for the page. The windows it showed by itself are not the caller's. */
+  started?: true
+  /** With `url`: false when the window that was the browser's front one, a person's, could not be put back in front of the new one. */
+  frontRestored?: false
+  /** With `url`: the window is wholly covered by the windows in `occludedBy`, as a capture of it would say. */
+  occluded?: true
+  occludedBy?: number[]
+  /** With `url`: what a caller needs to know before it reads a window that is covered, when the browser's kind makes that matter. */
+  note?: string
 }
 export interface QuitRequest {
   /** The app's name as Launch Services knows it (`TextEdit`), its bundle id (`com.apple.TextEdit`), or the full path of its bundle, starting with `/`. */
@@ -591,6 +625,14 @@ const OPEN_SETTLE_MS = 350
 /** How long `open` goes on looking at a window list that is different at every look. */
 const OPEN_SETTLE_LIMIT_MS = 1_500
 const OPEN_TIMEOUT_MS = 8_000
+/** The browser a page opens in when a caller names none: the one every Mac has. The person's default browser is not looked up. */
+const DEFAULT_BROWSER = 'Safari'
+/** How many browser windows of its own a caller may have open unless the session says another number. */
+const OWN_WINDOWS = 3
+/** The helper's refusals of an open that say the browser is not ready yet, with nothing sent to it. */
+const NOT_READY: readonly unknown[] = ['browser_settling', 'browser_not_running']
+/** Beside `occluded` on a page opened in a Chromium-family browser: why a read of it comes back without the page. */
+const COVERED_CHROMIUM = 'This window is wholly covered by other windows, and a Chromium-family browser gives accessibility no page for a window nobody can see: ax would list its toolbar and no web area. Move or resize this window so that part of it shows, or open the page with activate, and read it then'
 const QUIT_TIMEOUT_MS = 3_000
 const APP_POLL_MS = 150
 /** AppKit's out-of-process Open and Save panels: windows of this service, shown under the name of the app that asked. */
@@ -970,6 +1012,15 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
   const taken = results.filter(result => result.tookFocus)
   if (!taken.length && results.length) taken.push(results.at(-1)!)
   for (const result of taken) Object.assign(result, focus)
+}
+
+/**
+ * The helper's refusal of an open whose window could not be told from the browser's others, as a caller hears it:
+ * `inconclusive`, like any call that went out and cannot say what came of it. Anything else is passed on as it is.
+ */
+function unconfirmedOpen(error: unknown): unknown {
+  if (!(error instanceof ScreenRefusal) || error.detail?.reason !== 'open_url_unconfirmed') return error
+  return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
 }
 
 /**
@@ -1397,7 +1448,7 @@ export class DesktopSession {
     let reply
     try { reply = await helper.request('window_info', { window }) } catch (error) { if (isUnknownOp(error)) return undefined; throw error }
     if (!isObject(reply.window)) return undefined
-    const info = windowFromHelper(reply.window)
+    const info = helper.windowTold(reply.window)
     this.windowCache.set(info.window, { info, at: this.now() })
     return info
   }
@@ -1531,6 +1582,9 @@ export class DesktopSession {
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
       // A page attached to a real window says here, as a page of its own does, that it waits on a dialog.
       .map(w => { const dialog = w.window >= 0 ? this.registry.cdpFor(w.window)?.dialog : undefined; return dialog ? { ...w, dialog } : w })
+      // A window this caller opened itself is marked for it, and for nobody else: the list is kept for the next
+      // caller too, so the mark is put on a copy.
+      .map(w => w.window >= 0 && this.registry.helper?.opened(w.window, caller.id) ? { ...w, own: true as const } : w)
   }
 
   /**
@@ -1811,6 +1865,8 @@ export class DesktopSession {
    * asked; `front` is what the window list shows afterwards.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
+    if (request.url !== undefined) return this.openPage(caller, request)
+    if (request.reuse !== undefined) throw new ScreenRefusal('bad_request', 'reuse goes with url: it says whether a page may go into a window the caller has already')
     const app = this.appNamed(request.app, 'open', 'Numbers')
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be opened on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
@@ -1862,6 +1918,131 @@ export class DesktopSession {
       app, bundle, activated: activate, ...activation, windows, waitedMs: this.now() - started,
       ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}),
       ...(changed ? { settled: true } : {}), ...(settling ? { settling: true as const } : {}),
+    }
+  }
+
+  /**
+   * `open` with a `url`: a web page in a browser window of the caller's own. The browser is `app`, Safari when none
+   * is named, and it has to be one the helper can ask for a window (the Safari family and the Chromium family);
+   * any other is refused, with the ones that work, before anybody is asked anything.
+   *
+   * The address is read by the parser browsers share and judged before anything is looked up about the browser:
+   * another scheme, credentials in it, this Mac in any spelling, a link-local address and a host the policy file
+   * protects are refused (`web-address.ts`). Policy then decides as it does for any act on that browser, and a
+   * person who is asked is told the host, as is the audit trail: never the rest of the address.
+   *
+   * The helper opens the page: in a new window, or with `reuse` (the default) in the newest window this caller
+   * opened in that browser before. A new window is the caller's only when the browser itself points at it. If it
+   * cannot be told for certain the call is refused `inconclusive` with `detail.reason: "open_url_unconfirmed"`:
+   * a window may be open, it is nobody's, and the call is not to be sent again. The caller's windows are counted
+   * (`SessionOptions.ownWindows`), listed with `own: true` for it alone, and kept by the helper in memory.
+   *
+   * Without `activate` nothing comes forward: the browser's own front window is put back in front of the new one,
+   * and while a person is using that browser a new window is refused `user_active` instead. With `activate` the
+   * browser comes forward with the page, under the foreground lease. A browser that is not running is started
+   * first, as `open` starts any app; the windows it shows by itself are a person's.
+   */
+  private async openPage(caller: Caller, request: OpenRequest): Promise<OpenResult> {
+    // Read first, with nothing looked up: what is no address a browser opens asks nothing of anyone.
+    const address = webAddress(request.url)
+    if (request.reuse !== undefined && typeof request.reuse !== 'boolean') throw new ScreenRefusal('bad_request', 'reuse must be a boolean')
+    const app = this.appNamed(request.app ?? DEFAULT_BROWSER, 'open', DEFAULT_BROWSER)
+    if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `a page cannot be opened in a browser on the ${this.registry.surface} surface from here`)
+    const helper = this.registry.helper
+    if (!helper) throw new ScreenRefusal('unavailable', 'a page is opened through the Clara Screen helper, and this session has none', { retryable: false, detail: { reason: 'open_url_unsupported' } })
+    const launcher = this.options.launcher ?? macLauncher
+    const activate = request.activate === true
+    const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
+    // What a person who is asked and the audit trail are told of the address: its host.
+    const what = `open ${address.host} in ${app}`
+    await this.launchStop(caller)
+    // A helper that cannot open a page says so before anything is looked up for one.
+    await helper.requireOpenUrl()
+    await this.authorize(caller, 'observe.metadata')
+    this.refuseWhateverApp(caller, actionClass, what)
+    try {
+      await refuseHost(address, (host, addresses) => this.policy.protectedHost(host, addresses), this.options.addressProbe)
+    } catch (error) {
+      this.record('screen.open', caller, { actionClass, effect: 'refused', reason: refusalAudit(error), detail: { app, host: address.host, activate } })
+      throw error
+    }
+    const bundle = await launcher.bundleOf(app)
+    if (!bundle) throw await this.noSuchApp(launcher, app)
+    const decided = this.actionClassFor(actionClass, bundle)
+    const target: WindowInfo = { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }
+    // An app policy keeps this caller out of is refused as any act on it is, before the helper is asked what it is.
+    // Authorizing what is denied asks nobody.
+    if (this.policy.evaluate({ caller, actionClass: decided, bundle, userActive: false }).effect === 'deny') await this.authorize(caller, decided, target, what)
+    // Whether it is a browser a page can be opened in comes before anybody is asked to approve it.
+    const browser = await helper.browserInfo(bundle)
+    await this.authorize(caller, decided, target, what)
+    const started = this.now()
+    const asked = this.options.ownWindows
+    const cap = typeof asked === 'number' && Number.isFinite(asked) ? Math.min(64, Math.max(1, Math.floor(asked))) : OWN_WINDOWS
+    const limit = Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS)
+    using watch = activate ? undefined : await helper.watchLaunch(bundle, caller)
+    /** The helper is asked for the page. One that was just started may not be ready to be asked: nothing was sent, and it is asked again. */
+    const ask = async (): Promise<OpenUrlReply> => {
+      const deadline = this.now() + limit
+      for (;;) {
+        await this.launchStop(caller)
+        try {
+          return await helper.openUrl({ bundle, url: address.href, agent: caller, cap, reuse: request.reuse !== false, activate })
+        } catch (error) {
+          const early = !browser.running && error instanceof ScreenRefusal && NOT_READY.includes(error.detail?.reason) && this.now() < deadline
+          if (!early) throw error
+          await sleep(2 * APP_POLL_MS)
+        }
+      }
+    }
+    let leave: LeaveForeground | undefined
+    let opened: OpenUrlReply
+    try {
+      if (activate) leave = await this.enterForeground(caller, what)
+      // A person who was asked took their time: a stop or a locked screen that came meanwhile is said as what it is,
+      // before a browser is started or sent anything.
+      await this.launchStop(caller)
+      if (!browser.running) {
+        // Started as any app is. What it shows by itself (a start page, the windows it had last time) is given the
+        // time `open` gives a first window, so that the page's window is not taken for one of them.
+        await launcher.launch(app, { activate })
+        const hosts = new Map<string, boolean>()
+        await windowsThatStay(() => this.appWindows(bundle, app, launcher, hosts, true), limit, Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS), APP_POLL_MS,
+          Math.max(0, this.options.openSettleLimitMs ?? OPEN_SETTLE_LIMIT_MS))
+      }
+      opened = await ask()
+      // A browser that was running comes forward now, with the page in its front window.
+      if (activate && browser.running) await launcher.launch(app, { activate: true })
+    } catch (error) {
+      await watch?.cancel()
+      const refusal = unconfirmedOpen(error)
+      const unknown = refusal instanceof ScreenRefusal && (refusal.code === 'inconclusive' || refusal.detail?.reason === 'delivery_unknown')
+      this.record('screen.open', caller, { actionClass, bundle, effect: unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal), detail: { app, host: address.host, activate } })
+      throw refusal
+    } finally { await leave?.() }
+    const restored = await watch?.check()
+    // After the browser came forward the window is read again: what the helper said of it was said before.
+    const now = activate ? await this.helperWindow(opened.window.window).catch(() => undefined) : undefined
+    const window: WindowInfo = { ...(now ?? opened.window), own: true }
+    const activation = {
+      ...(typeof window.front === 'boolean' ? { front: window.front } : {}),
+      ...(!activate && restored !== undefined ? { unexpectedActivation: true as const } : {}),
+      ...(restored !== undefined ? { tookFocus: true, focusRestored: restored } : {}),
+    }
+    const covered = opened.occluded && !activate ? {
+      occluded: true as const, occludedBy: opened.occludedBy ?? [],
+      ...((opened.family ?? browser.family) === 'chromium' ? { note: COVERED_CHROMIUM } : {}),
+    } : {}
+    this.record('screen.open', caller, {
+      actionClass, bundle, effect: 'ok',
+      detail: { app, host: address.host, activate, window: window.window, reused: opened.reused, ...(browser.running ? {} : { started: true }), ...(opened.occluded && !activate ? { occluded: true } : {}), ...activation },
+    })
+    return {
+      app, bundle, activated: activate, ...activation, windows: [window], waitedMs: this.now() - started,
+      window: window.window, url: address.href, reused: opened.reused,
+      ...(browser.running ? {} : { started: true as const }),
+      ...(opened.frontRestored === false ? { frontRestored: false as const } : {}),
+      ...covered,
     }
   }
 

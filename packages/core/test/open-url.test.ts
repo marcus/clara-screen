@@ -1,0 +1,514 @@
+// `open` with a `url`: the address check, the hosts a policy file protects, and the call as a session makes it,
+// on a helper and a launcher that are made up. Nothing here asks a real browser, a real resolver or Launch Services.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { CapabilityRegistry, HelperClient, openerMark, refusalFromHelper } from '../src/capabilities/index.ts'
+import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
+import { PolicyEngine, addressGroups, carriedV4, parsePolicyConfig, plainAddress, protectedHost, serializePolicyConfig } from '../src/policy/index.ts'
+import type { PolicyConfig } from '../src/policy/index.ts'
+import { DesktopSession, refuseHost, webAddress } from '../src/router/index.ts'
+import type { AddressProbe, SessionOptions } from '../src/router/index.ts'
+import { ScreenRefusal } from '../src/types.ts'
+import type { AuditEntry, Caller } from '../src/types.ts'
+
+const alice: Caller = { id: 'agent-a', name: 'Agent A', colour: '#e55' }
+const bob: Caller = { id: 'agent-b', name: 'Agent B', colour: '#55e' }
+
+/** The refusal a call ended in. A call that was not refused fails the test. */
+const refusalOf = (call: Promise<unknown>): Promise<ScreenRefusal> => call.then(() => assert.fail('the call was not refused'), (e: unknown) => { assert.ok(e instanceof ScreenRefusal, String(e)); return e })
+/** What a refusal is, as a caller reads it: its code, whether to send the call again, and why. */
+const shape = (error: unknown): unknown[] => error instanceof ScreenRefusal ? [error.code, error.retryable, error.detail?.reason] : [String(error)]
+const refused = (code: string, retryable: boolean | undefined, reason: string | undefined, more: (r: ScreenRefusal) => void = () => {}) => (error: unknown): true => {
+  assert.deepEqual(shape(error), [code, retryable, reason], error instanceof Error ? error.message : String(error))
+  more(error as ScreenRefusal)
+  return true
+}
+
+/** This machine as the address check is told of it: its interfaces, its name, and where the names of the tests lead. */
+const LEADS: Record<string, string[]> = {
+  'example.com': ['198.51.100.7'], 'www.example.com': ['198.51.100.8', '2001:db8:1::8'],
+  'loop.example': ['127.0.0.1'], 'loop6.example': ['::1'], 'mixed.example': ['198.51.100.7', '::1'], 'lan.example': ['192.0.2.10'],
+  'meta.example': ['169.254.169.254'], 'inside.example': ['10.4.0.9'], 'inside6.example': ['2001:db8:aa::9'], 'mapped.example': ['::ffff:10.4.0.9'],
+  'wiki.intranet.example': ['198.51.100.20'],
+}
+const asked: string[] = []
+const PROBE: AddressProbe = {
+  addresses: () => ['192.0.2.10', 'fe80::1c2d:3e4f:5a6b:7c8d%en0', '2001:db8::10', '127.0.0.1', '::1'],
+  names: () => ['Harbor-Mac.local'],
+  resolve: async name => { asked.push(name); const found = LEADS[name]; if (!found) throw new Error(`getaddrinfo ENOTFOUND ${name}`); return found },
+}
+const nobody = (): undefined => undefined
+
+// The address
+
+test('an address is read once, by the parser browsers share, and only a web address with a host and no credentials is taken', () => {
+  const read = (text: string) => { const { href, host } = webAddress(text); return [href, host] }
+  assert.deepEqual(read('https://example.com/a?b=1#c'), ['https://example.com/a?b=1#c', 'example.com'])
+  assert.deepEqual(read('HTTP://EXAMPLE.com'), ['http://example.com/', 'example.com'], 'what the browser is given is the reading, not the text')
+  assert.deepEqual(read('https://example.com./'), ['https://example.com./', 'example.com'], 'a dot at the end names the same host')
+  assert.deepEqual(read('https://example.com:8443/x'), ['https://example.com:8443/x', 'example.com'])
+  assert.deepEqual(read('http://[2001:DB8::7]/'), ['http://[2001:db8::7]/', '2001:db8::7'], 'an IPv6 host is compared without its brackets')
+  // Every spelling of an address is one address by the time it is checked.
+  for (const text of ['http://127.0.0.1/', 'http://127.1/', 'http://0x7f.1/', 'http://2130706433/', 'http://0177.0.0.1/', 'http://127.0.0.1./']) assert.equal(webAddress(text).host, '127.0.0.1', text)
+  assert.equal(webAddress('http://bücher.example/').host, 'xn--bcher-kva.example', 'a name is compared as it goes on the wire')
+  assert.equal(webAddress('http://@example.com/').href, 'http://example.com/', 'an empty user name is none')
+
+  // What is no address at all is a plain bad request.
+  for (const bad of [undefined, null, 42, '', ' ', 'example.com', '/page', 'http://', 'https://exa mple.com/', ' https://example.com/', 'https://example.com/\n', 'https://example.com/a\tb', 'http://256.1.1.1/', `https://example.com/${'a'.repeat(4096)}`]) {
+    assert.throws(() => webAddress(bad), refused('bad_request', false, undefined), JSON.stringify(bad))
+  }
+  // An address agents do not open says which kind of refusal it is.
+  for (const scheme of ['file:///etc/hosts', 'javascript:alert(1)', 'data:text/html,hello', 'about:blank', 'ftp://example.com/', 'chrome://settings', 'x-apple.systempreferences:com.apple.preference', 'mailto:someone@example.com', 'ws://example.com/']) {
+    assert.throws(() => webAddress(scheme), refused('bad_request', false, 'url_scheme_refused'), scheme)
+  }
+  for (const withUser of ['https://user:secret@example.com/', 'https://user@example.com/', 'https://:secret@example.com/']) {
+    assert.throws(() => webAddress(withUser), refused('bad_request', false, 'url_scheme_refused', r => assert.equal(r.message.includes('secret'), false, 'the refusal does not repeat the password')), withUser)
+  }
+})
+
+test('this Mac is refused in every spelling, by the address and by the name, before anything is asked of a browser', async () => {
+  const why = async (text: string): Promise<unknown> => {
+    try { await refuseHost(webAddress(text), nobody, PROBE) } catch (error) {
+      assert.ok(error instanceof ScreenRefusal, String(error))
+      assert.deepEqual([error.code, error.retryable, error.detail?.reason], ['policy_denied', false, 'url_host_refused'], text)
+      return error.detail?.why
+    }
+    return undefined
+  }
+  const here = [
+    'http://localhost/', 'http://LOCALHOST:8080/x', 'http://localhost./', 'http://app.localhost/', 'http://a.b.localhost:3000/',
+    'http://127.0.0.1/', 'http://127.1/', 'http://0x7f.1/', 'http://2130706433/', 'http://0177.0.0.1/', 'http://127.255.255.254/', 'http://0.0.0.0/', 'http://0/',
+    'http://[::1]/', 'http://[::]/', 'http://[0:0:0:0:0:0:0:1]/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:7f00:1]/', 'http://[::127.0.0.1]/',
+    // An address of one of its interfaces, and one of them inside an IPv6 address.
+    'http://192.0.2.10/', 'http://[2001:db8::10]/', 'http://[2001:DB8:0:0::10]/', 'http://[::ffff:192.0.2.10]/',
+    // Its own names: as it gives them, alone, and as the local network knows it.
+    'http://harbor-mac.local/', 'http://HARBOR-MAC.local./', 'http://harbor-mac/',
+    // A name that leads here, and one that leads here and elsewhere.
+    'http://loop.example/', 'http://loop6.example/', 'http://mixed.example/', 'http://lan.example/',
+  ]
+  for (const text of here) assert.equal(await why(text), 'this_mac', text)
+  for (const text of ['http://169.254.169.254/latest', 'http://169.254.0.1/', 'http://[fe80::1]/', 'http://[fe80::1c2d:3e4f:5a6b:7c8d]/', 'http://[febf::1]/', 'http://meta.example/', 'http://[::ffff:169.254.169.254]/']) {
+    assert.equal(await why(text), 'link_local', text)
+  }
+  // Anything else is let through: another machine by name or by address, a private address nobody protected, and a
+  // name that leads nowhere here (a browser may reach it another way, and one that does not opens an error page).
+  for (const text of ['https://example.com/', 'https://www.example.com/', 'http://198.51.100.7/', 'http://10.4.0.9/', 'http://[2001:db8:1::8]/', 'http://[fec0::1]/', 'http://nowhere.invalid/', 'http://localhost.example.com/', 'http://harbor-mac.example/']) {
+    assert.equal(await why(text), undefined, text)
+  }
+  // The refusal names the host and, for a name, the address that gave it away: never the rest of the address.
+  const refusal = await refusalOf(refuseHost(webAddress('http://lan.example/private/path?token=abc'), nobody, PROBE))
+  assert.deepEqual(refusal.detail, { reason: 'url_host_refused', host: 'lan.example', why: 'this_mac', address: '192.0.2.10' })
+  assert.equal(/private|token/.test(refusal.message), false)
+  // A host that is an address, or `localhost`, is judged as written: no name is looked up for it.
+  asked.length = 0
+  for (const text of ['http://127.0.0.1/', 'http://localhost/', 'http://app.localhost/', 'http://198.51.100.7/', 'http://harbor-mac.local/']) await why(text)
+  assert.deepEqual(asked, [])
+})
+
+test('the address helpers read every spelling of an IPv6 address', () => {
+  assert.deepEqual(addressGroups('2001:db8::1'), [0x2001, 0xdb8, 0, 0, 0, 0, 0, 1])
+  assert.deepEqual(addressGroups('::ffff:10.0.0.1'), [0, 0, 0, 0, 0, 0xffff, 0x0a00, 1])
+  assert.deepEqual(addressGroups('::'), [0, 0, 0, 0, 0, 0, 0, 0])
+  assert.deepEqual([addressGroups('10.0.0.1'), addressGroups('example.com'), addressGroups('1::2::3')], [undefined, undefined, undefined])
+  assert.deepEqual([carriedV4('::ffff:7f00:1'), carriedV4('::ffff:127.0.0.1'), carriedV4('::7f00:1'), carriedV4('::1'), carriedV4('::'), carriedV4('2001:db8::7f00:1')], ['127.0.0.1', '127.0.0.1', '127.0.0.1', undefined, undefined, undefined])
+  assert.deepEqual([plainAddress('[2001:DB8:0:0::10]'), plainAddress('fe80::1%en0'), plainAddress('::ffff:192.0.2.10'), plainAddress('192.0.2.10'), plainAddress('nonsense')], ['2001:db8:0:0:0:0:0:10', 'fe80:0:0:0:0:0:0:1', '192.0.2.10', '192.0.2.10', undefined])
+})
+
+// The hosts a policy file protects
+
+test('a policy file protects hosts by name, by address and by block, and a host that cannot be read stops the file', async () => {
+  const text = JSON.stringify({ protectedHosts: ['intranet.example', '10.0.0.0/8', '2001:db8:aa::/48', '198.51.100.99', 'Intranet.Example.', '10.0.0.0/8'] })
+  const { config, warnings } = parsePolicyConfig(text)
+  assert.deepEqual([config.protectedHosts, warnings], [['intranet.example', '10.0.0.0/8', '2001:db8:aa::/48', '198.51.100.99', 'Intranet.Example.'], []])
+  const policy = new PolicyEngine(config)
+  assert.deepEqual(policy.protectedHostEntries(), config.protectedHosts)
+  const covered = (host: string, addresses: string[] = []) => policy.protectedHost(host, addresses)
+  // A name covers itself and the names under it, in any case, and no name that merely ends in the same letters.
+  assert.deepEqual([covered('intranet.example'), covered('wiki.intranet.example'), covered('WIKI.Intranet.Example.'), covered('notintranet.example'), covered('intranet.example.com')], ['intranet.example', 'intranet.example', 'intranet.example', undefined, undefined])
+  // An address and a block cover an address in any spelling, and a name that leads there once it is resolved.
+  assert.deepEqual([covered('10.4.0.9', ['10.4.0.9']), covered('inside.example', ['10.4.0.9']), covered('inside.example'), covered('198.51.100.99', ['198.51.100.99']), covered('198.51.100.98', ['198.51.100.98'])], ['10.0.0.0/8', '10.0.0.0/8', undefined, '198.51.100.99', undefined])
+  assert.deepEqual([covered('x', ['2001:db8:aa::9']), covered('x', ['2001:db8:ab::9']), covered('x', ['::ffff:10.4.0.9']), covered('x', ['::ffff:a04:9'])], ['2001:db8:aa::/48', undefined, '10.0.0.0/8', '10.0.0.0/8'])
+
+  // Held against an address as `refuseHost` holds them: the entry is named, the page is not.
+  const by = (host: string, addresses: readonly string[]) => policy.protectedHost(host, addresses)
+  const told = async (address: string) => refuseHost(webAddress(address), by, PROBE).then(() => undefined, e => (e as ScreenRefusal).detail)
+  assert.deepEqual(await told('https://wiki.intranet.example/page'), { reason: 'url_host_refused', host: 'wiki.intranet.example', why: 'protected_host', rule: 'intranet.example' })
+  assert.deepEqual(await told('http://10.4.0.9/'), { reason: 'url_host_refused', host: '10.4.0.9', why: 'protected_host', rule: '10.0.0.0/8' })
+  assert.deepEqual(await told('http://167772169/'), { reason: 'url_host_refused', host: '10.0.0.9', why: 'protected_host', rule: '10.0.0.0/8' }, 'an address written as one number')
+  assert.deepEqual(await told('http://inside.example/'), { reason: 'url_host_refused', host: 'inside.example', why: 'protected_host', rule: '10.0.0.0/8' })
+  assert.deepEqual(await told('http://inside6.example/'), { reason: 'url_host_refused', host: 'inside6.example', why: 'protected_host', rule: '2001:db8:aa::/48' })
+  assert.deepEqual(await told('http://mapped.example/'), { reason: 'url_host_refused', host: 'mapped.example', why: 'protected_host', rule: '10.0.0.0/8' })
+  assert.deepEqual(await told('http://[::ffff:10.4.0.9]/'), { reason: 'url_host_refused', host: '::ffff:a04:9', why: 'protected_host', rule: '10.0.0.0/8' })
+  assert.equal(await told('https://example.com/'), undefined)
+
+  // The file is written back with its hosts, and one that protects none says nothing of them.
+  assert.deepEqual(JSON.parse(serializePolicyConfig(config)).protectedHosts, ['10.0.0.0/8', '198.51.100.99', '2001:db8:aa::/48', 'intranet.example', 'Intranet.Example.'])
+  assert.equal('protectedHosts' in JSON.parse(serializePolicyConfig({})), false)
+  assert.equal('protectedHosts' in parsePolicyConfig('{}').config, false)
+  assert.deepEqual(parsePolicyConfig(serializePolicyConfig(config)).config.protectedHosts?.length, 5)
+
+  // An entry that cannot be read protects nothing, and read loosely nothing would say so: the file is refused.
+  const unread: [unknown, RegExp][] = [
+    ['*.example.com', /a name already covers the names under it: write example.com for \*\.example\.com/], ['.example.com', /already covers/],
+    ['https://example.com', /only an address takes a \//], ['http:example.com', /host name alone/], ['example.com:8080', /host name alone/], ['user@example.com', /host name alone/], ['example.com/path', /only an address takes a \//],
+    ['10.0.0.0/33', /0 to 32/], ['2001:db8::/129', /0 to 128/], ['10.0.0.0/', /leading bits/], ['10.0.0.0/8/8', /leading bits/], ['exa mple.com', /host name alone/],
+    ['', /a host name, an address or a block/], ['   ', /a host name, an address or a block/], [42, /a host name, an address or a block/], [null, /a host name, an address or a block/], ['-bad-.example', /not a host name/],
+  ]
+  for (const [entry, message] of unread) {
+    assert.throws(() => parsePolicyConfig({ protectedHosts: [entry] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_config' && message.test(e.message), JSON.stringify(entry))
+    assert.throws(() => new PolicyEngine({ protectedHosts: [entry as string] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_config', JSON.stringify(entry))
+  }
+  assert.throws(() => parsePolicyConfig({ protectedHosts: 'intranet.example' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_config' && /protectedHosts in the policy file is a list/.test(e.message))
+  // A short or hexadecimal address is the address in full, as a browser reads it, and never a name.
+  assert.deepEqual([protectedHost('10.1').name, protectedHost('10.1').block?.check('10.0.0.1'), protectedHost('0x7f.1').block?.check('127.0.0.1'), protectedHost('Wiki.Example').name], [undefined, true, true, 'wiki.example'])
+})
+
+// The call
+
+const PERSON = { window: 10, pid: 500, bundle: 'com.apple.Safari', app: 'Safari', title: 'Start Page', frame: { x: 0, y: 30, width: 900, height: 700 }, onscreen: true, front: false }
+const APPS: Record<string, string> = { Safari: 'com.apple.Safari', 'Google Chrome': 'com.google.Chrome', Notes: 'com.apple.Notes', Passwords: 'com.apple.Passwords', Ledger: 'com.example.Ledger' }
+const NAMES = Object.fromEntries(Object.entries(APPS).map(([name, bundle]) => [bundle, name]))
+const helperSaid = (code: string, message: string, reason: string, extra: Record<string, unknown> = {}, retryable?: boolean): ScreenRefusal =>
+  refusalFromHelper({ error: code, detail: message, reason, ...extra, ...(retryable !== undefined ? { retryable } : {}) })
+
+/** A helper that keeps what it is asked and answers for two browsers: their windows, and who opened which. */
+class Browsers implements HelperPort {
+  calls: { op: string; fields: Record<string, any> }[] = []
+  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { open_url: true, window_info: true } }
+  windows: Record<string, unknown>[] = [{ ...PERSON }]
+  ledger = new Map<number, string>()
+  families: Record<string, string> = { 'com.apple.Safari': 'safari', 'com.google.Chrome': 'chromium' }
+  running = new Set(['com.apple.Safari', 'com.google.Chrome'])
+  next = 100
+  /** Decides an open instead of the helper's own rule: a reply, or a thrown refusal. */
+  onOpen: ((fields: Record<string, any>) => HelperReply) | undefined
+  /** Added to the reply of an open. */
+  beside: Record<string, unknown> = {}
+
+  private told(window: number): Record<string, unknown> {
+    const w = this.windows.find(w => w.window === window)!
+    // The helper lists a mark of the agent that opened a window, never its id.
+    return this.ledger.has(window) ? { ...w, opened_by: openerMark(this.ledger.get(window)!) } : w
+  }
+  async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    this.calls.push({ op, fields })
+    const f = fields as Record<string, any>
+    switch (op) {
+      case 'hello': return this.hello
+      case 'windows': return { windows: this.windows.filter(w => !f.owner_bundle || String(w.bundle).toLowerCase() === String(f.owner_bundle).toLowerCase()).map(w => this.told(Number(w.window))) }
+      case 'window_info': {
+        if (!this.windows.some(w => w.window === f.window)) throw helperSaid('no_window', `window ${f.window} is gone`, '')
+        return { window: this.told(f.window) }
+      }
+      case 'browser_info': {
+        const family = this.families[f.bundle]
+        if (!family) throw helperSaid('failed', `a page can be opened in Safari and Safari Technology Preview, and of the Chromium family Google Chrome, Chromium, Microsoft Edge and Brave. ${f.bundle} is none of them, so nothing was sent to it`, 'browser_unsupported', {}, false)
+        return { bundle: f.bundle, family, running: this.running.has(f.bundle), ...(this.running.has(f.bundle) ? { pid: 500, launched: true } : {}) }
+      }
+      case 'open_url': {
+        if (this.onOpen) return this.onOpen(f)
+        const family = this.families[f.bundle]!, own = [...this.ledger].filter(([w, who]) => who === f.agent.id && this.windows.find(x => x.window === w)?.bundle === f.bundle).map(([w]) => w)
+        if (f.reuse !== false && own.length) return { window: this.told(own.at(-1)!), reused: true, family, ...this.beside }
+        const cap = f.cap ?? 3
+        if (own.length >= cap) throw helperSaid('failed', `this caller has ${cap} windows of its own open already (${own.join(', ')}), which is as many as it may have. Nothing was sent: close one of them first`, 'window_cap', { windows: own, count: cap }, false)
+        const window = this.next++
+        this.windows.push({ window, pid: 500, bundle: f.bundle, app: NAMES[f.bundle], title: 'Example Domain', frame: { x: 40, y: 60, width: 800, height: 600 }, onscreen: true, front: f.activate === true })
+        this.ledger.set(window, f.agent.id)
+        return { window: this.told(window), reused: false, family, front_restored: true, ...this.beside }
+      }
+      default: return {}
+    }
+  }
+  state(): HelperState { return { connected: true, socket: 'memory', hello: this.hello } }
+  onEvent(_listener: (e: HelperEvent) => void): () => void { return () => {} }
+  of(op: string): Record<string, any>[] { return this.calls.filter(c => c.op === op).map(c => c.fields) }
+  /** The ops that were asked, without the hello and the window reads round them. */
+  asked(): string[] { return this.calls.map(c => c.op).filter(op => !['hello', 'windows', 'window_info'].includes(op)) }
+}
+
+function browsing(options: Partial<SessionOptions> & { config?: PolicyConfig; helper?: Browsers } = {}) {
+  const { config, helper = new Browsers(), ...rest } = options
+  const launched: string[] = [], looked: string[] = []
+  const launcher = {
+    bundleOf: async (app: string): Promise<string | undefined> => { looked.push(app); return APPS[app] },
+    // A browser that is started shows a window of its own, which is nobody's.
+    launch: async (app: string, o: { activate: boolean }) => {
+      launched.push(`${app}${o.activate ? ' in front' : ''}`)
+      const bundle = APPS[app]!
+      if (!helper.running.has(bundle)) { helper.running.add(bundle); helper.windows.push({ ...PERSON, window: 60 + helper.windows.length, bundle, app, title: 'Start Page' }) }
+    },
+    isRunning: async (bundle: string) => helper.running.has(bundle),
+  }
+  const audit: AuditEntry[] = []
+  const session = new DesktopSession({
+    registry: new CapabilityRegistry({ helper }), userActive: () => false, audit: { record: e => { audit.push(e) } }, launcher, addressProbe: PROBE, openSettleMs: 0,
+    ...(config ? { policy: config } : {}), ...rest,
+  })
+  return { helper, session, audit, launched, looked }
+}
+
+test('a page opens in a browser window of the caller\'s own, which is marked for that caller and for nobody else', async () => {
+  const { helper, session, audit, launched, looked } = browsing()
+  const opened = await session.open(alice, { url: 'HTTPS://Example.com/a?b=1#c' })
+  const { waitedMs, ...rest } = opened
+  assert.equal(typeof waitedMs, 'number')
+  assert.deepEqual(rest, {
+    app: 'Safari', bundle: 'com.apple.Safari', activated: false, front: false, window: 100, url: 'https://example.com/a?b=1#c', reused: false,
+    windows: [{ window: 100, pid: 500, bundle: 'com.apple.Safari', app: 'Safari', title: 'Example Domain', frame: { x: 40, y: 60, width: 800, height: 600 }, onScreen: true, front: false, own: true }],
+  })
+  // Safari when no browser is named, found without being started, and the browser is given the address as it was read.
+  assert.deepEqual([looked, launched], [['Safari'], []])
+  assert.deepEqual(helper.asked(), ['browser_info', 'open_url'])
+  // The apps policy hides go with the request, as with every request, so the helper refuses a hidden browser itself.
+  assert.deepEqual(helper.of('open_url').map(({ hidden_bundles, ...sent }) => [sent, Array.isArray(hidden_bundles)]),
+    [[{ bundle: 'com.apple.Safari', url: 'https://example.com/a?b=1#c', agent: { id: 'agent-a', name: 'Agent A', colour: '#e55' }, cap: 3, reuse: true }, true]])
+  // The audit trail has the host and never the rest of the address.
+  const trail = audit.filter(e => e.event === 'screen.open')
+  assert.deepEqual(trail.map(e => [e.effect, e.bundle, e.detail]), [['ok', 'com.apple.Safari', { app: 'Safari', host: 'example.com', activate: false, window: 100, reused: false, front: false }]])
+  assert.equal(/b=1|\/a\b/.test(JSON.stringify(audit)), false)
+
+  // The list marks the window for the caller that opened it, and for no other, whoever listed last.
+  const mine = await session.windows(alice), theirs = await session.windows(bob)
+  assert.deepEqual(mine.map(w => [w.window, w.own]), [[10, undefined], [100, true]])
+  assert.deepEqual(theirs.map(w => [w.window, w.own]), [[10, undefined], [100, undefined]])
+  assert.deepEqual((await session.windows(alice)).map(w => w.own), [undefined, true], 'what was kept of the list for one caller is not handed to the next')
+  assert.equal(JSON.stringify(theirs).includes('agent-a'), false, 'and nobody is told who opened a window that is not theirs')
+  // A second client of the same helper is told the same.
+  const other = new DesktopSession({ registry: new CapabilityRegistry({ helper }), userActive: () => false })
+  assert.deepEqual([(await other.windows(alice)).map(w => w.own), (await other.windows(bob)).map(w => w.own)], [[undefined, true], [undefined, undefined]])
+  // A window that is gone, or that the helper no longer has as anybody's, is nobody's here either.
+  helper.ledger.clear()
+  assert.deepEqual((await session.windows(alice)).map(w => w.own), [undefined, undefined])
+})
+
+test('a list of windows carries a mark of the agent that opened one, never its id, and the mark is compared whole', () => {
+  // The SHA-256 of the id, in hexadecimal: the helper computes the same (WindowLedger.mark).
+  assert.equal(openerMark('agent-a'), 'a51d7389ba2cb760d233154216317fcee00e2065e3dc42efacfebbc8a53b6ef0')
+  assert.equal(openerMark('Agent "B"\n'), '2849cfbe9e343bf436f9bdab020c205d12c4a649d231b785b415d09b2c989b48')
+  // Two ids that a list would shorten to the same text are two marks.
+  const long = 'session-0123456789-'.repeat(3)
+  assert.notEqual(openerMark(`${long}agent-a`), openerMark(`${long}agent-b`))
+  const client = new HelperClient(new Browsers())
+  const frame = { x: 0, y: 0, width: 400, height: 300 }
+  client.windowTold({ window: 5, frame, opened_by: openerMark('agent-a') })
+  assert.deepEqual([client.opened(5, 'agent-a'), client.opened(5, 'agent-b'), client.opened(6, 'agent-a')], [true, false, false])
+  // An id listed as it is, by whatever answers in the helper's place, marks nothing: only the mark is compared.
+  client.windowTold({ window: 5, frame, opened_by: 'agent-a' })
+  assert.equal(client.opened(5, 'agent-a'), false)
+  // What the helper says of a window last is what holds.
+  client.windowTold({ window: 5, frame, opened_by: openerMark('agent-a') })
+  client.windowTold({ window: 5, frame })
+  assert.equal(client.opened(5, 'agent-a'), false)
+})
+
+test('the next page goes into the window the caller has, a new one is asked for by name, and the cap is the session\'s', async () => {
+  const { helper, session } = browsing({ ownWindows: 2 })
+  assert.equal((await session.open(alice, { url: 'https://example.com/1' })).window, 100)
+  const again = await session.open(alice, { url: 'https://example.com/2' })
+  assert.deepEqual([again.window, again.reused, again.windows.map(w => w.own)], [100, true, [true]])
+  assert.deepEqual([(await session.open(alice, { url: 'https://example.com/3', reuse: false })).window, helper.of('open_url').map(f => [f.reuse, f.cap])], [101, [[true, 2], [true, 2], [false, 2]]])
+  // One more than the session lets a caller have is refused with what frees a place, and nothing is sent.
+  await assert.rejects(session.open(alice, { url: 'https://example.com/4', reuse: false }), refused('unavailable', false, 'window_cap', r => {
+    assert.deepEqual([r.detail?.windows, r.detail?.count], [[100, 101], 2])
+    assert.match(r.message, /close one of them first/)
+  }))
+  // Another caller has places of its own, and another browser is another window.
+  assert.equal((await session.open(bob, { url: 'https://example.com/5' })).window, 102)
+  assert.equal((await session.open(alice, { url: 'https://example.com/6', app: 'Google Chrome' })).reused, false)
+  // The cap is a whole number from 1 to 64, whatever it is given.
+  for (const [given, sent] of [[undefined, 3], [1, 1], [64, 64], [0, 1], [500, 64], [2.9, 2], [Number.NaN, 3]] as const) {
+    const made = browsing({ ...(given !== undefined ? { ownWindows: given } : {}) })
+    await made.session.open(alice, { url: 'https://example.com/' })
+    assert.equal(made.helper.of('open_url')[0]!.cap, sent, String(given))
+  }
+  // `reuse` is a boolean, and it belongs to a page.
+  await assert.rejects(session.open(alice, { url: 'https://example.com/', reuse: 'no' as unknown as boolean }), refused('bad_request', undefined, undefined))
+  await assert.rejects(session.open(alice, { app: 'Safari', reuse: false }), refused('bad_request', undefined, undefined, r => assert.match(r.message, /reuse goes with url/)))
+})
+
+test('an address that is not opened asks nothing of the helper, of Launch Services or of a person', async () => {
+  const asks: string[] = []
+  const { helper, session, audit, launched, looked } = browsing({
+    config: { bundles: { 'com.apple.Safari': 'prompt' }, protectedHosts: ['intranet.example', '10.0.0.0/8'] },
+    approvals: { requestApproval: async request => { asks.push(request.targetDescription ?? ''); return { approved: true } } },
+  })
+  const nothing = () => assert.deepEqual([helper.asked(), looked, launched, asks], [[], [], [], []])
+  for (const [url, reason] of [['file:///etc/hosts', 'url_scheme_refused'], ['javascript:alert(1)', 'url_scheme_refused'], ['https://user:pw@example.com/', 'url_scheme_refused'], ['example.com', undefined], ['', undefined]] as const) {
+    await assert.rejects(session.open(alice, { url }), refused('bad_request', false, reason), url)
+    nothing()
+  }
+  for (const [url, why] of [['http://localhost:3000/', 'this_mac'], ['http://127.1/', 'this_mac'], ['http://lan.example/', 'this_mac'], ['http://169.254.169.254/', 'link_local'], ['https://wiki.intranet.example/x', 'protected_host'], ['http://inside.example/', 'protected_host']] as const) {
+    await assert.rejects(session.open(alice, { url }), refused('policy_denied', false, 'url_host_refused', r => assert.equal(r.detail?.why, why)), url)
+    nothing()
+  }
+  // The refusal of a host is on the audit trail, with the host alone.
+  const trail = audit.filter(e => e.event === 'screen.open')
+  assert.deepEqual(trail.map(e => [e.effect, (e.detail as { host?: string }).host]), [['refused', 'localhost'], ['refused', '127.0.0.1'], ['refused', 'lan.example'], ['refused', '169.254.169.254'], ['refused', 'wiki.intranet.example'], ['refused', 'inside.example']])
+  assert.equal(JSON.stringify(trail).includes('/x'), false)
+  // An app name that is none is refused before the address is looked up, as it is without a page.
+  await assert.rejects(session.open(alice, { url: 'https://example.com/', app: '-b com.apple.Terminal' }), refused('bad_request', undefined, undefined))
+  nothing()
+  // A page that is opened asks a person once, about the host and the browser, and nothing else of the address.
+  assert.equal((await session.open(alice, { url: 'https://example.com/secret/path?token=abc' })).window, 100)
+  assert.deepEqual(asks, ['open example.com in Safari'])
+})
+
+test('a stop comes before everything, and a helper that cannot open a page says so before anything is looked up', async () => {
+  const stopped = browsing()
+  stopped.helper.hello = { ...stopped.helper.hello, armed: false }
+  await assert.rejects(stopped.session.open(alice, { url: 'https://example.com/' }), refused('stopped', false, 'all_stopped'))
+  assert.deepEqual([stopped.helper.asked(), stopped.looked, stopped.launched], [[], [], []])
+  // A helper from before the op would answer `unknown op` after a person was asked: it is refused first.
+  const old = browsing()
+  old.helper.hello = { ...old.helper.hello, helper_version: '0.2.4', capabilities: { window_info: true } }
+  await assert.rejects(old.session.open(alice, { url: 'https://example.com/' }), refused('unavailable', false, 'open_url_unsupported', r => {
+    assert.equal(r.detail?.helperVersion, '0.2.4')
+    assert.match(r.message, /update the app/)
+  }))
+  assert.deepEqual([old.helper.asked(), old.looked, old.launched], [[], [], []])
+  // No helper at all: a page is not opened through Launch Services instead.
+  const without = new DesktopSession({ registry: new CapabilityRegistry({}), launcher: { bundleOf: async () => { throw new Error('asked') }, launch: async () => { throw new Error('started') } }, addressProbe: PROBE })
+  await assert.rejects(without.open(alice, { url: 'https://example.com/' }), refused('unavailable', false, 'open_url_unsupported'))
+})
+
+test('a screen that is locked is said as that, from the start and when it locks while a person is asked', async () => {
+  const locked = browsing()
+  locked.helper.hello = { ...locked.helper.hello, locked: true }
+  await assert.rejects(locked.session.open(alice, { url: 'https://example.com/' }), refused('locked', true, 'locked'))
+  assert.deepEqual([locked.helper.asked(), locked.looked, locked.launched], [[], [], []])
+  // It locks while the person has the question in front of them: their yes sends nothing, and the refusal is the
+  // same one, which says the call may be sent again.
+  const helper = new Browsers()
+  const asks: string[] = []
+  const { session, launched, audit } = browsing({
+    helper, config: { bundles: { 'com.apple.Safari': 'prompt' } },
+    approvals: { requestApproval: async request => { asks.push(request.targetDescription ?? ''); helper.hello = { ...helper.hello, locked: true }; return { approved: true } } },
+  })
+  await assert.rejects(session.open(alice, { url: 'https://example.com/' }), refused('locked', true, 'locked'))
+  assert.deepEqual([asks, helper.asked(), launched], [['open example.com in Safari'], ['browser_info'], []])
+  // And a browser that would have been started for the page is not started.
+  helper.running.delete('com.apple.Safari')
+  helper.hello = { ...helper.hello, locked: false }
+  await assert.rejects(session.open(alice, { url: 'https://example.com/' }), refused('locked', true, 'locked'))
+  assert.deepEqual([asks.length, helper.asked(), launched], [2, ['browser_info', 'browser_info'], []])
+  // What a person said yes to and what became of it are both on the audit trail.
+  assert.deepEqual(audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.reason, e.detail]),
+    [['refused', 'locked: locked', { app: 'Safari', host: 'example.com', activate: false }], ['refused', 'locked: locked', { app: 'Safari', host: 'example.com', activate: false }]])
+})
+
+test('a browser that cannot be asked for a window is refused with the ones that can, before a person is asked', async () => {
+  const asks: string[] = []
+  const { helper, session, launched } = browsing({
+    config: { bundles: { 'com.apple.Notes': 'prompt', 'com.example.Ledger': 'look' } },
+    approvals: { requestApproval: async request => { asks.push(request.targetDescription ?? ''); return { approved: true } } },
+  })
+  await assert.rejects(session.open(alice, { url: 'https://example.com/', app: 'Notes' }), refused('unavailable', false, 'browser_unsupported', r => assert.match(r.message, /Safari and Safari Technology Preview.*Google Chrome, Chromium, Microsoft Edge and Brave/)))
+  assert.deepEqual([helper.asked(), asks, launched], [['browser_info'], [], []])
+  // An app policy keeps the caller out of is refused as any act on it is, and the helper is not asked what it is.
+  await assert.rejects(session.open(alice, { url: 'https://example.com/', app: 'Passwords' }), refused('hidden_app', undefined, undefined))
+  await assert.rejects(session.open(alice, { url: 'https://example.com/', app: 'Ledger' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'look_only')
+  assert.deepEqual([helper.asked(), asks, launched], [['browser_info'], [], []])
+  // And one that is not installed is refused as `open` refuses any app.
+  await assert.rejects(session.open(alice, { url: 'https://example.com/', app: 'Ferry Browser' }), refused('unavailable', undefined, 'no_such_app'))
+  // A person who says no is the end of it: nothing is sent to the browser.
+  const denied = browsing({ config: { bundles: { 'com.apple.Safari': 'prompt' } }, approvals: { requestApproval: async () => ({ approved: false }) } })
+  await assert.rejects(denied.session.open(alice, { url: 'https://example.com/' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'approval_denied')
+  assert.deepEqual(denied.helper.asked(), ['browser_info'])
+})
+
+test('what the helper refuses reaches the caller with whether anything was sent', async () => {
+  const cases: [refusal: ScreenRefusal, code: string, retryable: boolean, reason: string, effect: string][] = [
+    [helperSaid('no_grant', 'macOS has not allowed Clara Screen to control Safari, so nothing was sent to it. A person allows it in System Settings, under Privacy & Security, Automation', 'no_automation', { grant: 'automation', app: 'Safari' }, false), 'no_grant', false, 'no_automation', 'refused'],
+    [helperSaid('timeout', 'macOS is asking the person whether Clara Screen may control Safari, and they have not answered yet. Nothing was sent to it: send the same call again once they have', 'automation_unanswered', { grant: 'automation', app: 'Safari' }, true), 'timeout', true, 'automation_unanswered', 'refused'],
+    [helperSaid('user_active', 'The user is using Safari, and a new window would come up in front of theirs. Nothing was sent: try again after 5 seconds without user input', '', { app: 'Safari' }, true), 'user_active', true, '', 'refused'],
+    [helperSaid('failed', 'Safari refused the request (error -10000), and it shows no new window: nothing was opened', 'browser_refused', { app: 'Safari' }, false), 'unavailable', false, 'browser_refused', 'refused'],
+    [helperSaid('failed', 'Safari was asked for the page, and the window could not be told for certain: 2 windows are new, and the one it made cannot be told from the rest. It is not recorded as this caller\'s and will not be closed for it. Do not open the page again: list the windows of Safari, and leave what is there to the person', 'open_url_unconfirmed', { app: 'Safari', count: 2 }, false), 'inconclusive', false, 'open_url_unconfirmed', 'unknown'],
+    [helperSaid('failed', 'Safari was asked to take the page in window 100, which is this caller\'s, and did not say whether it did (no answer in time). Read the window before asking again', 'delivery_unknown', { app: 'Safari', window: 100 }, false), 'unavailable', false, 'delivery_unknown', 'unknown'],
+  ]
+  for (const [said, code, retryable, reason, effect] of cases) {
+    const { helper, session, audit } = browsing()
+    helper.onOpen = () => { throw said }
+    const error = await refusalOf(session.open(alice, { url: 'https://example.com/a' }))
+    assert.deepEqual([error.code, error.retryable, error.detail?.reason ?? ''], [code, retryable, reason], said.message)
+    assert.deepEqual(audit.filter(e => e.event === 'screen.open').map(e => [e.effect, (e.detail as { host?: string }).host]), [[effect, 'example.com']], reason)
+    assert.equal(helper.of('open_url').length, 1, 'the call is not sent a second time')
+  }
+  // The permission macOS has not given names itself and the way that works; the window that could not be told
+  // says how many were new and not to open the page again.
+  const noGrant = browsing()
+  noGrant.helper.onOpen = () => { throw cases[0]![0] }
+  await assert.rejects(noGrant.session.open(alice, { url: 'https://example.com/' }), (e: unknown) => {
+    assert.ok(e instanceof ScreenRefusal)
+    assert.deepEqual([e.detail?.grant, e.detail?.app, /System Settings/.test(e.message)], ['automation', 'Safari', true])
+    return true
+  })
+  const untold = browsing()
+  untold.helper.onOpen = () => { throw cases[4]![0] }
+  await assert.rejects(untold.session.open(alice, { url: 'https://example.com/' }), (e: unknown) => {
+    assert.ok(e instanceof ScreenRefusal)
+    assert.deepEqual([e.code, e.detail?.count, /Do not open the page again/.test(e.message)], ['inconclusive', 2, true])
+    return true
+  })
+  assert.deepEqual((await untold.session.windows(alice)).map(w => w.own), [undefined], 'and no window is the caller\'s')
+})
+
+test('a browser that is not running is started as any app is, and its own windows stay a person\'s', async () => {
+  const { helper, session, launched, audit } = browsing()
+  helper.running.delete('com.google.Chrome')
+  // Not ready the first two times it is asked: nothing was sent, and it is asked again.
+  let early = 2
+  helper.onOpen = f => {
+    if (early-- > 0) throw helperSaid('failed', 'Google Chrome is still starting, so nothing was sent to it: try again in a moment', 'browser_settling', { app: 'Google Chrome' }, true)
+    helper.onOpen = undefined
+    return helper.request('open_url', f) as unknown as HelperReply
+  }
+  const opened = await session.open(alice, { url: 'https://example.com/', app: 'Google Chrome' })
+  assert.deepEqual([opened.started, opened.reused, opened.window, launched], [true, false, 100, ['Google Chrome']])
+  assert.deepEqual((await session.windows(alice)).filter(w => w.bundle === 'com.google.Chrome').map(w => [w.window, w.own]), [[61, undefined], [100, true]])
+  assert.equal(audit.filter(e => e.event === 'screen.open').at(-1)?.detail?.started, true)
+  // One that never gets ready within the wait is refused as the helper refused it: nothing was sent, try again.
+  const slow = browsing()
+  slow.helper.running.delete('com.apple.Safari')
+  slow.helper.windows = []
+  slow.helper.onOpen = () => { throw helperSaid('failed', 'Safari is still opening or closing windows, so the one a page opens in could not be told from them. Nothing was sent: try again in a moment', 'browser_settling', { app: 'Safari' }, true) }
+  await assert.rejects(slow.session.open(alice, { url: 'https://example.com/', timeoutMs: 40 }), refused('unavailable', true, 'browser_settling'))
+  assert.deepEqual(slow.launched, ['Safari'])
+  // A browser that was running is not started, and is not asked a second time when it says it is not ready.
+  const ran = browsing()
+  ran.helper.onOpen = () => { throw helperSaid('failed', 'Safari is still opening or closing windows', 'browser_settling', { app: 'Safari' }, true) }
+  await assert.rejects(ran.session.open(alice, { url: 'https://example.com/' }), refused('unavailable', true, 'browser_settling'))
+  assert.deepEqual([ran.launched, ran.helper.of('open_url').length], [[], 1])
+})
+
+test('with activate the browser comes forward with the page, under the foreground lease', async () => {
+  const { helper, session, launched } = browsing()
+  const opened = await session.open(alice, { url: 'https://example.com/', activate: true })
+  assert.deepEqual([opened.activated, opened.front, opened.window, launched], [true, true, 100, ['Safari in front']])
+  assert.deepEqual(helper.asked(), ['browser_info', 'lease_set', 'open_url', 'lease_clear'])
+  assert.deepEqual([helper.of('lease_set')[0]!.foreground, helper.of('open_url')[0]!.activate], [true, true])
+  // A person who does not hand the foreground over is the end of it: no page was asked for.
+  const kept = browsing()
+  const lease = kept.helper.request.bind(kept.helper)
+  kept.helper.request = async (op, fields) => {
+    if (op === 'lease_set' && (fields as { foreground?: boolean }).foreground) { kept.helper.calls.push({ op, fields: fields as Record<string, any> }); throw helperSaid('user_denied', 'the user declined the foreground', '', {}, false) }
+    return lease(op, fields)
+  }
+  await assert.rejects(kept.session.open(alice, { url: 'https://example.com/', activate: true }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'user_denied')
+  assert.deepEqual([kept.helper.of('open_url'), kept.launched], [[], []])
+})
+
+test('a window that is wholly covered is said, with what a Chromium-family browser makes of that', async () => {
+  const chrome = browsing()
+  chrome.helper.beside = { occluded: true, occludedBy: [10, 44], front_restored: false }
+  const covered = await chrome.session.open(alice, { url: 'https://example.com/', app: 'Google Chrome' })
+  assert.deepEqual([covered.occluded, covered.occludedBy, covered.frontRestored], [true, [10, 44], false])
+  assert.match(covered.note ?? '', /wholly covered.*Chromium-family.*no page.*Move or resize this window.*activate/)
+  // Nothing of the kind is known of the Safari family: the cover is said, as a capture would say it, and no more.
+  const safari = browsing()
+  safari.helper.beside = { occluded: true, occludedBy: [10] }
+  const behind = await safari.session.open(alice, { url: 'https://example.com/' })
+  assert.deepEqual([behind.occluded, behind.occludedBy, 'note' in behind, 'frontRestored' in behind], [true, [10], false, false])
+  // A window that shows says nothing of it.
+  const shown = await browsing().session.open(alice, { url: 'https://example.com/' })
+  assert.deepEqual(['occluded' in shown, 'occludedBy' in shown, 'note' in shown], [false, false, false])
+})

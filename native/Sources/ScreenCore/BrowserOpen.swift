@@ -1,0 +1,456 @@
+// A web page in a browser window of an agent's own: which browsers can be asked for one, what is asked of them,
+// and how the window that came of it is told from every other window. What is asked of a browser is behind
+// `BrowserScripting` and what is read of the desktop behind `BrowserDesk`, so the rule is tested on fakes.
+// Sources/clara-screen binds both to macOS.
+//
+// The rule in short. Permission is settled before anything is sent, by a request that carries no command. The
+// process's windows are listed, the browser is asked for a window, and the windows are listed again. The new
+// window is the agent's only when the browser itself points at it. The Safari family is asked for a document on
+// the page and, at once, for the number of its front window, which is the window's own number: exactly one window
+// must be new, and it must be that one. The Chromium family is asked for an empty window and answers with its own
+// id of it: the bounds it gives for that id must be the frame of exactly one new window, and only then is the page
+// sent into it. Anything else, once a request went out, is `open_url_unconfirmed`: a window may be open, it is
+// nobody's, and nothing is recorded.
+//
+// A window is new when the window server did not have it before, on any desktop, and it is one a person would call
+// a window of the browser (`DeskWindow.real`). A window an agent opened is in the person's own browser, so the
+// person can land in it: while they are using it, no page is sent into it.
+import Foundation
+
+/// The browsers a page can be opened in. Each family has one scripting dictionary.
+public enum BrowserFamily: String, Equatable {
+  case safari, chromium
+
+  private static let safariIds: Set<String> = ["com.apple.safari", "com.apple.safaritechnologypreview"]
+  /// The builds that ship Chromium's dictionary, by bundle id. A browser's helper processes and the apps it
+  /// installs for web pages have ids under these and are not browsers, so the channels are listed, not matched.
+  private static let chromiumIds: Set<String> = [
+    "com.google.chrome", "com.google.chrome.beta", "com.google.chrome.dev", "com.google.chrome.canary", "com.google.chrome.for.testing",
+    "org.chromium.chromium",
+    "com.microsoft.edgemac", "com.microsoft.edgemac.beta", "com.microsoft.edgemac.dev", "com.microsoft.edgemac.canary",
+    "com.brave.browser", "com.brave.browser.beta", "com.brave.browser.nightly",
+  ]
+
+  /// Bundle ids compare without regard to case, as macOS compares them.
+  public static func of(bundle: String) -> BrowserFamily? {
+    let id = bundle.lowercased()
+    return safariIds.contains(id) ? .safari : chromiumIds.contains(id) ? .chromium : nil
+  }
+
+  /// The browsers that work, for the refusal of one that does not.
+  public static let named = "Safari and Safari Technology Preview, and of the Chromium family Google Chrome, Chromium, Microsoft Edge and Brave"
+}
+
+/// Whether this helper may send requests to a browser, as macOS has it.
+public enum AutomationPermission: Equatable {
+  case allowed
+  /// The person said no, or macOS will not ask.
+  case denied
+  /// The person is being asked and has not answered within the wait.
+  case unanswered
+  /// The process is not there to be asked about.
+  case gone
+  /// macOS answered the question with an error that says neither.
+  case unknown(Int)
+}
+
+/// What became of one request to a browser.
+public enum ScriptFailure: Error, Equatable {
+  /// Not delivered: macOS did not allow it.
+  case denied
+  /// Not delivered: the process is gone.
+  case gone
+  /// Delivered, and the browser answered with an error.
+  case refused(code: Int, message: String)
+  /// Whether it was delivered is not known: no answer in time, or the send failed in some other way.
+  case unknown(code: Int)
+  /// Delivered and answered, in a form this helper does not read.
+  case unreadable(String)
+
+  /// Whether the browser never got the request.
+  var undelivered: Bool { self == .denied || self == .gone }
+}
+
+/// What is asked of a browser. Every request goes to one process, by pid. A request throws `ScriptFailure`.
+public protocol BrowserScripting {
+  /// Asked without sending the browser anything. Waits up to `wait` for a person who is being asked.
+  func permission(pid: Int32, wait: TimeInterval) -> AutomationPermission
+  /// The browser's own id of its front window, nil when it has no window.
+  func frontWindow(pid: Int32) throws -> ScriptingID?
+  /// Safari family: a new document on `url`, which opens in a window of its own.
+  func makeDocument(pid: Int32, url: String) throws
+  /// Chromium family: a new window with no page asked for. Answers with the browser's own id of it.
+  func makeWindow(pid: Int32) throws -> ScriptingID
+  /// Where the browser says a window is, in global points from the top left of the main display.
+  func bounds(pid: Int32, window: ScriptingID) throws -> CGRect
+  /// Sends a window the browser names to `url`: its document in the Safari family, its active tab in the Chromium family.
+  func navigate(pid: Int32, family: BrowserFamily, window: ScriptingID, url: String) throws
+  /// Puts a window in front of the browser's other windows. The browser does not come forward for it.
+  func bringToFront(pid: Int32, window: ScriptingID) throws
+}
+
+/// One window of a process, as the window server lists it.
+public struct DeskWindow: Equatable {
+  public let id: UInt32
+  public let frame: CGRect
+  /// It shows on this desktop as a window of the app.
+  public let onscreen: Bool
+  /// It is one a person would call a window of the app: an ordinary window of real size that is not transparent,
+  /// on this desktop or another. False for what a process keeps beside its windows (buffers, placeholders, menus).
+  public let real: Bool
+  public init(id: UInt32, frame: CGRect, onscreen: Bool = true, real: Bool = true) {
+    self.id = id; self.frame = frame; self.onscreen = onscreen; self.real = real
+  }
+}
+
+/// What the opener reads of the desktop, and the little it does there itself.
+public protocol BrowserDesk {
+  /// Everything the window server has for a process: its windows on this desktop front to back, then the rest.
+  func windows(pid: Int32) -> [DeskWindow]
+  /// The app in front.
+  func frontPid() -> Int32?
+  /// Whether the person has used the Mac in the last few seconds.
+  func userActive() -> Bool
+  /// Makes a window its app's main window again and raises it. Used only for an app that is already in front.
+  func raise(pid: Int32, window: UInt32)
+  func pause(_ seconds: TimeInterval)
+  func now() -> Date
+}
+
+public final class BrowserOpener {
+  public struct Target: Equatable {
+    public let pid: Int32, bundle: String, name: String, family: BrowserFamily
+    public init(pid: Int32, bundle: String, name: String, family: BrowserFamily) { self.pid = pid; self.bundle = bundle; self.name = name; self.family = family }
+  }
+  public struct Request: Equatable {
+    public let agent: String, url: String, cap: Int, reuse: Bool, activate: Bool
+    public init(agent: String, url: String, cap: Int = WindowLedger.defaultCap, reuse: Bool = true, activate: Bool = false) {
+      self.agent = agent; self.url = url; self.cap = cap; self.reuse = reuse; self.activate = activate
+    }
+  }
+  public struct Opened: Equatable {
+    public let window: UInt32
+    /// The page went into a window the agent had already.
+    public let reused: Bool
+    /// Whether the window that was the browser's front one is its front one again. Nil when there was none to put
+    /// back, the page went into a window the agent had, or the browser was to come forward.
+    public let frontRestored: Bool?
+    public init(window: UInt32, reused: Bool, frontRestored: Bool? = nil) { self.window = window; self.reused = reused; self.frontRestored = frontRestored }
+  }
+
+  /// How long a person is waited for who is being asked whether the helper may control the browser.
+  public var consentWait: TimeInterval = 15
+  /// How long a browser that keeps opening or closing windows is waited for before anything is asked of it.
+  public var settleWait: TimeInterval = 2
+  /// How long the new window is looked for after the browser answered.
+  public var appearWait: TimeInterval = 4
+  /// How long the browser's front window is watched for after it was put back.
+  public var restoreWait: TimeInterval = 1
+  public var poll: TimeInterval = 0.15
+
+  private let scripting: BrowserScripting
+  private let desk: BrowserDesk
+  private let ledger: WindowLedger
+  /// The agent that holds a lease on a window, if any does.
+  private let heldBy: (UInt32) -> String?
+  private let lock = NSLock()
+  private var busy: [Int32: NSLock] = [:]
+
+  public init(scripting: BrowserScripting, desk: BrowserDesk, ledger: WindowLedger, heldBy: @escaping (UInt32) -> String?) {
+    self.scripting = scripting; self.desk = desk; self.ledger = ledger; self.heldBy = heldBy
+  }
+
+  // MARK: refusals
+
+  /// Nothing was sent, and the same call would be refused again until a person changes the setting.
+  static func noAutomation(_ t: Target) -> ScreenError {
+    ScreenError(.noGrant, "macOS has not allowed Clara Screen to control \(t.name), so nothing was sent to it. A person allows it in System Settings, under Privacy & Security, Automation",
+                retryable: false, extra: ["reason": "no_automation", "grant": "automation", "app": t.name])
+  }
+  /// Nothing was sent: the person has the question in front of them and has not answered it.
+  static func unanswered(_ t: Target) -> ScreenError {
+    ScreenError(.timeout, "macOS is asking the person whether Clara Screen may control \(t.name), and they have not answered yet. Nothing was sent to it: send the same call again once they have",
+                retryable: true, extra: ["reason": "automation_unanswered", "grant": "automation", "app": t.name])
+  }
+  /// Nothing was sent: macOS did not say whether the helper may.
+  static func unknownPermission(_ t: Target, _ code: Int) -> ScreenError {
+    ScreenError(.failed, "macOS did not say whether Clara Screen may control \(t.name) (error \(code)), so nothing was sent to it", retryable: true,
+                extra: ["reason": "automation_unknown", "grant": "automation", "app": t.name])
+  }
+  static func notRunning(_ t: Target) -> ScreenError {
+    ScreenError(.failed, "\(t.name) is not running any more, so nothing was sent to it", retryable: true, extra: ["reason": "browser_not_running", "app": t.name])
+  }
+  static func userActive(_ t: Target) -> ScreenError {
+    ScreenError(.userActive, "The user is using \(t.name), and a new window would come up in front of theirs. Nothing was sent: try again after \(Int(LeaseTable.userIdleInterval)) seconds without user input",
+                retryable: true, extra: ["app": t.name])
+  }
+  static func settling(_ t: Target) -> ScreenError {
+    ScreenError(.failed, "\(t.name) is still opening or closing windows, so the one a page opens in could not be told from them. Nothing was sent: try again in a moment",
+                retryable: true, extra: ["reason": "browser_settling", "app": t.name])
+  }
+  /// No window was asked for: a question that comes before it got no answer.
+  static func unresponsive(_ t: Target, _ f: ScriptFailure) -> ScreenError {
+    ScreenError(.timeout, "\(t.name) did not answer a question about its windows (\(Self.said(f))). No window was asked for: try again in a moment",
+                retryable: true, extra: ["reason": "browser_unresponsive", "app": t.name])
+  }
+  /// No window was asked for: a question that comes before it got an answer this helper does not read.
+  static func unreadable(_ t: Target, _ f: ScriptFailure) -> ScreenError {
+    ScreenError(.failed, "\(t.name) answered a question about its windows in a form Clara Screen does not read (\(Self.said(f))). No window was asked for", retryable: false,
+                extra: ["reason": "browser_unreadable", "app": t.name])
+  }
+  static func cap(_ r: Request, has: [UInt32]) -> ScreenError {
+    let list = has.map(String.init).joined(separator: ", ")
+    return ScreenError(.failed, "this caller has \(r.cap) window\(r.cap == 1 ? "" : "s") of its own open already\(list.isEmpty ? "" : " (\(list))"), which is as many as it may have. Nothing was sent: close one of them first",
+                       retryable: false, extra: ["reason": "window_cap", "windows": has.map { Int($0) }, "count": r.cap])
+  }
+  /// The browser answered a request for a window with an error, and no new window is listed.
+  static func refused(_ t: Target, _ f: ScriptFailure) -> ScreenError {
+    ScreenError(.failed, "\(t.name) refused the request (\(Self.said(f))), and it shows no new window: nothing was opened", retryable: false,
+                extra: ["reason": "browser_refused", "app": t.name])
+  }
+  /// A request went out and the window it made, if it made one, cannot be told from the browser's others.
+  static func unconfirmed(_ t: Target, _ why: String, new: Int) -> ScreenError {
+    let asked = t.family == .safari ? "the page" : "a window for the page"
+    return ScreenError(.failed, "\(t.name) was asked for \(asked), and the window could not be told for certain: \(why). It is not recorded as this caller's and will not be closed for it. Do not open the page again: list the windows of \(t.name), and leave what is there to the person",
+                       retryable: false, extra: ["reason": "open_url_unconfirmed", "app": t.name, "count": new])
+  }
+  /// A window of the agent's own was asked to take the page and did not: the browser refused, or the request never
+  /// reached it.
+  static func refusedInOwn(_ t: Target, window: UInt32, _ f: ScriptFailure) -> ScreenError {
+    ScreenError(.failed, "\(t.name) did not take the page in window \(window), which is this caller's (\(Self.said(f))). The window is as it was", retryable: false,
+                extra: ["reason": "browser_refused", "window": Int(window), "app": t.name])
+  }
+  /// A window of the agent's own was asked to take the page, and the answer did not come.
+  static func unknownInOwn(_ t: Target, window: UInt32, _ f: ScriptFailure) -> ScreenError {
+    ScreenError(.failed, "\(t.name) was asked to take the page in window \(window), which is this caller's, and did not say whether it did (\(Self.said(f))). Read the window before asking again",
+                retryable: false, extra: ["reason": "delivery_unknown", "window": Int(window), "app": t.name])
+  }
+
+  private static func said(_ f: ScriptFailure) -> String {
+    switch f {
+    case .denied: return "macOS did not allow it"
+    case .gone: return "it is not running"
+    case .refused(let code, let message): return message.isEmpty ? "error \(code)" : "error \(code): \(Agent.shown(message, limit: 120))"
+    case .unknown(let code): return code == BrowserOpener.timedOut ? "no answer in time" : "error \(code)"
+    case .unreadable(let what): return Agent.shown(what, limit: 120)
+    }
+  }
+  /// The Apple Event Manager's code for a request that got no reply in time.
+  public static let timedOut = -1712
+  /// Its code for an object the browser does not have: a window that has gone.
+  public static let noSuchObject = -1728
+
+  // MARK: open
+
+  /// Opens `url` for an agent in a browser that is running. Throws a `ScreenError` that says what was and was not
+  /// sent. The caller has checked the address, the stop and the lock, and that the app is not hidden.
+  public func open(_ r: Request, in t: Target) throws -> Opened {
+    switch scripting.permission(pid: t.pid, wait: consentWait) {
+    case .allowed: break
+    case .denied: throw Self.noAutomation(t)
+    case .unanswered: throw Self.unanswered(t)
+    case .gone: throw Self.notRunning(t)
+    case .unknown(let code): throw Self.unknownPermission(t, code)
+    }
+    // One open at a time in a process: the windows are counted before and after, and two counts would mix.
+    let turn = lock.withLock { () -> NSLock in
+      if let l = busy[t.pid] { return l }
+      let l = NSLock(); busy[t.pid] = l; return l
+    }
+    turn.lock(); defer { turn.unlock() }
+    if r.reuse, let own = try reuse(r, in: t) { return own }
+    // A window that comes up in the person's own browser while they type there takes their keyboard for a moment.
+    // A page that goes into a window the agent has brings nothing up, so only a new window is held back.
+    if !r.activate, desk.frontPid() == t.pid, desk.userActive() { throw Self.userActive(t) }
+    guard ledger.reserve(agent: r.agent, cap: r.cap) else {
+      throw Self.cap(r, has: ledger.windows(of: r.agent).map(\.window))
+    }
+    let made: Made
+    do { made = try make(r, in: t) } catch { ledger.release(agent: r.agent); throw error }
+    // The window is the agent's from here on, whatever becomes of the page.
+    ledger.record(made.own)
+    var failure: ScreenError?
+    if t.family == .chromium {
+      do { try scripting.navigate(pid: t.pid, family: .chromium, window: made.own.scripting, url: r.url) } catch let f as ScriptFailure {
+        // Refused, or never delivered: the window is there without the page. No answer: it may have taken it.
+        switch f {
+        case .refused, .denied, .gone: failure = Self.refusedInOwn(t, window: made.own.window, f)
+        case .unknown, .unreadable: failure = Self.unknownInOwn(t, window: made.own.window, f)
+        }
+      }
+    }
+    let restored = r.activate ? nil : restore(made, in: t)
+    if let failure { throw failure }
+    return Opened(window: made.own.window, reused: false, frontRestored: restored)
+  }
+
+  /// The agent's newest window in this process that it can still use, sent to the page. Nil: it has none, and a new one is opened.
+  private func reuse(_ r: Request, in t: Target) throws -> Opened? {
+    let windows = desk.windows(pid: t.pid)
+    let listed = Set(windows.map(\.id))
+    // The window is in the person's own browser, and they can land in it: the Dock shows them the browser's front
+    // window whoever opened it. While they are using the browser, its front window is theirs to finish in.
+    let inUse = !r.activate && desk.frontPid() == t.pid && desk.userActive() ? windows.first(where: \.onscreen)?.id : nil
+    for own in ledger.windows(of: r.agent).reversed() where own.pid == t.pid {
+      // One that has gone is forgotten; one another agent works in, or the person is using, is left to them.
+      guard listed.contains(own.window) else { ledger.forget(own.window); continue }
+      if let holder = heldBy(own.window), holder != r.agent { continue }
+      if own.window == inUse { continue }
+      do {
+        try scripting.navigate(pid: t.pid, family: t.family, window: own.scripting, url: r.url)
+        // A browser that is to come forward shows the page it was asked for, not the window it happened to have in front.
+        if r.activate { try? scripting.bringToFront(pid: t.pid, window: own.scripting) }
+        return Opened(window: own.window, reused: true)
+      } catch let f as ScriptFailure {
+        switch f {
+        case .denied: throw Self.noAutomation(t)
+        case .gone: throw Self.notRunning(t)
+        // The browser no longer has it by that id: closed a moment ago. The next one, or a new one.
+        case .refused(let code, _) where code == Self.noSuchObject: ledger.forget(own.window)
+        case .refused: throw Self.refusedInOwn(t, window: own.window, f)
+        case .unknown, .unreadable: throw Self.unknownInOwn(t, window: own.window, f)
+        }
+      }
+    }
+    return nil
+  }
+
+  /// Everything the window server has for a process once two looks in a row show the same windows of its own
+  /// (`real`), or nil when they never did within `settleWait`. What it keeps beside them may come and go.
+  private func settled(pid: Int32) -> [DeskWindow]? {
+    let deadline = desk.now().addingTimeInterval(settleWait)
+    var last = desk.windows(pid: pid)
+    while true {
+      desk.pause(poll)
+      let now = desk.windows(pid: pid)
+      if Set(now.filter(\.real).map(\.id)) == Set(last.filter(\.real).map(\.id)) { return now }
+      if desk.now() >= deadline { return nil }
+      last = now
+    }
+  }
+
+  /// The windows of its own that the process did not have before, on any desktop, looked for until there is one and
+  /// two looks in a row agree, or `wait` is over. What it keeps beside its windows is not counted: none of it is a
+  /// window a person opened, and none can hold the page.
+  private func fresh(pid: Int32, before: Set<UInt32>, wait: TimeInterval) -> [DeskWindow] {
+    let deadline = desk.now().addingTimeInterval(wait)
+    var last: [DeskWindow]?
+    while true {
+      let new = desk.windows(pid: pid).filter { $0.real && !before.contains($0.id) }
+      if !new.isEmpty, let last, last.map(\.id) == new.map(\.id), last.map(\.frame) == new.map(\.frame) { return new }
+      if desk.now() >= deadline { return new }
+      last = new
+      desk.pause(poll)
+    }
+  }
+
+  /// A window that was made and told from the others, and what was in front before it.
+  private struct Made {
+    let own: OwnedWindow
+    /// The browser's front window before, by the window server, and by the browser's own id where it is known.
+    let front: UInt32?
+    let frontID: ScriptingID?
+    /// Whether the browser was the app in front.
+    let wasFront: Bool
+  }
+
+  private func make(_ r: Request, in t: Target) throws -> Made {
+    guard let before = settled(pid: t.pid) else { throw Self.settling(t) }
+    let known = Set(before.map(\.id))
+    let front = before.first(where: \.onscreen)
+    let wasFront = desk.frontPid() == t.pid
+    var frontID: ScriptingID?
+    if !r.activate, let front {
+      switch t.family {
+      // The Safari family names a window by its number.
+      case .safari: frontID = ScriptingID.number(Int32(truncatingIfNeeded: front.id))
+      // The Chromium family names it by an id of its own. The id of the window it calls its first is kept only when
+      // that window is where the window server has the front one: no other window is ever put in front.
+      case .chromium:
+        do {
+          if let id = try scripting.frontWindow(pid: t.pid) {
+            let said = try scripting.bounds(pid: t.pid, window: id)
+            if Self.same(said, front.frame) { frontID = id }
+          }
+        } catch let f as ScriptFailure {
+          switch f {
+          case .denied: throw Self.noAutomation(t)
+          case .gone: throw Self.notRunning(t)
+          case .refused: frontID = nil   // it has no window it will name: nothing is put back through it
+          case .unknown: throw Self.unresponsive(t, f)
+          case .unreadable: throw Self.unreadable(t, f)
+          }
+        }
+      }
+    }
+    // From here a request for a window goes out. Whatever comes back, the window list decides what is said.
+    var made: ScriptingID?    // Chromium: the id the browser gave the window it made
+    var named: ScriptingID?   // Safari: the window it has in front straight after
+    var failure: ScriptFailure?
+    var sent = false
+    do {
+      switch t.family {
+      case .safari:
+        try scripting.makeDocument(pid: t.pid, url: r.url)
+        sent = true
+        // Asked at once, before anything else can come up in front of it.
+        named = try scripting.frontWindow(pid: t.pid)
+      case .chromium:
+        made = try scripting.makeWindow(pid: t.pid)
+        sent = true
+      }
+    } catch let f as ScriptFailure {
+      // Not delivered, and nothing was delivered before it: nothing was sent at all.
+      if f.undelivered, !sent { throw f == .denied ? Self.noAutomation(t) : Self.notRunning(t) }
+      failure = f
+    }
+    let new = fresh(pid: t.pid, before: known, wait: failure == nil ? appearWait : appearWait / 2)
+    if let failure {
+      if new.isEmpty, !sent, case .refused = failure { throw Self.refused(t, failure) }
+      throw Self.unconfirmed(t, new.isEmpty ? "it did not answer as expected (\(Self.said(failure))), and no new window is listed yet" : "it did not answer as expected (\(Self.said(failure)))", new: new.count)
+    }
+    guard !new.isEmpty else { throw Self.unconfirmed(t, "it answered, and no new window is listed", new: 0) }
+    let window: DeskWindow, scriptingID: ScriptingID
+    switch t.family {
+    case .safari:
+      guard case .number(let n)? = named else { throw Self.unconfirmed(t, "it named no front window after it was asked", new: new.count) }
+      guard new.count == 1 else { throw Self.unconfirmed(t, "\(new.count) windows are new, and the one it made cannot be told from the rest", new: new.count) }
+      guard Int64(new[0].id) == Int64(n) else { throw Self.unconfirmed(t, "the window it has in front is not the one that is new", new: new.count) }
+      window = new[0]; scriptingID = .number(n)
+    case .chromium:
+      guard let made else { throw Self.unconfirmed(t, "it gave no id for the window it made", new: new.count) }
+      guard let said = try? scripting.bounds(pid: t.pid, window: made) else {
+        throw Self.unconfirmed(t, "it did not say where the window it made is", new: new.count)
+      }
+      let there = new.filter { Self.same($0.frame, said) }
+      guard there.count == 1 else {
+        throw Self.unconfirmed(t, "\(there.count) of the \(new.count) new windows are where it says the one it made is", new: new.count)
+      }
+      window = there[0]; scriptingID = made
+    }
+    let own = OwnedWindow(window: window.id, agent: r.agent, pid: t.pid, bundle: t.bundle, scripting: scriptingID, opened: desk.now())
+    return Made(own: own, front: front?.id, frontID: frontID, wasFront: wasFront)
+  }
+
+  /// Puts the window that was the browser's front one back in front of the new one. What it answers is read from
+  /// the window list, not taken on the browser's word. Nil when there was no window to put back.
+  private func restore(_ m: Made, in t: Target) -> Bool? {
+    guard let front = m.front, front != m.own.window else { return nil }
+    // The new window came up behind it, or on another desktop: it is in front as it was, and nothing is moved.
+    if desk.windows(pid: t.pid).first(where: \.onscreen)?.id == front { return true }
+    if let id = m.frontID { try? scripting.bringToFront(pid: t.pid, window: id) }
+    // A browser that was the app in front had the keyboard in that window too.
+    if m.wasFront { desk.raise(pid: t.pid, window: front) }
+    let deadline = desk.now().addingTimeInterval(restoreWait)
+    while true {
+      if desk.windows(pid: t.pid).first(where: \.onscreen)?.id == front { return true }
+      if desk.now() >= deadline { return false }
+      desk.pause(poll)
+    }
+  }
+
+  /// Whether a frame from the window server and bounds from the browser are one rectangle, to the point.
+  static func same(_ a: CGRect, _ b: CGRect) -> Bool {
+    abs(a.minX - b.minX) <= 1 && abs(a.minY - b.minY) <= 1 && abs(a.width - b.width) <= 1 && abs(a.height - b.height) <= 1
+  }
+}

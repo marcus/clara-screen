@@ -29,12 +29,14 @@ public struct WindowInfo: Equatable {
   /// The window as `windows` lists it and `window_info` returns it, so the two never differ in shape. `display` is
   /// the display holding most of it, `front` whether it is the window in front, `heldBy` the agent leasing it,
   /// `panelFor` the app an Open or Save panel is shown for (Stacking.panelHost).
-  public func listing(display: UInt32?, front: Bool, heldBy: String?, panelFor: String? = nil) -> JSON {
+  /// `openedBy` is the mark of the agent that opened the window itself (WindowLedger.mark), when one did.
+  public func listing(display: UInt32?, front: Bool, heldBy: String?, panelFor: String? = nil, openedBy: String? = nil) -> JSON {
     var j: JSON = ["window": Int(id), "pid": Int(pid), "bundle": bundle, "app": app, "title": title, "frame": rectJSON(frame),
                    "display": Int(display ?? 0), "front": front, "minimized": minimized, "onscreen": onscreen]
     if systemChrome { j["system_chrome"] = true }
     if layer != 0 { j["layer"] = layer }
     if let heldBy { j["held_by"] = heldBy }
+    if let openedBy { j["opened_by"] = openedBy }
     if let panelFor, bundle == Stacking.openSavePanelBundle { j["panel_for"] = panelFor }
     return j
   }

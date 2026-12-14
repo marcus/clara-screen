@@ -353,6 +353,12 @@ test('a lost reply to an op that puts input on the desktop is not retryable and 
       assert.equal(lost!.message, 'Clara Screen did not answer the clipboard request within 0 s. The clipboard request may still be running or may have taken effect: read the clipboard before sending it again')
     }
     assert.deepEqual(shape(await port.request('clipboard', { action: 'read' }, 40).catch(e => e)), ['timeout', true, undefined, undefined])
+    // A page may be open in a browser window nobody has recorded: asked twice, two windows open. No lease stops it.
+    // Asking what a browser is sends the browser nothing.
+    const page = await port.request('open_url', { bundle: 'com.example.browser', url: 'https://example.com/' }, 40).then(() => undefined, e => e as ScreenRefusal)
+    assert.deepEqual(shape(page), ['timeout', false, 'delivery_unknown', 'open_url'])
+    assert.equal(page!.message, 'Clara Screen did not answer the request for a page within 0 s. The request for a page may still be running or may have taken effect: list the windows again before sending it again')
+    assert.deepEqual(shape(await port.request('browser_info', { bundle: 'com.example.browser' }, 40).catch(e => e)), ['timeout', true, undefined, undefined])
 
     // The connection dropped with both in flight: each is told its own truth.
     const [act, tree, dropped] = await Promise.all([port.request('act', { act: 'type', text: 'Harbour' }), port.request('ax_tree', { window: 7 }), port.request('window_frame', { drop: true })].map(p => p.catch(e => e)))

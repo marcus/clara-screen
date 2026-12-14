@@ -19,7 +19,7 @@ import { rmSync } from 'node:fs'
 import { headlessChrome, needsChrome } from '../../core/test/headless-chrome.ts'
 import { readMenuBar } from '../../core/test/menu-bar.ts'
 import { pointerModel } from '../../core/test/pointer-model.ts'
-import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, callerColour, decodeVla, encodeVla, parseAxText, shown } from '../../core/src/index.ts'
+import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, callerColour, decodeVla, encodeVla, openerMark, parseAxText, shown } from '../../core/src/index.ts'
 import type { BlockerInfo, HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
@@ -870,6 +870,124 @@ test('open starts an app in the background, waits for its window, and only comes
   const headless = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: POLICY })
   await assert.rejects(callTool(headless, 'desktop_open', { app: 'Numbers' }), refusedAs('unavailable'))
   headless.session.close()
+})
+
+/** A helper that opens pages: what it says of a browser, the windows callers opened in it, and what it was asked. */
+class PageHelper extends MemoryHelper {
+  next = 70
+  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    const f = fields as Record<string, any>
+    if (op === 'hello') { this.calls.push({ op, fields }); return { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { open_url: true } } }
+    if (op === 'browser_info') {
+      this.calls.push({ op, fields })
+      if (f.bundle !== 'com.apple.Safari') throw refusalFromHelper({ error: 'failed', detail: `a page can be opened in Safari and Safari Technology Preview, and of the Chromium family Google Chrome, Chromium, Microsoft Edge and Brave. ${f.bundle} is none of them, so nothing was sent to it`, reason: 'browser_unsupported', retryable: false })
+      return { bundle: f.bundle, family: 'safari', running: true, pid: 9, launched: true }
+    }
+    if (op === 'open_url') {
+      this.calls.push({ op, fields })
+      // The list carries a mark of the agent that opened a window, never its id.
+      const mine = this.extraWindows.filter(w => w.opened_by === openerMark(f.agent.id))
+      if (f.reuse !== false && mine.length) return { window: mine.at(-1), reused: true, family: 'safari' }
+      if (mine.length >= f.cap) throw refusalFromHelper({ error: 'failed', detail: `this caller has ${f.cap} windows of its own open already (${mine.map(w => w.window).join(', ')}), which is as many as it may have. Nothing was sent: close one of them first`, reason: 'window_cap', windows: mine.map(w => w.window), count: f.cap, retryable: false })
+      const window = { window: this.next++, pid: 9, bundle: 'com.apple.Safari', app: 'Safari', title: 'Example Domain', frame: { x: 40, y: 60, width: 800, height: 600 }, onscreen: true, front: false, opened_by: openerMark(f.agent.id) }
+      this.extraWindows.push(window)
+      return { window, reused: false, family: 'safari', front_restored: true }
+    }
+    return super.request(op, fields)
+  }
+}
+
+test('open with a url opens a page in a browser window of the caller\'s own, from the command line and over MCP', async () => {
+  // The command line: --url, --no-reuse, and the browser by --app or the word after open.
+  assert.deepEqual(toolCall(['open'], { url: 'https://example.com/a' }), { name: 'desktop_open', args: { url: 'https://example.com/a' } })
+  assert.deepEqual(toolCall(['open', 'Safari'], { url: 'https://example.com/a', 'no-reuse': true, activate: true, 'timeout-ms': '900' }),
+    { name: 'desktop_open', args: { app: 'Safari', url: 'https://example.com/a', reuse: false, activate: true, timeoutMs: 900 } })
+  const help = (await run('help')).out
+  for (const word of ['open --url https://example.com/page [--app "Safari"] [--no-reuse] [--activate]', 'CLARA_SCREEN_OWN_WINDOWS', 'reason no_automation', 'reason open_url_unconfirmed', 'protectedHosts']) assert.ok(help.includes(word), word)
+  const tool = TOOLS.find(t => t.name === 'desktop_open')!
+  assert.equal(tool.inputSchema.required, undefined, 'a page needs no app, so the tool says which of the two it was given')
+  for (const word of ['With url', 'reason browser_unsupported', 'user_active', 'reason window_cap', 'url_scheme_refused', 'url_host_refused', 'reason no_automation', 'reason open_url_unconfirmed', 'Do not open the page again']) assert.ok(tool.description.includes(word), word)
+
+  const helper = new PageHelper()
+  const IDS: Record<string, string> = { Safari: 'com.apple.Safari', Notes: 'com.apple.Notes', Almanac: 'com.example.almanac' }
+  const launcher = { asked: [] as string[], started: [] as string[], bundleOf: async (app: string) => { launcher.asked.push(app); return IDS[app] }, launch: async (app: string) => { launcher.started.push(app) } }
+  // This machine as the address check is told of it, so no test asks a real resolver.
+  const resolved: string[] = []
+  const addressProbe = { addresses: () => ['192.0.2.10'], names: () => ['harbor-mac.local'], resolve: async (name: string) => { resolved.push(name); if (name === 'inside.example') return ['10.4.0.9']; if (name.endsWith('example.com')) return ['198.51.100.7']; throw new Error('ENOTFOUND') } }
+  const policy = join(scratch, 'hosts-policy.json')
+  writeFileSync(policy, JSON.stringify({ version: 1, bundles: { 'com.apple.Notes': 'look' }, protectedHosts: ['intranet.example', '10.0.0.0/8'] }))
+  const rt = await createRuntime({ helper, policyPath: policy, caller: 'tester', launcher, addressProbe, ownWindows: 2 })
+
+  type Opened = { app: string; bundle: string; window: number; url: string; reused: boolean; activated: boolean; windows: { window: number; own?: boolean }[] }
+  const opened = await callTool(rt, 'desktop_open', { url: 'HTTPS://Example.com/a?b=1' }) as Opened
+  assert.deepEqual([opened.app, opened.bundle, opened.window, opened.url, opened.reused, opened.activated, opened.windows.map(w => [w.window, w.own])], ['Safari', 'com.apple.Safari', 70, 'https://example.com/a?b=1', false, false, [[70, true]]])
+  assert.deepEqual([launcher.asked, launcher.started, resolved], [['Safari'], [], ['example.com']], 'Safari when no browser is named, found and not started')
+  assert.deepEqual(helper.of('open_url').map(f => [f.bundle, f.url, f.agent.id, f.cap, f.reuse]), [['com.apple.Safari', 'https://example.com/a?b=1', 'tester', 2, true]])
+  // The list marks the window for the caller that opened it, as a field and as a word on its line.
+  const listed = await callTool(rt, 'desktop_windows', { app: 'Safari' }) as { windows: { window: number; own?: boolean }[] }
+  assert.deepEqual(listed.windows.map(w => [w.window, w.own]), [[70, true]])
+  const lines = await callTool(rt, 'desktop_windows', { lines: true }) as { lines: string[] }
+  assert.deepEqual(lines.lines.map(line => / own\b/.test(line)), [true, false, false])
+  assert.equal(JSON.stringify([listed, lines]).includes(openerMark('tester')), false, 'the mark the helper lists is not passed on')
+  // The next page goes into that window; a new one is asked for, and one more than the host allows is refused.
+  const again = await callTool(rt, 'desktop_open', { url: 'https://example.com/b', app: 'Safari' }) as Opened
+  assert.deepEqual([again.window, again.reused], [70, true])
+  assert.equal((await callTool(rt, 'desktop_open', { url: 'https://example.com/c', reuse: false }) as Opened).window, 71)
+  const full = await refusal(callTool(rt, 'desktop_open', { url: 'https://example.com/d', reuse: false }))
+  assert.deepEqual([full.code, full.retryable, full.detail?.reason, full.detail?.windows, full.detail?.count], ['unavailable', false, 'window_cap', [70, 71], 2])
+
+  // What is not opened, each before the helper is asked for a page.
+  const before = helper.of('open_url').length
+  const said = async (args: Record<string, unknown>) => { const e = await refusal(callTool(rt, 'desktop_open', args)); return [e.code, e.detail?.reason ?? e.message] }
+  assert.deepEqual(await said({ url: 'file:///etc/hosts' }), ['bad_request', 'url_scheme_refused'])
+  assert.deepEqual(await said({ url: 'https://user:pw@example.com/' }), ['bad_request', 'url_scheme_refused'])
+  assert.deepEqual(await said({ url: 'example.com' }), ['bad_request', 'url is not an address a browser can open: give all of it, such as https://example.com/page'])
+  assert.deepEqual(await said({ url: 'http://localhost:3000/' }), ['policy_denied', 'url_host_refused'])
+  assert.deepEqual(await said({ url: 'http://harbor-mac.local/' }), ['policy_denied', 'url_host_refused'])
+  assert.deepEqual(await said({ url: 'https://wiki.intranet.example/page' }), ['policy_denied', 'url_host_refused'])
+  assert.deepEqual(await said({ url: 'http://inside.example/' }), ['policy_denied', 'url_host_refused'])
+  assert.deepEqual(await said({ url: 'https://example.com/', app: 'Almanac' }), ['unavailable', 'browser_unsupported'])
+  assert.equal((await refusal(callTool(rt, 'desktop_open', { url: 'https://example.com/', app: 'Notes' }))).code, 'look_only')
+  assert.deepEqual(await said({ url: 'https://example.com/', app: 'Nope' }), ['unavailable', 'no_such_app'])
+  // A value of the wrong kind, and a key that belongs to a page given without one.
+  assert.deepEqual(await said({ url: 42 }), ['bad_request', 'url is a string, not 42'])
+  assert.deepEqual(await said({ url: 'https://example.com/', reuse: 'no' }), ['bad_request', 'reuse is true or false, not "no"'])
+  assert.deepEqual(await said({ url: 'https://example.com/', app: '  ' }), ['bad_request', 'app is the browser to open the page in, such as "Safari"'])
+  assert.deepEqual(await said({ app: 'Safari', reuse: false }), ['bad_request', 'reuse goes with url: it says whether a page may go into a window the caller has already'])
+  assert.deepEqual(await said({ url: null }), ['bad_request', 'app is an app name such as "Numbers"'], 'null is not given: this is an open with no app')
+  assert.deepEqual([helper.of('open_url').length, launcher.started], [before, []])
+
+  // The hosts the file protects are shown with the rules, and a file that protects none says nothing of them.
+  const rules = await callTool(rt, 'desktop_policy', {}) as { protectedHosts?: string[] }
+  assert.deepEqual(rules.protectedHosts, ['intranet.example', '10.0.0.0/8'])
+  await rt.session.close()
+  const plain = await runtime()
+  assert.equal('protectedHosts' in (await callTool(plain.rt, 'desktop_policy', {}) as object), false)
+  // A helper from before the op cannot open a page, and says so before anything is looked up.
+  const old = await refusal(callTool(plain.rt, 'desktop_open', { url: 'https://example.com/' }))
+  assert.deepEqual([old.code, old.detail?.reason, old.detail?.helperVersion, plain.helper.calls.map(c => c.op)], ['unavailable', 'open_url_unsupported', '1.0.0', ['hello']])
+  await plain.rt.session.close()
+
+  // How many windows a caller may have is the host's to say, from 1 to 64: anything else is said and not used.
+  for (const [given, sent, warned] of [['1', 1, false], ['64', 64, false], ['0', 3, true], ['65', 3, true], ['two', 3, true], ['2.5', 3, true]] as const) {
+    process.env.CLARA_SCREEN_OWN_WINDOWS = given
+    try {
+      const pages = new PageHelper()
+      const set = await createRuntime({ helper: pages, policyPath: POLICY, caller: 'tester', launcher, addressProbe })
+      await callTool(set, 'desktop_open', { url: 'https://example.com/' })
+      assert.deepEqual([pages.of('open_url')[0]!.cap, set.warnings.some(w => /CLARA_SCREEN_OWN_WINDOWS is a whole number from 1 to 64; using 3/.test(w))], [sent, warned], given)
+      await set.session.close()
+    } finally { delete process.env.CLARA_SCREEN_OWN_WINDOWS }
+  }
+
+  // A surface with no desktop of its own has no browser to open a page in. An address that is not opened is
+  // refused there as anywhere, before the surface is looked at.
+  const headless = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: POLICY })
+  const nowhere = await refusal(callTool(headless, 'desktop_open', { url: 'https://example.com/' }))
+  assert.deepEqual([nowhere.code, /cannot be opened in a browser on the headless-cdp surface/.test(nowhere.message)], ['unavailable', true])
+  const scheme = await refusal(callTool(headless, 'desktop_open', { url: 'ftp://example.com/file' }))
+  assert.deepEqual([scheme.code, scheme.detail?.reason], ['bad_request', 'url_scheme_refused'])
+  await headless.session.close()
 })
 
 test('quit asks an app to stop from the command line and over MCP, and the help says how', async () => {
@@ -3899,7 +4017,7 @@ test('windows --lines says each window on a line with what it is picked by, and 
   assert.deepEqual([schema.properties.lines?.type, schema.properties.systemChrome?.type], ['boolean', 'boolean'])
   // The legend of a line is in the help, where it costs nothing, and says when a line names its display. The
   // schema goes to every client on every connection, and keeps to what the option is.
-  assert.match(help.replace(/\s+/g, ' '), /what applies of front, minimized, offscreen, system, display N \(only when the list spans several displays\), panel for "App" and held by "caller"/)
+  assert.match(help.replace(/\s+/g, ' '), /what applies of front, minimized, offscreen, system, display N \(only when the list spans several displays\), panel for "App", held by "caller" and own \(a browser window this caller opened with open --url\)/)
   assert.ok(JSON.stringify(schema.properties.lines).length < 140 && !/minimized|display N/.test(JSON.stringify(schema.properties.lines)))
 
   const { helper, rt } = await runtime()
@@ -6007,7 +6125,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   assert.deepEqual((await press({ requireEffect: true, colour: 'red' })).detail, { unknown: ['requireEffect'], suggestions: {} })
   // A new window's wait may ride in the arguments of the step that waits for it, and nowhere else.
   assert.match((await press({ waitMs: 50 })).message, /^steps\[1\]: waitMs is the wait for window "\$new", a desktop_ax match or a desktop_windows listing: this step is none of them\. desktop_act takes expect, act, window, target, /)
-  assert.equal((await said(type('Harbour'), { tool: 'desktop_open', args: { app: 'Timetable', waitMs: 500 } })).message, 'steps[1]: waitMs is the wait for window "$new", a desktop_ax match or a desktop_windows listing: this step is none of them. desktop_open takes app, activate, timeoutMs')
+  assert.equal((await said(type('Harbour'), { tool: 'desktop_open', args: { app: 'Timetable', waitMs: 500 } })).message, 'steps[1]: waitMs is the wait for window "$new", a desktop_ax match or a desktop_windows listing: this step is none of them. desktop_open takes app, url, reuse, activate, timeoutMs')
   assert.deepEqual(helper.calls, [], 'no step of any of them ran')
   assert.deepEqual(rt.session.leases.all(), [])
   // The same over MCP and from the command line, where the tool refuses and the exit is 1.
@@ -6926,7 +7044,7 @@ test('the mcp command says why the server did not start on stderr, and leaves st
 
 test('a policy file with a key it does not take stops the command and the server, naming the key', async () => {
   const file = (name: string, policy: object): string => { const path = join(scratch, name); writeFileSync(path, JSON.stringify(policy)); return path }
-  const takes = 'It takes version, defaultProfile, systemChrome, bundles, callers, trustTiers, profiles, apps'
+  const takes = 'It takes version, defaultProfile, systemChrome, bundles, callers, trustTiers, profiles, protectedHosts, apps'
   // Each of these loaded as the default profile with nothing hidden, and said nothing.
   const misspelt = file('misspelt-policy.json', { defaultProfle: 'readonly' })
   const shown = await run('--socket', 'off', '--policy', misspelt, 'policy', 'show', '--compact')
@@ -6979,7 +7097,7 @@ test('the help names every option a command takes, and none that no command does
 test('the options a command lists are the ones it reads, and each reaches its tool under a key the tool takes', () => {
   // A value for each option that takes one. An option that is not here is a switch.
   const VALUE: Record<string, string> = {
-    window: '11', app: 'Timetable', x: '40', y: '60', width: '640', height: '480', display: 'main', action: 'close', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
+    window: '11', app: 'Timetable', url: 'https://example.com/page', x: '40', y: '60', width: '640', height: '480', display: 'main', action: 'close', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
     query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', in: 'web', 'title-contains': 'Order form', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift', 'settle-ms': '900',

@@ -35,7 +35,8 @@ The CLI and MCP read `~/.config/clara-screen/policy.json` on startup if present.
     "com.apple.Terminal": "look",
     "com.example.bank.*": "hidden"
   },
-  "callers": { "docs-reader": "readonly" }
+  "callers": { "docs-reader": "readonly" },
+  "protectedHosts": ["intranet.example", "10.0.0.0/8"]
 }
 ```
 
@@ -59,8 +60,9 @@ The CLI and MCP read `~/.config/clara-screen/policy.json` on startup if present.
 - What is known of a box that was a password box is kept in the page itself, since nothing else outlives a connection. The first read of a document puts one property on it, under the symbol `Symbol.for('clara-screen.credential-fields')`, and sets one watcher, a `MutationObserver` on the document that is told of every change of a `type` attribute. Both stay for the life of the document. Any page script can list the property and call it, so a site can tell that this tool read the page, and can add a field to what is kept. It cannot take one away: after the first read, deleting, assigning and redefining the property all fail. The read runs in the page’s own world, though. A script that ran before the first read can blind it, with an object of its own under a symbol of that name, a replaced `WeakSet.prototype.has` or a `Symbol.for` that gives no key of that name twice: a shown password then prints as the screen shows it. After the first read that takes more. What was kept is found by its name among the document’s own symbols, whatever `Symbol.for` gives by then, so a script has to change how those are listed as well. Such a page learns nothing that it does not hold already. A read keeps what it notes, and sets the watcher, only under a key that has the name and that the page gives the same twice. Where it cannot, it leaves no property and no watcher, so a document has one of each however often it is read. One page gets more: a page that gives another key for every read and hides the document’s symbols as well gets one of each from every read.
 - That does not make every credential on a page unreadable. A box that was switched to show its text before the page was first read prints as the screen shows it, and so does a password that the page shows in a second box. The watcher hears a box while it is in the document: one that no read saw as a password box, and that the page switches while it is out of the document, may not be known when it comes back. A control that the page builds and that writes its value into its own text prints that text beside `secure filled`: what is withheld is the value, not what the page prints. A code or card box that the page does not mark prints, as do a card’s expiry and holder name. `desktop_ax` on a page bound to its window (`--cdp-window`) reads the accessibility tree and not the outline, and that tree withholds a password box while it is one and nothing else: a one-time code, a card number and a security code print there, and so does a password once it is shown. A screenshot shows what the page shows. A `desktop_cdp` call can read whatever a script can, and it is allowed wherever acting on the page is: only a profile that denies acting, such as `readonly`, or an app rule that makes the page look-only or hidden stops it, and a `prompt` rule puts it to a person first.
 - A hidden app’s content can still appear in another app, a notification or a browser tab, and hiding an app does not filter text it already put on the [clipboard](clipboard.md).
+- `protectedHosts` lists the hosts no page is opened on for an agent: host names, addresses and blocks of addresses. [Pages an agent opens](#pages-an-agent-opens) says how an entry is read and what the check does not catch.
 
-Each of `bundles`, `callers`, `trustTiers`, `profiles` and the legacy `apps` is an object, and so is the file. Given as anything else, such as a list of apps to hide, it stops the CLI and the MCP server with `bad_config`: read as empty, the list would hide none of them.
+Each of `bundles`, `callers`, `trustTiers`, `profiles` and the legacy `apps` is an object, and so is the file. Given as anything else, such as a list of apps to hide, it stops the CLI and the MCP server with `bad_config`: read as empty, the list would hide none of them. `protectedHosts` is a list of texts, and it stops them the same way when it is anything else or when one of its entries cannot be read: skipped, the entry would protect nothing.
 
 Inspect the actual binding and preview a decision from a checkout without opening a window.
 
@@ -74,6 +76,44 @@ The preview evaluates rules without requesting approval or acquiring a lease. It
 A key the file or one of its profiles does not take, such as a misspelt `defaultProfile`, stops the CLI and the MCP server with `bad_config`. A misspelt rule has no stricter reading to fall to: left unread, it is the default instead of the rule that was meant. The error names the key and the one it plainly meant. A key that begins with `$` or `_`, such as `$schema`, `$comment` or `_comment`, is yours: the file and a profile in it may carry them, and they are passed over.
 
 The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.
+
+## Pages an agent opens
+
+`desktop_open` with a `url` (CLI `open --url`) opens a web page in a browser window of the caller’s own. It is an act on the browser, decided as any act on that app is: a background act, or a foreground act with `activate`. A `look` or `hidden` rule on the browser refuses it. A `prompt` rule puts it to a person, who is told the host and the browser (`open example.com in Safari`) and nothing else of the address. The audit line holds the host too, never the path or the query. A stop and a locked screen refuse it as they refuse starting an app.
+
+The address is read once, by the parser browsers share, and the browser is given that reading and never the text as it came. These are refused before anything is asked of the browser or of a person, with `retryable: false`:
+
+| Refused | The error says | Why |
+| --- | --- | --- |
+| A scheme other than `http` and `https`, a user name or a password in the address, no host | `bad_request` with `detail.reason: "url_scheme_refused"` | `file:`, `javascript:` and an app’s own scheme do more than show a page |
+| This Mac in any spelling: `localhost` and the names under it, a loopback address however it is written (`127.1`, `0x7f.1`, `::ffff:127.0.0.1`), `0.0.0.0`, an address of one of its interfaces, one of its own names, and a name that resolves to any of those | `policy_denied` with `url_host_refused` and `detail.why: "this_mac"` | A page this Mac serves is often a tool that trusts whoever can reach it |
+| A link-local address (`169.254.0.0/16`, `fe80::/10`) | `policy_denied` with `url_host_refused` and `why: "link_local"` | Device setup pages and a cloud machine’s metadata service live there |
+| A host that `protectedHosts` covers | `policy_denied` with `url_host_refused`, `why: "protected_host"` and the entry in `detail.rule` | The policy file says so |
+
+An entry of `protectedHosts` is a host name, an address or a block of addresses.
+
+- A name (`intranet.example`) covers itself and every name under it (`wiki.intranet.example`). It is the name alone: no `*`, no period in front, no scheme, port, user name or path.
+- An address (`192.0.2.7`, `2001:db8::7`) covers that address, and a block (`10.0.0.0/8`, `2001:db8::/32`) the addresses in it. Either covers a name that resolves to it as well, and an IPv6 address that carries an IPv4 one (`::ffff:10.0.0.1`) is held against the IPv4 entries.
+- An address is compared by its number, not by how it is written, so `10.1` is `10.0.0.1` in the file and in a `url`.
+
+The check is made once, before the browser is asked. It does not see what happens after: a page that redirects to another host, or a name that resolves to another address by the time the browser asks. A name that does not resolve here is let through, since a browser may reach it another way (a proxy, or the resolver of a VPN), and a name that leads nowhere opens an error page. `protectedHosts` keeps an agent from asking for a host. It does not keep a page from getting there by itself.
+
+The browser is the app named by `app`, and Safari when none is named: the Mac’s default browser is not looked up, so a page never opens in a browser nobody named. It has to be one the helper can ask for a window: Safari and Safari Technology Preview, and of the Chromium family Google Chrome, Chromium, Microsoft Edge and Brave. Any other app is refused as `unavailable` with `detail.reason: "browser_unsupported"`, with that list, before anybody is asked to approve anything. When two copies of one browser run, the page goes to the one that has run longest.
+
+A new window is the caller’s only when the browser itself points at it. The Safari family is asked for a document on the page and for its front window straight after: exactly one window must be new, and it must be that one. The Chromium family is asked for an empty window and answers with its own id of it: the place it gives for that id must be the frame of exactly one new window, and only then is the page sent into it. When the window cannot be told for certain, the call is refused as `inconclusive` with `detail.reason: "open_url_unconfirmed"`: a window may be open, it is nobody’s, and the call is not to be sent again. Read the list of windows, and leave what is there to the person.
+
+The helper keeps the windows each caller opened, in memory. `desktop_windows` marks them `own: true` for the caller that opened them and for no other. What the helper lists beside a window is a mark, the SHA-256 of the caller’s id, and never the id, which is text from another client. A caller may have three such windows at a time. `CLARA_SCREEN_OWN_WINDOWS` sets another number from 1 to 64 for the CLI and the MCP server, and `ownWindows` does for an embedder. One more is refused with `detail.reason: "window_cap"` and the windows that count, until one of them is closed. With `reuse`, the default, the next page goes into the newest window the caller has in that browser, and no window is added. A helper that restarts has forgotten which windows were opened for whom. The windows stay where they are, they are nobody’s then, and they are the person’s to close. `own` is information: whether a caller may close a window is decided as [Window actions](architecture.md#window-actions) says, and a host that wants its callers to close only their own can hold them to the mark.
+
+The window is in the person’s own browser, so the rules of a held window apply to the whole browser while it opens:
+
+- Without `activate` nothing comes forward. The window that was the browser’s front one is put back in front of the new one, and `frontRestored: false` says when it could not be.
+- While the person is using that browser (it is the app in front, and there was input within the last five seconds) a new window is refused as `user_active` with `retryable: true`, since it would come up in front of theirs and take the keyboard for a moment.
+- A person can land in a window an agent opened: the Dock shows them the browser’s front window, whoever opened it. While they are using the browser, its front window is not sent a page, the caller’s own included, and no new window comes up. The page goes into another window the caller has there, or the call is refused as `user_active`.
+- That is as far as it goes. After five idle seconds the caller’s next page replaces what is in its window. A caller that wants no overlap names a browser the person does not use.
+- The page opens in the browser as the person has it: their profile and their sign-ins. An agent that can open a page there and act in its window acts on that site as the person.
+- A Chromium-family browser gives accessibility no page for a window that other windows cover wholly. The reply to the open says `occluded: true` with the windows in `occludedBy`, and `note` names the ways that work: move or resize the window so that part of it shows, or open the page with `activate`.
+
+The helper asks the browser through Apple events, and macOS allows those app by app, under Privacy & Security, Automation. The first page in a browser makes macOS ask the person whether Clara Screen may control it. That question never rides on a command: the helper first asks macOS whether it may, with a request that carries nothing for the browser, and every request it sends after that forbids a prompt of its own. So a person who answers late allows the next call and nothing that was waiting. A call that met the question is refused as `timeout` with `detail.reason: "automation_unanswered"` and `retryable: true` after fifteen seconds, with nothing sent. A no is `no_grant` with `detail.reason: "no_automation"`, and it holds until the person allows it in System Settings.
 
 ## Input and leases
 
