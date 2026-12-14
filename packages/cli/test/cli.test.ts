@@ -19,7 +19,7 @@ import { rmSync } from 'node:fs'
 import { headlessChrome, needsChrome } from '../../core/test/headless-chrome.ts'
 import { readMenuBar } from '../../core/test/menu-bar.ts'
 import { pointerModel } from '../../core/test/pointer-model.ts'
-import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, callerColour, decodeVla, encodeVla, parseAxText } from '../../core/src/index.ts'
+import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, callerColour, decodeVla, encodeVla, parseAxText, shown } from '../../core/src/index.ts'
 import type { BlockerInfo, HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
@@ -4255,6 +4255,32 @@ test('an opening act binds $new and $opened to one leased same-owner child throu
   await rt.session.close()
 })
 
+test('a batch goes on in the window it opened when its caller is listed as the window\'s holder the way every client is told a holder: the id on one short line', async () => {
+  // An id the helper gives another client only in part: a window list names a holder in 40 characters at most.
+  const id = `agent-${'7'.repeat(60)}`
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: id })
+  const child: Record<string, unknown> = { window: 22, bundle: 'com.apple.Mail', app: 'Mail', generation: 7 }
+  helper.act = f => { if (f.window === 11) helper.extraWindows.push(child); return { effect: 'changed' } }
+  helper.tree = () => ({ text: 'e4 AXButton "Choose"', refs: 1, generation: 7 })
+  // As the helper lists a window from the moment it is leased: with its holder's id, as it shows one.
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields = {}) => {
+    if (op === 'lease_set' && fields.window === 22) child.held_by = shown((fields.agent as { id: string }).id)
+    return request(op, fields)
+  }
+  const steps = [
+    { tool: 'desktop_act', args: { window: 11, act: 'click', target: 'point:10,20' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'press', target: 'ref:e4', waitMs: 0 } },
+    { tool: 'desktop_act', args: { window: '$opened', act: 'press', target: 'ref:e4', waitMs: 0 } },
+  ]
+  const batch = await callTool(rt, 'desktop_batch', { steps }) as any
+  assert.deepEqual([batch.ok, batch.completed, batch.results[2]?.window, child.held_by], [true, 3, 22, id.slice(0, 40)])
+  // Its own leases are listed to it the same way.
+  assert.deepEqual((await callTool(rt, 'desktop_lease') as { leases: { key: number; caller: string }[] }).leases.map(l => [l.key, l.caller]), [[11, id.slice(0, 40)], [22, id.slice(0, 40)]])
+  await rt.session.close()
+})
+
 test('transient resolution refuses missing, ambiguous, busy, replaced or stale children without sending input', async () => {
   for (const [scenario, code] of [['missing', 'timeout'], ['ambiguous', 'stale_ref'], ['held', 'busy'], ['generation', 'stale_generation'], ['owner', 'stale_ref']]) {
     const helper = new ScriptedHelper()
@@ -4516,7 +4542,7 @@ test('window CLI and MCP use a background window lease and surface adjusted read
 
 test('a window another client holds is busy over MCP, in a batch and from the command line, naming the holder and when its hold lapses', async () => {
   // What the helper answers on its socket while another client (a second MCP server, another command line) holds window 11.
-  const taken = { ok: false, error: 'not_leased', detail: 'window 11 is held by Agent Z through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 }
+  const taken = { ok: false, error: 'not_leased', detail: 'window 11 is held by "Agent Z" through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 }
   const busy = { code: 'busy', message: taken.detail, retryable: true, detail: { reason: 'other_client', holder: 'Agent Z', holderId: 'agent-z', expiresInMs: 42_000 } }
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)

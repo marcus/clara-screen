@@ -14,7 +14,7 @@ import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
-  SocketHelperPort, VlaBackend, callerColour, hexColour, parsePolicyConfig, refuseUnknownKeys, strayKeys,
+  SocketHelperPort, VlaBackend, callerColour, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
 import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
@@ -1354,7 +1354,8 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     }
     case 'desktop_lease': {
       const action = args.action ?? 'list'
-      if (action === 'list') return { leases: session.leases.all().map(l => ({ key: l.key, caller: l.caller.id, since: l.since, lastInput: l.lastInput })) }
+      // A host can put several callers in one session, so a holder is listed as another caller may read it.
+      if (action === 'list') return { leases: session.leases.all().map(l => ({ key: l.key, caller: listedAs(l.caller), since: l.since, lastInput: l.lastInput })) }
       const key = args.window === 'foreground' ? 'foreground' as const : windowOf(args)
       if (action === 'hold') { const lease = await session.hold(caller, key); return { held: true, key: lease.key, lease: lease.id } }
       if (action === 'release') {
