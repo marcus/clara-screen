@@ -512,6 +512,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private var stopped = false
   /// The text field that took the keyboard focus when this call opened the list: a dropdown's own search field.
   private var searchField: P.Element?
+  private var filterUncertain = false
   private var typedInto: (field: P.Element, old: String)?
   /// Why nothing was listed for the text: the field held it before this call wrote it there.
   private(set) var unlisted: ScreenError?
@@ -1041,6 +1042,18 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       stirredPage()
       return "typed"
     }
+    // A filter can arrive after its reply times out. Neither keys nor a cleanup write may race it.
+    func checkFilter(_ result: AXOutcome) throws {
+      try hooks.refuseDenied(result)
+      switch result {
+      case .ok, .unsupported: return
+      case .failed, .stillRunning:
+        filterUncertain = true
+        left()
+        throw ScreenError(.failed, "the filter write may have reached the field. Read the control before choosing again",
+                          retryable: false, extra: ["reason": "delivery_unknown"])
+      }
+    }
     // Behind, a field of a WebKit page that has the page's focus takes the text as its value. The page types it
     // there in place of what the field held and hears it as it hears keys: no key goes, no keyboard focus is
     // written, and the browser stays where it is. Not while the app names a password field as its keyboard focus:
@@ -1048,7 +1061,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     if !foreground, entersValueAsTyping(field), !platform.isFocusedSecure(pid: w.pid) {
       try hooks.willSend()
       let entered = platform.setValue(field, text, otherKind: false)
-      try hooks.refuseDenied(entered)
+      try checkFilter(entered)
       if case .unsupported = entered {} else {
         left(); typedInto = (field, before)
         if settle(300, holdsText) { return written(asTyping: true) }
@@ -1057,6 +1070,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     // The field's whole text is replaced through its selection where the field allows it: no key window is needed.
     try hooks.willSend()
     let replaced = platform.replaceTextViaSelection(field, text)
+    try checkFilter(replaced)
     if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
     if replaced == .ok, settle(300, holdsText) { return written(asTyping: false) }
     // Keys, where they reach this window, and only into a field that is empty. What a field holds is replaced,
@@ -1199,6 +1213,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   }
 
   func dismiss(afterChoice: Bool) -> Bool {
+    if filterUncertain { return ownMenu() == nil && !pageListUp() }
     // A menu this call opened holds the keyboard until it closes: cancelled through accessibility, in the background.
     for _ in 0..<2 {
       guard let menu = ownMenu() else { break }

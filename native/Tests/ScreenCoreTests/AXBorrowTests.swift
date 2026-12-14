@@ -1539,6 +1539,22 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(atKeys, 7)
   }
 
+  func testChooseStopsAfterAnUncertainFilterWrite() {
+    for selection in [false, true] {
+      setUp()
+      comboPage(["Inside cabin", "Suite"], chromium: selection)
+      let unknown = AXOutcome.failed("AXError -25204")
+      if selection { mac.selectionResult = unknown } else { mac.setResult = unknown }
+      let e = error { try self.choose("combo", "Suite") }
+      XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+      XCTAssertEqual(e?.retryable, false)
+      XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") || $0.hasPrefix("replace-selection ") },
+                     [selection ? "replace-selection combo Suite" : "set combo Suite"])
+      XCTAssertFalse(mac.log.contains("focus combo"))
+      XCTAssertEqual(typed(), "")
+    }
+  }
+
   func testAFieldOfAWebKitPageIsNotGivenTheKeyboardFocusFromTheBackground() throws {
     // A browser on WebKit comes to the front when a field of its page is given the keyboard focus through
     // accessibility. A background route does not take the front: the focus is not written, nothing is typed, and
