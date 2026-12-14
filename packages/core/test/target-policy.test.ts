@@ -12,7 +12,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
   const state = {
     ref: 'e1', label: 'Send', generation: 1, missing: false, secure: false, host: 'example.test', approvals: [] as ApprovalRequest[],
     classified: [] as TargetFacts[], audit: [] as AuditEntry[], change: () => {},
-    reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[],
+    reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[], leases: [] as Record<string, unknown>[],
     emit: (_event: HelperEvent): void => {},
     tree: undefined as (() => string) | undefined,
   }
@@ -39,6 +39,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
         return { text: 'selection', restoration: 'restored', clipboard_changed: true }
       }
       if (op === 'act') state.acts.push(fields)
+      if (op === 'lease_set') state.leases.push(fields)
       return {}
     },
   }
@@ -194,6 +195,29 @@ test('a click in picture pixels is described, approved and sent at one window po
   f.session.shots.add({ id: 'shot_c', caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 2 })
   const intent = await f.session.intent(caller, { verb: 'click', window: 1, target: { shotPoint: { shot: 'shot_c', x: 50, y: 40 } } })
   assert.deepEqual([intent.ok, intent.error?.code, intent.attempts.length, f.approvals.length, f.acts.length], [false, 'stale_shot', 1, 4, 2])
+  await f.session.close()
+})
+
+test('under a classifier a picture that went stale during the question is refused before the foreground is asked for', async () => {
+  const f = fixture('act.sensitive')
+  const foreground = () => f.leases.filter(l => l.foreground === true).length
+  const picture = (id: string) => f.session.shots.add({ id, caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 2 })
+  const click = (shot: string) => f.session.act(caller, { window: 1, act: 'click', target: { shot, x: 50, y: 40 }, method: 'foreground' })
+  // With nobody touching the window, the foreground is asked for after the yes, and the click goes out.
+  picture('shot_a')
+  await click('shot_a')
+  assert.deepEqual([f.approvals.length, foreground(), f.acts.length], [1, 1, 1])
+  // The owner scrolls the window while the question is up: the helper is not asked for the foreground at all.
+  await new Promise(r => setTimeout(r, 5))
+  picture('shot_b')
+  f.change = () => f.emit({ event: 'user_input', kind: 'scroll', window: 1, pid: 2 })
+  await assert.rejects(click('shot_b'), { code: 'stale_shot' })
+  assert.deepEqual([f.approvals.length, foreground(), f.acts.length], [2, 1, 1])
+  // An intent is held to the same.
+  await new Promise(r => setTimeout(r, 5))
+  picture('shot_c')
+  const intent = await f.session.intent(caller, { verb: 'click', window: 1, target: { shotPoint: { shot: 'shot_c', x: 50, y: 40 } }, strategy: 'foreground' })
+  assert.deepEqual([intent.ok, intent.error?.code, f.approvals.length, foreground(), f.acts.length], [false, 'stale_shot', 3, 1, 1])
   await f.session.close()
 })
 

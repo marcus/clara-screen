@@ -1387,6 +1387,8 @@ export class DesktopSession {
       if (!guarded) stillGood()
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
+        // A picture that went stale while a person was asked is refused before the foreground is asked for.
+        stillGood()
         await this.announce(lease)
         if (foreground) leave = await this.enterForeground(caller, facts.act)
         stillGood()
@@ -1627,6 +1629,8 @@ export class DesktopSession {
       surface: this.registry.surface,
       helper: guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, routeForeground)
+        // As for an act: stale after the answer is refused before the foreground is asked for.
+        stillGood()
         await this.announce(lease)
         if (routeForeground && !guardedLeave) {
           guardedLeave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
