@@ -631,12 +631,21 @@ export interface OpenUrlOptions {
   reuse?: boolean
   /** The browser is about to be brought forward: its front window is not put back, and a person who is using it does not hold the call back. */
   activate?: boolean
+  /**
+   * The token of the caller's launch watch (`watchLaunch`). The helper arms the watch anew under it right before
+   * it asks the browser for anything that may bring the browser forward, so that what the watch sees is told to
+   * whoever listens under that token, however long the open waited first.
+   */
+  launch?: string
 }
 export interface OpenUrlReply {
   window: WindowInfo & { heldBy?: string }
   reused: boolean
   family?: string
-  /** Whether the window that was the browser's front one is its front one again. Missing when there was none to put back. */
+  /**
+   * Whether the window that was the browser's front one is its front one again. Missing when there was none to put
+   * back. False also for a browser that is not the app in front: its windows are left in the order they have.
+   */
   frontRestored?: boolean
   /** The window is wholly covered by the windows in `occludedBy`. */
   occluded?: true
@@ -740,7 +749,7 @@ export class HelperClient {
   async openUrl(options: OpenUrlOptions): Promise<OpenUrlReply> {
     await this.requireOpenUrl()
     const agent = { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' }
-    const reply = await this.request('open_url', defined({ bundle: options.bundle, url: options.url, agent, cap: options.cap, reuse: options.reuse, activate: options.activate || undefined }), OPEN_URL_MS)
+    const reply = await this.request('open_url', defined({ bundle: options.bundle, url: options.url, agent, cap: options.cap, reuse: options.reuse, activate: options.activate || undefined, launch: options.launch }), OPEN_URL_MS)
     if (!reply.window || typeof reply.window !== 'object') throw new ScreenRefusal('unavailable', 'the helper answered an open without the window', { retryable: false, detail: { reason: 'delivery_unknown', op: 'open_url' } })
     return {
       window: this.windowTold(reply.window), reused: reply.reused === true,
@@ -762,6 +771,8 @@ export class HelperClient {
       }
     })
     return {
+      /** What the helper's events about this watch are told by. An open of a page hands it on (`OpenUrlOptions.launch`). */
+      token: launch,
       // Events go out before the reply. Keep the helper's bounded watch running after a fast open.
       check: async () => {
         if (focusRestored === undefined) await this.request('watch_launch', { launch })

@@ -73,6 +73,10 @@ public final class LeaseTable {
   private struct SwitchInput { let at: Date; let click: Bool; var placed: Bool; var pid: Int32? }
   private var switchInputs: [SwitchInput] = []
   private var _armed = true
+  /// When everything was stopped last, and each agent. What began before a stop and waited (for a person, for
+  /// its turn, for an app) does not go on after it, re-armed since or not (`stopSince`).
+  private var stoppedAt: Date?
+  private var agentStoppedAt: [String: Date] = [:]
 
   public init() {}
 
@@ -184,8 +188,12 @@ public final class LeaseTable {
   /// end, while all of it is still held. Input in flight ends when its lease does, and its client says that the
   /// person stopped the agent only if it has heard so by then. Told afterwards, it can say no more than that a
   /// lease went (`not_leased`). `announce` writes to sockets, so it is never called under the lock.
-  public func stop(agent id: String, announce: ([Lease]) -> Void) -> [Lease] {
-    announce(lock.withLock { leases.values.filter { $0.agent.id == id } })
+  public func stop(agent id: String, now: Date = Date(), announce: ([Lease]) -> Void) -> [Lease] {
+    let held: [Lease] = lock.withLock {
+      agentStoppedAt[id] = now
+      return leases.values.filter { $0.agent.id == id }
+    }
+    announce(held)
     return clear(agent: id)
   }
 
@@ -201,7 +209,8 @@ public final class LeaseTable {
   /// everything is still held and input is still taken, as for a stop on one agent: a client that reads the end of
   /// its input has read of the stop by then, and says it as that stop. It writes to sockets, so it is never called
   /// under the lock.
-  public func stop(announce: () -> Void = {}) -> [Lease] {
+  public func stop(now: Date = Date(), announce: () -> Void = {}) -> [Lease] {
+    lock.withLock { stoppedAt = now }
     announce()
     return lock.withLock {
       _armed = false
@@ -211,6 +220,25 @@ public final class LeaseTable {
     }
   }
   public func arm() { lock.withLock { _armed = true } }
+
+  /// Why something that began at `since` for an agent goes no further, or nil: screen control is stopped, or it
+  /// or the agent was stopped at or after `since`. A call that waits before it sends (for a person to answer
+  /// macOS, for its turn, for an app) asks this again before each thing it sends: what held when it began says
+  /// nothing of now, and a stop that screen control was re-armed after holds what was under way all the same.
+  /// `shown` is the agent's name as a message gives it.
+  public func stopSince(_ since: Date, agent: String, shown: String) -> ScreenError? {
+    lock.withLock {
+      if !_armed { return ScreenError(.stopped, "screen control is stopped") }
+      if let at = stoppedAt, at >= since {
+        return ScreenError(.stopped, "The user stopped screen control while this was under way, and nothing more is sent for it. Start again once screen control is re-armed",
+                           retryable: false, extra: ["reason": "all_stopped"])
+      }
+      if let at = agentStoppedAt[agent], at >= since {
+        return ScreenError(.stopped, "The user stopped \(shown)", retryable: false, extra: ["reason": "agent_stopped"])
+      }
+      return nil
+    }
+  }
 
   /// May `leaseID` send input to `window` now? Foreground input also needs the foreground lease, held by the same agent.
   public func check(lease leaseID: String?, window: UInt32, foreground: Bool, now: Date) throws -> Lease {

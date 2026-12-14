@@ -597,7 +597,10 @@ export interface OpenResult {
   reused?: boolean
   /** With `url`: the browser was not running and was started for the page. The windows it showed by itself are not the caller's. */
   started?: true
-  /** With `url`: false when the window that was the browser's front one, a person's, could not be put back in front of the new one. */
+  /**
+   * With `url`: false when the new window is in front of the window that was the browser's front one, a person's.
+   * A browser that is not the app in front is left that way; one that is did not put the window back.
+   */
   frontRestored?: false
   /** With `url`: the window is wholly covered by the windows in `occludedBy`, as a capture of it would say. */
   occluded?: true
@@ -1059,6 +1062,16 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
 function unconfirmedOpen(error: unknown): unknown {
   if (!(error instanceof ScreenRefusal) || error.detail?.reason !== 'open_url_unconfirmed') return error
   return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
+}
+
+/**
+ * The refusal of a page with what the focus watch saw while the browser was asked: it came in front of the
+ * person's app, and `focusRestored` says whether that app has the front again. Nothing is added when the watch saw
+ * nothing.
+ */
+function withFront(error: unknown, restored: boolean | undefined): unknown {
+  if (!(error instanceof ScreenRefusal) || restored === undefined) return error
+  return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, tookFocus: true, focusRestored: restored } })
 }
 
 /**
@@ -1982,8 +1995,11 @@ export class DesktopSession {
    * a window may be open, it is nobody's, and the call is not to be sent again. The caller's windows are counted
    * (`SessionOptions.ownWindows`), listed with `own: true` for it alone, and kept by the helper in memory.
    *
-   * Without `activate` nothing comes forward: the browser's own front window is put back in front of the new one,
-   * and while a person is using that browser a new window is refused `user_active` instead. With `activate` the
+   * Without `activate` the browser is not asked to come forward. Making a window may bring it forward all the same
+   * (by its source the Chromium family does), so the helper refuses a new window `user_active` while the person is
+   * in its way, and watches for the browser under this call's launch watch from right before it asks for the
+   * window: what the watch saw is in the reply, and in the refusal of a call that got that far. Only a browser
+   * that is the app in front has its own front window put back in front of the new one. With `activate` the
    * browser comes forward with the page, under the foreground lease. A browser that is not running is started
    * first, as `open` starts any app; the windows it shows by itself are a person's.
    */
@@ -2026,13 +2042,21 @@ export class DesktopSession {
     const cap = typeof asked === 'number' && Number.isFinite(asked) ? Math.min(64, Math.max(1, Math.floor(asked))) : OWN_WINDOWS
     const limit = Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS)
     using watch = activate ? undefined : await helper.watchLaunch(bundle, caller)
-    /** The helper is asked for the page. One that was just started may not be ready to be asked: nothing was sent, and it is asked again. */
+    // Whether the helper was asked for the page. From then on the browser may have come forward, whatever the answer.
+    let handed = false
+    /**
+     * The helper is asked for the page. One that was just started may not be ready to be asked: nothing was sent,
+     * and it is asked again. The watch that was armed above is over by the time a browser that had to be started,
+     * or one that is slow, makes its window, so the helper is given its token and arms it anew right before it asks
+     * the browser for anything that may bring the browser forward.
+     */
     const ask = async (): Promise<OpenUrlReply> => {
       const deadline = this.now() + limit
       for (;;) {
         await this.launchStop(caller)
         try {
-          return await helper.openUrl({ bundle, url: address.href, agent: caller, cap, reuse: request.reuse !== false, activate })
+          handed = true
+          return await helper.openUrl({ bundle, url: address.href, agent: caller, cap, reuse: request.reuse !== false, activate, ...(watch ? { launch: watch.token } : {}) })
         } catch (error) {
           const early = !browser.running && error instanceof ScreenRefusal && NOT_READY.includes(error.detail?.reason) && this.now() < deadline
           if (!early) throw error
@@ -2059,10 +2083,19 @@ export class DesktopSession {
       // A browser that was running comes forward now, with the page in its front window.
       if (activate && browser.running) await launcher.launch(app, { activate: true })
     } catch (error) {
-      await watch?.cancel()
-      const refusal = unconfirmedOpen(error)
+      // Before the helper was asked there is nothing for the watch to see. Once it was, the browser may have come
+      // forward whatever the answer: the watch is looked at and left to run, so that the front goes back to the
+      // person's app, and what it saw is said with the refusal.
+      const seen = handed ? await watch?.check().catch(() => undefined) : undefined
+      if (!handed) await watch?.cancel()
+      const refusal = withFront(unconfirmedOpen(error), seen)
       const unknown = refusal instanceof ScreenRefusal && (refusal.code === 'inconclusive' || refusal.detail?.reason === 'delivery_unknown')
-      this.record('screen.open', caller, { actionClass, bundle, effect: unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal), detail: { app, host: address.host, activate } })
+      // A refusal that names a window says one of this caller's is there, with or without the page.
+      const named = refusal instanceof ScreenRefusal && typeof refusal.detail?.window === 'number' ? { window: refusal.detail.window } : {}
+      this.record('screen.open', caller, {
+        actionClass, bundle, effect: unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal),
+        detail: { app, host: address.host, activate, ...named, ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
+      })
       throw refusal
     } finally { await leave?.() }
     const restored = await watch?.check()

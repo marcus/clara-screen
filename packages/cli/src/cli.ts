@@ -60,7 +60,10 @@ Commands
                                         --app names another browser (Chrome, Chromium, Edge, Brave). window is that window,
                                         which windows marks own; reused: the page went into the one opened there before
                                         (--no-reuse asks for a new one; three of its own at most, CLARA_SCREEN_OWN_WINDOWS)
-                                        nothing comes forward without --activate, and the browser's front window is put back
+                                        without --activate the browser is not asked to come forward. a new window can bring a
+                                        Chromium-family browser forward all the same, so it waits for five idle seconds
+                                        (user_active), and unexpectedActivation says when it happened. frontRestored: false:
+                                        the new window is in front of the browser's others, as in a browser that is behind
                                         occluded: the window is wholly covered, and a Chromium-family browser then has no page
                                         to read. only http and https; this Mac, link-local addresses and the policy file's
                                         protectedHosts are refused. the first open in a browser makes macOS ask a person
