@@ -926,13 +926,20 @@ test('an act that may not paste goes as asked to a helper that reads paste false
   for (const text of [address, 'Zo\u00eb Harbour', 'caf\u00e9', '\u{1F6F3} 07:40']) {
     const front = await send({ set_value_keys: true }, { ...field, act: 'type', text, paste: false, method: 'foreground' })
     assert.deepEqual([front.sent, front.refused?.code, front.refused?.retryable, front.refused?.detail], [[], 'unavailable', false, { reason: 'needs_clipboard', helperVersion: '0.2.0' }], text)
-    assert.match(front.refused!.message, /^the running Clara Screen helper \(0\.2\.0\) pastes this text when it is sent in front .* nothing was sent\. Send it with method event .*, or allow the clipboard class for this caller, or update the app$/)
+    assert.match(front.refused!.message, /^the running Clara Screen helper \(0\.2\.0\) may paste this text when it is sent in front .* nothing was sent\. Send it with method event \(strategy event for an intent\), which types it in the background, or in front in pieces with each @ and each letter outside ASCII as a piece of its own, which is typed, or allow the clipboard class for this caller, or update the app$/)
     assert.ok(!front.refused!.message.includes(text), 'the text is never in a refusal')
     const value = await send({ set_value_keys: true }, { ...field, act: 'set_value', text, paste: false, method: 'foreground' })
     assert.deepEqual([value.sent, value.refused?.detail?.reason], [[], 'needs_clipboard'], text)
   }
-  // Text it types there goes as asked: plain ASCII, one character, and text with a Tab or a Return in it.
-  for (const text of [plain, '@', '\u00e9', `${address}\n`, `${address}\tAda`, '']) {
+  // Text it types there goes as asked: plain ASCII, one character, and text with a Tab or a Return in it. One
+  // character is what the helper counts as one: a code point, also one of two units, and one with accents, a
+  // variation selector or a skin tone on it. Two letters are two, and so is an accent after something it does not
+  // join (a character that takes no width is a control to the helper), or with a second character after it.
+  for (const text of ['\u00e9\u00e9', 'e\u0301@', '\u200b\u0301']) {
+    const front = await send({ set_value_keys: true }, { ...field, act: 'type', text, paste: false, method: 'foreground' })
+    assert.deepEqual([front.sent, front.refused?.detail?.reason], [[], 'needs_clipboard'], JSON.stringify(text))
+  }
+  for (const text of [plain, '@', '\u00e9', '\u{1F6F3}', 'e\u0301', 'e\u0301\u0302', '@\u0301', '\u2764\ufe0f', '\u{1F44D}\u{1F3FD}', `${address}\n`, `${address}\tAda`, '']) {
     const front = await send({ set_value_keys: true }, { ...field, act: 'type', text, paste: false, method: 'foreground' })
     assert.deepEqual([front.sent.length, front.refused, front.result?.pasteWithheld], [1, undefined, undefined], JSON.stringify(text))
   }
@@ -945,6 +952,107 @@ test('an act that may not paste goes as asked to a helper that reads paste false
   assert.deepEqual(allowed.sent, [{ ...field, act: 'type', text: address, method: 'foreground' }])
   const auto = await send({}, { ...field, act: 'set_value', text: address })
   assert.deepEqual([auto.sent, auto.result?.pasteWithheld], [[{ ...field, act: 'set_value', text: address }], undefined])
+})
+
+test('a text that goes by keys is waited for as long as its keys may take: at 5 ms a character, 6,000 characters were the fewest that outlasted the 30 s every act had', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // A helper that types as the app does by its source, 5 ms a character, and takes a millisecond more to answer.
+  // One text it never answers.
+  let taken = 0
+  const helper = await socketHelper(async message => {
+    if (message.op === 'hello') return { ok: true, capabilities: { act_no_paste: true, set_value_keys: true } }
+    if (message.op !== 'act') return { ok: true }
+    taken += 1
+    if (String(message.text).startsWith('quiet')) return undefined
+    await new Promise(r => setTimeout(r, String(message.text).length * 5 + 1))
+    return { ok: true, method_used: 'event', effect: 'changed' }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  const client = new HelperClient(port)
+  const turns = async (until: () => boolean) => { for (let i = 0; i < 2_000 && !until(); i += 1) await new Promise<void>(r => setImmediate(r)) }
+  // A call, once the scripted helper has it, and what it had said after the clock moved on by so much.
+  const begin = async (call: Promise<unknown>) => {
+    const state: { said?: string } = {}
+    const before = taken
+    void call.then(() => { state.said = 'answered' }, (e: ScreenRefusal) => { state.said = `${e.code} ${String(e.detail?.reason)}: ${e.message}` })
+    await turns(() => taken > before)
+    assert.equal(taken, before + 1, 'the act reached the helper')
+    return state
+  }
+  const after = async (state: { said?: string }, ms: number) => { t.mock.timers.tick(ms); await turns(() => state.said !== undefined); return state.said }
+  const lost = (seconds: number) => `timeout delivery_unknown: Clara Screen did not answer the act within ${seconds} s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again`
+  const typed = (length: number, start = '') => ({ act: 'type' as const, window: 7, text: start.padEnd(length, 'x') })
+  try {
+    // The wait every request has, which was the wait of every act: 5,999 characters are typed and answered before
+    // it ends, and 6,000 are not. The helper has sent the last key by then, and the caller is told that nobody knows.
+    assert.equal(await after(await begin(port.request('act', typed(5_999))), 29_996), 'answered')
+    assert.equal(await after(await begin(port.request('act', typed(6_000))), 30_000), lost(30))
+    // The same text through the client: the wait is 30 s and 12 ms a character, so the answer is the helper's.
+    assert.equal(await after(await begin(client.act(typed(6_000))), 30_001), 'answered')
+    // 10,000 characters are the most the helper takes in one act.
+    assert.equal(await after(await begin(client.act(typed(10_000))), 50_001), 'answered')
+    // A value that policy keeps from being pasted, in a field that ignores what accessibility writes: the repair
+    // types it, at the same pace.
+    assert.equal(await after(await begin(client.act({ act: 'set_value', window: 7, target: { ref: 'e5' }, text: 'x'.repeat(10_000), paste: false })), 50_001), 'answered')
+    // A helper that does not answer is given up on once the keys have had their time, and not a millisecond before.
+    const silent = await begin(client.act(typed(6_000, 'quiet')))
+    assert.equal(await after(silent, 101_999), undefined)
+    assert.equal(await after(silent, 1), lost(102))
+  } finally { port.close(); await helper.close() }
+})
+
+test('the wait and the lease of an act cover its keys: 12 ms a character and 60 ms more for a Tab or a Return, for an act that can type', async () => {
+  // A port that remembers how long each act was to be waited for. None: the wait every request has.
+  class Timed extends MemoryHelper {
+    waits: (number | undefined)[] = []
+    override async request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
+      if (op === 'act') this.waits.push(timeoutMs)
+      return super.request(op, fields)
+    }
+  }
+  const port = new Timed()
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, act_no_paste: true, set_value_keys: true } }
+  const client = new HelperClient(port)
+  const kept: unknown[][] = []
+  client.keepLease = async (...asked) => { kept.push([...asked, port.of('act').length]) }
+  const field = { window: 11, target: { ref: 'e5' }, lease: 'L1' }
+  const wait = async (request: Parameters<HelperClient['act']>[0], timeoutMs?: number) => { await client.act(request, timeoutMs); return port.waits.at(-1) }
+
+  // An act that types nothing has the wait it had, and nobody is asked about its lease.
+  assert.deepEqual([await wait({ ...field, act: 'press' }), await wait({ ...field, act: 'keys', keys: ['cmd+a'] }), await wait({ ...field, act: 'type', text: '' }), kept], [undefined, undefined, undefined, []])
+  // A text: by its length, whatever is in it, and by the Tabs and Returns in it. A line ending of two characters is one Return.
+  assert.equal(await wait({ ...field, act: 'type', text: 'Hello' }), 30_060)
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), method: 'event' }), 102_000)
+  assert.equal(await wait({ ...field, act: 'type', text: 'a\tb\r\nc\n' }), 30_000 + 7 * 12 + 3 * 60)
+  // The lease is asked about before the act goes, with the time of the keys, and whether the act goes in front.
+  assert.deepEqual(kept, [['L1', 60, false, 3], ['L1', 72_000, false, 4], ['L1', 264, false, 5]])
+  kept.length = 0
+  assert.equal(await wait({ ...field, act: 'type', text: 'Hello', method: 'foreground' }), 30_060)
+  assert.deepEqual(kept, [['L1', 60, true, 6]])
+  // A value can go by keys under every method but ax, the plain write, which sends none.
+  for (const method of [undefined, 'auto', 'event', 'foreground'] as const) {
+    assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), ...(method ? { method } : {}) }), 102_000, String(method))
+  }
+  assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), method: 'ax' }), undefined)
+  // So does a text under it: accessibility puts it in at once.
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), method: 'ax' }), undefined)
+  // Ten minutes of keys at most. Within the 10,000 characters the helper takes in one act, only a text of Tabs and Returns comes to that.
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(10_000) }), 30_000 + 120_000)
+  assert.equal(await wait({ ...field, act: 'type', text: '\n'.repeat(10_000) }), 30_000 + 600_000)
+  // A helper from before `paste: false` gets a value as the plain write: no key, and the wait it had.
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+  assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), paste: false }), undefined)
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), paste: false }), 102_000)
+  // A wait the caller of the client names is the wait, and an act that names no lease asks nobody.
+  kept.length = 0
+  assert.equal(await wait({ ...field, act: 'type', text: 'Hello' }, 1_234), 1_234)
+  assert.equal(await wait({ window: 11, act: 'type', text: 'Hello' }), 30_060)
+  assert.deepEqual(kept.map(k => k.slice(0, 3)), [['L1', 60, false]])
+  // A lease that cannot be made to last ends the act before it is sent.
+  client.keepLease = async () => { throw new ScreenRefusal('not_held', 'the lease ended before the helper could grant it') }
+  const acts = port.of('act').length
+  await assert.rejects(client.act({ ...field, act: 'type', text: 'Hello' }), refusal('not_held'))
+  assert.equal(port.of('act').length, acts)
 })
 
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {

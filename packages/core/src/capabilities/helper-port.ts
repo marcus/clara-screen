@@ -20,6 +20,45 @@ export const HELPER_PROTOCOL_VERSION = 1
 const REQUEST_MS = 30_000
 /** A foreground lease may wait for a person to answer the handoff prompt, which the helper gives a minute. */
 export const FOREGROUND_LEASE_MS = 65_000
+/**
+ * What the keys of a typed text are given for each character, on top of the wait every request has. By its source
+ * the helper types a character in 5 ms (it waits 1 ms after the key goes down and 4 ms after it comes up) and looks
+ * at the window once in eight characters, which comes to about 6 ms with the app's answers. This is twice that, so
+ * a busy Mac and an app that is slow to answer a look fit in it.
+ */
+const KEY_MS = 12
+/** What a Tab or a Return is given on top: the helper waits 30 ms after one and looks where the keyboard went. */
+const FOCUS_KEY_MS = 60
+/**
+ * The most that is added to a wait for keys, however long the text. The helper takes at most 10,000 characters in
+ * one act, which is two minutes at KEY_MS: only a text that is mostly Tabs and Returns reaches this.
+ */
+const KEYS_MOST_MS = 10 * 60_000
+
+/**
+ * How long the keys of an act may take, for the wait and for the lease the act goes under: nothing for an act that
+ * types no text. A `type` goes by keys unless the helper pastes it. A `set_value` does under `event` and in front,
+ * and under `auto` where the field ignored what accessibility wrote, which is not known before it is sent. Under
+ * `ax` both write through accessibility and send no key.
+ */
+export function keysMs(request: Pick<ActRequest, 'act' | 'method' | 'text'>): number {
+  if ((request.act !== 'type' && request.act !== 'set_value') || request.method === 'ax') return 0
+  const text = request.text ?? ''
+  // The helper sends a line ending of two characters as one Return.
+  const moves = text.match(/\r\n|[\t\n\r]/g)?.length ?? 0
+  return Math.min(text.length * KEY_MS + moves * FOCUS_KEY_MS, KEYS_MOST_MS)
+}
+
+/**
+ * Whether a text is one character as the helper counts them, which no release pastes: one code point, or a letter,
+ * a digit, a mark of punctuation, a symbol or a space with nothing after it but accents (U+0300 to U+036F),
+ * variation selectors and emoji skin tones, which join what they follow under every version of the rules a helper
+ * can run with. A flag, an emoji joined of several or a syllable joined in another way can be one character there
+ * and counts as more here: that costs a refusal, never a paste.
+ */
+function oneCharacter(text: string): boolean {
+  return [...text].length === 1 || /^[\p{L}\p{N}\p{P}\p{S}\p{Zs}][\u0300-\u036f\ufe00-\ufe0f\u{1f3fb}-\u{1f3ff}]+$/u.test(text)
+}
 const MAX_LINE = 32 * 1024 * 1024
 
 export type HelperReply = Record<string, any>
@@ -711,6 +750,13 @@ export class HelperClient {
   private openers = new Map<number, string>()
   /** Helpers that said they keep a front watch and then refused one, by what their hello said they can do. */
   private noFrontWatch = new WeakSet<object>()
+  /**
+   * Asked before an act whose text may go by keys, with the time those keys may take (`keysMs`): whoever told the
+   * helper about the act's lease has it last that long there, and the foreground lease too for an act in front.
+   * The helper ends input under a lease that has run out, at the next key, and a session tells it about a lease
+   * for a minute at a time.
+   */
+  keepLease?: (lease: string, keysMs: number, foreground: boolean) => Promise<void>
   constructor(port: HelperPort, options: HelperClientOptions = {}) { this.port = port; this.systemChrome = options.systemChrome !== false }
 
   request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
@@ -956,9 +1002,13 @@ export class HelperClient {
    * before the field would paste all the same, so it gets the act by a method under which no released helper
    * pastes: a `type` under `auto` goes as `event`, a `set_value` under `auto` as `ax` (the plain write, with no
    * repair). `ax` and `event` never paste and go as asked. `foreground` has no such stand-in: there such a helper
-   * pastes a text of more than one character that holds an `@` or a letter outside ASCII and no Tab or Return (a
-   * `set_value` only since `set_value_keys`). For that text nothing is sent, and the refusal says why and names
-   * the ways that work (`reason: needs_clipboard`, not retryable); any other text goes as asked.
+   * can paste a text of more than one character that holds an `@` or a letter outside ASCII and no Tab or Return
+   * (a `set_value` only since `set_value_keys`). For that text nothing is sent, and the refusal says why and names
+   * the ways that work (`reason: needs_clipboard`, not retryable); any other text goes as asked. Whether it would
+   * paste is the helper's to see (a text control has the keyboard, the app has Edit > Paste, macOS lets it read
+   * the pasteboard), so the host goes by the text alone and refuses some that would have been typed. The helper
+   * counts characters where `length` counts units of two bytes, so the text is counted as the helper counts it
+   * (`oneCharacter`).
    */
   protected async prepareAct(request: ActRequest): Promise<ActRequest> {
     if (request.paste !== false || (request.act !== 'type' && request.act !== 'set_value')) return request
@@ -968,10 +1018,10 @@ export class HelperClient {
     if (method === 'auto') return { ...request, method: request.act === 'type' ? 'event' : 'ax' }
     const text = request.text ?? ''
     const pasted = method === 'foreground' && (request.act === 'type' || hello.capabilities?.set_value_keys === true)
-      && text.length > 1 && /@|[^\x00-\x7f]/.test(text) && !/[\t\r\n]/.test(text)
+      && !oneCharacter(text) && /@|[^\x00-\x7f]/.test(text) && !/[\t\r\n]/.test(text)
     if (!pasted) return request
     const version = typeof hello.helper_version === 'string' ? ` (${hello.helper_version})` : ''
-    throw new ScreenRefusal('unavailable', `the running Clara Screen helper${version} pastes this text when it is sent in front (it holds an @ or a letter outside ASCII) and is older than paste: false, which would have it typed. This caller's policy does not allow the clipboard, so nothing was sent. Send it with method event (strategy event for an intent), which types it in the background, or allow the clipboard class for this caller, or update the app`, {
+    throw new ScreenRefusal('unavailable', `the running Clara Screen helper${version} may paste this text when it is sent in front (it holds an @ or a letter outside ASCII) and is older than paste: false, which would have it typed. This caller's policy does not allow the clipboard, so nothing was sent. Send it with method event (strategy event for an intent), which types it in the background, or in front in pieces with each @ and each letter outside ASCII as a piece of its own, which is typed, or allow the clipboard class for this caller, or update the app`, {
       retryable: false, detail: { reason: 'needs_clipboard', ...(typeof hello.helper_version === 'string' ? { helperVersion: hello.helper_version } : {}) },
     })
   }
@@ -980,7 +1030,10 @@ export class HelperClient {
     const { settleMs, ...rest } = await this.prepareAct(request)
     const standsIn = rest.method !== request.method
     const typesOver = standsIn && (await this.hello()).capabilities?.set_value_keys === true
-    const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs)
+    // A text that goes by keys takes its time. The lease the act goes under is made to last it, and so is the wait.
+    const keys = keysMs(rest)
+    if (keys && rest.lease) await this.keepLease?.(rest.lease, keys, rest.method === 'foreground')
+    const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs ?? (keys ? REQUEST_MS + keys : undefined))
       .catch(error => { throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error })
     const blockedBy = blockedByOf(reply.blocked_by)
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined

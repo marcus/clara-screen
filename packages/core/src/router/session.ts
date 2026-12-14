@@ -1210,6 +1210,8 @@ export class DesktopSession {
   private usedAt = new Map<number, number>()
   private watchingSince?: number
   private unsubscribe?: () => void
+  /** What this session gave the helper client to ask before an act that types: see `lastTheKeys`. */
+  private keepLease?: (lease: string, keysMs: number, foreground: boolean) => Promise<void>
   private sensitive: Set<string>
   /** Callers inside `withForegroundHold`: how deep, the pictures taken meanwhile, and whether the hold took the foreground lease and so gives it back. */
   private foregroundHolds = new Map<string, ForegroundHold>()
@@ -1243,6 +1245,8 @@ export class DesktopSession {
       // A preference that is on by default: only an explicit `false`, here or in the policy file, switches it off.
       if (options.systemChrome !== undefined) helper.systemChrome = options.systemChrome
       else if (!this.policy.systemChrome) helper.systemChrome = false
+      this.keepLease = (lease, keysMs, foreground) => this.lastTheKeys(lease, keysMs, foreground)
+      helper.keepLease = this.keepLease
       this.unsubscribe = helper.port.onEvent(event => {
         if (event.event === 'user_input') {
           this.lastUserInput = this.now()
@@ -1360,6 +1364,8 @@ export class DesktopSession {
   /** Stops listening to the helper and gives back every lease. */
   async close(): Promise<void> {
     this.unsubscribe?.()
+    const helper = this.registry.helper
+    if (helper && helper.keepLease === this.keepLease) helper.keepLease = undefined
     this.leases.endAll('released')
     this.unsubscribeLeases()
     await Promise.all(Array.from(this.clearing.values(), clear => clear.result))
@@ -2488,8 +2494,11 @@ export class DesktopSession {
     this.leases.sweep(); this.shots.prune(this.now())
   }
 
-  /** The helper checks input against its own lease table, so it is told about ours. */
-  private async announce(lease: Lease, reason?: string): Promise<void> {
+  /**
+   * The helper checks input against its own lease table, so it is told about ours, for a minute at a time. `keysMs`
+   * is what the keys of the act about to go under the lease may take: the lease is told to last that much longer.
+   */
+  private async announce(lease: Lease, reason?: string, keysMs = 0): Promise<void> {
     const call = calls.getStore()
     if (call?.cancelled?.aborted) throw cancelledCall()
     const helper = this.registry.helper
@@ -2499,8 +2508,8 @@ export class DesktopSession {
     if (pending) await pending.result
     if (this.leases.get(lease.key) !== lease) throw new ScreenRefusal('not_held', 'the lease ended before the helper could grant it')
     const now = this.now()
-    if ((this.announced.get(lease.id) ?? 0) > now + HELPER_LEASE_MS / 3) return
-    const expires = now + HELPER_LEASE_MS
+    if ((this.announced.get(lease.id) ?? 0) > now + HELPER_LEASE_MS / 3 + keysMs) return
+    const expires = now + HELPER_LEASE_MS + keysMs
     // The foreground is the person's: the helper may ask them first, and shows them why it is wanted.
     const foreground = { foreground: true, ...(reason ? { reason } : {}), ...(this.options.promptForeground !== undefined ? { promptForeground: this.options.promptForeground } : {}) }
     try {
@@ -2525,6 +2534,21 @@ export class DesktopSession {
       this.forgetHelperLease(lease)
       throw new ScreenRefusal('not_held', 'the lease ended while waiting for the helper')
     }
+  }
+
+  /**
+   * A long text typed by keys can take longer than the helper's copy of a lease has left, and the helper stops at
+   * the next key once that has run out: the act ends as `not_leased` with part of the text typed. So before such
+   * an act the helper is told again about the lease the act names, to last the keys (HelperClient.keepLease), and
+   * for an act in front about the caller's foreground lease too, which input in front needs as well. Whoever sent
+   * the act has told the helper about both already, so this renews them and asks nobody.
+   */
+  private async lastTheKeys(id: string, keysMs: number, foreground: boolean): Promise<void> {
+    const lease = this.leases.all().find(held => held.id === id)
+    if (!lease) return
+    await this.announce(lease, undefined, keysMs)
+    const front = foreground ? this.leases.heldBy(lease.caller.id).find(held => held.key === 'foreground') : undefined
+    if (front) await this.announce(front, undefined, keysMs)
   }
 
   private forgetHelperLease(lease: Lease): void {

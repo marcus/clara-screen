@@ -237,9 +237,11 @@ final class FakeMac: Platform {
   /// Every pause in order, by its length in seconds: what was waited for, and how long. Kept under a lock: a test
   /// that leaves the runner's late-focus watch running has that watch pause on a thread of its own.
   var paused: [Double] { pauseLock.withLock { pauses } }
+  var elapsedPause: Double { pauseLock.withLock { pausedSeconds } }
+  private var pausedSeconds: Double = 0
   private var pauses: [Double] = []
   private let pauseLock = NSLock()
-  func pause(_ seconds: Double) { pauseLock.withLock { pauses.append(seconds) }; onPause?() }
+  func pause(_ seconds: Double) { pauseLock.withLock { pauses.append(seconds); pausedSeconds += seconds }; onPause?() }
   /// Menu items by key equivalent; a hit is logged and its path returned.
   var menu: [(MenuShortcut, String)] = []
   var unpressedMenu: FakeAX?

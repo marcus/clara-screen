@@ -597,14 +597,15 @@ public final class Runner<P: Platform> {
 
   /// The failure of an act that was kept from pasting says so (`paste_withheld`), whatever went wrong. Where the
   /// keys changed the field and it does not hold the text, a paste would have carried it whole, so the sentence
-  /// names that way too. Keys that do not show get the mark and no more: a paste that does not show is refused for
+  /// names that way too, and says what it is no help for: a field that rewrites what it is given answers a paste
+  /// the same way. Keys that do not show get the mark and no more: a paste that does not show is refused for
   /// the same reason by the same two refusals (typedNowhere, keysUnseen), so the clipboard is no way on from there.
   /// The reason stays what it was: keys were sent, and what may be sent next follows from that.
   static func keptFromPasting(_ e: ScreenError) -> ScreenError {
     var extra = e.extra
     extra["paste_withheld"] = true
     let way = (extra["reason"] as? String) == "value_mismatch"
-      ? "; the text was typed and not pasted, because this caller's policy does not allow the clipboard: with the clipboard class allowed it is pasted whole" : ""
+      ? "; the text was typed and not pasted, because this caller's policy does not allow the clipboard: with the clipboard class allowed it is pasted whole, which helps where keys were lost or altered on the way and not where the field rewrites what it is given" : ""
     return ScreenError(e.code, e.detail + way, retryable: e.retryable, extra: extra)
   }
 
@@ -1200,7 +1201,9 @@ public final class Runner<P: Platform> {
     // silence says nothing about the keys and the effect is unknown, never no_effect: that word is for input that
     // was seen to change nothing, as keys typed over a selection that already was the text. When the keys did
     // change the field, the readback is checked for corruption (such as macOS Text Replacement expanding
-    // mid-stream, or dropped keys). A field that was empty is repaired through its selection, but only while the
+    // mid-stream, or dropped keys). A text area that held text is held to how much it grew and no more, except for
+    // a text that was kept from pasting: that one must account for the change there too, as a paste would have put
+    // it in whole. A field that was empty is repaired through its selection, but only while the
     // app names it as its keyboard focus, and only if it named no other element at any look while the keys went
     // (every few characters and after the last): the repair writes the whole text, and keys that went to another
     // element have left part of it there, also when the keyboard is back on the field by now. Anything else fails
@@ -1222,7 +1225,7 @@ public final class Runner<P: Platform> {
         }
         if (methodUsed == "event" || methodUsed == "foreground"),
            let current = after, !unchanged(),
-           let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "") {
+           let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "", whole: d.pasteWithheld) {
           var watch = FieldWatch<P.Element>()
           let focus = fieldFocus(target.element, pid: w.pid, &watch)
           if before.isEmpty, a.method != .event, focus == .onField, d.strayed == nil,
