@@ -409,10 +409,12 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   }
 
   // Pinned to accessibility there is no other route, so the answer is the miss: in words, with lengths, never the text.
+  // Nothing went out but the write, so the same call is safe to send again, and the reason is not the one for a
+  // field that changed.
   const pinned = wire(setup(), 'Ferry Aurora', ignoresWrites)
   const missed = await pinned.router.setField(MAIL, 'Subject', 'Ferry Borealis', { strategy: 'ax' })
-  assert.deepEqual([missed.ok, missed.error?.code, missed.triedBackends, pinned.desktop.acts()], [false, 'no_effect', ['ax'], ['set_value:ax']])
-  assert.deepEqual(missed.error?.detail, { reason: 'value_mismatch', effect: 'no_effect', methodUsed: 'ax', ref: 'e5', expectedLength: 14, actualLength: 12 })
+  assert.deepEqual([missed.ok, missed.error?.code, missed.error?.retryable, missed.triedBackends, pinned.desktop.acts()], [false, 'no_effect', true, ['ax'], ['set_value:ax']])
+  assert.deepEqual(missed.error?.detail, { reason: 'write_ignored', effect: 'no_effect', methodUsed: 'ax', ref: 'e5', expectedLength: 14, actualLength: 12 })
   assert.match(missed.error!.message, /^The field ignored the write: /)
   assert.ok(!/Borealis|Aurora/.test(JSON.stringify(missed)))
 
@@ -453,17 +455,19 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   const landed = by(field => { field.value = 'Ada Harbour' })
   const after = await landed.router.setField(MAIL, 'Subject', 'Ada Harbour')
   assert.deepEqual([after.ok, after.backendUsed, after.detail, landed.desktop.acts(), landed.field.value], [true, 'window_event', { ref: 'e5', effect: 'changed' }, ['set_value:auto'], 'Ada Harbour'])
-  // The field holds something else by then: nothing is typed, and no further route is tried.
+  // The field holds something else by then, so it changed after the write: a mismatch, as the helper calls a field
+  // that changed without the text. Nothing is typed, and no further route is tried.
   const edited = by(field => { field.value = 'Ada H' })
   const stopped = await edited.router.setField(MAIL, 'Subject', 'Ada Harbour')
-  assert.deepEqual([stopped.ok, stopped.error?.detail?.reason, stopped.error?.retryable, stopped.triedBackends, edited.desktop.acts(), edited.field.value],
-    [false, 'value_mismatch', false, ['ax', 'window_event'], ['set_value:auto'], 'Ada H'])
-  assert.match(stopped.error!.message, /^The field changed after the write and does not hold the text that was sent\. Nothing was typed\. /)
-  // The field cannot be read by then: empty is not known, so nothing is typed.
+  assert.deepEqual([stopped.ok, stopped.error?.code, stopped.error?.retryable, stopped.error?.detail, stopped.triedBackends, edited.desktop.acts(), edited.field.value],
+    [false, 'unavailable', false, { reason: 'value_mismatch', methodUsed: 'ax', ref: 'e5', expectedLength: 11, actualLength: 5 }, ['ax', 'window_event'], ['set_value:auto'], 'Ada H'])
+  assert.match(stopped.error!.message, /^The text was written, and the field changed without holding it \(5 characters now, 11 sent\)\. /)
+  // The field cannot be read by then: empty is not known, so nothing is typed. The write was ignored and that is all.
   const unread = by(() => { throw new ScreenRefusal('stale_ref', 'e5 is no longer in the window; read it again') })
-  const unknown = await unread.router.setField(MAIL, 'Subject', 'Ada Harbour')
-  assert.deepEqual([unknown.ok, unknown.error?.code, unknown.triedBackends, unread.desktop.acts(), unread.field.value], [false, 'no_effect', ['ax', 'window_event'], ['set_value:auto'], ''])
-  assert.match(unknown.error!.message, / could not be read again before typing, so nothing was typed\. /)
+  const left = await unread.router.setField(MAIL, 'Subject', 'Ada Harbour')
+  assert.deepEqual([left.ok, left.error?.code, left.error?.retryable, left.error?.detail?.reason, left.triedBackends, unread.desktop.acts(), unread.field.value],
+    [false, 'no_effect', true, 'write_ignored', ['ax', 'window_event'], ['set_value:auto'], ''])
+  assert.match(left.error!.message, / could not be read again before typing, so nothing was typed\. /)
 
   // With submit the helper reads the field itself and refuses to submit one that did not take the text. The same
   // holds then: a field that holds text is not typed into, and nothing is submitted. An empty one is typed into and
@@ -482,18 +486,35 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   assert.deepEqual([went.ok, went.backendUsed, blank.desktop.acts(), blank.desktop.of('act').at(-1)?.confirm, blank.field.value, blank.reads()],
     [true, 'window_event', ['set_value:ax', 'type:event'], true, 'ferry times', 4])
 
-  // So does a field that kept what it had after the helper's repair typed the text: one that shows a number in its
-  // own form, say. The keys are not sent a second time by another route.
+  // Text that went out and is not in the field ends the intent: no other route types on top of it. The code does not
+  // say that nothing happened, and the same call is not to be sent again, since what it sent would land on top. The
+  // helper refuses the same two cases itself when it sees them, and the code, the reason and the fields are its own.
+  // A field that reads as it did before: where the text went is not known. Here the helper's repair had typed it
+  // into a field that shows a number in its own form.
   const formats = wire(setup(), '5.00', () => ({ method_used: 'event', fallback: 'events', effect: 'no_effect' }))
   const shown = await formats.router.setField(MAIL, 'Subject', '5')
   assert.deepEqual([shown.ok, shown.error?.code, shown.error?.retryable, shown.error?.detail, shown.triedBackends, formats.desktop.acts()],
-    [false, 'no_effect', false, { reason: 'value_mismatch', effect: 'no_effect', methodUsed: 'event', ref: 'e5', expectedLength: 1, actualLength: 4 }, ['ax'], ['set_value:auto']])
-  assert.match(shown.error!.message, /^The text was typed and the field does not hold it\. /)
-
-  // Keys that change nothing either end it the same way.
+    [false, 'unavailable', false, { reason: 'delivery_unknown', methodUsed: 'event', ref: 'e5' }, ['ax'], ['set_value:auto']])
+  assert.match(shown.error!.message, /^Keys were sent for the text, and the field reads as it did before\. /)
+  // The same after a route typed into an empty field that stayed empty.
   const deaf = wire(setup(), '', f => ({ method_used: f.method, effect: 'no_effect' }))
   const nothing = await deaf.router.setField(MAIL, 'Subject', 'Ada Harbour')
-  assert.deepEqual([nothing.ok, nothing.error?.code, nothing.error?.detail?.effect, nothing.triedBackends, deaf.desktop.acts()], [false, 'no_effect', 'no_effect', ['ax', 'window_event'], ['set_value:auto', 'type:event']])
+  assert.deepEqual([nothing.ok, nothing.error?.code, nothing.error?.retryable, nothing.error?.detail, nothing.triedBackends, deaf.desktop.acts()],
+    [false, 'unavailable', false, { reason: 'delivery_unknown', methodUsed: 'event', ref: 'e5' }, ['ax', 'window_event'], ['set_value:auto', 'type:event']])
+  // A field that changed and does not hold the text is a mismatch, with both lengths: one that shows the digits it is
+  // given as a formatted number. Those keys landed. The same call again does not type them on top: the field holds
+  // text now, so it ends at the ignored write.
+  const masked = wire(setup(), '', (f, field) => {
+    if (f.act === 'set_value') return { method_used: 'ax', effect: 'no_effect' }
+    field.value = (field.value + f.text).replace(/^(\d{3})(\d{3})(\d{4})$/, '($1) $2-$3')
+    return { method_used: f.method, effect: 'changed' }
+  })
+  const formatted = await masked.router.setField(MAIL, 'Subject', '5551234567')
+  assert.deepEqual([formatted.ok, formatted.error?.code, formatted.error?.retryable, formatted.error?.detail, masked.field.value],
+    [false, 'unavailable', false, { reason: 'value_mismatch', methodUsed: 'event', ref: 'e5', expectedLength: 10, actualLength: 14 }, '(555) 123-4567'])
+  assert.match(formatted.error!.message, /^Keys were sent for the text, and the field changed without holding it \(14 characters now, 10 sent\)\. /)
+  const again = await masked.router.setField(MAIL, 'Subject', '5551234567')
+  assert.deepEqual([again.ok, again.error?.detail?.reason, masked.desktop.acts(), masked.field.value], [false, 'write_ignored', ['set_value:auto', 'type:event', 'set_value:auto'], '(555) 123-4567'])
 
   // What cannot be known keeps the answer it had: a password field, a value cut short, another kind of element, a
   // read of another element, a read that fails, and a helper that sends no element at all.

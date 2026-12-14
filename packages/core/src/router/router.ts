@@ -495,9 +495,14 @@ export class IntentRouter {
     let ignored: string | undefined
     // The same text whatever its line ends and however its accented letters are composed.
     const plain = (s: string) => s.normalize('NFC').replace(/\r\n?/g, '\n')
-    /** What a route did to the field when it does not hold the text. Lengths only, never the text. */
-    const mismatch = (result: Pick<ActResult, 'effect' | 'methodUsed'>, ref: string, value: string) => (
-      { reason: 'value_mismatch', effect: result.effect, methodUsed: result.methodUsed, ref, expectedLength: plain(text).length, actualLength: plain(value).length })
+    /** How far what the field holds is from the text. Lengths only, never the text. */
+    const lengths = (value: string) => ({ expectedLength: plain(text).length, actualLength: plain(value).length })
+    /**
+     * The write changed nothing, nothing was sent after it, and the field does not hold the text. The same call is
+     * safe to send again. This is not `value_mismatch`, which is a field that changed.
+     */
+    const unwritten = (how: string, ref: string, value: string, message: string, terminal = false): Outcome => (
+      { ok: false, code: 'no_effect', message, retryable: true, ...(terminal ? { terminal } : {}), detail: { reason: 'write_ignored', effect: 'no_effect', methodUsed: how, ref, ...lengths(value) } })
     /**
      * What the field holds, when it can be read: the text, or something else. An app that shows a write late gets
      * a moment before something else is believed, since typing on top of a write that did land would double the text.
@@ -511,9 +516,21 @@ export class IntentRouter {
         await this.sleep(150)
       }
     }
-    /** The text went out as keys or a paste and the field does not hold it. Another route would only add to it. */
-    const spent = (result: ActResult, ref: string, value: string): Outcome => ({ ok: false, code: 'no_effect', terminal: true, retryable: false, detail: mismatch(result, ref, value),
-      message: 'The text was typed and the field does not hold it. Read the field before sending more input.' })
+    /**
+     * The text went out, `how` says which way, and the field does not hold it. Another route would only add to it,
+     * and so would the same call again, so the intent ends and is not retryable. `before` is what the field held
+     * when the text went. The helper refuses these two cases itself when it sees them: a field that reads as it did
+     * before, and one that changed without the text. The code, the reason and the fields here are the helper's.
+     */
+    const spent = (how: string, ref: string, before: string, value: string): Outcome => {
+      const went = how === 'ax_menu' ? 'The text was pasted' : how === 'ax' ? 'The text was written' : 'Keys were sent for the text'
+      const { expectedLength, actualLength } = lengths(value)
+      return plain(value) === plain(before)
+        ? { ok: false, code: 'unavailable', terminal: true, retryable: false, detail: { reason: 'delivery_unknown', methodUsed: how, ref },
+            message: `${went}, and the field reads as it did before. The input went somewhere else, was dropped, or the field shows the text in its own form. Read the window before sending it again.` }
+        : { ok: false, code: 'unavailable', terminal: true, retryable: false, detail: { reason: 'value_mismatch', methodUsed: how, ref, expectedLength, actualLength },
+            message: `${went}, and the field changed without holding it (${actualLength} characters now, ${expectedLength} sent). Input was dropped or the field altered it. Read the field before sending more input.` }
+    }
     // An act that carries the text, and the two refusals of it that end the intent. A repair inside the helper that
     // left other text in the field is refused as a mismatch, and typing on top of that text by another route would
     // make it worse. And text that may have been delivered would be in the field twice if another route typed it.
@@ -551,21 +568,16 @@ export class IntentRouter {
           const now = await r.ax?.fieldValue(window, target.ref)
           // The write showed after all, so there is nothing to type.
           if (now !== undefined && plain(now) === plain(text)) return ok({ ref: target.ref, effect: 'changed' })
-          if (now === undefined) {
-            return { ok: false, code: 'no_effect', terminal: true, detail: mismatch({ effect: 'no_effect', methodUsed: 'ax' }, target.ref, ignored),
-              message: 'The field ignored the write and could not be read again before typing, so nothing was typed. Read the window, then send this set_field again.' }
-          }
-          if (now !== '') {
-            return { ok: false, code: 'no_effect', terminal: true, retryable: false, detail: mismatch({ effect: 'changed', methodUsed: 'ax' }, target.ref, now),
-              message: 'The field changed after the write and does not hold the text that was sent. Nothing was typed. Read the field before sending more input.' }
-          }
+          if (now === undefined) return unwritten('ax', target.ref, ignored, 'The field ignored the write and could not be read again before typing, so nothing was typed. Read the window, then send this set_field again.', true)
+          // The write showed late and in another form, or somebody else is in the field. Nothing is typed.
+          if (now !== '') return spent('ax', target.ref, ignored, now)
         }
         return sent(backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }), async typed => {
           const outcome = this.acted(typed)
           // A Tab or a Return in the text moves on from the field, and so does a submit: its value says nothing then.
           if (ignored === undefined || !outcome.ok || !('ref' in target) || intent.submit || /[\t\r\n]/.test(text)) return outcome
           const seen = await look(target.ref)
-          return !seen || seen.holds ? outcome : spent(typed, target.ref, seen.value)
+          return !seen || seen.holds ? outcome : spent(typed.methodUsed, target.ref, '', seen.value)
         })
       },
     })
@@ -587,14 +599,13 @@ export class IntentRouter {
             const seen = await look(ref)
             if (!seen || seen.holds) return outcome
             // The helper's repair typed or pasted the text already, and the field kept what it had.
-            if (wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu') return spent(wrote, ref, seen.value)
+            if (wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu') return spent(wrote.methodUsed, ref, seen.value, seen.value)
             ignored = seen.value
             // An empty field can be typed into by the next route. One that holds text cannot: the keys would add to
             // it. The typing routes stand aside then, and this miss says what does replace a field's text.
-            return fail('no_effect', seen.value === ''
+            return unwritten(wrote.methodUsed, ref, seen.value, seen.value === ''
               ? 'The field ignored the write: its value did not change and is not the text that was sent. Another route can type it.'
-              : `The field ignored the write: its value did not change and is not the text that was sent. Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${intent.strategy === 'ax' ? ' without strategy ax' : ''}.`,
-              { detail: mismatch(wrote, ref, seen.value) })
+              : `The field ignored the write: its value did not change and is not the text that was sent. Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${intent.strategy === 'ax' ? ' without strategy ax' : ''}.`)
           })
           if (!intent.submit) return write
           // With submit the helper reads the field itself and refuses to submit one that did not take the text. That
