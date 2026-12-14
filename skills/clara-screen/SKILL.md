@@ -7,11 +7,11 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 ## Find the window and check access
 
-1. Call `desktop_windows`. Match the app, title and frame, then use its window number.
+1. Call `desktop_windows` with `lines: true` (CLI `--lines`) for a line per window, such as `4800 Ferry Desk "Timetable" @40,38 1440×900 front`. Match the app, title and frame, then use the number that starts the line. A line names its display only when the list spans several. Add `app` to keep one app's windows, or `systemChrome: false` (CLI `--no-system-chrome`) to leave out what sits above app windows: the menu bar, the Dock, status items and open menus. Omit `lines` when you need a bundle id or pid.
 2. Call `desktop_health` to check backends, leases and blockers.
 3. Call `desktop_policy` with `action: "show"` for your profile and app rules. Respect refusals.
 
-**Stop immediately** on any `blocker`, including in `error.detail.blocker`, or if you see a permission prompt (`tcc_modal`), Gatekeeper, login or CAPTCHA. Tell the user what needs attention. Never dismiss or bypass security prompts.
+**Stop immediately** on any `blocker`, including in `error.detail.blocker`, or if you see a permission prompt (`tcc_modal`), Gatekeeper, login or CAPTCHA. Tell the user what needs attention. Never dismiss or bypass security prompts. A blocker is described in full the first time and on every result or batch step that failed. A later result that succeeded carries only its `kind`, which still means stop. `desktop_health` has the app and window.
 
 ## Work in the background first
 

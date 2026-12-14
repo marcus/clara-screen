@@ -49,6 +49,10 @@ Sessions that share a name share a colour and a cursor. To tell two sessions of 
 
 To choose a colour, add `--colour` with a hex value such as `#2f6fd0` to the arguments, or set `CLARA_SCREEN_COLOUR`. The spellings `--color` and `CLARA_SCREEN_COLOR` work too. A value that is not a hex colour is refused on the command line. From the environment it is ignored, and `desktop_health` and `desktop_policy` list a warning.
 
+## Results
+
+Each tool result is sent twice, as the MCP specification recommends for structured results: as JSON in a text block and as `structuredContent`. Most clients hand their model one of the two, and with those there is nothing to save: Claude Code gave its model the same result, at the same count of tokens, with the option below and without it. Only the line on the pipe was shorter. For a client that hands its model both, or that leaves out the image of a `desktop_look` when `structuredContent` is present, add `--structured-content off` to the server's command line (`clara-screen mcp` and `clara-screen-mcp` both take it) or set `CLARA_SCREEN_STRUCTURED_CONTENT=off`. Results then carry the text block alone, with the same JSON, the same failure mark and the image. The value is `on` or `off`. A command line with any other word, or with no value after the option, is refused with exit status 2 before anything is served. A variable that is neither is not used, and `desktop_health` says so in `warnings`.
+
 ## Verify the connection
 
 Restart the client or reload its MCP configuration. In a new session ask it to perform these steps in order.

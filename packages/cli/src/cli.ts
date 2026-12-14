@@ -27,10 +27,16 @@ Commands
   policy show|profiles|check            policy for this caller, or for another with --for <caller> [--trust-tier <tier>]
                                         check takes --class, --bundle, --user-active|--user-idle
   clipboard read [--types] | write --text TEXT | copy --window N [--types]
-  windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone]
+  windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone] [--lines] [--no-system-chrome]
                                         filter by app name or bundle id, or by part of the title. Skip off-screen windows
                                         for a faster list. --wait-ms 5000 waits for a window that fits to exist, or with
                                         --gone for none to be left. A timeout fails, and says which windows are still there
+                                        --no-system-chrome leaves out what sits above app windows: the menu bar, the
+                                        Dock, status items and open menus, an app's own among them
+                                        --lines prints a line per window in about a third of the bytes: number, app,
+                                        "title", @x,y width×height, then what applies of front, minimized, offscreen,
+                                        system, display N (only when the list spans several displays), panel for
+                                        "App" and held by "caller". No bundle id or pid
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area
@@ -152,7 +158,9 @@ Commands
   lease list|hold|release [--window N|foreground]
   tools                                 the tool table shared with the MCP server
   call <tool> [--args '{...}']          run any tool with JSON arguments
-  mcp                                   serve MCP on stdio (same as clara-screen-mcp)
+  mcp [--structured-content off]        serve MCP on stdio (same as clara-screen-mcp). A result goes as a text block
+                                        and as structuredContent. off sends the text alone, for a client that
+                                        hands its model both (CLARA_SCREEN_STRUCTURED_CONTENT)
 
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
 A name fits a label that holds the words. exactName:Go Back, or '{"exactName":"Go Back","role":"button"}', is the whole
@@ -179,7 +187,7 @@ Options
   --pretty                indented JSON, which is the default when stdout is a terminal
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -197,9 +205,9 @@ const WORDS: Readonly<Record<string, string>> = {
 }
 /** The options each command reads, beside those. install-skill checks its own. */
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
-  setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
+  setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
-  windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
+  windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
@@ -365,7 +373,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         display: display === 'main' || display === 'secondary' ? display : number(flags, 'display'), action: text(flags, 'action') }) }
     }
     case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
-    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone }) }
+    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), lines: flags.lines, systemChrome: flags['no-system-chrome'] ? false : undefined, onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone }) }
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined

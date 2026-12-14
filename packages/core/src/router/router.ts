@@ -239,7 +239,9 @@ export class IntentRouter {
       if (outcome.ok) {
         attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
         if (verification && verification.outcome !== 'verified') {
-          return finish({ ok: false, backendUsed: step, detail: outcome.detail,
+          // A postcondition that is not met is a failure like any other: it names what a person must clear.
+          try { blocker = await this.registry.detectBlocker(intent.window) } catch { /* nothing to add */ }
+          return finish({ ok: false, backendUsed: step, detail: outcome.detail, ...(blocker ? { blocker } : {}),
             error: { code: 'no_effect', retryable: false, message: `Postcondition ${verification.outcome}. Inspect the result before sending more input.` } })
         }
         return finish({ ok: true, backendUsed: step, ...(outcome.detail ? { detail: outcome.detail } : {}) })

@@ -11,6 +11,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { isDeepStrictEqual } from 'node:util'
 import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, callerColour, hexColour, parsePolicyConfig, refuseUnknownKeys, strayKeys,
@@ -18,7 +19,7 @@ import {
 import { InitialFocusRefusal, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
 import type { Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
-import type { ActKind, ActionClass, AppLauncher, AuditSink, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.6'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -57,6 +58,8 @@ export interface RuntimeOptions {
   shotsPath?: string
   /** How long a window that has just opened is watched before desktop_open or "$new" answers with it (see SessionOptions.openSettleMs). */
   openSettleMs?: number
+  /** `false` sends each tools/call result as its text block alone (CLARA_SCREEN_STRUCTURED_CONTENT=off). */
+  structuredContent?: boolean
 }
 
 /** Where shots are kept between CLI invocations unless told otherwise. */
@@ -66,6 +69,7 @@ export interface Runtime {
   session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string
   /** The cursor colour that was asked for, when one was: a caller that changes its id then keeps it. */
   colour?: string
+  structuredContent?: boolean
 }
 
 const env = (name: string): string | undefined => process.env[name] || undefined
@@ -110,7 +114,10 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
     registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
     ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
   })
-  return { session, registry, caller: { id, name: id, colour: colour ?? callerColour(id) }, warnings, ...(policyPath ? { policyPath } : {}), ...(colour ? { colour } : {}) }
+  const copies = options.structuredContent === undefined ? env('CLARA_SCREEN_STRUCTURED_CONTENT') : undefined
+  if (copies !== undefined && copies !== 'on' && copies !== 'off') warnings.push(`structured content: CLARA_SCREEN_STRUCTURED_CONTENT is ${JSON.stringify(copies)}, not on or off, and was not used`)
+  const structuredContent = options.structuredContent ?? copies !== 'off'
+  return { session, registry, caller: { id, name: id, colour: colour ?? callerColour(id) }, warnings, ...(structuredContent ? {} : { structuredContent }), ...(policyPath ? { policyPath } : {}), ...(colour ? { colour } : {}) }
 }
 
 // Tools
@@ -223,6 +230,7 @@ export const TOOLS: readonly ToolDef[] = [
       onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' },
       waitMs: { ...WAIT, description: 'Wait this long for a window that fits app or titleContains. A timeout fails the call.' },
       gone: { type: 'boolean', description: 'With waitMs: wait until none fits. neverSeen: none ever did.' },
+      lines: { type: 'boolean', description: 'A line per window instead of an object, in about a third of the bytes. No bundle id or pid.' }, systemChrome: { type: 'boolean', description: 'false leaves out what sits above app windows: the menu bar, the Dock, status items, open menus.' },
     } },
   },
   {
@@ -526,7 +534,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           else if (!verified && effectOf(result) !== 'changed') unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
-            entry.result = receipt
+            entry.result = saidOnce(receipt)
           }
         }
         // A gone wait that never saw what it waited for answers all the same, and the steps after it run. The step
@@ -535,6 +543,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       } catch (error) {
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
+      if (!entry.ok) entry = await blockerOnFailedStep(runtime, entry, call.args.window)
       if (!entry.ok && anchors.has(i)) resolveOpened = undefined
       results.push(entry)
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
@@ -544,6 +553,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     tookFocus = error.tookFocus
     focusError = error.toJSON()
   })
+  // A batch that could not take the focus it was to hold ran no step: its own error says what is in the way.
+  if (focusError && !namesBlocker(focusError)) focusError = naming(focusError, await lookForBlocker(runtime, focusWindow))
   return {
     ...(focusWindow !== undefined ? { tookFocus, focusRestored: focusRestored ?? null } : focusRestored !== undefined ? { focusRestored } : {}),
     ...(focusError ? { error: focusError } : {}),
@@ -614,6 +625,81 @@ function effectMissed(step: number, result: unknown, required: true | 'changed')
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
   return new ScreenRefusal('no_effect', message, { retryable: true, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
+
+/**
+ * The blocker each caller was last told of in full, by what tells one from another, and when. A session may serve
+ * several callers (a host that embeds the tool table), and what one of them has read the others have not.
+ */
+const BLOCKER_TOLD = new WeakMap<DesktopSession, Map<string, { key: string; at: number }>>()
+/**
+ * How long a telling lasts. A prompt can stay up for hours, and by then the reader may not be the one who was told.
+ * Counted on a clock that only runs forward: the time of day can be set back, which would make a telling last longer.
+ */
+const BLOCKER_TOLD_MS = 5 * 60_000
+/** What finds the blockers desktop_health reports too: the lock screen and the prompts among the windows, not a page's wall. */
+const HEALTH_SEES: readonly string[] = ['helper.hello', 'window_list', 'refusal']
+/** What a shortened result left out, for a batch that fails its step after all. */
+const BLOCKER_LEFT_OUT = new WeakMap<object, BlockerInfo>()
+
+const blockerKey = (blocker: BlockerInfo): string => JSON.stringify([blocker.kind, blocker.surface, blocker.bundle, blocker.app, blocker.window, blocker.title])
+
+/** A caller is being told of this blocker in full, or that there is none, which forgets the last one. */
+function tellBlocker({ session, caller }: Runtime, blocker: BlockerInfo | undefined): void {
+  const told = BLOCKER_TOLD.get(session) ?? new Map<string, { key: string; at: number }>()
+  if (blocker) BLOCKER_TOLD.set(session, told.set(caller.id, { key: blockerKey(blocker), at: performance.now() }))
+  else told.delete(caller.id)
+}
+
+/**
+ * An intent result as a caller reads it. A prompt only a person can clear is named on every intent result while it
+ * is up, and a result that succeeded repeated all of it: some 260 bytes on each step of a batch. Once a caller has
+ * been told, a result that succeeded keeps its `kind` alone, so the signal to stop is still on every result and
+ * desktop_health has the rest. All of it is said again on a failed result, when another blocker takes its place or it
+ * comes back, after five minutes, and every time for one that desktop_health cannot see.
+ */
+function blockerOnce<T extends { ok: boolean; blocker?: BlockerInfo }>(runtime: Runtime, result: T): T | Omit<T, 'blocker'> & { blocker: { kind: BlockerInfo['kind'] } } {
+  const { blocker } = result, last = BLOCKER_TOLD.get(runtime.session)?.get(runtime.caller.id)
+  const told = blocker && last?.key === blockerKey(blocker) && performance.now() - last.at < BLOCKER_TOLD_MS && HEALTH_SEES.includes(blocker.detectedBy)
+  if (!blocker || !told || !result.ok) { tellBlocker(runtime, blocker); return result }
+  const brief = { ...result, blocker: { kind: blocker.kind } }
+  BLOCKER_LEFT_OUT.set(brief, blocker)
+  return brief
+}
+
+type Failure = NonNullable<BatchStepResult['error']>
+const namesBlocker = (error: unknown): boolean => isObject(error) && isObject(error.detail) && isObject(error.detail.blocker)
+/** An error with a blocker in its detail, where a refused act has it. */
+const naming = (error: Failure, blocker: BlockerInfo | undefined): Failure => blocker ? { ...error, detail: { ...error.detail, blocker } } : error
+
+/** What is in the way right now, for a failure that does not say. The caller is being told all of it, or that there is none. */
+async function lookForBlocker(runtime: Runtime, window: unknown): Promise<BlockerInfo | undefined> {
+  let blocker: BlockerInfo | undefined
+  try { blocker = await runtime.session.blocker(Number.isInteger(window) ? window as number : undefined) } catch { /* nothing to add */ }
+  tellBlocker(runtime, blocker)
+  return blocker
+}
+
+/**
+ * A failed step says all of a blocker that is up, whatever its tool and whatever was said before: the step may have
+ * failed because of it, and a failed batch must not leave it to an earlier step that said its kind alone. Three
+ * kinds of step have been looked at by their own call and are not looked at again: an intent, whose result holds
+ * all of it once what a shortened one left out is put back, an act that answers `ok: false` or was refused mid-act,
+ * whose error names it, and a pointer model call with a run that did not finish. Any other failure is looked at
+ * here: a read that was refused, a step the batch failed for lack of effect, and a result of any other tool that
+ * says it failed and names none, so that a tool cannot fail a batch and leave what is in the way unsaid. The
+ * blocker goes in the step's error detail, where a refused act has it, or beside a result that has no error.
+ */
+async function blockerOnFailedStep(runtime: Runtime, entry: BatchStepResult, window: unknown): Promise<BatchStepResult> {
+  const result = isObject(entry.result) ? entry.result : undefined
+  const whole = result && BLOCKER_LEFT_OUT.get(result)
+  if (whole) { result.blocker = whole; tellBlocker(runtime, whole) }
+  if (isObject(result?.blocker) || namesBlocker(result?.error) || namesBlocker(entry.error)) return entry
+  if (result && (entry.tool === 'desktop_intent' || ((entry.tool === 'desktop_act' || entry.tool === 'desktop_vla') && toolFailed(entry.tool, result)))) return entry
+  const blocker = await lookForBlocker(runtime, entry.window ?? window)
+  if (!blocker) return entry
+  return entry.error ? { ...entry, error: naming(entry.error, blocker) } : result ? { ...entry, result: { ...result, blocker } } : entry
+}
+
 const windowOf = (args: Args): number => {
   const w = typeof args.window === 'string' && /^-?\d+$/.test(args.window) ? Number(args.window) : args.window
   if (typeof w !== 'number' || !Number.isInteger(w)) throw bad('window must be a window number')
@@ -1025,6 +1111,26 @@ async function restoreFirst(runtime: Runtime, message: string, window: unknown):
   return `${message.replace(/\.\s*$/, '')}. Call desktop_window with action "restore" (CLI: window ${id} --action restore), then retry.`
 }
 
+/** A window as the list has it. The helper adds who holds its lease. */
+type Listed = Awaited<ReturnType<DesktopSession['windows']>>[number] & { heldBy?: string }
+
+/**
+ * A window list as text, a line a window: `4800 Ferry Desk "Timetable" @40,38 1440×900 front`. A line has what a
+ * window is picked by (its number, app, title and frame, and whether it is in front, minimized, off screen or system
+ * chrome) in about a third of the bytes of the object. The frame is written as a tree line writes one. A display is
+ * named only when the list spans several. The bundle id and pid are left to the objects, except that a window whose
+ * owner has no name is called by its bundle id.
+ */
+function windowLines(windows: readonly Listed[]): string[] {
+  const displays = new Set(windows.map(w => w.display).filter(Boolean))
+  return windows.map(w => [
+    w.window, w.app || w.bundle || '?', JSON.stringify(w.title ?? ''), `@${w.frame.x},${w.frame.y}`, `${w.frame.width}×${w.frame.height}`,
+    ...(w.front ? ['front'] : []), ...(w.minimized ? ['minimized'] : []), ...(w.onScreen === false ? ['offscreen'] : []), ...(w.systemChrome ? ['system'] : []),
+    ...(displays.size > 1 && w.display ? [`display ${w.display}`] : []),
+    ...(w.panelFor ? [`panel for ${JSON.stringify(w.panelFor)}`] : []), ...(w.heldBy ? [`held by ${JSON.stringify(w.heldBy)}`] : []),
+  ].join(' '))
+}
+
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
 export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal): Promise<unknown> {
   try {
@@ -1055,7 +1161,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split(/[>›]/).map(part => part.trim())
       intentNeeds(picked)
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
-      return session.intent(caller, intent)
+      return blockerOnce(runtime, await session.intent(caller, intent))
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': {
@@ -1065,11 +1171,12 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       return session.windowAction(caller, { window, action: args.action as WindowAction })
     }
     case 'desktop_windows': {
-      const filter = { ...(typeof args.app === 'string' ? { app: args.app } : {}), ...pick(args, ['titleContains']), onScreenOnly: args.onScreenOnly === true }
+      const filter = { ...(typeof args.app === 'string' ? { app: args.app } : {}), ...pick(args, ['titleContains', 'systemChrome']), onScreenOnly: args.onScreenOnly === true }
       // waitMs makes the listing a wait. gone alone goes there too, to be refused: listed, it would read as "none left".
       const wait = pick(args, ['waitMs', 'gone'])
-      if (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) return { windows: await session.windows(caller, filter) }
-      return session.waitWindows(caller, { ...filter, ...wait, ...(cancelled ? { signal: cancelled } : {}) } as WindowsWait)
+      const { windows, ...metadata } = (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) ? { windows: await session.windows(caller, filter) }
+        : await session.waitWindows(caller, { ...filter, ...wait, ...(cancelled ? { signal: cancelled } : {}) } as WindowsWait)
+      return args.lines === true ? { ...metadata, lines: windowLines(windows) } : { ...metadata, windows }
     }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
@@ -1109,11 +1216,13 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       }
       actNeeds(args)
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
-      return session.act(caller, request)
+      return actReceipt(await session.act(caller, request))
     }
     case 'desktop_vla': {
       const results = await session.vla(caller, { window: windowOf(args), ...vlaControls(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
-      return { results, ...vlaFocus(results) }
+      // A run that did not finish is a failed result, and like any other it says what a person must clear.
+      const blocker = results.some(run => run.ok === false) ? await lookForBlocker(runtime, args.window) : undefined
+      return { results, ...vlaFocus(results), ...(blocker ? { blocker } : {}) }
     }
     case 'desktop_open': {
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')
@@ -1141,6 +1250,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     }
     case 'desktop_health': {
       const health = await session.health({ force: args.force === true })
+      tellBlocker(runtime, health.blocker)
       return { ...health, vla: registry.vla?.status() ?? { configured: false, queued: 0, endpoints: [] }, ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     case 'desktop_policy': {
@@ -1160,6 +1270,44 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     }
     default: throw bad(`unknown tool ${name}`)
   }
+}
+
+// Results
+
+const camel = (key: string): string => key.replace(/_([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())
+
+/**
+ * An act result as a caller reads it. `raw` is the helper's reply as it came, and nearly all of it is said again by
+ * a field beside it. A key stays in `raw` unless the field of its name in camelCase holds the same value, so one a
+ * newer helper adds, or one a field says differently, still arrives. The request id and `ok: true` are the socket's
+ * and say nothing of the act. With nothing left there is no `raw`.
+ */
+function actReceipt<T extends { raw: Record<string, unknown> }>(result: T): Omit<T, 'raw'> & { raw?: Record<string, unknown> } {
+  const { raw, ...named } = result
+  const said: Record<string, unknown> = named
+  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[camel(key)], value))
+  return left.length ? { ...named, raw: Object.fromEntries(left) } : named
+}
+
+/**
+ * A compact step with what the helper says twice said once. The element a click by point was pressed on comes as
+ * `picked`, a line of its role and label, and as `acted`, which holds both: `picked` goes when it is that line. The
+ * menu item one key combination was pressed through comes as `menuItem` and as `matchedMenu`: `menuItem` goes when
+ * they are the same. Anything else either of them says stays.
+ */
+function saidOnce(receipt: Record<string, unknown>): Record<string, unknown> {
+  const { acted, picked, menuItem, matchedMenu } = receipt
+  if (typeof picked === 'string' && isObject(acted) && typeof acted.role === 'string' && typeof acted.label === 'string' && isLineOf(picked, acted.role, acted.label)) delete receipt.picked
+  if (menuItem !== undefined && menuItem === matchedMenu) delete receipt.menuItem
+  return receipt
+}
+
+/** Whether a line is the one the helper writes for an element: its role, then its label on one line in plain quotes, cut at forty characters. */
+function isLineOf(line: string, role: string, label: string): boolean {
+  const whole = `${role} "${label.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/g, ' ').replaceAll('"', "'")}"`
+  // A label that was cut ends in an ellipsis where the rest would be. A window button with no label of its own has only its role.
+  const kept = line.slice(0, -2)
+  return line === role || line === whole || (line.endsWith('…"') && whole.startsWith(kept) && [...kept].length >= [...role].length + 2 + 40)
 }
 
 // JSON-RPC
@@ -1204,6 +1352,9 @@ export class McpServer {
         const name = params?.name
         if (typeof name !== 'string' || !TOOLS.some(t => t.name === name)) return notification ? undefined : rpcError(id, -32602, `unknown tool ${String(name)}`)
         const args: Args = params?.arguments ?? {}
+        // The result goes twice, as the text block the protocol asks for beside structuredContent. Most clients hand
+        // their model one of the two. One that hands it both can be served the text alone, which every client reads.
+        const structured = (body: unknown): { structuredContent?: unknown } => this.runtime.structuredContent === false ? {} : { structuredContent: body }
         try {
           let result = await callTool(this.runtime, name, args)
           const pictures = name === 'desktop_batch' ? await batchImages(args, result as BatchResult) : undefined
@@ -1213,10 +1364,10 @@ export class McpServer {
             try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
           }
           if (pictures) content.push(...pictures.content)
-          return reply({ content, structuredContent: result, isError: toolFailed(name, result) })
+          return reply({ content, ...structured(result), isError: toolFailed(name, result) })
         } catch (error) {
           const body = error instanceof ScreenRefusal ? { error: error.toJSON() } : { error: { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
-          return reply({ content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body, isError: true })
+          return reply({ content: [{ type: 'text', text: JSON.stringify(body) }], ...structured(body), isError: true })
         }
       }
       default:
@@ -1287,7 +1438,7 @@ export class OptionError extends Error {}
 /** The runtime's options, each with a value: what the server takes, and every command of the CLI. */
 export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file']
 /** All the server takes: those and, after them, one that the server alone reads. The mcp command lists such a one as its own. */
-export const SERVER_OPTIONS: readonly string[] = [...RUNTIME_OPTIONS]
+export const SERVER_OPTIONS: readonly string[] = [...RUNTIME_OPTIONS, 'structured-content']
 
 /** `--name value` and `--name=value` runtime options, wherever they are on a command line. A value its option does not take is an OptionError. */
 export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
@@ -1299,7 +1450,8 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     const eq = arg.indexOf('=')
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1]
-    if (value === undefined) continue
+    // An option with no value after it is left out, except the one whose absence would go unsaid.
+    if (value === undefined) { if (name === 'structured-content') throw new OptionError('--structured-content needs a value'); continue }
     // Nothing where a value goes, as a shell variable that is not set leaves it, is no value: read as one it was
     // the default profile or helper, and for --policy no policy file at all.
     if (value === '' && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
@@ -1325,6 +1477,10 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
         options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
       case 'shots-file': options.shotsPath = value; used(); break
+      case 'structured-content':
+        // Any other word would be read as on, and a mistyped off would go on sending both copies unsaid.
+        if (value !== 'on' && value !== 'off') throw new OptionError('--structured-content expects on or off')
+        options.structuredContent = value === 'on'; used(); break
       default: break
     }
   }

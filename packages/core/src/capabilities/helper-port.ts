@@ -538,6 +538,10 @@ export class HelperClient {
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
     const chromeOpened = nums(reply.chrome_opened)
     const chromeClosed = nums(reply.chrome_closed)
+    const items: unknown = reply.menu_items
+    const menuItems = Array.isArray(items) && items.length && items.every(m => m === null || typeof m === 'string') ? items as (string | null)[] : undefined
+    // Every key the helper is known to put on an act reply has a field of the same name in camelCase. A caller that
+    // drops `raw` then loses nothing the helper said, and a surface can leave out of `raw` what a field says already.
     return {
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
@@ -551,6 +555,19 @@ export class HelperClient {
       ...(chromeClosed ? { chromeClosed } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
+      ...(reply.raised === true ? { raised: true } : {}),
+      ...(typeof reply.window_title === 'string' ? { windowTitle: reply.window_title } : {}),
+      ...(reply.column_header === true ? { columnHeader: true } : {}),
+      ...(typeof reply.sort_direction === 'string' ? { sortDirection: reply.sort_direction } : {}),
+      ...(typeof reply.confirmed === 'string' ? { confirmed: reply.confirmed } : {}),
+      ...(typeof reply.fallback === 'string' ? { fallback: reply.fallback } : {}),
+      ...(reply.focus_click === true ? { focusClick: true } : {}),
+      ...(typeof reply.menu_item === 'string' ? { menuItem: reply.menu_item } : {}),
+      ...(menuItems ? { menuItems } : {}),
+      ...(typeof reply.matched_menu === 'string' ? { matchedMenu: reply.matched_menu } : {}),
+      ...(typeof reply.picked === 'string' ? { picked: reply.picked } : {}),
+      ...(reply.repaired === true ? { repaired: true } : {}),
+      ...(typeof reply.visible === 'boolean' ? { visible: reply.visible } : {}),
       raw: reply,
     }
   }
