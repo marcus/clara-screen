@@ -174,6 +174,8 @@ public protocol Platform: AnyObject {
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
   /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists).
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String?
+  /// A guarded command must match the actual enabled menu item at dispatch.
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String?
   /// Includes disabled equivalents. A miss can use window events directly.
   func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)?
   /// Copies `text` to the pasteboard, presses Edit > Paste, and restores the prior pasteboard. Never called for secure fields.
@@ -255,6 +257,7 @@ private struct ShortcutSource: AXSource {
 }
 
 public extension Platform {
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? { nil }
   func documentHost(_ w: WindowInfo) -> String? { nil }
   func policyHit(_ w: WindowInfo, at point: CGPoint) -> (element: Element, labels: [String])? {
     guard let hit = pickCandidates(pid: w.pid, at: point).first(where: { $0.window == w.id }) else { return nil }
@@ -2034,7 +2037,10 @@ public final class Runner<P: Platform> {
             // adapter ignores disabled branches and can find another enabled copy of the command.
             try checkCancelled(start, a, foreground)
             try checkKeyWindow(w)
-            if let item = platform.triggerMenuShortcut(pid: w.pid, combo: combo) {
+            let pressed = a.expectedFacts == nil
+              ? platform.triggerMenuShortcut(pid: w.pid, combo: combo)
+              : platform.triggerMenuShortcut(pid: w.pid, combo: combo, matching: hit.path)
+            if let item = pressed {
               d.left = true
               d.combosSent += 1
               menuItems.append(item)

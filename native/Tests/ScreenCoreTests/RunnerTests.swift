@@ -155,6 +155,11 @@ final class FakeMac: Platform {
     if let hit = menu.first(where: { $0.0.matches(combo) }) { return (hit.1, false) }
     return unpressedMenu.flatMap { ShortcutInventory($0).match(root: "bar", combo: combo) }
   }
+  var replacementMenuPath: String?
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {
+    guard (replacementMenuPath ?? menu.first(where: { $0.0.matches(combo) })?.1) == path else { return nil }
+    return triggerMenuShortcut(pid: pid, combo: combo)
+  }
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? {
     menuPresses += 1
     guard let hit = menu.first(where: { $0.0.matches(combo) }) else { return nil }

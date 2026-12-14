@@ -21,7 +21,7 @@ import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
 import { Leases } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, refusalFor } from '../policy/index.ts'
-import { guardedHelper } from './target-facts.ts'
+import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
 import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
@@ -574,7 +574,14 @@ export class DesktopSession {
     await this.authorize(caller, 'clipboard', undefined, description)
     if (window) {
       const info = await this.windowInfo(window)
-      await this.authorize(caller, this.actClass(info, false), info, description)
+      if (info.systemChrome) throw invalid()
+      if (this.policy.requiresFacts) {
+        this.preflight(caller, info, false)
+        await this.authorize(caller, 'observe.ax', info)
+        const shortcut: ActRequest = { window, act: 'keys', keys: ['cmd+c'] }
+        Object.assign(fields, await pinAction(this.requireHelper(), info, shortcut,
+          facts => this.authorizeTarget(caller, info, facts, false)))
+      } else await this.authorize(caller, this.actClass(info, false), info, description)
       fields.window = window
       fields.lease = (await this.lease(caller, window)).id
     }

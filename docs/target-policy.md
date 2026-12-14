@@ -31,6 +31,7 @@ original behavior and need no helper update.
 | --- | --- |
 | Session act, including batch steps | Check each resolved native action |
 | Session intent | Check each native delivery, including menu levels, focus and repeated scrolls |
+| Scoped clipboard copy | Check the fixed Command+C shortcut before the leased transaction |
 | Direct CDP or pointer model | Refuse because the next control cannot be pinned |
 | Routed CDP or pointer model | Excluded from the guarded native router |
 | App launch, quit, window geometry and observation | Existing bundle and profile policy |
@@ -65,8 +66,8 @@ target descriptions and approval comments from the guarded action audit.
 Core reads the facts again after authorization and any foreground handoff.
 The helper checks them under its app lock after cursor movement. An old
 helper, unresolved required target, timeout or mismatch stops dispatch.
-The client allows 2.5 seconds per read. The helper checks a two-second
-budget between operations. An in-flight accessibility call can outlast it.
+The client allows 2.5 seconds per read. Between operations, the helper enforces a two-second
+budget. An in-flight accessibility call can outlast it.
 Metadata fields are limited to 512 UTF-16 units. Menu paths and key lists
 are limited to 16 entries. Send command shortcuts separately.
 

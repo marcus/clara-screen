@@ -53,6 +53,21 @@ extension RunnerTests {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  func testGuardedShortcutCannotPressAReplacementCommand() throws {
+    mac.menu = [(MenuShortcut(char: "S"), "File > Save")]
+    var request = ActRequest(op: .keys, window: 7)
+    request.lease = "L"
+    request.keys = [try Keys.parseCombo("cmd+s")]
+    request.expectedFacts = try runner.describe(request)
+    mac.replacementMenuPath = "File > Send"
+    XCTAssertThrowsError(try runner.act(request))
+    XCTAssertEqual(mac.menuPresses, 0)
+    XCTAssertTrue(mac.posted.isEmpty)
+    mac.replacementMenuPath = nil
+    _ = try runner.act(request)
+    XCTAssertEqual(mac.menuPresses, 1)
+  }
+
   func testDescribeSecureAndGeneration() throws {
     mac.nodes["field"] = NodeInfo(role: "AXSecureTextField", label: "omitted", value: "omitted")
     var request = ActRequest(op: .type, window: 7)

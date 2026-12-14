@@ -29,8 +29,12 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
           ...(state.secure ? { role: 'AXSecureTextField', label: '', secure: true } :
             { role: 'AXMenuItem', label: state.label, secure: false, menuPath: ['File', state.label] }),
           ...(fields.target && 'point' in (fields.target as object) ? { pointLabels: ['Envelope', 'Send'] } : {}),
-          ...(fields.act === 'keys' ? { keys: ['cmd+s'] } : {}), ref: state.ref,
+          ...(fields.act === 'keys' ? { keys: fields.keys?.toString() === 'cmd+c' ? ['cmd+c'] : ['cmd+s'] } : {}), ref: state.ref,
           browserHost: state.host, value: 'omitted' }
+      }
+      if (op === 'clipboard') {
+        state.acts.push(fields)
+        return { text: 'selection', restoration: 'restored', clipboard_changed: true }
       }
       if (op === 'act') state.acts.push(fields)
       return {}
@@ -169,4 +173,28 @@ test('sensitive classification preserves foreground refusal and unattended profi
   assert.equal(unattended.approvals.length, 0)
   assert.equal(unattended.acts.length, 1)
   await unattended.session.close()
+})
+
+test('scoped Copy checks the fixed shortcut and binds approved facts to the clipboard transaction', async () => {
+  const f = fixture('prompt', { defaultProfile: 'unattended' })
+  const result = await f.session.clipboard(caller, { action: 'copy', window: 1 })
+  assert.equal(result.text, 'selection')
+  assert.deepEqual(f.approvals[0]?.facts?.keys, ['cmd+c'])
+  assert.equal(f.acts.length, 1)
+  assert.equal(f.acts[0]?.action, 'copy')
+  assert.equal(f.acts[0]?.generation, 1)
+  assert.ok(f.acts[0]?.expected_facts)
+  assert.ok(f.acts[0]?.lease)
+  await f.session.close()
+})
+
+test('a classifier refusal or changed target prevents scoped Copy before any clipboard transaction', async () => {
+  for (const effect of ['deny', 'prompt'] as const) {
+    const f = fixture(effect, { defaultProfile: 'unattended' })
+    f.change = () => { f.generation++ }
+    await assert.rejects(f.session.clipboard(caller, { action: 'copy', window: 1 }),
+      { code: effect === 'deny' ? 'policy_denied' : 'stale_generation' })
+    assert.equal(f.acts.length, 0)
+    await f.session.close()
+  }
 })

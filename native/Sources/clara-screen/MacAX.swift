@@ -497,8 +497,9 @@ enum AX {
 
   /// Presses the menu item a key combination is the equivalent of; its path, or nil when none matches or the item
   /// certainly refused the press, so the keys can go as events instead.
-  static func triggerMenuShortcut(pid: pid_t, combo: Keys.Combo) -> String? {
+  static func triggerMenuShortcut(pid: pid_t, combo: Keys.Combo, matching path: String? = nil) -> String? {
     guard let bar = menuBar(pid: pid), let hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: combo) else { return nil }
+    if let path, path != hit.path { return nil }
     let outcome = perform(hit.element.e, kAXPressAction, timeout: 2)
     if outcome.isDenied { return nil }
     switch outcome {

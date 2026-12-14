@@ -70,26 +70,30 @@ async function read(helper: HelperClient, info: WindowInfo, request: ActRequest)
   }
 }
 
+export async function pinAction(helper: HelperClient, info: WindowInfo, request: ActRequest, authorize: (facts: TargetFacts) => Promise<void>) {
+  const { act, text, name, method } = request
+  const before = await read(helper, info, request)
+  const { pid, ...target } = before
+  await authorize(Object.freeze({
+    ...target, act, method: method ?? 'auto',
+    ...(act === 'action' ? { action: field(name) } : {}),
+    ...(act === 'type' || act === 'set_value' ? {
+      textLength: text?.length ?? 0, hasNewline: /[\r\n\u2028\u2029]/.test(text ?? ''), confirm: !!request.confirm,
+    } : {}),
+  }))
+  const after = await read(helper, info, request)
+  if (before.generation !== after.generation) throw new ScreenRefusal('stale_generation', 'Window changed during approval')
+  if (JSON.stringify(before) !== JSON.stringify(after)) throw new ScreenRefusal('stale_ref', 'Target changed during approval')
+  return { generation: before.generation, expected_facts: before }
+}
+
 /** Per intent, so simultaneous callers cannot share an approval or replace each other's guard. */
 export function guardedHelper(helper: HelperClient, info: WindowInfo, authorize: (facts: TargetFacts) => Promise<void>): HelperClient {
   class GuardedHelper extends HelperClient {
     override async act(input: ActRequest, timeoutMs?: number): Promise<ActResult> {
       const request = structuredClone(input)
-      const { act, text, name, method } = request
-      const before = await read(helper, info, request)
-      const { pid, ...target } = before
-      await authorize(Object.freeze({
-        ...target, act, method: method ?? 'auto',
-        ...(act === 'action' ? { action: field(name) } : {}),
-        ...(act === 'type' || act === 'set_value' ? {
-          textLength: text?.length ?? 0, hasNewline: /[\r\n\u2028\u2029]/.test(text ?? ''), confirm: !!request.confirm,
-        } : {}),
-      }))
-      const after = await read(helper, info, request)
-      if (before.generation !== after.generation) throw new ScreenRefusal('stale_generation', 'Window changed during approval')
-      if (JSON.stringify(before) !== JSON.stringify(after)) throw new ScreenRefusal('stale_ref', 'Target changed during approval')
-      const pinned = { ...request, generation: before.generation, expected_facts: before }
-      return super.act(pinned, timeoutMs)
+      const pin = await pinAction(helper, info, request, authorize)
+      return super.act({ ...request, ...pin }, timeoutMs)
     }
   }
   const scoped = new GuardedHelper(helper.port, { systemChrome: helper.systemChrome })

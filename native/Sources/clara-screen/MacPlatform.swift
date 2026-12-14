@@ -416,6 +416,9 @@ final class MacPlatform: Platform {
     return false
   }
 
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {
+    AX.triggerMenuShortcut(pid: pid, combo: combo, matching: path)
+  }
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? { AX.triggerMenuShortcut(pid: pid, combo: combo) }
   func pasteText(_ text: String, pid: Int32) -> String? { AX.pasteText(text, pid: pid) }
   func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {

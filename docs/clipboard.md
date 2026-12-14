@@ -16,7 +16,7 @@ Read and copy return `text` when there is plain text, joining multiple strings w
 
 The `clipboard` policy class is denied in readonly, prompts in supervised and concurrent, and is allowed in unattended. Older custom profiles still work and deny clipboard access unless they set an explicit effect. A prompt without an approval handler is refused, including in the standalone CLI and MCP server. Check the current decision with `clara-screen policy check --class clipboard`. Copy also needs window action permission and a window lease. Locked or stopped helpers refuse clipboard requests. On macOS 15.4 or later reads and preservation require Always Allow for pasting from other apps.
 
-The pasteboard is shared across apps. App visibility rules cannot filter the origin of existing data. Successful read and copy results can reach model providers and client logs. CLI arguments can appear in shell history and process listings. Keep sensitive data out of these commands. The native helper socket is a trusted local interface. Use the session for policy enforcement.
+The pasteboard is shared across apps. App visibility rules cannot filter the origin of existing data. Successful read and copy results can reach model providers and client logs. Avoid sensitive CLI arguments because they can appear in shell history and process listings. Route requests through the session for policy enforcement and reserve direct socket access for trusted clients.
 
 ## Restoration and failure
 

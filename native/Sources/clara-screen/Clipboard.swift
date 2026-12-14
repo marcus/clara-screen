@@ -242,6 +242,10 @@ extension Clipboard {
         case "copy":
           var act = ActRequest(op: .keys, window: try request.require(request.windowID("window"), "window"))
           act.lease = try request.require(request.string("lease"), "lease")
+          if request.raw["expected_facts"] != nil {
+            act.expectedFacts = try request.require(request.object("expected_facts"), "target facts")
+            act.generation = try request.require(request.int("generation"), "generation")
+          }
           act.systemChrome = false
           act.keys = [try Keys.parseCombo("cmd+c")]
           content = try copy(includeTypes: types) {

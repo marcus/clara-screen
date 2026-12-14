@@ -212,8 +212,11 @@ extension ClipboardTests {
       seed(board)
       let clipboard = Clipboard(on: board)
       var sends = 0
-      let result = try clipboard.handle(Request(["action": "copy", "window": 8, "lease": "test", "include_types": true])) { act in
+      let result = try clipboard.handle(Request(["action": "copy", "window": 8, "lease": "test", "include_types": true,
+                                                 "generation": 3, "expected_facts": ["title": "Scratch"]])) { act in
         sends += 1
+        XCTAssertEqual(act.generation, 3)
+        XCTAssertEqual(act.expectedFacts?["title"] as? String, "Scratch")
         XCTAssertEqual(act.window, 8)
         XCTAssertEqual(act.lease, "test")
         XCTAssertEqual(act.keys, [try Keys.parseCombo("cmd+c")])
