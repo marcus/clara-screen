@@ -436,6 +436,10 @@ test('what the helper refuses reaches the caller with whether anything was sent'
     [helperSaid('stopped', 'screen control is stopped', ''), 'stopped', undefined, '', 'refused'],
     [helperSaid('stopped', 'The user stopped Agent A', 'agent_stopped', {}, false), 'stopped', false, 'agent_stopped', 'refused'],
     [helperSaid('locked', 'the screen is locked or asleep', 'locked', {}, true), 'locked', true, 'locked', 'refused'],
+    // An agent that holds the foreground works in front, and nothing watches for a browser that comes forward
+    // then: a lease that is held, so `busy`. The caller that holds it itself is not told to send the call again.
+    [helperSaid('not_leased', '"Agent B" holds the foreground, and Google Chrome comes in front of every app for a moment when it makes a window, which would take the keyboard there. Nothing was sent: try again once the foreground is released', 'foreground_held', { app: 'Google Chrome', held_by: 'agent-b', held_by_name: 'Agent B' }, true), 'busy', true, 'foreground_held', 'refused'],
+    [helperSaid('not_leased', 'This caller holds the foreground, and Google Chrome comes in front of every app for a moment when it makes a window, which would take the keyboard there. Nothing was sent: open the page with activate to bring Google Chrome forward on purpose, or try again once the foreground is released', 'foreground_held', { app: 'Google Chrome', held_by: 'agent-a', held_by_name: 'Agent A' }, false), 'busy', false, 'foreground_held', 'refused'],
   ]
   for (const [said, code, retryable, reason, effect] of cases) {
     const { helper, session, audit } = browsing()
@@ -462,6 +466,12 @@ test('what the helper refuses reaches the caller with whether anything was sent'
     return true
   })
   assert.deepEqual((await untold.session.windows(alice)).map(w => w.own), [undefined], 'and no window is the caller\'s')
+  // The foreground that is held says who holds it and which browser was held back, and the trail keeps the reason.
+  const held = browsing()
+  held.helper.onOpen = () => { throw cases.at(-2)![0] }
+  const busy = await refusalOf(held.session.open(alice, { url: 'https://example.com/' }))
+  assert.deepEqual([busy.code, busy.detail?.holder, busy.detail?.holderId, busy.detail?.app, /^"Agent B" holds the foreground/.test(busy.message)], ['busy', 'Agent B', 'agent-b', 'Google Chrome', true])
+  assert.deepEqual(held.audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.reason]), [['refused', 'busy: foreground_held']])
 })
 
 test('the focus watch rides with the open, and what it saw reaches the caller, refused or not', async () => {
@@ -592,6 +602,28 @@ test('with activate the browser comes forward with the page, under the foregroun
   }
   await assert.rejects(kept.session.open(alice, { url: 'https://example.com/', activate: true }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'user_denied')
   assert.deepEqual([kept.helper.of('open_url'), kept.launched], [[], []])
+  // Nor does the browser come forward under another caller's hold: the lease is waited for before a browser is
+  // started or asked, and without it the call ends there.
+  for (const running of [true, false]) {
+    const queued = browsing({ leaseTimeoutMs: 20 })
+    if (!running) queued.helper.running.delete('com.apple.Safari')
+    await queued.session.lease(bob, 'foreground')
+    const waited = await refusalOf(queued.session.open(alice, { url: 'https://example.com/', activate: true }))
+    assert.deepEqual([waited.code, waited.retryable, waited.detail?.holder], ['busy', true, 'Agent B'], `running: ${running}`)
+    assert.deepEqual([queued.helper.of('open_url'), queued.launched], [[], []], `running: ${running}`)
+    await queued.session.close()
+  }
+  // Another client's hold is the helper's to say, and it says it when it is asked for the lease.
+  const theirs = browsing()
+  const ask = theirs.helper.request.bind(theirs.helper)
+  theirs.helper.request = async (op, fields) => {
+    if (op === 'lease_set' && (fields as { foreground?: boolean }).foreground) { theirs.helper.calls.push({ op, fields: fields as Record<string, any> }); throw helperSaid('not_leased', 'foreground lease held by "Agent B"', '') }
+    return ask(op, fields)
+  }
+  const refused = await refusalOf(theirs.session.open(alice, { url: 'https://example.com/', activate: true }))
+  assert.deepEqual([refused.code, /held by "Agent B"/.test(refused.message)], ['not_leased', true])
+  assert.deepEqual([theirs.helper.of('open_url'), theirs.launched], [[], []])
+  await theirs.session.close()
 })
 
 test('a window that is wholly covered is said, with what a Chromium-family browser makes of that', async () => {

@@ -308,7 +308,9 @@ final class Helper {
     defer { if !activate { runner.checkLaunch(token: launch, cancel: false) } }
     let opened = try opener.open(BrowserOpener.Request(agent: agent.id, url: url, cap: cap, reuse: reuse, activate: activate), in: target,
                                  halted: { [self] in pageHalt(agent: agent, since: began) },
-                                 watchFront: { [self] in runner.rewatchLaunch(bundle: bundle, token: launch, agent: agent) })
+                                 watchFront: { [self] in runner.rewatchLaunch(bundle: bundle, token: launch, agent: agent) },
+                                 // The lease the focus watch stands down for: under it nothing would see the browser come forward.
+                                 foreground: { [self] in leases.foregroundLease?.agent })
     invalidate(opened.window)
     // The title is the page's once it has one. A moment is given for it; the caller reads the page next in any case.
     var info = Windows.info(opened.window)
