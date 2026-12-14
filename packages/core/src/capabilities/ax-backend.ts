@@ -42,7 +42,7 @@ const LINE = /^(\s*)(\S+) (\S+) "([^"]*)"(.*)$/
 const VALUE = /^ value="([^"]*)"/
 const DISABLED = /(^|\s)disabled(\s|$)/
 const OFFSCREEN = /(^|\s)offscreen(\s|$)/
-const QUOTED = /"(?:[^"\\]|\\.)*"/g
+const QUOTED = /"[^"]*"/g
 /** The breadcrumb a flat query result ends with: `in Dialog "Save"`, `in Sheet`, `in Popover`, `in Menu "File"`. */
 const CRUMB = / in (Dialog|Sheet|Popover|Menu)(?: "")?$/
 const SURFACE_ROLES: Readonly<Record<string, AxSurface>> = { sheet: 'sheet', popover: 'popover', menu: 'menu', dialog: 'dialog' }

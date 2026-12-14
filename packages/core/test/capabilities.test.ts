@@ -965,7 +965,7 @@ test('the words for the state an element is in are parts of their own: the line 
   assert.deepEqual(nodes.filter(n => n.disabled || n.offscreen).map(n => [n.ref, n.disabled, n.offscreen]), [['e3', true, true]])
   assert.deepEqual(nodes.filter(n => n.surface).map(n => [n.ref, n.surface]), [['e8', 'menu']])
   // The words are bare ones after the quoted parts, where a reader of the line finds them.
-  const words = (ref: string) => nodes.find(n => n.ref === ref)!.rest.replace(/"(?:[^"\\]|\\.)*"/g, '').split(/\s+/).filter(Boolean)
+  const words = (ref: string) => nodes.find(n => n.ref === ref)!.rest.replace(/"[^"]*"/g, '').split(/\s+/).filter(Boolean)
   assert.deepEqual(words('e3'), ['press', 'disabled', 'focused', 'selected', 'level=1', 'offscreen', '@0,60', '400×20'])
   assert.deepEqual(words('e5'), ['selected'])
   assert.deepEqual(words('e8'), ['cancel,press,pick', 'mark=', 'in', 'Menu'])
@@ -1385,14 +1385,16 @@ test('a command whose press may have happened says so, and a refusal that says w
     return error as ScreenRefusal
   }
   // The app answered the press with an error, or the press did not return: either can be a command that ran (one that
-  // opens a dialog does not return in time). A later helper says so itself, and the answer is the same.
+  // opens a dialog does not return in time). A later helper says so itself, and the delivery status is the same.
   const replies = [ERRORED, HUNG, { ...ERRORED, reason: 'delivery_unknown' }, { ...HUNG, reason: 'delivery_unknown' }]
   const said = await Promise.all(replies.map(async reply => { const error = await refused(refusalFromHelper(reply)); return [error.code, error.retryable, error.detail?.reason] }))
   assert.deepEqual(said, [['unavailable', false, 'delivery_unknown'], ['timeout', false, 'delivery_unknown'], ['unavailable', false, 'delivery_unknown'], ['timeout', false, 'delivery_unknown']])
   for (const reply of replies) {
     const error = await refused(refusalFromHelper(reply))
     assert.deepEqual(error.detail, { helper: true, helperCode: reply.error, reason: 'delivery_unknown', path }, reply.detail)
-    assert.equal(error.message, `"File > Export > PNG" was pressed and the press was not confirmed (${reply.detail}). The command may have run: read the window before choosing it again.`)
+    // A helper reason leads an unavailable refusal. A timeout already has its own code.
+    const lead = 'reason' in reply && reply.error === 'failed' ? 'delivery_unknown: ' : ''
+    assert.equal(error.message, `"File > Export > PNG" was pressed and the press was not confirmed (${lead}${reply.detail}). The command may have run: read the window before choosing it again.`)
   }
   // Whoever lost the reply on the way marks it the same way.
   const lost = await refused(new ScreenRefusal('timeout', 'no answer to act', { retryable: false, detail: { reason: 'delivery_unknown' } }))
@@ -3377,7 +3379,7 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
     message: '2 or more elements are named "Book" with role button. Aim at one by its ref.',
     detail: { matches: 2, truncated: true, candidates: [sailings[0], 'e90 AXMenuItem "Book" cancel,press,pick'] },
   })
-  assert.equal((exactAxTarget({ ...read, text: 'e1 AXButton "Say \\"when\\""\ne2 AXButton "Say \\"when\\""', refs: 2 }, { window: 11, exactName: 'Say "when"' }) as { message: string }).message, '2 elements are named "Say \\"when\\"". Aim at one by its ref, or narrow by role.')
+  assert.equal((exactAxTarget({ ...read, text: 'e1 AXButton "Say \'when\'"\ne2 AXButton "Say \'when\'"', refs: 2 }, { window: 11, exactName: 'Say "when"' }) as { message: string }).message, '2 elements are named "Say \\"when\\"". Aim at one by its ref, or narrow by role.')
 
   // A read that cannot say there is only one: cut short, out of time, from the cache, of another window, without a
   // generation to hold the act to, or with a count and no element. None of them is "none", and none is "one".

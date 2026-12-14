@@ -741,11 +741,10 @@ test('a page goes by its browser\'s bundle id, and an unknown browser by whichev
   assert.equal(engine().pageBundle({ listeners: ['com.example.tunnel', 'com.1password.1password'] }), 'com.1password.1password')
   assert.equal(engine({ 'com.example.tunnel': 'look', 'com.example.notes': 'hidden' }).pageBundle({ listeners: ['com.example.tunnel', 'com.example.notes'] }), 'com.example.notes')
   assert.equal(engine({ 'com.example.notes': 'prompt', 'com.google.Chrome': 'look' }).pageBundle({ listeners: ['com.example.tunnel', 'com.example.notes'] }), 'com.google.Chrome')
-  // For a page nobody can place, an app that is hidden by default stays hidden whatever the policy file says of
-  // it. The app itself, known as itself, is under the rule the user wrote.
+  // Built-in restrictions hold both for the app itself and for an unidentified page.
   const opened = engine({ 'com.1password.1password': 'drive' })
   assert.equal(opened.pageBundle({ listeners: ['com.example.tunnel', 'com.1password.1password'] }), 'com.1password.1password')
-  assert.deepEqual([opened.access('com.1password.1password'), opened.access('com.1password.1password', true), opened.access('com.example.tunnel', true)], ['drive', 'hidden', 'drive'])
+  assert.deepEqual([opened.access('com.1password.1password'), opened.access('com.1password.1password', true), opened.access('com.example.tunnel', true)], ['hidden', 'hidden', 'drive'])
 
   assert.deepEqual(['com.google.Chrome', 'com.google.chrome.for.testing', 'com.microsoft.edgemac.Beta', 'org.chromium.Chromium', 'company.thebrowser.Browser'].map(isChromiumBundle), [true, true, true, true, true])
   assert.deepEqual(['com.apple.Safari', 'org.mozilla.firefox', 'com.google.Chromecast', 'com.example.harbor', ''].map(isChromiumBundle), [false, false, false, false, false])
@@ -753,6 +752,15 @@ test('a page goes by its browser\'s bundle id, and an unknown browser by whichev
   assert.deepEqual(['com.operasoftware.Opera', 'com.operasoftware.OperaNext', 'com.operasoftware.OperaDeveloper', 'com.operasoftware.OperaGX', 'COM.OPERASOFTWARE.OPERANEXT', 'com.operasoftware.Opera.beta'].map(isChromiumBundle), [true, true, true, true, true, true])
   assert.deepEqual(['com.operasoftware', 'com.operasoftware.Installer', 'com.example.operasoftware.Opera'].map(isChromiumBundle), [false, false, false])
   assert.equal(engine({ 'com.google.Chrome': 'prompt', 'com.operasoftware.OperaNext': 'look' }).pageBundle(unknown), 'com.operasoftware.OperaNext')
+  // An exception for one build leaves the other channels under the family rule.
+  const stable = { 'COM.Google.*': 'hidden', 'com.google.Chrome': 'drive' } as const
+  const family = engine(stable)
+  assert.equal(family.access(family.pageBundle({ bundle: 'com.google.Chrome' })), 'drive')
+  assert.equal(family.pageBundle(unknown), 'COM.Google.*')
+  assert.equal(family.access(family.pageBundle(unknown)), 'hidden')
+  assert.equal(engine({ ...stable, 'com.google.Chrome.*': 'look' }).pageBundle(unknown), 'com.google.Chrome.*')
+  assert.equal(engine({ ...stable, 'com.google.Chrome.*': 'drive' }).pageBundle(unknown), UNIDENTIFIED_BROWSER)
+  assert.equal(engine({ 'com.operasoftware.*': 'look', 'com.operasoftware.Opera': 'drive', 'com.operasoftware.OperaGX': 'drive' }).pageBundle(unknown), 'com.operasoftware.*')
   assert.ok(CHROMIUM_BUNDLES.includes(UNIDENTIFIED_BROWSER))
 })
 
@@ -778,11 +786,11 @@ test('a page whose browser could not be identified is refused as itself, with wh
   assert.deepEqual([hidden.code, hidden.reason, hidden.heldAs], ['hidden_app', held('com.google.Chrome', 'is hidden from agents'), 'com.google.Chrome'])
   const vault = new PolicyEngine().evaluate({ ...page, bundle: 'com.1password.1password', actionClass: 'observe.ax' })
   assert.deepEqual([vault.code, vault.reason, vault.heldAs], ['hidden_app', held('1Password', 'is hidden from agents'), 'com.1password.1password'])
-  // A rule in the file does not open that app for a page that is only held to it, and does for the app itself.
+  // A rule in the file cannot open either the app or a page held to its rule.
   const opened = new PolicyEngine({ bundles: { 'com.1password.1password': 'drive' } })
   const floor = opened.evaluate({ ...page, bundle: 'com.1password.1password', actionClass: 'observe.ax' })
-  assert.deepEqual([floor.code, floor.matchedRule, floor.reason], ['hidden_app', 'default:com.1password.1password:hidden', held('1Password', 'is hidden from agents')])
-  assert.equal(opened.evaluate({ caller: agent, bundle: 'com.1password.1password', actionClass: 'observe.ax', userActive: false }).effect, 'allow')
+  assert.deepEqual([floor.code, floor.matchedRule, floor.reason], ['hidden_app', 'default:com.1password.*:hidden', held('1Password', 'is hidden from agents')])
+  assert.equal(opened.evaluate({ caller: agent, bundle: 'com.1password.1password', actionClass: 'observe.ax', userActive: false }).code, 'hidden_app')
   // Two apps listen on the port and the second is hidden: the page is held to the strictest of both.
   const both = new PolicyEngine()
   const second = both.evaluate({ ...page, bundle: both.pageBundle({ listeners: ['com.example.tunnel', 'com.1password.1password'] }), actionClass: 'observe.ax' })
@@ -843,7 +851,7 @@ test('a page whose browser could not be asked is held as any unidentified page f
   // An app that is hidden by default and listens hides the page, whatever the file says of that app.
   const vault = new PolicyEngine({ bundles: { 'com.1password.1password': 'drive' } })
   const hidden = vault.evaluate({ caller: agent, bundle: vault.pageBundle({ listeners: ['com.1password.1password'] }), unidentified: why, unasked: true, actionClass: 'observe.ax', userActive: false })
-  assert.deepEqual([hidden.code, hidden.retryable, hidden.matchedRule, hidden.reason], ['hidden_app', true, 'default:com.1password.1password:hidden', again('1Password', 'is hidden from agents')])
+  assert.deepEqual([hidden.code, hidden.retryable, hidden.matchedRule, hidden.reason], ['hidden_app', true, 'default:com.1password.*:hidden', again('1Password', 'is hidden from agents')])
 
   // A person who is asked to approve reads the same, without being told to send anything again.
   const asked: ApprovalRequest[] = []
@@ -895,6 +903,8 @@ test('a page whose browser lookup has not told is refused, to be sent again: an 
   // No rule in the file opens the floor for a page nobody can place, not even one that opens every app on the list.
   const opened = new PolicyEngine({ bundles: Object.fromEntries(Object.keys(HIDDEN_DEFAULTS).map(bundle => [bundle, 'drive'])) })
   assert.deepEqual(rules(opened), every('undecided:default:hidden'))
+  const ignored = new PolicyEngine({ bundles: { 'com.1password.1password': 'look', 'com.bitwarden.*': 'prompt' } })
+  assert.deepEqual(rules(ignored), every('undecided:default:hidden'))
 
   // A rule the user wrote for an app outside the family is named where it is the one that decides the call: a rule
   // that hides the app decides every call, one that makes it look-only or asks first decides an act.
