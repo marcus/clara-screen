@@ -405,7 +405,8 @@ export interface AxOptions extends AxTreeOptions {
   waitMs?: number
   /**
    * With `waitMs`: wait until nothing matches instead. Only a fresh, complete read with no match says so. A read is
-   * of what is in view: an element scrolled out of the window is not read, and one with no size is not listed.
+   * of what is in view, so gone is no longer listed there: an element that only left the view counts where the app
+   * stops listing it, and `offscreen` and `omitted` in the answer count what the read did not search.
    */
   gone?: boolean
   /** Cancels a wait: once aborted the wait looks no more and is refused with `stopped`. A look in flight is not cut. */
@@ -443,7 +444,8 @@ export interface AxResult {
    * How many elements, and rows of a table or list, lie outside the visible part of the window and were not read:
    * below the fold of a page, scrolled out of a list. At least that many: each counts once, whatever is inside it.
    * `refs: 0` with this set means not in view, not that it is not there. Pass `offscreen: true` to read and search
-   * them too. Not `truncated`, which is about what a limit left out.
+   * them too. Not `truncated`, which is about what a limit left out. Beside `gone` it means that what went may only
+   * have moved out of view.
    */
   offscreen?: number
   /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
@@ -2397,8 +2399,8 @@ export class DesktopSession {
         retryable: true, detail: { ...detail, ...(result.cached ? { cached: true } : {}), ...(result.timedOut ? { timedOut: true } : {}) },
       })
       // What stayed, so the caller need not read again to see it. A widget collapsed to a line is listed all the
-      // same, so the wait does not call it gone: the refusal says that it may only look so. One with no size at all
-      // is not listed by a read, and does count as gone.
+      // same, so the wait does not call it gone: the refusal says that it may only look so. One that the app reports
+      // with no size at all is not listed by a read, and does count as gone.
       const lines = matchLines(result.text, result.refs)
       const hidden = !result.truncated && lines.length >= result.refs && lines.every(collapsed)
       throw new ScreenRefusal('timeout', 'A matching element was still there when the AX wait budget ended.' + (hidden ? ' What is left is at most one point high or wide, so it may be hidden rather than removed.' : ''), {

@@ -3390,8 +3390,14 @@ test('an AX gone wait holds only on a fresh, complete read with no match, and a 
   const below = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
   assert.deepEqual([below.gone, below.omitted, below.truncated], [true, 40, false])
   assert.equal(((await callTool(rt, 'desktop_ax', { window: 11, query: 'Saving' })) as any).omitted, 40, 'a plain read says so too')
+  // So is what lies outside the visible part of the window, where the helper counts it: an element that a page
+  // scrolled away is gone from the read, and the answer says how much the read did not search.
+  helper.tree = () => ({ text: '… at least 150 elements out of view not searched; scroll, or search with offscreen\n', refs: 0, cached: false, offscreen: 150 })
+  const away = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
+  assert.deepEqual([away.gone, away.offscreen, 'omitted' in away], [true, 150, false])
   helper.tree = () => none
-  assert.equal('omitted' in ((await callTool(rt, wait.name, { ...wait.args, waitMs: 0 })) as object), false, 'nothing left out, nothing said')
+  const bare = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as object
+  assert.deepEqual(['omitted' in bare, 'offscreen' in bare], [false, false], 'nothing left out, nothing said')
   // Time up with the element there: the refusal carries the lines, so no second read is needed to see what stayed.
   helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."\ne9 AXStaticText "Saving a copy"', refs: 2, cached: false })
   await assert.rejects(callTool(rt, wait.name, { ...wait.args, waitMs: 0 }), (e: any) => {

@@ -88,7 +88,8 @@ Commands
                                         --gone waits for no match instead: only a fresh, complete read of what is in view
                                         with none counts, or the window closing. neverSeen in the answer: no look found a
                                         match, in the second the wait gives one to show (less with a shorter --wait-ms).
-                                        omitted: rows scrolled out of view that were not read
+                                        offscreen and omitted beside gone: elements outside the view, and rows scrolled out of
+                                        it, that were not read. What went may only have moved there
                                         A timeout says what is still there
                                         --max-bytes is the budget for the text (512 to 65536)
                                         a line says the state the app reports, after disabled and focused: selected,
