@@ -428,7 +428,8 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
         }
         if (isOpened(input.window)) {
           if (!resolveOpened) throw bad('The opening step failed')
-          const child = await resolveOpened(waitBudget(input.waitMs))
+          const took: { bindingMs?: number } = {}
+          const child = await resolveOpened(waitBudget(input.waitMs), took)
           input.window = resolved = child.window
           if (call.tool === 'desktop_act') {
             if (input.generation !== undefined && input.generation !== child.generation) throw new ScreenRefusal('stale_generation', 'Unexpected window generation')
@@ -436,6 +437,10 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
           }
           if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role)) delete input.waitMs
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
+          // A wait that goes on in the window is counted from when the window showed. Binding it (watching that it
+          // stays, then taking it) is the batch's time, not the match's, so what the line above took off for it is
+          // given back.
+          if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
         const result = await callTool(runtime, call.tool, input)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||

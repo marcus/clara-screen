@@ -166,6 +166,8 @@ interface Staying {
   /** Listed at some look, and not in `windows`. */
   gone: number[]
   waitedMs: number
+  /** When the first of `windows` was first listed, in ms from the start: the rest of `waitedMs` went on watching that it stays. */
+  shownMs?: number
 }
 
 /**
@@ -185,10 +187,11 @@ interface Staying {
 async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number, settleMs: number, restMs: number, settleLimitMs = Infinity): Promise<Staying> {
   const start = performance.now()
   const left = (): number => waitMs - (performance.now() - start)
-  const seen = new Set<number>()
+  const seen = new Map<number, number>()
   const look = async (): Promise<WindowInfo[]> => {
     const listed = await read()
-    for (const w of listed) seen.add(w.window)
+    const at = performance.now() - start
+    for (const w of listed) if (!seen.has(w.window)) seen.set(w.window, at)
     return listed
   }
   let windows = await look()
@@ -211,8 +214,9 @@ async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number
     if (windows.length && (steady || left() <= 0)) break
   }
   return {
-    windows, steady, ...(first ? { first } : {}), gone: [...seen].filter(id => !windows.some(w => w.window === id)),
+    windows, steady, ...(first ? { first } : {}), gone: [...seen.keys()].filter(id => !windows.some(w => w.window === id)),
     waitedMs: Math.round(performance.now() - start),
+    ...(windows.length ? { shownMs: Math.min(...windows.map(w => seen.get(w.window) ?? 0)) } : {}),
   }
 }
 
@@ -1094,8 +1098,13 @@ export class DesktopSession {
    * The window bound is the one new window that stays (`windowsThatStay`, as `open` waits out a splash screen): a
    * window that opened and went again is passed over, and one still changing size is looked at again. Two or more
    * that stay are refused with their numbers, titles and sizes. Once bound, the same window is the answer for
-   * every later call, whatever else has opened since. */
-  async watchOpened(caller: Caller, window: number, options: { foreground?: boolean; sensitive?: boolean } = {}): Promise<(waitMs?: number) => Promise<WindowInfo>> {
+   * every later call, whatever else has opened since.
+   *
+   * `waitMs` is the wait for the window to show. Binding it takes longer than that: it is watched for
+   * `openSettleMs`, then taken. A caller that goes on to wait for something in the window with what is left of the
+   * same `waitMs` passes `took`, and gets back in `bindingMs` the part that was the binding's own and is not to be
+   * charged to that wait. */
+  async watchOpened(caller: Caller, window: number, options: { foreground?: boolean; sensitive?: boolean } = {}): Promise<(waitMs?: number, took?: { bindingMs?: number }) => Promise<WindowInfo>> {
     await this.authorize(caller, 'observe.metadata')
     const info = await this.windowInfo(window)
     if (window < 0 || !info.bundle || this.policy.access(info.bundle) === 'hidden') throw new ScreenRefusal('no_window', 'A new window needs a visible native owner.')
@@ -1118,17 +1127,17 @@ export class DesktopSession {
       if ('heldBy' in actual && actual.heldBy && actual.heldBy !== caller.id) throw new ScreenRefusal('busy', 'Another caller holds the newly opened window.')
     }
     const settleMs = Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS)
-    /** The window to bind: the one bound before while it is listed, else the one new window that stays. */
-    const find = async (budget: number): Promise<WindowInfo> => {
+    /** The window to bind: the one bound before while it is listed, else the one new window that stays. `shownMs` is how long it took to show. */
+    const find = async (budget: number): Promise<{ child: WindowInfo; shownMs: number }> => {
       if (bound) {
         const window = bound.window
         const { result, waitedMs } = await poll(budget, candidates, list => list.some(w => w.window === window))
         const still = result.find(w => w.window === window)
         if (!still) throw new ScreenRefusal('no_window', `The new window bound before (${window}) is gone.${result.length ? ` New since: ${namedWindows(result)}.` : ''}`,
           { detail: { window, waitedMs, ...(result.length ? { candidates: candidatesOf(result) } : {}) } })
-        return still
+        return { child: still, shownMs: waitedMs }
       }
-      const { windows, steady, gone, waitedMs } = await windowsThatStay(candidates, budget, settleMs, 100)
+      const { windows, steady, gone, waitedMs, shownMs } = await windowsThatStay(candidates, budget, settleMs, 100)
       const detail = { matches: windows.length, windows: windows.map(w => w.window), waitedMs }
       if (!windows.length) throw new ScreenRefusal('timeout', gone.length ? `No new window stayed for the owner: ${gone.join(', ')} showed and went.` : 'No new window appeared for the owner.',
         { detail: { ...detail, ...(gone.length ? { gone } : {}) } })
@@ -1136,10 +1145,11 @@ export class DesktopSession {
         { detail: { ...detail, candidates: candidatesOf(windows), settling: true } })
       if (windows.length > 1) throw new ScreenRefusal('stale_ref', `${windows.length} new windows stayed where one was expected: ${namedWindows(windows)}. Use the number of the one you mean.`,
         { detail: { ...detail, candidates: candidatesOf(windows) } })
-      return windows[0]!
+      return { child: windows[0]!, shownMs: shownMs ?? waitedMs }
     }
-    return async waitMs => {
-      const child = await find(waitBudget(waitMs))
+    return async (waitMs, took) => {
+      const start = performance.now()
+      const { child, shownMs } = await find(waitBudget(waitMs))
       check(bound ?? child, child)
       const held = this.leases.holds(child.window, caller.id)
       const lease = await this.lease(caller, child.window, 0)
@@ -1166,6 +1176,8 @@ export class DesktopSession {
         if (bound) check(bound, resolved)
         bound = resolved
         this.windowCache.set(child.window, { info: resolved, at: this.now() })
+        // Everything after the window showed was the binding's own time, not the wait for it.
+        if (took) took.bindingMs = Math.max(0, Math.round(performance.now() - start - shownMs))
         return resolved
       } catch (error) {
         if (!held && this.leases.get(child.window) === lease) await this.release(caller, child.window)

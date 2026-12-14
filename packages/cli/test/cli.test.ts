@@ -1504,6 +1504,44 @@ test('in a batch "$new" is the window that stays: one that closes first is passe
   await second.session.close()
 })
 
+test('a query read in "$new" waits for its match with what is left of waitMs after the window showed, not after it was bound', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, openSettleMs: 300 })
+  let acted = 0
+  helper.act = f => {
+    if (f.window === 11) {
+      acted = Date.now()
+      setTimeout(() => helper.extraWindows.push({ window: 22, bundle: 'com.apple.Mail', app: 'Mail', title: 'Late', generation: 7 }), 100)
+    }
+    return { effect: 'changed' }
+  }
+  // The line the read waits for is in the new window 450 ms after the act, inside the 500 the caller gave it. The
+  // window is watched for 300 ms before it is bound, which is the batch's time and not the match's.
+  helper.tree = f => f.window === 22 && Date.now() - acted >= 450
+    ? { text: 'e9 AXStaticText "Next sailing 14:20"', refs: 1, generation: 7 } : { text: '', refs: 0, generation: f.window === 22 ? 7 : 1 }
+  const batch = await callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'point:10,20' } },
+    { tool: 'desktop_ax', args: { window: '$new', query: 'Next sailing', waitMs: 500 } },
+  ] }) as any
+  assert.deepEqual([batch.ok, batch.results[1].window, batch.results[1].result?.refs, batch.results[1].error], [true, 22, 1, undefined])
+  // The time before the window showed is still charged to the wait: a window that comes 250 ms into the 500 leaves
+  // a match about 250, not another 500.
+  helper.extraWindows = []
+  helper.act = f => {
+    if (f.window === 11) setTimeout(() => helper.extraWindows.push({ window: 23, bundle: 'com.apple.Mail', app: 'Mail', title: 'Later', generation: 7 }), 250)
+    return { effect: 'changed' }
+  }
+  helper.tree = f => ({ text: '', refs: 0, generation: f.window === 23 ? 7 : 1 })
+  const late = await callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'point:10,20' } },
+    { tool: 'desktop_ax', args: { window: '$new', query: 'Next sailing', waitMs: 500 } },
+  ] }) as any
+  const timeout = late.results[1].error
+  assert.deepEqual([late.failedAt, timeout.code, timeout.detail.window], [1, 'timeout', 23])
+  assert.ok(timeout.detail.waitedMs < 400, `the match was waited for ${timeout.detail.waitedMs} ms after a window that took 250 of the 500 to show`)
+  await rt.session.close()
+})
+
 test('CLI health prints the running helper build and version from hello', async t => {
   const helper = new MemoryHelper()
   t.mock.method(OffHelperPort.prototype, 'request', helper.request.bind(helper))
