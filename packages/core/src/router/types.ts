@@ -80,7 +80,10 @@ export interface RouteAttempt {
   backend: RouteStep; ok: boolean; ms: number; code?: RouteErrorCode; message?: string
   /** Model runs from a failed route when another attempt owns the final receipt. */
   vla?: VlaRunResult[]
-  /** A foreground model refusal before it could return runs, retained across fallback. */
+  /**
+   * What a failed attempt leaves behind when another route ends the intent: a foreground model refusal before it
+   * could return runs, and what the attempt did to the pasteboard (`clipboardChanged`, `restoration`).
+   */
   detail?: RouteDetail
 }
 export interface RouteSkip { backend: RouteStep; reason: string }

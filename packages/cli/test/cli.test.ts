@@ -731,6 +731,16 @@ test('an act reports its effect at the top level, and a batch step that requires
   helper.act = f => ({ method_used: f.method ?? 'auto', effect: 'no_effect' })
   const intent = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' }, requireEffect: true }, type] }) as Batch
   assert.deepEqual([intent.ok, intent.results[0]!.result.ok, intent.results[0]!.error!.code, intent.results[0]!.error!.detail.methodUsed, intent.results.length], [false, true, 'no_effect', 'ax', 1])
+  // A set_field whose field already holds the text changed nothing because nothing needed doing. The intent read the
+  // field to know that and says `already`, so the step passes under either form and is not listed as unverified.
+  helper.tree = f => ({ text: 'e1 AXWindow "Inbox"\n  e5 AXTextField "Vessel" value="Ferry Aurora"', refs: 2, truncated: false, window: f.window, generation: 1,
+    ...(f.ref === 'e5' ? { element: { ref: 'e5', role: 'AXTextField', value: 'Ferry Aurora', valueTruncated: false } } : {}) })
+  for (const requireEffect of [true, 'changed', undefined]) {
+    const vessel = { tool: 'desktop_intent', args: { verb: 'set_field', window: 11, target: 'Vessel', text: 'Ferry Aurora' }, ...(requireEffect ? { requireEffect } : {}) }
+    const held = await callTool(rt, 'desktop_batch', { steps: [vessel] }) as Batch & { unverified?: number[] }
+    assert.deepEqual([held.ok, held.completed, held.unverified, held.results[0]!.result.detail], [true, 1, undefined, { methodUsed: 'auto', effect: 'no_effect', ref: 'e5', already: true }], String(requireEffect))
+  }
+  helper.tree = undefined
 
   // The flag is checked with the rest of the list, before anything runs.
   const before = helper.of('act').length

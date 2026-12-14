@@ -2051,12 +2051,15 @@ public final class Runner<P: Platform> {
     }
   }
 
+  /// Throws for a write that did not certainly happen. One the app answered with an error after it was sent may have
+  /// landed, and says so as a reason: the same text sent another way, as keys, would be there twice.
   private func write(_ r: AXOutcome, _ what: String) throws {
     try refuseDenied(r)
     switch r {
     case .ok, .stillRunning: return
     case .unsupported(let why): throw ScreenError(.failed, "the element refused \(what) (\(why))")
-    case .failed(let why): throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying")
+    case .failed(let why):
+      throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying", extra: ["reason": "delivery_unknown"])
     }
   }
 

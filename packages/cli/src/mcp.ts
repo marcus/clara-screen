@@ -431,7 +431,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
             : call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
-          else if (!verified && effectOf(result) !== 'changed') unverified.push(i)
+          else if (!verified && effectOf(result) !== 'changed' && !saidAlready(result)) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
             entry.result = receipt
@@ -466,11 +466,18 @@ export function effectOf(result: unknown): string | undefined {
   const effect = r?.effect ?? r?.detail?.effect
   return typeof effect === 'string' ? effect : undefined
 }
+/**
+ * The step found its target already as it was asked to be, so nothing needed doing: `no_effect`, and not a miss.
+ * `already` on an act result, `detail.already` on an intent's.
+ */
+const saidAlready = (result: unknown): boolean => isObject(result) && (result.already === true || (isObject(result.detail) && result.detail.already === true))
 function effectMissed(step: number, result: unknown, required: true | 'changed'): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
     { retryable: false, detail: { step, effect, incidentalChange: true } })
+  // Nothing needed doing, and the field was read to know it: that is not a miss.
+  if (saidAlready(result)) return undefined
   if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
   const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
