@@ -60,6 +60,8 @@ const BLOCKER_BUNDLES: Readonly<Record<string, BlockerKind>> = {
   'com.apple.coreservicesuiagent': 'verification_gate',
   'com.apple.gatekeeper': 'verification_gate',
 }
+/** The bundle ids above, lower-cased: every window of one is a blocker, so every act on one is for a person to allow. */
+export const BLOCKER_BUNDLE_IDS: readonly string[] = Object.freeze(Object.keys(BLOCKER_BUNDLES))
 
 const BLOCKER_SENTENCE: Readonly<Record<BlockerKind, string>> = {
   locked: 'the screen is locked or asleep',

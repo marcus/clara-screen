@@ -128,6 +128,9 @@ test('prompt turns allowed acts into approvals but never loosens a profile', () 
 
 test('drive leaves the profile in charge', () => {
   assert.deepEqual(effects(withProfile('supervised', { bundles: { [MAIL]: 'drive' } })), ['allow', 'allow', 'allow', 'allow', 'prompt', 'prompt', 'prompt'])
+  // So `drive` on a system prompt, where the session asks about act.sensitive, does not turn that prompt into an allow.
+  const CONSENT = 'com.apple.UserNotificationCenter'
+  assert.deepEqual(effects(withProfile('concurrent', { bundles: { [CONSENT]: 'drive' } }), agent, { bundle: CONSENT, userActive: false }), ['allow', 'allow', 'allow', 'allow', 'allow', 'prompt', 'prompt'])
 })
 
 test('without a bundle id, observation follows the profile and acting is look-only', () => {

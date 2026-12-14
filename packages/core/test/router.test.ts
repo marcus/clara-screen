@@ -10,7 +10,7 @@ import { pointerModel } from './pointer-model.ts'
 import { Leases } from '../src/leases.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
-import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
+import { AUTO_ROUTES, DesktopSession, IntentRouter, SENSITIVE_BUNDLES, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
@@ -718,6 +718,76 @@ test('System Settings opens and is driven under the default profile with nobody 
   await assert.rejects(strict.session.open(alice, { app: 'System Settings' }), refusal('approval_unavailable'))
   await assert.rejects(strict.session.act(alice, { act: 'press', window: SETTINGS, target: { ref: 'e3' } }), refusal('approval_unavailable'))
   assert.equal(launches.length, 2)
+})
+
+test('every act on the lock screen or on a password, consent or Gatekeeper prompt needs a person by default, and reading one does not', async () => {
+  // Every window that is reported as a blocker, some spelled as macOS spells them: ids compare without regard to case.
+  const prompts: [bundle: string, kind: string][] = [
+    ['com.apple.loginwindow', 'locked'], ['com.apple.ScreenSaver.Engine', 'locked'],
+    ['com.apple.SecurityAgent', 'auth_sheet'], ['com.apple.LocalAuthentication.UIAgent', 'auth_sheet'], ['com.apple.authorizationhost', 'auth_sheet'], ['com.apple.coreautha', 'auth_sheet'],
+    ['com.apple.UserNotificationCenter', 'tcc_modal'], ['com.apple.tccd', 'tcc_modal'], ['com.apple.accessibility.universalAccessAuthWarn', 'tcc_modal'],
+    ['com.apple.CoreServicesUIAgent', 'verification_gate'], ['com.apple.gatekeeper', 'verification_gate'],
+  ]
+  assert.deepEqual([...SENSITIVE_BUNDLES].sort(), prompts.map(([bundle]) => bundle.toLowerCase()).sort(), 'the default list is the blocker table, whole')
+  // One prompt on the desktop at a time, each under a window number of its own.
+  let last = 89
+  const show = (desktop: Desktop, bundle: string): number => {
+    desktop.windows = desktop.windows.filter(w => (w.window as number) < 90)
+    desktop.windows.push({ window: ++last, pid: 9, bundle, app: 'Prompt', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true })
+    return last
+  }
+  const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
+  const named = (code: string, kind: string, window: number) => (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    const blocker = error.detail?.blocker as { kind: string; window: number } | undefined
+    assert.deepEqual([error.code, blocker?.kind, blocker?.window], [code, kind, window], 'the refusal names the prompt that made the act sensitive')
+    return true
+  }
+
+  // Nobody to ask, as on the standalone CLI and MCP server: nothing reaches the helper, by any tool or method.
+  const { desktop, session, audit } = sessionFor()
+  for (const [bundle, kind] of prompts) {
+    const window = show(desktop, bundle)
+    await assert.rejects(session.act(alice, press(window)), named('approval_unavailable', kind, window))
+    await assert.rejects(session.act(alice, { act: 'type', window, text: 'yes', method: 'foreground' }), named('approval_unavailable', kind, window))
+    await assert.rejects(session.windowFrame(alice, { window, x: 10 }), named('approval_unavailable', kind, window))
+    const click = await session.intent(alice, { verb: 'click', window, target: 'Save' })
+    assert.deepEqual([click.ok, click.error?.code, click.blocker?.kind], [false, 'approval_unavailable', kind])
+    // Looking is not acting: the tree and the pixels are read as the profile allows.
+    assert.equal((await session.ax(alice, { window })).window, window, `${bundle} can be read`)
+    assert.equal((await session.look(alice, { window })).window, window, `${bundle} can be looked at`)
+  }
+  assert.deepEqual([desktop.of('act').length, desktop.of('window_frame').length], [0, 0])
+  assert.deepEqual([...new Set(audit.filter(e => e.event === 'policy.decision' && e.actionClass?.startsWith('act.')).map(e => e.actionClass))], ['act.sensitive'])
+
+  // With someone to ask, each act is theirs to decide, and they are told which app it is.
+  const asked: ApprovalRequest[] = []
+  const supervised = sessionFor({ approvals: { requestApproval: async request => { asked.push(request); return { approved: request.bundle === 'com.apple.gatekeeper' } } } })
+  const consent = show(supervised.desktop, 'com.apple.UserNotificationCenter')
+  await assert.rejects(supervised.session.act(alice, press(consent)), named('approval_denied', 'tcc_modal', consent))
+  assert.equal((await supervised.session.act(alice, press(show(supervised.desktop, 'com.apple.gatekeeper')))).methodUsed, 'auto')
+  assert.deepEqual(asked.map(r => [r.actionClass, r.bundle]), [['act.sensitive', 'com.apple.UserNotificationCenter'], ['act.sensitive', 'com.apple.gatekeeper']])
+  assert.equal(supervised.desktop.of('act').length, 1)
+
+  // The profile's Sensitive column decides: readonly denies, unattended allows.
+  const readonly = sessionFor({ config: { defaultProfile: 'readonly' } })
+  const denied = show(readonly.desktop, 'com.apple.tccd')
+  await assert.rejects(readonly.session.act(alice, press(denied)), named('policy_denied', 'tcc_modal', denied))
+  const unattended = sessionFor({ config: { defaultProfile: 'unattended' } })
+  assert.equal((await unattended.session.act(alice, press(show(unattended.desktop, 'com.apple.tccd')))).methodUsed, 'auto')
+
+  // An app rule is read first, as for any app, and none of them makes a sensitive act an ordinary one.
+  const ruled = sessionFor({ config: { bundles: { 'com.apple.CoreServicesUIAgent': 'look', 'com.apple.tccd': 'drive' } } })
+  const gate = show(ruled.desktop, 'com.apple.coreservicesuiagent')
+  await assert.rejects(ruled.session.act(alice, press(gate)), named('look_only', 'verification_gate', gate))
+  const driven = show(ruled.desktop, 'com.apple.tccd')
+  await assert.rejects(ruled.session.act(alice, press(driven)), named('approval_unavailable', 'tcc_modal', driven))
+  assert.equal(ruled.desktop.of('act').length, 0)
+
+  // A host that passes its own list replaces the default one.
+  const host = sessionFor({ sensitiveBundles: ['com.apple.Mail'] })
+  assert.equal((await host.session.act(alice, press(show(host.desktop, 'com.apple.UserNotificationCenter')))).methodUsed, 'auto')
+  await assert.rejects(host.session.act(alice, press(MAIL)), (error: unknown) => error instanceof ScreenRefusal && error.code === 'approval_unavailable' && error.detail?.blocker === undefined)
 })
 
 test('open waits out a splash screen and says what is in front, apart from what was asked', async () => {

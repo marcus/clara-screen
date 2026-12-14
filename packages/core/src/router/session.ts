@@ -16,11 +16,12 @@ import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
+import { BLOCKER_BUNDLE_IDS, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
 import { Leases } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
-import { PolicyEngine, refusalFor } from '../policy/index.ts'
+import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
 import { Shots, windowPoint } from '../shots.ts'
@@ -51,9 +52,10 @@ export interface SessionOptions {
   /** Whether the helper asks the person before it hands the foreground over. Unset leaves it to the helper. */
   promptForeground?: boolean
   /**
-   * Apps where every act is `act.sensitive`. Default: `SENSITIVE_BUNDLES`, the system's own password and
-   * authentication prompts. Starting an app is never sensitive on this account: `open` is a background or a
-   * foreground act, and an app a person wants asked about first is `prompt` in the policy's `bundles`.
+   * Apps where every act is `act.sensitive`. Default: `SENSITIVE_BUNDLES`, the lock screen and the system's own
+   * password, consent and Gatekeeper prompts; a list given here replaces it. Starting an app is never sensitive
+   * on this account: `open` is a background or a foreground act, and an app a person wants asked about first is
+   * `prompt` in the policy's `bundles`.
    */
   sensitiveBundles?: readonly string[]
   /**
@@ -270,11 +272,13 @@ export interface AppLauncher {
 export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
 
 /**
- * The system's own password and Touch ID prompts. System Settings is not here: it is driven like any app, macOS
- * guards the settings that matter with its own authentication and privacy prompts, and a person who wants to be
+ * The lock screen and the system's own password, Touch ID, privacy consent and Gatekeeper prompts: every window
+ * that is reported as a blocker, taken from that table so the two cannot drift apart. A prompt that waits for a
+ * person is never one an agent answers unasked; reading it is not an act. System Settings is not here: it is
+ * driven like any app, macOS guards the settings that matter with these prompts, and a person who wants to be
  * asked first sets `"com.apple.systempreferences": "prompt"` in the policy's `bundles`.
  */
-export const SENSITIVE_BUNDLES: readonly string[] = ['com.apple.SecurityAgent', 'com.apple.LocalAuthentication.UIAgent']
+export const SENSITIVE_BUNDLES: readonly string[] = BLOCKER_BUNDLE_IDS
 const OPEN_SETTLE_MS = 350
 const OPEN_TIMEOUT_MS = 8_000
 const QUIT_TIMEOUT_MS = 3_000
@@ -445,12 +449,20 @@ export class DesktopSession {
       ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
     })
-    if (decision.effect !== 'allow') throw refusalFor(decision)
+    if (decision.effect === 'allow') return
+    const refusal = refusalFor(decision)
+    // An act refused on one of the system's own prompts names it: the prompt is why the act was sensitive, and it is a person's to answer.
+    const blocker = actionClass === 'act.sensitive' && info ? blockerFromWindow(info, this.registry.surface) : undefined
+    throw blocker ? new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, blocker } }) : refusal
+  }
+
+  /** The class an act on this app is decided under, for a preview as for the act: `act.sensitive` on a sensitive app, whatever was asked. */
+  actionClassFor(actionClass: ActionClass, bundle?: string): ActionClass {
+    return isActClass(actionClass) && bundle !== undefined && this.sensitive.has(bundle.toLowerCase()) ? 'act.sensitive' : actionClass
   }
 
   private actClass(info: WindowInfo, foreground: boolean, sensitive = false): ActionClass {
-    if (sensitive || (info.bundle && this.sensitive.has(info.bundle.toLowerCase()))) return 'act.sensitive'
-    return foreground ? 'act.foreground' : 'act.background'
+    return sensitive ? 'act.sensitive' : this.actionClassFor(foreground ? 'act.foreground' : 'act.background', info.bundle)
   }
 
   /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */

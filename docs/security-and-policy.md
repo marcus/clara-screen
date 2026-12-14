@@ -15,7 +15,7 @@ All built-ins allow metadata, AX text and pixels for visible apps. All are subje
 
 A **policy prompt** calls an `ApprovalHandler`. Without one, authorization fails with `approval_unavailable`. The stock CLI and MCP server have no such handler. A **native handoff** is separate. With the default local helper, a foreground lease can proceed while idle or ask the person at the Mac. A denial ends the attempt. An idle-only policy check without live handoff refuses active or unknown user state. Even `unattended` remains subject to the helper’s lease and input checks.
 
-Sensitive actions include requests marked sensitive and actions targeting the configured authentication agents. The policy cannot infer the consequences of every click. System Settings and a Send button can be ordinary background targets. Use app rules for them.
+Sensitive actions include requests marked sensitive and every action on a window of the lock screen or of a macOS password, Touch ID, privacy consent or Gatekeeper prompt. These are the windows a result reports as a `blocker`. An app rule cannot make an action on one ordinary, and reading one follows the profile like any other read. The policy cannot infer the consequences of every click. System Settings and a Send button can be ordinary background targets. Use app rules for them.
 
 ## Configure access
 
@@ -47,7 +47,7 @@ node packages/cli/src/cli.ts --socket off --caller docs-reader policy show
 node packages/cli/src/cli.ts --socket off --profile readonly policy check --class act.background --bundle com.apple.TextEdit
 ```
 
-The preview evaluates rules without requesting approval or acquiring a lease. Check warnings after edits. Restart long-running clients to reload configuration.
+The preview evaluates rules without requesting approval or acquiring a lease. It decides an action on one of those system prompts as sensitive, whichever input class you name, as the session would. Check warnings after edits. Restart long-running clients to reload configuration.
 
 ## Input and leases
 
@@ -59,6 +59,6 @@ Interacting with a held window can pause or cancel input. Re-read state after `u
 
 Pass `--audit` or `CLARA_SCREEN_AUDIT` to append JSON lines to a private file. Create its parent directory and restrict access first. Audit entries may include caller names, bundles, target descriptions and decisions. Logging is best effort. A failed write does not stop an action.
 
-Embedders can pass `{ approvals, audit }` to [PolicyEngine](../packages/core/src/policy/engine.ts) and the same audit sink to [DesktopSession](../packages/core/src/router/session.ts). Implement `requestApproval(request)` to obtain a decision from a trusted person and `record(entry)` to store events. A refusal, missing handler or exception cannot grant a prompted request.
+Embedders can pass `{ approvals, audit }` to [PolicyEngine](../packages/core/src/policy/engine.ts) and the same audit sink to [DesktopSession](../packages/core/src/router/session.ts). Implement `requestApproval(request)` to obtain a decision from a trusted person and `record(entry)` to store events. A refusal, missing handler or exception cannot grant a prompted request. A `sensitiveBundles` list passed to the session replaces the built-in list of system prompts.
 
 Keep screenshots, tool transcripts and logs private. `--shots-file off` disables the cross-process shot index at `~/Library/Caches/clara-screen/shots.json`. It does not delete image files. Review [VLA data flow](vla-dexter.md) before setting a model endpoint.

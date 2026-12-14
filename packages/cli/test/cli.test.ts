@@ -266,6 +266,13 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
   assert.equal(hidden.json.code, 'hidden_app')
   const readonly = await run(...OFF, '--profile', 'readonly', 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.Mail')
   assert.equal(readonly.json.code, 'policy_denied')
+  // A preview decides as the act would: any act class on a consent, password or Gatekeeper prompt is act.sensitive. Reads are not.
+  for (const actionClass of ['act.background', 'act.foreground']) {
+    const prompt = await run(...OFF, 'policy', 'check', '--class', actionClass, '--bundle', 'com.apple.UserNotificationCenter', '--user-idle')
+    assert.deepEqual([prompt.json.effect, prompt.json.matchedRule, prompt.json.requireApproval], ['prompt', 'profile:concurrent:act.sensitive', true], actionClass)
+  }
+  assert.equal((await run(...OFF, 'policy', 'check', '--class', 'observe.ax', '--bundle', 'com.apple.UserNotificationCenter')).json.matchedRule, 'profile:concurrent:observe.ax')
+  assert.equal((await run(...OFF, '--profile', 'unattended', 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.CoreServicesUIAgent')).json.matchedRule, 'profile:unattended:act.sensitive')
 
   const bad = await run(...OFF, 'policy', 'check', '--class', 'act.everything')
   assert.deepEqual([bad.code, bad.json.error.code], [1, 'bad_request'])
