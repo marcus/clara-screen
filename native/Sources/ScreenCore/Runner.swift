@@ -1819,7 +1819,8 @@ public final class Runner<P: Platform> {
         throw ScreenError(.failed, "\(name) failed (\(why)); it may have happened, so read the element before retrying")
       }
     }
-    /// A write the app took may show a moment later: wait up to half a second before deciding it was ignored.
+    /// A write or a press the app took may show a moment later (a page in a browser takes both in another process):
+    /// wait up to half a second before deciding it was ignored.
     func waitFor(_ reached: () -> Bool) -> Bool {
       for _ in 0..<10 { if reached() { return true }; platform.pause(0.05) }
       return reached()
@@ -1861,6 +1862,7 @@ public final class Runner<P: Platform> {
         guard try pressIfStill(reached, e, info) else {
           throw ScreenError(.failed, wrote ? "the \(AXTree.shortRole(info.role)) ignored the value and has no press" : "the \(AXTree.shortRole(info.role)) refused the value and has no press")
         }
+        _ = waitFor(reached)   // the press is judged like the write: once it shows, or after half a second
       }
       return readBack("checked", \.checked)
     case .expand, .collapse:
@@ -1926,6 +1928,7 @@ public final class Runner<P: Platform> {
       }
       if !done {
         guard try pressIfStill(reached, e, info) else { throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot be selected") }
+        _ = waitFor(reached)
       }
       // Selected when the element or its row says so, and left out when neither has a selected state to read.
       var extra: JSON = [:]
@@ -1940,7 +1943,9 @@ public final class Runner<P: Platform> {
       d.left = true
       let r = platform.setAttribute(e, "AXValue", .string(""))
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
-      guard try settle(r, { self.platform.state(e)?.value == "" }) else { throw ScreenError(.failed, "the element refused the value") }
+      let emptied = { self.platform.state(e)?.value == "" }
+      guard try settle(r, emptied) else { throw ScreenError(.failed, "the element refused the value") }
+      _ = waitFor(emptied)
       return (effect(), [:])
     case .scrollTo:
       guard info.actions.contains("AXScrollToVisible") else {

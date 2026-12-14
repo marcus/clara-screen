@@ -418,6 +418,18 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["checked"] as? Bool, false)
   }
 
+  func testACheckThatShowsAMomentAfterThePressIsReadOnceItShows() throws {
+    // A page in a browser takes a press in another process: the box still reads unchecked when the press returns.
+    mac.attrResults["AXValue"] = .unsupported("AXError -25205")
+    var pauses = 0
+    mac.onPress = { [unowned self] e in mac.onPause = { pauses += 1; if pauses == 3 { self.mac.values[e] = "1" } } }
+    let r = try verb("box", "check")
+    XCTAssertEqual(mac.log.filter { $0 == "perform box AXPress" }.count, 1, "pressed once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["checked"] as? Bool, true)
+    XCTAssertNil(r["already"])
+  }
+
   func testCheckPressesWhenTheValueWriteIsRefusedOrIgnored() throws {
     mac.onPress = { [unowned self] e in mac.values[e] = mac.values[e] == "1" ? "0" : "1" }
     mac.attrResults["AXValue"] = .unsupported("AXError -25205")
@@ -519,6 +531,20 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["selected"] as? Bool, true)
   }
 
+  func testASelectThatShowsAMomentAfterThePressIsReadOnceItShows() throws {
+    // Nothing but a press selects this one, and it reads unselected until the app has caught up.
+    mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", subrole: "AXTabButton", label: "Timetable", actions: ["AXPress"], frame: mac.nodes["row"]!.frame)
+    mac.states["tab"] = AXState(selected: false)
+    mac.attrResults["AXSelected"] = .unsupported("x")
+    var pauses = 0
+    mac.onPress = { [unowned self] e in mac.onPause = { pauses += 1; if pauses == 2 { self.mac.states[e]?.selected = true } } }
+    let r = try verb("tab", "select")
+    XCTAssertEqual(mac.log.filter { $0 == "perform tab AXPress" }.count, 1, "pressed once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    XCTAssertNil(r["already"])
+  }
+
   func testClear() throws {
     XCTAssertEqual(try verb("field", "clear")["effect"] as? String, "changed")
     XCTAssertEqual(mac.values["field"], "")
@@ -536,6 +562,24 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["already"] as? Bool, true)
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("attr") }, "nothing was written")
     XCTAssertNil(try verb("pw", "clear")["already"], "a secure field is never read, so it cannot say it was empty")
+  }
+
+  func testAClearThatShowsAMomentAfterTheWriteIsReadOnceItShows() throws {
+    // The app takes the write at once and the field empties a moment later, as a field in a page does.
+    mac.ignoredAttrs = ["AXValue"]
+    var pauses = 0
+    mac.onPause = { [unowned self] in
+      guard mac.log.contains(where: { $0.hasPrefix("attr field AXValue") }) else { return }
+      pauses += 1; if pauses == 2 { mac.values["field"] = "" }
+    }
+    var r = try verb("field", "clear")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["already"])
+    // A write the app takes and never applies is still no effect, and not a field that was empty already.
+    mac.onPause = nil; mac.values["field"] = "abc"
+    r = try verb("field", "clear")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertNil(r["already"])
   }
 
   func testScrollTo() throws {
