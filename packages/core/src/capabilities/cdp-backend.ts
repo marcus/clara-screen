@@ -1030,13 +1030,23 @@ export class CdpVlaSurface implements VlaSurface {
       s.x = nextX
       s.y = nextY
     } catch (error) {
-      // A stop can refuse the move while connecting. Still lift the button where the page last saw it.
+      // A stop can refuse the move just before the write. Still lift the button where the page last saw it.
       if (!releasing || !(error instanceof ScreenRefusal && stopped.has(error))) throw error
     }
     const cx = s.x / this.scale, cy = s.y / this.scale
-    if (left && !s.left) { s.left = true; await this.cdp.mouse('mousePressed', cx, cy, { button: 'left', buttons: 1, clickCount: 1 }) }
+    const press = async (button: 'left' | 'right') => {
+      // A lost reply may still require cleanup. A stop before the write cannot have pressed the button.
+      s[button] = true
+      try {
+        await this.cdp.mouse('mousePressed', cx, cy, { button, buttons: button === 'left' ? 1 : 2, clickCount: 1 })
+      } catch (error) {
+        if (error instanceof ScreenRefusal && stopped.has(error)) s[button] = false
+        throw error
+      }
+    }
+    if (left && !s.left) await press('left')
     else if (!left && s.left) { s.left = false; await this.cdp.mouse('mouseReleased', cx, cy, { button: 'left', buttons: 0, clickCount: 1 }); released.add('left') }
-    if (right && !s.right) { s.right = true; await this.cdp.mouse('mousePressed', cx, cy, { button: 'right', buttons: 2, clickCount: 1 }) }
+    if (right && !s.right) await press('right')
     else if (!right && s.right) { s.right = false; await this.cdp.mouse('mouseReleased', cx, cy, { button: 'right', buttons: 0, clickCount: 1 }); released.add('right') }
     if (scrollTicks !== 0) await this.cdp.wheel(cx, cy, 0, -scrollTicks * 40)
     return released

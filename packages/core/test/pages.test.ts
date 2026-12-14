@@ -574,6 +574,22 @@ test('an act on a page that fails part-way says so to its caller, and a click th
 
 // Input that a stop ends
 
+test('a stop between the move and press leaves no page button for cleanup to release', async () => {
+  for (const button of ['left', 'right'] as const) {
+    const { page, sockets, heard } = scriptedPage(() => ({}))
+    const surface = new CdpVlaSurface(page, { width: 200, height: 100 }, { drawCursor: false })
+    const stop = () => sockets[0]?.sent.length ? new ScreenRefusal('stopped', 'Stopped') : undefined
+    await untilStopped(stop, async () => {
+      await assert.rejects(surface.applyMouse(10, 20, button === 'left', button === 'right', 0), refusal('stopped'))
+      if (surface.mouse.left || surface.mouse.right) await surface.applyMouse(10, 20, false, false, 0)
+    })
+    assert.deepEqual(heard().flat(), ['mouseMoved'])
+    assert.equal(surface.mouse[button], false)
+    await surface.close()
+    page.close()
+  }
+})
+
 test('a stopped pointer model releases the held button at its last confirmed page position', async () => {
   for (const button of ['left', 'right'] as const) {
     const { page, sockets, heard } = scriptedPage(() => ({}))
