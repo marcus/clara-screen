@@ -11,6 +11,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { isDeepStrictEqual } from 'node:util'
 import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, ScreenRefusal,
   SocketHelperPort, VlaBackend, parsePolicyConfig, refuseUnknownKeys,
@@ -707,7 +708,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
         picked.path = picked.path.map((p, i) => actTargetOf(p, `path[${i}]`))
       }
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
-      return session.act(caller, request)
+      return actReceipt(await session.act(caller, request))
     }
     case 'desktop_vla': {
       const results = await session.vla(caller, { window: windowOf(args), ...vlaControls(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
@@ -755,6 +756,23 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     default: throw bad(`unknown tool ${name}`)
   }
+}
+
+// Results
+
+const camel = (key: string): string => key.replace(/_([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())
+
+/**
+ * An act result as a caller reads it. `raw` is the helper's reply as it came, and nearly all of it is said again by
+ * a field beside it. A key stays in `raw` unless the field of its name in camelCase holds the same value, so one a
+ * newer helper adds, or one a field says differently, still arrives. The request id and `ok: true` are the socket's
+ * and say nothing of the act. With nothing left there is no `raw`.
+ */
+function actReceipt<T extends { raw: Record<string, unknown> }>(result: T): Omit<T, 'raw'> & { raw?: Record<string, unknown> } {
+  const { raw, ...named } = result
+  const said: Record<string, unknown> = named
+  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[camel(key)], value))
+  return left.length ? { ...named, raw: Object.fromEntries(left) } : named
 }
 
 // JSON-RPC

@@ -1696,7 +1696,10 @@ test('held batches and opening steps authorize the target before leasing', async
 })
 
 test('compact is only JSON formatting and compact-steps independently drops successful act evidence', async () => {
-  const { rt } = await runtime()
+  const { helper, rt } = await runtime()
+  const original = helper.request.bind(helper)
+  // What is left in raw to drop: a key the helper sends that no field says.
+  helper.request = async (op, fields) => ({ ...await original(op, fields), ...(op === 'act' ? { settle_passes: 2 } : {}) })
   const steps = JSON.stringify([{ tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['tab'] } }])
   for (const compact of [true, false]) for (const drop of [true, false]) {
     const call = toolCall(['batch'], { steps, compact, 'compact-steps': drop })
@@ -1793,6 +1796,54 @@ test('clipboard changes survive compact acts and native refusals', async t => {
   assert.equal(batch.results[0].result.restoration, 'restored')
   assert.equal(batch.results[0].result.raw, undefined)
   assert.equal(refusalFromHelper({ error: 'failed', clipboard_changed: true }).detail?.clipboardChanged, true)
+})
+
+test('an act says each thing once: raw keeps only what no field says, and a compact step loses nothing a field names', async t => {
+  const { helper, rt } = await runtime()
+  t.after(() => rt.session.close())
+  const original = helper.request.bind(helper)
+  let said: Record<string, unknown> = {}
+  helper.request = async (op, fields) => ({ ...await original(op, fields), ...(op === 'act' ? said : {}) })
+  const type = { window: 11, act: 'type', text: 'Harbour 07:40', confirm: true }
+  // A typed field the helper had to paste into, as it answers on the socket: its request id and ok, then the act.
+  said = {
+    id: 7, ok: true, method_used: 'ax_menu', generation: 4, took_focus: false, effect: 'changed', restoration: 'restored', clipboard_changed: true,
+    fallback: 'paste', menu_item: 'Edit > Paste', confirmed: 'return', focus_click: true, raised: true, picked: 'textfield "Departs"',
+  }
+  const receipt = {
+    restoration: 'restored', clipboardChanged: true, methodUsed: 'ax_menu', generation: 4, tookFocus: false, effect: 'changed',
+    raised: true, confirmed: 'return', fallback: 'paste', focusClick: true, menuItem: 'Edit > Paste', picked: 'textfield "Departs"',
+  }
+  assert.deepEqual(await callTool(rt, 'desktop_act', type), receipt)
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: type } })
+  assert.deepEqual((reply!.result as any).structuredContent, receipt)
+  assert.deepEqual(JSON.parse((reply!.result as any).content[0].text), receipt)
+  const steps = [{ tool: 'desktop_act', args: type }]
+  for (const compact of [true, false]) {
+    const batch = await callTool(rt, 'desktop_batch', { compact, steps }) as any
+    assert.deepEqual(batch.results[0].result, receipt)
+  }
+
+  // A key from a newer helper has no field yet, and a field that says something else does not stand in for its key.
+  said = { method_used: 'ax', effect: 'changed', window_title: 'Timetable (edited)', settle_passes: 2, repaired: 'twice' }
+  assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'press', target: 'ref:e3' }), {
+    methodUsed: 'ax', effect: 'unknown', windowTitle: 'Timetable (edited)', incidentalChange: true, raw: { effect: 'changed', settle_passes: 2, repaired: 'twice' },
+  })
+
+  // Keys through the menu bar: the items pressed, and the one item a single combination matched.
+  said = { method_used: 'ax_menu', menu_item: 'Edit > Undo', matched_menu: 'Edit > Undo' }
+  assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', menuItem: 'Edit > Undo', matchedMenu: 'Edit > Undo' })
+  said = { method_used: 'event', menu_item: 'Edit > Copy', menu_items: ['Edit > Copy', null] }
+  assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'keys', keys: ['cmd+c', 'tab'] }), { methodUsed: 'event', menuItem: 'Edit > Copy', menuItems: ['Edit > Copy', null] })
+
+  // An element asked to scroll itself into view: whether it is in the window now, also when it is not.
+  const scrollTo = { window: 11, act: 'action', name: 'scroll_to', target: 'ref:e3' }
+  for (const visible of [true, false]) {
+    said = { method_used: 'ax', effect: 'changed', visible }
+    assert.deepEqual(await callTool(rt, 'desktop_act', scrollTo), { methodUsed: 'ax', effect: 'changed', visible })
+    const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: scrollTo }] }) as any
+    assert.equal(batch.results[0].result.visible, visible)
+  }
 })
 
 test('clipboard copy stops at a refused lease and never replays a lost reply', async t => {
