@@ -355,7 +355,16 @@ public final class BrowserOpener {
       do {
         try scripting.navigate(pid: t.pid, family: t.family, window: own.scripting, url: r.url)
         // A browser that is to come forward shows the page it was asked for, not the window it happened to have in front.
-        if r.activate { try? scripting.bringToFront(pid: t.pid, window: own.scripting) }
+        if r.activate {
+          if let stop = halted() {
+            var extra = stop.extra
+            extra["window"] = Int(own.window)
+            extra["app"] = t.name
+            throw ScreenError(stop.code, "\(stop.detail). The page was sent to window \(own.window) before the interruption. The window was not raised. Check it before opening the page again",
+                              retryable: false, extra: extra)
+          }
+          try? scripting.bringToFront(pid: t.pid, window: own.scripting)
+        }
         return Opened(window: own.window, reused: true)
       } catch let f as ScriptFailure {
         switch f {
@@ -449,7 +458,12 @@ public final class BrowserOpener {
     if let person = inTheWay(r, t) { throw person }
     // A browser may come in front of the person's app as it makes the window: watched from here, not from when
     // the call began.
-    if !r.activate { watchFront() }
+    if !r.activate {
+      watchFront()
+      // Starting the watch can wait for an earlier handback. Recheck before creating a window.
+      if let stop = halted() { throw stop }
+      if let person = inTheWay(r, t) { throw person }
+    }
     // From here a request for a window goes out. Whatever comes back, the window list decides what is said.
     var made: ScriptingID?    // Chromium: the id the browser gave the window it made
     var named: ScriptingID?   // Safari: the window it has in front straight after

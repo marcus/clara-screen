@@ -563,6 +563,18 @@ test('a browser that is not running is started as any app is, and its own window
   assert.deepEqual([ran.launched, ran.helper.of('open_url').length], [[], 1])
 })
 
+test('a stop or lock during navigation prevents the final browser activation', async () => {
+  for (const locked of [false, true]) {
+    const { helper, session, launched } = browsing()
+    helper.during = () => { helper.hello = { ...helper.hello, locked, armed: locked } }
+    const error = await refusalOf(session.open(alice, { url: 'https://example.com/', activate: true }))
+    assert.deepEqual([error.code, error.retryable, error.detail?.window], [locked ? 'locked' : 'stopped', false, 100])
+    assert.match(error.message, /page was sent/)
+    assert.deepEqual([launched, helper.of('open_url').length, helper.of('lease_clear').length], [[], 1, 1])
+    await session.close()
+  }
+})
+
 test('with activate the browser comes forward with the page, under the foreground lease', async () => {
   const { helper, session, launched } = browsing()
   const opened = await session.open(alice, { url: 'https://example.com/', activate: true })

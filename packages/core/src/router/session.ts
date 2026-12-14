@@ -2081,7 +2081,21 @@ export class DesktopSession {
       }
       opened = await ask()
       // A browser that was running comes forward now, with the page in its front window.
-      if (activate && browser.running) await launcher.launch(app, { activate: true })
+      if (activate && browser.running) {
+        // Navigation can outlast the foreground hold. Never replay the page to finish an interrupted activation.
+        try {
+          await this.launchStop(caller)
+          const ended = this.whyEnded(caller, [this.foregroundOf(leave)])
+          if (ended) throw ended
+        } catch (error) {
+          if (!(error instanceof ScreenRefusal)) throw error
+          const window = opened.window.window
+          throw new ScreenRefusal(error.code, `${error.message}. The page was sent to window ${window} before the interruption. Check it before opening the page again`, {
+            retryable: false, detail: { ...error.detail, window, app },
+          })
+        }
+        await launcher.launch(app, { activate: true })
+      }
     } catch (error) {
       // Before the helper was asked there is nothing for the watch to see. Once it was, the browser may have come
       // forward whatever the answer: the watch is looked at and left to run, so that the front goes back to the
