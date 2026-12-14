@@ -2349,6 +2349,10 @@ public final class Runner<P: Platform> {
           // An app that names nothing was not waited for: give the write a moment to land.
           if focus == .nothing, wrote == true, !clicked { platform.pause(0.05) }
         }
+        // A page can turn a field into a password field as it takes the focus. It was named as a text field, and
+        // text for a password field is never pasted, read back or named in a reply: no key goes on the strength of
+        // the earlier read, and its value is not read for the caret below.
+        if wrote != nil || clicked, platform.state(e)?.secure == true { throw Self.becamePassword(written: false, clicked: clicked) }
         // A click for focus leaves the caret where it landed, in the middle of what the field holds, and the text
         // would go in there. It is meant to follow what is there: the caret is put at the end, and the reply says
         // whether it could be. An empty field has no middle. A field whose value cannot be read has no end that can
@@ -2617,27 +2621,60 @@ public final class Runner<P: Platform> {
 
     // In a web page a value written to an input goes to whichever field has the page's focus (WebKit), or nowhere.
     // So the field is pressed first, which moves that focus without bringing the app forward. What the app then
-    // names as its focus in this window is kept: a password field stops the write, since the value could go there
-    // unseen, and another text field is read again after the write.
+    // names as its focus in this window is looked at. A password field stops the write, since the value could go
+    // there unseen. So does another text field of the page while the field does not say that it has the page's
+    // focus, where the page's engine sends a written value to the field with that focus: the value would replace
+    // what the other field holds, and that is known before anything is written. A field that says it has the
+    // page's focus is written to, since that is where such a value goes, and any other text field the app names
+    // is kept and read again after the write.
     var onPage = !inWeb
     var rival: (element: P.Element, info: NodeInfo, before: String?)?
     if inWeb, !info.secure, AXTree.textRoles.contains(info.role), ways.first != .keys {
       let focused = platform.state(e)?.focused
       onPage = focused == true
+      var pressed = false
       if ValueLadder.pressesFirst(role: info.role, secure: info.secure, inWeb: inWeb, focused: focused, actions: info.actions) {
         d.left = true
-        let pressed = platform.perform(e, action: "AXPress", timeout: 2)
-        try refuseDenied(pressed)
-        if pressed == .ok {
+        let press = platform.perform(e, action: "AXPress", timeout: 2)
+        try refuseDenied(press)
+        if press == .ok {
+          pressed = true
           onPage = true
           extra["focus_press"] = true
           platform.pause(0.03)
+          // A page can turn a field into a password field as it takes the focus. Nothing is written to one on the
+          // strength of what was read before, and nothing more is read from it.
+          if platform.state(e)?.secure == true { throw Self.becamePassword(written: true, clicked: false) }
         }
       }
-      if let other = platform.focusedElement(pid: w.pid), other != e, platform.elementWindowIDs(other).contains(w.id),
-         let otherInfo = platform.info(other) {
-        if otherInfo.secure { throw Self.focusOnPassword(w, info) }
-        if AXTree.textRoles.contains(otherInfo.role) { rival = (other, otherInfo, platform.value(other)) }
+      func besideTheField() -> (element: P.Element, info: NodeInfo)? {
+        guard let other = platform.focusedElement(pid: w.pid), other != e, platform.elementWindowIDs(other).contains(w.id),
+              let otherInfo = platform.info(other) else { return nil }
+        return (other, otherInfo)
+      }
+      // Chromium writes a value to the element it was written to, and its elements list this attribute. Any other
+      // engine is taken to send it to the field with the page's focus, as WebKit does.
+      let followsFocus = !platform.listsAttribute(e, "ChromeAXNodeId")
+      // Both have to say it: the app names another text field of the page, and the field itself does not say that
+      // it has the page's focus. Either can be a moment behind, and one of them alone refuses nothing.
+      func wouldTakeTheWrite(_ other: (element: P.Element, info: NodeInfo)) -> Bool {
+        followsFocus && !other.info.secure && AXTree.textRoles.contains(other.info.role) && platform.isInsideWebArea(other.element)
+          && platform.state(e)?.focused != true
+      }
+      var beside = besideTheField()
+      // A press that was taken can take a moment to show, in what the field says or in what the app names.
+      if pressed {
+        var looks = 6
+        while let other = beside, wouldTakeTheWrite(other), looks > 0 {
+          platform.pause(0.05)
+          beside = besideTheField()
+          looks -= 1
+        }
+      }
+      if let other = beside {
+        if other.info.secure { throw Self.focusOnPassword(w, info) }
+        if wouldTakeTheWrite(other) { throw Self.focusOnAnotherField(w, field: info, other: other.info) }
+        if AXTree.textRoles.contains(other.info.role) { rival = (other.element, other.info, platform.value(other.element)) }
       }
     }
     /// A write that left this field without the value and put it in the field the app named instead.
@@ -2711,7 +2748,9 @@ public final class Runner<P: Platform> {
             // the app names as its focus is looked at here.
             _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
           }
-        } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0 {
+        } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0
+                  && refused.extra["reason"] as? String != "secure_field" {
+          // A field that became a password field is not read again, so that refusal goes out as it is.
           keysRefused = refused
           break ladder
         }

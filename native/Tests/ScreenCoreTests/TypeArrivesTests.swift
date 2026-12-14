@@ -810,6 +810,64 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "unknown")
   }
 
+  func testAFieldThatBecomesAPasswordFieldWhenItTakesTheKeyboardIsNotTypedInto() throws {
+    // A page can turn a text field into a password field as it takes the focus. It was read as a text field and
+    // named as one. Text for a password field is never pasted, and this text is one a `type` would paste.
+    let sentence = "the field became a password field when it took the keyboard, so nothing was typed into it. Read the window again, and send this again only if it is meant for a password field"
+    for method in [InputMethod.auto, .event, .foreground] {
+      setUp()
+      try foregroundLease()
+      mac.values["field"] = ""; mac.values["other"] = "Ada"
+      mac.focused = "other"
+      mac.onFocus = { [unowned self] e in
+        guard e == "field" else { return }
+        self.mac.nodes["field"]!.subrole = "AXSecureTextField"
+        self.mac.focused = "field"
+      }
+      mac.onPaste = { _ in "Edit > Paste" }
+      keysLand { "field" }
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "ada@ferry.example"; $0.method = method } }
+      XCTAssertEqual(e?.code, .failed, "\(method)")
+      XCTAssertEqual(e?.retryable, false, "\(method)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "secure_field", "\(method)")
+      XCTAssertEqual(e?.detail, sentence, "\(method)")
+      XCTAssertNil(e?.extra["typed_chars"], "\(method)")
+      XCTAssertEqual(keysPosted, "", "\(method): no key went")
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste ") }, "\(method): nothing was put on the pasteboard")
+      XCTAssertEqual(mac.values["field"], "", "\(method)")
+    }
+    // By the click that follows a focus write the field refused: the refusal says that a click went.
+    setUp()
+    mac.values["field"] = ""
+    mac.refusesFocus = ["field"]
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.focused = "other"
+    mac.onPost = { [unowned self] e in
+      guard case .mouse(.up, _, _, _, _, _) = e else { return }
+      self.mac.nodes["field"]!.subrole = "AXSecureTextField"
+      self.mac.focused = "field"
+    }
+    keysLand { "field" }
+    let clicked = error { try self.act(.type, self.ref("field")) { $0.text = "port side" } }
+    XCTAssertEqual(clicked?.code, .failed)
+    XCTAssertEqual(clicked?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(clicked?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(clicked?.retryable, false)
+    XCTAssertEqual(clicked?.detail, sentence)
+    XCTAssertEqual(clicks, 1)
+    XCTAssertEqual(keysPosted, "")
+    XCTAssertNil(clicked?.extra["caret_at_end"], "its caret is not moved, and what it holds is not read for that")
+    // A field the app names from the start is typed into with nothing written: nothing was done that could have
+    // changed what it is.
+    setUp()
+    mac.values["field"] = ""
+    mac.focused = "field"
+    keysLand { "field" }
+    let named = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(named["effect"] as? String, "changed")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("focus ") })
+  }
+
   func testForegroundTypingClicksTheFieldWithTheRealPointerWhenTheAppNamesAnotherElement() throws {
     try foregroundLease()
     mac.values["field"] = ""; mac.values["other"] = ""
