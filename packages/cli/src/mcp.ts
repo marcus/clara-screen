@@ -886,7 +886,10 @@ export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream 
   }
 }
 
-/** `--name value` and `--name=value` flags for the server's own command line. */
+/** A command line that cannot be read. The exit status is 2. */
+export class OptionError extends Error {}
+
+/** `--name value` and `--name=value` flags for the server's own command line. A colour that cannot be read is an OptionError. */
 export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
   const options: RuntimeOptions = {}
   const vla: string[] = []
@@ -907,7 +910,10 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
       case 'policy': options.policyPath = value; used(); break
       case 'profile': options.profile = value; used(); break
       case 'caller': options.caller = value; used(); break
-      case 'colour': case 'color': options.colour = value; used(); break
+      case 'colour': case 'color':
+        // Written here it is a mistake to refuse, not to warn about: the server would start in a colour nobody chose.
+        if (!hexColour(value)) throw new OptionError('--colour takes a hex colour such as #2f6fd0')
+        options.colour = value; used(); break
       case 'surface': options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
       case 'shots-file': options.shotsPath = value; used(); break
@@ -920,8 +926,8 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
 
 if (import.meta.main) {
   process.title = 'clara-screen-mcp'
-  createRuntime(runtimeOptionsFromArgv(process.argv.slice(2))).then(runtime => serveStdio(runtime)).catch(error => {
+  Promise.resolve().then(() => createRuntime(runtimeOptionsFromArgv(process.argv.slice(2)))).then(runtime => serveStdio(runtime)).catch(error => {
     process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`)
-    process.exitCode = 1
+    process.exitCode = error instanceof OptionError ? 2 : 1
   })
 }

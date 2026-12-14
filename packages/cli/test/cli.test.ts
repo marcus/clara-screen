@@ -17,7 +17,7 @@ import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, callerColo
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, OptionError, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -321,6 +321,11 @@ test('command lines become the same tool calls MCP makes', () => {
   assert.deepEqual(toolCall(['call', 'desktop_windows'], {}), { name: 'desktop_windows', args: {} })
   assert.deepEqual(runtimeOptionsFromArgv(['--vla-url', 'ws://a/ws,ws://b/ws', 'health', '--vla-url=ws://c/ws', '--socket=off', '--cdp-window', '42', '--profile', 'supervised']), { vlaUrls: ['ws://a/ws', 'ws://b/ws', 'ws://c/ws'], socket: 'off', cdpWindow: 42, profile: 'supervised' })
   assert.deepEqual([runtimeOptionsFromArgv(['windows', '--colour', '#36c']), runtimeOptionsFromArgv(['--color=2F6FD0', 'windows'])], [{ colour: '#36c' }, { colour: '2F6FD0' }])
+  // A colour that cannot be read is refused where the command line is read, so the server's own entry refuses it too.
+  for (const argv of [['--colour', 'teal'], ['--color=teal'], ['--caller', 'tester', '--colour', '#12345'], ['--colour=']]) {
+    assert.throws(() => runtimeOptionsFromArgv(argv), (e: unknown) => e instanceof OptionError && e.message === '--colour takes a hex colour such as #2f6fd0', argv.join(' '))
+  }
+  assert.deepEqual(runtimeOptionsFromArgv(['type', '--text', '--colour', 'teal']), {}, 'a literal value is not an option')
 })
 
 test('a caller has a cursor colour: the one given, else one fixed by its id', async () => {
@@ -351,6 +356,14 @@ test('a caller has a cursor colour: the one given, else one fixed by its id', as
   const wrong = await run(...OFF, 'policy', 'show', '--colour', 'teal')
   assert.deepEqual([wrong.code, wrong.out, wrong.err.split('\n')[0]], [2, '', 'clara-screen: --colour takes a hex colour such as #2f6fd0'])
   assert.equal((await run(...OFF, 'policy', 'show', '--color', '36c')).code, 0)
+  // Given twice, both have to be readable: the second does not excuse the first.
+  const twice = await run(...OFF, 'policy', 'show', '--colour', 'teal', '--colour', '#36c')
+  assert.deepEqual([twice.code, twice.out, twice.err.split('\n')[0]], [2, '', 'clara-screen: --colour takes a hex colour such as #2f6fd0'])
+  // The server refuses it the same way under both of its names, before it answers anything.
+  const served = await run(...OFF, 'mcp', '--caller', 'tester', '--colour', 'teal')
+  assert.deepEqual([served.code, served.out, served.err.split('\n')[0]], [2, '', 'clara-screen: --colour takes a hex colour such as #2f6fd0'])
+  assert.deepEqual(await shell(MCP, ['--socket', 'off', '--caller', 'tester', '--colour', 'teal']), { code: 2, stdout: '', stderr: 'clara-screen-mcp: --colour takes a hex colour such as #2f6fd0\n' })
+  assert.deepEqual(await shell(MCP, ['--socket', 'off', '--color=teal']), { code: 2, stdout: '', stderr: 'clara-screen-mcp: --colour takes a hex colour such as #2f6fd0\n' })
 })
 
 test('the tool table drives a desktop: windows, ax, look, intent, act and leases', async () => {
