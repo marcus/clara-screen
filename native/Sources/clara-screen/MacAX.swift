@@ -377,7 +377,8 @@ enum AX {
   /// in its tree, and its open menu. An app window counts only when its own id or the id of the window its sheet
   /// chain hangs from is `window.id`; a popover or sheet counts when it is found inside this window's own tree, or
   /// that same id check passes. Another window's sheet, or a free-standing alert of the same app, is never listed.
-  static func openSurfaces(window: WindowInfo, root knownRoot: AXUIElement? = nil, sheetDeadline: DispatchTime? = nil) -> [AXUIElement] {
+  static func openSurfaces(window: WindowInfo, root knownRoot: AXUIElement? = nil, sheetDeadline: DispatchTime? = nil,
+                           searchInsideSheets: Bool = false) -> [AXUIElement] {
     guard let root = knownRoot ?? AX.window(window) else { return sheetDeadline == nil ? openMenu(window: window).map { [$0] } ?? [] : [] }
     if let sheetDeadline, DispatchTime.now() >= sheetDeadline { return [] }
     var out: [AXUIElement] = []
@@ -407,11 +408,19 @@ enum AX {
         let wid = windowID(e)
         // An overlay in this tree is this window's unless it reports a window that belongs to someone else.
         if wid == nil || wid == window.id || owningWindowID(e) == window.id || surfaceInfo(e).role == "AXPopover" { add(e) }
-        continue
+        // A SwiftUI popover can be nested under its presenting sheet. Stay
+        // within the same depth, node and time limits during a parent lookup.
+        guard searchInsideSheets, seen.contains(El(e: e)), surfaceInfo(e).role == kAXSheetRole else { continue }
       }
       let r = surfaceInfo(e).role
       if r == "AXWebArea" || r == kAXMenuRole || d >= 6 { continue }
-      for c in children(e) { queue.append((c, d + 1)) }
+      let room = 200 - visited - queue.count
+      guard room > 0 else { continue }
+      if !searchInsideSheets {
+        for c in children(e).prefix(room) { queue.append((c, d + 1)) }
+      } else if let src = childSource(e) {
+        for c in values(e, src.attribute, from: 0, maxCount: min(room, src.count)) ?? [] { queue.append((c, d + 1)) }
+      }
     }
     if sheetDeadline != nil { return out }
     if let m = openMenu(window: window, root: root) { add(m) }
@@ -429,10 +438,20 @@ enum AX {
     return out
   }
 
+  static func scopedClip(_ root: AXUIElement, window: WindowInfo, deadline: Date?) -> CGRect {
+    AXTree.scopedClip(root: El(e: root), window: window, parent: { current in
+      if let deadline, Date() >= deadline { return nil }
+      return element(attr(current.e, kAXParentAttribute)).map(El.init)
+    }, role: { p in
+      guard let values = copyAttributes(p.e, roleAttrs, roleNames) else { return nil }
+      return (values[0] as? String ?? "", values[1] as? String ?? "")
+    }, frame: { frame($0.e) }, belongs: { windowID($0.e) == window.id || owningWindowID($0.e) == window.id })
+  }
+
   private static let sheetLookup = SheetParentLookup()
 
   /// Look only in the owning process, using the same sheet discovery as the suggested parent read.
-  static func sheetParent(of w: WindowInfo) -> UInt32? {
+  static func sheetParent(of w: WindowInfo, popoverOnly: Bool = false) -> UInt32? {
     guard !w.systemChrome else { return nil }
     let displays = Windows.displayFrames()
     let siblings = Windows.raw([.optionOnScreenOnly, .excludeDesktopElements]).compactMap { r -> WindowInfo? in
@@ -440,7 +459,19 @@ enum AX {
       return WindowInfo(id: r.id, pid: r.pid, bundle: w.bundle, app: r.app, title: r.title, frame: r.frame)
     }
     return sheetLookup.parent(of: w, among: siblings) { candidate, deadline in
-      openSurfaces(window: candidate, sheetDeadline: deadline).filter { attr($0, kAXRoleAttribute) as? String == kAXSheetRole }.map { frame($0) }
+      var frames: [CGRect?] = []
+      // The ordinary lookup already redirects a sheet. Save its time budget
+      // for sibling windows. A filtered miss requires explicit popover evidence.
+      for surface in openSurfaces(window: candidate, sheetDeadline: deadline, searchInsideSheets: popoverOnly) {
+        guard DispatchTime.now() < deadline else { break }
+        let role = attr(surface, kAXRoleAttribute) as? String
+        if role == kAXSheetRole, !popoverOnly { frames.append(frame(surface)) }
+        // A child number and its AX owner provide the link. Overlap alone is
+        // never evidence that a popover belongs to the requested window.
+        if role == "AXPopover" || attr(surface, kAXSubroleAttribute) as? String == "AXPopover",
+           windowID(surface) == w.id, owningWindowID(surface) == candidate.id { return [w.frame] }
+      }
+      return frames
     }
   }
 
