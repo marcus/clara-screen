@@ -43,7 +43,11 @@ export interface CdpQuery { selector?: string; text?: string; name?: string; rol
 export interface PageOutlineOptions { query?: string; role?: string; exactName?: string; maxBytes?: number }
 /** `shown` of `total` matching elements are in `text`. When some are not, `truncated` is true and the last line of `text` says how many. */
 export interface PageOutline { clipped?: number; text: string; shown: number; total: number; truncated: boolean }
-export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
+export interface CdpLocated {
+  x: number; y: number; frame: Frame; tag?: string; text?: string
+  /** The element is a credential field (see SECRET_FIELD): its `text` is withheld, whatever it holds. */
+  secure?: true
+}
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
 export interface PageLayout {
   width: number; height: number
@@ -204,9 +208,35 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
 /**
  * A field whose value is a credential: a password box, or a field the page marks (autocomplete) for a current or new
  * password, a one-time code, a card number or a card security code. A page script says that such a field holds a
- * value and never copies the value out, however the field is shown on screen.
+ * value and never copies the value out, however the field is shown on screen, and does not find the field by the
+ * text it began with, which a text area's markup carries. The attribute marks a field, which has a value of its
+ * own: an input, a text area, a control the page builds. Editable text that carries it has none, and what it holds
+ * is text on the page.
+ *
+ * A switch that shows the password makes a password box a text box, and nothing in the markup then says what it
+ * holds. So a box that was a password box stays a credential field for the life of its document: each read notes the
+ * password boxes it finds, and from the first read on a watcher notes every box whose type stops being `password`.
+ * What is noted is kept with the document, under a key of this tool's own, and can be added to but not taken from:
+ * the next connection to the page finds it, and the page's own switch, or a redraw of the form, does not undo it. A
+ * box that was switched before the first read is not known to have been one.
+ *
+ * Evaluates to the test for one element. Run it once for each read, in the document that is read.
  */
-const SECRET_FIELD = `(e => e.type === 'password' || /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''))`
+const SECRET_FIELD = `(() => {
+  const key = Symbol.for('clara-screen.credential-fields');
+  let kept = document[key];
+  if (!kept) {
+    const apply = Reflect.apply, has = WeakSet.prototype.has, add = WeakSet.prototype.add, seen = new WeakSet();
+    kept = Object.freeze({ see: e => { apply(add, seen, [e]); }, has: e => apply(has, seen, [e]) });
+    try {
+      Object.defineProperty(document, key, { value: kept });
+      new MutationObserver(changes => { for (const c of changes) if (/^password$/i.test(c.oldValue || '') && /^input$/i.test(c.target.tagName)) kept.see(c.target); })
+        .observe(document, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
+    } catch (_) { /* a document that takes no new property, or has nothing to watch with, is read by what this read finds */ }
+  }
+  for (const e of document.querySelectorAll('input')) if (e.type === 'password') kept.see(e);
+  return e => kept.has(e) || e.type === 'password' || (typeof e.value === 'string' && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
+})()`
 
 /** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
 const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
@@ -225,7 +255,7 @@ const LOCATE = `(q => {
     const role = q.role ? q.role.replace(/^AX/, '').toLowerCase() : '';
     const tags = ${ROLE_TAGS};
     const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
-    const own = e => norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
+    const own = e => secret(e) ? '' : norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
     const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
     for (const t of tests) {
       const hits = pool.filter(t);
@@ -235,14 +265,20 @@ const LOCATE = `(q => {
   if (!el) return null;
   let r = el.getBoundingClientRect();
   if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { el.scrollIntoView({ block: 'center', inline: 'center' }); r = el.getBoundingClientRect(); }
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : el.value) || '').slice(0, 120) };
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : el.value) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
 })`
 
 /**
  * Interactive elements of a page, one per line, in the shape of an AX read. A credential field is `secure filled` or
- * `secure empty`, never its value. The filters are applied to every element before the cut: `query` is text a line
- * contains, `role` a role as LOCATE takes it or a tag name, `exactName` the whole name. `lines` are the first that
- * fit in `maxBytes`, and `total` counts every element that passed the filters.
+ * `secure empty`, never its value. Its value cannot name it as another field's does, so when nothing else names it,
+ * its label does. The filters are applied to every element before the cut: `query` is text a line contains, `role`
+ * a role as LOCATE takes it or a tag name, `exactName` the whole name. `lines` are the first that fit in `maxBytes`,
+ * and `total` counts every element that passed the filters.
+ *
+ * This reads the top document's own tree: nothing inside a frame or a shadow root is listed, and LOCATE finds
+ * nothing there. A read that goes into them must take its test from SECRET_FIELD and never from the markup alone:
+ * run it in each frame's document, since what is kept of a password box is kept with its document, and note and
+ * watch the boxes of each shadow root as well, since neither `querySelectorAll` nor the watcher crosses into one.
  */
 const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
@@ -258,7 +294,7 @@ const OUTLINE = `(o => {
     if (!(r.width > 0 && r.height > 0)) continue;
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
-    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : e.value) || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
+    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : e.value) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
     if (typeof o.exactName === 'string' && name !== o.exactName) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;
