@@ -273,6 +273,8 @@ export interface ClipboardResult {
 
 /** settleMs is the wait before an act's effect is read. Nothing reads one on a page, so taken there it would be dropped. */
 export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs'
+/** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
+export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
 export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
   /** A named target must resolve to one live AX ref in a fresh, complete read. */
@@ -2673,6 +2675,9 @@ export class DesktopSession {
     this.refuseStopped(caller)
     if (request.settleMs !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
+    }
+    if (request.generation !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
+      throw new ScreenRefusal('bad_request', PAGE_GENERATION_ERROR)
     }
     const info = await this.windowInfo(request.window)
     const { sensitive, targetDescription, method, target, to, path, expect, ...rest } = request

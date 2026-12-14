@@ -5901,8 +5901,8 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
       press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }],
       click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }],
       action: [{ target: 'ref:e3', name: 'AXShowMenu' }],
-      // A dialog is answered on a page, where settleMs is refused: every other kind here is sent to a window, which takes it.
-      dialog: [{ name: 'accept', text: 'Island', window: -1, settleMs: undefined }],
+      // A dialog is answered on a page, where settleMs and generation are refused: every other kind here is sent to a window, which takes them.
+      dialog: [{ name: 'accept', text: 'Island', window: -1, settleMs: undefined, generation: undefined }],
       drag: [{ target: 'point:4,5', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'left', mods: ['opt'] }],
       scroll: [{ target: 'point:4,5', dx: 0, dy: 3, unit: 'line' }],
       type: [{ target: 'ref:e3', text: 'Harbour', confirm: true }, { text: 'Harbour' }],
@@ -5986,10 +5986,10 @@ test('every kind of act, verb and clipboard action has its row in the table of k
 })
 
 /** A real page backend that writes down what it would send over DevTools, attached to the runtime. Returns its window. */
-const recordingPage = (rt: Awaited<ReturnType<typeof createRuntime>>, sent: unknown[]): number => rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.browser', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
+const recordingPage = (rt: Awaited<ReturnType<typeof createRuntime>>, sent: unknown[], window?: number): number => rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.browser', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
   send: async (method: string, params: unknown) => { sent.push([method, params]); return {} }, evaluate: async () => true,
   pageInfo: async () => ({ title: 'Timetable', url: 'https://timetable.example/' }), blocker: async () => undefined, viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
-}))
+}), window === undefined ? {} : { window })
 
 function recordingDialogs(rt: Awaited<ReturnType<typeof createRuntime>>) {
   const page = recordingPage(rt, [])
@@ -6120,6 +6120,98 @@ test('a key that changes what a page is sent is one its kind takes for a page: t
     }
   }
   assert.ok(read >= 6, `the page was asked, and read ${read} of the keys it was given`)
+  await rt.session.close()
+})
+
+test('generation is refused for an act on a page, where nothing holds an act to a read of the window: it is not taken and then dropped', async () => {
+  const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
+  const sent: unknown[] = [], page = recordingPage(rt, sent)
+  const said = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
+  const at = (x: number, y: number) => ({ point: { x, y } })
+  // Each kind that has a page form, as a request that reaches the page, and the same with the generation of a read.
+  const calls: Record<string, Record<string, unknown>> = { press: { target: at(4, 5) }, click: { target: at(4, 5) }, drag: { target: at(4, 5), to: at(40, 50) }, scroll: { target: at(4, 5), dy: 3 }, type: { text: 'Harbour' }, keys: { keys: ['Enter'] } }
+  for (const [kind, call] of Object.entries(calls)) {
+    sent.length = 0
+    await callTool(rt, 'desktop_act', { act: kind, window: page, ...call })
+    assert.ok(sent.length > 0, `act ${kind} reached the page`)
+    sent.length = 0
+    const refused = await refusal(callTool(rt, 'desktop_act', { act: kind, window: page, ...call, generation: 3 }))
+    assert.deepEqual([refused.code, refused.message, sent], ['bad_request', said, []], `act ${kind} with a generation`)
+  }
+  // Method cdp is the page's route whatever the window, and a dialog is answered on a page.
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, method: 'cdp', target: at(4, 5), generation: 3 }))).message, said)
+  const answers: unknown[] = []
+  rt.registry.cdpFor(page)!.answerDialog = async (accept, text) => { answers.push([accept, text]); return { type: 'prompt', message: 'Destination?' } }
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'dialog', window: page, name: 'accept', generation: 3 }))).message, said)
+  assert.equal((await refusal(rt.session.act(rt.caller, { act: 'dialog', window: page, name: 'accept', generation: 3 }))).message, said)
+  assert.deepEqual(answers, [], 'the dialog was not answered')
+  // The session goes by the route and the kind alone, whatever the window, before it looks for the page.
+  assert.equal((await refusal(rt.session.act(rt.caller, { act: 'click', window: 11, method: 'cdp', target: at(4, 5), generation: 3 }))).message, said)
+  assert.equal((await refusal(rt.session.act(rt.caller, { act: 'dialog', window: 11, name: 'accept', generation: 3 }))).message, said)
+  // One that is not given is not refused: a client that writes every key out sends null.
+  sent.length = 0
+  await callTool(rt, 'desktop_act', { act: 'click', window: page, target: at(4, 5), generation: null })
+  assert.ok(sent.length > 0)
+
+  // A batch knows before its first step: the press that comes first is not sent. A dialog is the page's by its kind
+  // alone, in a window as on a headless page.
+  sent.length = 0
+  const acts = helper.of('act').length
+  const press = { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } }
+  for (const args of [{ act: 'click', window: page, target: at(4, 5), generation: 3 }, { act: 'dialog', window: 11, name: 'accept', generation: 3 }]) {
+    const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [press, { tool: 'desktop_act', args }] }))
+    assert.deepEqual([batch.code, batch.message, helper.of('act').length, sent], ['bad_request', `steps[1]: ${said}`, acts, []], args.act)
+  }
+  // The session says the same to a host that calls it without the tool table.
+  const direct = await refusal(rt.session.act(rt.caller, { act: 'click', window: page, target: at(4, 5), generation: 3 }))
+  assert.deepEqual([direct.code, direct.message, sent], ['bad_request', said, []])
+  // Over MCP and from the command line.
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { act: 'click', window: page, target: 'point:4,5', generation: 3 } } })
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, direct.toJSON()])
+  await rt.session.close()
+  const cli = await run(...OFF, 'call', 'desktop_act', '--args', JSON.stringify({ act: 'click', window: 11, method: 'cdp', target: 'point:4,5', generation: 3 }), '--compact')
+  assert.deepEqual([cli.code, cli.json.error.code, cli.json.error.message], [1, 'bad_request', said])
+  // For a window it is what it was: the generation goes to the helper.
+  const { helper: desk, rt: rt2 } = await runtime()
+  await callTool(rt2, 'desktop_act', { act: 'press', window: 11, target: 'ref:e3', generation: 3 })
+  assert.equal(desk.of('act').at(-1)!.generation, 3)
+  await rt2.session.close()
+  // A refusal that lists what a page act takes does not list it, and one for a window still does.
+  const { rt: rt3 } = await runtime({ ...noApps, profile: 'unattended' })
+  const paged = recordingPage(rt3, [])
+  const takes = async (call: Record<string, unknown>) => (await refusal(callTool(rt3, 'desktop_act', call))).message.split('. It takes ')[1]!.split(', ')
+  assert.deepEqual([(await takes({ act: 'click', window: paged, target: at(4, 5), name: 'Save' })).includes('generation'), (await takes({ act: 'click', window: 11, target: 'ref:e3', name: 'Save' })).includes('generation')], [false, true])
+  await rt3.session.close()
+  // Where an agent reads it: the argument's description.
+  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.generation as { description: string }).description, / Refused over DevTools \(method cdp, or a headless page\), where no act is held to one\.$/)
+})
+
+test('a batch gives the generation of a window that opened to the helper\'s act there and not to a page\'s, which would refuse it', async () => {
+  const sheet = { bundle: 'com.apple.Mail', app: 'Mail', generation: 7, frame: { x: 40, y: 60, width: 480, height: 320 }, onscreen: true }
+  const scripted = new ScriptedHelper()
+  const rt = await createRuntime({ helper: scripted, policyPath: POLICY, caller: 'tester', openSettleMs: 40, ...noApps, profile: 'unattended' })
+  scripted.act = f => { if (f.window === 11) scripted.extraWindows.push({ ...sheet, window: 22, title: 'Timetable' }); return { effect: 'changed' } }
+  scripted.tree = () => ({ text: 'e4 AXButton "Book" press', refs: 1, generation: 7 })
+  // A page is bound to the window that opens: what is typed and answered there goes over DevTools.
+  const sent: unknown[] = [], answers: unknown[] = []
+  recordingPage(rt, sent, 22)
+  rt.registry.cdpFor(22)!.answerDialog = async (accept, text) => { answers.push([accept, text]); return { type: 'alert', message: 'Booked' } }
+  const batch = await callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:e3' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'type', method: 'cdp', text: 'Harbour' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'dialog', name: 'accept' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'press', target: 'ref:e4' } },
+  ] }) as { ok: boolean; completed: number; results: { ok: boolean; error?: { message: string } }[] }
+  assert.deepEqual([batch.results.map(r => r.error?.message), batch.ok, batch.completed], [[undefined, undefined, undefined, undefined], true, 4])
+  assert.deepEqual([sent.length > 0, answers], [true, [[true, undefined]]], 'the page was typed into and its dialog answered')
+  // The act the helper makes in the new window is still held to the window as it was bound.
+  assert.deepEqual(scripted.of('act').map(a => [a.window, a.generation]), [[11, undefined], [22, 7]])
+  // Given by the caller, it is refused for the page before the first step, as in any other window.
+  const refused = await refusal(callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:e3' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'type', method: 'cdp', text: 'Harbour', generation: 7 } },
+  ] }))
+  assert.deepEqual([refused.code, refused.message, scripted.of('act').length], ['bad_request', 'steps[1]: an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation', 2])
   await rt.session.close()
 })
 

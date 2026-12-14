@@ -16,7 +16,7 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, callerColour, hexColour, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
-import { InitialFocusRefusal, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
@@ -275,7 +275,7 @@ export const TOOLS: readonly ToolDef[] = [
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
         mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
-        generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since.' },
+        generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since. Refused over DevTools (method cdp, or a headless page), where no act is held to one.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect. Refused over DevTools (method cdp, or a headless page), where no effect is read.' },
       },
     },
@@ -525,7 +525,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           input.window = resolved = child.window
           if (call.tool === 'desktop_act') {
             if (input.generation !== undefined && input.generation !== child.generation) throw new ScreenRefusal('stale_generation', 'Unexpected window generation')
-            input.generation = child.generation
+            // An act on a page takes none: it is the helper's act that is held to the window as it was bound.
+            if (!(toPage(input) || input.act === 'dialog')) input.generation = child.generation
           }
           if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role || input.gone)) delete input.waitMs
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
@@ -1070,9 +1071,9 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   const suggestions: Record<string, string> = {}
   for (const key of stray) { const near = meant?.[kind]?.[key]; if (near) suggestions[key] = near }
   // What this kind takes, beside the key that names the kind: the call has that one, or it would not be here.
-  // settleMs is every kind's for a window and none's for a page, where a dialog always is.
+  // settleMs and generation are every kind's for a window and none's for a page, where a dialog always is.
   const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
-    && !(tool === 'desktop_act' && key === 'settleMs' && (toPage(args) || kind === 'dialog')))
+    && !(tool === 'desktop_act' && (key === 'settleMs' || key === 'generation') && (toPage(args) || kind === 'dialog')))
   // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
   const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
     if (suggestions[key]) return `${key} (did you mean ${suggestions[key]}?)`
@@ -1322,6 +1323,8 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
         picked.path = picked.path.map((p, i) => actTargetOf(p, `path[${i}]`))
       }
       actNeeds(args)
+      // The session refuses it for a page. Said here in the same words, so that a batch knows before its first step.
+      if (picked.generation !== undefined && (toPage(args) || args.act === 'dialog')) throw bad(PAGE_GENERATION_ERROR)
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
       return actReceipt(await session.act(caller, request))
     }
