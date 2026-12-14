@@ -17,7 +17,7 @@ import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from 
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
-import type { AxTreeOptions, AxTreeReply, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -364,7 +364,15 @@ export interface SessionActResult extends ActResult {
   found?: { ref: string; line?: string }
   /** The picture taken after the act, when one was asked for. */
   afterShot?: AfterShot
+  /** An app that came to the front after the reply of an earlier page act of this caller (`LateFocus`). */
+  lateFocus?: LateFocus
 }
+/**
+ * What the helper saw in the two seconds after a page act had replied: the app of `window` came to the front by its
+ * own doing, and `focusRestored` says whether the helper put the person's app back in front. Told once, on the
+ * caller's next act or intent, since the reply it belongs to has gone.
+ */
+export interface LateFocus { window: number; focusRestored: boolean }
 export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
   /** The image's longest side in pixels. The helper has a ceiling of its own; the result says when it applied. */
@@ -1118,6 +1126,8 @@ export class DesktopSession {
   private announced = new Map<string, number>()
   /** Callers the person stopped (Stop on an agent's pill). They get no input until the helper is re-armed. */
   private stoppedCallers = new Set<string>()
+  /** What a watch on the front heard after its act had replied, by caller, until that caller's next reply tells it. */
+  private lateFront = new Map<string, LateFocus>()
   /** The calls running through `during`. */
   private running = new Set<Call>()
   /** Why each lease that has ended did, and when. */
@@ -3382,7 +3392,7 @@ export class DesktopSession {
       handed = true
       try {
         result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
-          ? await untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points }))
+          ? await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points })), (done, taken) => { Object.assign(done, taken) })
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}), ...(request.act === 'type' || request.act === 'set_value' ? this.pasteRule(caller) : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
@@ -3430,6 +3440,8 @@ export class DesktopSession {
       // Taken while a foreground this act took is still held: what the act left may close when the front goes back.
       if (batchShot) batchShot.window = request.window
       if (wanted) result.afterShot = await this.lookAfter(caller, request.window)
+      const late = this.lateFocusOf(caller)
+      if (late) result.lateFocus = late
       this.leases.touch(request.window)
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
       return result
@@ -3467,6 +3479,44 @@ export class DesktopSession {
   private async pageFrame(caller: Caller, info: WindowInfo): Promise<PageFrame | undefined> {
     if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info, `Find where the page shows in ${info.app ?? info.title ?? `window ${info.window}`}, to place a point in it`)
     return this.registry.pageFrame(info.window, info.frame)
+  }
+
+  /**
+   * Has the helper watch the front for an act that reaches a window's app past it, as a page act over DevTools
+   * reaches a browser. The browser can come forward by its own doing (a dialog, a window it opens), and only the
+   * helper sees that: it hands the front back to where the person was. What this returns is called before the
+   * reply. It answers `tookFocus` and `focusRestored` when the app took the front. It answers nothing when the app
+   * stayed behind, when the person's own input may have brought it forward, and when no helper is there to see
+   * (`--socket off`, or a helper that keeps no such watch). What the helper finds in the two seconds after that is
+   * kept for this caller's next reply (`lateFocusOf`). A page with no window of its own, as a headless browser's
+   * has none, is not watched: nothing on the screen can come forward for it, and an app with the same bundle id
+   * that did would be the person's own.
+   */
+  private async keepFront(caller: Caller, info: WindowInfo): Promise<() => Promise<FrontTaken | undefined>> {
+    const watch = info.bundle && info.window >= 0
+      ? await this.registry.helper?.watchFront(info.bundle, caller, found => { this.lateFront.set(caller.id, { window: info.window, ...found }) })
+      : undefined
+    return async () => watch?.read()
+  }
+  /** Runs an act under `keepFront`. What the watch found is told with the act's result, or put on its refusal. */
+  private async keepingFront<T>(caller: Caller, info: WindowInfo, run: () => Promise<T>, tell: (result: T, taken: FrontTaken) => void): Promise<T> {
+    const front = await this.keepFront(caller, info)
+    let result: T
+    try { result = await run() } catch (error) {
+      const taken = await front()
+      // The same refusal, so whoever knows it by what it is still does.
+      if (taken && error instanceof ScreenRefusal) Object.assign(error, { detail: { ...error.detail, ...taken } })
+      throw error
+    }
+    const taken = await front()
+    if (taken) tell(result, taken)
+    return result
+  }
+  /** What `keepFront` heard after a reply of this caller had gone, once. */
+  private lateFocusOf(caller: Caller): LateFocus | undefined {
+    const late = this.lateFront.get(caller.id)
+    this.lateFront.delete(caller.id)
+    return late
   }
 
   private async actOnPage(caller: Caller, info: WindowInfo, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
@@ -3526,7 +3576,7 @@ export class DesktopSession {
    * A call whose reply a JavaScript dialog took has none until the dialog is answered, so it resolves with nothing
    * and the page's window lists the dialog (`windows`). The call was written, and may be what raised the dialog.
    */
-  async cdp(caller: Caller, request: { window: number; method: string; params?: Record<string, unknown> }): Promise<unknown> {
+  async cdp(caller: Caller, request: { window: number; method: string; params?: Record<string, unknown> }, took?: (front: FrontTaken) => void): Promise<unknown> {
     this.refuseStopped(caller)
     const info = await this.windowInfo(request.window)
     if (this.policy.requiresFacts) this.unsupportedTarget()
@@ -3535,11 +3585,12 @@ export class DesktopSession {
     const actionClass = this.actClass(info, false)
     await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
     const lease = await this.lease(caller, request.window)
-    const result = await untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {})).catch(error => {
+    // The result is the page's own, so what the watch on the front found is told beside it (`took`).
+    const result = await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {})).catch(error => {
       if (!replyTaken(error) || !page.dialog) throw error
       this.raisedByAct.add(page.dialog)
       return undefined
-    })
+    }), (_, taken) => { took?.(taken) })
     this.leases.touch(request.window)
     this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method } })
     return result
@@ -3578,7 +3629,10 @@ export class DesktopSession {
       const { endRule, timeoutMs, warmup, trace, noProgress } = request
       // A page takes the model's steps past the helper, so a stop is asked about before each of them here.
       const onto = surface
-      results = await untilStopped(() => this.whyEnded(caller, [lease]), () => vla.runSequence(onto, instructions, { endRule, timeoutMs, warmup, trace, noProgress }))
+      const run = (): Promise<VlaRunResult[]> => untilStopped(() => this.whyEnded(caller, [lease]), () => vla.runSequence(onto, instructions, { endRule, timeoutMs, warmup, trace, noProgress }))
+      // On the page's own surface the model's steps go past the helper too: the last instruction says what the watch
+      // on the front found.
+      results = onto instanceof CdpVlaSurface ? await this.keepingFront(caller, info, run, (done, taken) => { Object.assign(done.at(-1) ?? {}, taken) }) : await run()
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
@@ -3712,7 +3766,12 @@ export class DesktopSession {
           stillGood()
         }
         await this.announce(lease)
-        if (!foreground) return undefined
+        if (!foreground) {
+          // A route to the page goes past the helper, so the helper watches the front for it (keepFront).
+          if (step !== 'cdp' && step !== 'vla+cdp') return undefined
+          const front = await this.keepFront(caller, info)
+          return async receipt => { const taken = await front(); if (taken) receipt.detail = { ...receipt.detail, ...taken } }
+        }
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
         const taken = !guarded && !this.leases.holds('foreground', caller.id)
         const leave = guarded ? undefined : await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
@@ -3774,6 +3833,8 @@ export class DesktopSession {
     if (dialog) result.dialog = dialog
     // One that opened under an intent whose input went out, whole or in part, is this session's to dismiss as it leaves.
     if (dialog && dialog !== openBefore && (result.ok || result.error?.detail?.reason === 'delivery_unknown')) this.raisedByAct.add(dialog)
+    const late = this.lateFocusOf(caller)
+    if (late) result.lateFocus = late
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
       const blocker = await this.blockerNow(intent.window)

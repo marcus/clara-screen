@@ -6,7 +6,7 @@ export {
   ACT_KINDS, ACT_METHODS, BACKEND_IDS, BLOCKER_KINDS, SURFACE_TARGETS, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, blockerMessage,
 } from './types.ts'
 export type {
-  AxTreeOptions, AxTreeReply, BrowserInfo, CaptureOptions, CaptureReply, HelperEvent, HelperHello, HelperPort, HelperReply, HelperState, HelperVlaSurfaceOptions,
+  AxTreeOptions, AxTreeReply, BrowserInfo, CaptureOptions, CaptureReply, FrontTaken, FrontWatch, HelperEvent, HelperHello, HelperPort, HelperReply, HelperState, HelperVlaSurfaceOptions,
   HelperClientOptions, HelperReadTextOptions, HelperReadTextReply, LeaseSetOptions, OpenUrlOptions, OpenUrlReply, SocketHelperOptions, StreamFrame, StreamFrameOptions, StreamInfo, StreamStartOptions, TextRow,
 } from './helper-port.ts'
 export { FOREGROUND_LEASE_MS, HELPER_PROTOCOL_VERSION, HELPER_SOCKET, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, openerMark, refusalFromHelper, windowFromHelper } from './helper-port.ts'

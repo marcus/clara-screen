@@ -38,6 +38,21 @@ export interface HelperHello {
 }
 export interface HelperState { connected: boolean; socket: string; hello?: HelperHello; buildVersion?: string; error?: string }
 
+/** An app that took the front during an act which reached it past the helper, and whether the front was handed back. */
+export interface FrontTaken { tookFocus: true; focusRestored: boolean }
+/** The helper's watch on the front for one such act (`HelperClient.watchFront`). */
+export interface FrontWatch {
+  /**
+   * What the watch found, asked before the act's reply: nothing when the app stayed behind, or when the person's own
+   * input may have brought it forward. It never throws: a watch that cannot be read says nothing.
+   */
+  read(): Promise<FrontTaken | undefined>
+}
+/** How long a request about a front watch may take. A read waits for a hand-back, which is given a second. */
+const FRONT_WATCH_MS = 5_000
+/** How long after a read the helper still watches (two seconds), and a little more for its event to arrive. */
+const FRONT_TAIL_MS = 2_500
+
 function helperHello(raw: HelperHello): HelperHello {
   return typeof raw.build_version === 'string' ? { ...raw, buildVersion: raw.build_version } : raw
 }
@@ -653,6 +668,8 @@ export class HelperClient {
    * a window is depends on who asks.
    */
   private openers = new Map<number, string>()
+  /** Helpers that said they keep a front watch and then refused one, by what their hello said they can do. */
+  private noFrontWatch = new WeakSet<object>()
   constructor(port: HelperPort, options: HelperClientOptions = {}) { this.port = port; this.systemChrome = options.systemChrome !== false }
 
   request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
@@ -752,6 +769,44 @@ export class HelperClient {
       },
       cancel: () => this.request('watch_launch', { launch, cancel: true }).catch(() => undefined),
       [Symbol.dispose]: unsubscribe,
+    }
+  }
+
+  /**
+   * Asks the helper to watch the front while an act reaches `bundle` past it, as a page act over DevTools reaches a
+   * browser. The helper alone sees which app is in front and what the person does: it looks while the act runs,
+   * hands the front back to where the person was, and says what it found when it is read. After the read it looks
+   * for two seconds more, and `late` hears what it finds then.
+   *
+   * Nothing is asked of a helper that is not connected, or that does not say it keeps such a watch, as an older one
+   * does not: the act goes on as it always did. One that says it does and then refuses is not asked again over the
+   * same connection. An act never fails for its watch.
+   */
+  async watchFront(bundle: string, caller: Caller, late: (found: { focusRestored: boolean }) => void): Promise<FrontWatch | undefined> {
+    const state = this.port.state()
+    const can = state.connected ? state.hello?.capabilities : undefined
+    if (!can || can.watch_front !== true || this.noFrontWatch.has(can)) return undefined
+    const watch = randomUUID()
+    try {
+      await this.request('watch_front', { watch, bundle, agent: { id: caller.id, name: caller.name } }, FRONT_WATCH_MS)
+    } catch (error) {
+      // A refusal is the helper's answer about itself. A request that was lost says nothing about it.
+      if (error instanceof ScreenRefusal && error.detail?.helper === true) this.noFrontWatch.add(can)
+      return undefined
+    }
+    return {
+      read: async () => {
+        let reply: HelperReply
+        try { reply = await this.request('watch_front', { watch }, FRONT_WATCH_MS) } catch { return undefined }
+        // The hand-back after the reply is the helper's. Its event names every watch it answered.
+        const unsubscribe = this.port.onEvent(event => {
+          if (event.event !== 'took_focus' || event.user_input || typeof event.restored !== 'boolean') return
+          if (Array.isArray(event.watches) && event.watches.includes(watch)) late({ focusRestored: event.restored })
+        })
+        // Never a reason for a one-shot command to stay alive.
+        setTimeout(unsubscribe, FRONT_TAIL_MS).unref()
+        return reply.took_focus === true && typeof reply.focus_restored === 'boolean' ? { tookFocus: true, focusRestored: reply.focus_restored } : undefined
+      },
     }
   }
 

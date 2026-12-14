@@ -131,6 +131,8 @@ export interface IntentResult {
   hint?: string
   /** The picture taken once the intent ended, when one was asked for and a route was let through. */
   afterShot?: AfterShot
+  /** An app that came to the front after the reply of an earlier page act of this caller, and whether the front was handed back. */
+  lateFocus?: { window: number; focusRestored: boolean }
 }
 
 /** What a host wraps around each attempt. DesktopSession supplies policy and leases here. */
