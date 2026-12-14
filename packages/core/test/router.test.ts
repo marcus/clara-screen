@@ -1470,12 +1470,13 @@ test('a refusal never names an app that policy hides from agents', async () => {
   const byDefault = sessionFor({ launcher: launcherOf(apps).launcher })
   await assert.rejects(byDefault.session.open(alice, { app: 'Passw' }), noApp('there is no app named Passw on this Mac. Did you mean Password Notes?', ['Password Notes']))
   await assert.rejects(byDefault.session.quit(alice, { app: 'Passwrods' }), noApp('there is no app named Passwrods on this Mac'))
-  // Hidden by the owner: the same. An app that may be looked at is named, and so is a default the owner opened up.
-  const owned = sessionFor({ launcher: launcherOf(apps).launcher, config: { bundles: { 'org.example.ledger': 'hidden', 'org.example.reader': 'look', 'com.apple.Passwords': 'drive' } } })
+  // Hidden by the owner: the same. An app whose rule says anything else (drive it, look at it, ask first) is named,
+  // and beside the owner's rules the one hidden by default still is not.
+  const owned = sessionFor({ launcher: launcherOf(apps).launcher, config: { bundles: { 'org.example.ledger': 'hidden', 'org.example.ledger-lite': 'drive', 'org.example.reader': 'look', 'org.example.password-notes': 'prompt' } } })
   await assert.rejects(owned.session.open(alice, { app: 'Ledgr' }), noApp('there is no app named Ledgr on this Mac'))
   await assert.rejects(owned.session.quit(alice, { app: 'Ledg' }), noApp('there is no app named Ledg on this Mac. Did you mean Ledger Lite?', ['Ledger Lite']))
   await assert.rejects(owned.session.open(alice, { app: 'Readr' }), noApp('there is no app named Readr on this Mac. Did you mean Reader?', ['Reader']))
-  await assert.rejects(owned.session.open(alice, { app: 'Passw' }), noApp('there is no app named Passw on this Mac. Did you mean Passwords or Password Notes?', ['Passwords', 'Password Notes']))
+  await assert.rejects(owned.session.open(alice, { app: 'Passw' }), noApp('there is no app named Passw on this Mac. Did you mean Password Notes?', ['Password Notes']))
 
   // The names said are the nearest three that may be, out of the six nearest: those are looked up, and no more.
   const hide = (...names: string[]) => ({ bundles: Object.fromEntries(names.map(name => [`org.example.ferry.${name}`, 'hidden' as const])) })
