@@ -124,8 +124,15 @@ export interface MenuOptions {
 const MENU_ITEM_ROLES: ReadonlySet<string> = new Set(['menuitem', 'menubaritem'])
 /** The most the helper gives one read: a level of a menu fits many times over. */
 const MENU_BYTES = 64 * 1024
-/** How many of a menu's titles a refusal lists. */
-const MENU_LISTED = 40
+/** How much of a menu a refusal lists: this many titles at most, and about this many characters of them. */
+const MENU_LISTED = 30
+const MENU_LISTED_CHARS = 600
+/**
+ * English titles of menus that list what the owner has open or has been to, and not commands: Window, History,
+ * Bookmarks, Open Recent and the other "Recent" menus. Accessibility has no mark for such a menu, so past a list of
+ * windows (see AxBackend.namesWindows) the title is all there is to go by.
+ */
+const OWNERS_LIST = /^(window|history|bookmarks)$|\brecent(ly)?\b/
 const isMenuItem = (node: AxNode): boolean => MENU_ITEM_ROLES.has(normaliseRole(node.role))
 /** The Apple menu, by the rule the helper keeps it shut with in a read of the menu bar. */
 const isAppleMenu = (node: AxNode): boolean => normaliseRole(node.role) === 'menubaritem' && node.label === 'Apple'
@@ -133,23 +140,47 @@ const isAppleMenu = (node: AxNode): boolean => normaliseRole(node.role) === 'men
 const menuTitle = (s: string): string => s.trim().replace(/\s+/g, ' ').replace(/\.\.\.$/, '…').toLowerCase()
 const withoutEllipsis = (title: string): string => title.replace(/\s*…$/, '')
 const titles = (items: readonly AxNode[]): string => items.map(i => i.label).join(' > ')
+/** One title is the other, or the other with more after a mark: `Sailings` and `Sailings - Edited`. */
+const sameDocument = (a: string, b: string): boolean => a === b || (b.startsWith(a) && /^ [^\p{L}\p{N} ]/u.test(b.slice(a.length)))
 
 /**
- * The items of one menu that a name of a menu path means. Three tries, and the first that finds anything decides:
- *   1. the same title, apart from case, runs of space and `...` for `…`
- *   2. the same title apart from an ellipsis at the end of either: `Print` finds `Print…` when no item is `Print`
- *   3. a title that contains the words, the looser match a path always fell back to
+ * The items of one menu that a name of a menu path means: the ones with that whole title, apart from case, runs of
+ * space and `...` for `…`. A name given without an ellipsis also finds the title that ends in one, when no item has
+ * the bare title: `Save` finds `Save…`. Not the other way round. The ellipsis says a dialog comes first, so `Print…`
+ * does not find a `Print` that prints at once.
+ *
+ * A title that only contains the name is no match at any level of a path: `Pin` is not `Unpin Route`, and a menu
+ * picked by part of its title would decide which command is reached just as much as the last name does.
  * More than one item is an ambiguity for the caller to refuse. The first in tree order is never taken for it.
  */
 export function matchMenuItems(items: readonly AxNode[], name: string): AxNode[] {
-  const want = menuTitle(name), bare = withoutEllipsis(want)
-  if (!bare) return []
-  const tries: ((title: string) => boolean)[] = [t => t === want, t => withoutEllipsis(t) === bare, t => t.includes(bare)]
-  for (const fits of tries) {
-    const found = items.filter(i => fits(menuTitle(i.label)))
-    if (found.length) return found
+  const want = menuTitle(name)
+  if (!withoutEllipsis(want)) return []
+  const whole = items.filter(i => menuTitle(i.label) === want)
+  if (whole.length || want.endsWith('…')) return whole
+  return items.filter(i => { const title = menuTitle(i.label); return title.endsWith('…') && withoutEllipsis(title) === want })
+}
+
+/** A menu's titles for a refusal, cut to what a caller should pay for once. `more` counts the ones left out. */
+function listed(items: readonly AxNode[]): { available: string[]; more?: number } {
+  const all = items.map(i => i.label).filter(Boolean)
+  const available: string[] = []
+  let chars = 0
+  for (const title of all) {
+    if (available.length === MENU_LISTED || chars + title.length > MENU_LISTED_CHARS) break
+    available.push(title)
+    chars += title.length
   }
-  return []
+  return { available, ...(all.length > available.length ? { more: all.length - available.length } : {}) }
+}
+
+type MenuHeld = { available: string[]; more?: number } | { withheld: true }
+/** A refusal's words for what a menu holds (see AxBackend.holds). `ref` is the item the menu is under, to read it by. */
+function said(held: MenuHeld, ref?: string): string {
+  const read = (what: string): string => ref ? `: read ${what} with menubar: true and ref ${ref}` : ''
+  if ('withheld' in held) return `its items are not listed here, because the menu names windows, documents or pages of the owner${read('it')}`
+  if (!held.available.length) return 'it lists no items while it is closed'
+  return `its items are in detail.available${held.more ? `, but for ${held.more}${read('them all')}` : ''}`
 }
 
 /**
@@ -245,20 +276,26 @@ export class AxBackend implements CapabilityBackend {
   scrollTo(window: number, ref: string, lease?: string): Promise<ActResult> { return this.action(window, ref, 'scroll_to', lease) }
 
   /**
-   * Chooses a command by its path from the menu bar down, such as File > Export > PNG. Each name is looked up among
-   * the items of the one before it (see matchMenuItems), never over the whole bar, where the same title can stand in
-   * another menu. The path is resolved by reading, and only its last item is pressed: a closed menu lists its items,
-   * so nothing opens on the way. A menu that lists nothing until it opens is opened to be read, and cancelled again
-   * when the path fails after that.
+   * Chooses a command by its path from the menu bar down, such as File > Export > PNG. Each name is the whole title
+   * of an item of the one before it (see matchMenuItems), never looked up over the whole bar, where the same title
+   * can stand in another menu. The path is resolved by reading, and only its last item is pressed: a closed menu
+   * lists its items, so nothing opens on the way. A menu that lists nothing until it opens is opened to be read, and
+   * cancelled again when the path fails after that.
    *
    * A path that cannot be followed is refused before any command is pressed, and the refusal says where it stopped:
-   *   - no such item: `stale_ref`, with what the menu holds in detail.available
-   *   - two items of one menu fit the name: `bad_request`, with both in detail.candidates
-   *   - an item is disabled: `needs_foreground` (detail.reason `disabled`), because macOS disables some items while
-   *     their app is in the background and a caller may bring it forward; `unavailable` when it already is in front
-   *   - the Apple menu: `bad_request`. Its items are the Mac's (Restart, Shut Down, Log Out), not the app's.
+   *   - no such item: `stale_ref` (detail.reason `missing`), with what the menu holds in detail.available
+   *   - two items of one menu have the title: `bad_request` (`ambiguous`), with both in detail.candidates
+   *   - the path ends at a menu, not a command: `bad_request` (`submenu`), its items in detail.available. It is not
+   *     opened: an open menu left on screen takes the next keys and clicks
+   *   - an item is disabled: `needs_foreground` (`disabled`), because macOS disables some items while their app is
+   *     in the background and a caller may bring it forward; `unavailable` when it already is in front
+   *   - a menu was not read whole: `timeout` (`slow`) when the app took too long, to be tried again, and
+   *     `bad_request` (`truncated`) when it holds more than one read lists
+   *   - the Apple menu and the Services menu: `bad_request`. Their items are the Mac's (Restart, Shut Down, Log Out)
+   *     and other apps', not this app's.
    * detail.found has the titles resolved before the stop, detail.pressed is false, and detail.opened and
-   * detail.closed are there when a menu was opened to be read.
+   * detail.closed are there when a menu was opened to be read. A menu's items are listed once, in detail and not
+   * in the message, and not at all for a menu that names what the owner has open (see holds): detail.withheld.
    */
   async menu(window: number, path: readonly string[], options: MenuOptions = {}): Promise<ActResult> {
     if (!path.length) throw new ScreenRefusal('bad_request', 'a menu path needs at least one item')
@@ -304,18 +341,27 @@ export class AxBackend implements CapabilityBackend {
   }
 
   /**
-   * Follows a menu path by reading, one level a read. Ends at the path's last item, or sooner with `unlisted` at an
-   * item whose menu lists nothing. Throws where the path stops: a name that is missing or fits two items, a disabled
-   * item, the Apple menu, or a level too long to list.
+   * Follows a menu path by reading, one level a read. Ends at the path's last item, a command, or sooner with
+   * `unlisted` at an item whose menu lists nothing. Throws where the path stops: a name that is missing or the title
+   * of two items, a disabled item, a last name that is a menu, the Apple or the Services menu, or a level that was
+   * not read whole.
    */
   private async menuPath(window: number, path: readonly string[], front: boolean): Promise<{ items: AxNode[]; unlisted?: true }> {
     const items: AxNode[] = []
     let level = await this.menuLevel(window)
+    // The application menu stands right after the Apple menu. The one menu in it that fills only when it opens is
+    // Services, in any language: other apps' commands, which a path neither opens nor walks.
+    const application = level.items[0] && isAppleMenu(level.items[0]) ? level.items[1] : undefined
+    const services = (base: Record<string, unknown>): MenuStop => new MenuStop('bad_request',
+      `"${titles(items)}" is the Services menu: it holds other apps' commands and fills only when it opens, so a menu path does not go into it; press one of its items by ref if you mean to`, { reason: 'services', ...base }, false)
     for (const [index, name] of path.entries()) {
       const where = items.length ? titles(items) : 'the menu bar'
       const base = { path: [...path], index, found: items.map(i => i.label) }
       if (index === 0 && withoutEllipsis(menuTitle(name)) === 'apple' && level.items.some(isAppleMenu)) {
         throw new MenuStop('bad_request', 'the Apple menu is the Mac\'s, not this app\'s (Restart, Shut Down, Log Out), and a menu path does not go into it', { reason: 'apple_menu', ...base }, false)
+      }
+      if (level.slow) {
+        throw new MenuStop('timeout', `${where} was not read in time, so "${name}" was not looked up; the app is slow to answer, so try again`, { reason: 'slow', ...base }, true)
       }
       if (level.truncated) {
         throw new MenuStop('bad_request', `${where} has more items than one read lists, so "${name}" cannot be told from a namesake; find it with a menu bar read and a query, and press it by ref`, { reason: 'truncated', ...base }, false)
@@ -323,28 +369,44 @@ export class AxBackend implements CapabilityBackend {
       const pool = index === 0 ? level.items.filter(i => !isAppleMenu(i)) : level.items
       const matches = matchMenuItems(pool, name)
       if (!matches.length) {
-        const available = pool.map(i => i.label).filter(Boolean)
-        const listed = available.slice(0, MENU_LISTED), more = available.length - listed.length
-        throw new MenuStop('stale_ref', `no menu item "${name}" in ${where}${listed.length ? `; it has ${listed.join(', ')}${more ? ` and ${more} more` : ''}` : ''}`,
-          { reason: 'missing', ...base, missing: name, available: listed, ...(more ? { more } : {}) })
+        const held = await this.holds(window, items, pool), under = items.at(-1)?.ref
+        // The ref of the item the menu is under goes along when the menu has to be read to see all of it.
+        throw new MenuStop('stale_ref', `no menu item "${name}" in ${where}; ${said(held, under)}`,
+          { reason: 'missing', ...base, missing: name, ...held, ...(under && ('withheld' in held || held.more) ? { ref: under } : {}) })
       }
       if (matches.length > 1) {
         const candidates = matches.map(m => ({ ref: m.ref, label: m.label, position: pool.indexOf(m) + 1, ...(m.disabled ? { disabled: true } : {}) }))
-        throw new MenuStop('bad_request', `"${name}" fits ${matches.length} items of ${where}: ${candidates.map(c => `"${c.label}" (item ${c.position})`).join(', ')}; name one in full, or press it by ref`,
+        throw new MenuStop('bad_request', `${matches.length} items of ${where} are titled "${name}" (items ${candidates.map(c => c.position).join(', ')}); press the one you mean by its ref, from detail.candidates`,
           { reason: 'ambiguous', ...base, candidates }, false)
       }
       const item = matches[0]!
       items.push(item)
+      const inApplication = index === 1 && application !== undefined && items[0]!.ref === application.ref
+      if (inApplication && menuTitle(item.label) === 'services') throw services(base)
       if (item.disabled) {
         throw front
           ? new MenuStop('unavailable', `menu item "${titles(items)}" is disabled with the app in front, so that is the app's own state (nothing selected, nothing to undo)`, { reason: 'disabled', ...base, item: item.label, front: true }, false)
           : new MenuStop('needs_foreground', `menu item "${titles(items)}" is disabled; an app in the background disables some of its menu items`, { reason: 'disabled', ...base, item: item.label }, true)
       }
-      if (index === path.length - 1) break
       level = await this.menuLevel(window, item)
+      const last = index === path.length - 1
+      if (last && !level.menu && !level.items.length) {
+        // Nothing under it was read. That makes it a command, unless the read stopped short of saying.
+        if (level.slow) throw new MenuStop('timeout', `"${titles(items)}" was not read in time; the app is slow to answer, so try again`, { reason: 'slow', ...base }, true)
+        break
+      }
+      if (last) {
+        // A menu is not a command. Pressing it would leave it open on screen, where it takes the next keys and clicks.
+        const held = await this.holds(window, items, level.items)
+        throw new MenuStop('bad_request', `"${titles(items)}" is a menu, not a command, and a menu path ends at the item to choose; ${said(held, item.ref)}`,
+          { reason: 'submenu', path: [...path], index, found: items.map(i => i.label), ...held, ref: item.ref }, false)
+      }
       // A first read can be what makes an app fill a menu, so one that lists nothing is read once more.
       if (!level.items.length && level.menu) { await this.settle(); level = await this.menuLevel(window, item) }
-      if (!level.items.length && level.menu) return { items, unlisted: true }
+      if (!level.items.length && level.menu) {
+        if (inApplication) throw services(base)
+        return { items, unlisted: true }
+      }
       if (!level.items.length) {
         throw new MenuStop('stale_ref', `no menu item "${path[index + 1]}" in ${titles(items)}: "${item.label}" has no submenu`,
           { reason: 'missing', path: [...path], index: index + 1, found: items.map(i => i.label), missing: path[index + 1], available: [] })
@@ -353,11 +415,39 @@ export class AxBackend implements CapabilityBackend {
     return { items }
   }
 
-  /** The menu bar's own items, or with `parent` the items of the menu under it. Read fresh: menus follow their app's state. */
-  private async menuLevel(window: number, parent?: AxNode): Promise<{ items: AxNode[]; menu?: AxNode; truncated: boolean }> {
+  /**
+   * The menu bar's own items, or with `parent` the items of the menu under it. Read fresh: menus follow their app's
+   * state. `slow` says the helper's time for one read ran out, so what is here is only what it got to.
+   */
+  private async menuLevel(window: number, parent?: AxNode): Promise<{ items: AxNode[]; menu?: AxNode; truncated: boolean; slow: boolean }> {
     const reply = await this.helper.axTree({ window, menubar: true, ...(parent ? { ref: parent.ref, maxDepth: 2 } : { maxDepth: 1 }), fresh: true, maxBytes: MENU_BYTES })
     const nodes = parseAxText(reply.text)
-    return parent ? { ...menuChildren(nodes), truncated: reply.truncated } : { items: nodes.filter(n => n.depth === 0), truncated: reply.truncated }
+    const read = { truncated: reply.truncated, slow: reply.raw.timed_out === true }
+    return parent ? { ...menuChildren(nodes), ...read } : { items: nodes.filter(n => n.depth === 0), ...read }
+  }
+
+  /**
+   * What a refusal may say a menu holds: its titles, cut short (see listed), or nothing at all. A menu that names
+   * what the owner has open or has been to (windows, recent files, pages) is not listed: a caller that asked for a
+   * command did not ask for those, and can read the menu itself when it may. Such a menu is known by a title on the
+   * way down to it (OWNERS_LIST), or by naming one of its app's windows. `above` are the items from the menu bar
+   * down to the menu, and `items` what it holds.
+   */
+  private async holds(window: number, above: readonly AxNode[], items: readonly AxNode[]): Promise<MenuHeld> {
+    if (above.some(i => OWNERS_LIST.test(menuTitle(i.label))) || (above.length > 0 && await this.namesWindows(window, items))) return { withheld: true }
+    return listed(items)
+  }
+
+  /** Whether a menu holds an item with the title of one of its app's windows: a list of windows, in any language. */
+  private async namesWindows(window: number, items: readonly AxNode[]): Promise<boolean> {
+    if (!items.length) return false
+    let windows: string[] = []
+    try {
+      const all = await this.helper.windows()
+      const target = all.find(w => w.window === window)
+      windows = all.filter(w => target?.pid !== undefined ? w.pid === target.pid : w.window === window).map(w => menuTitle(w.title ?? '')).filter(Boolean)
+    } catch { /* then the titles on the way down are all there is to go by */ }
+    return items.some(i => { const title = menuTitle(i.label); return windows.some(w => sameDocument(title, w) || sameDocument(w, title)) })
   }
 
   /** Whether a menu is on screen: an open one has a size, and a closed one has none. Undefined when the read does not say. */

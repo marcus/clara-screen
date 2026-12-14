@@ -529,11 +529,25 @@ export class IntentRouter {
     const { window, path } = intent, r = this.registry
     const explicit = intent.strategy === 'vla'
     const lease = ctx.lease ? { lease: ctx.lease } : {}
+    // A name that is not in its menu is not there: the walk's own words say so, and what the menu has instead.
+    const missing = (thrown: unknown): Outcome => {
+      if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'stale_ref' || typeof thrown.detail?.missing !== 'string') throw thrown
+      return fail('not_found', thrown.message, { detail: thrown.detail })
+    }
+    // Set once the menus were read and a name was not in them. A mistyped name is no reason to take the foreground.
+    let unnamed = false
     return {
       ax: {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax'),
-        run: async () => this.acted(await r.ax!.menu(window, path, lease), { path }),
+        run: async () => {
+          try { return this.acted(await r.ax!.menu(window, path, lease), { path }) }
+          catch (thrown) {
+            const outcome = missing(thrown)
+            unnamed = true
+            return outcome
+          }
+        },
       },
       vla: {
         step: 'vla',
@@ -547,7 +561,8 @@ export class IntentRouter {
       },
       foreground: {
         step: 'foreground',
-        skip: () => this.noHelper(window, r.foreground, 'foreground') ?? (r.ax ? undefined : { reason: 'walking the menu bar needs the ax backend' }),
+        skip: () => this.noHelper(window, r.foreground, 'foreground') ?? (r.ax ? undefined : { reason: 'walking the menu bar needs the ax backend' })
+          ?? (unnamed ? { reason: 'a name that is not in its menu is not sought again in front' } : undefined),
         // The menu bar is not part of the window, so there is no window point to click. What the foreground adds is
         // an active app: macOS disables some menu items while their app is in the background, and enables them once
         // it is in front. So the window comes forward, the accessibility walk runs again, and focus goes back.
@@ -564,11 +579,7 @@ export class IntentRouter {
             await this.sleep(this.options.focusSettleMs ?? 150)
             // The same walk as the ax route, told that the app is in front: an item still disabled is then the app's own state.
             try { outcome = this.acted(await r.ax!.menu(window, path, { ...lease, front: true }), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
-            catch (thrown) {
-              // With the app in front a missing item is not there. The walk's own words say what the menu has instead.
-              if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'stale_ref' || typeof thrown.detail?.missing !== 'string') throw thrown
-              outcome = fail('not_found', thrown.message, { detail: thrown.detail })
-            }
+            catch (thrown) { outcome = missing(thrown) }
           } finally {
             // Whatever the walk came to, the app that was in front gets its place back.
             if (before !== undefined) focusRestored = await r.foreground!.focusWindow(before, ctx.foregroundLease ?? ctx.lease).then(() => true, () => false)

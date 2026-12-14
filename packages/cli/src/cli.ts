@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, menuPathOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -55,8 +55,8 @@ Commands
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
-         menu looks each name of --path up under the one before it and presses only the last. A name that is
-         missing or fits two items of one menu is refused with nothing pressed; the Apple menu is not walked
+         menu takes --path as whole item titles from the menu bar down to a command; > or › separates them and
+         a trailing … may be left out. A path that cannot be followed is refused with nothing pressed
   act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
@@ -234,7 +234,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         name: 'desktop_intent',
         args: defined({
           ...vlaFlags(flags), verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
-          text: text(flags, 'text'), path: path?.startsWith('[') ? json(path, 'path') : path?.split('>').map(s => s.trim()).filter(Boolean),
+          text: text(flags, 'text'), path: path === undefined ? undefined : path.startsWith('[') ? json(path, 'path') : menuPathOf(path),
           targetText: text(flags, 'target-text'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
           button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'),
         }),

@@ -391,21 +391,22 @@ test('menu walks the menu bar by accessibility, hands page menus to the model, a
   assert.deepEqual([viaModel.ok, viaModel.backendUsed, viaModel.triedBackends], [true, 'vla', ['ax', 'vla']])
   assert.deepEqual(healthy.model.instructions, ['Click "File" in the menu bar', 'Click "Export" in the menu', 'Click "PNG" in the menu'])
   assert.equal(healthy.model.connections, 2, 'one health probe, then one connection for the whole path')
-  assert.equal(viaModel.attempts[0]!.code, 'stale_ref')
+  assert.equal(viaModel.attempts[0]!.code, 'not_found')
 
-  // With the model offline the same intent goes on to the foreground and reports the missing item, in the walk's
-  // own words: what the menu bar has instead, and that nothing was pressed.
+  // With the model offline the same intent ends there and reports the missing item in the walk's own words, with
+  // what the menu bar has instead in the detail. A name that is not in the menus is no reason to take the foreground.
   const d = setup({ vla: pointerModel({ down: true }).vla, page: fakePage().cdp })
   d.desktop.menubar = 'm1 AXMenuBarItem "Chrome"'
   const missing = await d.router.menu(MAIL, ['File', 'Export'])
-  assert.deepEqual([missing.ok, missing.triedBackends, missing.error?.code], [false, ['ax', 'foreground'], 'not_found'])
-  assert.deepEqual(missing.skipped.map(s => s.backend), ['vla'])
-  assert.equal(missing.error?.message, 'no menu item "File" in the menu bar; it has Chrome. Nothing was pressed.')
+  assert.deepEqual([missing.ok, missing.triedBackends, missing.error?.code], [false, ['ax'], 'not_found'])
+  assert.deepEqual(missing.skipped.map(s => s.backend), ['vla', 'foreground'])
+  assert.equal(missing.skipped[1]!.reason, 'a name that is not in its menu is not sought again in front')
+  assert.equal(missing.error?.message, 'no menu item "File" in the menu bar; its items are in detail.available. Nothing was pressed.')
   assert.deepEqual(missing.error?.detail, { reason: 'missing', path: ['File', 'Export'], index: 0, found: [], missing: 'File', available: ['Chrome'], pressed: false })
-  assert.deepEqual(d.desktop.acts(), ['focus:foreground'], 'the app came forward to look again, and no menu item was pressed')
+  assert.deepEqual(d.desktop.acts(), [], 'nothing came forward, and no menu item was pressed')
 })
 
-test('a menu path is resolved under each parent on every route, and a name that fits two items ends the intent', async () => {
+test('a menu path is resolved under each parent on every route, and a name that leads to no one command ends the intent', async () => {
   // "Column" is a kind of chart under Insert before it is a submenu of Format, and Format > Row Height has "Standard" twice.
   const bar = (disabled = false) => [
     'm1 AXMenuBarItem "Apple"', '  m2 AXMenu "Apple"', '    m3 AXMenuItem "Restart…"',
@@ -431,7 +432,7 @@ test('a menu path is resolved under each parent on every route, and a name that 
   assert.deepEqual([recovered.attempts[0]!.code, recovered.attempts[0]!.message], ['needs_foreground', 'menu item "Format > Column > AutoFit Selection" is disabled; an app in the background disables some of its menu items. Nothing was pressed.'])
   assert.deepEqual(refs(b.desktop), [`focus:foreground:${MAIL}`, 'press:ax:m24'])
 
-  // Two items of one menu fit the name. The request is what is wrong, so nothing comes forward to try again.
+  // Two items of one menu have the title. The request is what is wrong, so nothing comes forward to try again.
   const c = setup()
   c.desktop.menubar = bar()
   const twice = await c.router.menu(MAIL, ['Format', 'Row Height', 'Standard'])
@@ -449,17 +450,39 @@ test('a menu path is resolved under each parent on every route, and a name that 
     assert.equal(d.desktop.of('ax_tree').some(t => t.ref !== undefined), false, 'nothing under the Apple menu was read')
   }
 
-  // A path that stopped before its command delivered nothing, so a postcondition is not checked for it and the next
-  // route may still try.
-  const e = setup()
-  e.desktop.menubar = bar()
-  let checks = 0
-  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
-  const typo = await e.router.run({ verb: 'menu', window: MAIL, path: ['Format', 'Colunm', 'AutoFit Selection'] }, { verify })
-  assert.deepEqual([typo.ok, typo.triedBackends, typo.error?.code, typo.verification], [false, ['ax', 'foreground'], 'not_found', undefined])
-  assert.equal(typo.error?.message, 'no menu item "Colunm" in Format; it has Column, Row Height. Nothing was pressed.')
-  assert.equal(checks, 0)
-  assert.deepEqual(refs(e.desktop), [`focus:foreground:${MAIL}`])
+  // The same for a path that ends at a menu: it is not pressed open, on any route.
+  for (const strategy of ['auto', 'foreground'] as const) {
+    const d = setup()
+    d.desktop.menubar = bar()
+    const menu = await d.router.menu(MAIL, ['Format', 'Column'], { strategy })
+    assert.deepEqual([menu.ok, menu.error?.code, menu.error?.detail?.reason, menu.error?.detail?.available, menu.error?.detail?.ref], [false, 'bad_request', 'submenu', ['AutoFit Selection'], 'm22'])
+    assert.deepEqual(d.desktop.of('act').filter(x => x.act !== 'focus'), [])
+  }
+
+  // A path that stopped before its command delivered nothing, so a postcondition is not checked for it. A name
+  // that is not in its menu is not a reason to bring the app forward either: a part of a title, or a slip of the
+  // keys, ends the intent where the menus were read, with what the menu has in the detail and once.
+  for (const name of ['Colunm', 'Col']) {
+    const e = setup()
+    e.desktop.menubar = bar()
+    let checks = 0
+    const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+    const typo = await e.router.run({ verb: 'menu', window: MAIL, path: ['Format', name, 'AutoFit Selection'] }, { verify })
+    assert.deepEqual([typo.ok, typo.triedBackends, typo.error?.code, typo.verification], [false, ['ax'], 'not_found', undefined])
+    assert.equal(typo.error?.message, `no menu item "${name}" in Format; its items are in detail.available. Nothing was pressed.`)
+    assert.deepEqual(typo.error?.detail, { reason: 'missing', path: ['Format', name, 'AutoFit Selection'], index: 1, found: ['Format'], missing: name, available: ['Column', 'Row Height'], pressed: false })
+    assert.deepEqual(typo.attempts.map(a => [a.backend, a.code, a.message]), [['ax', 'not_found', typo.error?.message]])
+    assert.deepEqual(typo.skipped.map(s => s.backend), ['vla', 'foreground'])
+    assert.equal(checks, 0)
+    assert.deepEqual(refs(e.desktop), [], 'no focus was taken')
+  }
+
+  // Asked to walk the menus with the app in front, the router does, and the answer is the same.
+  const f = setup()
+  f.desktop.menubar = bar()
+  const front = await f.router.menu(MAIL, ['Format', 'Colunm', 'AutoFit Selection'], { strategy: 'foreground' })
+  assert.deepEqual([front.ok, front.triedBackends, front.error?.code, front.error?.detail?.available], [false, ['foreground'], 'not_found', ['Column', 'Row Height']])
+  assert.equal(refs(f.desktop)[0], `focus:foreground:${MAIL}`)
 })
 
 test('a menu item disabled in the background is recovered by bringing the app forward and walking the menu bar again', async () => {
@@ -1716,7 +1739,7 @@ test('a helper with handback keeps a menu in front across the batch, then return
     returned++
     return { focus_restored: true }
   }
-  const menu = () => session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Export'], strategy: 'foreground' })
+  const menu = () => session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Export', 'PNG'], strategy: 'foreground' })
   await session.withForegroundHold(alice, async () => {
     const result = await menu()
     assert.equal(result.ok, true)

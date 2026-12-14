@@ -121,8 +121,9 @@ test('a menu path is classified once, as the item its names lead to, and that it
 
   // A name that is not in its menu leads to no item: nothing is described, classified or pressed.
   const typo = await session.intent(caller, { window: 1, verb: 'menu', path: ['Format', 'Colunm', 'AutoFit Selection'] })
-  assert.equal(typo.error?.code, 'stale_ref')
+  assert.equal(typo.error?.code, 'not_found')
   assert.equal(typo.error?.detail?.pressed, false)
+  assert.deepEqual(typo.triedBackends, ['ax'])
   effect = 'deny'
   const denied = await session.intent(caller, { window: 1, verb: 'menu', path })
   assert.equal(denied.error?.code, 'policy_denied')
