@@ -87,7 +87,27 @@ test('an exact name is the same element to an act, an intent and the classifier,
   const several = await f.session.intent(caller, { window: 1, verb: 'click', target })
   assert.deepEqual([several.ok, several.error?.code, several.error?.detail], [false, 'not_found', { matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] }])
   assert.deepEqual([f.reads.length, f.classified.length, f.approvals.length, f.acts.length], before)
+  // The name is resolved inside the route here, after its gate. It was never sent all the same, so a check that
+  // was asked for is not made: a refusal that sent nothing has no effect to look for.
+  const checked = await f.session.intent(caller, { window: 1, verb: 'click', target, expect: { ax: { exactName: 'Send', exists: false }, waitMs: 0 } })
+  assert.deepEqual([checked.error?.code, checked.triedBackends, 'verification' in checked], ['not_found', ['ax'], false])
+  assert.deepEqual([f.reads.length, f.classified.length, f.approvals.length, f.acts.length], before)
   assert.doesNotMatch(JSON.stringify(f.audit), /Send/)
+  await f.session.close()
+})
+
+test('under a target policy a name is not read ahead of its route: a hard rule refuses before any lookup', async () => {
+  // A caller that may act in front and not in the background. A click goes by the background first.
+  const f = fixture('allow', { defaultProfile: 'front', profiles: { front: { name: 'front', effects: {
+    'act.background': 'deny', 'act.foreground': 'allow', 'act.sensitive': 'prompt',
+    'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow',
+  } } } })
+  const refused = await f.session.intent(caller, { window: 1, verb: 'click', target: 'Send' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends], [false, 'policy_denied', ['ax']])
+  assert.deepEqual([f.trees.length, f.reads.length, f.acts.length], [0, 0, 0], 'the tree was not read for a route that is not allowed')
+  // Pinned to the front, where the caller may act, the name is read by its route and the click is delivered.
+  const front = await f.session.intent(caller, { window: 1, verb: 'click', target: 'Send', strategy: 'foreground' })
+  assert.deepEqual([front.ok, front.backendUsed, f.acts.map(a => a.target)], [true, 'foreground', [{ ref: 'e1' }]])
   await f.session.close()
 })
 

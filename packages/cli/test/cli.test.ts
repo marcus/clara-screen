@@ -23,7 +23,7 @@ import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, 
 import type { BlockerInfo, HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MAX_BATCH_REPLY_BYTES, MCP_PROTOCOL_VERSIONS, McpServer, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
+import { MAX_BATCH_REPLY_BYTES, MCP_PROTOCOL_VERSIONS, McpServer, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, serverOptionsFromArgv, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -3705,10 +3705,24 @@ test('a named act says which element it found, and tells none from several with 
   helper.tree = () => ({ ...read, text: '', refs: 0 })
   const none = await refusal(callTool(rt, 'desktop_act', press))
   assert.deepEqual([none.code, none.message, none.detail], ['stale_ref', 'No element is named "Book". An exact name is the whole label, in the same case. Read the window for what is there.', { window: 11, matches: 0, truncated: false }])
-  // A read that was cut short cannot say either, and is refused in the words it always was.
+  // A read that was cut short cannot say either. It is refused in the words it always was, and they say it was cut.
   helper.tree = () => ({ ...read, text: `${lines[0]}\n… truncated at 8192 bytes; use query, role, ref, or raise maxBytes`, refs: 1, truncated: true })
   const cut = await refusal(callTool(rt, 'desktop_act', press))
-  assert.deepEqual([cut.code, cut.message, cut.detail], ['stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', { window: 11, matches: 1, truncated: true, candidates: [lines[0]] }])
+  assert.deepEqual([cut.code, cut.message, cut.detail], ['stale_ref', 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.', { window: 11, matches: 1, truncated: true, candidates: [lines[0]] }])
+  // The way an intent spells an exact name is not a ref. It is refused with the two spellings an act takes.
+  const reads = helper.of('ax_tree').length
+  const spelled = await refusal(callTool(rt, 'desktop_act', { ...press, target: 'exactName: Book ' }))
+  assert.deepEqual([spelled.code, spelled.message], ['bad_request', 'target: "exactName:" is how desktop_intent spells an exact name. Here it is "name:Book" or {"exactName":"Book"}'])
+  // A long name is not said back twice: the refusal stays short, and the spelling is still shown.
+  const long = await refusal(callTool(rt, 'desktop_act', { ...press, target: `exactName:${'Book the 07:40 sailing '.repeat(4)}` }))
+  assert.equal(long.message, 'target: "exactName:" is how desktop_intent spells an exact name. Here it is "name:..." or {"exactName":"..."}')
+  for (const [key, args] of [['to', { act: 'drag', window: 11, target: 'e40', to: 'exactName:Book' }], ['target', { ...press, target: 'exactName: ' }]] as const) {
+    assert.match((await refusal(callTool(rt, 'desktop_act', args))).message, new RegExp(`^${key} is \\{ref\\}, `), key)
+  }
+  // Before anything is asked of the desktop, and before the first step of a batch.
+  const late = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_act', args: { ...press, target: 'exactName:Book' } }] }))
+  assert.match(late.message, /^steps\[1\]: target: "exactName:" is how desktop_intent spells an exact name\./)
+  assert.equal(helper.of('ax_tree').length, reads)
   assert.equal(helper.of('act').length, 2, 'nothing was pressed for a name that is not one element')
   rt.session.close()
 })
@@ -3736,8 +3750,8 @@ test('an intent target takes exactName in every spelling, and a name that fits s
   const server = new McpServer(rt)
   const call = async (args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_intent', arguments: { verb: 'click', window: 11, ...args } } }))!.result as any
   const named = await call({ target: 'Close' })
-  assert.deepEqual([named.isError, named.structuredContent.error.code, named.structuredContent.error.message], [true, 'not_found', '3 AXButton elements match "Close". Aim at one by its ref.'])
-  assert.deepEqual(named.structuredContent.error.detail, { matches: 3, candidates: lines })
+  assert.deepEqual([named.isError, named.structuredContent.error.code, named.structuredContent.error.message], [true, 'not_found', '2 AXButton elements match "Close". Aim at one by its ref.'])
+  assert.deepEqual(named.structuredContent.error.detail, { matches: 2, candidates: lines.slice(0, 2) }, "the title bar's own close button is not one of them")
   const exact = await call({ target: { exactName: 'Close' } })
   assert.deepEqual([exact.isError, exact.structuredContent.error.message, exact.structuredContent.error.detail], [true, '2 elements are named "Close". Aim at one by its ref, or narrow by role.', { matches: 2, truncated: false, candidates: lines.slice(0, 2) }])
   assert.equal(helper.of('act').length, 3)
@@ -3750,6 +3764,13 @@ test('an intent target takes exactName in every spelling, and a name that fits s
     assert.equal(await said(target), `target: ${only}`, JSON.stringify(target))
   }
   assert.equal(await said({ exactName: 'Done', text: 'Done' }, 'to'), `to: ${only}`)
+  // Nor beside a hint: a pointer model would act on the hint, and the name would never be looked up.
+  const hinted = 'exactName does not go with hint. A pointer model aims by the hint and never reads the name: leave one of them out'
+  assert.equal((await refusal(callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'exactName:close', count: 2, hint: 'the red dot' }))).message, `target: ${hinted}`)
+  assert.equal((await refusal(callTool(rt, 'desktop_intent', { verb: 'drag', window: 11, from: 'Card', to: { exactName: 'Done' }, hint: 'the card onto the last column' }))).message, `to: ${hinted}`)
+  assert.equal((await refusal(callTool(rt, 'desktop_intent', { verb: 'scroll_until', window: 11, container: { exactName: 'Sailings' }, targetText: 'Sailing 40', hint: 'scroll the list down' }))).message, `container: ${hinted}`)
+  const hintedLate = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { exactName: 'close' }, hint: 'the red dot' } }] }))
+  assert.equal(hintedLate.message, `steps[1]: target: ${hinted}`)
   assert.equal(await said({ exactName: 'close', rol: 'AXButton' }), 'target does not take rol (did you mean role?). It takes ref, role, name, exactName, text, selector, point, shotPoint, description, shot, x, y')
   const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { exactName: 'close', name: 'close' } } }] }))
   assert.equal(batch.message, `steps[1]: target: ${only}`)
@@ -3760,6 +3781,11 @@ test('an intent target takes exactName in every spelling, and a name that fits s
   // The help and the tool table say so.
   assert.match((await run('help')).out, /exactName:Go Back/)
   assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /\{exactName, role\?\}.*error\.detail\.candidates|error\.detail\.candidates.*\{exactName, role\?\}/)
+  assert.match((TOOLS.find(t => t.name === 'desktop_intent')!.inputSchema.properties.target as { description: string }).description, / name, exactName, text/)
+  // A hint beside an exact name is read by nothing where no pointer model takes the verb: a field is set by its name.
+  const before2 = helper.of('act').length
+  const field = await callTool(rt, 'desktop_intent', { verb: 'set_field', window: 11, target: { exactName: 'close' }, text: 'Quay 4', hint: 'the last field' }) as any
+  assert.deepEqual([field.ok, helper.of('act').length - before2], [true, 1])
   rt.session.close()
 })
 
@@ -5875,8 +5901,8 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
       press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }],
       click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }],
       action: [{ target: 'ref:e3', name: 'AXShowMenu' }],
-      // A dialog is answered on a page, where settleMs is refused: every other kind here is sent to a window, which takes it.
-      dialog: [{ name: 'accept', text: 'Island', window: -1, settleMs: undefined }],
+      // A dialog is answered on a page, where settleMs and generation are refused: every other kind here is sent to a window, which takes them.
+      dialog: [{ name: 'accept', text: 'Island', window: -1, settleMs: undefined, generation: undefined }],
       drag: [{ target: 'point:4,5', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'left', mods: ['opt'] }],
       scroll: [{ target: 'point:4,5', dx: 0, dy: 3, unit: 'line' }],
       type: [{ target: 'ref:e3', text: 'Harbour', confirm: true }, { text: 'Harbour' }],
@@ -5960,10 +5986,10 @@ test('every kind of act, verb and clipboard action has its row in the table of k
 })
 
 /** A real page backend that writes down what it would send over DevTools, attached to the runtime. Returns its window. */
-const recordingPage = (rt: Awaited<ReturnType<typeof createRuntime>>, sent: unknown[]): number => rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.browser', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
+const recordingPage = (rt: Awaited<ReturnType<typeof createRuntime>>, sent: unknown[], window?: number): number => rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.browser', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
   send: async (method: string, params: unknown) => { sent.push([method, params]); return {} }, evaluate: async () => true,
   pageInfo: async () => ({ title: 'Timetable', url: 'https://timetable.example/' }), blocker: async () => undefined, viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
-}))
+}), window === undefined ? {} : { window })
 
 function recordingDialogs(rt: Awaited<ReturnType<typeof createRuntime>>) {
   const page = recordingPage(rt, [])
@@ -6094,6 +6120,98 @@ test('a key that changes what a page is sent is one its kind takes for a page: t
     }
   }
   assert.ok(read >= 6, `the page was asked, and read ${read} of the keys it was given`)
+  await rt.session.close()
+})
+
+test('generation is refused for an act on a page, where nothing holds an act to a read of the window: it is not taken and then dropped', async () => {
+  const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
+  const sent: unknown[] = [], page = recordingPage(rt, sent)
+  const said = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
+  const at = (x: number, y: number) => ({ point: { x, y } })
+  // Each kind that has a page form, as a request that reaches the page, and the same with the generation of a read.
+  const calls: Record<string, Record<string, unknown>> = { press: { target: at(4, 5) }, click: { target: at(4, 5) }, drag: { target: at(4, 5), to: at(40, 50) }, scroll: { target: at(4, 5), dy: 3 }, type: { text: 'Harbour' }, keys: { keys: ['Enter'] } }
+  for (const [kind, call] of Object.entries(calls)) {
+    sent.length = 0
+    await callTool(rt, 'desktop_act', { act: kind, window: page, ...call })
+    assert.ok(sent.length > 0, `act ${kind} reached the page`)
+    sent.length = 0
+    const refused = await refusal(callTool(rt, 'desktop_act', { act: kind, window: page, ...call, generation: 3 }))
+    assert.deepEqual([refused.code, refused.message, sent], ['bad_request', said, []], `act ${kind} with a generation`)
+  }
+  // Method cdp is the page's route whatever the window, and a dialog is answered on a page.
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, method: 'cdp', target: at(4, 5), generation: 3 }))).message, said)
+  const answers: unknown[] = []
+  rt.registry.cdpFor(page)!.answerDialog = async (accept, text) => { answers.push([accept, text]); return { type: 'prompt', message: 'Destination?' } }
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'dialog', window: page, name: 'accept', generation: 3 }))).message, said)
+  assert.equal((await refusal(rt.session.act(rt.caller, { act: 'dialog', window: page, name: 'accept', generation: 3 }))).message, said)
+  assert.deepEqual(answers, [], 'the dialog was not answered')
+  // The session goes by the route and the kind alone, whatever the window, before it looks for the page.
+  assert.equal((await refusal(rt.session.act(rt.caller, { act: 'click', window: 11, method: 'cdp', target: at(4, 5), generation: 3 }))).message, said)
+  assert.equal((await refusal(rt.session.act(rt.caller, { act: 'dialog', window: 11, name: 'accept', generation: 3 }))).message, said)
+  // One that is not given is not refused: a client that writes every key out sends null.
+  sent.length = 0
+  await callTool(rt, 'desktop_act', { act: 'click', window: page, target: at(4, 5), generation: null })
+  assert.ok(sent.length > 0)
+
+  // A batch knows before its first step: the press that comes first is not sent. A dialog is the page's by its kind
+  // alone, in a window as on a headless page.
+  sent.length = 0
+  const acts = helper.of('act').length
+  const press = { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } }
+  for (const args of [{ act: 'click', window: page, target: at(4, 5), generation: 3 }, { act: 'dialog', window: 11, name: 'accept', generation: 3 }]) {
+    const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [press, { tool: 'desktop_act', args }] }))
+    assert.deepEqual([batch.code, batch.message, helper.of('act').length, sent], ['bad_request', `steps[1]: ${said}`, acts, []], args.act)
+  }
+  // The session says the same to a host that calls it without the tool table.
+  const direct = await refusal(rt.session.act(rt.caller, { act: 'click', window: page, target: at(4, 5), generation: 3 }))
+  assert.deepEqual([direct.code, direct.message, sent], ['bad_request', said, []])
+  // Over MCP and from the command line.
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { act: 'click', window: page, target: 'point:4,5', generation: 3 } } })
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, direct.toJSON()])
+  await rt.session.close()
+  const cli = await run(...OFF, 'call', 'desktop_act', '--args', JSON.stringify({ act: 'click', window: 11, method: 'cdp', target: 'point:4,5', generation: 3 }), '--compact')
+  assert.deepEqual([cli.code, cli.json.error.code, cli.json.error.message], [1, 'bad_request', said])
+  // For a window it is what it was: the generation goes to the helper.
+  const { helper: desk, rt: rt2 } = await runtime()
+  await callTool(rt2, 'desktop_act', { act: 'press', window: 11, target: 'ref:e3', generation: 3 })
+  assert.equal(desk.of('act').at(-1)!.generation, 3)
+  await rt2.session.close()
+  // A refusal that lists what a page act takes does not list it, and one for a window still does.
+  const { rt: rt3 } = await runtime({ ...noApps, profile: 'unattended' })
+  const paged = recordingPage(rt3, [])
+  const takes = async (call: Record<string, unknown>) => (await refusal(callTool(rt3, 'desktop_act', call))).message.split('. It takes ')[1]!.split(', ')
+  assert.deepEqual([(await takes({ act: 'click', window: paged, target: at(4, 5), name: 'Save' })).includes('generation'), (await takes({ act: 'click', window: 11, target: 'ref:e3', name: 'Save' })).includes('generation')], [false, true])
+  await rt3.session.close()
+  // Where an agent reads it: the argument's description.
+  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.generation as { description: string }).description, / Refused over DevTools \(method cdp, or a headless page\), where no act is held to one\.$/)
+})
+
+test('a batch gives the generation of a window that opened to the helper\'s act there and not to a page\'s, which would refuse it', async () => {
+  const sheet = { bundle: 'com.apple.Mail', app: 'Mail', generation: 7, frame: { x: 40, y: 60, width: 480, height: 320 }, onscreen: true }
+  const scripted = new ScriptedHelper()
+  const rt = await createRuntime({ helper: scripted, policyPath: POLICY, caller: 'tester', openSettleMs: 40, ...noApps, profile: 'unattended' })
+  scripted.act = f => { if (f.window === 11) scripted.extraWindows.push({ ...sheet, window: 22, title: 'Timetable' }); return { effect: 'changed' } }
+  scripted.tree = () => ({ text: 'e4 AXButton "Book" press', refs: 1, generation: 7 })
+  // A page is bound to the window that opens: what is typed and answered there goes over DevTools.
+  const sent: unknown[] = [], answers: unknown[] = []
+  recordingPage(rt, sent, 22)
+  rt.registry.cdpFor(22)!.answerDialog = async (accept, text) => { answers.push([accept, text]); return { type: 'alert', message: 'Booked' } }
+  const batch = await callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:e3' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'type', method: 'cdp', text: 'Harbour' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'dialog', name: 'accept' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'press', target: 'ref:e4' } },
+  ] }) as { ok: boolean; completed: number; results: { ok: boolean; error?: { message: string } }[] }
+  assert.deepEqual([batch.results.map(r => r.error?.message), batch.ok, batch.completed], [[undefined, undefined, undefined, undefined], true, 4])
+  assert.deepEqual([sent.length > 0, answers], [true, [[true, undefined]]], 'the page was typed into and its dialog answered')
+  // The act the helper makes in the new window is still held to the window as it was bound.
+  assert.deepEqual(scripted.of('act').map(a => [a.window, a.generation]), [[11, undefined], [22, 7]])
+  // Given by the caller, it is refused for the page before the first step, as in any other window.
+  const refused = await refusal(callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:e3' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'type', method: 'cdp', text: 'Harbour', generation: 7 } },
+  ] }))
+  assert.deepEqual([refused.code, refused.message, scripted.of('act').length], ['bad_request', 'steps[1]: an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation', 2])
   await rt.session.close()
 })
 
@@ -6550,6 +6668,53 @@ test('a word a command does not take, a value on a switch and an aim given twice
   assert.equal((await run(...OFF, 'health', '--force')).code, 0)
   const typed = await run(...OFF, 'act', 'type', '--window', '11', '--text', 'false', '--compact')
   assert.deepEqual([typed.code, typed.json.error.code], [1, 'unavailable'], 'the text false is a value, and the call got as far as the helper that is off')
+})
+
+test('an option left without its value does not take the next option for it: the bare name of an option the command takes is no value', async () => {
+  const usage = async (...argv: string[]) => { const result = await runRefused(...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err.split('\n')[0] }
+  const says = (name: string, value: string, of: string): string => `--${name} needs a value: ${value} is an option ${of} takes. To give it as the value, write --${name}=${value}`
+  // The words "--offscreen" were searched for, and nothing past the view was read.
+  assert.equal(await usage('ax', '--window', '11', '--query', '--offscreen'), `clara-screen: ${says('query', '--offscreen', 'ax')}`)
+  // The text "--submit" went into the field, and the form was not sent.
+  assert.equal(await usage('intent', 'set_field', '--window', '11', '--target', 'Search', '--text', '--submit'), `clara-screen: ${says('text', '--submit', 'intent')}`)
+  assert.equal(await usage('windows', '--app', '--lines'), `clara-screen: ${says('app', '--lines', 'windows')}`)
+  // An option every command takes, as the value and as the one left without, and a command that comes after its options.
+  assert.equal(await usage('ax', '--window', '11', '--query', '--help'), `clara-screen: ${says('query', '--help', 'ax')}`)
+  assert.equal(await usage('policy', 'show', '--profile', '--caller', 'tester'), `clara-screen: ${says('profile', '--caller', 'policy')}`)
+  assert.equal(await usage('--query', '--offscreen', 'ax', '--window', '11'), `clara-screen: ${says('query', '--offscreen', 'ax')}`)
+  // Where a number goes the refusal named the number, not the value that was left out.
+  assert.equal(await usage('ax', '--window', '--offscreen'), `clara-screen: ${says('window', '--offscreen', 'ax')}`)
+  // An option the command does not take is still said to be that.
+  assert.match(await usage('ax', '--window', '11', '--querry', '--offscreen'), /^clara-screen: ax does not take --querry \(did you mean --query\?\)/)
+
+  // What stays the value as written: one joined with =, a word that names no option of this command, and one that
+  // carries a value of its own. Each reaches the helper as the words to look for, and nothing is read past the view.
+  const memory = new MemoryHelper(), path = join(tmpdir(), `cs-dashed-${process.pid}.sock`)
+  const listener = createSocketServer(socket => {
+    let buffer = ''
+    socket.setEncoding('utf8').on('data', chunk => {
+      buffer += chunk
+      for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
+        const { id, op, ...fields } = JSON.parse(buffer.slice(0, nl)) as { id: number; op: string }
+        buffer = buffer.slice(nl + 1)
+        void memory.request(op, fields).then(reply => socket.write(JSON.stringify({ id, ok: true, ...reply }) + '\n'))
+      }
+    })
+  })
+  await new Promise<void>(resolve => listener.listen(path, resolve))
+  try {
+    for (const [argv, query] of [[['--query=--offscreen'], '--offscreen'], [['--query', '--lines'], '--lines'], [['--query', '--colour=teal'], '--colour=teal'], [['--query', '--'], '--']] as const) {
+      const result = await run('--socket', path, '--policy', POLICY, '--compact', 'ax', '--window', '11', ...argv)
+      const sent = memory.of('ax_tree').at(-1)!
+      assert.deepEqual([result.code, sent.query, sent.offscreen], [0, query, undefined], argv.join(' '))
+    }
+  } finally { await new Promise(resolve => listener.close(resolve)) }
+
+  // The server's own command line: read as the value, the audit trail went to a file named --socket.
+  const refused = async (...argv: string[]) => { const result = await shell(MCP, argv); assert.deepEqual([result.code, result.stdout], [2, ''], argv.join(' ')); return result.stderr.trim() }
+  assert.equal(await refused('--audit', '--socket'), `clara-screen-mcp: ${says('audit', '--socket', 'the server')}`)
+  assert.equal(await refused('--policy', '--profile', 'readonly'), `clara-screen-mcp: ${says('policy', '--profile', 'the server')}`)
+  assert.deepEqual(serverOptionsFromArgv(['--caller=--profile', '--socket', 'off']), { caller: '--profile', socket: 'off' })
 })
 
 test('the server refuses a command line it cannot read: a misspelt option would serve under the default profile', async () => {

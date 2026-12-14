@@ -18,6 +18,8 @@ export interface AxNode {
   offscreen?: boolean
   /** The open surface it is in: under an `open menu:` line, inside a listed sheet, popover or menu, or `in Dialog "Save"` on its line. */
   surface?: AxSurface
+  /** One of the title bar's own buttons. The helper names them `close`, `minimize`, `zoom` and `full screen`. */
+  titleBar?: boolean
 }
 export interface AxQuery { ref?: string; role?: string; name?: string; text?: string }
 export interface AxMatchOptions {
@@ -49,6 +51,14 @@ const SURFACE_ROLES: Readonly<Record<string, AxSurface>> = { sheet: 'sheet', pop
 /** How a surface listed under `open surfaces:` counts when it comes up again in the tree. A window there is a dialog. */
 const HEAD_ROLES: Readonly<Record<string, AxSurface>> = { ...SURFACE_ROLES, window: 'dialog', drawer: 'sheet' }
 const SURFACE_RANK: Readonly<Record<AxSurface, number>> = { dialog: 1, sheet: 1, popover: 2, menu: 3 }
+/**
+ * The names the helper gives the title bar's buttons, which have no title of their own (AXTree.subroleLabels). They
+ * are the window's own children, so in a flat result their line names no container, or the dialog the window is.
+ */
+const TITLE_BAR: ReadonlySet<string> = new Set(['close', 'minimize', 'zoom', 'full screen'])
+/** What a flat result's line ends with when its element is inside something: `in Toolbar`, `in WebArea "Timetable"`. */
+const WITHIN = / in ([A-Z][A-Za-z]*)(?: "")?$/
+const WINDOWS: ReadonlySet<string> = new Set(['Dialog', 'SystemDialog'])
 
 /** Controls that take a press or a value themselves. */
 export const AX_INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
@@ -123,10 +133,13 @@ export function parseAxText(text: string): AxNode[] {
     const value = VALUE.exec(m[5]!)
     // A flag is a bare word after the quoted parts, so a value that says "disabled" or "offscreen" is not one.
     const disabled = DISABLED.test(bare), offscreen = OFFSCREEN.test(bare)
+    // A button of that very name inside a page or a group is the content's: `<button aria-label="close">`.
+    const within = WITHIN.exec(bare)?.[1]
+    const titleBar = role === 'button' && TITLE_BAR.has(m[4]!) && indent <= 2 && (!within || WINDOWS.has(within))
     nodes.push({
       ref: m[2]!, role: m[3]!, label: m[4]!, depth: Math.floor(indent / 2), rest: m[5]!.trim(),
       ...(value ? { value: value[1]! } : {}), ...(disabled ? { disabled: true } : {}), ...(offscreen ? { offscreen: true } : {}),
-      ...(surface ? { surface } : {}),
+      ...(surface ? { surface } : {}), ...(titleBar ? { titleBar } : {}),
     })
   }
   return nodes
@@ -154,6 +167,9 @@ export function countCutTexts(text: string): number {
  * When some label is exact, the ones that only contain the words are left out, as they always were, except a
  * control that outranks every exact match on 1 or 2: `AXButton "Mix (2) Playlist"` is what `Mix (2)` means when the
  * only exact match is the row around it. Ties keep the tree's order, so the result is the same every time.
+ *
+ * The title bar's own buttons are no match while anything else is one. Every titled window has them, so a `Close`
+ * in the window would never be the only one, and `close` would be the exact name that hides `Close Tab`.
  */
 export function matchAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions = {}): AxNode[] {
   return rankAxNodes(nodes, query, options).map(r => r.node)
@@ -165,20 +181,32 @@ export const AX_CANDIDATES = 8
 export const axLine = (node: AxNode): string => `${node.ref} ${node.role} "${node.label}"${node.rest ? ` ${node.rest}` : ''}`
 
 /**
- * The best match, and with it every match the order cannot tell from it: one of the same role, as exact, in the
- * same open surface. One node back is the answer to the query. More are the candidates, and taking the first of
- * them would be a guess: three tabs each have a `Close` button. A role in `prefer` is looked for first (a field,
- * when a value is being set). Elements of different roles are never alike: a flat read lists a row and the text
- * inside it as two matches of one label, and the order already says which of them a press means.
+ * The best match, and with it every match the order cannot tell from it: one of the same role in the same open
+ * surface. Where a label is exact, the order has already left out the ones of that role that only hold the words.
+ * One node back is the answer to the query. More are the candidates, and taking the first of them would be a
+ * guess: three tabs each have a `Close` button. A role in `prefer` is looked for first (a field, when a value is
+ * being set). Elements of different roles are never alike: a flat read lists a row and the text inside it as two
+ * matches of one label, and the order already says which of them a press means.
+ *
+ * Scroll areas asked for by role alone are the panes of a window, and the one meant is the biggest, when one is:
+ * the content, not the sidebar beside it. The helper lists a split view's panes by size for the same reason.
  */
 export function bestAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions & { prefer?: readonly string[] } = {}): AxNode[] {
   const ranked = rankAxNodes(nodes, query, options)
   const best = (options.prefer ? ranked.find(r => options.prefer!.includes(normaliseRole(r.node.role))) : undefined) ?? ranked[0]
   if (!best) return []
   const role = normaliseRole(best.node.role), seen = new Set<string>()
-  const alike = ranked.filter(r => normaliseRole(r.node.role) === role && r.exact === best.exact && r.surface === best.surface)
+  const alike = ranked.filter(r => normaliseRole(r.node.role) === role && r.surface === best.surface)
   // A read can list one element twice (a dialog under `open surfaces:` and again in the tree).
-  return alike.filter(r => !seen.has(r.node.ref) && seen.add(r.node.ref)).map(r => r.node)
+  const found = alike.filter(r => !seen.has(r.node.ref) && seen.add(r.node.ref)).map(r => r.node)
+  if (found.length > 1 && role === 'scrollarea' && !fold(query.name ?? query.text ?? '')) {
+    const sizes = found.map(node => { const at = axBounds(node); return at ? at.width * at.height : undefined })
+    const most = Math.max(...sizes.map(size => size ?? 0))
+    const biggest = found.filter((_, i) => sizes[i] === most)
+    // Two of one size are two panes, and a pane with no size on its line is one nothing is known about.
+    if (biggest.length === 1 && sizes.every(size => size !== undefined)) return biggest
+  }
+  return found
 }
 
 /** The element a name stands for, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
@@ -188,6 +216,8 @@ export interface AxFound { ref: string; line?: string; offscreen?: true }
  * `offscreen`: nothing in view matched, and these are what a look past the visible part of the window found.
  */
 export interface AxUnresolved { message: string; detail: { matches: number; truncated?: boolean; candidates?: string[]; offscreen?: true } }
+/** The matches of a search, best first. `truncated`: the read that listed them was cut short, so there may be more. */
+interface AxSearch { found: AxNode[]; truncated: boolean }
 /** A read by exact name, as the helper answered it. */
 export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean; offscreen?: number }
 
@@ -203,8 +233,9 @@ export function leftOutOfView(read: AxNamedRead, window: number): boolean {
 /**
  * The one element an exact name stands for, or why there is not one. The name is the whole label, and it is one
  * element only in a read that is fresh, whole and of the window asked for, with a generation to hold an act to.
- * A read that falls short of that says neither "none" nor "one" and is refused in the words it always was. A whole
- * read says which: no element has the name, or this many do. The lines of the ones it counted come back with it.
+ * A read that falls short of that says neither "none" nor "one" and is refused in the words it always was, with
+ * what it fell short by when it was cut or ran out of time. A whole read says which: no element has the name, or
+ * this many do. The lines of the ones it counted come back with it.
  */
 export function exactAxTarget(read: AxNamedRead, query: { window: number; exactName: string; role?: string }): AxFound | AxUnresolved {
   const nodes = parseAxText(read.text), lines = nodes.map(axLine)
@@ -217,7 +248,7 @@ export function exactAxTarget(read: AxNamedRead, query: { window: number; exactN
   const named = `named ${JSON.stringify(query.exactName)}${query.role ? ` with role ${query.role}` : ''}`
   const message = here && read.refs > 1 ? `${read.refs}${read.truncated || read.timedOut ? ' or more' : ''} elements are ${named}. Aim at one by its ref${query.role ? '' : ', or narrow by role'}.`
     : whole && read.refs === 0 ? `No element is ${named}. An exact name is the whole label, in the same case. Read the window for what is there.`
-    : 'No unique AX target. Read the window and narrow by role or use a ref.'
+    : `No unique AX target${here && (read.truncated || read.timedOut) ? `: the read ${read.truncated ? 'was cut short' : 'ran out of time'} and may not list every match` : ''}. Read the window and narrow by role or use a ref.`
   // A read that counted nothing has no candidates, whatever its text is (a page's outline, where there is no tree).
   return { message, detail: { matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) } }
 }
@@ -244,8 +275,10 @@ function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchO
   }
   type Ranked = ReturnType<typeof rank>
   const order = (a: Ranked, b: Ranked): number => b.top - a.top || a.tier - b.tier || Number(b.exact) - Number(a.exact) || b.surface - a.surface || a.index - b.index
-  if (!want) return role ? pool.map((n, i) => rank(n, i, true)).sort(order) : []
-  const ranked = pool.flatMap((n, i) => has(n, s => s === want) ? [rank(n, i, true)] : has(n, s => s.includes(want)) ? [rank(n, i, false)] : []).sort(order)
+  // What matched in the window itself, or failing that the title bar's own buttons.
+  const inWindow = (matched: Ranked[]): Ranked[] => { const inside = matched.filter(r => !r.node.titleBar); return inside.length ? inside : matched }
+  if (!want) return role ? inWindow(pool.map((n, i) => rank(n, i, true))).sort(order) : []
+  const ranked = inWindow(pool.flatMap((n, i) => has(n, s => s === want) ? [rank(n, i, true)] : has(n, s => s.includes(want)) ? [rank(n, i, false)] : [])).sort(order)
   const best = ranked.find(r => r.exact)
   if (!best) return ranked
   return ranked.filter(r => r.exact || r.top > best.top || (r.top === best.top && r.tier < best.tier))
@@ -464,17 +497,20 @@ export class AxBackend implements CapabilityBackend {
    * part of the window, whose matches there are marked `offscreen`. `past` is there only when the read in view left
    * elements outside it. Only a helper that reads past the visible part counts what it left there, so the count is
    * also the go-ahead.
+   *
+   * `truncated`: the read that listed them was cut at its byte budget or ran out of time. What it lists is then
+   * some of what matches, and a count of it is a floor.
    */
-  private async search(window: number, query: AxQuery, options: AxFindOptions): Promise<{ found: AxNode[]; past?: () => Promise<AxNode[]> }> {
+  private async search(window: number, query: AxQuery, options: AxFindOptions): Promise<AxSearch & { past?: () => Promise<AxSearch> }> {
     const words = query.name ?? query.text
-    if (!words && !query.role) return { found: [] }
+    if (!words && !query.role) return { found: [], truncated: false }
     const read = (offscreen: boolean) => this.helper.axTree({
       window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
       ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}), maxBytes: 16 * 1024,
     })
-    const match = (reply: AxTreeReply) => matchAxNodes(parseAxText(reply.text), query, options.menubar ? { surfaces: false } : {})
+    const match = (reply: AxTreeReply): AxSearch => ({ found: matchAxNodes(parseAxText(reply.text), query, options.menubar ? { surfaces: false } : {}), truncated: reply.truncated || reply.raw.timed_out === true })
     const reply = await read(false)
-    return { found: match(reply), ...(reply.offscreen ? { past: async () => match(await read(true)) } : {}) }
+    return { ...match(reply), ...(reply.offscreen ? { past: async () => match(await read(true)) } : {}) }
   }
 
   /**
@@ -486,7 +522,7 @@ export class AxBackend implements CapabilityBackend {
   async findAll(window: number, query: AxQuery, options: AxFindOptions = {}): Promise<AxNode[]> {
     if (query.ref) return [{ ref: query.ref, role: query.role ?? '', label: query.name ?? '', depth: 0, rest: '' }]
     const { found, past } = await this.search(window, query, options)
-    return found.length || !options.offscreen || !past ? found : past()
+    return found.length || !options.offscreen || !past ? found : (await past()).found
   }
 
   async find(window: number, query: AxQuery, options: AxFindOptions = {}): Promise<AxNode | undefined> {
@@ -519,24 +555,33 @@ export class AxBackend implements CapabilityBackend {
    * only holds the words must not hide the one of that very name below the fold. Where nothing there is exact, the
    * answer in view stands as it was, and what merely holds the words out of view counts only when nothing in view
    * matched at all. An exact match in view is the target, and nothing is read past it.
+   *
+   * The title bar's own buttons are in view in every window, and they are a match only when nothing else in the
+   * window is (see matchAxNodes). So when they are all that matched in view, the name is looked for past it as if
+   * nothing had: a `Close` button further down the window is what `Close` means, and not the window's own.
+   *
+   * A read that was cut at its byte budget, or ran out of time, lists some of what matches: the count of several
+   * alike says `or more`, and `truncated` is set.
    */
   async only(window: number, query: AxQuery, options: AxFindOptions & { prefer?: readonly string[] } = {}): Promise<AxFound | AxUnresolved | undefined> {
     if (query.ref) return { ref: query.ref }
     const best = (nodes: readonly AxNode[]) => bestAxNodes(nodes, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
     const exact = (nodes: readonly AxNode[]) => nodes.length > 0 && isExactAxMatch(nodes[0]!, query)
-    const { found, past } = await this.search(window, query, options)
-    let alike = best(found)
-    if (options.offscreen && past && !exact(alike)) {
-      const there = best(await past())
-      if (!alike.length || exact(there)) alike = there
+    const inView = await this.search(window, query, options)
+    let alike = best(inView.found), truncated = inView.truncated
+    const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
+    if (options.offscreen && inView.past && (!exact(alike) || titleBar)) {
+      const past = await inView.past(), there = best(past.found)
+      if (!alike.length || exact(there) || (titleBar && there.some(n => !n.titleBar))) { alike = there; truncated = past.truncated }
     }
     const first = alike[0], words = query.name ?? query.text
     if (!first) return undefined
     // Out of view is said of the one element found there, and of candidates when every one of them is there.
     if (alike.length === 1) return { ref: first.ref, line: axLine(first), ...(first.offscreen ? { offscreen: true as const } : {}) }
+    const count = `${alike.length}${truncated ? ' or more' : ''}`
     return {
-      message: words ? `${alike.length} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${alike.length} elements have role ${first.role}. Aim at one by its ref, or add a name.`,
-      detail: { matches: alike.length, candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },
+      message: words ? `${count} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${count} elements have role ${first.role}. Aim at one by its ref, or add a name.`,
+      detail: { matches: alike.length, ...(truncated ? { truncated } : {}), candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },
     }
   }
 

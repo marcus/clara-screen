@@ -273,6 +273,8 @@ export interface ClipboardResult {
 
 /** settleMs is the wait before an act's effect is read. Nothing reads one on a page, so taken there it would be dropped. */
 export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs'
+/** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
+export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
 export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
   /** A named target must resolve to one live AX ref in a fresh, complete read. */
@@ -2686,6 +2688,9 @@ export class DesktopSession {
     if (request.settleMs !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
     }
+    if (request.generation !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
+      throw new ScreenRefusal('bad_request', PAGE_GENERATION_ERROR)
+    }
     const info = await this.windowInfo(request.window)
     const { sensitive, targetDescription, method, target, to, path, expect, ...rest } = request
     const foreground = method === 'foreground'
@@ -3040,16 +3045,38 @@ export class DesktopSession {
     const pictures = [aims.target, aims.from, aims.to, aims.container].some(t => isObject(t) && 'shotPoint' in t)
     let current = info
     const stillGood = (): void => { this.withPoints(intent, current, caller, own) }
+    // A route that goes by a picture or by the page needs no leave to read the accessibility tree. Every other does.
+    const readsTree = (step: RouteStep): boolean => !step.startsWith('vla') && step !== 'cdp'
+    // The answer to reading the tree, when it was asked for ahead of the routes. The first route that reads the
+    // tree goes on that answer, so it is asked for once and the audit trail has one decision for it, as before.
+    let ahead: { refused?: unknown } | undefined
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       pageFrame: () => this.pageFrame(caller, info),
       scrolled: () => { for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
+      // A name is looked up before a route is asked for, so the tree is read before the first gate. A guarded
+      // call reads it inside its route, and takes the foreground only where the target is known.
+      ...(guarded ? {} : {
+        observe: async (step: RouteStep) => {
+          // Ahead of a route that reads no tree, nobody is asked for a read that the route had no need of: the name
+          // is looked up there only where policy lets the tree be read without asking.
+          if (!readsTree(step) && this.policy.evaluate({ caller, actionClass: 'observe.ax', bundle: info.bundle, ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }).effect !== 'allow') {
+            throw new ScreenRefusal('policy_denied', 'the accessibility tree is not read ahead of a route that does not read it')
+          }
+          try { await allow('observe.ax'); ahead = {} } catch (refused) { ahead = { refused }; throw refused }
+        },
+      }),
       gate: async step => {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
         if (guarded) this.preflight(caller, info, foreground)
         if (step.startsWith('vla')) await allow('observe.pixels')
-        else if (step !== 'cdp') await allow('observe.ax')
+        else if (step !== 'cdp') {
+          const asked = ahead
+          ahead = undefined
+          if (asked?.refused) throw asked.refused
+          if (!asked) await allow('observe.ax')
+        }
         if (!guarded) {
           // The window's lease, or the route before this one, may have been waited for. A reading of the window that
           // is still fresh is used as it is.

@@ -133,6 +133,12 @@ export interface RouteContext {
   /** Throw to forbid the attempt, or return a cleanup that can finish its receipt before fallback. */
   gate?(step: RouteStep, intent: Intent): Promise<void | ((receipt: { detail?: RouteDetail }) => void | Promise<void>)>
   /**
+   * Throw when the window's accessibility tree may not be read ahead of `step`, the route about to be asked for.
+   * Asked once, before a name is looked up ahead of the routes. With a gate and no `observe`, nothing is read
+   * before the gate is asked.
+   */
+  observe?(step: RouteStep): Promise<void>
+  /**
    * Where the window's page shows inside it, for a page route with a window point to place in the page. Without it
    * the registry is asked (CapabilityRegistry.pageFrame). The place comes from the window's accessibility tree, so
    * a host that guards reads of the tree checks the caller here.

@@ -3484,15 +3484,26 @@ const TABS = [
 ].join('\n')
 
 test('the best match stands alone, or comes back with the others like it', () => {
-  // Nothing in the order tells the three apart, so taking the first of them would be a guess.
-  assert.deepEqual(best(TABS, { name: 'Close' }), ['e10', 'e11', 'e12'])
-  assert.deepEqual(best(TABS, { name: 'close', role: 'button' }), ['e10', 'e11', 'e12'], 'the role they share tells nothing more')
+  // Nothing in the order tells the two tabs' buttons apart, so taking the first of them would be a guess. The
+  // title bar's own is not a third: it is a match only when nothing else is.
+  assert.deepEqual(best(TABS, { name: 'Close' }), ['e10', 'e11'])
+  assert.deepEqual(best(TABS, { name: 'close', role: 'button' }), ['e10', 'e11'], 'the role they share tells nothing more')
   // An exact label is alone beside labels that only hold the words, and so are words that one label holds.
   assert.deepEqual(best('e1 AXButton "Search" press\ne2 AXButton "Search again" press', { name: 'Search' }), ['e1'])
   assert.deepEqual(best(TABS, { name: 'all tabs' }), ['e20'])
   assert.deepEqual(best(TABS, { name: 'Timetable' }), ['e1'])
   // The words alone, held by two of a kind.
   assert.deepEqual(best('e1 AXButton "Book 08:15" press\ne2 AXButton "Book 09:30" press', { name: 'Book' }), ['e1', 'e2'])
+  // Two lines that are one thing to press, whichever the read lists first. A label and the control it titles are
+  // the control, and a link and the image in it that carries its name are the link.
+  for (const [lines, one] of [
+    [['e1 AXStaticText "Email"', 'e2 AXTextField "Email" value=""'], 'e2'],
+    [['e1 AXStaticText "Remember me"', 'e2 AXCheckBox "Remember me" value="0" press'], 'e2'],
+    [['e1 AXImage "Fares"', 'e2 AXLink "Fares" press'], 'e2'],
+  ] as const) {
+    const name = lines[0].split('"')[1]!
+    assert.deepEqual([best(lines.join('\n'), { name }), best([...lines].reverse().join('\n'), { name })], [[one], [one]], name)
+  }
   // A role of its own: every element that has it, among those in front.
   const panel = ['e1 AXTextField "Search" value=""', 'e5 AXTextField "Save As:" value="timetable" in Sheet', 'e6 AXTextField "Tags:" value="" in Sheet', 'e7 AXButton "Save" press in Sheet'].join('\n')
   assert.deepEqual(best(panel, { role: 'AXTextField' }), ['e5', 'e6'], 'the two in the sheet, not the one behind it')
@@ -3528,6 +3539,96 @@ test('the best match stands alone, or comes back with the others like it', () =>
   }
 })
 
+test("the title bar's own buttons are a match only when nothing else in the window is", () => {
+  // A small window with one Close button of its own, as the helper lists it: what is in it, then the title bar.
+  const about = ['e1 AXStaticText "Version 4"', 'e2 AXButton "Close" press @780,650 80×24', 'e3 AXButton "close" press @8,8 14×14', 'e4 AXButton "minimize" press @28,8 14×14', 'e5 AXButton "zoom" press @48,8 14×14'].join('\n')
+  assert.deepEqual(best(about, { name: 'Close' }), ['e2'], 'the one in the window, which is what a press meant before')
+  assert.deepEqual(best(about, { name: 'close', role: 'AXButton' }), ['e2'])
+  assert.deepEqual(matchAxNodes(parseAxText(about), { name: 'Close' }).map(n => n.ref), ['e2'])
+  assert.deepEqual(best(about, { role: 'AXButton' }), ['e2'], 'by role alone the window has one button')
+  // They are still found when they are all there is: by their names, and by role in a window that has no other.
+  assert.deepEqual([best(about, { name: 'zoom' }), best(about, { name: 'minimize' })], [['e5'], ['e4']])
+  const bare = about.split('\n').filter(line => !line.includes('"Close"')).join('\n')
+  assert.deepEqual(best(bare, { name: 'Close' }), ['e3'])
+  assert.deepEqual(best(bare, { role: 'button' }), ['e3', 'e4', 'e5'])
+  // Its exact name does not hide a button that only holds the word: `Close` for `Close Tab` is the tab's.
+  const tab = 'e1 AXButton "Close Tab" press in TabGroup "Tab bar"', own = 'e9 AXButton "close" press @8,8 14×14'
+  assert.deepEqual(best([tab, own].join('\n'), { name: 'Close' }), ['e1'])
+  assert.deepEqual(best([tab, tab.replace('e1', 'e2'), own].join('\n'), { name: 'Close' }), ['e1', 'e2'])
+  // A dialog is a window too, and the lines of what is in it say so.
+  assert.deepEqual(best('e1 AXButton "Close" press in Dialog "About"\ne2 AXButton "close" press @8,8 14×14 in Dialog "About"', { name: 'Close' }), ['e1'])
+  // In an indented read they are the window's own children.
+  assert.deepEqual(best(['e1 AXWindow "About"', '  e2 AXGroup "Notes"', '    e3 AXButton "Close" press', '  e4 AXButton "close" press @8,8 14×14'].join('\n'), { name: 'Close' }), ['e3'])
+  // What only looks like one is the window's content: a page's button of that very name, a group's, a toolbar's.
+  const page = 'e1 AXButton "Close" press in WebArea "Timetable"\ne2 AXButton "close" press in WebArea "Timetable"'
+  assert.deepEqual(best(page, { name: 'Close' }), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXButton "close" press in Group "Fares"', { name: 'close' }), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXButton "Zoom" press\ne2 AXButton "zoom" press in Toolbar', { name: 'zoom' }), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXLink "close" press', { name: 'Close' }), ['e1'], 'a link is not a button of the title bar, or a button at all')
+  assert.deepEqual(best('e1 AXLink "Zoom" press\ne2 AXLink "zoom" press', { name: 'zoom' }), ['e1', 'e2'], 'and two links of that name are two')
+  // Words that say `in Dialog` are the app's own, and no container: a quoted part is not read for one.
+  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXButton "close" value="kept in Dialog" press in Group "Fares in Dialog"', { name: 'close' }), ['e1', 'e2'])
+  assert.deepEqual(parseAxText(about).filter(n => n.titleBar).map(n => n.ref), ['e3', 'e4', 'e5'])
+  assert.deepEqual(parseAxText(`${page}\n      e9 AXButton "close" press\ne10 AXButton "Close window" press`).filter(n => n.titleBar), [])
+})
+
+test("a name that only the title bar's button has in view is looked for past it, where the window's own button of that name is the one meant", async () => {
+  const own = 'e3 AXButton "close" press @8,8 14×14', below = 'e9 AXButton "Close" press offscreen @780,1650 80×24'
+  const rig = (past: string[], outside = 5, whole = true) => {
+    // `whole`: the read past the view gets as far as the title bar, which a tree lists last.
+    const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...(whole ? [own] : [])] : [own]
+    const port = new MemoryHelper((op, f) => op !== 'ax_tree' ? { method_used: 'ax' }
+      : { text: lines(f).join('\n'), refs: lines(f).length, truncated: Boolean(f.offscreen) && !whole, window: 11, ...(f.offscreen ? {} : { offscreen: outside }) })
+    port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    return { port, ax: new AxBackend(new HelperClient(port)) }
+  }
+  const reads = (port: MemoryHelper) => port.of('ax_tree').map(t => t.offscreen ?? false)
+  // A long window whose Close button is below the fold: the title bar's is exact and in view, and it is not the one.
+  const a = rig([below])
+  assert.deepEqual(await a.ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e9', line: below, offscreen: true })
+  assert.deepEqual(reads(a.port), [false, true])
+  // One that only holds the word counts there too, as it does in view beside the title bar's.
+  const tab = 'e7 AXButton "Close Tab" press offscreen @20,900 80×24'
+  assert.deepEqual(await rig([tab]).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e7', line: tab, offscreen: true })
+  // Two of them out of view are two, and the title bar's is not pressed in their place.
+  const twin = below.replace('e9', 'e10')
+  assert.deepEqual(await rig([below, twin]).ax.only(11, { name: 'Close' }, { offscreen: true }), {
+    message: '2 AXButton elements match "Close". Aim at one by its ref.', detail: { matches: 2, candidates: [below, twin], offscreen: true },
+  })
+  // Nothing else has the name anywhere: the title bar's own button is what it means, as before.
+  const b = rig([])
+  assert.deepEqual(await b.ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own })
+  assert.deepEqual(reads(b.port), [false, true])
+  // A window with nothing out of view, and a caller that does not look there, read once.
+  const c = rig([below], 0)
+  assert.deepEqual([await c.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(c.port)], [{ ref: 'e3', line: own }, [false]])
+  const d = rig([below])
+  assert.deepEqual([await d.ax.only(11, { name: 'Close' }), reads(d.port)], [{ ref: 'e3', line: own }, [false]])
+  // A read past the view that was cut before the title bar lists nothing of that name. What is in view stands.
+  const e = rig([], 5, false)
+  assert.deepEqual([await e.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(e.port)], [{ ref: 'e3', line: own }, [false, true]])
+})
+
+test('scroll areas asked for by role alone are panes, and the biggest of them is the one, when one is', () => {
+  // A list and detail window: the content and the sidebar beside it.
+  const split = 'e1 AXScrollArea "" @220,60 680×640\ne2 AXScrollArea "" @0,60 220×640'
+  assert.deepEqual(best(split, { role: 'AXScrollArea' }), ['e1'])
+  assert.deepEqual(best(split.split('\n').reverse().join('\n'), { role: 'scrollarea' }), ['e1'], 'by its size, wherever it is listed')
+  assert.deepEqual(best(`${split}\ne3 AXScrollArea "" @220,700 680×60`, { role: 'AXScrollArea' }), ['e1'])
+  // Two of one size are two, and so are panes when one of them has no size on its line.
+  assert.deepEqual(best('e1 AXScrollArea "" @0,60 450×640\ne2 AXScrollArea "" @450,60 450×640', { role: 'AXScrollArea' }), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXScrollArea "" @0,60 300×640\ne2 AXScrollArea "" @300,60 300×640\ne3 AXScrollArea "" @600,60 200×640', { role: 'AXScrollArea' }), ['e1', 'e2', 'e3'])
+  assert.deepEqual(best('e1 AXScrollArea "" @220,60 680×640\ne2 AXScrollArea ""', { role: 'AXScrollArea' }), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXScrollArea "" value="@0,0 9000×9000"\ne2 AXScrollArea "" @0,60 220×640', { role: 'AXScrollArea' }), ['e1', 'e2'], 'a value that reads like a size is not one')
+  // Only panes, and only by role: a name is a name, and two fields of one role are not panes.
+  assert.deepEqual(best('e1 AXScrollArea "Lines" @220,60 680×640\ne2 AXScrollArea "Lines" @0,60 220×640', { name: 'Lines' }), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXScrollArea "Lines" @220,60 680×640\ne2 AXScrollArea "Lines" @0,60 220×640', { name: 'Lines', role: 'AXScrollArea' }), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXTextField "From" value="" @20,60 400×24\ne2 AXTextField "To" value="" @20,90 200×24', { role: 'AXTextField' }), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXButton "Book" press @20,60 400×24\ne2 AXButton "Search" press @20,90 200×24', { role: 'AXButton' }), ['e1', 'e2'])
+  // The bounds are read where the helper writes them: before a flat result's breadcrumb, and after a pane's state.
+  assert.deepEqual(best('e1 AXScrollArea "" @0,60 220×640 in Group "Lines"\ne2 AXScrollArea "" scroll_to @220,60 680×640 in Group "Lines"', { role: 'AXScrollArea' }), ['e2'])
+})
+
 test('an exact name is one element in a fresh, whole read, and what is not says whether there are none or several', () => {
   const read = { window: 11, generation: 4, truncated: false, cached: false }
   const back = 'e31 AXButton "Go Back" press @20,52 28×28'
@@ -3555,13 +3656,18 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
 
   // A read that cannot say there is only one: cut short, out of time, from the cache, of another window, without a
   // generation to hold the act to, or with a count and no element. None of them is "none", and none is "one".
+  // The words are the ones there always were. A read that was cut or ran out of time says so in them: with one
+  // match, that is the whole reason it is not the one.
   const unsure = 'No unique AX target. Read the window and narrow by role or use a ref.'
+  const short = (how: string) => `No unique AX target: the read ${how} and may not list every match. Read the window and narrow by role or use a ref.`
   for (const [flaw, refs] of [[{ truncated: true }, 1], [{ timedOut: true }, 1], [{ cached: true }, 1], [{ window: 12 }, 1], [{ generation: undefined }, 1], [{ uniqueRef: undefined }, 1], [{ truncated: true }, 0], [{ timedOut: true }, 0]] as const) {
     const text = refs ? back : ''
     assert.deepEqual(exactAxTarget({ ...read, text, refs, uniqueRef: 'e31', ...flaw }, { window: 11, exactName: 'Go Back' }), {
-      message: unsure, detail: { matches: refs, truncated: 'truncated' in flaw, ...(refs ? { candidates: [back] } : {}) },
+      message: 'truncated' in flaw ? short('was cut short') : 'timedOut' in flaw ? short('ran out of time') : unsure,
+      detail: { matches: refs, truncated: 'truncated' in flaw, ...(refs ? { candidates: [back] } : {}) },
     }, JSON.stringify(flaw))
   }
+  assert.equal((exactAxTarget({ ...read, text: back, refs: 1, uniqueRef: 'e31', truncated: true, window: 12 }, { window: 11, exactName: 'Go Back' }) as { message: string }).message, unsure, 'a read of another window says nothing of this one')
   // Several in a read that ran out of time are at least that many. Several in another window are not said to be here.
   const two = { text: sailings.slice(0, 2).join('\n'), refs: 2 }
   assert.equal((exactAxTarget({ ...read, ...two, timedOut: true }, { window: 11, exactName: 'Book' }) as { message: string }).message, '2 or more elements are named "Book". Aim at one by its ref, or narrow by role.')
@@ -3586,16 +3692,33 @@ test('the backend reads an exact name fresh, and takes words or a role to an ele
 
   assert.deepEqual(await ax.only(11, { name: 'all tabs' }), { ref: 'e20', line: 'e20 AXButton "Close all tabs" press @700,6 90×16' })
   assert.deepEqual(await ax.only(11, { name: 'Close' }), {
-    message: '3 AXButton elements match "Close". Aim at one by its ref.',
-    detail: { matches: 3, candidates: ['e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"', 'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"', 'e12 AXButton "close" press @12,13 14×14'] },
+    message: '2 AXButton elements match "Close". Aim at one by its ref.',
+    detail: { matches: 2, candidates: ['e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"', 'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"'] },
   })
   assert.deepEqual(await ax.only(11, { role: 'button' }), {
-    message: '4 elements have role AXButton. Aim at one by its ref, or add a name.',
-    detail: { matches: 4, candidates: TABS.split('\n').slice(1) },
+    message: '3 elements have role AXButton. Aim at one by its ref, or add a name.',
+    detail: { matches: 3, candidates: TABS.split('\n').slice(1).filter(line => !line.includes('"close"')) },
   })
   assert.equal(await ax.only(11, { name: 'Sailings' }), undefined)
   assert.deepEqual(await ax.only(11, { ref: 'e9', name: 'whatever' }), { ref: 'e9' }, 'a ref is taken as given')
   assert.equal(port.of('act').length, 0)
+
+  // A read cut at its byte budget, or out of time, lists some of what matches. The count is a floor, and says so.
+  const sailings = Array.from({ length: 3 }, (_, i) => `e${40 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`)
+  for (const flaw of [{ truncated: true }, { truncated: false, timed_out: true }]) {
+    const cut = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: sailings.join('\n'), refs: 3, window: 11, ...flaw } : {})))
+    assert.deepEqual(await cut.only(11, { name: 'Book' }), { message: '3 or more AXButton elements match "Book". Aim at one by its ref.', detail: { matches: 3, truncated: true, candidates: sailings } }, JSON.stringify(flaw))
+    assert.equal((await cut.only(11, { role: 'button' }) as { message: string }).message, '3 or more elements have role AXButton. Aim at one by its ref, or add a name.')
+  }
+  // The read that listed them is the one that says so: whole in view and cut past it, and the other way round.
+  const below = sailings.map(line => line.replace(' @', ' offscreen @'))
+  for (const [cutInView, cutPast, floor] of [[false, true, true], [true, false, false]] as const) {
+    const far = new MemoryHelper((op, f) => op === 'ax_tree' ? { text: f.offscreen ? below.join('\n') : '', refs: f.offscreen ? 3 : 0, window: 11, truncated: f.offscreen ? cutPast : cutInView, ...(f.offscreen ? {} : { offscreen: 5 }) } : {})
+    far.hello = { ...far.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    assert.deepEqual(await new AxBackend(new HelperClient(far)).only(11, { name: 'Book' }, { offscreen: true }), {
+      message: `3${floor ? ' or more' : ''} AXButton elements match "Book". Aim at one by its ref.`, detail: { matches: 3, ...(floor ? { truncated: true } : {}), candidates: below, offscreen: true },
+    }, JSON.stringify({ cutInView, cutPast }))
+  }
 
   // The one it takes is the one find() puts first, in a window and in the menu bar, where the order is another.
   const bar = ['m1 AXMenuBarItem "View" press in MenuBar', 'm9 AXMenuItem "View" press in Menu "Window"', 'm2 AXMenuBarItem "View Options" press in MenuBar'].join('\n')

@@ -62,7 +62,10 @@ export interface RouterOptions {
   focusSettleMs?: number
 }
 
-type Outcome = { ok: true; detail?: Record<string, unknown> } | { ok: false; code: RouteErrorCode; message: string; terminal?: boolean; retryable?: boolean; detail?: Record<string, unknown> }
+type Outcome = { ok: true; detail?: Record<string, unknown> }
+  | { ok: false; code: RouteErrorCode; message: string; terminal?: boolean; retryable?: boolean; detail?: Record<string, unknown>
+    /** The target was never resolved, so nothing was sent anywhere. */
+    unsent?: true }
 interface Route {
   step: RouteStep
   /** Why this route cannot apply, or nothing when it can. */
@@ -80,6 +83,8 @@ const STRATEGY_STEPS: Readonly<Record<Exclude<Strategy, 'auto'>, readonly RouteS
   ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], event: ['window_event'], foreground: ['foreground'],
 }
 const FIELD_ROLES = ['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield']
+/** How long a name looked up ahead of the routes stands for its element. A route that starts later reads again. */
+const SETTLED_MS = 2_000
 
 const spec = (target: TargetInput): TargetSpec => typeof target === 'string' ? { name: target } : target && typeof target === 'object' ? target : {}
 const words = (t: TargetSpec): string | undefined => t.name ?? t.text
@@ -87,8 +92,24 @@ const named = (t: TargetSpec): boolean => Boolean(t.ref || t.exactName || t.name
 const ok = (detail?: Record<string, unknown>): Outcome => ({ ok: true, ...(detail ? { detail } : {}) })
 const fail = (code: RouteErrorCode, message: string, extra: { terminal?: boolean; detail?: Record<string, unknown> } = {}): Outcome => ({ ok: false, code, message, ...extra })
 const notFound = (what: string): Outcome => fail('not_found', `${what} was not found`)
+/**
+ * Whether a route aims at what the intent names. Every route of a click, a drag, a field and a choice does, each
+ * its own way. A scroll is aimed at its container only where it is sent as an event: the tree and a page scroll to
+ * the text. A menu path is not a name in the window.
+ */
+const aimsAt = (intent: Intent, step: RouteStep): boolean => intent.verb === 'scroll_until' ? step === 'window_event' || step === 'foreground' : intent.verb !== 'menu'
+/** How a name is looked up: in the menu bar, among some roles first, as the dropdown a choice is made in. */
+type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean }
+/** An element a name stands for, by reading alone. `offscreen`: it lies outside the visible part of the window. */
+type Looked = { ref: string; offscreen?: true }
+/** One lookup of a name: the same window, words, role and way of looking are the same question. */
+const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true])
 /** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
 const EXACT_NAME_ALONE = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
+/** A pointer model is given the hint and never the name, so the two together would act on whatever the hint finds. */
+const EXACT_NAME_OR_HINT = 'exactName does not go with hint. A pointer model aims by the hint and never reads the name: leave one of them out'
+/** The verbs with a route that hands the hint to a pointer model. */
+export const HINTED_VERBS: ReadonlySet<Intent['verb']> = new Set(['click', 'drag', 'scroll_until'])
 
 /**
  * A name that is not one element: several elements fit it, or no element has an exact name. Thrown where a route
@@ -96,10 +117,10 @@ const EXACT_NAME_ALONE = 'exactName goes with role and nothing else. It is the w
  * first of several, or ask a page or a pointer model to pick one.
  */
 class Unresolved extends Error {
-  readonly outcome: Outcome
+  readonly outcome: Extract<Outcome, { ok: false }>
   constructor(message: string, detail: Record<string, unknown>) {
     super(message)
-    this.outcome = fail('not_found', message, { terminal: true, detail })
+    this.outcome = { ok: false, code: 'not_found', message, terminal: true, detail, unsent: true }
   }
 }
 
@@ -198,7 +219,7 @@ function certainRefusal(detail: Record<string, unknown> | undefined, message: st
  * command says so itself (detail.pressed false). */
 function possiblyDelivered(outcome: Outcome): boolean {
   // A name that fits several elements, or none, was never sent anywhere.
-  if (!outcome.ok && outcome.code === 'not_found' && typeof outcome.detail?.matches === 'number') return false
+  if (!outcome.ok && outcome.unsent) return false
   if (outcome.ok) return true
   if (outcome.detail?.pressed === false) return false
   if (outcome.code === 'not_found') return !!outcome.detail
@@ -246,6 +267,8 @@ function unconfirmedClick(thrown: unknown, step: RouteStep, strategy: string, kn
 export class IntentRouter {
   readonly registry: CapabilityRegistry
   private options: RouterOptions
+  /** What the names of an intent stand for, as looked up ahead of its routes (settle), by the context it runs in. */
+  private settled = new WeakMap<RouteContext, Map<string, { found: Looked | undefined; at: number }>>()
   constructor(registry: CapabilityRegistry, options: RouterOptions = {}) { this.registry = registry; this.options = options }
 
   private now(): number { return this.options.now?.() ?? Date.now() }
@@ -354,6 +377,7 @@ export class IntentRouter {
     let blocker: BlockerInfo | undefined
     let error: RouteError | undefined
     let skipError: RouteError | undefined
+    let looked = false
     for (const step of plan) {
       const route = routes[step]
       if (!route) continue
@@ -367,6 +391,12 @@ export class IntentRouter {
       // Keep each trace once, even when another backend takes over the result.
       if (error?.detail?.vla) attempts.at(-1)!.vla = error.detail.vla
       else if (error?.detail && attempts.at(-1)?.backend === 'vla+foreground') attempts.at(-1)!.detail = error.detail
+      // A name is one element or it is not, whichever route comes first: looked up before that route is asked for.
+      if (!looked && aimsAt(intent, step)) {
+        looked = true
+        const unresolved = await this.settle(intent, step, ctx)
+        if (unresolved) { error = unresolved; break }
+      }
       const t0 = this.now()
       let outcome: Outcome
       let attempted = false
@@ -380,6 +410,9 @@ export class IntentRouter {
         // The helper names the way out of an act, `method foreground`. An intent takes no method: its way out is the strategy.
         if (!outcome.ok && outcome.detail?.helper) outcome = { ...outcome, message: outcome.message.replaceAll('with method foreground', 'with strategy foreground') }
         blocker ??= blockerFromError(thrown, this.registry.surface)
+      } finally {
+        // What was looked up ahead serves the first route that is asked for. The window may have changed since.
+        this.settled.delete(ctx)
       }
       // Both a returned timeout and a thrown refusal can carry an interrupted drag. Input whose sender says that it may
       // have landed (a press the app did not confirm, a reply that was lost) is not sent again by another route either.
@@ -446,6 +479,7 @@ export class IntentRouter {
       const s: Record<string, unknown> = aim === undefined ? {} : { ...spec(aim) }
       if (s.exactName === undefined) continue
       if (!filled(s.exactName) || (s.role !== undefined && !filled(s.role)) || Object.keys(s).some(k => k !== 'exactName' && k !== 'role' && s[k] !== undefined)) return `${key}: ${EXACT_NAME_ALONE}`
+      if (intent.hint && HINTED_VERBS.has(intent.verb)) return `${key}: ${EXACT_NAME_OR_HINT}`
     }
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
     if (intent.verb === 'drag' && (empty(intent.from) || empty(intent.to)) && !intent.hint) return 'drag needs from and to, or a hint for a pointer model'
@@ -590,11 +624,27 @@ export class IntentRouter {
    * candidates. One found there is brought into view before the act where it can scroll itself there. Under a
    * target policy it is not: every helper act is approved on its own there, so none is slipped in ahead of the one
    * asked for, and the act goes to the element where it is.
+   *
+   * What was looked up ahead of the routes (settle) is taken by the first route that is asked for, when it starts
+   * within SETTLED_MS of the read, so the tree is read once for a name. A route after that one reads again. Only
+   * the reading is done ahead: an element found out of view is brought into view here, inside the route, after
+   * whoever gates the route has let it act.
    */
-  private async axRef(window: number, t: TargetSpec, ctx: CheckedRoute, options: { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean } = {}): Promise<AxHit | undefined> {
+  private async axRef(window: number, t: TargetSpec, ctx: CheckedRoute, options: Lookup = {}): Promise<AxHit | undefined> {
     if (t.ref) return { ref: t.ref }
     const ax = this.registry.ax
     if (!ax || !(t.exactName || words(t) || t.role)) return undefined
+    const ahead = this.settled.get(ctx)?.get(lookupKey(window, t, options))
+    const found = ahead && this.now() - ahead.at <= SETTLED_MS ? ahead.found : await this.lookUp(window, t, options)
+    if (!found) return undefined
+    if (!found.offscreen) return { ref: found.ref }
+    const scrolledIntoView = !ctx.guarded && await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
+    return { ref: found.ref, found: { offscreen: true, scrolledIntoView } }
+  }
+
+  /** The reading half of axRef: the one element a named target stands for, and whether it is out of view. Nothing is sent. */
+  private async lookUp(window: number, t: TargetSpec, options: Lookup): Promise<Looked | undefined> {
+    const ax = this.registry.ax!
     const found = t.exactName
       ? await ax.named(window, t.exactName, t.role, { offscreen: true })
       : await ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { menubar: options.menubar, prefer: options.prefer, fresh: options.dropdown, offscreen: true })
@@ -606,9 +656,44 @@ export class IntentRouter {
       if (!chosen) return undefined
       if (!('ref' in chosen)) throw new Unresolved(chosen.message, chosen.detail)
     }
-    if (!found.offscreen) return { ref: found.ref }
-    const scrolledIntoView = !ctx.guarded && await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
-    return { ref: found.ref, found: { offscreen: true, scrolledIntoView } }
+    return { ref: found.ref, ...(found.offscreen ? { offscreen: true as const } : {}) }
+  }
+
+  /**
+   * Looks the names of an intent up before the first route that aims at them is asked for, and so before anything
+   * is asked for it: the foreground, a person's leave to act, a page, a pointer model. A name that is not one
+   * element ends the intent here, with the lines of what it could be. A double click and a drag go first to a page
+   * or a pointer model, which make their own match of the words and never refuse one, and a route in the foreground
+   * takes the foreground before it reads.
+   *
+   * Only a name that is the whole aim is looked up: beside a point or a selector, the routes decide what it is for.
+   * Nothing is looked up where there is no tree (a page of its own), where the caller may not read it ahead of
+   * `step`, or where a gate has no `observe` to ask first. A read that fails says nothing about the name: the
+   * routes go on, and say what they find. Nothing is sent here: what is found out of view is brought into view by
+   * the route that takes it.
+   */
+  private async settle(intent: Intent, step: RouteStep, ctx: RouteContext): Promise<RouteError | undefined> {
+    this.settled.delete(ctx)
+    if (!this.registry.ax || !this.helperWindow(intent.window) || (ctx.gate && !ctx.observe)) return undefined
+    const all: [TargetInput | undefined, Lookup][] = intent.verb === 'click' ? [[intent.target, {}]]
+      : intent.verb === 'drag' ? [[intent.from, {}], [intent.to, {}]]
+      : intent.verb === 'set_field' ? [[intent.target, { prefer: FIELD_ROLES }]]
+      : intent.verb === 'choose' ? [[intent.target, { prefer: [...AX_CHOICE_ROLES], dropdown: true }]]
+      : intent.verb === 'scroll_until' ? [[intent.container, {}]] : []
+    const aims = all.flatMap(([aim, options]) => aim === undefined ? [] : [[spec(aim), options] as const])
+      .filter(([t]) => !t.ref && !t.point && !t.selector && (t.exactName || words(t) || t.role))
+    if (!aims.length) return undefined
+    try { await ctx.observe?.(step) } catch { return undefined }
+    const names = new Map<string, { found: Looked | undefined; at: number }>()
+    try {
+      for (const [t, options] of aims) names.set(lookupKey(intent.window, t, options), { found: await this.lookUp(intent.window, t, options), at: this.now() })
+    } catch (thrown) {
+      if (!(thrown instanceof Unresolved)) return undefined
+      const { code, message, detail } = thrown.outcome
+      return { code, message, ...(detail ? { detail } : {}) }
+    }
+    this.settled.set(ctx, names)
+    return undefined
   }
 
   /** What a helper event can aim at: a point as given, a ref, or a ref found by name. */
