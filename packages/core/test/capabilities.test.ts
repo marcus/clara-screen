@@ -654,7 +654,7 @@ test('cdp sends id-matched commands: screenshot, click, wheel, insertText, evalu
   const cdp = page(socket)
   assert.equal(cdp.connected, false)
   assert.deepEqual([...await cdp.screenshot({ quality: 60 })], [0xff, 0xd8, 7])
-  assert.deepEqual(socket.sent[0], { id: 1, method: 'Page.captureScreenshot', params: { format: 'jpeg', quality: 60 } })
+  assert.deepEqual(socket.sent.slice(0, 2), [{ id: 1, method: 'Page.enable', params: {} }, { id: 2, method: 'Page.captureScreenshot', params: { format: 'jpeg', quality: 60 } }])
   assert.deepEqual(await cdp.viewport(), { width: 1280, height: 800, scale: 2 })
 
   socket.sent = []
@@ -688,7 +688,7 @@ test('locate, focus and textState ask the page; a point alone needs no page work
   socket.respond = m => m.method === 'Runtime.evaluate' ? { result: { value: answers.length ? answers.shift() : true } } : {}
   const cdp = page(socket)
   assert.deepEqual(await cdp.locate({ name: 'Save', role: 'button' }), { x: 60, y: 30, frame: { x: 10, y: 20, width: 100, height: 20 }, tag: 'button', text: 'Save' })
-  assert.match(socket.sent[0]!.params.expression, /"name":"Save","role":"button"/)
+  assert.match(socket.sent[1]!.params.expression, /"name":"Save","role":"button"/)
   assert.equal(await cdp.locate({ selector: '#missing' }), undefined)
   const before = socket.sent.length
   assert.deepEqual(await cdp.locate({ point: { x: 5, y: 6 } }), { x: 5, y: 6, frame: { x: 5, y: 6, width: 0, height: 0 } })
@@ -1112,7 +1112,7 @@ test('a page says how its viewport is shown: size with scroll bars, zoom, pinch 
   socket.respond = m => m.method === 'Page.getLayoutMetrics' ? { ...(visual ? { cssVisualViewport: visual } : {}) } : m.method === 'Runtime.evaluate' ? { result: { value: [992, 375, 'visible', 'Ferry timetable'] } } : {}
   const cdp = page(socket)
   assert.deepEqual(await cdp.layout(), { width: 992, height: 375, zoom: 1.25, scale: 1, visible: true, title: 'Ferry timetable' })
-  assert.deepEqual(socket.sent.map(m => m.method).sort(), ['Page.getLayoutMetrics', 'Runtime.evaluate'])
+  assert.deepEqual(socket.sent.map(m => m.method).sort(), ['Page.enable', 'Page.getLayoutMetrics', 'Runtime.evaluate'])
   assert.match(socket.sent.find(m => m.method === 'Runtime.evaluate')!.params.expression, /innerWidth, innerHeight, document\.visibilityState, document\.title/)
   // A browser too old to say its zoom is taken at 100 %, where a zoomed page then fits no web area and is refused.
   visual = undefined

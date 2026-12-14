@@ -216,7 +216,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker.',
+    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker. A page act that raises a JavaScript dialog returns it as dialog; nothing else reaches that page (dialog_open) until act dialog answers it: name accept or dismiss, text for a prompt. One left open when the connection ends is dismissed.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
@@ -257,7 +257,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_cdp',
-    description: 'Send any Chrome DevTools Protocol method to the page attached to a window.',
+    description: 'Send any Chrome DevTools Protocol method to the page attached to a window. A call that raises a JavaScript dialog returns dialog and no result: answer it with desktop_act dialog.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window', 'method'], properties: { window: WINDOW, method: { type: 'string' }, params: { type: 'object' } } },
   },
   {
@@ -724,7 +724,11 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     case 'desktop_batch': return runBatch(runtime, args)
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
-      return { result: await session.cdp(caller, { window: windowOf(args), method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }) }
+      const window = windowOf(args)
+      const result = await session.cdp(caller, { window, method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) })
+      // A call that raised a JavaScript dialog has no reply to give: the dialog is what came of it.
+      const dialog = registry.cdpFor(window)?.dialog
+      return { ...(result !== undefined ? { result } : {}), ...(dialog ? { dialog } : {}) }
     }
     case 'desktop_lease': {
       const action = args.action ?? 'list'
@@ -826,6 +830,16 @@ export class McpServer {
     const response = await this.handle(parsed)
     return response ? JSON.stringify(response) : undefined
   }
+}
+
+/**
+ * What a single command prints when it leaves a page waiting on a JavaScript dialog. The command's connection ends
+ * with it, only that connection could have answered, and closing dismisses what is left open (CdpBackend.close). So
+ * the output names the dialogs that went that way: a later command will not find them.
+ */
+export function dismissedOnExit({ registry }: Runtime, result: unknown): unknown {
+  const left = registry.cdpWindows().flatMap(window => { const dialog = registry.cdpFor(window)?.dialog; return dialog ? [{ window, ...dialog }] : [] })
+  return left.length && result && typeof result === 'object' && !Array.isArray(result) ? { ...result, dismissedOnExit: left } : result
 }
 
 export async function closeRuntime({ session, registry }: Runtime): Promise<void> {

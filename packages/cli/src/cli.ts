@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -55,13 +55,18 @@ Commands
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
-  act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
+  act <press|action|click|drag|scroll|type|keys|set_value|focus|dialog> --window N
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
+         act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
+         question before leaving a page) on a page attached over DevTools. The act that raised it returns it as
+         dialog, and that page takes nothing else until it is answered. Only the connection that saw it open can
+         answer: a single command dismisses a dialog it leaves open (dismissedOnExit), so to accept one, act and
+         answer in one batch or over the MCP server
   act and intent accept --expect '{"ax":{"exactName":"Subject","focused":true},"waitMs":1500}'
          AX checks use exactName, role or the named/ref target plus value, valueChanged, selected, focused or exists.
          Window checks take opened, closed, titleContains or titleChanged. All checks must verify.
@@ -273,7 +278,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       }
     }
     case 'act': {
-      if (!sub) throw new UsageError('act needs a kind: press, action, click, drag, scroll, type, keys, set_value or focus')
+      if (!sub) throw new UsageError('act needs a kind: press, action, click, drag, scroll, type, keys, set_value, focus or dialog')
       return {
         name: 'desktop_act',
         args: defined({
@@ -371,7 +376,7 @@ export async function main(argv: readonly string[], out: (line: string) => void 
     const runtime = await createRuntime(options)
     try {
       const result = await callTool(runtime, call.name, call.args)
-      print(result)
+      print(dismissedOnExit(runtime, result))
       return toolFailed(call.name, result) ? 1 : 0
     } finally { await closeRuntime(runtime) }
   } catch (error) {
