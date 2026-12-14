@@ -974,6 +974,42 @@ test('--structured-content off sends each result as its text block alone: the sa
   await both.rt.session.close(); await text.rt.session.close()
 })
 
+test('with --structured-content off a batch\'s pictures have the room a second copy of its result would have taken', async t => {
+  // A server may attach to a batch's reply the pictures of its look steps, as many as fit a reply of a megabyte.
+  // What the result itself takes of that is counted once when it is sent once. Each look here writes a picture
+  // of 300 KB, 400 KB in base64, to a file of its own, as the real helper does.
+  const reading = async (structuredContent: boolean, windows: number) => {
+    const made = await runtime({ structuredContent })
+    const answer = made.helper.request.bind(made.helper)
+    let pictures = 0
+    made.helper.request = async (op, fields) => {
+      const reply = await answer(op, fields)
+      if (op === 'capture') {
+        reply.path = join(scratch, `room-${pictures}.jpg`)
+        writeFileSync(reply.path as string, Buffer.alloc(300_000, ++pictures))
+      }
+      return reply
+    }
+    made.helper.extraWindows = Array.from({ length: windows }, (_, i) => ({ window: 100 + i, bundle: 'com.example.ferrydesk', app: 'Ferry Desk', title: `Sailing ${i}, Harbour to Island `.padEnd(120, '.'), frame: { x: 0, y: 0, width: 640, height: 480 }, onscreen: true }))
+    // A list of windows and then two looks.
+    const steps = [{ tool: 'desktop_windows' }, { tool: 'desktop_look', args: { window: 11 } }, { tool: 'desktop_look', args: { window: 11 } }]
+    try {
+      const sent = (await new McpServer(made.rt).handle({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps } } }))!
+      const reply = sent.result as { content: { type: string; text?: string }[]; isError: boolean }
+      return { failed: reply.isError, text: Buffer.byteLength(reply.content[0]!.text!), attached: reply.content.filter(c => c.type === 'image').length, bytes: Buffer.byteLength(JSON.stringify(sent)) }
+    } finally { await made.rt.session.close() }
+  }
+  // As many windows as make the result about 125 KB of JSON, whatever a window's object holds. At that size a
+  // megabyte has room for both pictures beside one copy of the result, and for one picture beside two.
+  const sample = await reading(false, 100), long = Math.round(100 * 125_000 / sample.text)
+  const once = await reading(false, long)
+  assert.deepEqual([once.failed, once.text > 110_000 && once.text < 140_000], [false, true], `${once.text}`)
+  if (once.attached === 0) { t.skip('this server attaches no pictures to a batch'); return }
+  assert.deepEqual([once.attached, once.bytes <= 1_000_000], [2, true], `${once.bytes}`)
+  const twice = await reading(true, long)
+  assert.deepEqual([twice.attached, twice.bytes <= 1_000_000], [1, true], `${twice.bytes}`)
+})
+
 test('malformed and unknown requests get JSON-RPC errors', async () => {
   const { rt } = await runtime()
   const server = new McpServer(rt)
