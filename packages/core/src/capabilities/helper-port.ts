@@ -268,6 +268,30 @@ export interface CaptureReply {
   rect?: Frame
   raw: HelperReply
 }
+export interface HelperReadTextOptions {
+  window: number
+  /** Only this part of the window, in window points from its top left. */
+  rect?: Frame
+  /** Languages to expect besides the Latin and Cyrillic a read takes anyway, most likely first, as the recognizer names them (`ja-JP`). */
+  languages?: string[]
+  /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
+  agent?: { id: string; name: string; colour?: string }
+}
+/** One line of recognized text: what it says and its box in window points from the window's top left. */
+export type TextRow = [text: string, x: number, y: number, width: number, height: number]
+export interface HelperReadTextReply {
+  window: number
+  /** The part of the window that was read, in window points. */
+  rect: Frame
+  /** Pixels per point of the picture the text was read from. */
+  scale: number
+  /** In reading order: rows from the top, and from the left within a row. */
+  lines: TextRow[]
+  /** How many rows the helper sent that were not a text and the four numbers of its box. They are left out of `lines`. */
+  dropped: number
+  generation?: number
+  raw: HelperReply
+}
 export interface AxTreeOptions {
   window: number
   menubar?: boolean
@@ -445,6 +469,29 @@ export class HelperClient {
       ...(typeof reply.edge === 'number' ? { edge: reply.edge } : {}),
       ...(typeof reply.clamped === 'boolean' ? { clamped: reply.clamped } : {}),
       ...(reply.rect && typeof reply.rect === 'object' ? { rect: frameOf(reply.rect) } : {}),
+      raw: reply,
+    }
+  }
+
+  /**
+   * The text drawn in a window, recognized on the Mac from a picture the helper takes and keeps in memory. A helper
+   * from before the op refuses with `bad_request: unknown op`.
+   */
+  async readText(options: HelperReadTextOptions): Promise<HelperReadTextReply> {
+    const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
+    const reply = await this.request('read_text', defined({ window: options.window, rect: options.rect, languages: options.languages, agent }))
+    const lines: TextRow[] = []
+    let dropped = 0
+    for (const row of Array.isArray(reply.lines) ? reply.lines : []) {
+      // A row that is not a text and the four numbers of its box is dropped, never guessed at, and counted so the
+      // caller hears of it. What the helper sends after the box (the recognizer's confidence) is not passed on: it is
+      // 1 for nearly every line, right or wrong.
+      if (Array.isArray(row) && row.length >= 5 && typeof row[0] === 'string' && row.slice(1, 5).every(n => typeof n === 'number' && Number.isFinite(n))) lines.push(row.slice(0, 5) as TextRow)
+      else dropped++
+    }
+    return {
+      window: Number(reply.window ?? options.window), rect: frameOf(reply.rect), scale: Number(reply.scale ?? 1), lines, dropped,
+      ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       raw: reply,
     }
   }

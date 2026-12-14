@@ -6,7 +6,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { ScreenRefusal } from './types.ts'
-import type { Frame, Point, ShotPoint, Size } from './types.ts'
+import type { Frame, Point, ShotPoint, ShotRegion, Size } from './types.ts'
 
 export type ShotKind = 'window' | 'display' | 'desktop' | 'region'
 
@@ -164,6 +164,33 @@ export function windowPoint(shot: Shot, p: ShotPoint, window: { window: number; 
     throw new ScreenRefusal('bad_point', `that point in shot ${shot.id} is not inside window ${window.window}`)
   }
   return local
+}
+
+/**
+ * A rectangle in a shot's pixels as a rectangle in the window's own top-left coordinates, for a crop of what an
+ * earlier look showed. Both corners pass the checks `windowPoint` makes. An edge past the image is cut at the image,
+ * as the helper cuts a crop at the window's edge; a rectangle with nothing in the image is refused.
+ */
+export function windowRegion(shot: Shot, r: ShotRegion, window: { window: number; frame: Frame }, touched = 0, generation?: number): Frame {
+  const left = Math.max(0, r.x), top = Math.max(0, r.y), right = Math.min(shot.size.width, r.x + r.width), bottom = Math.min(shot.size.height, r.y + r.height)
+  if (![r.x, r.y, r.width, r.height].every(Number.isFinite) || !(right > left) || !(bottom > top)) {
+    throw new ScreenRefusal('bad_point', `rectangle ${r.x},${r.y} ${r.width}x${r.height} has nothing inside shot ${shot.id} (${shot.size.width}x${shot.size.height})`)
+  }
+  const from = windowPoint(shot, { shot: shot.id, x: left, y: top }, window, touched, generation)
+  const to = windowPoint(shot, { shot: shot.id, x: right, y: bottom }, window, touched, generation)
+  return { x: from.x, y: from.y, width: round(to.x - from.x), height: round(to.y - from.y) }
+}
+
+/**
+ * The way back: a rectangle in the window's own points as whole pixels of the shot, so that `{shot, x, y}` inside
+ * it lands on the same place. Each edge is rounded on its own, and nothing comes back thinner than a pixel.
+ */
+export function shotRegion(shot: Shot, r: Frame, window: { frame: Frame }): Frame {
+  const wf = shot.windowFrame ?? shot.frame
+  const origin = shot.kind === 'window' ? { x: shot.frame.x - wf.x, y: shot.frame.y - wf.y } : { x: shot.frame.x - window.frame.x, y: shot.frame.y - window.frame.y }
+  const edge = (at: number, start: number): number => Math.round((at - start) * shot.scale)
+  const x = edge(r.x, origin.x), y = edge(r.y, origin.y)
+  return { x, y, width: Math.max(1, edge(r.x + r.width, origin.x) - x), height: Math.max(1, edge(r.y + r.height, origin.y) - y) }
 }
 
 /** A rectangle in a shot's pixels as a global-point frame, for watching a region. */

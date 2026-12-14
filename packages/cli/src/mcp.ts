@@ -3,11 +3,11 @@
  * clara-screen as a stdio MCP server: JSON-RPC 2.0, one message per line, no SDK. The same tool table backs the
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
- * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_ax,
- * desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
+ * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_read_text,
+ * desktop_ax, desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -129,6 +129,16 @@ const POINT_TARGET = {
   anyOf: [{ type: 'object' }, { type: 'string' }],
 }
 
+/**
+ * How many look images one batch attaches over MCP, and how large its whole reply may grow with them. Some clients
+ * drop a tool result past a megabyte, and a batch's reply is also the receipt of its acts, so the pictures are what
+ * gives way. A window at the default size is a few hundred KB of JPEG and a third more in base64: two fit, and a
+ * smaller edge or a crop fits more. The newest image is sent whatever its size: a look alone sends it too, and its
+ * size is the caller's choice of edge and quality.
+ */
+export const MAX_BATCH_IMAGES = 8
+export const MAX_BATCH_REPLY_BYTES = 1_000_000
+
 const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
 const BOOL = { type: 'boolean' }
 const VLA_CONTROLS = {
@@ -221,7 +231,12 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_look',
     description: 'Screenshot a window. Returns a shot id and the image path. When occluded is true, the windows in occludedBy cover the entire image region. Pixels may be stale, so prefer desktop_ax. Shot pixels can be used as targets in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h".', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h". Or a rectangle seen in an earlier look, in that image\'s pixels, whatever its crop and scale: {shot, x, y, width, height} or "shot:<id>:x,y,w,h". Past that image\'s edge it is cut, and the result\'s crop says cut.', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+  },
+  {
+    name: 'desktop_read_text',
+    description: 'Read text drawn in a window that desktop_ax cannot see (canvas grid, chart, terminal, remote view), recognized on the Mac. Returns lines in reading order as [text, x, y, width, height], boxes in window points for point targets. With a crop in a look\'s pixels the boxes are in them too, for shot targets; unit says which. Reads Latin and Cyrillic. For Chinese, Japanese, Korean, Thai or Arabic pass languages; other scripts come back wrong. Look-alike characters (0 and O, 1 and l) can be misread. Read small text in a wide window from a crop.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' }, crop: { description: 'Part to read, as desktop_look takes it: in window points, or in an earlier look\'s pixels with its shot id.', anyOf: [{ type: 'object' }, { type: 'string' }] }, languages: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, description: 'Languages to expect, most likely first: "ja-JP", "zh-Hans", "ko-KR", "th-TH", "ar-SA". With any, each line is read in the script it is detected as. Slower.' } } },
   },
   {
     name: 'desktop_ax',
@@ -260,7 +275,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs.',
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
@@ -321,6 +336,8 @@ export interface BatchResult {
   focusRestored?: boolean | null
   error?: BatchStepResult['error']
   verification?: Verification
+  /** Over MCP: the look steps whose image is not attached, for the cap or because a later step wrote the same file. Each still has its path. */
+  imagesOmitted?: number[]
   results: BatchStepResult[]
 }
 
@@ -388,7 +405,6 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     // The wait for a new window may ride in the arguments of the step that waits: it is the batch's, not the tool's.
     const { waitMs, ...own } = input
     strictArgs(s.tool, isOpened(input.window) ? own : input, `steps[${i}]: `)
-    nestedKeys(s.tool, input, `steps[${i}]: `)
     if (s.tool === 'desktop_window') oneWindowChange(own, `steps[${i}]: `)
     if (s.waitMs !== undefined && !isOpened(input.window)) throw bad(`steps[${i}]: waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for${Object.hasOwn(TOOLS.find(t => t.name === s.tool)?.inputSchema.properties ?? {}, 'waitMs') ? '. A wait for a match or a listing goes in args' : ''}`)
     const expectations = [input.expect, s.expect, i === lastAct ? args.expect : undefined].filter(v => v !== undefined)
@@ -398,7 +414,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       input.expect = expectations[0]
     }
     if (isOpened(input.window)) {
-      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
+      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
         throw bad(`steps[${i}]: $new needs a prior act or intent with a window number`)
       }
       if (s.waitMs !== undefined && input.waitMs !== undefined && s.waitMs !== input.waitMs) throw bad('conflicting window waits')
@@ -411,7 +427,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   if (args.holdForeground !== undefined && typeof args.holdForeground !== 'boolean') throw bad('holdForeground must be boolean')
   let focusWindow: number | undefined
   if (args.holdForeground) {
-    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_window', 'desktop_vla'].includes(c.tool))
+    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_vla'].includes(c.tool))
     if (!target) throw bad('holdForeground needs a step targeting a native window')
     focusWindow = windowOf(target.args)
     for (const { tool, args: input } of calls) {
@@ -519,6 +535,46 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
 }
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message)
 
+/**
+ * The image blocks for a batch's look steps, as a desktop_look on its own attaches its image: a model that cannot
+ * open a file has no use for a path. A look step that succeeded and did not say `image: false` has one. From the
+ * newest back, a picture is attached while the batch has fewer than MAX_BATCH_IMAGES and the reply with it stays
+ * within MAX_BATCH_REPLY_BYTES; the newest is attached whatever its size, as a look alone would send it. The blocks
+ * are in step order, each after a line naming its step and shot. `omitted` has the steps whose picture was left out
+ * for the cap, because its file could not be read, or because a later look wrote over its file: what the file holds
+ * then is the later step's picture, whether or not that step attaches it, and it never goes out under the earlier
+ * step's line.
+ */
+async function batchImages(args: Args, batch: BatchResult): Promise<{ content: unknown[]; omitted: number[] }> {
+  const steps: unknown[] = Array.isArray(args.steps) ? args.steps : []
+  const attached: { step: number; shot: unknown; data: Buffer }[] = [], omitted: number[] = []
+  // The files later looks wrote, by what they are and not by how they were spelled.
+  const written = new Set<string>()
+  // The reply carries the result twice, as text and as structured content. The rest is for imagesOmitted and the envelope.
+  const text = JSON.stringify(batch)
+  let room = MAX_BATCH_REPLY_BYTES - Buffer.byteLength(JSON.stringify(text)) - Buffer.byteLength(text) - 2048
+  // A picture in base64, its block and the line naming it.
+  const cost = (bytes: number): number => Math.ceil(bytes / 3) * 4 + 128
+  for (let i = batch.results.length - 1; i >= 0; i--) {
+    const entry = batch.results[i]!, step = steps[i], look = entry.result
+    if (entry.tool !== 'desktop_look' || !entry.ok || !isObject(look) || typeof look.path !== 'string') continue
+    const wanted = !(isObject(step) && isObject(step.args) && step.args.image === false)
+    let data: Buffer | undefined
+    try {
+      const file = await stat(look.path), id = `${file.dev}:${file.ino}`
+      const overwritten = written.has(id)
+      written.add(id)
+      const fits = !attached.length || (attached.length < MAX_BATCH_IMAGES && cost(file.size) <= room)
+      if (wanted && fits && !overwritten) data = await readFile(look.path)
+    } catch { /* A file that cannot be read is left out like the others. Its path is still in the text. */ }
+    if (!wanted) continue
+    if (!data) { omitted.unshift(i); continue }
+    room -= cost(data.length)
+    attached.unshift({ step: i, shot: look.shot, data })
+  }
+  return { content: attached.flatMap(a => [{ type: 'text', text: `steps[${a.step}] ${String(a.shot)}` }, { type: 'image', data: a.data.toString('base64'), mimeType: 'image/jpeg' }]), omitted }
+}
+
 /** What an act or an intent says it did: `effect` on an act result, `detail.effect` on an intent's. */
 export function effectOf(result: unknown): string | undefined {
   const r = result as { effect?: unknown; detail?: { effect?: unknown } } | null
@@ -575,6 +631,7 @@ const ACT_TARGET = [...POINT_AIM, 'exactName', 'role']
 const ACT_AIMS = [['exactName', 'role'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y']]
 const INTENT_TARGET = ['ref', 'role', 'name', 'exactName', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
 const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
+const CROP = [...REGION, 'shot']
 const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
 
 /**
@@ -652,16 +709,34 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
   return out
 }
 
-/** A crop in either spelling, `{x, y, width, height}` (or `w`, `h`) or `"x,y,w,h"`, in window points. */
-export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): { x: number; y: number; width: number; height: number } {
-  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points, with a width and height above zero`)
-  let n: unknown[]
-  if (typeof value === 'string') { n = value.split(','); if (n.length !== 4 || n.some(v => !String(v).trim())) throw wrong(); n = n.map(Number) }
-  else if (isObject(value)) { refuseUnknownKeys(name, value, REGION); n = [value.x, value.y, value.width ?? value.w, value.height ?? value.h] }
+type Region = { x: number; y: number; width: number; height: number }
+/**
+ * A crop in either spelling. In window points: `{x, y, width, height}` (or `w`, `h`) or `"x,y,w,h"`. In the pixels of
+ * an earlier look, whatever its own crop and scale: the same with the shot's id, `{shot, x, y, width, height}` or
+ * `"shot:<id>:x,y,w,h"`, as a point target has `{shot, x, y}` and `"shot:<id>:x,y"`. A roi is in window points only.
+ */
+export function cropOf(value: unknown, name?: 'crop'): Region | (Region & { shot: string })
+export function cropOf(value: unknown, name: 'roi'): Region
+export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): Region | (Region & { shot: string }) {
+  const byShot = name === 'crop'
+  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points${byShot ? ', or {shot, x, y, width, height} or "shot:<id>:x,y,w,h" in the pixels of an earlier look' : ''}, with a width and height above zero`)
+  let n: unknown[], shot: unknown
+  if (typeof value === 'string') {
+    let numbers = value
+    if (byShot && value.trim().startsWith('shot:')) {
+      const rest = value.trim().slice(5), at = rest.lastIndexOf(':')
+      shot = rest.slice(0, Math.max(0, at))
+      numbers = rest.slice(at + 1)
+    }
+    n = numbers.split(','); if (n.length !== 4 || n.some(v => !String(v).trim())) throw wrong(); n = n.map(Number)
+  }
+  else if (isObject(value)) { refuseUnknownKeys(name, value, byShot ? CROP : REGION); n = [value.x, value.y, value.width ?? value.w, value.height ?? value.h]; shot = value.shot }
   else throw wrong()
   const [x, y, width, height] = n
   if (!finite(x) || !finite(y) || !finite(width) || !finite(height) || x < 0 || y < 0 || width <= 0 || height <= 0) throw wrong()
-  return { x, y, width, height }
+  if (shot === undefined) return { x, y, width, height }
+  if (typeof shot !== 'string' || !shot) throw wrong()
+  return { shot, x, y, width, height }
 }
 
 export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
@@ -972,6 +1047,14 @@ async function runTool(runtime: Runtime, name: string, args: Args): Promise<unkn
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
     }
+    case 'desktop_read_text': {
+      const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
+      const languages = args.languages
+      if (languages !== undefined && languages !== null && !(Array.isArray(languages) && languages.length >= 1 && languages.length <= 8 && languages.every(l => typeof l === 'string' && l.trim() !== ''))) {
+        throw bad('languages is a list of one to eight language names such as "ja-JP"')
+      }
+      return session.readText(caller, { window: windowOf(args), ...(crop ? { crop } : {}), ...(Array.isArray(languages) ? { languages: languages.map(l => String(l).trim()) } : {}) })
+    }
     case 'desktop_ax': {
       args = axArgs(args)
       // The caller reads these lines itself, so a search shows the part of a cut text that matched. Lookups inside the session never ask.
@@ -1093,11 +1176,14 @@ export class McpServer {
         if (typeof name !== 'string' || !TOOLS.some(t => t.name === name)) return notification ? undefined : rpcError(id, -32602, `unknown tool ${String(name)}`)
         const args: Args = params?.arguments ?? {}
         try {
-          const result = await callTool(this.runtime, name, args)
+          let result = await callTool(this.runtime, name, args)
+          const pictures = name === 'desktop_batch' ? await batchImages(args, result as BatchResult) : undefined
+          if (pictures?.omitted.length) result = { ...(result as BatchResult), imagesOmitted: pictures.omitted }
           const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]
           if (name === 'desktop_look' && args.image !== false) {
             try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
           }
+          if (pictures) content.push(...pictures.content)
           return reply({ content, structuredContent: result, isError: toolFailed(name, result) })
         } catch (error) {
           const body = error instanceof ScreenRefusal ? { error: error.toJSON() } : { error: { code: 'failed', message: error instanceof Error ? error.message : String(error) } }

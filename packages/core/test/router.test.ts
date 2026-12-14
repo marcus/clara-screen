@@ -1242,6 +1242,111 @@ test('look keeps the shot and reports native occlusion only for the captured reg
   await session.close()
 })
 
+test('a crop given in the pixels of an earlier look reaches the helper in window points, also from inside a crop', async () => {
+  const { session, desktop } = sessionFor()
+  // This helper crops: the image is the rectangle asked for, at 4 pixels a point.
+  const request = desktop.request.bind(desktop)
+  let crops = true
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    const rect = op === 'capture' && crops ? fields?.rect as { x: number; y: number; width: number; height: number } | undefined : undefined
+    if (!rect) return reply
+    return { ...reply, rect, frame: { ...rect, x: reply.frame.x + rect.x, y: reply.frame.y + rect.y }, window_frame: reply.frame, scale: 4, size: { width: rect.width * 4, height: rect.height * 4 } }
+  }
+  const captures = () => desktop.of('capture').length
+  // The whole window is 800 by 600 points, drawn at 2 pixels a point.
+  const whole = await session.look(alice, { window: MAIL })
+  const zoom = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 400, y: 300, width: 600, height: 200 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 200, y: 150, width: 300, height: 100 })
+  assert.deepEqual(zoom.crop, { requested: { x: 200, y: 150, width: 300, height: 100 }, applied: true, rect: { x: 200, y: 150, width: 300, height: 100 } })
+  assert.deepEqual([zoom.size, zoom.scale], [{ width: 1200, height: 400 }, 4])
+  // A rectangle seen in the crop is in the crop's pixels: its corner and its scale are the tool's to apply.
+  const closer = await session.look(alice, { window: MAIL, crop: { shot: zoom.shot, x: 400, y: 100, width: 400, height: 200 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 300, y: 175, width: 100, height: 50 })
+  await session.act(alice, { act: 'click', window: MAIL, target: { shot: closer.shot, x: 200, y: 100 }, method: 'event' })
+  assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 350, y: 200 } })
+  // A rectangle that runs past the image is cut at the image, and the reply says so: requested is what was left of it.
+  const past = await session.look(alice, { window: MAIL, crop: { shot: zoom.shot, x: 1000, y: 300, width: 900, height: 900 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 450, y: 225, width: 50, height: 25 })
+  assert.deepEqual(past.crop, { requested: { x: 450, y: 225, width: 50, height: 25 }, applied: true, rect: { x: 450, y: 225, width: 50, height: 25 }, cut: true })
+  const edge = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: -10, y: 0, width: 110, height: 100 } })
+  assert.deepEqual([edge.crop?.requested, edge.crop?.cut], [{ x: 0, y: 0, width: 50, height: 50 }, true])
+  // One that reaches the last pixel and no further was not cut, and neither was one given in window points.
+  const whole2 = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 1400, y: 1000, width: 200, height: 200 } })
+  const points = await session.look(alice, { window: MAIL, crop: { x: 700, y: 500, width: 400, height: 400 } })
+  assert.deepEqual(['cut' in whole2.crop!, 'cut' in points.crop!, 'cut' in zoom.crop!], [false, false, false])
+
+  // Refused as a shot point is, before the helper is asked for a picture.
+  const taken = captures()
+  const other = await session.look(alice, { window: NOTES })
+  const crop = (shot: string, x = 0) => session.look(alice, { window: MAIL, crop: { shot, x, y: 0, width: 100, height: 100 } })
+  await assert.rejects(crop('shot_nope'), refusal('no_shot'))
+  await assert.rejects(crop(whole.shot, 1600), refusal('bad_point'))
+  await assert.rejects(crop(other.shot), refusal('bad_point'))
+  desktop.windows[0] = { ...desktop.windows[0], frame: { x: 0, y: 0, width: 900, height: 600 } }
+  desktop.emit({ event: 'window_changed', window: MAIL, generation: 2 })
+  await assert.rejects(crop(whole.shot), refusal('stale_shot'))
+  assert.equal(captures(), taken + 1, 'only the look at the other window reached the helper')
+
+  // A helper that cannot crop: the reply says so, with the rectangle in window points.
+  crops = false
+  const again = await session.look(alice, { window: MAIL })
+  const uncut = await session.look(alice, { window: MAIL, crop: { shot: again.shot, x: 20, y: 40, width: 600, height: 80 } })
+  assert.deepEqual(uncut.crop, { requested: { x: 10, y: 20, width: 300, height: 40 }, applied: false })
+  await session.close()
+})
+
+test('a crop with less than a point inside the window is refused with its size, before the helper is asked', async () => {
+  const { session, desktop } = sessionFor()
+  // 800 by 600 points at 2 pixels a point: one pixel of this picture is half a point.
+  const whole = await session.look(alice, { window: MAIL })
+  const taken = desktop.of('capture').length
+  const small = (text: RegExp) => (error: unknown) => error instanceof ScreenRefusal && error.code === 'bad_request' && text.test(error.message)
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 10, y: 10, width: 1, height: 1 } }), small(new RegExp(`^crop is 0\\.5x0\\.5 points inside window ${MAIL}: it needs at least 1 point each way, which is 2 px in shot ${whole.shot}$`)))
+  // What the picture's edge left of it counts, not what was asked for.
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 1599, y: 0, width: 400, height: 400 } }), small(/^crop is 0\.5x200 points inside window/))
+  // In window points too, also when the window's edge is what left less than a point.
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 10, y: 10, width: 40, height: 0.5 } }), small(new RegExp(`^crop is 40x0\\.5 points inside window ${MAIL}: it needs at least 1 point each way$`)))
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 799.5, y: 10, width: 40, height: 40 } }), small(/^crop is 0\.5x40 points inside window/))
+  assert.equal(desktop.of('capture').length, taken)
+
+  // One point is enough. A crop that misses the window altogether is the helper's to answer, as before.
+  await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 10, y: 10, width: 2, height: 2 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 5, y: 5, width: 1, height: 1 })
+  await session.look(alice, { window: MAIL, crop: { x: 900, y: 10, width: 40, height: 40 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 900, y: 10, width: 40, height: 40 })
+  await session.close()
+})
+
+test('a crop read off a picture that cannot be used is refused before anyone is asked to allow the look, and a rule that denies still answers first', async () => {
+  const effects = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'act.background': 'allow', 'act.foreground': 'deny', 'act.sensitive': 'deny' } as const
+  const asked: ApprovalRequest[] = []
+  const { session, desktop } = sessionFor({
+    config: { defaultProfile: 'asks', callers: { 'agent-b': 'blind' }, profiles: { asks: { name: 'asks', effects: { ...effects, 'observe.pixels': 'prompt' } }, blind: { name: 'blind', effects: { ...effects, 'observe.pixels': 'deny' } } } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } },
+  })
+  const whole = await session.look(alice, { window: MAIL })
+  const other = await session.look(alice, { window: NOTES })
+  assert.equal(asked.length, 2)
+  const crop = (who: Caller, shot: string, x = 0, width = 100) => session.look(who, { window: MAIL, crop: { shot, x, y: 0, width, height: 100 } })
+  await assert.rejects(crop(alice, 'shot_nope'), refusal('no_shot'))
+  await assert.rejects(crop(alice, whole.shot, 1600), refusal('bad_point'))
+  await assert.rejects(crop(alice, other.shot), refusal('bad_point'))
+  await assert.rejects(crop(alice, whole.shot, 0, 1), refusal('bad_request'))
+  desktop.windows[0] = { ...desktop.windows[0], frame: { x: 0, y: 0, width: 900, height: 600 } }
+  desktop.emit({ event: 'window_changed', window: MAIL, generation: 2 })
+  await assert.rejects(crop(alice, whole.shot), refusal('stale_shot'))
+  assert.equal(asked.length, 2, 'no question for a look that could not be taken')
+  // Whoever may not look is told that, whatever the crop says.
+  await assert.rejects(crop(bob, 'shot_nope'), refusal('policy_denied'))
+  await assert.rejects(crop(bob, whole.shot), refusal('policy_denied'))
+  // A crop that can be taken is asked about once, and taken.
+  const again = await session.look(alice, { window: MAIL })
+  const zoom = await crop(alice, again.shot)
+  assert.deepEqual([asked.length, zoom.crop?.requested], [4, { x: 0, y: 0, width: 50, height: 50 }])
+  await session.close()
+})
+
 // Session: many agents
 
 test('two agents drive two windows at the same time without waiting for each other', async () => {

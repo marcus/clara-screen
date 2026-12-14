@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
-import type { AxTreeOptions } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -24,10 +24,10 @@ import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
-import { Shots, windowPoint } from '../shots.ts'
+import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
-import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
+import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
@@ -197,8 +197,8 @@ export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
   /** The image's longest side in pixels. The helper has a ceiling of its own; the result says when it applied. */
   edge?: number
-  /** Only this part of the window, in window points from its top left. */
-  crop?: Frame
+  /** Only this part of the window: in window points from its top left, or, with a shot id, in the pixels of that earlier look. */
+  crop?: Frame | ShotRegion
 }
 export interface LookResult {
   shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string
@@ -207,8 +207,49 @@ export interface LookResult {
   occludedBy?: number[]
   /** Set when an edge was asked for: what came back, and whether it is smaller than asked (the helper's ceiling, or a window with fewer pixels). */
   edge?: { requested: number; longest: number; clamped: boolean; max?: number }
-  /** Set when a crop was asked for. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
-  crop?: { requested: Frame; applied: boolean; rect?: Frame }
+  /**
+   * Set when a crop was asked for, with `requested` in window points whichever way it was given. `applied: false` means
+   * the image is the whole window; shot pixels map correctly either way. `cut` says a rectangle given in a picture's
+   * pixels ran past that picture: `requested` is then the part that was inside it.
+   */
+  crop?: { requested: Frame; applied: boolean; rect?: Frame; cut?: true }
+}
+export interface ReadTextOptions {
+  window: number
+  /** Only this part of the window: in window points from its top left, or, with a shot id, in the pixels of that earlier look. The boxes come back in the space the crop was given in. */
+  crop?: Frame | ShotRegion
+  /**
+   * Languages to expect, most likely first, as the recognizer names them (`ja-JP`, `zh-Hans`, `ko-KR`, `th-TH`, `ar-SA`).
+   * Without them a read takes the Latin and Cyrillic scripts. With any, the recognizer works out the script of each
+   * line and reads every script it knows; that takes longer and can turn a lone Latin letter into another script's.
+   */
+  languages?: string[]
+}
+/** What each entry of `lines` holds, in order. */
+export const TEXT_COLUMNS = ['text', 'x', 'y', 'width', 'height'] as const
+export interface ReadTextResult {
+  window: number
+  /** Set when the crop was in a shot's pixels: `region` and the boxes are in that image's pixels, usable as `{shot, x, y}` targets. */
+  shot?: string
+  /** What `region` and the boxes are counted in: points from the window's top left, or the pixels of `shot`. Never the pixels of the picture the text was read from. */
+  unit: 'window points' | 'shot pixels'
+  /** What was read: window points from the window's top left, usable as `{point: {x, y}}` targets, unless `shot` says otherwise. */
+  region: Frame
+  /** Set when a crop given in a shot's pixels ran past that image: `region` is the part of it inside the image. */
+  cut?: true
+  /** Pixels per point: of the picture the text was read from, or of the shot when `region` and the boxes are in its pixels. */
+  scale: number
+  columns: typeof TEXT_COLUMNS
+  /** In reading order: rows from the top, and from the left within a row. */
+  lines: TextRow[]
+  /** Set when the helper sent rows that were not a text and the four numbers of its box: how many were left out of `lines`. */
+  dropped?: number
+  generation?: number
+  /** Other windows fully cover the region, so the text may be what was last drawn. */
+  occluded?: boolean
+  occludedBy?: number[]
+  /** How long the helper took to take the picture and read it. */
+  ms?: number
 }
 export interface WindowFrameRequest extends Partial<Frame> {
   window: number
@@ -541,7 +582,7 @@ export class DesktopSession {
   }
 
   /** Policy says yes, or this throws the refusal. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts): Promise<void> {
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, beforeAsking?: () => void): Promise<void> {
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
@@ -550,14 +591,17 @@ export class DesktopSession {
       await new Promise(r => setTimeout(r, Math.max(0, this.idleMs - (this.now() - this.watchingSince!))))
     }
     const userActive = this.userActive()
-    const decision = await this.policy.authorize({
+    const request = {
       caller, actionClass,
       ...(info?.bundle ? { bundle: info.bundle } : {}),
       ...(info?.systemChrome ? { systemChrome: true } : {}),
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
-    })
+    }
+    // A rule that denies answers first. What needs no person to refuse is refused before a person is asked.
+    if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
+    const decision = await this.policy.authorize(request)
     if (decision.effect !== 'allow') throw refusalFor(decision)
   }
 
@@ -1093,10 +1137,42 @@ export class DesktopSession {
 
   // Plumbing: observation
 
+  /**
+   * The part of a window a crop names, in window points: itself when it was given that way, and for a rectangle in
+   * the pixels of an earlier look the part of the window that picture shows there, under the checks a shot point
+   * gets. This is the one place that turns a picture's rectangle into window points, for a look and for anything
+   * else that reads a region of a window. `cut` is set when the rectangle ran past the picture and its edge cut it.
+   * A crop with less than a point of the window inside it, across or down, is refused here with its size: the helper
+   * takes no such crop and would only say that it is outside the window.
+   *
+   * No time of last use is passed for the picture (the 0), on purpose. A crop only chooses what to read, and a read
+   * returns what is there now: when the owner has used the window since, or the caller has scrolled it, the caller
+   * sees the content that moved in what comes back, and nothing was sent to the window. A click by a picture's
+   * pixels is another matter: it lands unseen on whatever is under them now, so act targets go through target()
+   * and spec(). A window that was resized or rebuilt since the picture is refused either way, because the rectangle
+   * no longer names the same part of it.
+   */
+  private cropRegion(crop: Frame | ShotRegion, info: WindowInfo): { rect: Frame; cut?: true } {
+    const short = (n: number): number => Math.round(n * 100) / 100
+    let rect: Frame, cut = false, inPixels = ''
+    if ('shot' in crop) {
+      const shot = this.shots.get(crop.shot)
+      rect = windowRegion(shot, crop, info, 0, info.generation)
+      cut = crop.x < 0 || crop.y < 0 || crop.x + crop.width > shot.size.width || crop.y + crop.height > shot.size.height
+      inPixels = `, which is ${short(shot.scale)} px in shot ${shot.id}`
+    } else rect = crop
+    const wide = short(Math.min(rect.x + rect.width, info.frame.width) - Math.max(rect.x, 0)), high = short(Math.min(rect.y + rect.height, info.frame.height) - Math.max(rect.y, 0))
+    if (wide > 0 && high > 0 && (wide < 1 || high < 1)) throw new ScreenRefusal('bad_request', `crop is ${wide}x${high} points inside window ${info.window}: it needs at least 1 point each way${inPixels}`)
+    return { rect, ...(cut ? { cut: true } : {}) }
+  }
+
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
   async look(caller: Caller, options: LookOptions): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
-    await this.authorize(caller, 'observe.pixels', info)
+    const region = () => options.crop ? this.cropRegion(options.crop, info) : undefined
+    // A crop that cannot be taken, such as one read off a picture that is gone, is refused before anyone is asked to allow the look.
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, region)
+    const crop = region()
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
     let result: LookResult, shot: Shot
@@ -1113,7 +1189,7 @@ export class DesktopSession {
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
-      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(options.crop ? { rect: options.crop } : {}) })
+      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(crop ? { rect: crop.rect } : {}) })
       if (reply.edge !== undefined) edgeMax = reply.edge
       if (reply.clamped !== undefined) clamped = reply.clamped
       if (reply.rect) cropped = reply.rect
@@ -1132,9 +1208,51 @@ export class DesktopSession {
       const longest = Math.max(result.size.width, result.size.height)
       result.edge = { requested: options.edge, longest, clamped: clamped ?? longest < options.edge, ...(edgeMax !== undefined ? { max: edgeMax } : {}) }
     }
-    if (options.crop) result.crop = { requested: options.crop, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
+    if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}), ...(crop.cut ? { cut: true } : {}) }
     this.shots.add(shot)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
+    return result
+  }
+
+  /**
+   * The text drawn in a window, for what accessibility cannot see: a canvas grid, a chart, a terminal, a remote
+   * view. It is a look that comes back as words, so policy treats it as one. The picture never leaves the helper,
+   * and the audit trail gets the window and a count, never the text.
+   */
+  async readText(caller: Caller, options: ReadTextOptions): Promise<ReadTextResult> {
+    const info = await this.windowInfo(options.window)
+    const region = () => options.crop ? this.cropRegion(options.crop, info) : undefined
+    // As for a look: a crop that cannot be taken is refused before anyone is asked to allow the read.
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, region)
+    if (options.window < 0) throw new ScreenRefusal('unavailable', 'text is recognized in native windows only; read a page attached over CDP with desktop_ax or desktop_cdp')
+    const helper = this.requireHelper()
+    const crop = region()
+    // Read through a look's pixels, the answer goes back into them.
+    const shot = options.crop && 'shot' in options.crop ? this.shots.get(options.crop.shot) : undefined
+    let reply: HelperReadTextReply
+    try {
+      reply = await helper.readText({ window: options.window, agent: caller, ...(crop ? { rect: crop.rect } : {}), ...(options.languages?.length ? { languages: options.languages } : {}) })
+    } catch (error) {
+      if (!isUnknownOp(error)) throw error
+      throw new ScreenRefusal('unavailable', 'the Clara Screen helper that is running is older than this command and cannot read text; update the app, then try again', { detail: { reason: 'read_text_unsupported' } })
+    }
+    const box = (r: Frame): Frame => shot ? shotRegion(shot, r, info) : r
+    const lines = shot
+      ? reply.lines.map(([text, x, y, width, height]): TextRow => { const b = box({ x, y, width, height }); return [text, b.x, b.y, b.width, b.height] })
+      : reply.lines
+    const result: ReadTextResult = {
+      window: options.window, ...(shot ? { shot: shot.id } : {}), unit: shot ? 'shot pixels' : 'window points', region: box(reply.rect), ...(crop?.cut ? { cut: true } : {}),
+      scale: shot ? shot.scale : reply.scale, columns: TEXT_COLUMNS, lines,
+      ...(reply.dropped > 0 ? { dropped: reply.dropped } : {}),
+      ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
+    }
+    if (reply.raw.occluded === true) {
+      result.occluded = true
+      const covers = reply.raw.occludedBy ?? reply.raw.occluded_by
+      if (Array.isArray(covers)) result.occludedBy = covers.filter(id => Number.isInteger(id) && id > 0 && id !== options.window)
+    }
+    if (typeof reply.raw.ms === 'number') result.ms = reply.raw.ms
+    this.record('screen.read_text', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, lines: lines.length, ...(shot ? { shot: shot.id } : {}) } })
     return result
   }
 

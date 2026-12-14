@@ -87,7 +87,7 @@ final class Helper {
     // ax and look use ax_tree and capture on the wire. Lease renewals use
     // lease_set. A window number alone does not identify the calling agent.
     switch r.op {
-    case "ax", "ax_tree", "look", "capture", "window_frame", "window_info", "windows",
+    case "ax", "ax_tree", "look", "capture", "read_text", "window_frame", "window_info", "windows",
          "lease_set", "lease_renew", "stream_start", "stream_frame", "pointer_step", "act", "clipboard":
       if let id = Agent.parse(r.raw["agent"])?.id {
         overlay.touch(agent: id)
@@ -111,6 +111,7 @@ final class Helper {
       return ["windows": list]
     case "window_info": return try windowInfo(r)
     case "capture": return try capture(r)
+    case "read_text": return try readText(r)
     case "stream_start": return try streams.start(r, leases: leases)
     case "stream_frame": return try streams.frame(r, leases: leases)
     case "stream_stop": streams.stop(try r.streamID()); return ["stopped": true]
@@ -202,7 +203,7 @@ final class Helper {
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "watch_launch": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true]]
+                             "watch_launch": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -276,6 +277,40 @@ final class Helper {
     reply["edge"] = shot.edge; reply["clamped"] = shot.clamped
     if shot.clamped, let edge { reply["requested_edge"] = edge }
     if let ax { reply["ax"] = ax.text; reply["refs"] = ax.refs; reply["truncated"] = ax.truncated }
+    return reply
+  }
+
+  /// The text drawn in a window, or in `rect` of it (window points from its top left), recognized on this Mac from
+  /// a capture that stays in memory: for what accessibility cannot see, such as a grid drawn on a canvas. Lines come
+  /// in reading order as `[text, x, y, width, height, confidence]` with the box in window points, so the middle of
+  /// one is a point to click. The capture is the one `capture` takes, with its refusals, at the window's own pixels
+  /// up to `Shot.maxEdge`. `languages` names what to expect besides Latin and Cyrillic; a name the recognizer does
+  /// not know is refused before anything is captured. Nothing is written, and the log does not hold the text.
+  func readText(_ r: Request) throws -> JSON {
+    if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
+    let wid = try r.require(r.windowID("window"), "window")
+    var rect: CGRect?
+    if r.raw["rect"] != nil {
+      guard let parsed = parseRect(r.raw["rect"]), parsed.width > 0, parsed.height > 0 else {
+        throw ScreenError(.badRequest, "rect must be {x, y, width, height} with positive width and height")
+      }
+      rect = parsed
+    }
+    var languages: [String] = []
+    if r.raw["languages"] != nil {
+      guard let asked = r.strings("languages"), !asked.isEmpty, asked.count <= 8 else {
+        throw ScreenError(.badRequest, "languages is a list of one to eight language names such as ja-JP")
+      }
+      languages = try TextReader.expected(asked)
+    }
+    let t0 = Date()
+    let shot = try Capture.shot(["window": Int(wid)], edge: ScreenCore.Shot.maxEdge, rect: rect, displays: Displays.current(), systemChrome: try r.systemChrome())
+    let covers = Windows.occludedBy(wid, region: shot.frame)
+    let window = shot.windowFrame ?? shot.frame
+    let region = shot.rect ?? CGRect(origin: .zero, size: window.size)
+    var reply: JSON = ["window": Int(wid), "rect": rectJSON(region), "scale": shot.scale, "lines": try TextReader.read(shot.image, region: region, languages: languages),
+                       "generation": refs.observe(wid, size: window.size).generation, "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
     return reply
   }
 
