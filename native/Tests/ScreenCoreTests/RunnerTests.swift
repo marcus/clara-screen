@@ -1353,6 +1353,22 @@ final class SafetyTests: XCTestCase {
     XCTAssertEqual(try act(.focus, ref("field"))["acted"] as? NSDictionary, ["role": "textField", "label": "Subject"] as NSDictionary)
   }
 
+  func testARefusalNeverNamesAPasswordField() throws {
+    // Two refusals quote an element's name: a disabled control, and a ref whose name changed since it was read.
+    mac.nodes["pw"] = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Password for alex@bakery.example",
+                               frame: CGRect(x: 150, y: 240, width: 200, height: 24), enabled: false)
+    let disabled = error { try self.act(.focus, self.ref("pw")) }
+    XCTAssertEqual(disabled?.extra["reason"] as? String, "disabled")
+    XCTAssertTrue(disabled?.detail.hasSuffix("(textField) is disabled; nothing was done") == true, disabled?.detail ?? "")
+    mac.nodes["pw"]!.enabled = true
+    let read = ref("pw")
+    mac.nodes["pw"]!.label = "Password for sam@bakery.example"
+    let renamed = error { try self.act(.focus, read) }
+    XCTAssertEqual(renamed?.code, .staleRef)
+    XCTAssertTrue(renamed?.detail.contains("its name changed") == true, renamed?.detail ?? "")
+    XCTAssertFalse(renamed?.detail.contains("bakery.example") == true, renamed?.detail ?? "")
+  }
+
   func testAPickedElementIsNamed() throws {
     mac.candidates = [("ok", mac.nodes["ok"]!, false, false, 7)]
     let r = try act(.click, .point(CGPoint(x: 70, y: 65)))
