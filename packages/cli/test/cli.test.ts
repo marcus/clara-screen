@@ -417,9 +417,10 @@ async function lossyHelper(): Promise<{ path: string; took: string[]; close(): P
       buffer += chunk
       for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
         const m = JSON.parse(buffer.slice(0, nl)); buffer = buffer.slice(nl + 1)
-        if (m.op === 'act' || m.op === 'clipboard') { took.push(`${m.op} ${m.text}`); socket.destroy(); return }
+        if (m.op === 'act' || m.op === 'clipboard') { took.push(`${m.op} ${m.text ?? m.act}`); socket.destroy(); return }
         const reply = m.op === 'hello' ? { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
-          : m.op === 'windows' ? { windows: [window] } : m.op === 'window_info' ? { window } : {}
+          : m.op === 'windows' ? { windows: [window] } : m.op === 'window_info' ? { window }
+          : m.op === 'ax_tree' ? { text: 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24', refs: 2, truncated: false, window: 11, generation: 1 } : {}
         socket.write(JSON.stringify({ id: m.id, ok: true, ...reply }) + '\n')
       }
     })
@@ -450,6 +451,36 @@ test('an act whose reply was lost comes out of the CLI, of MCP and of a batch st
       const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { act: 'type', window: 11, text: 'Tern Bank' } } })
       assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent], [true, { error: lost }])
       assert.equal(helper.took.length, 3)
+    } finally { await rt.session.close() }
+  } finally { await helper.close() }
+})
+
+test('a batch ends at a step whose delivery is unknown, even when told to go on', async () => {
+  const helper = await lossyHelper()
+  const socket = ['--socket', helper.path, '--policy', POLICY]
+  const type = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text } })
+  type Batch = { ok: boolean; completed: number; failedAt: number; stopped?: boolean; results: { ok: boolean; error?: any; result?: any }[] }
+  try {
+    // continueOnError is for a step that did nothing. This one may have typed, and the step after it was planned
+    // for a field that may now hold the text. Its error says what to read first.
+    const typed = await run(...socket, 'batch', '--steps', JSON.stringify([{ tool: 'desktop_windows' }, type('Gull Rock'), type('after')]), '--continue-on-error', '--compact')
+    const batch = typed.json as Batch
+    assert.deepEqual([typed.code, batch.ok, batch.completed, batch.failedAt, batch.stopped, batch.results.map(r => r.ok)], [1, false, 1, 1, true, [true, false]])
+    assert.deepEqual([batch.results[1]!.error.retryable, batch.results[1]!.error.detail.reason], [false, 'delivery_unknown'])
+    assert.deepEqual(helper.took, ['act Gull Rock'], 'the step after it was not sent')
+
+    // An intent fails its step without throwing and carries the reason in its result: the batch ends there as well.
+    const rt = await createRuntime({ socket: helper.path, policyPath: POLICY, caller: 'tester' })
+    try {
+      const steps = [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Book' } }, type('after')]
+      const clicked = await callTool(rt, 'desktop_batch', { steps, continueOnError: true }) as Batch
+      assert.deepEqual([clicked.ok, clicked.failedAt, clicked.stopped, clicked.results.length], [false, 0, true, 1])
+      assert.deepEqual([clicked.results[0]!.result.error.retryable, clicked.results[0]!.result.error.detail.reason], [false, 'delivery_unknown'])
+      assert.deepEqual(helper.took, ['act Gull Rock', 'act press'])
+
+      // A step that certainly did nothing still lets the batch go on.
+      const onward = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: {} }, { tool: 'desktop_windows' }], continueOnError: true }) as Batch
+      assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok), onward.results[0]!.error.code], [false, 0, undefined, [false, true], 'bad_request'])
     } finally { await rt.session.close() }
   } finally { await helper.close() }
 })
