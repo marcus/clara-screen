@@ -301,6 +301,55 @@ const TIMETABLE = [
 ].join('\n')
 const CLOSERS = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press @12,13 14×14']
 
+test("a Close button in a window is what a click on Close means, though every title bar has a close button of its own", async () => {
+  const { desktop, router } = setup()
+  // What the helper lists for a small window: what is in it, then the title bar's own three.
+  const about = ['e1 AXStaticText "Version 4"', 'e2 AXButton "Close" press @780,650 80×24', 'e3 AXButton "close" press @8,8 14×14', 'e4 AXButton "minimize" press @28,8 14×14', 'e5 AXButton "zoom" press @48,8 14×14']
+  desktop.tree = about.join('\n')
+  for (const target of ['Close', 'close', { name: 'Close', role: 'AXButton' }, { role: 'AXButton' }]) {
+    const click = await router.click(MAIL, target)
+    assert.deepEqual([click.ok, click.backendUsed, click.detail?.ref, click.error], [true, 'ax', 'e2', undefined], JSON.stringify(target))
+  }
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.target.ref, f.method]), Array.from({ length: 4 }, () => ['press', 'e2', 'ax']))
+  // The other routes that look the name up agree, and a drag ends on the button in the window.
+  for (const strategy of ['event', 'foreground'] as const) assert.equal((await router.click(MAIL, 'Close', { strategy })).ok, true, strategy)
+  assert.deepEqual(desktop.of('act').slice(4).map(f => f.target.ref), ['e2', 'e2'])
+  // The title bar's own is still what its name means where nothing else has it, and a ref is a ref.
+  desktop.calls = []
+  assert.deepEqual([(await router.click(MAIL, 'zoom')).detail?.ref, (await router.click(MAIL, { ref: 'e3' })).ok], ['e5', true])
+  desktop.tree = about.filter(line => !line.includes('"Close"')).join('\n')
+  assert.equal((await router.click(MAIL, 'Close')).detail?.ref, 'e3')
+  // Two in the window are still two, and the title bar's is not listed with them.
+  desktop.tree = [...about, 'e6 AXButton "Close" press @680,650 80×24'].join('\n')
+  const two = await router.click(MAIL, 'Close')
+  assert.deepEqual([two.ok, two.error?.message, two.error?.detail], [false, '2 AXButton elements match "Close". Aim at one by its ref.', { matches: 2, candidates: [about[1], 'e6 AXButton "Close" press @680,650 80×24'] }])
+
+  // A long window whose own Close button is below the fold: the title bar's is the only match in view, and it is
+  // not what the name means. The button is found past the view, brought into it and pressed. The window stays open.
+  const far = setup()
+  far.desktop.tree = (_window, f) => (f.offscreen ? [about[0], 'e9 AXButton "Close" press offscreen @780,1650 80×24', ...about.slice(2)] : [about[0], ...about.slice(2)]).join('\n')
+  far.desktop.outside = 5
+  far.desktop.hello = { ...far.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  far.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+  const below = await far.router.click(MAIL, 'Close')
+  assert.deepEqual([below.ok, below.detail?.ref, below.detail?.offscreen, below.detail?.scrolledIntoView], [true, 'e9', true, true])
+  assert.deepEqual(far.desktop.of('act').map(f => [f.act, f.name, f.target.ref]), [['action', 'scroll_to', 'e9'], ['press', undefined, 'e9']])
+})
+
+test('a scroll aimed at the scroll area goes to the biggest pane, and two panes of one size are refused', async () => {
+  const { desktop, router } = setup()
+  // A sidebar and the content beside it, sidebar first: the order is not what decides.
+  desktop.tree = ['e1 AXScrollArea "" @0,60 220×640', 'e2 AXScrollArea "" @220,60 680×640', 'e3 AXStaticText "Sailing 1"'].join('\n')
+  const scroll = await router.scrollUntil(MAIL, { role: 'AXScrollArea' }, 'Sailing 40', { strategy: 'event', maxSteps: 1 })
+  assert.deepEqual([scroll.error?.code, scroll.error?.detail?.matches, scroll.error?.detail?.reason], ['not_found', undefined, 'max_steps'], 'it scrolled, and the text did not come')
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.target.ref]), [['scroll', 'e2']])
+  desktop.calls = []
+  desktop.tree = ['e1 AXScrollArea "" @0,60 450×640', 'e2 AXScrollArea "" @450,60 450×640', 'e3 AXStaticText "Sailing 1"'].join('\n')
+  const even = await router.scrollUntil(MAIL, { role: 'AXScrollArea' }, 'Sailing 40', { strategy: 'event', maxSteps: 1 })
+  assert.deepEqual([even.error?.code, even.error?.message, even.error?.detail], ['not_found', '2 elements have role AXScrollArea. Aim at one by its ref, or add a name.', { matches: 2, candidates: ['e1 AXScrollArea "" @0,60 450×640', 'e2 AXScrollArea "" @450,60 450×640'] }])
+  assert.equal(desktop.of('act').length, 0)
+})
+
 test('a name that fits several elements of one kind stops the intent with their lines, and no route guesses', async () => {
   const { model, vla } = pointerModel()
   const page = fakePage()
@@ -308,14 +357,14 @@ test('a name that fits several elements of one kind stops the intent with their 
   desktop.tree = TIMETABLE
   const several = await router.click(MAIL, 'Close')
   assert.deepEqual([several.ok, several.error?.code, several.triedBackends, several.backendUsed], [false, 'not_found', ['ax'], undefined])
-  assert.equal(several.error?.message, '3 AXButton elements match "Close". Aim at one by its ref.')
-  assert.deepEqual(several.error?.detail, { matches: 3, candidates: CLOSERS })
-  assert.equal(desktop.of('act').length, 0, 'the first of the three is not pressed')
+  assert.equal(several.error?.message, '2 AXButton elements match "Close". Aim at one by its ref.')
+  assert.deepEqual(several.error?.detail, { matches: 2, candidates: CLOSERS.slice(0, 2) }, "the two tabs' buttons, and not the title bar's own")
+  assert.equal(desktop.of('act').length, 0, 'the first of the two is not pressed')
   assert.deepEqual([model.instructions, page.log], [[], []], 'and neither the page nor the pointer model is asked to pick one')
   // Every route that reads the tree answers the same way, whichever is pinned.
   for (const strategy of ['ax', 'event', 'foreground'] as const) {
     const pinned = await router.click(MAIL, { name: 'Close', role: 'AXButton' }, { strategy })
-    assert.deepEqual([pinned.error?.code, pinned.triedBackends.length, pinned.error?.detail?.matches], ['not_found', 1, 3], strategy)
+    assert.deepEqual([pinned.error?.code, pinned.triedBackends.length, pinned.error?.detail?.matches], ['not_found', 1, 2], strategy)
   }
   assert.equal(desktop.of('act').length, 0)
   // A candidate's ref can be used at once.
@@ -338,9 +387,9 @@ test('a name that fits several elements of one kind stops the intent with their 
   assert.equal(fields.error?.message, '2 elements have role AXTextField. Aim at one by its ref, or add a name.')
   assert.deepEqual(fields.error?.detail, { matches: 2, candidates: ['e40 AXTextField "From" value="" @20,60 200×24', 'e41 AXTextField "To" value="" @240,60 200×24'] })
   const drag = await router.drag(MAIL, 'Harbour line', 'Close', { strategy: 'foreground' })
-  assert.deepEqual([drag.error?.code, drag.error?.detail?.matches], ['not_found', 3])
+  assert.deepEqual([drag.error?.code, drag.error?.detail?.matches], ['not_found', 2])
   const scroll = await router.scrollUntil(MAIL, 'Close', 'Sailing 40', { strategy: 'event' })
-  assert.deepEqual([scroll.error?.code, scroll.error?.detail?.matches], ['not_found', 3])
+  assert.deepEqual([scroll.error?.code, scroll.error?.detail?.matches], ['not_found', 2])
   assert.equal(desktop.of('act').length, 0)
   assert.equal((await router.setField(MAIL, { role: 'AXTextField', name: 'To' }, 'Quay 4')).ok, true)
   assert.deepEqual(desktop.of('act').map(f => [f.act, f.target.ref]), [['set_value', 'e41']])

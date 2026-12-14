@@ -3705,10 +3705,10 @@ test('a named act says which element it found, and tells none from several with 
   helper.tree = () => ({ ...read, text: '', refs: 0 })
   const none = await refusal(callTool(rt, 'desktop_act', press))
   assert.deepEqual([none.code, none.message, none.detail], ['stale_ref', 'No element is named "Book". An exact name is the whole label, in the same case. Read the window for what is there.', { window: 11, matches: 0, truncated: false }])
-  // A read that was cut short cannot say either, and is refused in the words it always was.
+  // A read that was cut short cannot say either. It is refused in the words it always was, and they say it was cut.
   helper.tree = () => ({ ...read, text: `${lines[0]}\n… truncated at 8192 bytes; use query, role, ref, or raise maxBytes`, refs: 1, truncated: true })
   const cut = await refusal(callTool(rt, 'desktop_act', press))
-  assert.deepEqual([cut.code, cut.message, cut.detail], ['stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', { window: 11, matches: 1, truncated: true, candidates: [lines[0]] }])
+  assert.deepEqual([cut.code, cut.message, cut.detail], ['stale_ref', 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.', { window: 11, matches: 1, truncated: true, candidates: [lines[0]] }])
   assert.equal(helper.of('act').length, 2, 'nothing was pressed for a name that is not one element')
   rt.session.close()
 })
@@ -3736,8 +3736,8 @@ test('an intent target takes exactName in every spelling, and a name that fits s
   const server = new McpServer(rt)
   const call = async (args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_intent', arguments: { verb: 'click', window: 11, ...args } } }))!.result as any
   const named = await call({ target: 'Close' })
-  assert.deepEqual([named.isError, named.structuredContent.error.code, named.structuredContent.error.message], [true, 'not_found', '3 AXButton elements match "Close". Aim at one by its ref.'])
-  assert.deepEqual(named.structuredContent.error.detail, { matches: 3, candidates: lines })
+  assert.deepEqual([named.isError, named.structuredContent.error.code, named.structuredContent.error.message], [true, 'not_found', '2 AXButton elements match "Close". Aim at one by its ref.'])
+  assert.deepEqual(named.structuredContent.error.detail, { matches: 2, candidates: lines.slice(0, 2) }, "the title bar's own close button is not one of them")
   const exact = await call({ target: { exactName: 'Close' } })
   assert.deepEqual([exact.isError, exact.structuredContent.error.message, exact.structuredContent.error.detail], [true, '2 elements are named "Close". Aim at one by its ref, or narrow by role.', { matches: 2, truncated: false, candidates: lines.slice(0, 2) }])
   assert.equal(helper.of('act').length, 3)
