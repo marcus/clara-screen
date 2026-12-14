@@ -35,19 +35,24 @@ export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; 
 interface SentInput { method: string; scroll: boolean }
 interface Pending { input?: SentInput; resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 
-/** What a call does to the page once it arrives, for when its reply is lost. Nothing for a call that only reads. */
+/**
+ * What a call does to the page once it arrives, for when its reply is lost. Nothing for a call that only reads, and
+ * nothing for a pointer move with no button held: it presses nothing, and moving there again is the same move.
+ */
 function sentInput(method: string, params: Record<string, unknown>): SentInput | undefined {
   if (!method.startsWith('Input.')) return undefined
-  return { method, scroll: method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel' }
+  const mouse = method === 'Input.dispatchMouseEvent' ? params.type : undefined
+  if (mouse === 'mouseMoved' && !params.buttons) return undefined
+  return { method, scroll: mouse === 'mouseWheel' }
 }
 
 /**
- * A call that was written to the page's socket and got no reply: it timed out, or the connection went. A read is safe
- * to ask again. Input is not: the page may have taken the click, the keys or the scroll before the reply was lost (a
- * click that opens an alert holds its reply), so the refusal is not retryable and says what to do first. It also
- * names `delivery_unknown`, which keeps a caller from sending the same input another way. A scroll is the one input
- * that does not name it: whoever scrolls reads the page before the next step, so scrolling on another way is safe.
- * Nothing here applies to a call that was never written.
+ * A call that was written to the page's socket and got no reply: it timed out, or the connection went. A call that is
+ * no input (see `sentInput`) is safe to ask again. Input is not: the page may have taken the click, the keys or the
+ * scroll before the reply was lost (a click that opens an alert holds its reply), so the refusal is not retryable and
+ * says what to do first. It also names `delivery_unknown`, which keeps a caller from sending the same input another
+ * way. A scroll is the one input that does not name it: whoever scrolls reads the page before the next step, so
+ * scrolling on another way is safe. Nothing here applies to a call that was never written.
  */
 function unanswered(input: SentInput | undefined, code: 'timeout' | 'unavailable', message: string): ScreenRefusal {
   if (!input) return new ScreenRefusal(code, message, { retryable: true })

@@ -1088,7 +1088,7 @@ test('a click that may have happened ends the intent: no other route clicks the 
   const unsupported: Line = { error: 'failed', detail: 'press is not supported here (AXError -25206)', retryable: false, reason: 'unsupported_action' }
   const inWords: Line = { error: 'failed', detail: unsupported.detail, retryable: false }
   const pressSays = (desktop: Desktop, line: Line) => { desktop.onAct = f => { if (f.method === 'ax') throw says(line); return { method_used: f.method } } }
-  const theClick = (step: string, way: string) => new RegExp(`^The click may have happened: ${step} sent it once and it was not confirmed\\. No other route was tried\\. Read the window again before sending more input\\. If it shows that nothing happened, send the click again${way}\\. \\(`)
+  const theClick = (step: string, strategy: string) => new RegExp(`^The click may have happened: ${step} sent it once and it was not confirmed\\. No other route was tried\\. Read the window again before sending more input\\. If it shows that nothing happened, send the click again with strategy "${strategy}"\\. \\(`)
 
   // The press went out and the app answered with an error, or not in time because it opened a dialog: the events
   // route would click the same button again, so the intent stops and says what to do. A helper up to 0.1.6 says so
@@ -1102,8 +1102,9 @@ test('a click that may have happened ends the intent: no other route clicks the 
     assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.retryable, click.error?.detail?.reason],
       [false, ['ax'], line.error === 'timeout' ? 'timeout' : 'unavailable', false, 'delivery_unknown'], line.detail)
     // The same intent would press it the same way again, so the answer names another way to send it.
-    assert.match(click.error!.message, theClick('ax', ' with strategy "event"'))
+    assert.match(click.error!.message, theClick('ax', 'event'))
     assert.ok(click.error!.message.endsWith(`(${line.detail})`), 'the helper\'s own words are kept')
+    assert.equal(click.error?.detail?.ref, 'e3', 'what the route knew about its target is in the answer, as after a confirmed press')
     assert.deepEqual(desktop.acts(), ['press:ax'])
   }
 
@@ -1143,17 +1144,17 @@ test('a click that may have happened ends the intent: no other route clicks the 
     assert.deepEqual([click.ok, click.backendUsed, desktop.acts()], [true, 'window_event', ['press:ax', 'click:event']], line.detail)
   }
 
-  // A click sent as events that the helper cannot confirm is not answered with the real pointer either, and one sent
-  // with the real pointer has no other way left to name.
-  for (const [step, tried, acts, way] of [
-    ['window_event', ['ax', 'window_event'], ['press:ax', 'click:event'], ' with strategy "foreground"'],
-    ['foreground', ['ax', 'window_event', 'foreground'], ['press:ax', 'click:event', 'click:foreground'], ''],
+  // A click sent as events that the helper cannot confirm is not answered with the real pointer either. One sent
+  // with the real pointer has no other way left, so the same one is named: the same intent would start at the top.
+  for (const [step, tried, acts] of [
+    ['window_event', ['ax', 'window_event'], ['press:ax', 'click:event']],
+    ['foreground', ['ax', 'window_event', 'foreground'], ['press:ax', 'click:event', 'click:foreground']],
   ] as const) {
     const { desktop, router } = setup()
     desktop.onAct = f => { throw says(f.method === 'ax' || (step === 'foreground' && f.method === 'event') ? unsupported : { error: 'failed', detail: 'the app stopped answering', retryable: false }) }
     const click = await router.click(MAIL, 'Save')
     assert.deepEqual([click.ok, click.triedBackends, click.error?.detail?.reason, desktop.acts()], [false, [...tried], 'delivery_unknown', [...acts]])
-    assert.match(click.error!.message, theClick(step, way))
+    assert.match(click.error!.message, theClick(step, 'foreground'))
   }
 
   // A page that does not answer a click it was sent (one that opens an alert holds the reply) was clicked: events do
@@ -1170,20 +1171,29 @@ test('a click that may have happened ends the intent: no other route clicks the 
     unanswered('timeout', 'CDP Input.dispatchMouseEvent did not answer within 10 s', 'Input.dispatchMouseEvent'),
     unanswered('unavailable', 'the DevTools connection closed', 'Input.dispatchMouseEvent'),
   ]) {
-    const { desktop, router } = onPage({ click: async () => { throw lost } })
+    const went: { x: number; y: number }[] = []
+    const { desktop, router } = onPage({ click: async (x: number, y: number) => { went.push({ x, y }); throw lost } })
     const click = await router.click(MAIL, { name: 'Save', point: { x: 40, y: 30 } })
     assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.retryable, click.error?.detail?.reason, desktop.acts()], [false, ['ax', 'cdp'], lost.code, false, 'delivery_unknown', []])
-    assert.match(click.error!.message, theClick('cdp', ' with strategy "event"'))
+    assert.match(click.error!.message, theClick('cdp', 'event'))
+    assert.deepEqual([click.error?.detail?.point], went, 'where the click went is in the answer, as after a confirmed click')
   }
-  // A page with no helper window has no events route to name.
+  // Events cannot aim at a selector, and a page with no helper window has no events route at all: the strategy named
+  // is one that can take the target, which there is the page again.
+  const closed = () => { throw unanswered('unavailable', 'the DevTools connection closed', 'Input.dispatchMouseEvent') }
+  const bySelector = await onPage({ click: async () => closed() }).router.click(MAIL, { selector: '#save' })
+  assert.deepEqual([bySelector.ok, bySelector.triedBackends, bySelector.error?.detail?.reason], [false, ['cdp'], 'delivery_unknown'])
+  assert.match(bySelector.error!.message, theClick('cdp', 'cdp'))
   const alone = new CapabilityRegistry({ surface: 'headless-cdp' })
-  const tab = alone.attachCdp(Object.assign(fakePage().cdp, { click: async () => { throw unanswered('unavailable', 'the DevTools connection closed', 'Input.dispatchMouseEvent') } }))
-  const onTab = await new IntentRouter(alone).click(tab, { selector: '#save' })
+  const tab = alone.attachCdp(Object.assign(fakePage().cdp, { click: async () => closed() }))
+  const onTab = await new IntentRouter(alone).click(tab, { name: 'Save' })
   assert.deepEqual([onTab.ok, onTab.triedBackends, onTab.error?.detail?.reason], [false, ['cdp'], 'delivery_unknown'])
-  assert.match(onTab.error!.message, theClick('cdp', ''))
+  assert.match(onTab.error!.message, theClick('cdp', 'cdp'))
+  // The last line is a click whose first pointer move was not answered: nothing was pressed yet.
   for (const miss of [
     new ScreenRefusal('unavailable', 'the DevTools target at ws://page/1 is not reachable: closed', { retryable: true }),
     new ScreenRefusal('timeout', 'the page is not answering DevTools', { retryable: true }),
+    new ScreenRefusal('timeout', 'CDP Input.dispatchMouseEvent did not answer within 10 s', { retryable: true }),
   ]) {
     const unreached = onPage({ click: async () => { throw miss } })
     assert.deepEqual([(await unreached.router.click(MAIL, { name: 'Save', point: { x: 40, y: 30 } })).backendUsed, unreached.desktop.acts()], ['window_event', ['click:event']], miss.message)
@@ -1205,16 +1215,27 @@ test('a click that may have happened ends the intent: no other route clicks the 
   assert.deepEqual([guarded.triedBackends, guarded.error?.detail?.reason, guarded.error?.message], [['ax'], 'secure_field', 'a password field is under that point; nothing was clicked'])
 
   // With a postcondition the same two rules hold. The unconfirmed press is checked once and ends the intent, and the
-  // check settles what happened: the answer says what it found. A certain refusal is not a delivery, so events get
-  // their turn and are checked.
-  const expect = { ax: { exactName: 'Save', exists: true }, waitMs: 0 }
-  for (const [exists, found] of [[true, 'passed, so it did happen'], [false, 'failed']] as const) {
+  // answer says what the check found, in plain words: what that settles depends on the check. This one asks for a
+  // value that only the press can put in the window, so it tells a press that arrived from one that did not. A
+  // window that cannot be read afterwards settles nothing. A certain refusal is not a delivery, so events get their
+  // turn and are checked.
+  const saved = { ax: { exactName: 'Subject', value: 'saved' }, waitMs: 0 }
+  for (const [after, outcome, found] of [
+    [TREE.replace('value=""', 'value="saved"'), 'verified', 'passed'],
+    [TREE, 'failed', 'failed'],
+    [() => { throw new ScreenRefusal('timeout', 'Mail did not answer the accessibility read') }, 'inconclusive', 'was inconclusive'],
+  ] as const) {
     const unsure = sessionFor()
-    pressSays(unsure.desktop, late)
-    const checked = await unsure.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: { ...expect, ax: { ...expect.ax, exists } } })
-    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.detail?.reason, checked.verification?.outcome, unsure.desktop.acts()], [false, ['ax'], 'delivery_unknown', exists ? 'verified' : 'failed', ['press:ax']])
+    unsure.desktop.onAct = f => {
+      if (f.method !== 'ax') return { method_used: f.method }
+      unsure.desktop.tree = after
+      throw says(late)
+    }
+    const checked = await unsure.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: saved })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.detail?.reason, checked.verification?.outcome, unsure.desktop.acts()], [false, ['ax'], 'delivery_unknown', outcome, ['press:ax']])
     assert.ok(checked.error!.message.endsWith(`(${late.detail}). The check that was asked for ${found}.`), checked.error!.message)
   }
+  const expect = { ax: { exactName: 'Save', exists: true }, waitMs: 0 }
   for (const line of [unsupported, inWords]) {
     const sure = sessionFor()
     pressSays(sure.desktop, line)

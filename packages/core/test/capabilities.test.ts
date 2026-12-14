@@ -758,6 +758,18 @@ test('a page that does not answer an input method may have taken it: not retryab
   assert.deepEqual(shape(wheel), ['unavailable', false, { method: 'Input.dispatchMouseEvent' }])
   assert.match(wheel!.message, /^the DevTools connection closed\. The input may have reached the page: /)
 
+  // A pointer move with no button held presses nothing: a click whose first move was not answered did not happen and
+  // is safe to send again. A move with the button held is a drag on its way, and that is input like the press.
+  const unmoved = new FakeSocket()
+  unmoved.respond = m => m.method === 'Input.dispatchMouseEvent' ? undefined : {}
+  assert.deepEqual(shape(await lost(cdp => cdp.click(40, 30), unmoved, { timeoutMs: 30 })), ['timeout', true, undefined])
+  assert.deepEqual(unmoved.mouse(), ['mouseMoved@40,30:0'])
+  const dragging = new FakeSocket()
+  dragging.respond = m => m.method === 'Input.dispatchMouseEvent' && m.params.type === 'mouseMoved' && m.params.buttons === 1 ? undefined : {}
+  const dragged = await lost(cdp => cdp.drag({ x: 10, y: 10 }, { x: 50, y: 10 }, { steps: 2 }), dragging, { timeoutMs: 30 })
+  assert.deepEqual(shape(dragged), ['timeout', false, { reason: 'delivery_unknown', method: 'Input.dispatchMouseEvent' }])
+  assert.deepEqual(dragging.mouse(), ['mouseMoved@10,10:0', 'mousePressed@10,10:1', 'mouseMoved@30,10:1'])
+
   // A read changes nothing in the page, so it is still safe to ask again, and so is a page that was never reached.
   const silent = new FakeSocket()
   silent.respond = m => m.method === 'Runtime.evaluate' ? undefined : {}
