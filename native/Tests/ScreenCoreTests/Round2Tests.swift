@@ -84,7 +84,12 @@ final class EffectRGBTests: XCTestCase {
     let before = pixels(gray), after = pixels(gray, 12, blue)
     XCTAssertEqual(Effect.differsRGB(before, after), true)
     func luma(_ p: [UInt8]) -> [UInt8] {
-      stride(from: 0, to: p.count, by: 3).map { UInt8((0.299 * Double(p[$0]) + 0.587 * Double(p[$0 + 1]) + 0.114 * Double(p[$0 + 2])).rounded()) }
+      // Typed steps: one expression here is too much for the type checker on some toolchains.
+      stride(from: 0, to: p.count, by: 3).map { i -> UInt8 in
+        let r = Double(p[i]), g = Double(p[i + 1]), b = Double(p[i + 2])
+        let y: Double = 0.299 * r + 0.587 * g + 0.114 * b
+        return UInt8(y.rounded())
+      }
     }
     XCTAssertEqual(Effect.differs(luma(before), luma(after)), false, "the same change in grayscale is no change at all")
   }
