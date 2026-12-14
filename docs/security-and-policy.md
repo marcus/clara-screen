@@ -49,6 +49,8 @@ node packages/cli/src/cli.ts --socket off --profile readonly policy check --clas
 
 The preview evaluates rules without requesting approval or acquiring a lease. Check warnings after edits. Restart long-running clients to reload configuration.
 
+The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.
+
 ## Input and leases
 
 The session acquires a window lease for input. Different windows can have different owners. The foreground has one exclusive lease because it uses the real pointer or focus. Use a batch or a persistent MCP session for related steps. Separate CLI processes do not keep the same lease.

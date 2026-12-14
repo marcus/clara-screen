@@ -90,7 +90,7 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(result.text, "delayed")
       XCTAssertEqual(result.restoration, .restored)
       XCTAssertEqual(calls, 1)
-      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
+      XCTAssertTrue(board.settledItems()?.isEmpty == true)
     }
   }
 
@@ -148,7 +148,7 @@ final class ClipboardTests: XCTestCase {
       guard case .failure(let failure) = result else { return XCTFail() }
       XCTAssertEqual(failure.code, .tooLarge)
       XCTAssertEqual(failure.restoration, .restored)
-      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
+      XCTAssertTrue(board.settledItems()?.isEmpty == true)
     }
   }
 

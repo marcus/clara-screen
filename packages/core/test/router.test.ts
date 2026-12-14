@@ -12,7 +12,7 @@ import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
-import { ScreenRefusal } from '../src/types.ts'
+import { ScreenRefusal, nearestKey, refuseUnknownKeys } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
 
 const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
@@ -2115,4 +2115,40 @@ test('a background act reports an already-front target without claiming a new st
   desktop.onAct = () => ({ method_used: 'ax', took_focus: false, target_already_front: true })
   const reply = await session.act({ id: 'test', name: 'Test' }, { window: MAIL, act: 'press', target: { ref: 'e3' } })
   assert.deepEqual([reply.targetAlreadyFront, reply.tookFocus, reply.focusRestored], [true, false, undefined])
+})
+
+test('a key a request does not take is refused by name, with the one plainly meant and the ones it takes', () => {
+  const ax = ['window', 'query', 'role', 'exactName', 'exact_name', 'wait_ms', 'max_bytes', 'ref', 'fresh', 'waitMs', 'maxBytes']
+  // The same letters whatever the case and separators. The documented spelling wins over its snake_case alias.
+  for (const [key, meant] of [['exactname', 'exactName'], ['Exact-Name', 'exactName'], ['WAIT_MS', 'waitMs'], ['max bytes', 'maxBytes'], ['Window', 'window']]) assert.equal(nearestKey(key!, ax), meant, key)
+  assert.equal(nearestKey('on_screen_only', ['app', 'onScreenOnly']), 'onScreenOnly')
+  assert.equal(nearestKey('exactName', ['exact_name']), 'exact_name', 'an alias is still better than nothing')
+  // One letter added, dropped, changed or swapped with its neighbour, or two for six letters and more.
+  for (const [key, meant] of [['apps', 'app'], ['windows', 'window'], ['wnidwo', 'window'], ['quer', 'query'], ['qeury', 'query'], ['rol', 'role'], ['refresh', 'fresh'], ['waitM', 'waitMs'], ['exactNam', 'exactName']]) assert.equal(nearestKey(key!, [...ax, 'app']), meant, key)
+  assert.equal(nearestKey('timeout', ['app', 'timeoutMs']), 'timeoutMs')
+  // Too short or too far to guess: a wrong suggestion would send the caller somewhere else.
+  for (const key of ['x', 'to', 'id', 'name', 'left', 'wait', 'selector', 'colour']) assert.equal(nearestKey(key, [...ax, 'text', 'dx', 'dy']), undefined, key)
+
+  const refused = (run: () => void): ScreenRefusal => { try { run() } catch (error) { assert.ok(error instanceof ScreenRefusal); return error } throw new Error('not refused') }
+  assert.doesNotThrow(() => refuseUnknownKeys('lookup', { app: 'Timetable' }, ['app', 'onScreenOnly']))
+  assert.doesNotThrow(() => refuseUnknownKeys('lookup', {}, []))
+  const typo = refused(() => refuseUnknownKeys('lookup', { apps: 'Timetable', onScreenOnly: true }, ['app', 'onScreenOnly']))
+  assert.deepEqual(typo.toJSON(), {
+    code: 'bad_request', message: 'lookup does not take apps (did you mean app?). It takes app, onScreenOnly',
+    detail: { unknown: ['apps'], suggestions: { apps: 'app' } },
+  })
+  // What spelling cannot tell is given: a ref beside target is the target. Several keys are all named.
+  const several = refused(() => refuseUnknownKeys('press', { ref: 'e5', methd: 'ax', colour: null }, ['target', 'method'], { ref: 'target' }))
+  assert.equal(several.message, 'press does not take ref (did you mean target?), methd (did you mean method?), colour. It takes target, method')
+  assert.deepEqual(several.detail, { unknown: ['ref', 'methd', 'colour'], suggestions: { ref: 'target', methd: 'method' } })
+  // A suggestion can be kept to some of the keys: the ones that would make sense beside what is already there.
+  assert.equal(refused(() => refuseUnknownKeys('aim', { ref: 'e5', rol: 'button' }, ['ref', 'role'], {}, ['ref'])).message, 'aim does not take rol. It takes ref, role')
+  // The caller's keys are echoed, and there can be thousands of any length: eight are named, each cut short.
+  const many = refused(() => refuseUnknownKeys('lookup', Object.fromEntries([['apps', 1], ['q'.repeat(5000), 2], ...Array.from({ length: 4998 }, (_, i) => [`stray${i}`, i])]), ['app']))
+  assert.equal(many.message, `lookup does not take apps (did you mean app?), ${'q'.repeat(40)}..., stray0, stray1, stray2, stray3, stray4, stray5 and 4992 more. It takes app`)
+  assert.deepEqual(many.detail, { unknown: ['apps', `${'q'.repeat(40)}...`, 'stray0', 'stray1', 'stray2', 'stray3', 'stray4', 'stray5'], more: 4992, suggestions: { apps: 'app' } })
+  assert.equal(nearestKey('app' + 'x'.repeat(100000), ['app']), undefined)
+  // A key that is also a name every object has is still only a key.
+  const inherited = refused(() => refuseUnknownKeys('lookup', JSON.parse('{"constructor":1,"__proto__":2,"toString":3}'), ['app'], {}))
+  assert.deepEqual([inherited.detail!.unknown, inherited.detail!.suggestions], [['constructor', '__proto__', 'toString'], {}])
 })

@@ -18,7 +18,7 @@ final class PasteboardTests: XCTestCase {
       }
       XCTAssertTrue(attempted)
       XCTAssertEqual(result, path)
-      XCTAssertTrue(board.pasteboardItems?.isEmpty ?? true)
+      XCTAssertTrue(board.settledItems()?.isEmpty ?? true)
       XCTAssertNil(board.string(forType: .string))
     }
   }
