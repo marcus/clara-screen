@@ -2618,7 +2618,13 @@ public final class Runner<P: Platform> {
         // a repair this way, as before; a text view is cleared by it.
         guard onPage, !text.isEmpty || ways.first == .selection else { continue }
         d.left = true
-        guard platform.replaceTextViaSelection(e, text) == .ok else { continue }
+        // The selection is written in two steps, the range and then the text. An answer that does not say whether a
+        // step was taken leaves the text perhaps replaced, or selected for whatever is sent next. So nothing follows
+        // it, as nothing follows an uncertain value write: the next way's refusal would say that nothing was sent,
+        // and keys would add to a write that lands late. Only a certain refusal goes on to the next way.
+        let replaced = platform.replaceTextViaSelection(e, text)
+        if case .failed = replaced { try write(replaced, "the text through its selection") }
+        guard replaced == .ok else { continue }
         last = readValue(e, info, wanted: text, since: was, looks: 10)
         if last == .holds, ways.first != .selection { extra["fallback"] = "selected_text" }
         try refuseLanding(last)
