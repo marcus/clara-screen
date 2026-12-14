@@ -613,8 +613,17 @@ enum AX {
     }
   }
 
+  /// The value a read of one element sends: what `read` got from the app, and nothing when it got none. Nothing is
+  /// not an empty value, and the element then has no `value` at all. A caller types into a field that reads empty,
+  /// and what it types lands beside what the field holds: a field that could not be read must not reach it as "".
+  /// A password field is never asked.
+  static func elementValue(secure: Bool, read: () -> String?) -> String? {
+    secure ? nil : read()
+  }
+
   /// One element in full for a read of that element: its label, value and selected text as the app has them (each
-  /// whole up to `maxBytes`, with what is left when that cut one) and both frames.
+  /// whole up to `maxBytes`, with what is left when that cut one) and both frames. A value the app did not give is
+  /// left out.
   static func elementJSON(_ e: AXUIElement, ref: String, window: CGRect, focused: AXUIElement?, maxBytes: Int) -> JSON? {
     guard var i = info(e) else { return nil }
     if let focused { i.focused = CFEqual(e, focused) }
@@ -628,7 +637,7 @@ enum AX {
     }
     if let isSelected { j["selected"] = isSelected }
     // A password field: its value and selection are never read.
-    let value = i.secure ? nil : string(attr(e, kAXValueAttribute)) ?? ""
+    let value = elementValue(secure: i.secure) { Self.value(e, role: i.role, secure: i.secure) }
     let selection = i.secure ? nil : attr(e, kAXSelectedTextAttribute) as? String
     j.merge(AXTree.elementText(label: AXTree.displayLabel(i), value: value, selectedText: selection, secure: i.secure, maxBytes: maxBytes)) { _, text in text }
     if let f = i.frame {
