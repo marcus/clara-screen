@@ -248,35 +248,54 @@ test('a changed title or a window above the app only unsettles a click whose ver
   assert.deepEqual([elsewhere.detail?.effect, elsewhere.detail?.basis, elsewhere.detail?.incidentalChange], ['unknown', ['chrome'], true])
 })
 
-test('a click that tried more than one way says which, and one that left the control closed goes on to the next route', async () => {
+/** A page whose Filters button shows and hides a panel on every activation and never updates aria-expanded. */
+class TogglePage { open = false; heard: string[] = []; hear(what: string) { this.heard.push(what); this.open = !this.open } }
+
+/** The helper's answers for a click on that button: it took the click, saw the panel change and sent nothing more. */
+const staleToggle = (page: TogglePage) => (f: Record<string, any>): HelperReply => {
+  page.hear(f.method === 'ax' ? 'press' : f.method === 'foreground' ? 'real pointer' : 'pointer')
+  if (f.method === 'foreground') return { method_used: 'foreground', effect: 'changed', took_focus: true }
+  return { method_used: f.method === 'ax' ? 'ax' : 'event', effect: 'changed', still_closed: true, basis: ['pixels'], took_focus: false }
+}
+
+/** A refusal for a click whose ways were each delivered and changed nothing that could be seen. */
+const ranOut = (error: string, tried: [string, string, boolean][]) => refusalFromHelper({
+  error, detail: 'a press was delivered to button "Save" and nothing in the window changed: it still reads closed', retryable: false, reason: 'still_closed',
+  tried: tried.map(([method, result, delivered]) => ({ method, result, delivered })), took_focus: false,
+})
+
+test('a click that tried more than one way says which, and one whose ways changed nothing goes on to the next route', async () => {
   const { desktop, router } = setup()
-  // The helper pressed the control, saw it still closed, and opened it with focus plus its key.
-  desktop.onAct = () => ({ method_used: 'ax_focus_key', effect: 'changed', tried: [{ method: 'ax', result: 'still_closed' }] })
-  const keyed = await router.click(MAIL, { name: 'Save', role: 'button' })
-  assert.deepEqual([keyed.ok, keyed.backendUsed, keyed.detail?.methodUsed, keyed.detail?.effect, keyed.detail?.tried], [true, 'ax', 'ax_focus_key', 'changed', [{ method: 'ax', result: 'still_closed' }]])
+  // The helper pressed the control, saw nothing at all change, and opened it with a background pointer event.
+  desktop.onAct = () => ({ method_used: 'event', fallback: 'event', effect: 'changed', tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front', delivered: false }] })
+  const second = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([second.ok, second.backendUsed, second.detail?.methodUsed, second.detail?.effect, second.detail?.tried],
+    [true, 'ax', 'event', 'changed', [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front', delivered: false }]])
   assert.deepEqual(desktop.acts(), ['press:ax'])
 
-  // Nothing opened it through accessibility, nor by a background pointer event. Each refusal is a known miss, so
-  // the next route gets its turn, and the real pointer opens it.
-  const closed = (error: string, tried: { method: string; result: string }[]) =>
-    refusalFromHelper({ error, detail: 'button "Save" still reads closed', retryable: false, reason: 'still_closed', tried })
+  // Nothing changed after a press, nor after a background pointer event. Each refusal says that what it sent did
+  // nothing, so the next route gets its turn, and the real pointer opens it. Three activations, each after nothing
+  // at all was seen to change, and never a fourth.
   const b = setup()
+  const page = new TogglePage()
   b.desktop.onAct = f => {
-    if (f.method === 'ax') throw closed('failed', [{ method: 'ax', result: 'still_closed' }, { method: 'ax_focus_key', result: 'still_closed' }])
-    if (f.method === 'event') throw closed('needs_foreground', [{ method: 'event', result: 'still_closed' }])
+    if (f.method === 'ax') { page.hear('press'); throw ranOut('failed', [['ax', 'no_change', true], ['ax_focus_key', 'not_in_front', false]]) }
+    if (f.method === 'event') { page.hear('pointer'); throw ranOut('needs_foreground', [['event', 'no_change', true]]) }
+    page.hear('real pointer')
     return { method_used: 'foreground', effect: 'changed' }
   }
   const front = await b.router.click(MAIL, { name: 'Save', role: 'button' })
   assert.deepEqual([front.ok, front.backendUsed, front.triedBackends], [true, 'foreground', ['ax', 'window_event', 'foreground']])
   assert.deepEqual(front.attempts.map(a => a.code ?? 'ok'), ['unavailable', 'needs_foreground', 'ok'])
   assert.deepEqual(b.desktop.acts(), ['press:ax', 'click:event', 'click:foreground'])
+  assert.deepEqual(page.heard, ['press', 'pointer', 'real pointer'])
 
   // With only the background allowed, the intent ends on the last refusal, which still names what was tried.
   const c = setup()
   c.desktop.onAct = b.desktop.onAct
   const stuck = await c.router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event' })
   assert.deepEqual([stuck.ok, stuck.error?.code, stuck.error?.retryable, stuck.error?.detail?.reason, stuck.error?.detail?.tried],
-    [false, 'needs_foreground', false, 'still_closed', [{ method: 'event', result: 'still_closed' }]])
+    [false, 'needs_foreground', false, 'still_closed', [{ method: 'event', result: 'no_change', delivered: true }]])
 
   // With a postcondition the intent checks it and stops, as after any input that was delivered.
   const d = sessionFor()
@@ -284,6 +303,92 @@ test('a click that tried more than one way says which, and one that left the con
   const checked = await d.session.intent(alice, { window: MAIL, verb: 'click', target: 'Save', expect: { ax: { role: 'button', exactName: 'Save', focused: true }, waitMs: 0 } })
   assert.deepEqual([checked.ok, checked.triedBackends, checked.verification?.outcome, checked.error?.detail?.reason, d.desktop.acts()],
     [false, ['ax'], 'failed', 'still_closed', ['press:ax']])
+  await d.session.close()
+})
+
+test('a route does not send again what an earlier refusal lists as delivered', async () => {
+  // The act that ran out had already sent its one background pointer event. The window_event route would send the
+  // same thing a second time, so the intent goes straight on to the way that is new.
+  const { desktop, router } = setup()
+  const page = new TogglePage()
+  desktop.onAct = f => {
+    if (f.method === 'foreground') { page.hear('real pointer'); return { method_used: 'foreground', effect: 'changed' } }
+    if (f.method === 'event') { page.hear('pointer again'); return { method_used: 'event', effect: 'unknown' } }
+    page.hear('press'); page.hear('pointer')
+    throw ranOut('needs_foreground', [['ax', 'no_change', true], ['ax_focus_key', 'not_in_front', false], ['event', 'no_change', true]])
+  }
+  const r = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([r.ok, r.backendUsed, r.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+  assert.deepEqual(desktop.acts(), ['press:ax', 'click:foreground'])
+  assert.deepEqual(page.heard, ['press', 'pointer', 'real pointer'], 'a press, one background pointer event and one foreground click: never four')
+  assert.deepEqual(r.skipped.filter(s => s.backend === 'window_event'), [{ backend: 'window_event', reason: 'a background pointer event was already delivered and nothing in the window changed' }])
+
+  // A way that was skipped or refused is not a delivery: the route that sends it still runs.
+  const b = setup()
+  b.desktop.onAct = f => {
+    if (f.method === 'ax') throw refusalFromHelper({ error: 'failed', detail: 'nothing pressed it', retryable: false, reason: 'unsupported_action', tried: [{ method: 'ax', result: 'refused', delivered: false }, { method: 'event', result: 'covered', delivered: false }] })
+    return { method_used: f.method }
+  }
+  const sent = await b.router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([sent.ok, sent.backendUsed, b.desktop.acts()], [true, 'window_event', ['press:ax', 'click:event']])
+})
+
+test('a click that was delivered ends the intent while its control still reads closed', async () => {
+  // The stale toggle through one intent, by every strategy: one activation, the panel left open, and the answer
+  // says that the control still reads closed and what was seen instead.
+  for (const strategy of ['auto', 'ax', 'event', 'foreground'] as const) {
+    const { desktop, router } = setup()
+    const page = new TogglePage()
+    desktop.onAct = staleToggle(page)
+    const r = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy })
+    assert.deepEqual([r.ok, r.attempts.length, page.heard.length, page.open], [true, 1, 1, true], strategy)
+    if (strategy !== 'foreground') assert.deepEqual([r.detail?.stillClosed, r.detail?.basis, r.detail?.effect], [true, ['pixels'], 'changed'], strategy)
+  }
+  // With a page attached over DevTools, the next route would have been a click there.
+  const { cdp, log } = fakePage()
+  const { desktop, router } = setup({ page: cdp })
+  const page = new TogglePage()
+  desktop.onAct = staleToggle(page)
+  const attached = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([attached.ok, attached.backendUsed, attached.triedBackends, page.heard, page.open], [true, 'ax', ['ax'], ['press'], true])
+  assert.deepEqual(log.filter(l => l.startsWith('click')), [])
+})
+
+test('something over the target ends the intent: no route clicks what covers it', async () => {
+  // The text of a card under its stretched link. Nothing presses a text, and the pointer event is refused because
+  // the link is what a click there reaches. The real pointer would click the link just the same.
+  const covered = () => refusalFromHelper({
+    error: 'failed', detail: 'link "Island route" (e9) is over the middle of staticText "Message 1", so a click there would go to it; nothing was clicked', retryable: false, reason: 'covered',
+    cover: { ref: 'e9', role: 'link', label: 'Island route' }, took_focus: false,
+  })
+  const nothingToPress = () => refusalFromHelper({ error: 'failed', detail: 'the element has no accessibility action for this click; method auto or event sends a pointer event', retryable: false, reason: 'unsupported_action' })
+  const { desktop, router } = setup()
+  let real = 0
+  desktop.onAct = f => {
+    if (f.method === 'ax') throw nothingToPress()
+    if (f.method === 'event') throw covered()
+    real += 1
+    return { method_used: 'foreground', effect: 'unknown', took_focus: true }
+  }
+  const r = await router.click(MAIL, { ref: 'e8' })
+  assert.deepEqual([r.ok, r.triedBackends, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.cover],
+    [false, ['ax', 'window_event'], 'unavailable', false, 'covered', { ref: 'e9', role: 'link', label: 'Island route' }])
+  assert.deepEqual([desktop.acts(), real], [['press:ax', 'click:event'], 0])
+
+  // Nothing was clicked, so a postcondition is not read as if something had been.
+  const c = setup()
+  c.desktop.onAct = f => { if (f.method === 'ax') throw nothingToPress(); throw covered() }
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  const unread = await c.router.run({ verb: 'click', window: MAIL, target: { ref: 'e8' } }, { verify })
+  assert.deepEqual([unread.ok, unread.triedBackends, unread.error?.detail?.reason, unread.verification, checks], [false, ['ax', 'window_event'], 'covered', undefined, 0])
+
+  // A refusal that sent nothing lets the next route try, also where the intent carries a check: nothing to press
+  // is not a delivery, though the same call would be refused again.
+  const d = sessionFor()
+  d.desktop.onAct = f => { if (f.method === 'ax') throw nothingToPress(); return { method_used: f.method, effect: 'changed' } }
+  const checked = await d.session.intent(alice, { window: MAIL, verb: 'click', target: { ref: 'e8' }, expect: { ax: { role: 'button', exactName: 'Save' }, waitMs: 0 } })
+  assert.deepEqual([checked.triedBackends, d.desktop.acts()], [['ax', 'window_event'], ['press:ax', 'click:event']])
   await d.session.close()
 })
 

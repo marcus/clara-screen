@@ -1,7 +1,11 @@
 // A plain left click on a ref inside web content: which ways to try, in which order, and when to stop.
 // One way is often not enough there: the text inside a link offers no press of its own, a menu button can take a
 // press and stay closed, and a page in a background window can drop a pointer event. The rule for going on is
-// about not doing a thing twice: a way is followed by another only when it is known to have missed.
+// about not doing a thing twice: a click goes out once unless what came back says that it did nothing. "Still
+// reads closed" does not say that: a page can toggle and leave the attribute stale, answer late, or do something
+// else altogether. So after a way that was delivered another one is sent only when nothing at all was seen to
+// change for a second (the control, the keyboard focus, the app's windows and menus, the picture of the window),
+// and one further way at most.
 import CoreGraphics
 import Foundation
 
@@ -54,16 +58,17 @@ public enum ClickLadder {
 
   /// Why a rung could not be tried. Nothing that activates the control was sent for it. The raw value is the reply's.
   public enum Skip: String, Equatable {
+    /// The app is not in front, and keyboard focus is never written into an app in the background: the write can
+    /// bring it forward.
+    case notInFront = "not_in_front"
     /// The control refused keyboard focus.
     case focusRefused = "focus_refused"
-    /// Keyboard focus did not land on the control or inside it.
+    /// Keyboard focus is not on the control itself: it stayed where it was, or a part of the control holds it.
     case focusElsewhere = "focus_elsewhere"
     /// Keyboard focus is in a password field.
     case secureFocus = "secure_focus"
     /// Keys would go to another window of the app.
     case notKeyWindow = "not_key_window"
-    /// What took the focus has no key that activates it.
-    case noKey = "no_key"
     /// The element has no position in the window.
     case noPosition = "no_position"
     /// The element's middle is outside the window.
@@ -74,30 +79,69 @@ public enum ClickLadder {
     case covered
   }
 
-  /// What a control shows after a rung that was delivered.
-  public enum Seen: String, Equatable {
-    /// It says it is open now, or a menu is.
+  /// What was seen after a rung that was delivered.
+  public enum Seen: Equatable {
+    /// The control says it is open now.
     case opened
-    /// It said it was closed and still says so: the rung is known to have missed.
-    case stillClosed = "still_closed"
-    /// It does not say whether it is open, so nothing is known either way.
+    /// The control still says it is closed, and something else was seen to change: the rung took, or may have.
+    /// Nothing more is sent.
+    case changed([Basis])
+    /// The control still says it is closed and took the keyboard focus, and nothing else was seen to change. Taking
+    /// the focus is part of being pressed, so it does not show what the rung did. It is a change all the same:
+    /// nothing more is sent.
+    case focused
+    /// The control still says it is closed, nothing else was seen to change, and the picture of the window could
+    /// not be read. What cannot be read is not known to be the same, so nothing more is sent.
+    case unread
+    /// The control said it was closed and still says so, and nothing at all was seen to change: as far as
+    /// anything shows, the rung did nothing.
+    case nothing
+    /// The control does not say whether it is open, so nothing is known either way.
     case unjudged
   }
 
-  /// A control that lists AXExpanded says whether it is open. `expanded` is what it reads now; nil when it no longer
-  /// says (gone, or replaced by what it opened).
-  public static func seen(expanded: Bool?) -> Seen {
-    switch expanded {
-    case true?: .opened
-    case false?: .stillClosed
-    case nil: .unjudged
-    }
+  /// What changed besides the picture between the moment before a rung was sent and a look after it: the control's
+  /// own value, selection or enabled state, the app's keyboard focus, the app's windows on screen, and the windows
+  /// above the app layer. `above` names the last: a menu of the app's for this window, or some other panel or
+  /// pop-up that came or went.
+  public static func signs(state: Bool, focus: Bool, windows: Bool, above: Basis? = nil) -> [Basis] {
+    (state ? [.state] : []) + (focus ? [.focus] : []) + (windows ? [.windows] : []) + (above.map { [$0] } ?? [])
   }
 
-  /// How long a control is given to show that it opened before the next rung: `looks` reads, `lookGap` apart.
-  /// The first read waits too: a browser answers a press before the page has handled it.
-  public static let looks = 9
+  /// One look at a control that said it was closed, or nil to look again. `expanded` is what it reads now: nil when
+  /// it no longer says (gone, or replaced by what it opened). `changed` is what else changed since the rung was
+  /// sent (signs), and `picture` what the window's picture says at this look, nil when none was taken. `onControl`
+  /// is whether the keyboard focus that moved went to the control itself: that alone does not end the watch, since
+  /// a control takes the focus before its page has answered, but it rules out that nothing changed. Only the last
+  /// look can say that nothing changed, and only with a picture that reads the same.
+  public static func look(expanded: Bool?, changed: [Basis], onControl: Bool = false, picture: Effect.Picture?, last: Bool) -> Seen? {
+    switch expanded {
+    case true?: return .opened
+    case nil: return .unjudged
+    case false?: break
+    }
+    var changed = changed
+    if picture == .near { changed.append(.pixels) }
+    if picture == .window { changed.append(.windowPixels) }
+    let onlyTookFocus = onControl && changed == [.focus]
+    if !changed.isEmpty, !onlyTookFocus { return .changed(changed) }
+    guard last else { return nil }
+    if onlyTookFocus { return .focused }
+    return picture == .same ? .nothing : .unread
+  }
+
+  /// How long a control is watched after a rung before another one is sent: `looks` looks, `lookGap` apart, one
+  /// second in all. A page that is busy answers a press late, and a rung sent on top of that answer does the thing
+  /// twice. The watch ends at the first change, so only a rung that did nothing pays for all of it.
+  public static let looks = 20
   public static let lookGap = 0.05
+  /// The picture of the window costs a capture, so it is taken at every fourth look and at the last.
+  public static let pictureEvery = 4
+  public static func takesPicture(look: Int) -> Bool { look % pictureEvery == 0 || look >= looks }
+  /// A delivery and one further rung at most, in one click.
+  public static let deliveries = 2
+  /// How far up an element is followed: to the page it sits in, or to a ref it may be part of.
+  public static let depth = 64
 
   /// What one rung came to.
   public enum RungResult: Equatable {
@@ -108,13 +152,24 @@ public enum ClickLadder {
     case uncertain
     case delivered(Seen)
 
-    /// The reply's word for it.
+    /// The reply's word for it. A rung that was delivered is `opened`, `no_change` (nothing was seen to change) or
+    /// plain `delivered` (something else changed, or nothing says).
     public var word: String {
       switch self {
       case .skipped(let why): why.rawValue
       case .refused: "refused"
       case .uncertain: "uncertain"
-      case .delivered(let seen): seen == .unjudged ? "delivered" : seen.rawValue
+      case .delivered(.opened): "opened"
+      case .delivered(.nothing): "no_change"
+      case .delivered: "delivered"
+      }
+    }
+    /// Whether the app took it. Nil where that is not known.
+    public var delivered: Bool? {
+      switch self {
+      case .skipped, .refused: false
+      case .uncertain: nil
+      case .delivered: true
       }
     }
   }
@@ -123,7 +178,11 @@ public enum ClickLadder {
     public var rung: Rung
     public var result: RungResult
     public init(_ rung: Rung, _ result: RungResult) { self.rung = rung; self.result = result }
-    public var json: JSON { ["method": rung.rawValue, "result": result.word] }
+    public var json: JSON {
+      var j: JSON = ["method": rung.rawValue, "result": result.word]
+      if let delivered = result.delivered { j["delivered"] = delivered }
+      return j
+    }
   }
 
   public enum End: Equatable {
@@ -131,7 +190,8 @@ public enum ClickLadder {
     case delivered(Rung, Seen)
     /// A rung may have acted. Nothing more is sent, and the verdict is uncertain.
     case uncertain(Rung)
-    /// Every rung was tried, and the control still says it is closed after the last one that was delivered.
+    /// Every rung that may be sent was, the control still says it is closed, and nothing was seen to change after
+    /// any of them. The rung is the last one that was delivered.
     case stillClosed(Rung)
     /// No rung could be sent, or the app refused each one outright: the click did nothing.
     case nothingSent
@@ -157,20 +217,22 @@ public enum ClickLadder {
     }
   }
 
-  /// Walks the rungs. `attempt` sends one and says what came of it. The walk goes on only past a rung that is known
-  /// to have missed: one that could not be sent, one the app refused outright, or one that left a control that says
-  /// it is closed still closed. A delivered rung that cannot be judged ends it (pressing again another way could do
-  /// the thing twice), and so does an uncertain one.
+  /// Walks the rungs. `attempt` sends one and says what came of it. The walk goes on past a rung that was not
+  /// taken: one that could not be sent, or one the app refused outright. Past a rung that was delivered it goes on
+  /// only when nothing at all was seen to change, and then once: after `deliveries` of them it ends. A delivered
+  /// rung after which anything changed, or that cannot be judged, ends it (pressing again another way could do the
+  /// thing twice), and so does an uncertain one.
   public static func walk(_ rungs: [Rung], attempt: (Rung) throws -> RungResult) rethrows -> Outcome {
     var tried: [Tried] = []
     var closedAfter: Rung?
-    for rung in rungs {
+    var delivered = 0
+    for rung in rungs where delivered < deliveries {
       let result = try attempt(rung)
       tried.append(Tried(rung, result))
       switch result {
       case .skipped, .refused: continue
       case .uncertain: return Outcome(end: .uncertain(rung), tried: tried)
-      case .delivered(.stillClosed): closedAfter = rung
+      case .delivered(.nothing): closedAfter = rung; delivered += 1
       case .delivered(let seen): return Outcome(end: .delivered(rung, seen), tried: tried)
       }
     }

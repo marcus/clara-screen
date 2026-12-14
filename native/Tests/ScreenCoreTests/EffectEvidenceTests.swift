@@ -132,7 +132,9 @@ final class EffectEvidenceTests: XCTestCase {
     let mark = window(3, "Window Server", "StatusIndicator", CGRect(x: 1470, y: 4, width: 28, height: 28))
     let banner = window(11, "Bakery", "", CGRect(x: 656, y: 0, width: 200, height: 30))
     let backstop = window(12, "Window Server", "", CGRect(x: 0, y: 300, width: 40, height: 40))
-    XCTAssertEqual(StatusBar.chrome([mark, banner, backstop], displays: displays), [11, 12])
+    // As small as the mark and in the same place, but an app's own: something that app put there.
+    let badge = window(13, "Bakery", "", CGRect(x: 700, y: 4, width: 28, height: 28))
+    XCTAssertEqual(StatusBar.chrome([mark, banner, backstop, badge], displays: displays), [11, 12, 13])
     XCTAssertTrue(StatusBar.isStatusWindow(mark, bars: [], displays: displays))
     XCTAssertFalse(StatusBar.isStatusWindow(bar, bars: [bar.frame], displays: displays), "the bar itself is not a status window")
   }
@@ -241,6 +243,32 @@ final class EffectEvidenceRunnerTests: XCTestCase {
     XCTAssertEqual(mac.probes.count, 1)
   }
 
+  func testANewTitleIsNotLookedPastForAPictureThatReadsTheSame() throws {
+    // An order board that counts its clicks in the window's title and paints nothing for a loaf that is marked
+    // already. The picture reads the same at every look, and the reply itself carries the new title.
+    mac.probes = [still, still, still, still]
+    onUp { [unowned self] in mac.windows[7]!.title = "Orders: 9 clicks" }
+    let counted = try act(.click, at)
+    XCTAssertEqual(verdict(counted), "changed title")
+    XCTAssertEqual(counted["window_title"] as? String, "Orders: 9 clicks")
+    // The same for a click by ref that goes as a pointer event, since a text offers no press.
+    mac.probes = [still, still, still, still]
+    onUp { [unowned self] in mac.windows[7]!.title = "Orders: 10 clicks" }
+    XCTAssertEqual(verdict(try act(.click, ref("loaf"))), "changed title")
+    // Nothing that was looked at changed: no effect, as before, and no title in the reply.
+    mac.probes = [still, still, still, still]
+    mac.onPost = nil
+    let none = try act(.click, at)
+    XCTAssertEqual(verdict(none), "no_effect pixels")
+    XCTAssertNil(none["window_title"])
+    // A picture that changed says so itself. The new title is in the reply and adds nothing to the verdict.
+    mac.probes = [still, painted]
+    onUp { [unowned self] in mac.windows[7]!.title = "Orders: 11 clicks" }
+    let both = try act(.click, at)
+    XCTAssertEqual(verdict(both), "changed pixels")
+    XCTAssertEqual(both["window_title"] as? String, "Orders: 11 clicks")
+  }
+
   func testAPointClickAccessibilityPressedIsReadAtWhatItPressed() throws {
     mac.candidates = [("glaze", mac.nodes["glaze"]!, false, false, 7)]
     mac.onPress = { [unowned self] e in mac.values[e] = "1" }
@@ -341,14 +369,15 @@ final class EffectEvidenceRunnerTests: XCTestCase {
 
   func testFocusTheLadderMovedItselfIsNotEvidenceForItsPointerEvent() throws {
     page()
-    // The press is refused outright. Focus lands on something inside the button that takes no key, so the click
-    // goes on as a pointer event, which the page drops.
+    // The browser is in front and the press is refused outright. Focus lands on a part of the button, which gets
+    // no key, so the click goes on as a pointer event, which the page drops.
+    mac.front = 200
     mac.performResults["AXPress"] = .unsupported("AXError -25206")
     mac.onFocus = { [unowned self] _ in mac.focused = "ink" }
     mac.probes = [still, still]
     let r = try act(.click, ref("order"))
     XCTAssertEqual(r["method_used"] as? String, "event")
-    XCTAssertEqual((r["tried"] as? [JSON])?.map { "\($0["method"] ?? "") \($0["result"] ?? "")" }, ["ax refused", "ax_focus_key no_key"])
+    XCTAssertEqual((r["tried"] as? [JSON])?.map { "\($0["method"] ?? "") \($0["result"] ?? "")" }, ["ax refused", "ax_focus_key focus_elsewhere"])
     XCTAssertEqual(verdict(r), "no_effect pixels", "the keyboard was on the button before the pointer event and still is")
   }
 
@@ -362,13 +391,17 @@ final class EffectEvidenceRunnerTests: XCTestCase {
     // Its own state says it opened.
     mac.onPress = { [unowned self] e in mac.states[e]!.expanded = true }
     XCTAssertEqual(verdict(try act(.click, ref("size"))), "changed state")
-    // It still reads closed and a menu of the app's is open: a pop-up whose list is a menu.
+    // It still reads closed and a menu of the app's is open: a pop-up whose list is a menu, which is a window above
+    // the app layer. The verdict names the menu, and the reply the window.
     mac.states["size"] = AXState(expanded: false)
     mac.nodes["menu"] = NodeInfo(role: "AXMenu")
-    mac.onPress = { [unowned self] _ in mac.openMenuElement = "menu" }
-    XCTAssertEqual(verdict(try act(.click, ref("size"))), "changed menu")
+    mac.onPress = { [unowned self] _ in mac.chrome.insert(6262); mac.openMenuElement = "menu" }
+    let listed = try act(.click, ref("size"))
+    XCTAssertEqual(verdict(listed), "changed menu chrome")
+    XCTAssertEqual(listed["chrome_opened"] as? [Int], [6262])
+    XCTAssertEqual(listed["still_closed"] as? Bool, true, "the control never said it opened")
     // It opened while the ladder looked and reads closed again once things settled: what was seen stands.
-    mac.openMenuElement = nil
+    mac.openMenuElement = nil; mac.chrome = []
     var pauses = 0
     mac.onPress = { [unowned self] e in mac.states[e]!.expanded = true; pauses = 0 }
     mac.onPause = { [unowned self] in pauses += 1; if pauses >= 2 { mac.states["size"]!.expanded = false } }

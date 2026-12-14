@@ -1417,16 +1417,23 @@ public enum AXTree {
   /// it carries no coordinates. A click by point on one goes as a pointer event at that point.
   static let canvasRoles: Set<String> = ["AXImage"]
 
+  /// Whether an element is a page's canvas. An image of a page that names a source of its own (AXURL: an `<img>`
+  /// in both browsers) is a picture with a click handler, and keeps its press. One that names none is drawn by the
+  /// page: a canvas.
+  public static func isCanvas(role: String, inPage: @autoclosure () -> Bool, listsURL: @autoclosure () -> Bool) -> Bool {
+    canvasRoles.contains(role) && inPage() && !listsURL()
+  }
+
   /// A right click picks an element only with `showMenu` (method ax): AXShowMenu opened a modal context menu that
-  /// stole focus in TextEdit, while a window-targeted right-click event works in the background. `inPage` says
-  /// whether a candidate sits in web content, where an image is never pressed for a point on it.
+  /// stole focus in TextEdit, while a window-targeted right-click event works in the background. `canvas` says
+  /// whether a candidate is a page's canvas (isCanvas), which is never pressed for a point on it.
   public static func pick(_ candidates: [(info: NodeInfo, selectable: Bool, focusable: Bool)], right: Bool, showMenu: Bool = false,
-                          inPage: (Int) -> Bool = { _ in false }) -> (index: Int, how: PointPick)? {
+                          canvas: (Int) -> Bool = { _ in false }) -> (index: Int, how: PointPick)? {
     if right, !showMenu { return nil }
     for (i, c) in candidates.enumerated() where c.info.enabled {
       if right, c.info.actions.contains("AXShowMenu") { return (i, .showMenu) }
       if !right, c.info.actions.contains("AXPress"), !containerRoles.contains(c.info.role),
-         !(canvasRoles.contains(c.info.role) && inPage(i)) { return (i, .press) }
+         !canvas(i) { return (i, .press) }
     }
     if right { return nil }
     for (i, c) in candidates.enumerated() where c.info.enabled && c.info.role == "AXRow" && c.selectable { return (i, .select) }

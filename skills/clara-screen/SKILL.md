@@ -114,9 +114,13 @@ Group dependent actions in one `desktop_batch` with `holdForeground: true`. Put 
 
 ## Click inside a web page
 
-Click page text or an icon by its ref. The helper presses the link or button around it and names it in `acted`. If a pop-up or a menu button stays closed, it tries keyboard focus plus the control's key, then a background pointer event. `methodUsed` names the way that answered (`ax`, `ax_focus_key` or `event`) and `tried` lists the ways before it.
+Click page text or an icon by its ref. The helper presses the link or button around it and names it in `acted`. A click goes out once. If a pop-up or a menu button still reads closed and nothing at all changed in the window for a second, the helper sends one more way: the control's key when the app is in front, otherwise a background pointer event. `methodUsed` names the way that answered (`ax`, `ax_focus_key` or `event`) and `tried` lists the ways before it, each with `delivered`.
 
-A refusal with `reason: "still_closed"` means the control still reads closed after every background way in `tried`. Retry once with `method: "foreground"`. A failed press with no `reason` may have happened. Read the element before sending anything else.
+`stillClosed: true` on a reply means the click was delivered and the control still reads closed. `basis` says what else changed. Read the window before sending anything: a second click can close what the first one opened.
+
+A refusal with `reason: "still_closed"` means each way in `tried` was delivered and nothing in the window was seen to change. Read the window, then decide. `method: "foreground"` is the way not tried. A refusal with `reason: "covered"` names what is over the ref in `detail.cover`: click that ref if it is what you mean, or scroll the target clear of it. A failed press with no `reason` may have happened. Read the element before sending anything else.
+
+A background click writes no keyboard focus and sends no key. `tookFocus` says whether the app came forward anyway, and `focusRestored` whether the front went back.
 
 On a canvas, such as a spreadsheet grid or a drawing, click by point. That click is always a pointer event at the point.
 

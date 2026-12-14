@@ -98,13 +98,17 @@ public extension Effect {
 
   /// Compares the two captures of an effect probe. The region around the point is colour when it is the size of
   /// one (so a thin selection outline shows) and grayscale otherwise; the thumbnail of the window is grayscale.
-  static func picture(before: (thumb: [UInt8], region: [UInt8]), after: (thumb: [UInt8], region: [UInt8])) -> Picture {
+  /// With `whole`, the captures read the same only when both parts could be compared: a window that changed size
+  /// between them is not known to look the same.
+  static func picture(before: (thumb: [UInt8], region: [UInt8]), after: (thumb: [UInt8], region: [UInt8]),
+                      whole: Bool = false) -> Picture {
     let window = differs(before.thumb, after.thumb)
     let near = before.region.count == rgbRegionBytes
       ? differsRGB(before.region, after.region) : differs(before.region, after.region, fraction: 0.01)
     if near == true { return .near }
     if window == true { return .window }
-    return window == nil && near == nil ? .unreadable : .same
+    let unread = whole ? window == nil || near == nil : window == nil && near == nil
+    return unread ? .unreadable : .same
   }
 
   /// A focus act's verdict. The element's own focus flag turning on is a change, and so is the app's keyboard

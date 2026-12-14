@@ -54,8 +54,21 @@ export interface HelperPort {
 /** The ways a click was tried, from a reply or a refusal; undefined when the helper named none. */
 const triedOf = (raw: unknown): ActResult['tried'] => {
   if (!Array.isArray(raw)) return undefined
-  const out = raw.flatMap(t => t && typeof t.method === 'string' && typeof t.result === 'string' ? [{ method: t.method as string, result: t.result as string }] : [])
+  const out = raw.flatMap(t => t && typeof t.method === 'string' && typeof t.result === 'string'
+    ? [{ method: t.method as string, result: t.result as string, ...(typeof t.delivered === 'boolean' ? { delivered: t.delivered as boolean } : {}) }] : [])
   return out.length ? out : undefined
+}
+
+/** What a refused click found over its target: a role, a name, and a ref to click it on purpose. */
+const coverOf = (raw: unknown): { ref?: string; role?: string; label?: string } | undefined => {
+  if (!raw || typeof raw !== 'object') return undefined
+  const c = raw as Record<string, unknown>
+  const out = {
+    ...(typeof c.ref === 'string' ? { ref: c.ref } : {}),
+    ...(typeof c.role === 'string' ? { role: c.role } : {}),
+    ...(typeof c.label === 'string' ? { label: c.label } : {}),
+  }
+  return Object.keys(out).length ? out : undefined
 }
 
 const HELPER_CODES: ReadonlySet<string> = new Set<ScreenErrorCode>([
@@ -145,6 +158,7 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.title === 'string' ? { title: message.title } : {}),
       ...(typeof message.fallback === 'string' ? { fallback: message.fallback } : {}),
       ...(triedOf(message.tried) ? { tried: triedOf(message.tried) } : {}),
+      ...(coverOf(message.cover) ? { cover: coverOf(message.cover) } : {}),
       ...(typeof message.system_chrome === 'boolean' ? { systemChrome: message.system_chrome } : {}),
       // A window lease another client holds: who, and when its hold lapses unless it is renewed.
       ...(typeof message.held_by === 'string' ? { holderId: message.held_by } : {}),
@@ -722,6 +736,7 @@ export class HelperClient {
       ...(blockedBy ? { blockedBy } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label, ...(reply.acted.secure === true ? { secure: true } : {}) } } : {}),
       ...(tried ? { tried } : {}),
+      ...(reply.still_closed === true ? { stillClosed: true } : {}),
       ...(basis ? { basis } : {}),
       ...(choice ? { choice } : {}),
       ...(reply.raised === true ? { raised: true } : {}),
