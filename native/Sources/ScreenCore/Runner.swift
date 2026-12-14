@@ -2404,7 +2404,7 @@ public final class Runner<P: Platform> {
       }
       if let other = platform.focusedElement(pid: w.pid), other != e, platform.elementWindowIDs(other).contains(w.id),
          let otherInfo = platform.info(other) {
-        if otherInfo.secure { throw Self.focusOnPassword(w, info, foreground: foreground) }
+        if otherInfo.secure { throw Self.focusOnPassword(w, info) }
         if AXTree.textRoles.contains(otherInfo.role) { rival = (other, otherInfo, platform.value(other)) }
       }
     }

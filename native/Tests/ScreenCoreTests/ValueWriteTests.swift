@@ -285,7 +285,7 @@ final class ValueWriteTests: XCTestCase {
     mac.values = ["field": "old", "other": "Ada"]
     let e = error { try self.set("field", "Window seat", .ax) }
     XCTAssertEqual(e?.code, .failed)
-    XCTAssertEqual(e?.retryable, true, "nothing changed, so the same call or another way is safe")
+    XCTAssertEqual(e?.retryable, false, "the same call would be ignored again; the refusal names the other way")
     XCTAssertEqual(e?.extra["reason"] as? String, "write_ignored")
     XCTAssertTrue(e?.detail.contains("method auto or event") == true, e?.detail ?? "")
     XCTAssertTrue(e?.detail.contains("read the page too") == true, "where it went in the page could not be told")
@@ -318,21 +318,26 @@ final class ValueWriteTests: XCTestCase {
     selectAllInTheMenu()
     mac.onPaste = { _ in "Edit > Paste" }
     let e = error { try self.set("field", "Window seat") }
-    XCTAssertEqual(e?.code, .needsForeground)
-    XCTAssertEqual(e?.retryable, true)
-    XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
+    // The window in front would be stopped the same way, so this is not a call to send again, there or here.
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(e?.extra["focus_press"] as? Bool, true)
     XCTAssertTrue(e?.detail.contains("a password field") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.hasSuffix("nothing was written. Click \(AXTree.shortRole("AXTextField")) \"Cabin note\" first, then send the value again") == true, e?.detail ?? "")
+    XCTAssertFalse(e?.detail.contains("foreground") ?? true, "the foreground is not a way out")
     XCTAssertFalse(e?.detail.contains("Window seat") ?? true)
     XCTAssertFalse(e?.detail.contains("Passphrase") ?? true, "a password field is not named by its label either")
     XCTAssertEqual(writes, ["perform field AXPress"], "the press went, and nothing was written, pasted or typed")
     XCTAssertTrue(mac.posted.isEmpty)
     XCTAssertNil(mac.values["pw"])
-    // With the window in front it is still not written.
+    // With the window in front it is still not written, and the answer is the same one.
     try foregroundLease()
     mac.log = []
     let front = error { try self.set("field", "Window seat", .foreground) }
     XCTAssertEqual(front?.code, .failed)
-    XCTAssertEqual(front?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertEqual(front?.retryable, false)
+    XCTAssertEqual(front?.extra["reason"] as? String, "secure_field")
     XCTAssertEqual(writes, ["perform field AXPress"])
     // A password field in another window of the app is not this page's focus.
     mac.elementWindows["pw"] = 8
@@ -342,23 +347,25 @@ final class ValueWriteTests: XCTestCase {
 
   // MARK: 4. a write that is ignored, by role
 
-  func testAnIgnoredWriteWithNothingElseSentIsARefusalThatCanBeSentAgain() {
+  func testAnIgnoredWriteWithNothingElseSentNamesAnotherWayAndIsNotOneToSendAgain() {
     mac.ignoreSetValue = true
     mac.values = ["field": "old", "volume": "0.5", "aisle": "0"]
     let field = error { try self.set("field", "new", .ax) }
     XCTAssertEqual(field?.code, .failed)
-    XCTAssertEqual(field?.retryable, true)
+    XCTAssertEqual(field?.retryable, false, "sent, and seen to change nothing: the same call would be ignored again")
     XCTAssertEqual(field?.extra["reason"] as? String, "write_ignored")
     XCTAssertTrue(field?.detail.hasPrefix("\(AXTree.shortRole("AXTextField")) \"Cabin note\" did not take the value") == true, field?.detail ?? "")
+    XCTAssertTrue(field?.detail.hasSuffix("send it with method auto or event, which can type it") == true, field?.detail ?? "")
     // A slider is given both kinds of value and says what else there is.
     let slider = error { try self.set("volume", "0.8") }
     XCTAssertEqual(slider?.code, .failed)
-    XCTAssertEqual(slider?.retryable, true)
+    XCTAssertEqual(slider?.retryable, false)
     XCTAssertEqual(slider?.extra["reason"] as? String, "write_ignored")
     XCTAssertTrue(slider?.detail.contains("increment and decrement") == true, slider?.detail ?? "")
     XCTAssertEqual(mac.log.filter { $0.contains("volume") && $0.hasPrefix("set") }, ["set volume 0.8", "set-other volume 0.8"])
     // A checkbox that keeps its state names the verbs that press it.
     let box = error { try self.set("aisle", "true") }
+    XCTAssertEqual(box?.retryable, false)
     XCTAssertEqual(box?.extra["reason"] as? String, "write_ignored")
     XCTAssertTrue(box?.detail.contains("check or uncheck") == true, box?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty)
@@ -485,6 +492,39 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertEqual(r["method_used"] as? String, "event")
     XCTAssertEqual(mac.values["seats"], "15")
+  }
+
+  func testAStepperFieldThatRefusesTheKeyboardGetsNoSelectAllAndNoKey() {
+    mac.values["seats"] = "3"
+    mac.refusesFocus = ["seats"]
+    selectAllInTheMenu()
+    keysLand { "seats" }
+    let e = error { try self.set("seats", "15", .event) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_refused", "nothing was sent, and the refusal says why")
+    XCTAssertEqual(e?.detail, "the element refused focus; no key was sent. Click it first: keys sent with no target then go to it")
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values["seats"], "3")
+  }
+
+  func testARepairThatWouldEndTheSameWayEveryTimeIsNotCalledSafeToSendAgain() {
+    // The writes are ignored, and the keys cannot follow: the stepper reports no text selection, so nothing it
+    // holds can be selected and typed over. The same call would get there again.
+    mac.ignoreSetValue = true
+    mac.values["seats"] = "3"
+    mac.focused = "seats"
+    selectAllInTheMenu()
+    mac.selectionCovered = { _ in nil }
+    let e = error { try self.set("seats", "15") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "selection_unconfirmed", "what stopped the keys is the reason")
+    XCTAssertTrue(e?.detail.contains("did not take the accessibility write, and it could not be typed instead") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.contains("increment and decrement") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
   }
 
   // MARK: 6. a text view
