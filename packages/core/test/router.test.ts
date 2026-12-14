@@ -7188,13 +7188,14 @@ test('a lost first pointer reply keeps its view and takes focus evidence from ha
     desktop.request = async (op, fields) => {
       const reply = await request(op, fields)
       if (op === 'pointer_step') throw new ScreenRefusal('timeout', 'Lost first reply', { retryable: true, detail: { reason: 'lost_reply' } })
-      if (op === 'lease_clear') return { focus_restored: restored }
+      // A helper that left the front as it is says why, and the reason comes with the false.
+      if (op === 'lease_clear') return { focus_restored: restored, ...(restored === false ? { focus_note: 'another app is in front now' } : {}) }
       return reply
     }
     const roi = { x: 120, y: 50, width: 400, height: 200 }
     const check = (detail: Record<string, unknown>) => {
-      assert.deepEqual([detail.reason, detail.partialDelivery, detail.tookFocus, detail.focusRestored],
-        ['lost_reply', press || undefined, restored === undefined ? null : true, restored ?? null])
+      assert.deepEqual([detail.reason, detail.partialDelivery, detail.tookFocus, detail.focusRestored, detail.focusNote],
+        ['lost_reply', press || undefined, restored === undefined ? null : true, restored ?? null, restored === false ? 'another app is in front now' : undefined])
       assert.deepEqual((detail.view as { requestedRoi: unknown }).requestedRoi, roi)
     }
     await assert.rejects(session.vla(alice, { window: MAIL, foreground: true, instruction: 'Drag', roi }), (error: ScreenRefusal) => {

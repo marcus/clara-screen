@@ -523,6 +523,8 @@ export class HelperClient {
   hiddenBundles: string[] = []
   visibleBundles: string[] = []
   systemChrome: boolean
+  /** What `lease_clear` said beside its answer, by lease, until `handbackNote` reads it. */
+  private handbackNotes = new Map<string, string>()
   constructor(port: HelperPort, options: HelperClientOptions = {}) { this.port = port; this.systemChrome = options.systemChrome !== false }
 
   request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
@@ -716,7 +718,17 @@ export class HelperClient {
   }
   async leaseClear(lease: string): Promise<boolean | undefined> {
     const reply = await this.request('lease_clear', { lease }, 2_000)
+    if (typeof reply.focus_note === 'string' && reply.focus_note) this.handbackNotes.set(lease, reply.focus_note)
     return typeof reply.focus_restored === 'boolean' ? reply.focus_restored : undefined
+  }
+  /**
+   * Why the helper left the front as it is when it ended `lease`: the `focus_note` beside a false `focus_restored`.
+   * For one, the app opened a window of its own during the hold, and the keyboard was left in it. Read once.
+   */
+  handbackNote(lease: string): string | undefined {
+    const note = this.handbackNotes.get(lease)
+    this.handbackNotes.delete(lease)
+    return note
   }
 
   async streamStart(options: StreamStartOptions): Promise<StreamInfo> {

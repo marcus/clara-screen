@@ -568,6 +568,23 @@ test('what the helper says of how an act went has a field of its own, and a valu
   assert.equal(odd.raw.raised, 'yes')
 })
 
+test('lease_clear says whether the front is as it was, and the helper\'s reason for leaving it is kept beside the answer', async () => {
+  // A helper that left the key window where the app put it says why (focus_note). The answer stays a boolean, as
+  // callers know it. The reason is kept by lease and read once by whoever reports the hand-back.
+  const note = 'window 17 has the keyboard now (the app opened it, or the user chose it), so it was left there'
+  const replies: Record<string, HelperReply> = {
+    left: { focus_restored: false, focus_note: note }, failed: { focus_restored: false }, back: { focus_restored: true }, untouched: {},
+    odd: { focus_restored: false, focus_note: 17 } as HelperReply, empty: { focus_restored: false, focus_note: '' },
+  }
+  const client = new HelperClient(new MemoryHelper((op, fields) => op === 'lease_clear' ? replies[fields.lease as string]! : {}))
+  const ended: Record<string, [boolean | undefined, string | undefined]> = {}
+  for (const lease of Object.keys(replies)) ended[lease] = [await client.leaseClear(lease), client.handbackNote(lease)]
+  assert.deepEqual(ended, {
+    left: [false, note], failed: [false, undefined], back: [true, undefined], untouched: [undefined, undefined], odd: [false, undefined], empty: [false, undefined],
+  })
+  assert.equal(client.handbackNote('left'), undefined, 'read once')
+})
+
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
   let seq = 0
   const port = new MemoryHelper((op, fields) => {

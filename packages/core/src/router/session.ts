@@ -886,11 +886,11 @@ function focusAudit(from: { focusClick?: unknown; focusConfirmed?: unknown } | u
   return { ...(from?.focusClick === true ? { focusClick: true as const } : {}), ...(from?.focusConfirmed === false ? { focusConfirmed: false as const } : {}) }
 }
 
-function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined, detail?: Record<string, unknown>): void {
+function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | undefined, detail?: Record<string, unknown>): void {
   // Either boolean from lease_clear confirms a take, even if the pointer reply was lost.
   // A held lease or no take leaves the surface's explicit null or earlier evidence intact.
-  if (restored === undefined) return
-  const focus = { tookFocus: true, focusRestored: restored }
+  if (handback === undefined) return
+  const focus = { tookFocus: true, ...handback }
   if (detail) Object.assign(detail, focus)
   const taken = results.filter(result => result.tookFocus)
   if (!taken.length && results.length) taken.push(results.at(-1)!)
@@ -910,6 +910,8 @@ function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
 }
 
 type LeaveForeground = () => Promise<boolean | undefined>
+/** A foreground hand-back as a reply reports it: the helper's answer, and its reason beside a false when it gave one. */
+export interface HandbackFields { focusRestored: boolean; focusNote?: string }
 /** One batch of a caller: the foreground lease it took, and the pictures taken while it runs. */
 interface ForegroundHold { depth: number; looks: Set<string>; owned?: Lease; /** Windows the caller closed itself while holding. */ closed?: Set<number> }
 
@@ -948,6 +950,8 @@ export class DesktopSession {
   /** The foreground lease each `enterForeground` gave, by the function it returned. */
   private entered = new WeakMap<LeaveForeground, Lease>()
   private windowCache = new Map<number, { info: WindowInfo; at: number }>()
+  /** Why the helper left the front as it is when a caller's last foreground lease ended, by caller id. */
+  private handbackNotes = new Map<string, string>()
   private lastUserInput?: number
   /**
    * When the owner last used a window, as far as the helper said: a click, a scroll, a key, or the pointer over it
@@ -1875,6 +1879,24 @@ export class DesktopSession {
     this.handbacks.set(lease, pending)
     this.clearing.set(lease.key, { lease, result: pending })
     void pending.then(() => { if (this.clearing.get(lease.key)?.result === pending) this.clearing.delete(lease.key) })
+    // Registered here, so it has run by the time whoever released the lease reads the answer.
+    if (lease.key === 'foreground') void pending.then(() => this.keepHandbackNote(lease))
+  }
+
+  private keepHandbackNote(lease: Lease): void {
+    const note = this.registry.helper?.handbackNote(lease.id)
+    if (note === undefined) this.handbackNotes.delete(lease.caller.id)
+    else this.handbackNotes.set(lease.caller.id, note)
+  }
+
+  /**
+   * A foreground hand-back as a reply reports it, for the answer `release` just gave `caller`: `focusRestored`, and
+   * beside a false the helper's reason when it gave one (`focusNote`). A front left where the app or the person put
+   * it is no failure: a command that opens a window of its app's own leaves the keyboard there, and the note says so.
+   */
+  handback(caller: Caller, restored: boolean): HandbackFields {
+    const note = restored ? undefined : this.handbackNotes.get(caller.id)
+    return { focusRestored: restored, ...(note !== undefined ? { focusNote: note } : {}) }
   }
 
   /**
@@ -2785,7 +2807,7 @@ export class DesktopSession {
       if (result && foreground) {
         // Older helpers put a provisional false on every foreground act. Handback happens at lease clear.
         if (restored !== undefined) {
-          result.focusRestored = restored
+          Object.assign(result, this.handback(caller, restored))
           result.raw = { ...result.raw, focus_restored: restored }
         } else if (result.methodUsed === 'foreground') {
           delete result.focusRestored
@@ -2911,7 +2933,7 @@ export class DesktopSession {
     } finally {
       try { await surface?.close?.() } catch { /* the stream ends on its own when idle */ }
       const restored = await leave?.()
-      if (foreground) noteVlaHandback(results, restored, refusal)
+      if (foreground) noteVlaHandback(results, restored === undefined ? undefined : this.handback(caller, restored), refusal)
     }
   }
 
@@ -3012,9 +3034,9 @@ export class DesktopSession {
           guardedLeave = undefined
           if (step === 'vla+foreground') {
             receipt.detail ??= { tookFocus: false, focusRestored: null }
-            noteVlaHandback(receipt.detail.vla ?? [], restored, receipt.detail)
+            noteVlaHandback(receipt.detail.vla ?? [], restored === undefined ? undefined : this.handback(caller, restored), receipt.detail)
           } else if (restored !== undefined) {
-            receipt.detail = { ...receipt.detail, focusRestored: restored }
+            receipt.detail = { ...receipt.detail, ...this.handback(caller, restored) }
           }
         }
       },

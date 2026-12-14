@@ -47,7 +47,7 @@ export function vlaFocus(results: VlaRunResult[]) {
   const restored = results.findLast(r => typeof r.focusRestored === 'boolean') ?? results.find(r => r.focusRestored === null)
   return {
     ...(results.some(r => r.tookFocus !== undefined) ? { tookFocus: results.some(r => r.tookFocus) } : {}),
-    ...(restored ? { focusRestored: restored.focusRestored } : {}),
+    ...(restored ? { focusRestored: restored.focusRestored, ...(restored.focusNote !== undefined ? { focusNote: restored.focusNote } : {}) } : {}),
   }
 }
 

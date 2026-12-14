@@ -1464,42 +1464,57 @@ public final class Runner<P: Platform> {
 
   /// Makes `k.over` its app's key window again, as a hold ends. Only while the app is still in front with the window
   /// the agent raised (or a sheet of it) as its key window, and the user did nothing since that could have chosen
-  /// another window. True when it is the key window afterwards.
-  private func keyWindowBack(_ k: KeyBack) -> Bool {
-    guard platform.focusedPid() == k.pid, let key = platform.focusedWindow(pid: k.pid) else { return false }
-    if key == k.over { return true }
-    guard key == k.raised || (platform.window(k.raised).map { platform.ownsFocusedWindow($0) } ?? false),
-          leases.foregroundLease == nil, leases.switchInput(since: k.at, front: k.pid, target: k.pid) == .none,
-          let over = platform.window(k.over), !over.minimized else { return false }
+  /// another window. Restored when it is the key window afterwards. Where it is not, the note says why, for the
+  /// caller: most often the window was left where the app or the user put it, which is no failure of the hand-back.
+  private func keyWindowBack(_ k: KeyBack) -> ForegroundHandback {
+    func left(_ why: String) -> ForegroundHandback { ForegroundHandback(restored: false, note: why) }
+    guard platform.focusedPid() == k.pid else { return left("another app is in front now, so the key window was left as it is") }
+    guard let key = platform.focusedWindow(pid: k.pid) else { return left("the app no longer says which window has the keyboard, so none was raised") }
+    if key == k.over { return ForegroundHandback(restored: true) }
+    guard key == k.raised || (platform.window(k.raised).map { platform.ownsFocusedWindow($0) } ?? false) else {
+      return left("window \(key) has the keyboard now (the app opened it, or the user chose it), so it was left there")
+    }
+    guard leases.foregroundLease == nil else { return left("another foreground hold began, so the key window was left to it") }
+    guard leases.switchInput(since: k.at, front: k.pid, target: k.pid) == .none else {
+      return left("the user clicked or typed in the app during the hold, so the key window was left as it is")
+    }
+    guard let over = platform.window(k.over), !over.minimized else {
+      return left("the window that had the keyboard (window \(k.over)) is closed or minimized, so it was not raised")
+    }
     _ = platform.raise(window: over)
     platform.pause(0.15)
-    return platform.focusedWindow(pid: k.pid) == k.over
+    if platform.focusedWindow(pid: k.pid) == k.over { return ForegroundHandback(restored: true) }
+    return left("window \(k.over) was raised and did not take the keyboard back")
   }
 
   /// Restore the previous app unless the user switched away or clicked into the agent's app, and then the window
   /// that was the key window there, when the agent raised another window of that app over it (keyWindowBack).
   /// Notify the user when a lease took the foreground or received explicit approval.
   @discardableResult
-  public func foregroundEnded(_ l: Lease) -> Bool? {
+  public func foregroundEnded(_ l: Lease) -> Bool? { foregroundHandback(l).restored }
+
+  /// `foregroundEnded` with its words: whether the front is as it was, and, where the hand-back stopped at the app's
+  /// key window, why. The lease_clear reply carries both.
+  public func foregroundHandback(_ l: Lease) -> ForegroundHandback {
     // Before anything else: a dropped or expired lease never leaves a button held down.
     if l.foreground { releasePointer(forLease: l.id) }
-    guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return nil }
-    guard h.took || h.keyBack != nil || h.approved else { return nil }
+    guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return ForegroundHandback() }
+    guard h.took || h.keyBack != nil || h.approved else { return ForegroundHandback() }
     defer { platform.notifyForegroundDone(agent: h.agent, reason: h.reason) }
-    guard h.took || h.keyBack != nil else { return nil }
-    guard !platform.isLocked() else { return false }
-    func keyBack() -> Bool { h.keyBack.map(keyWindowBack) ?? true }
+    guard h.took || h.keyBack != nil else { return ForegroundHandback() }
+    guard !platform.isLocked() else { return ForegroundHandback(restored: false) }
+    func keyBack() -> ForegroundHandback { h.keyBack.map(keyWindowBack) ?? ForegroundHandback(restored: true) }
     guard h.took else { return keyBack() }
-    guard let back = h.back, let brought = h.brought else { return false }
+    guard let back = h.back, let brought = h.brought else { return ForegroundHandback(restored: false) }
     let front = platform.focusedPid()
     if front == back { return keyBack() }
     if front == brought, leases.foregroundLease == nil,
        leases.switchInput(since: h.tookAt ?? .distantPast, front: back, target: brought) == .none {
       _ = platform.activate(pid: back)
       platform.pause(0.15)
-      return platform.focusedPid() == back && keyBack()
+      return platform.focusedPid() == back ? keyBack() : ForegroundHandback(restored: false)
     }
-    return false
+    return ForegroundHandback(restored: false)
   }
 
   // MARK: live pointer (pointer_step, pointer_release)
