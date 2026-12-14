@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
-import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, callerColour, decodeVla, encodeVla } from '../../core/src/index.ts'
+import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, callerColour, decodeVla, encodeVla, parseAxText } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
@@ -1517,6 +1517,88 @@ test('an exact-name act uses a fresh unique ref and generation, never asks for f
   rt.session.close()
 })
 
+test('a named act says which element it found, and tells none from several with the lines of the candidates', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const press = { act: 'press', window: 11, target: 'name:Book' }
+  // A ferry timetable with a Book button on every sailing.
+  const lines = Array.from({ length: 10 }, (_, i) => `e${40 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`)
+  const read = { generation: 7, cached: false, truncated: false }
+  helper.tree = () => ({ ...read, text: lines[2], refs: 1, unique_ref: 'e42' })
+  const done = await callTool(rt, 'desktop_act', press) as any
+  assert.deepEqual(done.found, { ref: 'e42', line: lines[2] }, 'the ref it resolved to and the line it stands on')
+  assert.deepEqual(helper.of('act').map(f => f.target), [{ ref: 'e42' }])
+  // A batch that leaves out the raw reply keeps it.
+  const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: press }] }) as any
+  assert.deepEqual([batch.results[0].result.found.ref, 'raw' in batch.results[0].result], ['e42', false])
+
+  helper.tree = () => ({ ...read, text: lines.join('\n'), refs: 10 })
+  const several = await refusal(callTool(rt, 'desktop_act', press))
+  assert.deepEqual([several.code, several.message], ['stale_ref', '10 elements are named "Book". Aim at one by its ref, or narrow by role.'])
+  assert.deepEqual(several.detail, { window: 11, matches: 10, truncated: false, candidates: lines.slice(0, 8) })
+  helper.tree = () => ({ ...read, text: lines.slice(0, 2).join('\n'), refs: 2 })
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { ...press, target: { exactName: 'Book', role: 'AXButton' } }))).message, '2 elements are named "Book" with role AXButton. Aim at one by its ref.')
+  helper.tree = () => ({ ...read, text: '', refs: 0 })
+  const none = await refusal(callTool(rt, 'desktop_act', press))
+  assert.deepEqual([none.code, none.message, none.detail], ['stale_ref', 'No element is named "Book". An exact name is the whole label, in the same case. Read the window for what is there.', { window: 11, matches: 0, truncated: false }])
+  // A read that was cut short cannot say either, and is refused in the words it always was.
+  helper.tree = () => ({ ...read, text: `${lines[0]}\n… truncated at 8192 bytes; use query, role, ref, or raise maxBytes`, refs: 1, truncated: true })
+  const cut = await refusal(callTool(rt, 'desktop_act', press))
+  assert.deepEqual([cut.code, cut.message, cut.detail], ['stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', { window: 11, matches: 1, truncated: true, candidates: [lines[0]] }])
+  assert.equal(helper.of('act').length, 2, 'nothing was pressed for a name that is not one element')
+  rt.session.close()
+})
+
+test('an intent target takes exactName in every spelling, and a name that fits several comes back with its candidates', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const lines = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press @12,13 14×14']
+  helper.tree = f => f.exact_name
+    ? { text: lines.filter(l => l.includes(`"${f.exact_name}"`)).join('\n'), refs: lines.filter(l => l.includes(`"${f.exact_name}"`)).length, generation: 3, cached: false, truncated: false, ...(f.exact_name === 'close' ? { unique_ref: 'e12' } : {}) }
+    : { text: lines.join('\n'), refs: 3, generation: 3, truncated: false }
+
+  // The spellings: JSON on the command line, a string with the key in front, an object over MCP.
+  const json = toolCall(['intent', 'click'], { window: '11', target: '{"exactName":"close","role":"AXButton"}' })
+  assert.deepEqual(json.args.target, { exactName: 'close', role: 'AXButton' })
+  assert.deepEqual(toolCall(['intent', 'click'], { window: '11', target: 'exactName: close ' }).args.target, { exactName: 'close' })
+  for (const target of [json.args.target, 'exactName:close', { exactName: 'close' }]) {
+    const result = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target }) as any
+    assert.deepEqual([result.ok, result.backendUsed, result.detail.ref], [true, 'ax', 'e12'], JSON.stringify(target))
+  }
+  assert.deepEqual(helper.of('ax_tree').map(f => [f.exact_name, f.role, f.fresh]), [['close', 'AXButton', true], ['close', undefined, true], ['close', undefined, true]])
+  assert.deepEqual(helper.of('act').map(f => f.target), [{ ref: 'e12' }, { ref: 'e12' }, { ref: 'e12' }])
+
+  // Several: the intent fails with their lines, over MCP as an error result, and presses nothing.
+  const server = new McpServer(rt)
+  const call = async (args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_intent', arguments: { verb: 'click', window: 11, ...args } } }))!.result as any
+  const named = await call({ target: 'Close' })
+  assert.deepEqual([named.isError, named.structuredContent.error.code, named.structuredContent.error.message], [true, 'not_found', '3 AXButton elements match "Close". Aim at one by its ref.'])
+  assert.deepEqual(named.structuredContent.error.detail, { matches: 3, candidates: lines })
+  const exact = await call({ target: { exactName: 'Close' } })
+  assert.deepEqual([exact.isError, exact.structuredContent.error.message, exact.structuredContent.error.detail], [true, '2 elements are named "Close". Aim at one by its ref, or narrow by role.', { matches: 2, truncated: false, candidates: lines.slice(0, 2) }])
+  assert.equal(helper.of('act').length, 3)
+
+  // An exact name is the whole aim: refused beside another, before the helper hears of it, and before step one of a batch.
+  const before = helper.calls.length
+  const said = async (target: unknown, key = 'target') => { const e = await refusal(callTool(rt, 'desktop_intent', key === 'target' ? { verb: 'click', window: 11, target } : { verb: 'drag', window: 11, from: 'Card', to: target })); assert.equal(e.code, 'bad_request'); return e.message }
+  const only = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
+  for (const target of [{ exactName: 'close', name: 'close' }, { exactName: 'close', ref: 'e12' }, { exactName: 'close', point: { x: 1, y: 2 } }, { exactName: 'close', x: 1, y: 2 }, { exactName: ' ' }, { exactName: 7 }, { exactName: 'close', role: '' }, { exactName: 'close', role: 7 }, 'exactName:', 'exactName:  ']) {
+    assert.equal(await said(target), `target: ${only}`, JSON.stringify(target))
+  }
+  assert.equal(await said({ exactName: 'Done', text: 'Done' }, 'to'), `to: ${only}`)
+  assert.equal(await said({ exactName: 'close', rol: 'AXButton' }), 'target does not take rol (did you mean role?). It takes ref, role, name, exactName, text, selector, point, shotPoint, description, shot, x, y')
+  const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { exactName: 'close', name: 'close' } } }] }))
+  assert.equal(batch.message, `steps[1]: target: ${only}`)
+  assert.equal(helper.calls.length, before)
+  const cli = await run(...OFF, 'intent', 'click', '--window', '11', '--target', '{"exactName":"close","name":"close"}')
+  assert.deepEqual([cli.code, cli.out], [2, ''])
+  assert.match(cli.err, /--target: exactName goes with role and nothing else/)
+  // The help and the tool table say so.
+  assert.match((await run('help')).out, /exactName:Go Back/)
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /\{exactName, role\?\}.*error\.detail\.candidates|error\.detail\.candidates.*\{exactName, role\?\}/)
+  rt.session.close()
+})
+
 test('windows --on-screen-only reaches the helper and filters a legacy listing in the session too', async () => {
   assert.deepEqual(toolCall(['windows'], { 'on-screen-only': true }), { name: 'desktop_windows', args: { onScreenOnly: true } })
   assert.match((await run('help')).out, /--on-screen-only/)
@@ -2161,6 +2243,455 @@ test('ax --ref forwards the byte budget and keeps a long value intact', async ()
   await rt.session.close()
 })
 
+/** A helper that reads `full`: its hello says so. The stock one stands for a helper from before that. */
+class WholeTextHelper extends ScriptedHelper {
+  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    const reply = await super.request(op, fields)
+    return op === 'hello' ? { ...reply, capabilities: { ax_full_text: true } } : reply
+  }
+}
+
+/** Two lines with double quotes: what a text editor holds, and what one line of a tree cannot show as it is. */
+const NOTE = 'The harbor ferry "Tern" leaves pier 4 at 07:15.\nAsk the deckhand for a "late return" stamp before six sharp'
+
+test('ax --full lists whole text on a helper that can, and is refused on one that would cut it all the same', async () => {
+  const call = toolCall(['ax'], { window: '11', query: 'ferry', full: true })
+  assert.deepEqual(call, { name: 'desktop_ax', args: { window: 11, query: 'ferry', full: true } })
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  assert.deepEqual(tool.inputSchema.properties.full, { type: 'boolean' })
+  assert.match(tool.description, /clipped counts those: read one by ref \(element has its label and value whole, line breaks and quotes kept\), or pass full to fit as much of each as maxBytes leaves \(no element is dropped; a text still cut is followed by its size, valueBytes=N\)/)
+  const help = (await run('help')).out
+  for (const words of ['[--full]', '--full gives those texts the bytes the listing leaves under --max-bytes', 'a text still cut says its size: valueBytes=2048', 'clipped counts those', '--ref e12 adds element']) assert.ok(help.includes(words), words)
+
+  const helper = new WholeTextHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const whole = `e2 AXTextArea "" value="${NOTE.replace(/\n/g, ' ').replace(/"/g, "'")}" menu`
+  helper.tree = () => ({ text: whole, refs: 1, truncated: false, clipped: 0 })
+  const reply = await callTool(rt, call.name, call.args) as Record<string, unknown>
+  assert.deepEqual([reply.text, 'clipped' in reply], [whole, false])
+  assert.deepEqual([helper.of('ax_tree')[0]!.full, helper.of('ax_tree')[0]!.query], [true, 'ferry'])
+  await callTool(rt, 'desktop_ax', { window: 11 })
+  assert.equal('full' in helper.of('ax_tree')[1]!, false, 'a plain read asks for nothing new')
+  // A batch step takes it too, and a slip of the key is named.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, full: true, skeleton: true } }] }) as { ok: boolean }
+  assert.equal(batch.ok, true)
+  assert.deepEqual([helper.of('ax_tree')[2]!.full, helper.of('ax_tree')[2]!.skeleton], [true, true])
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, ful: true }), (e: any) => e.code === 'bad_request' && e.detail.suggestions.ful === 'full')
+  rt.session.close()
+
+  // A helper from before full reads only the fields it knows: it would answer with its cut lines as if they were whole.
+  const old = new ScriptedHelper()
+  const oldRt = await createRuntime({ helper: old, policyPath: POLICY })
+  await assert.rejects(callTool(oldRt, call.name, call.args), (e: any) =>
+    e.code === 'unavailable' && e.retryable === false && e.detail.reason === 'full_unsupported' && e.detail.helperVersion === '1.0.0' && /by ref/.test(e.message))
+  assert.equal(old.of('ax_tree').length, 0, 'nothing was read: a cut reply never stands in for a whole one')
+  const step = await callTool(oldRt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, full: true } }] }) as { ok: boolean; results: { error?: { code: string; detail: { reason: string } } }[] }
+  assert.deepEqual([step.ok, step.results[0]!.error!.code, step.results[0]!.error!.detail.reason], [false, 'unavailable', 'full_unsupported'])
+  oldRt.session.close()
+})
+
+test('full is true or false: any other value is refused by the tool, in a batch and on the command line, before a read', async () => {
+  const helper = new WholeTextHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  helper.tree = () => ({ text: 'e2 AXButton "Board"', refs: 1, truncated: false })
+  const said = async (call: Promise<unknown>) => { const e = await refusal(call); assert.equal(e.code, 'bad_request'); return e.message }
+  // Read as off, the listing came back cut and stood for the whole one that was asked for.
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, full: 'yes' })), 'full is true or false, not "yes"')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, full: 'false' })), 'full is true or false, not "false"')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, full: 1 })), 'full is true or false, not 1')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, full: { every: 'label and value of the timetable window, please' } })), 'full is true or false, not {"every":"label and value of the timetab...')
+  // A batch settles it before step one and says which step.
+  const type = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }
+  assert.equal(await said(callTool(rt, 'desktop_batch', { steps: [type, { tool: 'desktop_ax', args: { window: 11, full: 'yes' } }] })), 'steps[1]: full is true or false, not "yes"')
+  assert.deepEqual(helper.of('ax_tree').concat(helper.of('act')), [], 'nothing was read and nothing typed')
+  // Left out or null it is not asked for; false and true go as they are.
+  for (const full of [undefined, null, false, true]) await callTool(rt, 'desktop_ax', { window: 11, ...(full === undefined ? {} : { full }) })
+  assert.deepEqual(helper.of('ax_tree').map(f => f.full), [undefined, undefined, false, true])
+  rt.session.close()
+
+  // The command line: a value after = is true or false, and the switch takes no word after it.
+  const usage = async (...argv: string[]) => { const result = await run(...OFF, 'ax', '--window', '11', ...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err.split('\n')[0] }
+  assert.equal(await usage('--full=yes'), 'clara-screen: --full expects true or false')
+  assert.equal(await usage('--full='), 'clara-screen: --full expects true or false')
+  assert.equal(await usage('--full', 'true'), 'clara-screen: --full is a switch and takes no value: write it alone, or write --full=true')
+  assert.equal(await usage('--full', 'false'), 'clara-screen: --full is a switch and takes no value: leave it out, or write --full=false')
+  assert.match(await usage('--full', 'yes', '--query', 'ferry') ?? '', /\byes\b/)
+  for (const argv of [['--full'], ['--full=true'], ['--full=false'], ['--full', '--query', 'ferry']]) assert.notEqual((await run(...OFF, 'ax', '--window', '11', ...argv)).code, 2, argv.join(' '))
+  // Before the command a switch has no word of its own: the next one is the command.
+  assert.notEqual((await run(...OFF, '--full', 'ax', '--window', '11')).code, 2)
+})
+
+test('desktop_ax counts the texts a listing cut and gives a named element its text as the app has it', async () => {
+  const helper = new WholeTextHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const ax = async (args: object = {}) => await callTool(rt, 'desktop_ax', { window: 11, ...args }) as Record<string, any>
+  const listing = `e2 AXTextArea "" value="The harbor ferry 'Tern' leaves pier 4 at 07:15. Ask the deckh…" menu\n… 1 text cut short\n`
+  helper.tree = () => ({ text: listing, refs: 1, truncated: false, clipped: 1 })
+  const cut = await ax()
+  assert.deepEqual([cut.text, cut.clipped, cut.truncated, 'element' in cut], [listing, 1, false, false], 'a cut text is not a truncated read')
+  helper.tree = () => ({ text: 'e3 AXButton "Save" press\n', refs: 1, truncated: false, clipped: 0 })
+  assert.equal('clipped' in await ax(), false, 'nothing cut, nothing said')
+
+  // A read by ref: the helper's element comes through as its text, without what the line already says.
+  const element = { ref: 'e2', role: 'AXTextArea', subrole: '', label: '', value: NOTE, valueTruncated: false, selectedText: 'Tern', actions: ['menu'], enabled: true, focused: true, frame: { x: 0, y: 32, width: 656, height: 384 } }
+  helper.tree = () => ({ text: `e2 AXTextArea "" value="${NOTE.replace(/\n/g, ' ').replace(/"/g, "'")}" menu focused\n`, refs: 1, truncated: false, clipped: 0, element })
+  const read = await ax({ ref: 'e2' })
+  assert.deepEqual(read.element, { ref: 'e2', role: 'AXTextArea', label: '', value: NOTE, selectedText: 'Tern' })
+  assert.deepEqual([read.element.value.includes('\n'), read.element.value.includes('"Tern"'), read.text.includes('"Tern"')], [true, true, false], 'the line flattens what the element keeps')
+  assert.equal(helper.of('ax_tree').at(-1)!.ref, 'e2')
+
+  const shaped = async (raw: unknown) => { helper.tree = () => ({ text: '', refs: 1, truncated: false, clipped: 0, element: raw }); return (await ax({ ref: 'e2' })).element }
+  // A static text's value is its name over again. A field's value is what it holds, even nothing, even its own name. A button's says nothing.
+  assert.deepEqual(await shaped({ ref: 'e4', role: 'AXStaticText', label: NOTE, value: NOTE, valueTruncated: false }), { ref: 'e4', role: 'AXStaticText', label: NOTE })
+  assert.deepEqual(await shaped({ ref: 'e5', role: 'AXTextField', label: 'Path', value: '', valueTruncated: false }), { ref: 'e5', role: 'AXTextField', label: 'Path', value: '' })
+  assert.deepEqual(await shaped({ ref: 'e5', role: 'AXTextField', label: 'Path', value: 'Path', valueTruncated: false }), { ref: 'e5', role: 'AXTextField', label: 'Path', value: 'Path' })
+  assert.deepEqual(await shaped({ ref: 'e6', role: 'AXButton', label: 'Save', value: '', valueTruncated: false }), { ref: 'e6', role: 'AXButton', label: 'Save' })
+  assert.deepEqual(await shaped({ ref: 'e7', role: 'AXCheckBox', label: 'Return trip', value: '1', valueTruncated: false }), { ref: 'e7', role: 'AXCheckBox', label: 'Return trip', value: '1' })
+  assert.deepEqual(await shaped({ ref: 'e8', role: 'AXTextField', subrole: 'AXSecureTextField', label: 'Passphrase', secure: true }), { ref: 'e8', role: 'AXTextField', label: 'Passphrase', secure: true })
+  // What maxBytes left out is said, in bytes. An older helper says only that it cut its value.
+  assert.deepEqual(await shaped({ ref: 'e2', role: 'AXTextArea', label: 'Notes', labelLeft: 12, value: 'The harbor', valueTruncated: true, valueLeft: 290 }), { ref: 'e2', role: 'AXTextArea', label: 'Notes', value: 'The harbor', labelLeft: 12, valueLeft: 290 })
+  assert.deepEqual(await shaped({ ref: 'e2', role: 'AXTextArea', label: '', value: 'The harbor', valueTruncated: true }), { ref: 'e2', role: 'AXTextArea', label: '', value: 'The harbor', valueLeft: null })
+  for (const raw of [undefined, 'e2', { role: 'AXButton' }, { ref: 'e2' }]) assert.equal(await shaped(raw), undefined)
+  rt.session.close()
+})
+
+test('an older helper has its cuts counted for it, and its ref read still names the element', async () => {
+  // Its hello has no ax_full_text and its replies no clipped: it cut a label at 80 characters and a value at 60.
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const text = [
+    `e1 AXStaticText "${'quay/'.repeat(16)}…"`,
+    `  e2 AXTextArea "" value="${'pier/'.repeat(12)}…" menu`,
+    'e3 AXMenuItem "Save As…" press',
+    `e4 AXStaticText "${'quay/'.repeat(15)}quay…"`,
+    `e5 AXTextField "Path" value="${'pier/'.repeat(16)}…"`,
+  ].join('\n')
+  helper.tree = () => ({ text, refs: 5, truncated: false })
+  const listing = await callTool(rt, 'desktop_ax', { window: 11 }) as Record<string, any>
+  assert.deepEqual([listing.clipped, listing.truncated, listing.text], [2, false, text], 'a label of 80 and a value of 60 that end in an ellipsis; a text with its own ellipsis is whole')
+  helper.tree = () => ({ text: 'e3 AXMenuItem "Save As…" press\n', refs: 1, truncated: false })
+  const whole = await callTool(rt, 'desktop_ax', { window: 11 }) as Record<string, any>
+  assert.equal('clipped' in whole, false)
+  // That helper already sent the element of a ref read. It comes through now.
+  helper.tree = () => ({ text: `e2 AXTextArea "" value="${NOTE.replace(/\n/g, ' ').replace(/"/g, "'")}" menu\n`, refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', subrole: '', label: '', actions: ['menu'], enabled: true, focused: false, value: NOTE, valueTruncated: false } })
+  const read = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2' }) as Record<string, any>
+  assert.deepEqual([read.element, 'clipped' in read], [{ ref: 'e2', role: 'AXTextArea', label: '', value: NOTE }, false])
+  rt.session.close()
+})
+
+test('every text of element is held to the caller\'s byte limit, whatever the helper sent, and says what was left out', async () => {
+  // The released helper: no clipped, and a ref read whose element carries the label whole, however long it is.
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const bytes = (v: unknown) => Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v))
+  const long = 'Sailing notice. '.repeat(6400)
+  assert.equal(bytes(long), 102400)
+  const element = (extra: object = {}) => ({ ref: 'e4', role: 'AXStaticText', subrole: '', label: long, actions: [], enabled: true, focused: false, value: long.slice(0, 512), valueTruncated: true, ...extra })
+  helper.tree = () => ({ text: `e4 AXStaticText "${long.slice(0, 80)}…"\n`, refs: 1, truncated: false, element: element() })
+  const small = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e4', maxBytes: 512 }) as Record<string, any>
+  assert.deepEqual(small.element, { ref: 'e4', role: 'AXStaticText', label: long.slice(0, 512), labelLeft: 102400 - 512 }, 'the label, cut at the limit, with what is left; the value only says the same start again')
+  assert.ok(bytes(small) < 1024, `${bytes(small)} bytes for a read of 512`)
+  // No limit given is the default of 8192, and a limit below 512 is honoured for a read by ref, as the helper does.
+  const plain = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e4' }) as Record<string, any>
+  assert.deepEqual([bytes(plain.element.label), plain.element.labelLeft], [8192, 102400 - 8192])
+  const tiny = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e4', maxBytes: 16 }) as Record<string, any>
+  assert.deepEqual([tiny.element.label, tiny.element.labelLeft], ['Sailing notice. ', 102400 - 16])
+
+  // A cut falls between characters, and what is left is in UTF-8 bytes like the limit.
+  const oranges = '🍊'.repeat(300), family = '👨‍👩‍👧'.repeat(10)
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: family, value: oranges, valueTruncated: false, selectedText: oranges } })
+  const cut = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 40 }) as Record<string, any>
+  assert.deepEqual(cut.element, { ref: 'e2', role: 'AXTextArea', label: '👨‍👩‍👧'.repeat(2), value: '🍊'.repeat(10), selectedText: '🍊'.repeat(10), labelLeft: 180 - 36, valueLeft: 1200 - 40, selectedTextLeft: 1200 - 40 })
+  // What the helper already left out is added to. A helper that cut without saying how much still says only that.
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: 'Notes', labelLeft: 7, value: oranges, valueTruncated: true, valueLeft: 800 } })
+  const more = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 40 }) as Record<string, any>
+  assert.deepEqual(more.element, { ref: 'e2', role: 'AXTextArea', label: 'Notes', value: '🍊'.repeat(10), labelLeft: 7, valueLeft: 800 + 1200 - 40 })
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: 'Notes', value: oranges, valueTruncated: true } })
+  assert.equal((await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 40 }) as Record<string, any>).element.valueLeft, null)
+  // A text within the limit comes through as it is.
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: '', value: NOTE, valueTruncated: false, selectedText: 'Tern' } })
+  assert.deepEqual((await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 512 }) as Record<string, any>).element, { ref: 'e2', role: 'AXTextArea', label: '', value: NOTE, selectedText: 'Tern' })
+  rt.session.close()
+})
+
+test('the element of a password field has its label only, whatever the helper sent, and a cut selection says what is left', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  // No helper of ours reads a password field's value. One that sent it all the same is not passed on: neither the
+  // text, nor a count that tells how long it is.
+  const leaky = { ref: 'e7', role: 'AXTextField', subrole: 'AXSecureTextField', label: 'Passphrase', secure: true, value: 'tern-4-pier', valueTruncated: true, valueLeft: 21, selectedText: 'tern', selectedTextLeft: 7, actions: [], enabled: true, focused: true }
+  helper.tree = () => ({ text: 'e7 AXTextField "Passphrase" secure focused\n', refs: 1, truncated: false, element: leaky })
+  const byRef = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e7' }) as Record<string, any>
+  assert.deepEqual(byRef.element, { ref: 'e7', role: 'AXTextField', label: 'Passphrase', secure: true })
+  const found = await callTool(rt, 'desktop_ax', { window: 11, query: 'passphrase' }) as Record<string, any>
+  assert.deepEqual(found.element, { ref: 'e7', role: 'AXTextField', label: 'Passphrase', secure: true }, 'the only match of a search likewise')
+  for (const reply of [byRef, found]) assert.equal(JSON.stringify(reply).includes('tern'), false)
+  // Its label is still held to the limit like any other.
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ...leaky, label: 'Passphrase for the harbour office. '.repeat(40) } })
+  const long = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e7', maxBytes: 70 }) as Record<string, any>
+  assert.deepEqual(long.element, { ref: 'e7', role: 'AXTextField', label: 'Passphrase for the harbour office. '.repeat(2), secure: true, labelLeft: 35 * 38 })
+
+  // A selection the helper cut says how much of it is left, and what this side cuts is added to that.
+  const selection = 'Sailing notice. '.repeat(64)
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: 'Deck notes', value: selection.slice(0, 512), valueTruncated: true, valueLeft: 512, selectedText: selection.slice(0, 512), selectedTextLeft: 512 } })
+  const cut = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 512 }) as Record<string, any>
+  assert.deepEqual([cut.element.selectedText.length, cut.element.selectedTextLeft, cut.element.valueLeft], [512, 512, 512])
+  const smaller = await callTool(rt, 'desktop_ax', { window: 11, query: 'deck' }) as Record<string, any>
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: 'Deck notes', value: selection, valueTruncated: false, selectedText: selection.slice(0, 800), selectedTextLeft: 224 } })
+  const both = await callTool(rt, 'desktop_ax', { window: 11, query: 'deck' }) as Record<string, any>
+  assert.deepEqual([smaller.element.selectedTextLeft, both.element.selectedText.length, both.element.selectedTextLeft], [512, 512, 224 + 288])
+  rt.session.close()
+})
+
+test('the only match of a search brings at most 512 bytes of each text, whatever the helper sent, and says what is left', async () => {
+  // A search asked for a line. A helper that sends the match's whole value (8,192 bytes of a document) is held to the same small size.
+  const helper = new WholeTextHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const bytes = (v: unknown) => Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v))
+  const log = Array.from({ length: 400 }, (_, i) => `Line ${i + 1} of the sailing log.`).join('\n')
+  const line = `e2 AXTextArea "" value="${log.slice(0, 60).replace(/\n/g, ' ')}…" menu\n`
+  helper.tree = () => ({ text: line, refs: 1, truncated: false, clipped: 1, element: { ref: 'e2', role: 'AXTextArea', label: '', value: log.slice(0, 8192), valueTruncated: true, valueLeft: bytes(log) - 8192 } })
+  const found = await callTool(rt, 'desktop_ax', { window: 11, role: 'textArea' }) as Record<string, any>
+  assert.deepEqual(found.element, { ref: 'e2', role: 'AXTextArea', label: '', value: log.slice(0, 512), valueLeft: bytes(log) - 512 })
+  assert.ok(bytes(found) < 800, `${bytes(found)} bytes for a line of ${bytes(line)}`)
+  // The helper holds it to that size itself, and then nothing is taken off.
+  helper.tree = () => ({ text: line, refs: 1, truncated: false, clipped: 1, element: { ref: 'e2', role: 'AXTextArea', label: '', value: log.slice(0, 512), valueTruncated: true, valueLeft: bytes(log) - 512 } })
+  assert.deepEqual((await callTool(rt, 'desktop_ax', { window: 11, query: 'sailing log', maxBytes: 65536 }) as Record<string, any>).element.valueLeft, bytes(log) - 512)
+  // A message of a few hundred bytes is whole, which is what the element is there for.
+  const message = 'The 07:15 sailing is cancelled because the gangway at pier 4 is closed for repair. '.repeat(4)
+  helper.tree = () => ({ text: `e9 AXStaticText "${message.slice(0, 80)}…"\n`, refs: 1, truncated: false, clipped: 1, element: { ref: 'e9', role: 'AXStaticText', label: message, value: message, valueTruncated: false } })
+  assert.deepEqual((await callTool(rt, 'desktop_ax', { window: 11, exactName: message }) as Record<string, any>).element, { ref: 'e9', role: 'AXStaticText', label: message })
+  // A read by ref asked for the element: it has the read's own limit.
+  helper.tree = () => ({ text: line, refs: 1, truncated: false, clipped: 0, element: { ref: 'e2', role: 'AXTextArea', label: '', value: log.slice(0, 8192), valueTruncated: true, valueLeft: bytes(log) - 8192 } })
+  const read = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2' }) as Record<string, any>
+  assert.deepEqual([bytes(read.element.value), read.element.valueLeft], [8192, bytes(log) - 8192])
+  rt.session.close()
+})
+
+test('a name is taken from the start of a text, and only an agent\'s own search asks for the part that matched', async () => {
+  // What the helper prints for a search of a sailing log held in one text area, above a field named "Deck notes:".
+  // Unasked, each text is listed from its start, as the released helper lists it. Asked (excerpt), a line whose text
+  // was cut is followed by the part around the match, in a part of its own.
+  const area = (match: string, height: number) => `e2 AXTextArea "" value="Line 1 of the sailing log: the ferry left pier 4 on time. Li…"${match} menu @0,40 800×${height}`
+  const note = '… 1 text cut short'
+  const printed = (words: string, excerpt: boolean): string => words === 'deck notes'
+    ? [area(excerpt ? ' match="…see the deck notes for berth six. Line 201 of th…"' : '', 400), 'e5 AXTextField "Deck notes:" @20,460 400×22', note, ''].join('\n')
+    : [area(excerpt ? ' match="…Line 3000: gangway closed for repair. Line 3001 …"' : '', 500), ''].join('\n')
+  const lookup = async (unasked: boolean) => {
+    const helper = new WholeTextHelper()
+    // `unasked` is a helper that sent the part without being asked: the name still comes from the value's start.
+    helper.tree = f => f.query ? { text: printed(f.query, unasked || f.excerpt === true), refs: f.query === 'deck notes' ? 2 : 1, truncated: false, clipped: 1, window: 11, generation: 1 }
+      : { text: 'e1 AXWindow "Sailing log"\n', refs: 1, truncated: false, window: 11, generation: 1 }
+    helper.act = f => ({ method_used: f.method ?? 'ax', effect: f.act === 'scroll' ? 'unknown' : 'changed' })
+    return { helper, rt: await createRuntime({ helper, policyPath: POLICY }) }
+  }
+  for (const unasked of [false, true]) {
+    const { helper, rt } = await lookup(unasked)
+    // A field by name: the write goes to the field named for the words, not to the document that mentions them.
+    const set = await callTool(rt, 'desktop_intent', { verb: 'set_field', window: 11, target: { text: 'deck notes' }, text: 'Stow the gangway' }) as Record<string, any>
+    assert.deepEqual([set.ok, helper.of('act').map(a => `${a.act} ${a.target?.ref}`)], [true, ['set_value e5']], `unasked ${unasked}`)
+    // Words on line 3000 of a document are not on screen: scroll_until scrolls for them and does not claim to have found them.
+    const before = helper.of('act').length
+    const scroll = await callTool(rt, 'desktop_intent', { verb: 'scroll_until', window: 11, targetText: 'gangway closed', maxSteps: 6 }) as Record<string, any>
+    assert.deepEqual([scroll.ok, scroll.error?.code, helper.of('act').slice(before).every(a => a.act === 'scroll')], [false, 'not_found', true], `unasked ${unasked}`)
+    // A click by those words finds nothing to press.
+    const acts = helper.of('act').length
+    const click = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: { text: 'gangway closed' }, strategy: 'ax' }) as Record<string, any>
+    assert.deepEqual([click.ok, click.error?.code, helper.of('act').length - acts], [false, 'not_found', 0], `unasked ${unasked}`)
+    // None of these lookups asked for the part that matched: they send what the released host sends.
+    assert.ok(helper.of('ax_tree').length > 0 && helper.of('ax_tree').every(f => !('excerpt' in f)), 'no lookup asks for an excerpt')
+    rt.session.close()
+  }
+
+  // An agent's own search asks, and reads the part beside the value's start.
+  const { helper, rt } = await lookup(false)
+  const read = await callTool(rt, 'desktop_ax', { window: 11, query: 'deck notes' }) as Record<string, any>
+  assert.equal(helper.of('ax_tree').at(-1)!.excerpt, true)
+  assert.ok(read.text.includes('Li…" match="…see the deck notes for berth six. Line 201 of th…" menu'), read.text)
+  assert.deepEqual(parseAxText(read.text).map(n => [n.ref, n.value]), [['e2', 'Line 1 of the sailing log: the ferry left pier 4 on time. Li…'], ['e5', undefined]], 'the part is not the value')
+  // So does a wait and a batch step; a read with no query has nothing to excerpt and asks for nothing.
+  await callTool(rt, 'desktop_ax', { window: 11, query: 'deck notes', waitMs: 0 })
+  await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, query: 'deck notes' } }] })
+  assert.deepEqual(helper.of('ax_tree').slice(-2).map(f => f.excerpt), [true, true])
+  for (const args of [{}, { role: 'textArea' }, { exactName: 'Deck notes:' }, { ref: 'e2' }, { query: '  ' }]) {
+    await callTool(rt, 'desktop_ax', { window: 11, ...args }).catch(() => undefined)
+    assert.equal('excerpt' in helper.of('ax_tree').at(-1)!, false, JSON.stringify(args))
+  }
+  rt.session.close()
+})
+
+/** A helper that reads past the visible part of the window and keeps a read to the page: its hello says so. */
+class WideHelper extends ScriptedHelper {
+  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    const reply = await super.request(op, fields)
+    return op === 'hello' ? { ...reply, capabilities: { ax_full_text: true, ax_offscreen: true, ax_web_scope: true } } : reply
+  }
+}
+
+test('ax --offscreen reads past the visible part of the window on a helper that can, and a plain read says what it left outside', async () => {
+  const call = toolCall(['ax'], { window: '11', query: 'Final notice', offscreen: true })
+  assert.deepEqual(call, { name: 'desktop_ax', args: { window: 11, query: 'Final notice', offscreen: true } })
+  assert.deepEqual(toolCall(['ax'], { window: '11', in: 'web', 'wait-ms': '2000', query: 'Roster ready' }),
+    { name: 'desktop_ax', args: { window: 11, query: 'Roster ready', in: 'web', waitMs: 2000 } })
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  assert.deepEqual([tool.inputSchema.properties.offscreen, tool.inputSchema.properties.in], [{ type: 'boolean' }, { type: 'string', enum: ['web'] }])
+  assert.match(tool.description, /offscreen counts what lies outside it.*offscreen: true reads and searches there too.*in: "web" keeps a read to the page/)
+  const help = (await run('help')).out
+  for (const words of ['[--offscreen]', '[--in web]', 'offscreen counts what a read left outside', '--offscreen reads and searches there too', '--in web keeps a read to the page']) assert.ok(help.includes(words), words)
+
+  const helper = new WideHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const note = '… at least 121 elements out of view not searched; scroll, or search with offscreen\n'
+  const hit = 'e40 AXStaticText "Final notice: gangway seven closes at dusk" offscreen in WebArea "Timetable"\n'
+  helper.tree = f => f.offscreen ? { text: hit, refs: 1, truncated: false } : { text: note, refs: 0, truncated: false, offscreen: 121 }
+  const clipped = await callTool(rt, 'desktop_ax', { window: 11, query: 'Final notice' }) as Record<string, any>
+  assert.deepEqual([clipped.refs, clipped.truncated, clipped.offscreen, clipped.text], [0, false, 121, note], 'not in view is not the same as not there')
+  const wide = await callTool(rt, call.name, call.args) as Record<string, any>
+  assert.deepEqual([wide.refs, wide.text, 'offscreen' in wide], [1, hit, false])
+  assert.deepEqual(helper.of('ax_tree').map(t => [t.query, t.offscreen ?? false]), [['Final notice', false], ['Final notice', true]])
+
+  // The page scope goes to the helper as it was given, with a wait or without, and a scope that is not one stops here.
+  await callTool(rt, 'desktop_ax', { window: 11, in: 'web', offscreen: true, query: 'Final notice', waitMs: 500 })
+  assert.deepEqual([helper.of('ax_tree').at(-1)!.in, helper.of('ax_tree').at(-1)!.offscreen, helper.of('ax_tree').at(-1)!.fresh], ['web', true, true])
+  await callTool(rt, 'desktop_ax', { window: 11 })
+  assert.deepEqual(['in' in helper.of('ax_tree').at(-1)!, 'offscreen' in helper.of('ax_tree').at(-1)!], [false, false], 'a plain read asks for nothing new')
+  const sent = helper.of('ax_tree').length
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, in: 'page' }), (e: any) => e.code === 'bad_request' && /web/.test(e.message))
+  assert.equal(helper.of('ax_tree').length, sent)
+  // A batch step takes both, and a slip of a key is named.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, offscreen: true, in: 'web' } }] }) as { ok: boolean }
+  assert.equal(batch.ok, true)
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, offscren: true }), (e: any) => e.code === 'bad_request' && e.detail.suggestions.offscren === 'offscreen')
+  // A word in the place of true is not read as true: the visible part would come back and stand for the whole window.
+  const read = helper.of('ax_tree').length
+  const said = async (call: Promise<unknown>) => { const e = await refusal(call); assert.equal(e.code, 'bad_request'); return e.message }
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, offscreen: 'yes' })), 'offscreen is true or false, not "yes"')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, offscreen: 1 })), 'offscreen is true or false, not 1')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, in: 5 })), 'in is one of web, not 5')
+  assert.equal(await said(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11 } }, { tool: 'desktop_ax', args: { window: 11, offscreen: 'yes' } }] })), 'steps[1]: offscreen is true or false, not "yes"')
+  assert.equal(await said(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, in: 'page' } }] })), 'steps[0]: in is one of web, not "page"')
+  assert.equal(helper.of('ax_tree').length, read, 'nothing was read')
+  rt.session.close()
+  // The command line holds both the same way, before a helper is asked for anything.
+  const usage = async (...argv: string[]) => { const result = await run(...OFF, 'ax', '--window', '11', ...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err.split('\n')[0] }
+  assert.equal(await usage('--offscreen=maybe'), 'clara-screen: --offscreen expects true or false')
+  assert.equal(await usage('--offscreen', 'true'), 'clara-screen: --offscreen is a switch and takes no value: write it alone, or write --offscreen=true')
+  assert.equal(await usage('--offscreen', 'yes'), 'clara-screen: ax takes no word after it, not yes')
+  const scope = await run(...OFF, 'ax', '--window', '11', '--in', 'page')
+  assert.deepEqual([scope.code, scope.json?.error?.code, scope.json?.error?.message], [1, 'bad_request', 'in is one of web, not "page"'])
+
+  // A helper from before these reads only the fields it knows: it would read the visible part, or the whole window, and say nothing.
+  const old = new ScriptedHelper()
+  const oldRt = await createRuntime({ helper: old, policyPath: POLICY })
+  await assert.rejects(callTool(oldRt, call.name, call.args), (e: any) =>
+    e.code === 'unavailable' && e.retryable === false && e.detail.reason === 'offscreen_unsupported' && e.detail.helperVersion === '1.0.0')
+  await assert.rejects(callTool(oldRt, 'desktop_ax', { window: 11, in: 'web' }), (e: any) => e.code === 'unavailable' && e.detail.reason === 'in_unsupported')
+  assert.equal(old.of('ax_tree').length, 0, 'nothing was read')
+  // Its plain reads carry no count, and none is made up.
+  assert.equal('offscreen' in (await callTool(oldRt, 'desktop_ax', { window: 11 }) as object), false)
+  oldRt.session.close()
+})
+
+test('a read says that its lines carry the state an element is in, and hands those lines on as the helper wrote them', async () => {
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  assert.match(tool.description, /A line says the state the app reports: selected, checked \(a menu item\), expanded or collapsed, level=N \(an outline row\), running \(a Dock item\)\./)
+  const help = (await run('help')).out
+  for (const words of ['a line says the state the app reports, after disabled and focused: selected,', 'checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)']) assert.ok(help.includes(words), words)
+
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const files = [
+    'e1 AXOutline "Files" @0,40 400×400',
+    '  e2 AXRow "docs" press expanded @0,40 400×20',
+    '  e3 AXRow "guide.md" press selected level=1 @0,60 400×20',
+    '  e4 AXRow "archive" press collapsed @0,80 400×20',
+    '  e5 AXRow "" selected',
+    '    e6 AXCell "tides.txt"',
+  ].join('\n') + '\n'
+  const menu = 'm7 AXMenuItem "Wrap to Page" [shift+cmd+w] cancel,press,pick checked\nm8 AXMenuItem "tides.txt" cancel,press,pick mark="•"\n'
+  helper.tree = f => f.menubar ? { text: menu, refs: 2, truncated: false } : { text: files, refs: 6, truncated: false }
+  const read = await callTool(rt, 'desktop_ax', { window: 11 }) as Record<string, any>
+  assert.deepEqual([read.text, read.refs, read.truncated, read.clipped ?? 0], [files, 6, false, 0], 'a state word is no cut text')
+  const bar = await callTool(rt, 'desktop_ax', { window: 11, menubar: true }) as Record<string, any>
+  assert.deepEqual([bar.text, bar.refs, bar.clipped ?? 0], [menu, 2, 0])
+  rt.session.close()
+})
+
+test('act on a named target that is not in view finds it past the visible part, scrolls it into view and says so', async () => {
+  const line = 'e9 AXButton "Send order" press offscreen\n'
+  const press = { act: 'press', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }
+  const rig = async () => {
+    const helper = new WideHelper()
+    helper.tree = f => f.offscreen ? { text: line, refs: 1, unique_ref: 'e9', truncated: false, generation: 1 } : { text: '', refs: 0, truncated: false, generation: 1, offscreen: 5 }
+    helper.act = f => ({ method_used: 'ax', ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return { helper, rt: await createRuntime({ helper, policyPath: POLICY }) }
+  }
+  const a = await rig()
+  const result = await callTool(a.rt, 'desktop_act', press) as Record<string, any>
+  assert.deepEqual([result.offscreen, result.scrolledIntoView, result.methodUsed], [true, true, 'ax'])
+  assert.deepEqual(a.helper.of('ax_tree').map(t => [t.exact_name, t.role, t.offscreen ?? false, t.fresh]), [['Send order', 'AXButton', false, true], ['Send order', 'AXButton', true, true]])
+  assert.deepEqual(a.helper.of('act').map(x => [x.act, x.name, x.target.ref, x.generation]), [['action', 'scroll_to', 'e9', 1], ['press', undefined, 'e9', 1]])
+  a.rt.session.close()
+
+  // It cannot scroll itself into view: the press goes to it where it is, and the result says it stayed there.
+  const b = await rig()
+  b.helper.act = f => {
+    if (f.name === 'scroll_to') throw new ScreenRefusal('unavailable', 'button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'unsupported_action' } })
+    return { method_used: 'ax' }
+  }
+  const stayed = await callTool(b.rt, 'desktop_act', press) as Record<string, any>
+  assert.deepEqual([stayed.offscreen, stayed.scrolledIntoView], [true, false])
+  assert.deepEqual(b.helper.of('act').map(x => x.act), ['action', 'press'])
+  // A check on it reads where the act found it: a press that was delivered is not called a failure.
+  const checked = await callTool(b.rt, 'desktop_act', { ...press, expect: { ax: { exists: true }, waitMs: 0 } }) as Record<string, any>
+  assert.deepEqual([checked.ok, checked.verification.outcome, checked.scrolledIntoView], [true, 'verified', false])
+  assert.deepEqual(b.helper.of('ax_tree').slice(-1).map(t => [t.exact_name, t.offscreen]), [['Send order', true]])
+  b.rt.session.close()
+
+  // Two of that name outside the window: still no unique target, and the count says where it looked.
+  const c = await rig()
+  c.helper.tree = f => f.offscreen ? { text: line + 'e12 AXButton "Send order" press offscreen\n', refs: 2, truncated: false, generation: 1 } : { text: '', refs: 0, truncated: false, generation: 1, offscreen: 5 }
+  await assert.rejects(callTool(c.rt, 'desktop_act', press), (e: any) => e.code === 'stale_ref' && e.detail.matches === 2 && e.detail.offscreen === true)
+  // Their lines come back to choose from, each saying where it is, and the message says why none was pressed.
+  const twins = await refusal(callTool(c.rt, 'desktop_act', press))
+  assert.equal(twins.message, '2 elements are named "Send order" with role AXButton. Aim at one by its ref.')
+  assert.deepEqual(twins.detail?.candidates, ['e9 AXButton "Send order" press offscreen', 'e12 AXButton "Send order" press offscreen'])
+  assert.equal(c.helper.of('act').length, 0)
+  c.rt.session.close()
+
+  // Nothing was left outside the window, or the first read was cut short: one read, and the refusal as it always was.
+  const d = await rig()
+  d.helper.tree = () => ({ text: '', refs: 0, truncated: false, generation: 1 })
+  await assert.rejects(callTool(d.rt, 'desktop_act', press), (e: any) => e.code === 'stale_ref' && e.detail.matches === 0 && !('offscreen' in e.detail))
+  d.helper.tree = () => ({ text: '', refs: 0, truncated: true, generation: 1, offscreen: 5 })
+  await assert.rejects(callTool(d.rt, 'desktop_act', press), (e: any) => e.code === 'stale_ref' && e.detail.truncated === true)
+  assert.deepEqual(d.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, false])
+  d.rt.session.close()
+
+  // In view: no second read, no scroll, no word about it.
+  const e = await rig()
+  e.helper.tree = () => ({ text: 'e3 AXButton "Send order" press\n', refs: 1, unique_ref: 'e3', truncated: false, generation: 1, offscreen: 5 })
+  const near = await callTool(e.rt, 'desktop_act', press) as Record<string, any>
+  assert.deepEqual(['offscreen' in near, 'scrolledIntoView' in near, e.helper.of('ax_tree').length, e.helper.of('act').map(x => x.act)], [false, false, 1, ['press']])
+  // It came into view between the two reads: found by the second, and already where it should be.
+  let reads = 0
+  e.helper.tree = () => ++reads === 1 ? { text: '', refs: 0, truncated: false, generation: 1, offscreen: 5 } : { text: 'e3 AXButton "Send order" press\n', refs: 1, unique_ref: 'e3', truncated: false, generation: 1 }
+  const arrived = await callTool(e.rt, 'desktop_act', press) as Record<string, any>
+  assert.deepEqual(['offscreen' in arrived, e.helper.of('act').map(x => x.act)], [false, ['press', 'press']])
+  e.rt.session.close()
+
+  // A bare name on desktop_intent: a button in view that only holds the words gives way to the one of that very name below the fold.
+  const g = await rig()
+  const weak = 'e3 AXButton "Send order later" press\n'
+  g.helper.tree = f => f.offscreen ? { text: weak + line, refs: 2, truncated: false, generation: 1 } : { text: weak, refs: 1, truncated: false, generation: 1, offscreen: 5 }
+  const taken = await callTool(g.rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Send order' }) as Record<string, any>
+  assert.deepEqual([taken.ok, taken.backendUsed, taken.detail?.ref, taken.detail?.offscreen, taken.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
+  assert.deepEqual(g.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
+  assert.deepEqual(g.helper.of('act').map(x => [x.act, x.target.ref]), [['action', 'e9'], ['press', 'e9']])
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless its match in view is exact/)
+  g.rt.session.close()
+})
+
 test('desktop_ax surfaces a sheet parent without reusing its refs or claiming absence', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
@@ -2354,10 +2885,10 @@ test('targets, points and regions refuse a key of their own that they do not tak
   assert.equal(await act({ target: { point: { x: 1, y: 2, screen: true } } }), 'target.point does not take screen. It takes x, y')
   assert.equal(await act({ target: { shotPoint: { shot: 'shot_ab12', x: 1, y: 2, scale: 2 } } }), 'target.shotPoint does not take scale. It takes shot, x, y')
   const intent = (args: Record<string, unknown>) => said('desktop_intent', { verb: 'drag', window: 11, ...args })
-  const spec = 'It takes ref, role, name, text, selector, point, shotPoint, description, shot, x, y'
+  const spec = 'It takes ref, role, name, exactName, text, selector, point, shotPoint, description, shot, x, y'
   assert.equal(await intent({ from: { name: 'Card', rle: 'row' }, to: 'Done' }), `from does not take rle (did you mean role?). ${spec}`)
-  // An intent's name also matches a label that only holds the words, so it is not offered for an exact name.
-  assert.equal(await intent({ from: 'Card', to: { exactName: 'Done', role: 'button' } }), `to does not take exactName. ${spec}`)
+  // An intent target takes an exact name as an act's does, and the same key beside it.
+  assert.equal(await intent({ from: 'Card', to: { exactName: 'Done', rle: 'button' } }), `to does not take rle (did you mean role?). ${spec}`)
   assert.equal(await intent({ verb: 'scroll_until', targetText: 'Sailing 9', container: { ref: 'e7', point: { x: 1, y: 2, z: 3 } } }), 'container.point does not take z. It takes x, y')
   const region = 'It takes x, y, width, height, w, h'
   assert.equal(await said('desktop_look', { window: 11, crop: { x: 0, y: 0, widht: 100, height: 50 } }), `crop does not take widht (did you mean width?). ${region}`)
@@ -2974,10 +3505,10 @@ test('a command refuses an option it does not take, with the nearest it does, an
   assert.match(await stray('intent', 'click', '--window', '11', '--name', 'Save', '--role', 'button'), /intent does not take --name \(did you mean --target\?\), --role \(did you mean --target\?\)\. It takes /)
   assert.match(await stray('act', 'press', '--window', '11', '--exact-name', 'Save', '--role', 'button'), /act does not take --exact-name \(did you mean --target\?\), --role \(did you mean --target\?\)\. It takes /)
   assert.match(await stray('intent', 'click', '--window', '11', '--selector', '#save', '--description', 'the blue button'), /intent does not take --selector \(did you mean --target\?\), --description \(did you mean --target\?\)\. It takes /)
-  // And not where it does not: an act target has no selector, an intent target no exact name.
+  assert.match(await stray('intent', 'click', '--window', '11', '--exact-name', 'Save'), /intent does not take --exact-name \(did you mean --target\?\)\. It takes --window, --target, /)
+  // And not where it does not: an act target has no selector and no description.
   assert.match(await stray('act', 'click', '--window', '11', '--selector', '#save'), /act does not take --selector\. It takes --window, --target, /)
   assert.match(await stray('act', 'click', '--window', '11', '--description', 'the blue button'), /act does not take --description\. It takes --window, --target, /)
-  assert.match(await stray('intent', 'click', '--window', '11', '--exact-name', 'Save'), /intent does not take --exact-name\. It takes --window, --target, /)
   assert.match(await stray('look', '--window', '11', '--ref', 'e5'), /look does not take --ref\. It takes --window, --out, /)
   assert.match(await stray('look', '--window', '11', '--querry', 'Save'), /look does not take --querry\. It takes --window, --out, /)
   assert.match(await stray('health', '--window', '11'), /health does not take --window\. It takes --force and the options every command does/)
@@ -3181,7 +3712,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
   // A value for each option that takes one. An option that is not here is a switch.
   const VALUE: Record<string, string> = {
     window: '11', app: 'Timetable', x: '40', y: '60', width: '640', height: '480', display: 'main', action: 'close', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
-    query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
+    query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', in: 'web', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift', 'settle-ms': '900',
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local',

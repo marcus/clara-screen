@@ -13,10 +13,24 @@ public struct NodeInfo {
   public var focused = false
   /// A menu item's key equivalent.
   public var shortcut: MenuShortcut?
+  // The state the app reports, which a line says in words (`AXTree.stateMarks`). Each is nil, or false, when the app
+  // says nothing of it.
+  /// Selected: a row, a cell, an option, an icon, the highlighted item of an open menu.
+  public var selected: Bool?
+  /// Showing what is under it, or not: an outline row, a web element that can open (`AXTree.expandedState`).
+  public var expanded: Bool?
+  /// An outline row's depth below the top rows, which are at 0.
+  public var level: Int?
+  /// A menu item's mark: a check mark on one that is on.
+  public var mark: String?
+  /// A Dock item whose app is running.
+  public var running = false
   public init(role: String, subrole: String = "", label: String = "", value: String? = nil, actions: [String] = [],
-              frame: CGRect? = nil, enabled: Bool = true, focused: Bool = false, shortcut: MenuShortcut? = nil) {
+              frame: CGRect? = nil, enabled: Bool = true, focused: Bool = false, shortcut: MenuShortcut? = nil,
+              selected: Bool? = nil, expanded: Bool? = nil, level: Int? = nil, mark: String? = nil, running: Bool = false) {
     self.role = role; self.subrole = subrole; self.label = label; self.value = value; self.actions = actions
     self.frame = frame; self.enabled = enabled; self.focused = focused; self.shortcut = shortcut
+    self.selected = selected; self.expanded = expanded; self.level = level; self.mark = mark; self.running = running
     if secure { self.value = nil }
   }
   /// A password field, by role or subrole. Its value and selected text are never read or shown, and nothing inside it
@@ -55,11 +69,15 @@ public protocol AXSource {
   /// A table's or outline's rows on screen, in order, when they are a contiguous run; nil otherwise.
   func visibleRows(_ e: Element) -> [Element]?
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>?
+  /// How many times `children` got no answer since the source was made: the app was too busy to say, so an element
+  /// read as having none may have some. A walk compares this before and after.
+  var unanswered: Int { get }
 }
 
 /// Sources that read every child at once (test fakes, menus) leave these out; collections are then read whole.
 public extension AXSource {
   func childCount(_ e: Element) -> Int? { nil }
+  var unanswered: Int { 0 }
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]? { nil }
   func visibleRows(_ e: Element) -> [Element]? { nil }
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>? {
@@ -68,10 +86,12 @@ public extension AXSource {
 }
 
 /// Why a skeleton walk stopped, set inside its recursive walk.
-final class SkeletonFlags { var stopped = false; var timedOut = false; var incompleteRows = false }
+final class SkeletonFlags { var stopped = false; var timedOut = false; var incompleteRows = false; var outside = 0 }
 
 struct SkeletonEntry<E> {
   var element: E; var info: NodeInfo; var level: Int; var total = 0; var actionable = 0
+  /// Outside the visible part of the window: only an offscreen skeleton lists it.
+  var away = false
 }
 
 public enum AXTree {
@@ -156,8 +176,22 @@ public enum AXTree {
     public var timedOut = false
     /// The open surfaces passed in, with the refs they were given, in the order listed.
     public var surfaces: [(ref: String, info: NodeInfo)] = []
-    /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL.
-    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut }
+    /// Labels and values the text shows only in part, each ending in an ellipsis: cut at the listing width, at its
+    /// share of a `full` read, or where the byte limit fell. Apart from `truncated`, which is about elements left out.
+    public var clipped: Int = 0
+    /// The one match of a query, role or exact-name read, when its line shows its text only in part: its text is
+    /// then read beside the line (`elementText`), so the text gets no closing line about the cut.
+    public var soleRef: String?
+    /// Elements, and rows of a table or list, that lie outside the visible part of the window and were not read. A
+    /// floor: each counts once, whatever is inside it. `Options.offscreen` reads them. Apart from `truncated` and
+    /// `omitted`, which are about what a limit left out.
+    public var offscreen: Int = 0
+    /// Elements that did not answer when asked for their children (the app was busy), so what they hold is unread.
+    /// Such a read is `truncated`.
+    public var unanswered: Int = 0
+    /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL, nor a
+    /// read the app did not finish answering.
+    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut && unanswered == 0 }
   }
 
   /// How a walk lists elements. Without `query` or `role` it lists the pruned tree, indented; with either it lists every
@@ -190,18 +224,37 @@ public enum AXTree {
     /// an 8 KB read), so the bytes go to the app's own menus. A query or role search, or a read of its ref, still
     /// reaches inside.
     public var collapseAppleMenu = false
+    /// More of every label and value than the `labelWidth` and `valueWidth` characters of a listing, from the bytes
+    /// that listing leaves under the limit: the same elements are listed, the shortest of the cut texts are whole,
+    /// and one too long for its share of what is left is cut there and followed by its size (`valueBytes=2048`).
+    public var full = false
+    /// On a `query` read, follow a label or value the line cut with the part of it around the match, when the match
+    /// lies past the cut: `value="Line 1 of the log…" match="…see the deck notes for berth…"`. For a caller that
+    /// reads the lines itself. Never for one that takes a name from them: without it each text is listed from its
+    /// start, as the released helper lists it, so a document that mentions a name deep inside is not taken for it.
+    public var excerpt = false
+    /// Only what is inside a web page: the elements below an AXWebArea. A browser's toolbar and tabs carry the
+    /// page's name before any of the page is there, and so does the web area itself, so none of those is listed.
+    public var webOnly = false
+    /// Read past the visible part of the window. Elements outside `clip` are listed, each line marked `offscreen`,
+    /// and a table's or list's rows are read in pages from the first instead of only those on screen. The byte limit,
+    /// the element limit and the deadline bound the read as they bound any other.
+    public var offscreen = false
     /// The walk stops when `now()` reaches this, with what it read so far.
     public var deadline: Date?
     public var now: () -> Date = Date.init
     public init(allowZeroFrame: Bool = false, query: String? = nil, role: String? = nil, exactName: String? = nil, includeRoot: Bool = false,
                 capCollections: Bool = true, inline: Bool = false, windowFrame: CGRect? = nil, skeleton: Bool = false,
-                breadcrumbs: Bool = false, collapseAppleMenu: Bool = false, deadline: Date? = nil, now: @escaping () -> Date = Date.init) {
+                breadcrumbs: Bool = false, collapseAppleMenu: Bool = false, full: Bool = false, excerpt: Bool = false,
+                webOnly: Bool = false, offscreen: Bool = false, deadline: Date? = nil, now: @escaping () -> Date = Date.init) {
       self.allowZeroFrame = allowZeroFrame; self.query = query; self.role = role; self.includeRoot = includeRoot
       self.exactName = exactName
       self.capCollections = capCollections
       self.inline = inline
       self.windowFrame = windowFrame; self.skeleton = skeleton; self.breadcrumbs = breadcrumbs
       self.collapseAppleMenu = collapseAppleMenu
+      self.full = full; self.excerpt = excerpt
+      self.webOnly = webOnly; self.offscreen = offscreen
       self.deadline = deadline; self.now = now
     }
     var filtering: Bool { exactName != nil || !(query ?? "").isEmpty || !(role ?? "").isEmpty }
@@ -324,35 +377,291 @@ public enum AXTree {
     return true
   }
 
-  /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused`.
+  /// The most characters of a label and of a value on a listing line. A longer one ends in an ellipsis and is counted
+  /// in `Result.clipped`; a ref read of the element, or `Options.full`, shows more of it.
+  public static let labelWidth = 80
+  public static let valueWidth = 60
+  /// The most characters of a cut text an excerpt shows around a match (`Options.excerpt`).
+  public static let matchWidth = 48
+
+  /// How much of a text a line shows.
+  enum Shown {
+    /// At most this many characters: its start and an ellipsis when it is longer, as the released helper prints it.
+    case width(Int)
+    /// Whole while it takes at most this many bytes, else cut there at a whole character.
+    case bytes(Int)
+  }
+
+  /// How a line shows its element's label and value.
+  struct LineText {
+    var label = Shown.width(AXTree.labelWidth)
+    var value = Shown.width(AXTree.valueWidth)
+    /// The bytes the whole line may take: a text shown by bytes is cut where they end.
+    var room = Int.max
+    /// Follow a text cut by bytes with its size as the app has it, in UTF-8 bytes: `valueBytes=2048`.
+    var sizes = false
+    /// The element a ref read asked for: its value is shown even when it repeats the label.
+    var requested = false
+    /// The query of a read that asked for excerpts, folded and on one line. A text the line cut is then followed by
+    /// the part around the match, when that lies past the cut.
+    var query: String?
+  }
+
+  /// A text a line shows only in part. `now` and `whole` are bytes on the line: the part shown with its ellipsis, and
+  /// what the whole text would take. `size` is the text as the app has it. `byRoom` is a cut made where the line's
+  /// own room ended, which no bytes left over can mend.
+  struct Cut {
+    var now: Int
+    var whole: Int
+    var size: Int
+    var byRoom = false
+    /// The bytes more the line takes to show the text whole.
+    var more: Int { whole - now }
+  }
+
+  /// A printed line, with what it cut.
+  struct Line {
+    var text: String
+    var label: Cut?
+    var value: Cut?
+    var cuts: Int { (label == nil ? 0 : 1) + (value == nil ? 0 : 1) }
+  }
+
+  /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused selected offscreen`. After
+  /// `disabled` and `focused` come the words for the state the element is in (`stateMarks`), then `offscreen`, which
+  /// marks an element outside the visible part of the window, which only an offscreen read lists.
   static func line(_ r: String, _ info: NodeInfo, indent: Int, window: CGRect? = nil, counts: (total: Int, actionable: Int)? = nil,
-                   context: String? = nil, refBytes: Int? = nil) -> (text: String, clipped: Bool) {
+                   context: String? = nil, text: LineText = LineText(), offscreen: Bool = false) -> Line {
     let acts = info.actions.filter { !ignoredActions.contains($0) }
-    var head = String(repeating: "  ", count: min(indent, 16)) + r + " " + info.role + " \"" + clean(displayLabel(info), 80) + "\""
+    var head = String(repeating: "  ", count: min(indent, 16)) + r + " " + info.role + " \""
     var tail = ""
     if let s = info.shortcut, info.role == "AXMenuItem" { tail += " [" + s.display + "]" }
     if !acts.isEmpty { tail += " " + acts.map(shortAction).joined(separator: ",") }
     if !info.enabled { tail += " disabled" }
     if info.focused { tail += " focused" }
+    for mark in stateMarks(info) { tail += " " + mark }
+    if offscreen { tail += " offscreen" }
     if let window, let f = info.frame, !f.isEmpty, hasBounds(info) { tail += " " + localBounds(f, in: window) }
     if let counts { tail += " (\(counts.total) elements, \(counts.actionable) actionable)" }
     if let context { tail += " in " + context }
     tail += "\n"
-    var clipped = false
-    if let v = info.value, !v.isEmpty, v != info.label || refBytes != nil {
-      head += " value=\""
-      if let refBytes {
-        // Reserve the closing quote and all actions, state and bounds before spending bytes on the value.
-        let room = refBytes - head.utf8.count - tail.utf8.count - 1
-        clipped = v.utf8.count > room
-        let prefix = bounded(v, bytes: clipped ? room - "…".utf8.count : room)
-        head += flattened(prefix) + (clipped && room >= "…".utf8.count ? "…" : "")
-      } else {
-        head += clean(v, 60)
+    let value = info.value.flatMap { $0.isEmpty || ($0 == info.label && !text.requested) ? nil : $0 }
+    let ellipsis = "…".utf8.count
+    var match: String?   // the part of a cut text around the query's match, on a read that asked for excerpts
+    var sizes = ""
+    /// A text as the line shows it. `room` is what the line has left for it.
+    func show(_ s: String, _ how: Shown, value: Bool, room: Int) -> (text: String, cut: Cut?) {
+      let flat = flattened(s)
+      var part: String   // the start it shows, when that is not all
+      var byRoom = false
+      switch how {
+      case .width(let width):
+        guard flat.count > width else { return (flat, nil) }
+        part = String(flat.prefix(width))
+      case .bytes(let bytes):
+        if s.utf8.count > room, room <= bytes {
+          // Where the line's room ends, measured as the released helper measures the value of the element a ref
+          // read asked for: in the text's own bytes.
+          part = flattened(bounded(s, bytes: room - ellipsis))
+          byRoom = true
+        } else if flat.utf8.count > bytes {
+          part = bounded(flat, bytes: bytes - ellipsis)
+          if text.sizes { sizes += sizeMark(value: value, bytes: s.utf8.count) }
+        } else {
+          return (flat, nil)
+        }
       }
-      head += "\""
+      if match == nil, let query = text.query { match = matched(flat, past: part.count, query: query) }
+      let shown = part + (byRoom && room < ellipsis ? "" : "…")
+      return (shown, Cut(now: shown.utf8.count, whole: flat.utf8.count, size: s.utf8.count, byRoom: byRoom))
     }
-    return (head + tail, clipped)
+    // Before a label takes bytes: the closing quote, all actions, state and bounds, and a value's room to say it was cut.
+    let label = show(displayLabel(info), text.label, value: false,
+                     room: text.room - head.utf8.count - 1 - tail.utf8.count - (value == nil ? 0 : " value=\"…\"".utf8.count))
+    head += label.text + "\""
+    var valueCut: Cut?
+    if let v = value {
+      head += " value=\""
+      // Before a value takes bytes: the closing quote, the label's size if it has one, and all actions, state and bounds.
+      let shown = show(v, text.value, value: true, room: text.room - head.utf8.count - sizes.utf8.count - tail.utf8.count - 1)
+      head += shown.text + "\""
+      valueCut = shown.cut
+    }
+    // Each in a part of its own, after the value: `value` stays the value's start, whatever reads it.
+    head += sizes
+    if let match { head += " match=\"" + match + "\"" }
+    return Line(text: head + tail, label: label.cut, value: valueCut)
+  }
+
+  /// What follows a text a `full` read cut: its size as the app has it, in UTF-8 bytes.
+  static func sizeMark(value: Bool, bytes: Int) -> String { " " + (value ? "value" : "label") + "Bytes=" + String(bytes) }
+
+  /// A listed line that shows its label or value only in part, kept so that the bytes a read leaves over can show
+  /// more of them (`widen`).
+  struct CutLine {
+    /// Where the line is in its text, in UTF-8 bytes.
+    var start: Int
+    var length: Int
+    /// How it is printed now, and what that cut.
+    var text: LineText
+    var label: Cut?
+    var value: Cut?
+    /// Texts a read without `full` shows whole when that costs no element.
+    var freeLabel = false
+    var freeValue = false
+    /// Static text in a sheet, dialog or alert: such text has a limit of its own.
+    var dialog = false
+    /// Prints the line again.
+    var write: (LineText) -> Line
+    var cuts: Int { (label == nil ? 0 : 1) + (value == nil ? 0 : 1) }
+  }
+
+  /// Shows more of the texts a listing cut, with the `spare` bytes the listing left under its limit. The listing
+  /// itself stands: no element is given up for a text, so a read lists what the released helper lists.
+  ///
+  /// First the texts marked free become whole, in listing order, each only when all of it fits: the label of the
+  /// element a ref read asked for, the label an exact-name read was given, and static text in a sheet, dialog or
+  /// alert while such text stays within `dialogBytes`.
+  ///
+  /// With `full` every other cut text then shares what is left. The shortest come first and are whole, so that as
+  /// many as possible are; one too long for an equal share of what is then left is cut at that share and followed
+  /// by its size.
+  static func widen(_ body: inout String, _ lines: inout [CutLine], spare: Int, full: Bool, dialogBytes: Int) {
+    var texts: [(line: Int, value: Bool, cut: Cut)] = []
+    for (i, l) in lines.enumerated() {
+      if let c = l.label, !c.byRoom { texts.append((i, false, c)) }
+      if let c = l.value, !c.byRoom { texts.append((i, true, c)) }
+    }
+    var left = max(0, spare)
+    var changed: [Int] = []   // the lines to print again, the first to be given bytes first
+    func show(_ t: (line: Int, value: Bool, cut: Cut), _ how: Shown) {
+      if t.value { lines[t.line].text.value = how } else { lines[t.line].text.label = how }
+      if !changed.contains(t.line) { changed.append(t.line) }
+    }
+    var dialog = 0
+    var rest: [(line: Int, value: Bool, cut: Cut)] = []
+    for t in texts {
+      let message = lines[t.line].dialog
+      guard t.value ? lines[t.line].freeValue : lines[t.line].freeLabel, t.cut.more <= left,
+            !message || dialog + t.cut.whole <= dialogBytes else { rest.append(t); continue }
+      show(t, .bytes(.max))
+      left -= t.cut.more
+      if message { dialog += t.cut.whole }
+    }
+    if full {
+      var count = rest.count
+      let shortestFirst = rest.enumerated().sorted { ($0.element.cut.more, $0.offset) < ($1.element.cut.more, $1.offset) }
+      for (_, t) in shortestFirst {
+        let share = left / count
+        count -= 1
+        if t.cut.more <= share { show(t, .bytes(.max)); left -= t.cut.more; continue }
+        // Too long for its share: more of it, and its size, when the share holds more than the size.
+        let size = sizeMark(value: t.value, bytes: t.cut.size).utf8.count
+        guard share > size else { continue }
+        show(t, .bytes(t.cut.now + share - size))
+        lines[t.line].text.sizes = true
+        left -= share
+      }
+    }
+    // Print those lines again. The sums above are upper bounds but for one case: a label made whole hands its
+    // excerpt to the value, whose part can be longer. A line that would then pass what is left stays as it was.
+    var room = max(0, spare)
+    var printed: [(line: Int, now: Line)] = []
+    for i in changed {
+      let again = lines[i].write(lines[i].text)
+      let grown = again.text.utf8.count - lines[i].length
+      guard grown <= room else { continue }
+      room -= grown
+      printed.append((i, again))
+    }
+    // The last first, so the places of the others hold.
+    for (i, again) in printed.sorted(by: { $0.line > $1.line }) {
+      let from = body.utf8.index(body.utf8.startIndex, offsetBy: lines[i].start)
+      body.replaceSubrange(from..<body.utf8.index(from, offsetBy: lines[i].length), with: again.text)
+      lines[i].label = again.label; lines[i].value = again.value; lines[i].length = again.text.utf8.count
+    }
+  }
+
+  /// A text on one line in at most `width` characters: its start and an ellipsis when it is longer, which is what
+  /// the released helper prints. `match` is the part around the first match of `query`, when the cut hid it.
+  static func excerpt(_ s: String, _ width: Int, query: String? = nil) -> (text: String, cut: Bool, match: String?) {
+    let flat = flattened(s)
+    guard flat.count > width else { return (flat, false, nil) }
+    return (String(flat.prefix(width)) + "…", true, query.flatMap { matched(flat, past: width, query: $0) })
+  }
+
+  /// The part of a text on one line around the first match of `query` (folded, on one line), given when the match
+  /// does not lie wholly in the first `shown` characters: at most `matchWidth` characters, with an ellipsis on each
+  /// side that is not the text's own end.
+  static func matched(_ flat: String, past shown: Int, query: String) -> String? {
+    guard !query.isEmpty else { return nil }
+    let count = flat.count
+    // Compared as the needle is: folded, then on one line (a curly quote folds to the straight one a line cannot hold).
+    let folded = flattened(fold(flat))
+    // A position carries back only while folding keeps the character count, which it does outside a few scripts.
+    guard folded.count == count, let hit = folded.range(of: query) else { return nil }
+    let at = folded.distance(from: folded.startIndex, to: hit.lowerBound)
+    guard at + query.count > shown else { return nil }
+    // From a few characters before the match, and never past the end of the text.
+    let start = max(0, min(at - 8, count - matchWidth)), end = min(count, start + matchWidth)
+    let from = flat.index(flat.startIndex, offsetBy: start), to = flat.index(from, offsetBy: end - start)
+    return (start > 0 ? "…" : "") + String(flat[from..<to]) + (end < count ? "…" : "")
+  }
+
+  /// A control whose value says its state: a checkbox's "1" says what `selected` would. One with no value has not
+  /// said it.
+  static func valueSaysState(_ i: NodeInfo) -> Bool {
+    (ValueCoercion.toggleRoles.contains(i.role) || i.subrole == "AXSwitch" || i.subrole == "AXToggle") && !(i.value ?? "").isEmpty
+  }
+
+  /// The state an element is in, as the words its line carries, in this order: `selected`, `checked` for a menu
+  /// item with a check mark (another mark as it is, `mark="•"`), `expanded` or `collapsed`, `level=2` for an outline
+  /// row that deep below the top rows, `running` for a Dock item whose app is. Empty for an element in none, so its
+  /// line costs nothing more. A mark is a menu item's alone, a level a row's and a running app a Dock item's: an app
+  /// may answer a question for an element it means nothing for, as a web view does when any element is asked
+  /// whether it is expanded (`expandedState`).
+  static func stateMarks(_ i: NodeInfo) -> [String] {
+    var marks: [String] = []
+    if i.selected == true, !valueSaysState(i) { marks.append("selected") }
+    if i.role == "AXMenuItem", let m = i.mark?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+      marks.append(isCheckMark(m) ? "checked" : "mark=\"" + clean(m, 4) + "\"")
+    }
+    if let open = i.expanded { marks.append(open ? "expanded" : "collapsed") }
+    if i.role == "AXRow", let level = i.level, level > 0 { marks.append("level=\(level)") }
+    if i.running, i.role == "AXDockItem" { marks.append("running") }
+    return marks
+  }
+
+  /// A check mark as apps write one: U+2713 or the heavy U+2714, with or without a variation selector.
+  static func isCheckMark(_ mark: String) -> Bool {
+    let plain = String(String.UnicodeScalarView(mark.unicodeScalars.filter { $0.value != 0xFE0E && $0.value != 0xFE0F }))
+    return plain == "\u{2713}" || plain == "\u{2714}"
+  }
+
+  /// Whether a row or cell with no name is in a state its line would show: selected, expanded or collapsed. A level
+  /// alone is not one, or every row of a sidebar below its headings would take a line.
+  static func isInAState(_ i: NodeInfo) -> Bool {
+    (i.selected == true && !valueSaysState(i)) || i.expanded != nil
+  }
+
+  /// Whether an element shows what is under it, from what the app answers for AXDisclosing and AXExpanded. Either one
+  /// true is expanded. A false proves nothing alone: an AppKit outline row answers AXDisclosing false whether it is
+  /// closed or has nothing under it, and WebKit answers AXExpanded false for any element asked. So only a row is
+  /// collapsed, and only when it lists AXExpanded among its attributes: `listsExpanded`, asked of such a row alone.
+  /// Stricter than `AXState.expanded`, which an `expand` acts on and so takes a false as it comes.
+  public static func expandedState(role: String, disclosing: Bool?, expanded: Bool?, listsExpanded: () -> Bool) -> Bool? {
+    if disclosing == true || expanded == true { return true }
+    guard role == "AXRow", expanded == false, listsExpanded() else { return nil }
+    return false
+  }
+
+  /// What a read of one element says of its selection: what the app says, and nothing for a control whose value
+  /// says its state. A table keeps its selection on the row (AppKit), as `select` knows, so a cell that does not say it
+  /// is selected is selected with its row: `row`, asked only then.
+  public static func selectedState(_ i: NodeInfo, row: () -> Bool?) -> Bool? {
+    if valueSaysState(i) { return nil }
+    guard i.role == "AXCell", i.selected != true else { return i.selected }
+    return row() ?? i.selected
   }
 
   /// Window-local bounds in whole points: `@x,y w×h`.
@@ -372,6 +681,20 @@ public enum AXTree {
   /// What can open over a window: a sheet, dialog, popover or menu.
   public static let surfaceRoles: Set<String> = dialogRoles.union(["AXPopover", "AXMenu"])
   public static func isSurface(_ i: NodeInfo) -> Bool { surfaceRoles.contains(i.role) || dialogRoles.contains(i.subrole) || i.subrole == "AXPopover" }
+  /// A web page's own dialog, alert dialog or alert (ARIA): a group with this subrole in the window's tree.
+  public static let webDialogSubroles: Set<String> = ["AXApplicationDialog", "AXApplicationAlertDialog", "AXApplicationAlert"]
+  /// A sheet, dialog or alert, the app's or a web page's. What one says is short and decides which button an agent
+  /// presses, so the static text inside it is listed whole where the listing leaves the bytes (see `widen`).
+  public static func isDialog(_ i: NodeInfo) -> Bool {
+    dialogRoles.contains(i.role) || dialogRoles.contains(i.subrole) || webDialogSubroles.contains(i.subrole)
+  }
+
+  /// Whether an element lies wholly outside the viewport a walk is clipped to. One with no frame, or an empty one,
+  /// is not placed anywhere, so it is not outside.
+  static func isOutside(_ info: NodeInfo, _ clip: CGRect?) -> Bool {
+    guard let f = info.frame, let clip else { return false }
+    return f.width > 0 && f.height > 0 && !f.intersects(clip)
+  }
 
   /// A popover attached to this tree may extend beyond its host. Only that branch
   /// gets the popover's own viewport. Coordinates still use the requested window.
@@ -426,7 +749,8 @@ public enum AXTree {
     return label.isEmpty || label == kind ? kind : kind + " \"" + clean(label, 40) + "\""
   }
 
-  /// An unnamed row or cell with nothing of its own to act on: its children are listed, it is not.
+  /// An unnamed row or cell with nothing of its own to act on: its children are listed, and it is listed only for
+  /// a state it is in (`isInAState`).
   public static func isEmptyRowOrCell(_ i: NodeInfo) -> Bool {
     (i.role == "AXRow" || i.role == "AXCell") && displayLabel(i).isEmpty && (i.value ?? "").isEmpty
       && i.actions.allSatisfy { structuralActions.contains($0) }
@@ -436,12 +760,16 @@ public enum AXTree {
   static func listedInTree(_ info: NodeInfo, parentLabel: String?) -> Bool {
     if isTransparentWrapper(info) { return false }   // Chromium's nameless groups offer only a context menu
     if isRedundantChild(info, parentLabel: parentLabel) { return false }
-    if isEmptyRowOrCell(info) { return false }
+    // An unnamed row or cell is listed for the state it is in: its line is where that shows.
+    if isEmptyRowOrCell(info) { return isInAState(info) }
     let acts = info.actions.contains { !ignoredActions.contains($0) }
     return !displayLabel(info).isEmpty || acts || info.secure || (textRoles.contains(info.role) && info.value != nil) || !(info.value ?? "").isEmpty
   }
+  /// The label a child is compared with (`isRedundantChild`): its listed parent's. A row or cell listed only for its
+  /// state has none to give, so what is under it is compared as it is under one that is not listed.
   static func nextParentLabel(_ info: NodeInfo, shown: Bool, parentLabel: String?) -> String? {
-    shown ? displayLabel(info) : ((isTransparentWrapper(info) || isRedundantChild(info, parentLabel: parentLabel) || isEmptyRowOrCell(info)) ? parentLabel : nil)
+    if isEmptyRowOrCell(info) { return parentLabel }
+    return shown ? displayLabel(info) : ((isTransparentWrapper(info) || isRedundantChild(info, parentLabel: parentLabel)) ? parentLabel : nil)
   }
 
   /// A raw nesting cap for the walk: wrappers do not count toward `maxDepth`, so this and `maxNodes` stop a runaway.
@@ -468,7 +796,8 @@ public enum AXTree {
   }
 
   /// Walks from `root`, giving each listed element a ref through `ref`. `clip` is the window's frame in global points;
-  /// elements entirely outside it are skipped with their subtree. `surface` is an open menu the app shows outside the
+  /// elements entirely outside it are skipped with their subtree and counted (`Result.offscreen`), or with
+  /// `Options.offscreen` listed with the mark `offscreen` on their line. `surface` is an open menu the app shows outside the
   /// window's tree (a context menu hangs off the application): it is read first, unclipped, with up to half the bytes,
   /// and listed after the window under an `open menu:` line. `surfaces` are what is open over the window (sheets,
   /// dialogs, popovers, menus): they lead the text under an `open surfaces:` line, so a modal overlay is never missed.
@@ -483,26 +812,51 @@ public enum AXTree {
   public static func render<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, maxDepth: Int,
                                          options: Options = Options(), surface: S.Element? = nil, surfaces: [S.Element] = [],
                                          ref: (S.Element, NodeInfo) -> String) -> Result {
+    let scoped = options.includeRoot
     // Open surfaces first: a few short lines, at most a quarter of the bytes.
     var head = "", surfaceList: [(ref: String, info: NodeInfo)] = []
+    var headCuts: [CutLine] = []   // the lines here that cut a text
     if !surfaces.isEmpty {
+      let title = "open surfaces:\n"
       var lines = "", seenSurfaces = Set<S.Element>()
       for s in surfaces where seenSurfaces.insert(s).inserted {
         let i = source.info(s)
         let r = ref(s, i)
         surfaceList.append((r, i))
-        let l = line(r, i, indent: 0, window: options.windowFrame).text
-        if 16 + lines.utf8.count + l.utf8.count <= maxBytes / 4 { lines += l }
+        let l = line(r, i, indent: 0, window: options.windowFrame)
+        guard 16 + lines.utf8.count + l.text.utf8.count <= maxBytes / 4 else { continue }
+        if l.cuts > 0 {
+          headCuts.append(CutLine(start: title.utf8.count + lines.utf8.count, length: l.text.utf8.count, text: LineText(), label: l.label,
+                                  value: l.value) { line(r, i, indent: 0, window: options.windowFrame, text: $0) })
+        }
+        lines += l.text
       }
-      if !lines.isEmpty { head = "open surfaces:\n" + lines }
+      if !lines.isEmpty { head = title + lines }
+    }
+    /// What every read ends with. The listing is the released helper's, element for element; the bytes it left under
+    /// the limit then show more of the texts it cut (`widen`), and a line says how many are still cut. A scoped read
+    /// holds its limit, so there that line is kept only where it still fits. `tail` is the notes that follow it.
+    func finish(_ body: String, _ lines: [CutLine], tail: String, sole: (Int, Int) -> Bool = { _, _ in false }) -> (text: String, clipped: Int, sole: Bool) {
+      var body = body, lines = lines
+      widen(&body, &lines, spare: maxBytes - body.utf8.count - (scoped ? tail.utf8.count : 0), full: options.full, dialogBytes: maxBytes / 4)
+      let clipped = lines.reduce(0) { $0 + $1.cuts }
+      // The only match of a search is read whole beside its line, so no line sends the caller to read it again.
+      let only = sole(clipped, lines.prefix(headCuts.count).reduce(0) { $0 + $1.cuts })
+      var note = clipped > 0 && !only ? shortenedNote(clipped) : ""
+      if scoped, body.utf8.count + note.utf8.count + tail.utf8.count > maxBytes { note = "" }
+      return (body + note + tail, clipped, only)
     }
     // A skeleton with nothing but its root line falls through to the ordinary read below.
+    var skeletonCuts: [CutLine] = []
     if options.skeleton, var res = renderSkeleton(root: root, source: source, clip: clip, maxBytes: max(0, maxBytes - head.utf8.count),
-                                                  options: options, ref: ref) {
-      res.text = head + res.text
+                                                  options: options, cuts: &skeletonCuts, ref: ref) {
+      // Its own notes are part of its text already, after its lines.
+      let all = headCuts + skeletonCuts.map { var l = $0; l.start += head.utf8.count; return l }
+      (res.text, res.clipped, _) = finish(head + res.text, all, tail: "")
       res.surfaces = surfaceList
       return res
     }
+    let unansweredBefore = source.unanswered
     var out = "", refs = 0, visited = 0, nodeLimit = maxNodes
     // `stopped` ends the walk (node limit, deadline, an incomplete exact-name search); `counting` follows the byte
     // limit: nothing more is listed, but showable elements are still counted so the footer says how many were left.
@@ -512,18 +866,29 @@ public enum AXTree {
     var incompleteRows = false
     var unreadRows = false   // a paged collection left children unread: `omitted` is a floor
     var matchRef: String?
+    var lastRef: String?
     var capHit = false   // a capped collection's share ran out; the collection notes what it left out
+    var capNoted = false   // such a note was written: rows were left out, so the read is not whole
+    var outside = 0        // elements outside the viewport that a clipped walk met and did not go into
+    var rowsOutside = 0    // rows of a paged collection left unread for lying outside it; counted in `omitted` too
+    var inWeb = false      // under a web area
+    var webAreas = 0
     var marks: [(ref: String, frame: CGRect)] = []
     var seen = Set<S.Element>()
     let windowClip = clip
     var clip = clip
     var budget = max(0, maxBytes - head.utf8.count)   // the whole walk's byte limit: a cap below it is a collection's
     let filtering = options.filtering
+    // The lines that cut a text, in the order listed: the window's (or the open menu's, while that is walked).
+    var cuts: [CutLine] = []
+    // The query as it is compared, for the excerpts of a read that asked for them.
+    let needle = options.excerpt ? options.query.map { flattened(fold($0)) } : nil
+    var inDialog = false   // under a sheet, dialog or alert
     // Reserve whole-line boundaries for a scoped footer. Spend those bytes on descendants if
     // the complete read fits. Never remove the requested root to make room for a notice.
-    var removable: [(start: String.Index, refs: Int, marks: Int)] = []
+    var removable: [(start: String.Index, refs: Int, marks: Int, cuts: Int)] = []
     func appendLine(_ line: String, root: Bool = false) {
-      if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count)) }
+      if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count, cuts.count)) }
       out += line
     }
     func walk(_ e: S.Element, _ info: NodeInfo, depth: Int, raw: Int, indent: Int, limit: Int, parentLabel: String?, context: String?) {
@@ -532,7 +897,15 @@ public enum AXTree {
       if visited > nodeLimit { truncated = true; stopped = true; nodeHit = true; return }
       if options.expired() { truncated = true; stopped = true; timedOut = true; return }
       if depth > maxDepth || raw > maxRawDepth { return }
-      if let f = info.frame, let clip, f.width > 0, f.height > 0, !f.intersects(clip) { return }
+      // Outside the viewport: a clipped walk counts it and goes no further, an offscreen one marks its line.
+      let away = isOutside(info, clip)
+      if away, !options.offscreen {
+        // A page that is out of view is a page all the same: counted, and the window is not said to have none.
+        let page = info.role == "AXWebArea"
+        if page { webAreas += 1 }
+        if !options.webOnly || inWeb || page { outside += 1 }
+        return
+      }
       if isSeparator(info) { return }
       let inheritedClip = clip
       clip = childClip(info, in: inheritedClip)
@@ -540,6 +913,7 @@ public enum AXTree {
       let zero = !options.allowZeroFrame && (info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
       let show: Bool
       if zero { show = false }
+      else if options.webOnly && !inWeb { show = false }
       else if depth == 0 && raw == 0 { show = options.includeRoot && (!filtering || options.matches(info)) }
       else if filtering { show = options.matches(info) }
       else { show = listedInTree(info, parentLabel: parentLabel) }
@@ -549,21 +923,51 @@ public enum AXTree {
         omitted += 1
       } else if show {
         let r = ref(e, info)
-        let (l, clipped) = line(r, info, indent: filtering ? 0 : indent, window: options.windowFrame,
-                                context: options.showsContext ? context : nil, refBytes: raw == 0 && options.includeRoot ? limit : nil)
-        if clipped { valueClipped = true }
-        if out.utf8.count + l.utf8.count > limit {
+        let requested = raw == 0 && options.includeRoot
+        let lineIndent = filtering ? 0 : indent, lineContext = options.showsContext ? context : nil
+        let window = options.windowFrame
+        func write(_ text: LineText) -> Line {
+          line(r, info, indent: lineIndent, window: window, context: lineContext, text: text, offscreen: away)
+        }
+        // Every line is the released helper's: a label and a value from their start, cut at the listing width. The
+        // element a ref read asked for shows its value whole within the bytes, as it always did.
+        var text = LineText(room: requested ? limit - out.utf8.count : .max, requested: requested, query: needle)
+        if requested { text.value = .bytes(.max) }
+        var l = write(text)
+        if requested, out.utf8.count + l.text.utf8.count > limit {
+          // With no room even for that, its label is cut where the bytes end, so the line still lists it.
+          text.label = .bytes(.max)
+          l = write(text)
+        }
+        if l.label?.byRoom == true || l.value?.byRoom == true { valueClipped = true }
+        if out.utf8.count + l.text.utf8.count > limit {
           if limit < budget { capHit = true; return }
           // The byte limit: list nothing more, but keep walking to count what is left.
           truncated = true; counting = true; omitted += 1
         } else {
-          appendLine(l, root: raw == 0); refs += 1; nextIndent += filtering ? 0 : 1; listed = r
+          let start = out.utf8.count
+          appendLine(l.text, root: raw == 0); refs += 1; nextIndent += filtering ? 0 : 1; listed = r
+          lastRef = r
+          if l.cuts > 0 {
+            // What a read without `full` shows whole when the bytes are left over (see `widen`).
+            let message = inDialog && info.role == "AXStaticText"
+            cuts.append(CutLine(start: start, length: l.text.utf8.count, text: text, label: l.label, value: l.value,
+                                freeLabel: requested || options.exactName != nil || message, freeValue: message, dialog: message,
+                                write: write))
+          }
           if options.exactName != nil { matchRef = r }
           if let f = info.frame { marks.append((r, f)) }
         }
       }
       // Nothing inside a password field is read: some put its characters in child text.
       if info.secure { return }
+      let outerDialog = inDialog
+      if isDialog(info) { inDialog = true }
+      defer { inDialog = outerDialog }
+      // What is under a web area is the page. The web area's own line is not: it carries the page's name.
+      let outerWeb = inWeb
+      if info.role == "AXWebArea" { inWeb = true; webAreas += 1 }
+      defer { inWeb = outerWeb }
       if options.collapseAppleMenu, !filtering, raw > 0, isAppleMenu(info) {
         if let listed, !counting {
           let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… Apple menu not expanded; read it with ref \(listed) or a query\n"
@@ -611,14 +1015,15 @@ public enum AXTree {
             truncated = true; counting = true
             return
           }
-          appendLine(note)
+          appendLine(note); capNoted = true
           return
         }
       }
     }
     /// A collection's children as its visible rows, or as a count to read in pages; nil reads them all at once.
+    /// An offscreen read wants every row, so it pages through them from the first.
     func pagedSource(_ e: S.Element) -> (rows: [S.Element]?, total: Int)? {
-      if let page = source.visibleRowPage(e) {
+      if !options.offscreen, let page = source.visibleRowPage(e) {
         if page.incomplete { incompleteRows = true; unreadRows = true }
         return (page.elements, page.total)
       }
@@ -626,8 +1031,9 @@ public enum AXTree {
       return nil
     }
     /// Walks a big collection without reading all of it: its visible rows, or pages of children read only while the
-    /// node and byte budgets last, stopping at the first row below the clip. Children never read are added to
-    /// `omitted` as a floor, so a 5,000-row table costs a page of reads rather than 5,000.
+    /// node and byte budgets last, stopping at the first row below the clip (an offscreen read goes on past it).
+    /// Children never read are added to `omitted` as a floor, so a 5,000-row table costs a page of reads rather
+    /// than 5,000.
     func walkPaged(_ e: S.Element, _ paged: (rows: [S.Element]?, total: Int), info: NodeInfo, depth: Int, raw: Int, indent: Int,
                    limit: Int, childLimit: Int, cap: Bool, listed: String?, parentLabel: String?, context: String?) {
       var page = paged.rows ?? [], at = 0, read = page.count, walked = 0
@@ -647,7 +1053,7 @@ public enum AXTree {
         let ci = source.info(c)
         // Rows come in order: once one lies wholly below the window (or a browser column past its right edge), so
         // does everything after it.
-        if let f = ci.frame, let clip, f.width > 0, f.height > 0,
+        if !options.offscreen, let f = ci.frame, let clip, f.width > 0, f.height > 0,
            f.minY >= clip.maxY || (info.role == "AXBrowser" && f.minX >= clip.maxX) {
           walked -= 1; break
         }
@@ -663,7 +1069,7 @@ public enum AXTree {
             truncated = true; counting = true
             return
           }
-          appendLine(note)
+          appendLine(note); capNoted = true
           return
         }
       }
@@ -672,27 +1078,34 @@ public enum AXTree {
       omitted += unread; unreadRows = true
       // A failed page leaves the search incomplete, so no match can be called unique.
       if failed { incompleteRows = true }
+      // Rows left where they are for lying outside the window, as opposed to ones a limit or a failed read left.
+      let away = !failed && !counting && !stopped
+      if away { rowsOutside += unread }
       if !filtering, !counting, !stopped {
-        let how = failed ? "could not be read" : "not read"
-        let note = String(repeating: "  ", count: min(indent, 16)) + "… \(unread) more rows \(how); scroll"
-          + (listed.map { " or read with ref " + $0 } ?? "") + "\n"
+        let how = failed ? "could not be read; scroll" + (listed.map { " or read with ref " + $0 } ?? "")
+          : "not read; scroll or read with " + (listed.map { "ref " + $0 + " and " } ?? "") + "offscreen"
+        let note = String(repeating: "  ", count: min(indent, 16)) + "… \(unread) more rows \(how)\n"
         if out.utf8.count + note.utf8.count <= limit { appendLine(note) }
       }
     }
     seen.insert(root)
     // An open menu first, so a long window cannot crowd it out; it is listed after the window.
-    var menuText = "", menuTruncated = false, menuAtLeast = false, menuVisited = 0, menuOmitted = 0
+    var menuText = "", menuTruncated = false, menuAtLeast = false, menuVisited = 0, menuOmitted = 0, menuRowsOutside = 0
+    var menuCuts: [CutLine] = []
     if let surface, seen.insert(surface).inserted {
       let menuInfo = source.info(surface)
       clip = nil; budget = budget / 2; nodeLimit = maxNodes / 2
       walk(surface, menuInfo, depth: 1, raw: 1, indent: 0, limit: budget, parentLabel: nil, context: contextName(menuInfo))
       menuAtLeast = (counting && stopped) || unreadRows
-      menuTruncated = truncated; menuVisited = visited; menuOmitted = omitted
+      menuTruncated = truncated; menuVisited = visited; menuOmitted = omitted; menuRowsOutside = rowsOutside
       if !out.isEmpty {
-        menuText = "open menu:\n" + out + (menuTruncated ? "… menu truncated; raise maxBytes\n" : "")
+        let title = "open menu:\n"
+        menuText = title + out + (menuTruncated ? "… menu truncated; raise maxBytes\n" : "")
+        menuCuts = cuts.map { var l = $0; l.start += title.utf8.count; return l }
       }
       out = ""; truncated = false; stopped = false; counting = false; capHit = false; visited = 0; omitted = 0; unreadRows = false
-      removable.removeAll()
+      rowsOutside = 0
+      removable.removeAll(); cuts.removeAll()
       nodeLimit = maxNodes; clip = windowClip
       budget = max(0, maxBytes - head.utf8.count - menuText.utf8.count)
     }
@@ -701,7 +1114,7 @@ public enum AXTree {
     walk(root, rootInfo, depth: 0, raw: 0, indent: 0, limit: budget, parentLabel: nil, context: nil)
     // Interrupted counts and unread rows give only a lower bound.
     let atLeast = (counting && stopped) || unreadRows || menuAtLeast || incompleteRows
-    let notice: String
+    var notice: String
     if incompleteRows && !truncated {
       notice = "… incomplete collection read; row coverage unknown\n"
       truncated = true
@@ -714,21 +1127,31 @@ public enum AXTree {
     } else {
       notice = ""
     }
+    // An element that did not say what it holds leaves the read incomplete, whatever else it listed.
+    let unanswered = source.unanswered - unansweredBefore
+    if unanswered > 0 { notice += unansweredNote(unanswered); truncated = true }
+    // What lies outside the window is said once, apart from what a limit left out.
+    let outsideTotal = outside + rowsOutside + menuRowsOutside
+    let noPage = options.webOnly && webAreas == 0 && !stopped && unanswered == 0
     func footer() -> String {
-      var text = ""
-      if omitted > 0 {
-        text += "… \(atLeast ? "at least " : "")\(omitted) more element\(omitted == 1 ? "" : "s") not listed; \(counting ? "try skeleton" : "scroll, or use query or ref")\n"
+      var text = noPage ? "… no web page in this window\n" : ""
+      if outsideTotal > 0, !counting { text += outsideNote(outsideTotal, searched: filtering) }
+      // Rows outside the window are in `omitted` as well; the line above has said them.
+      let left = omitted - rowsOutside
+      if left > 0 {
+        text += "… \(atLeast ? "at least " : "")\(left) more element\(left == 1 ? "" : "s") not listed; \(counting ? "try skeleton" : "scroll, or use query or ref")\n"
       }
       if timedOut && counting { text += "… the count stopped at the time budget\n" }
       return text + notice
     }
     var tail = footer()
-    if options.includeRoot {
+    if scoped {
       while truncated, out.utf8.count + tail.utf8.count > budget, let last = removable.popLast() {
         out.removeSubrange(last.start...)
         omitted += refs - last.refs
         refs = last.refs
         marks.removeLast(marks.count - last.marks)
+        cuts.removeLast(cuts.count - last.cuts)
         tail = footer()
       }
       // Only the root remains. Keep the reason when the detailed count will not fit.
@@ -738,12 +1161,54 @@ public enum AXTree {
           ? [notice, "… truncated\n", "…\n"].first { $0.utf8.count <= room } ?? "" : ""
       }
     }
-    out = head + out + menuText + tail
+    // In the order listed: the open surfaces, the window, the open menu.
+    let listed = headCuts + cuts.map { var l = $0; l.start += head.utf8.count; return l }
+      + menuCuts.map { var l = $0; l.start += head.utf8.count + out.utf8.count; return l }
+    // A cut in the lines of open surfaces is not the only match's, so the closing line stays then.
+    let end = finish(head + out + menuText, listed, tail: tail) { clipped, inHead in
+      filtering && !scoped && refs == 1 && inHead == 0 && clipped > 0 && !truncated && !menuTruncated
+    }
     truncated = truncated || valueClipped
     // Offscreen rows do not compete with visible matches. Failed reads set truncated.
     let uniqueRef = refs == 1 && !truncated && !menuTruncated ? matchRef : nil
-    return Result(text: out, refs: refs, truncated: truncated || menuTruncated, visited: visited + menuVisited, uniqueRef: uniqueRef,
-                  marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList)
+    // A table that said how many rows its share of the bytes left out is not a whole read either.
+    return Result(text: end.text, refs: refs, truncated: truncated || menuTruncated || capNoted, visited: visited + menuVisited, uniqueRef: uniqueRef,
+                  marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList,
+                  clipped: end.clipped, soleRef: end.sole ? lastRef : nil, offscreen: outsideTotal, unanswered: unanswered)
+  }
+
+  /// Whether a read is kept to the web page in its window, from the request's `in` field: only `web` is a scope.
+  /// It goes with a whole-window read. A `ref` read is already scoped, a menu bar has no page, and a skeleton lists
+  /// containers, the browser's own among them.
+  public static func webScope(_ value: String?, ref: Bool, menubar: Bool, skeleton: Bool) throws -> Bool {
+    guard let value else { return false }
+    guard value == "web" else { throw ScreenError(.badRequest, "in takes web: only what is inside the window's web page") }
+    if ref || menubar || skeleton {
+      throw ScreenError(.badRequest, "in: web keeps a whole-window read to its page: not with ref, menubar or skeleton")
+    }
+    return true
+  }
+
+  /// The line after a read that left elements, or rows, outside the visible part of the window: how many at least
+  /// (each may hold more), and how to reach them. A search says that it did not look there. A listing the byte limit
+  /// cut leaves the line out, since its notes already run past that limit; the count is in the result all the same.
+  static func outsideNote(_ n: Int, searched: Bool) -> String {
+    let s = n == 1 ? "" : "s"
+    return searched
+      ? "… at least \(n) element\(s) out of view not searched; scroll, or search with offscreen\n"
+      : "… at least \(n) more element\(s) out of view; scroll, or read with offscreen\n"
+  }
+
+  /// The line after a read in which elements did not answer when asked for their children.
+  static func unansweredNote(_ n: Int) -> String {
+    "… \(n) element\(n == 1 ? "" : "s") did not answer and may hold more; read again\n"
+  }
+
+  /// The line after a listing whose labels or values were cut: how many. How to read one whole is in the tool's
+  /// description, so every listing does not pay for it again. The line has no quoted name and its second word is a
+  /// number, never a role, so no reader of the tree takes it for an element.
+  static func shortenedNote(_ n: Int) -> String {
+    "… \(n) text\(n == 1 ? "" : "s") cut short\n"
   }
 
   /// The skeleton: the root and each major container under it, indented by nesting, with how many elements an
@@ -751,9 +1216,11 @@ public enum AXTree {
   /// are left out. The whole tree is walked (within the node limit, raw depth and deadline) but only containers get refs.
   /// Nil for a compact panel: no container under the root and at most `compactSkeleton` elements (Control Center),
   /// where a count alone gives nothing to act on and the ordinary read fits. No ref is given out then.
+  /// `cuts` gets the lines that cut a text; the caller counts them and says so after this text (`render`).
   static func renderSkeleton<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, options: Options,
-                                          ref: (S.Element, NodeInfo) -> String) -> Result? {
+                                          cuts: inout [CutLine], ref: (S.Element, NodeInfo) -> String) -> Result? {
     typealias Entry = SkeletonEntry<S.Element>
+    let unansweredBefore = source.unanswered
     var entries: [Entry] = []
     var visited = 1
     let flags = SkeletonFlags()
@@ -799,14 +1266,15 @@ public enum AXTree {
         visited += 1
         if visited > maxNodes { flags.stopped = true; break }
         if options.expired() { flags.stopped = true; flags.timedOut = true; break }
-        if let f = ci.frame, let clip, f.width > 0, f.height > 0, !f.intersects(clip) { continue }
+        let away = isOutside(ci, clip)
+        if away, !options.offscreen { flags.outside += 1; continue }
         if isSeparator(ci) { continue }
         let zero = !options.allowZeroFrame && (ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
         let shown = !zero && listedInTree(ci, parentLabel: parentLabel)
         if shown { total += 1; if isActionable(ci) { actionable += 1 } }
         let container = !zero && isSkeletonContainer(ci)
         var index: Int?
-        if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1)) }
+        if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1, away: away)) }
         let (t, a) = walk(c, ci, raw: raw + 1, level: container ? level + 1 : level,
                           parentLabel: nextParentLabel(ci, shown: shown, parentLabel: parentLabel), inheritedClip: clip)
         if let index { entries[index].total = t; entries[index].actionable = a }
@@ -827,21 +1295,41 @@ public enum AXTree {
     for en in listedEntries {
       if left > 0 { left += 1; continue }
       let r = ref(en.element, en.info)
-      let (l, clipped) = line(r, en.info, indent: en.level, window: options.windowFrame, counts: (en.total, en.actionable),
-                              refBytes: options.includeRoot && en.level == 0 ? maxBytes : nil)
-      if clipped { truncated = true }
-      if options.includeRoot && l.utf8.count > maxBytes { left = 1; truncated = true; continue }
-      if out.utf8.count + l.utf8.count + 80 > maxBytes, out.utf8.count > 0 { left = 1; truncated = true; continue }
-      out += l; refs += 1
-      if let f = en.info.frame { marks.append((r, f)) }
+      let info = en.info, level = en.level, counts = (en.total, en.actionable), window = options.windowFrame
+      let away = en.away
+      func write(_ text: LineText) -> Line { line(r, info, indent: level, window: window, counts: counts, text: text, offscreen: away) }
+      // As in `render`: the released helper's line, with the value of the container a ref read asked for whole
+      // within the bytes, and its label cut where they end only when the line has no room otherwise.
+      let requested = options.includeRoot && level == 0
+      var text = LineText(room: requested ? maxBytes : .max, requested: requested)
+      if requested { text.value = .bytes(.max) }
+      var l = write(text)
+      if requested, l.text.utf8.count > maxBytes {
+        text.label = .bytes(.max)
+        l = write(text)
+      }
+      if l.label?.byRoom == true || l.value?.byRoom == true { truncated = true }
+      if options.includeRoot && l.text.utf8.count > maxBytes { left = 1; truncated = true; continue }
+      if out.utf8.count + l.text.utf8.count + 80 > maxBytes, out.utf8.count > 0 { left = 1; truncated = true; continue }
+      if l.cuts > 0 {
+        cuts.append(CutLine(start: out.utf8.count, length: l.text.utf8.count, text: text, label: l.label, value: l.value,
+                            freeLabel: requested, write: write))
+      }
+      out += l.text; refs += 1
+      if let f = info.frame { marks.append((r, f)) }
     }
     let body = out
     if left > 0 { out += "… \(left) more container\(left == 1 ? "" : "s"); read one by ref or raise maxBytes\n" }
     if flags.timedOut { out += "… counts are partial: the walk stopped at the time budget\n" }
     else if flags.stopped { out += "… counts are partial: the walk stopped at the \(maxNodes)-element limit\n" }
     if flags.incompleteRows { truncated = true; out += "… counts are partial: row coverage unknown\n" }
+    let unanswered = source.unanswered - unansweredBefore
+    if unanswered > 0 { truncated = true; out += "… counts are partial: \(unanswered) element\(unanswered == 1 ? "" : "s") did not answer\n" }
     if options.includeRoot && out.utf8.count > maxBytes { out = body; truncated = true }
-    return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut)
+    let outside = outsideNote(flags.outside, searched: false)
+    if flags.outside > 0, !options.includeRoot || out.utf8.count + outside.utf8.count <= maxBytes { out += outside }
+    return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut,
+                  offscreen: flags.outside, unanswered: unanswered)
   }
 
   /// Keep whole characters, even when a ref's byte limit falls inside a multi-byte value.
@@ -853,6 +1341,44 @@ public enum AXTree {
       remaining -= ch.utf8.count
       return remaining >= 0
     })
+  }
+
+  /// The most bytes of a label and of a value in the `element` of a search's only match. A search asked for a line,
+  /// so what comes beside it stays small: 512 bytes, the smallest limit a window read takes, hold a dialog's message
+  /// or a path. A longer text says how much of it is left, and a read of the element by ref has it within `maxBytes`.
+  public static let soleElementBytes = 512
+
+  /// The most bytes of each text in a read's `element`: the read's own limit for the element a ref names, and
+  /// `soleElementBytes` at most for the only match of a search.
+  public static func elementBytes(maxBytes: Int, sole: Bool) -> Int { sole ? min(maxBytes, soleElementBytes) : maxBytes }
+
+  /// One element's label, value and selected text for a read of that element, in a form a caller can compare: as the
+  /// app has them, line breaks and quotes included, each whole up to `maxBytes`. A text that limit cut says how many
+  /// of its UTF-8 bytes are left. A line of the tree cannot give this: it is one line, inside double quotes.
+  /// A password field (`secure`) gives its label only, whatever else was handed in: no value, no selection, and no
+  /// count that would tell how long either is.
+  public static func elementText(label: String, value: String?, selectedText: String? = nil, secure: Bool = false, maxBytes: Int) -> JSON {
+    let shownLabel = bounded(label, bytes: maxBytes)
+    var j: JSON = ["label": shownLabel]
+    if shownLabel.utf8.count < label.utf8.count { j["labelLeft"] = label.utf8.count - shownLabel.utf8.count }
+    if secure {
+      j["secure"] = true
+      return j
+    }
+    if let value {
+      let shown = bounded(value, bytes: maxBytes)
+      let left = value.utf8.count - shown.utf8.count
+      j["value"] = shown
+      j["valueTruncated"] = left > 0
+      if left > 0 { j["valueLeft"] = left }
+    }
+    if let selectedText, !selectedText.isEmpty {
+      let shown = bounded(selectedText, bytes: maxBytes)
+      let left = selectedText.utf8.count - shown.utf8.count
+      j["selectedText"] = shown
+      if left > 0 { j["selectedTextLeft"] = left }
+    }
+    return j
   }
 
   static func flattened(_ s: String) -> String {

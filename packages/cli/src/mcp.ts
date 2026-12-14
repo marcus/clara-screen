@@ -176,7 +176,7 @@ const STEP = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A named target is looked for once past the visible part of the window unless its match in view is exact, and one found there is scrolled into view before the act where it can be: detail then says offscreen and scrolledIntoView. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. A target can be {exactName, role?}, the whole label of one element, as on desktop_act. A name that fits several elements of one kind presses none of them and lists them in error.detail.candidates. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
@@ -225,12 +225,12 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_ax',
-    description: 'Read a window as text with element refs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
+    description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. A scroll with no target scrolls at the middle of the window. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker.',
+    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. A scroll with no target scrolls at the middle of the window. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". An exactName target that is not in view is looked for once past the visible part of the window: the result then says offscreen, and scrolledIntoView whether it was brought into view first. The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
@@ -324,13 +324,18 @@ export interface BatchResult {
   results: BatchStepResult[]
 }
 
-function axArgs(input: Args): Args {
+function axArgs(input: Args, at = ''): Args {
   const args = { ...input }
   for (const [alias, name] of [['exact_name', 'exactName'], ['wait_ms', 'waitMs'], ['max_bytes', 'maxBytes']]) {
     if (args[alias] === undefined) continue
     if (args[name] !== undefined && args[name] !== args[alias]) throw bad(`conflicting ${alias} and ${name}`)
     args[name] = args[alias]
     delete args[alias]
+  }
+  // A word in the place of true is not read as true by the helper: the listing would come back cut and stand for the whole one.
+  if (args.full !== undefined && args.full !== null && typeof args.full !== 'boolean') {
+    const given = JSON.stringify(args.full) ?? String(args.full)
+    throw bad(`${at}full is true or false, not ${given.length > 40 ? `${given.slice(0, 40)}...` : given}`)
   }
   return args
 }
@@ -376,7 +381,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     const wanted = s.requireEffect ?? s.expectChanged
     if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is false, true or "changed"`)
     if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
-    const input = s.tool === 'desktop_ax' ? axArgs((s.args ?? {}) as Args) : { ...((s.args ?? {}) as Args) }
+    const input = s.tool === 'desktop_ax' ? axArgs((s.args ?? {}) as Args, `steps[${i}]: `) : { ...((s.args ?? {}) as Args) }
     // Keys are settled here and values in the rehearsal below, for every step before the first one runs: a typo in
     // step seven must not leave six done. What a ref, a shot or a generation stands for is read when its step runs,
     // on the desktop the step before it left.
@@ -568,14 +573,14 @@ const POINT_AIM = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint']
 const ACT_TARGET = [...POINT_AIM, 'exactName', 'role']
 /** The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. */
 const ACT_AIMS = [['exactName', 'role'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y']]
-const INTENT_TARGET = ['ref', 'role', 'name', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
+const INTENT_TARGET = ['ref', 'role', 'name', 'exactName', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
 const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
 const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
 
 /**
  * Refuses a key a target does not take, in it and in the point or shot point it holds. A suggestion is made only
- * where taking it gives a target: beside an aim, only that aim's own keys. An intent's name is not offered for an
- * exact name: it also matches a label that only holds the words.
+ * where taking it gives a target: beside an aim, only that aim's own keys. An act's exactName is offered for a name.
+ * An intent takes both, and they differ: its name also fits a label that only holds the words.
  */
 function targetKeys(value: unknown, what: string, accepted: readonly string[]): void {
   if (!isObject(value)) return
@@ -618,19 +623,24 @@ export function actTargetOf(value: unknown, what = 'target'): Record<string, unk
 
 /**
  * A desktop_intent target in either spelling. A string is a name unless it starts with `ref:`, `point:`, `shot:`,
- * `selector:`, `text:`, `name:`, `role:` or `description:`. An object is a target spec; `{shot, x, y}` and `{x, y}`
- * are taken as the shot point and the point they plainly are.
+ * `selector:`, `text:`, `name:`, `exactName:`, `role:` or `description:`. An object is a target spec; `{shot, x, y}`
+ * and `{x, y}` are taken as the shot point and the point they plainly are. An exact name is the whole aim, with a
+ * role at most: refused beside another, in the router's words (IntentRouter.invalid) and before the session is asked.
  */
 export function intentTargetOf(value: unknown, what = 'target'): unknown {
+  const alone = (): ScreenRefusal => bad(`${what}: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree`)
+  const words = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
   if (typeof value === 'string') {
-    const m = /^(ref|point|shot|selector|text|name|role|description):(.*)$/s.exec(value)
+    const m = /^(ref|point|shot|selector|text|name|exactName|role|description):(.*)$/s.exec(value)
     if (!m) return value
     if (m[1] === 'point') return { point: pointOf(m[2], what) }
     if (m[1] === 'shot') { const s = shotXy(m[2]!); if (!s) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); return { shotPoint: s } }
+    if (m[1] === 'exactName') { if (!words(m[2])) throw alone(); return { exactName: m[2]!.trim() } }
     return { [m[1]!]: m[2] }
   }
   if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, text, selector, point, shotPoint, description`)
   targetKeys(value, what, INTENT_TARGET)
+  if (value.exactName !== undefined && (!words(value.exactName) || (value.role !== undefined && !words(value.role)) || Object.keys(value).some(k => k !== 'exactName' && k !== 'role' && value[k] !== undefined))) throw alone()
   const { shot, x, y, ...rest } = value
   const out: Record<string, unknown> = typeof shot === 'string' ? { ...rest, shotPoint: { shot, x, y } } : finite(x) && finite(y) && rest.point === undefined ? { ...rest, point: { x, y } } : { ...value }
   if (out.point !== undefined) out.point = pointOf(out.point, what)
@@ -849,7 +859,7 @@ function actNeeds(args: Args): void {
 function intentNeeds({ verb, hint, text, path, targetText, ...intent }: Args): void {
   const aims = (key: string): boolean => {
     const t = intent[key]
-    return typeof t === 'string' ? !!t : isObject(t) && ['ref', 'name', 'text', 'role', 'selector', 'point', 'shotPoint', 'description'].some(part => t[part])
+    return typeof t === 'string' ? !!t : isObject(t) && ['ref', 'exactName', 'name', 'text', 'role', 'selector', 'point', 'shotPoint', 'description'].some(part => t[part])
   }
   if (verb === 'click' && !aims('target') && !hint) throw bad('click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model')
   if (verb === 'drag' && !(aims('from') && aims('to')) && !hint) throw bad('drag needs from and to, or a hint for a pointer model')
@@ -962,7 +972,12 @@ async function runTool(runtime: Runtime, name: string, args: Args): Promise<unkn
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
     }
-    case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'maxBytes']) })
+    case 'desktop_ax': {
+      args = axArgs(args)
+      // The caller reads these lines itself, so a search shows the part of a cut text that matched. Lookups inside the session never ask.
+      const excerpt = typeof args.query === 'string' && args.query.trim() !== ''
+      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'waitMs', 'maxBytes']), ...(excerpt ? { excerpt } : {}) })
+    }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
       const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])

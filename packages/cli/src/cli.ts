@@ -50,7 +50,8 @@ Commands
                                         clamped. --crop is part of the window in window points; the reply's crop
                                         says whether it was applied. The shot id works in later commands too
                                         occluded means the image may be stale. Check occludedBy and prefer ax
-  ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n] [--wait-ms n]
+  ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--full] [--offscreen] [--in web]
+     [--fresh] [--max-bytes n] [--wait-ms n]
                                         --menubar reads the left-side main menu (File, Edit) of an app window.
                                         For right-side status items, find the Menubar window with windows --app "Window Server"
                                         and use ax --window N --query label. Press the item and read its menu with --ref.
@@ -59,6 +60,17 @@ Commands
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
                                         --max-bytes is the budget for the text (512 to 65536)
+                                        a line says the state the app reports, after disabled and focused: selected,
+                                        checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)
+                                        a line cuts a label at 80 characters and a value at 60; clipped counts those.
+                                        --query follows a cut text with the part that matched: match="…the words…"
+                                        --ref e12 adds element: that label and value whole, line breaks and quotes kept
+                                        --full gives those texts the bytes the listing leaves under --max-bytes: the same
+                                        elements, the shortest texts whole, and a text still cut says its size: valueBytes=2048
+                                        offscreen counts what a read left outside the visible part of the window
+                                        (a page below the fold, rows scrolled away); --offscreen reads and searches there too,
+                                        each such line marked offscreen, within --max-bytes
+                                        --in web keeps a read to the page in a browser window, without its toolbar and tabs
   intent <click|drag|set_field|menu|scroll_until> --window N [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--timeout-ms n]
          click --target T [--button right] [--count 2]
          drag --from T --to T
@@ -119,6 +131,8 @@ Commands
   mcp                                   serve MCP on stdio (same as clara-screen-mcp)
 
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
+A name fits a label that holds the words. exactName:Go Back, or '{"exactName":"Go Back","role":"button"}', is the whole
+label of one element. A name that fits several elements of one kind acts on none: the error lists them, each with its ref.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
 For a unique fresh AX match use --target "name:Go Back" or --target '{"exactName":"Go Back","role":"button"}'.
 
@@ -141,7 +155,7 @@ Options
   --pretty                indented JSON, which is the default when stdout is a terminal
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -150,7 +164,7 @@ const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
 const AIMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   window: ACTION_AS_KEY,
   act: Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'role'].map(name => [name, 'target'])),
-  intent: Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'name', 'role', 'selector', 'description'].map(name => [name, 'target'])),
+  intent: Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'name', 'exact-name', 'role', 'selector', 'description'].map(name => [name, 'target'])),
 }
 /** The word each command takes after its name. The others take none. */
 const WORDS: Readonly<Record<string, string>> = {
@@ -164,7 +178,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'],
-  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'fresh', 'max-bytes', 'wait-ms'],
+  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
   act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
@@ -337,7 +351,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       const crop = text(flags, 'crop')
       return { name: 'desktop_look', args: defined({ window, out: text(flags, 'out'), edge: number(flags, 'edge'), crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), quality: number(flags, 'quality'), annotate: flags.annotate }) }
     }
-    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
+    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, full: flags.full, offscreen: flags.offscreen, in: text(flags, 'in'), fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
       if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu or scroll_until')
       const path = text(flags, 'path')

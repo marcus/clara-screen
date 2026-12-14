@@ -111,7 +111,7 @@ final class AXTreeOutputTests: XCTestCase {
     XCTAssertNotNil(note)
     let shown = l.filter { $0.contains("AXRow") }.count
     XCTAssertTrue(note!.contains("… \(400 - shown) more rows omitted"), note!)
-    XCTAssertFalse(r.truncated)
+    XCTAssertTrue(r.truncated, "rows were left out")
     XCTAssertLessThanOrEqual(r.text.utf8.count, 4000)
     // Without the cap the table takes everything.
     var o = AXTree.Options(); o.capCollections = false

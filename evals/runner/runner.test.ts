@@ -496,6 +496,13 @@ test('accessibility tree lines and agent-desktop snapshots are read as the tools
   assert.equal(findInTree(lines, { ax: { nameContains: 'hi' } })!.ref, 'e2');
   assert.equal(findInTree(lines, { ax: { role: 'AXButton', name: 'Doc' } }), undefined);
   assert.deepEqual(parseAxTree('e7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled\ne8 AXStaticText "disabled"\n').map(l => l.disabled), [true, false]);
+  // The line that closes a listing whose texts were cut is no element, and neither are the parts a line may carry after its value.
+  assert.deepEqual(parseAxTree('e2 AXTextArea "" value="Line 1 of the log…" valueBytes=14875 match="…see the deck notes…" menu\n… 1 text cut short\n… 12 texts cut short\n').map(l => [l.ref, l.role, l.name]), [['e2', 'AXTextArea', '']]);
+  // The words for the state an element is in come after its actions: the ref, the role, the name and `disabled` read as before, and a row listed for its state has no name.
+  const state = parseAxTree('e2 AXRow "docs" press expanded\n  e3 AXRow "guide.md" press disabled selected level=1\ne5 AXRow "" selected\n  e6 AXCell "tides.txt"\nm7 AXMenuItem "Wrap to Page" cancel,press,pick checked\nm8 AXMenuItem "tides.txt" cancel,press,pick mark="•"\n');
+  assert.deepEqual(state.map(l => [l.ref, l.role, l.name, l.disabled]),
+    [['e2', 'AXRow', 'docs', false], ['e3', 'AXRow', 'guide.md', true], ['e5', 'AXRow', '', false], ['e6', 'AXCell', 'tides.txt', false], ['m7', 'AXMenuItem', 'Wrap to Page', false], ['m8', 'AXMenuItem', 'tides.txt', false]]);
+  assert.equal(findInTree(state, { ax: { role: 'AXCell', name: 'tides.txt' } })!.ref, 'e6');
   const tree = { snapshot_id: 's1', tree: { role: 'window', name: 'Downloads', children: [{ role: 'treeitem', name: 'beta.txt', ref_id: '@s1:e8' }] } };
   assert.deepEqual(flattenText(tree), ['window', 'Downloads', 'treeitem', 'beta.txt']);
 });

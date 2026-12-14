@@ -11,10 +11,11 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
+import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
+import { exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -178,10 +179,19 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
 }
 export interface SessionActResult extends ActResult {
   matchedMenu?: string
+  /** The named target was not in view: a second read found it past the visible part of the window. */
+  offscreen?: true
+  /**
+   * With `offscreen`: whether it was brought into view before the act. False when it cannot scroll itself there, or
+   * under a target policy, where no act is added to the one asked for: the act then went to it where it is.
+   */
+  scrolledIntoView?: boolean
   incidentalChange?: true
   verification?: Verification
   ok?: boolean
   error?: ReturnType<ScreenRefusal['toJSON']>
+  /** For a target given by exactName: the ref it stood for, and its line in the read where there is one. */
+  found?: { ref: string; line?: string }
 }
 export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
@@ -226,10 +236,43 @@ export interface AxOptions extends AxTreeOptions {
   /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
   waitMs?: number
 }
+/**
+ * One element's own text for a read about that element. A line of `text` cannot carry it: a line is one line inside
+ * double quotes, so line breaks become spaces, double quotes single ones, and a long label or value is cut.
+ */
+export interface AxElement {
+  ref: string; role: string
+  /** Its name, whole and as the app has it. */
+  label: string
+  /** Its value, likewise. Left out when it has none or only repeats the name (a static text's does). A text field's is always given. */
+  value?: string
+  selectedText?: string
+  /** A password field of a native window: the helper reads neither its value nor its selection, so no read of the accessibility tree has them. A page attached over DevTools is read from the page, not through here. */
+  secure?: true
+  /** UTF-8 bytes of the name, the value or the selected text that maxBytes left out. Null: cut, by a helper that does not say how much is left. A helper from before `full` cuts the selected text without saying so. */
+  labelLeft?: number
+  valueLeft?: number | null
+  selectedTextLeft?: number
+}
 export interface AxResult {
   /** Read this same-process window for the actual sheet controls. */
   sheetInParentWindow?: number
   window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string
+  /**
+   * How many labels and values `text` shows only in part, each ending in an ellipsis. Not `truncated`, which is about
+   * elements left out. A read by `ref` gives one of them whole (`element`), and `full` gives them the bytes the
+   * listing leaves under `maxBytes`.
+   */
+  clipped?: number
+  /**
+   * How many elements, and rows of a table or list, lie outside the visible part of the window and were not read:
+   * below the fold of a page, scrolled out of a list. At least that many: each counts once, whatever is inside it.
+   * `refs: 0` with this set means not in view, not that it is not there. Pass `offscreen: true` to read and search
+   * them too. Not `truncated`, which is about what a limit left out.
+   */
+  offscreen?: number
+  /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
+  element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
 }
 export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
@@ -300,11 +343,64 @@ const HELPER_LEASE_MS = 60_000
 const CLOSE_SETTLE_MS = 1_000
 const WINDOW_CACHE_MS = 1_500
 
-/** Interactive elements of a page, one per line, in the shape of an AX read. */
-const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
+/** Interactive elements of a page, one per line, in the shape of an AX read. A label over 80 characters is cut there and ends in an ellipsis. */
+const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const text = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim(); const label = text.length > 80 ? text.slice(0, 80) + '…' : text; return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
 
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+
+/** Roles whose value is what was typed into them: it is given even when empty, or the same as the name. */
+const TEXT_ROLES: ReadonlySet<string> = new Set(['textfield', 'textarea', 'combobox', 'searchfield'])
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+/** A text in at most `limit` UTF-8 bytes, cut between characters, and how many of its bytes that left out. */
+function bounded(text: string, limit: number): { text: string; left: number } {
+  const whole = Buffer.byteLength(text)
+  if (whole <= limit) return { text, left: 0 }
+  let end = 0, used = 0
+  for (const { segment, index } of GRAPHEMES.segment(text)) {
+    const size = Buffer.byteLength(segment)
+    if (used + size > limit) break
+    used += size
+    end = index + segment.length
+  }
+  return { text: text.slice(0, end), left: whole - used }
+}
+/** The bytes a read's text may take, as the helper counts them: 8192 unasked, 512 to 65536, and any size down to 0 for a read by ref. */
+const axByteLimit = (options: Pick<AxTreeOptions, 'maxBytes' | 'ref'>): number =>
+  Math.min(65536, Math.max(options.ref ? 0 : 512, Number.isFinite(options.maxBytes) ? Math.floor(options.maxBytes!) : 8192))
+/**
+ * The most bytes of each text in the `element` of a search's only match, as in the helper. A search asked for a line,
+ * so what comes beside it stays small: enough for a dialog's message or a path, and a longer text says what is left.
+ */
+const AX_ONLY_MATCH_BYTES = 512
+
+/**
+ * The helper's element as a caller reads it: its text, and nothing its line in the tree already says. Each text is
+ * held to `limit` bytes here too, whatever the helper sent: a released helper sends a label whole, however long. What
+ * that leaves out is added to what the helper said it left out. A password field keeps its label only, whatever the
+ * helper sent: no value, no selection, and no count of what is left that would tell how long either is.
+ */
+function axElement(raw: unknown, limit: number): AxElement | undefined {
+  if (!isObject(raw) || typeof raw.ref !== 'string' || typeof raw.role !== 'string') return undefined
+  const secure = raw.secure === true
+  const label = bounded(typeof raw.label === 'string' ? raw.label : '', limit)
+  const value = !secure && typeof raw.value === 'string' ? bounded(raw.value, limit) : undefined
+  const shown = value !== undefined && (TEXT_ROLES.has(normaliseRole(raw.role)) || (value.text !== '' && value.text !== label.text))
+  const selected = !secure && typeof raw.selectedText === 'string' && raw.selectedText ? bounded(raw.selectedText, limit) : undefined
+  const labelLeft = (typeof raw.labelLeft === 'number' ? raw.labelLeft : 0) + label.left
+  const selectedLeft = selected ? (typeof raw.selectedTextLeft === 'number' ? raw.selectedTextLeft : 0) + selected.left : 0
+  // A helper that cut a value without saying how much left only that it did: null.
+  const valueLeft = !shown ? undefined : raw.valueTruncated === true ? (typeof raw.valueLeft === 'number' ? raw.valueLeft + value.left : null) : value.left || undefined
+  return {
+    ref: raw.ref, role: raw.role, label: label.text,
+    ...(shown ? { value: value.text } : {}),
+    ...(selected ? { selectedText: selected.text } : {}),
+    ...(secure ? { secure: true as const } : {}),
+    ...(labelLeft > 0 ? { labelLeft } : {}),
+    ...(valueLeft !== undefined ? { valueLeft } : {}),
+    ...(selectedLeft > 0 ? { selectedTextLeft: selectedLeft } : {}),
+  }
+}
 
 const run = (file: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => new Promise(resolve => {
   // No shell: an app name is one argument, whatever is in it.
@@ -1088,18 +1184,27 @@ export class DesktopSession {
   }
 
   private async readAx(options: AxTreeOptions): Promise<AxResult> {
+    if (options.in !== undefined && options.in !== 'web') throw new ScreenRefusal('bad_request', 'in takes "web": only what is inside the window\'s web page')
     const page = this.registry.cdpFor(options.window)
     if (page && (options.window < 0 || !this.registry.ax)) {
+      // The outline of an attached page is of the page alone and of all of it, in view or not: `in` and `offscreen` already hold.
+      if (options.full) throw new ScreenRefusal('bad_request', 'full reads a native window. A page attached over DevTools has an outline only, its labels cut at 80 characters: read the page text with desktop_cdp')
       const text = String(await page.evaluate(DOM_OUTLINE) ?? '')
       const lines = options.query ? text.split('\n').filter(l => l.toLowerCase().includes(options.query!.toLowerCase())) : text.split('\n')
-      return { window: options.window, text: lines.join('\n'), refs: 0, truncated: false }
+      const clipped = lines.filter(l => / ".{80}…" -?\d+,-?\d+ \d+x\d+$/.test(l)).length
+      return { window: options.window, text: lines.join('\n'), refs: 0, truncated: false, ...(clipped ? { clipped } : {}) }
     }
     if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
     const reply = await this.registry.ax.tree(options)
     const parent = reply.raw.sheet_in_parent_window
+    // A helper from before `clipped` cut the same texts without counting them.
+    const clipped = reply.clipped ?? countCutTexts(reply.text)
+    // The element a ref names has the read's bytes for each text. The only match of a search has a small fixed size.
+    const element = axElement(reply.raw.element, options.ref ? axByteLimit(options) : Math.min(axByteLimit(options), AX_ONLY_MATCH_BYTES))
     return {
       ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
+      ...(clipped > 0 ? { clipped } : {}), ...(reply.offscreen ? { offscreen: reply.offscreen } : {}), ...(element ? { element } : {}),
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
@@ -1184,11 +1289,15 @@ export class DesktopSession {
     }
   }
 
-  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string): Promise<AxObservation | undefined> {
+  /**
+   * What a fresh read says of the element a check names. A check reads what is in view. `beyond` has it read past the
+   * visible part of the window too: for the check after an act whose target was found there and stayed there.
+   */
+  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string, beyond = false): Promise<AxObservation | undefined> {
     const ax = this.registry.ax
     if (!ax || info.window < 0) return undefined
     const { exactName, role } = query
-    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536 })
+    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(beyond ? { offscreen: true } : {}) })
     if (tree.window !== info.window || tree.truncated || tree.raw.sheet_in_parent_window || tree.raw.cached || tree.raw.timed_out) return undefined
     const nodes = parseAxText(tree.text)
     if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs || tree.raw.omitted > 0) return undefined
@@ -1227,7 +1336,12 @@ export class DesktopSession {
     return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected }
   }
 
-  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown): Promise<() => Promise<Verification>> {
+  /**
+   * The check after an act, prepared before it. `beyond`, or `found.offscreen` when the check is run, has its AX
+   * reads look past the visible part of the window: the act's target was found there and was not brought into view,
+   * so a read of what is in view could not see it and would call a delivered act a failure.
+   */
+  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, beyond = false): Promise<(found?: { offscreen?: boolean }) => Promise<Verification>> {
     validateExpectation(expect)
     const win = expect.window
     let ax = expect.ax
@@ -1242,8 +1356,9 @@ export class DesktopSession {
     if (ax) await this.authorize(caller, 'observe.ax', info)
     if (win) await this.authorize(caller, 'observe.metadata', info)
     const before = win ? await this.snapshot(info) : undefined
-    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref) : undefined
-    return async () => {
+    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref, beyond) : undefined
+    return async found => {
+      const past = beyond || found?.offscreen === true
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'>> => {
         const checks: Verification['checks'] = {}
         const evidence: Pick<Verification, 'matches' | 'ref' | 'opened'> = {}
@@ -1264,7 +1379,7 @@ export class DesktopSession {
           if (ax) {
             const current = await this.helperWindow(info.window) ?? await this.windowInfo(info.window)
             if (!sameOwner(current, info)) throw new ScreenRefusal('no_window', 'Window ownership changed.')
-            const hit = await this.observeAx(info, ax, ref)
+            const hit = await this.observeAx(info, ax, ref, past)
             if (hit) Object.assign(evidence, { matches: hit.matches, ref: hit.ref })
             checks.exists = compare(hit && hit.matches > 0, ax.exists ?? true)
             if (ax.value !== undefined) {
@@ -1332,8 +1447,10 @@ export class DesktopSession {
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
+    let found: Pick<SessionActResult, 'offscreen' | 'scrolledIntoView'> | undefined
     try {
       let resolved: ActTarget | undefined
+      let one: SessionActResult['found']   // the element an exact name stood for
       if (isObject(target) && 'exactName' in target) {
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
             || Object.keys(target).some(k => k !== 'exactName' && k !== 'role')
@@ -1341,14 +1458,23 @@ export class DesktopSession {
           throw new ScreenRefusal('bad_request', 'an AX target needs an exactName and optional role')
         }
         const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true }
-        const tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
-        if (tree.window !== info.window || !tree.uniqueRef || tree.refs !== 1 || tree.truncated || tree.timedOut || tree.cached || !Number.isInteger(tree.generation)) {
-          throw new ScreenRefusal('stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', {
-            detail: { window: info.window, matches: tree.refs, truncated: tree.truncated },
-          })
-        }
-        resolved = { ref: tree.uniqueRef }
+        let tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
+        // Nothing in view has that name, and the read left elements outside the visible part of the window: look
+        // there once. Only a whole first read counts, and what is in view is never outvoted by what is not.
+        const beyond = leftOutOfView(tree, info.window)
+        if (beyond) tree = await this.readAx({ ...lookup, offscreen: true, agent: caller })
+        // One element or none: which it is, and the lines of the ones it could be, are the router's answer too.
+        // Several out of view are refused like several in view: the first of them would be a guess.
+        const named = exactAxTarget(tree, lookup)
+        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, { detail: { window: info.window, ...named.detail, ...(beyond ? { offscreen: true } : {}) } })
+        one = { ref: named.ref, ...(named.line ? { line: named.line } : {}) }
+        resolved = { ref: named.ref }
         rest.generation ??= tree.generation
+        // Found out of view: bring it into view first, where it can scroll itself there. Under a target policy every
+        // helper act is approved on its own, so none is added and the act goes to the element where it is.
+        if (beyond && named.offscreen) {
+          found = { offscreen: true, scrolledIntoView: guarded ? false : await this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation) }
+        }
       } else if (target) resolved = this.target(target, info)
       else if (request.act === 'scroll') {
         // A point given as `to` or `path` is a place the caller named under the wrong key, and nothing reads it there.
@@ -1363,7 +1489,7 @@ export class DesktopSession {
         ...(to ? { to: this.target(to, info) } : {}),
         ...(path ? { path: path.map(p => this.target(p, info)) } : {}),
       }
-      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
+      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target, found?.scrolledIntoView === false)
       if (foreground && !guarded) leave = await this.enterForeground(caller, describe)
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
@@ -1380,9 +1506,11 @@ export class DesktopSession {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
       }
+      if (one) result.found = one
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }
+      if (found) result = { ...result, ...found }
       const missed = unchangedHeader(result)
       if (missed) { result.ok = false; result.error = missed.toJSON() }
       if (verify) {
@@ -1396,7 +1524,7 @@ export class DesktopSession {
         if (typeof menu === 'string') result.matchedMenu = menu
       }
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed, ...found } })
       return result
     } catch (error) {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
@@ -1515,7 +1643,7 @@ export class DesktopSession {
     let info: WindowInfo
     let lease: Lease
     let routed: Intent
-    let verify: (() => Promise<Verification>) | undefined
+    let verify: CheckedRoute['verify']
     try {
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.

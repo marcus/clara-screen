@@ -66,10 +66,25 @@ const FIELD_ROLES = ['textfield', 'textarea', 'searchfield', 'combobox', 'secure
 
 const spec = (target: TargetInput): TargetSpec => typeof target === 'string' ? { name: target } : target && typeof target === 'object' ? target : {}
 const words = (t: TargetSpec): string | undefined => t.name ?? t.text
-const named = (t: TargetSpec): boolean => Boolean(t.ref || t.name || t.text || t.role)
+const named = (t: TargetSpec): boolean => Boolean(t.ref || t.exactName || t.name || t.text || t.role)
 const ok = (detail?: Record<string, unknown>): Outcome => ({ ok: true, ...(detail ? { detail } : {}) })
 const fail = (code: RouteErrorCode, message: string, extra: { terminal?: boolean; detail?: Record<string, unknown> } = {}): Outcome => ({ ok: false, code, message, ...extra })
 const notFound = (what: string): Outcome => fail('not_found', `${what} was not found`)
+/** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
+const EXACT_NAME_ALONE = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
+
+/**
+ * A name that is not one element: several elements fit it, or no element has an exact name. Thrown where a route
+ * resolves its target, and it ends the intent there. The routes after it would read the same tree and take the
+ * first of several, or ask a page or a pointer model to pick one.
+ */
+class Unresolved extends Error {
+  readonly outcome: Outcome
+  constructor(message: string, detail: Record<string, unknown>) {
+    super(message)
+    this.outcome = fail('not_found', message, { terminal: true, detail })
+  }
+}
 
 /**
  * An intent in a few words for a person, such as `drag in PhotoCraft` or `menu File > Export in Numbers`: what the
@@ -103,11 +118,17 @@ export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
     { retryable: false, detail: { methodUsed: result.methodUsed, ...(result.clipboardChanged ? { clipboardChanged: true } : {}), effect: result.effect, columnHeader: true } })
 }
 
-export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
+/** `verify` is the caller's check after an act. `found.offscreen`: the act's target was found out of view and stayed there, so the check looks there too. */
+export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: (found?: { offscreen?: boolean }) => Promise<Verification>; systemChrome?: boolean }
+
+/** A target as a ref. `found` is there when it was not in view: it was found past the visible part of the window, and this says whether it was brought into view before the act. */
+interface AxHit { ref: string; found?: { offscreen: true; scrolledIntoView: boolean } }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
  * pre-delivery refusal makes another route safe while checking a mutation. */
 function possiblyDelivered(outcome: Outcome): boolean {
+  // A name that fits several elements, or none, was never sent anywhere.
+  if (!outcome.ok && outcome.code === 'not_found' && typeof outcome.detail?.matches === 'number') return false
   if (outcome.ok) return true
   if (outcome.code === 'not_found') return !!outcome.detail
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
@@ -207,7 +228,9 @@ export class IntentRouter {
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
         if (ctx.verify && attempted && possiblyDelivered(outcome)) {
-          verification = await ctx.verify()
+          // A target found out of view that stayed there is checked there: a read of what is in view cannot see it.
+          const stayed = outcome.detail?.offscreen === true && outcome.detail.scrolledIntoView === false
+          verification = await ctx.verify(stayed ? { offscreen: true } : undefined)
           if (!outcome.ok) outcome = { ...outcome, terminal: true, retryable: false }
         }
       } finally {
@@ -239,7 +262,14 @@ export class IntentRouter {
   private invalid(intent: Intent): string | undefined {
     if (!Number.isInteger(intent.window)) return 'window must be a window number'
     if (intent.roi && (intent.strategy === 'cdp' || this.registry.cdpFor(intent.window))) return CDP_ROI_ERROR
-    const empty = (t: TargetInput | undefined) => { const s = t === undefined ? {} : spec(t); return !(s.ref || s.name || s.text || s.role || s.selector || s.point || s.description) }
+    const empty = (t: TargetInput | undefined) => { const s = t === undefined ? {} : spec(t); return !(s.ref || s.exactName || s.name || s.text || s.role || s.selector || s.point || s.description) }
+    const filled = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
+    for (const key of ['target', 'from', 'to', 'container'] as const) {
+      const aim = (intent as { [K in typeof key]?: TargetInput })[key]
+      const s: Record<string, unknown> = aim === undefined ? {} : { ...spec(aim) }
+      if (s.exactName === undefined) continue
+      if (!filled(s.exactName) || (s.role !== undefined && !filled(s.role)) || Object.keys(s).some(k => k !== 'exactName' && k !== 'role' && s[k] !== undefined)) return `${key}: ${EXACT_NAME_ALONE}`
+    }
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
     if (intent.verb === 'drag' && (empty(intent.from) || empty(intent.to)) && !intent.hint) return 'drag needs from and to, or a hint for a pointer model'
     if (intent.verb === 'set_field' && (empty(intent.target) || typeof intent.text !== 'string')) return 'set_field needs a target and text'
@@ -284,20 +314,37 @@ export class IntentRouter {
     })
   }
 
-  private async axRef(window: number, t: TargetSpec, options: { menubar?: boolean; prefer?: readonly string[] } = {}): Promise<string | undefined> {
-    if (t.ref) return t.ref
+  /**
+   * The one element a target stands for in the accessibility tree. A ref is taken as given. An exact name is the
+   * whole label of one element in a fresh read, as on a named act. Words or a role are an element when the best
+   * match has no other like it (AxBackend.only), looking among the roles in `prefer` first. Nothing back means
+   * that nothing matched, which the next route may still find its own way. A name that fits several elements, or
+   * an exact name that is not one element, ends the intent with their lines (Unresolved).
+   *
+   * A named target is looked for once past the visible part of the window unless its match in view is exact
+   * (AxBackend.named, AxBackend.only), by the same rule: one element there is the target, several alike are the
+   * candidates. One found there is brought into view before the act where it can scroll itself there. Under a
+   * target policy it is not: every helper act is approved on its own there, so none is slipped in ahead of the one
+   * asked for, and the act goes to the element where it is.
+   */
+  private async axRef(window: number, t: TargetSpec, ctx: CheckedRoute, options: { menubar?: boolean; prefer?: readonly string[] } = {}): Promise<AxHit | undefined> {
+    if (t.ref) return { ref: t.ref }
     const ax = this.registry.ax
-    if (!ax || !(words(t) || t.role)) return undefined
-    const found = await ax.findAll(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, options)
-    const preferred = options.prefer ? found.find(n => options.prefer!.includes(n.role.replace(/^AX/, '').toLowerCase())) : undefined
-    return (preferred ?? found[0])?.ref
+    if (!ax || !(t.exactName || words(t) || t.role)) return undefined
+    const found = t.exactName
+      ? await ax.named(window, t.exactName, t.role, { offscreen: true })
+      : await ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { ...options, offscreen: true })
+    if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail)
+    if (!found) return undefined
+    if (!found.offscreen) return { ref: found.ref }
+    return { ref: found.ref, found: { offscreen: true, scrolledIntoView: ctx.guarded ? false : await ax.reveal(window, found.ref, ctx.lease) } }
   }
 
   /** What a helper event can aim at: a point as given, a ref, or a ref found by name. */
-  private async helperTarget(window: number, t: TargetSpec): Promise<ActTarget | undefined> {
-    if (t.point) return { point: t.point }
-    const ref = await this.axRef(window, t)
-    return ref ? { ref } : undefined
+  private async helperTarget(window: number, t: TargetSpec, ctx: CheckedRoute): Promise<{ target: ActTarget; found?: AxHit['found'] } | undefined> {
+    if (t.point) return { target: { point: t.point } }
+    const hit = await this.axRef(window, t, ctx)
+    return hit ? { target: { ref: hit.ref }, ...(hit.found ? { found: hit.found } : {}) } : undefined
   }
 
   private cdpQuery(t: TargetSpec): CdpQuery {
@@ -351,7 +398,22 @@ export class IntentRouter {
     return HelperVlaSurface.open(this.registry.helper!, { window, roi, method: mode, lease: ctx.lease, foregroundLease: ctx.foregroundLease })
   }
 
-  private routes(intent: Intent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+  private routes(intent: Intent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
+    const routes = this.verbRoutes(intent, ctx)
+    // A name that is not one element is the answer of the route that found it out, and of the intent.
+    for (const route of Object.values(routes)) {
+      const run = route.run
+      route.run = async () => {
+        try { return await run() } catch (thrown) {
+          if (thrown instanceof Unresolved) return thrown.outcome
+          throw thrown
+        }
+      }
+    }
+    return routes
+  }
+
+  private verbRoutes(intent: Intent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     switch (intent.verb) {
       case 'click': return this.clickRoutes(intent, ctx)
       case 'drag': return this.dragRoutes(intent, ctx)
@@ -394,9 +456,9 @@ export class IntentRouter {
       step,
       skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
       run: async () => {
-        const target = await this.helperTarget(window, t)
-        if (!target) return notFound(describeTarget(t) ?? 'the target')
-        return clicked(await backend!.click(window, target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }))
+        const aim = await this.helperTarget(window, t, ctx)
+        if (!aim) return notFound(describeTarget(t) ?? 'the target')
+        return clicked(await backend!.click(window, aim.target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }), aim.found)
       },
     })
     return {
@@ -406,9 +468,10 @@ export class IntentRouter {
           ?? (named(t) ? undefined : { reason: 'ax needs a ref, a role or a name', code: 'bad_request' as const })
           ?? ((intent.count ?? 1) > 1 ? { reason: 'a multiple click has no accessibility form', code: 'bad_request' as const } : undefined),
         run: async () => {
-          const ref = await this.axRef(window, t)
-          if (!ref) return notFound(describeTarget(t) ?? 'the element')
-          return clicked(intent.button === 'right' ? await r.ax!.action(window, ref, 'menu', ctx.lease) : await r.ax!.press(window, ref, ctx.lease), { ref })
+          const hit = await this.axRef(window, t, ctx)
+          if (!hit) return notFound(describeTarget(t) ?? 'the element')
+          const { ref, found } = hit
+          return clicked(intent.button === 'right' ? await r.ax!.action(window, ref, 'menu', ctx.lease) : await r.ax!.press(window, ref, ctx.lease), { ref, ...found })
         },
       },
       cdp: {
@@ -436,7 +499,7 @@ export class IntentRouter {
 
   // drag: cdp -> vla+cdp -> vla+foreground -> foreground
 
-  private dragRoutes(intent: DragIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+  private dragRoutes(intent: DragIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window } = intent, from = spec(intent.from), to = spec(intent.to), r = this.registry
     const a = describeTarget(from), b = describeTarget(to)
     const instruction = intent.hint ?? (a && b ? `Drag ${a} to ${b}` : undefined)
@@ -468,9 +531,9 @@ export class IntentRouter {
         step: 'foreground',
         skip: () => this.noHelper(window, r.foreground, 'foreground') ?? ((from.point || named(from)) && (to.point || named(to)) ? undefined : { reason: 'foreground needs a point, a ref or a name for both ends', code: 'bad_request' }),
         run: async () => {
-          const p = await this.helperTarget(window, from), q = await this.helperTarget(window, to)
+          const p = await this.helperTarget(window, from, ctx), q = await this.helperTarget(window, to, ctx)
           if (!p || !q) return notFound(!p ? a ?? 'the start' : b ?? 'the end')
-          return this.acted(await r.foreground!.drag(window, p, q, ctx.lease ? { lease: ctx.lease } : {}))
+          return this.acted(await r.foreground!.drag(window, p.target, q.target, ctx.lease ? { lease: ctx.lease } : {}), { ...p.found, ...q.found })
         },
       },
     }
@@ -478,13 +541,14 @@ export class IntentRouter {
 
   // set_field: ax set value, else focus and insert text in the page, else type
 
-  private setFieldRoutes(intent: SetFieldIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+  private setFieldRoutes(intent: SetFieldIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, text } = intent, t = spec(intent.target), r = this.registry
     const typeRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
       run: async () => {
-        const target = t.point ? { point: t.point } : await this.axRef(window, t, { prefer: FIELD_ROLES }).then(ref => ref ? { ref } : undefined)
+        const hit = t.point ? undefined : await this.axRef(window, t, ctx, { prefer: FIELD_ROLES })
+        const target = t.point ? { point: t.point } : hit ? { ref: hit.ref } : undefined
         if (!target) return notFound(describeTarget(t) ?? 'the field')
         // A point has no element to clear, so the field is clicked first and what is typed lands at the caret.
         if ('point' in target) {
@@ -492,7 +556,7 @@ export class IntentRouter {
           if (click.blockedBy) return this.acted(click)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
         }
-        return this.acted(await backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }))
+        return this.acted(await backend!.type(window, text, { target, ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }), hit?.found)
       },
     })
     return {
@@ -500,9 +564,10 @@ export class IntentRouter {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax') ?? (named(t) ? undefined : { reason: 'ax needs a ref, a role or a name', code: 'bad_request' }),
         run: async () => {
-          const ref = await this.axRef(window, t, { prefer: FIELD_ROLES })
-          if (!ref) return notFound(describeTarget(t) ?? 'the field')
-          return this.acted(await r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}) }), { ref })
+          const hit = await this.axRef(window, t, ctx, { prefer: FIELD_ROLES })
+          if (!hit) return notFound(describeTarget(t) ?? 'the field')
+          const { ref, found } = hit
+          return this.acted(await r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}) }), { ref, ...found })
         },
       },
       cdp: {
@@ -577,7 +642,7 @@ export class IntentRouter {
 
   // scroll_until: scroll a step, look for the text, repeat. The check is always ours, never the model's word.
 
-  private scrollRoutes(intent: ScrollUntilIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+  private scrollRoutes(intent: ScrollUntilIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, targetText } = intent, r = this.registry
     const container = intent.container !== undefined ? spec(intent.container) : undefined
     const maxSteps = Math.max(1, intent.maxSteps ?? 40)
@@ -595,7 +660,7 @@ export class IntentRouter {
       step,
       skip: () => this.noHelper(window, backend, step) ?? (r.ax ? undefined : { reason: 'checking for the text needs the ax backend' }),
       run: async () => {
-        const point = container ? await this.helperTarget(window, container) : await centre().then(p => p ? { point: p } : undefined)
+        const point = container ? (await this.helperTarget(window, container, ctx))?.target : await centre().then(p => p ? { point: p } : undefined)
         if (!point) return notFound(container ? describeTarget(container) ?? 'the container' : `window ${window}`)
         let before = (await r.ax!.tree({ window, fresh: true, maxBytes: 8 * 1024 })).text, still = 0
         for (let steps = 0; steps <= maxSteps; steps++) {
@@ -638,11 +703,14 @@ export class IntentRouter {
       ax: {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax'),
-        // The element is already in the tree: ask its scroll area to show it. Otherwise the next route scrolls step by step.
+        // The element is in the tree, in view or past it: ask its scroll area to show it. Otherwise, or when it then
+        // is still outside the window, the next route scrolls step by step.
         run: async () => {
-          const node = await r.ax!.find(window, { text: targetText })
+          const node = await r.ax!.find(window, { text: targetText }, { offscreen: true })
           if (!node) return notFound(`"${targetText}" in the accessibility tree`)
-          return this.acted(await r.ax!.scrollTo(window, node.ref, ctx.lease), { found: true, steps: 0, ref: node.ref })
+          const scrolled = await r.ax!.scrollTo(window, node.ref, ctx.lease)
+          if (node.offscreen && scrolled.raw.visible !== true && !scrolled.blockedBy) return notFound(`"${targetText}" in view after scrolling to it`)
+          return this.acted(scrolled, { found: true, steps: 0, ref: node.ref, ...(node.offscreen ? { offscreen: true } : {}) })
         },
       },
       cdp: { step: 'cdp', skip: () => this.noCdp(window), run: () => cdpLoop(r.cdpFor(window)!, true) },
