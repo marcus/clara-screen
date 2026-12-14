@@ -3677,17 +3677,15 @@ test("the title bar's own buttons give way to a match as good as they are, and t
   assert.deepEqual(best('e1 AXButton "Close" press in Dialog "About"\ne2 AXButton "close" press titlebar @8,8 14×14 in Dialog "About"', { name: 'Close' }), ['e1'])
   // In an indented read they are the window's own children.
   assert.deepEqual(best(['e1 AXWindow "About"', '  e2 AXGroup "Notes"', '    e3 AXButton "Close" press', '  e4 AXButton "close" press titlebar @8,8 14×14'].join('\n'), { name: 'Close' }), ['e3'])
-  // What only looks like one is the window's content: a page's button of that very name, a group's, a toolbar's.
-  const page = 'e1 AXButton "Close" press in WebArea "Timetable"\ne2 AXButton "close" press in WebArea "Timetable"'
-  assert.deepEqual(best(page, { name: 'Close' }), ['e1', 'e2'])
-  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXButton "close" press in Group "Fares"', { name: 'close' }), ['e1', 'e2'])
-  assert.deepEqual(best('e1 AXButton "Zoom" press\ne2 AXButton "zoom" press in Toolbar', { name: 'zoom' }), ['e1', 'e2'])
-  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXLink "close" press', { name: 'Close' }), ['e1'], 'a link is not a button of the title bar, or a button at all')
-  assert.deepEqual(best('e1 AXLink "Zoom" press\ne2 AXLink "zoom" press', { name: 'zoom' }), ['e1', 'e2'], 'and two links of that name are two')
-  // Words that say `in Dialog` are the app's own, and no container: a quoted part is not read for one.
-  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXButton "close" value="kept in Dialog" press in Group "Fares in Dialog"', { name: 'close' }), ['e1', 'e2'])
-  assert.deepEqual(parseAxText(about).filter(n => n.titleBar).map(n => n.ref), ['e3', 'e4', 'e5'])
-  assert.deepEqual(parseAxText(`${page}\n      e9 AXButton "close" press\ne10 AXButton "Close window" press`).filter(n => n.titleBar), [])
+  // Only the helper's mark makes a title bar button. The mark is the bare word on a button's line: in a label, a
+  // value or the name of what the element is in, the same word is the app's own, and on a link it marks nothing.
+  const marked = (text: string): string[] => parseAxText(text).filter(n => n.titleBar).map(n => n.ref)
+  assert.deepEqual(marked(about), ['e3', 'e4', 'e5'])
+  assert.deepEqual(marked('e1 AXButton "titlebar" press\ne2 AXButton "close" value="titlebar" press in Group "titlebar"\ne3 AXLink "close" press titlebar'), [])
+  // With it a button is the title bar's whatever the app calls it, however deep a read lists it, and whatever else
+  // its line says.
+  assert.deepEqual(marked('e1 AXButton "Close Window" press titlebar\n      e2 AXButton "close" press disabled titlebar offscreen @8,8 14×14 in Dialog "About"'), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXButton "Close Window" press\ne2 AXButton "Close Window" press titlebar', { name: 'Close Window' }), ['e1'])
 })
 
 test("a name that only the title bar's button has in view is looked for past it, where the window's own button of that name is the one meant", async () => {
