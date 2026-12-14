@@ -152,7 +152,9 @@ public enum Methods {
         return .events
       }
       if isPoint, plainLeft || (plainRight && a.method == .ax) { return .pickThenEvents }
-      if a.method == .ax { throw ScreenError(.failed, "no accessibility form for this click; use a ref or method auto") }
+      if a.method == .ax {
+        throw ScreenError(.failed, "no accessibility form for this click; use a ref or method auto", retryable: false, extra: ["reason": "unsupported_action"])
+      }
       return .events
     case .drag:
       if a.method == .foreground { return .foreground }

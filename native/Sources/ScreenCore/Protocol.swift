@@ -18,7 +18,8 @@ public enum ErrorCode: String, Sendable {
 public struct ScreenError: Error, Equatable, CustomStringConvertible {
   public let code: ErrorCode
   public let detail: String
-  /// Whether the same call is safe to send again, from whether input left the helper (never from the code). nil: not said.
+  /// Whether the same call may work if it is sent again. A refusal that knows says so itself. nil: not said, and an
+  /// act fills it in from whether input left the helper (never from the code).
   public var retryable: Bool?
   /// More fields for the failure reply, such as typed_chars. Never the text an agent tried to type.
   public var extra: JSON

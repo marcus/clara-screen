@@ -499,8 +499,10 @@ public final class Runner<P: Platform> {
             "generation": refs.observe(id, size: after.size).generation]
   }
 
-  /// Runs one action. A failure carries `retryable` (nothing left the helper, so the same call is safe to send again)
-  /// and progress counts for partial text or key sequences.
+  /// Runs one action. A failure carries `retryable` and progress counts for partial text or key sequences. A refusal
+  /// that knows the same call would be refused again says `retryable: false` itself, with a `reason` that tells a
+  /// caller nothing was sent. One that does not say gets `retryable` here, from delivery: true when nothing left the
+  /// helper. A failure that is not retryable and names no reason is read as input that may have arrived.
   public func act(_ a: ActRequest) throws -> JSON {
     let d = Delivery()
     do {
@@ -917,7 +919,10 @@ public final class Runner<P: Platform> {
       }
       if webMenu { extra["fallback"] = "event" }
       if !handled {
-        if a.method == .ax, !webMenu { throw ScreenError(.failed, "nothing actionable under that point") }
+        if a.method == .ax, !webMenu {
+          throw ScreenError(.failed, "nothing actionable under that point; nothing was done. Use method auto or event, or a ref",
+                            retryable: false, extra: ["reason": "unsupported_action"])
+        }
         plan = .events
         methodUsed = "event"
         probeBefore()
@@ -1818,10 +1823,12 @@ public final class Runner<P: Platform> {
     return false
   }
 
-  /// Refuses a click whose point is on a password field: nothing is clicked or typed there blind.
+  /// Refuses a click whose point is on a password field: nothing is clicked or typed there blind. The same point
+  /// would be refused again, so it is not retryable: the field takes input when it is named by its ref.
   private func refuseSecure(_ infos: [NodeInfo]) throws {
     if infos.contains(where: \.secure) {
-      throw ScreenError(.failed, "a password field is under that point; nothing was clicked", extra: ["reason": "secure_field"])
+      throw ScreenError(.failed, "a password field is under that point; nothing was clicked. Name the field by its ref to act on it",
+                        retryable: false, extra: ["reason": "secure_field"])
     }
   }
 
@@ -2166,7 +2173,10 @@ public final class Runner<P: Platform> {
     // was sent, and the app may answer the next time, so this one may be sent again.
     case .unsupported(let why) where r.isSettableUnknown("AXValue"):
       throw ScreenError(.failed, "\(what) was not written (\(why)); nothing was sent", retryable: true, extra: ["reason": "settable_unknown"])
-    case .unsupported(let why): throw ScreenError(.failed, "the element refused \(what) (\(why))")
+    // Any other certain refusal: the element does not take this write, and would not the next time.
+    case .unsupported(let why):
+      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. Use another target or value, or key events",
+                        retryable: false, extra: ["reason": "unsupported_action"])
     case .failed(let why):
       throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying", extra: ["reason": "delivery_unknown"])
     }
@@ -2960,10 +2970,12 @@ public final class Runner<P: Platform> {
   /// Tab and Return move focus on, perhaps into a password field.
   static func movesFocus(_ ch: Character) -> Bool { ch == "\t" || ch == "\n" || ch == "\r" || ch == "\r\n" }
 
-  /// Typing stopped because keyboard focus is in a password field. The text is never repeated.
+  /// Typing stopped because keyboard focus is in a password field. The text is never repeated, and the same call
+  /// would stop again, so it is not retryable: typing goes into a password field only when the field is named.
   private func secureFocus(_ d: Delivery) -> ScreenError {
-    ScreenError(.failed, "keyboard focus is in a password field, so typing stopped" + (d.typed > 0 ? " after \(d.typed) characters" : "") + "; nothing more was typed",
-                extra: ["reason": "secure_field"])
+    ScreenError(.failed, "keyboard focus is in a password field, so typing stopped" + (d.typed > 0 ? " after \(d.typed) characters" : "")
+                  + "; nothing more was typed. Name the field you mean by its ref to type into it",
+                retryable: false, extra: ["reason": "secure_field"])
   }
 
   /// Returns, for keys, the menu item each combination pressed (nil for one sent as events).

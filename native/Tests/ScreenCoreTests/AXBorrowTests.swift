@@ -343,17 +343,17 @@ final class AXBorrowRunnerTests: XCTestCase {
     refused("clear a password field", error { try self.verb("pw", "clear") })
     XCTAssertEqual(mac.values["field"], "abc", "the field keeps its text")
     XCTAssertTrue(mac.posted.isEmpty, "no keys went in its place")
-    // Any other refused write keeps its own words, with no reason, and is not called safe to repeat.
+    // Any other refused write is certain too, and is not the read-only one: the element does not take this write.
     mac.setResult = .unsupported("AXError -25205")
     let other = error { try self.act(.setValue, "field") { $0.text = "x" } }
-    XCTAssertEqual(other?.detail, "the element refused the value (AXError -25205)")
-    XCTAssertNil(other?.extra["reason"])
+    XCTAssertEqual(other?.detail, "the element refused the value (AXError -25205); nothing was written. Use another target or value, or key events")
+    XCTAssertEqual(other?.extra["reason"] as? String, "unsupported_action")
     XCTAssertEqual(other?.retryable, false)
-    // So does one whose words only end the same way: the outcome is compared whole, for the attribute that was written.
+    // So is one whose words only end the same way: the outcome is compared whole, for the attribute that was written.
     mac.setResult = .unsupported("the selection is not settable")
     let alike = error { try self.act(.setValue, "field") { $0.text = "x" } }
-    XCTAssertEqual(alike?.detail, "the element refused the value (the selection is not settable)")
-    XCTAssertNil(alike?.extra["reason"])
+    XCTAssertEqual(alike?.detail, "the element refused the value (the selection is not settable); nothing was written. Use another target or value, or key events")
+    XCTAssertEqual(alike?.extra["reason"] as? String, "unsupported_action")
     XCTAssertEqual(alike?.retryable, false)
     XCTAssertTrue(AXOutcome.notSettable("AXValue").isNotSettable("AXValue"))
     XCTAssertFalse(AXOutcome.notSettable("AXSelected").isNotSettable("AXValue"))
@@ -398,8 +398,8 @@ final class AXBorrowRunnerTests: XCTestCase {
       mac.attrResults["AXValue"] = unasked
       let e = error { try self.act(.setValue, "field") { $0.text = "private words" } }
       XCTAssertEqual(e?.code, .failed, why)
-      XCTAssertEqual(e?.detail, "the element refused the value (\(why))")
-      XCTAssertNil(e?.extra["reason"], why)
+      XCTAssertEqual(e?.detail, "the element refused the value (\(why)); nothing was written. Use another target or value, or key events")
+      XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action", why)
       XCTAssertEqual(e?.retryable, false, why)
       // Nor is a clear of that field. What else a refused clear says is the verb's own business.
       let cleared = error { try self.verb("field", "clear") }
