@@ -174,7 +174,11 @@ export interface ActResult {
    * it never says it.
    */
   already?: boolean
-  /** The state a state verb read back: `check` and `uncheck`, `expand` and `collapse`, `select`, `scroll_to`. */
+  /**
+   * The state a state verb read back: `check` and `uncheck`, `expand` and `collapse`, `select`, `scroll_to`.
+   * `visible` is whether the element's frame meets the window's, read once it has come into view or after half a
+   * second. A scroll area that clips the element inside the window is not looked at.
+   */
   checked?: boolean
   expanded?: boolean
   selected?: boolean

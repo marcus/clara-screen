@@ -1796,7 +1796,8 @@ public final class Runner<P: Platform> {
   /// differs, and an uncertain write stops after reading the state back, so nothing is done twice.
   /// The reply says `already: true` when there was nothing to do, which tells that apart from a write or a press that
   /// was sent and changed nothing, and carries the state read back: `checked`, `expanded`, `selected` or `visible`.
-  /// `scroll_to` always asks the app to scroll, so it has no nothing-to-do case and never says `already`.
+  /// `scroll_to` always asks the app to scroll, so it has no nothing-to-do case and never says `already`; it reads
+  /// `visible` once the element has come into view, or after half a second.
   /// An element that does not take the verb is refused with `reason: unsupported_action` and is never retryable:
   /// nothing was done, and the same call would be refused again.
   /// Follows vercel-labs/agent-desktop (Apache-2.0): toggle_state.rs, chain_disclosure_steps.rs, select/, scroll_into_view.rs.
@@ -1976,14 +1977,18 @@ public final class Runner<P: Platform> {
         throw unsupported("\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead")
       }
       let frame = info.frame
+      // In view: the element's frame meets the window's. A scroll area that clips it inside the window is not looked at.
+      let inView = { (f: CGRect?) -> Bool in f.map { $0.intersects(self.platform.window(w.id)?.frame ?? w.frame) } ?? false }
+      // Always sent, also to an element that reads in view: a frame read before the action may be an old one (a page
+      // in a browser moves a moment after it answers), and asking again costs an element in view nothing.
       d.left = true
       try check(platform.perform(e, action: "AXScrollToVisible", timeout: 2), "AXScrollToVisible")
+      // The scroll may show a moment later: while the element is out of view, wait up to half a second for it.
+      _ = waitFor { inView(self.platform.info(e)?.frame) }
       let after = platform.info(e)?.frame
-      let visible = after.map { $0.intersects(platform.window(w.id)?.frame ?? w.frame) } ?? false
       let moved: Effect = (frame == nil || after == nil) ? .unknown : (frame == after ? .noEffect : .changed)
-      // Never `already`: the app was asked, and a frame that has not moved yet does not show the element was in view
-      // (a page in a browser moves a moment after it answers).
-      return (moved, ["visible": visible])
+      // Never `already`: the app was asked.
+      return (moved, ["visible": inView(after)])
     }
   }
 

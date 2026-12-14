@@ -666,20 +666,41 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "changed")
   }
 
-  func testScrollToSaysWhetherItIsVisibleAndNeverAlready() throws {
-    // The app is always asked, and a frame that has not moved when it answers does not show the element was in
-    // view: a page in a browser moves a moment later. So it is no effect and visible, never already.
-    mac.nodes["near"] = NodeInfo(role: "AXButton", label: "Near", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 300, width: 60, height: 30))
-    var r = try verb("near", "scroll_to")
-    XCTAssertTrue(mac.log.contains("perform near AXScrollToVisible"))
-    XCTAssertEqual(r["effect"] as? String, "no_effect")
+  func testAScrollToThatShowsAMomentAfterTheActionIsReadOnceItShows() throws {
+    // A page in a browser answers the action at once and moves a moment later.
+    mac.nodes["far"] = NodeInfo(role: "AXButton", label: "Far", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 2000, width: 60, height: 30))
+    var pauses = 0
+    mac.onPerform = { [unowned self] e in
+      guard e == "far" else { return }
+      mac.onPause = { pauses += 1; if pauses == 2 { self.mac.nodes["far"]!.frame = CGRect(x: 150, y: 300, width: 60, height: 30) } }
+    }
+    let r = try verb("far", "scroll_to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform far AXScrollToVisible" }.count, 1, "asked once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertEqual(r["visible"] as? Bool, true)
     XCTAssertNil(r["already"])
-    // Outside the window and not moved by the action.
+    XCTAssertLessThan(pauses, 10, "read once it showed, not after the whole wait")
+  }
+
+  func testScrollToWaitsOnlyWhileTheElementIsOutOfView() throws {
+    var pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
+    // One the action never brings into view is given the half second, then read where it is.
     mac.nodes["far"] = NodeInfo(role: "AXButton", label: "Far", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 2000, width: 60, height: 30))
-    r = try verb("far", "scroll_to")
+    var r = try verb("far", "scroll_to")
+    XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to come into view")
     XCTAssertEqual(r["effect"] as? String, "no_effect")
     XCTAssertEqual(r["visible"] as? Bool, false)
+    XCTAssertNil(r["already"])
+    // One in view is still asked, since a frame read before the action may be an old one, and is not waited for.
+    // It is no effect and visible, never already: something was sent.
+    mac.nodes["near"] = NodeInfo(role: "AXButton", label: "Near", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 300, width: 60, height: 30))
+    mac.onPause = nil; pauses = 0
+    r = try verb("near", "scroll_to")
+    XCTAssertTrue(mac.log.contains("perform near AXScrollToVisible"))
+    XCTAssertLessThan(pauses, 10, "in view: nothing to wait for")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["visible"] as? Bool, true)
     XCTAssertNil(r["already"])
   }
 
