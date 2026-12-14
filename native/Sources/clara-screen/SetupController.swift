@@ -83,19 +83,48 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
 
   func validateMenuItem(_ item: NSMenuItem) -> Bool {
-    if item.action == #selector(copySelection(_:)) {
-      return NSApp.target(forAction: #selector(NSText.copy(_:)), to: nil, from: item) != nil
-    }
+    if item.action == #selector(copySelection(_:)) { return Self.canCopy(copyResponder(item)) }
     return item.action != #selector(checkForUpdates) || updater.canCheckForUpdates
   }
 
+  /// The responder that takes AppKit's `copy:` for a sender: the one the key window's responder chain gives. A
+  /// test names its own.
+  var copyResponder: @MainActor (Any?) -> Any? = { NSApp.target(forAction: #selector(NSText.copy(_:)), to: nil, from: $0) }
+  /// What the person hears when Copy could not run. A test counts it.
+  var refuseCopy: @MainActor () -> Void = { NSSound.beep() }
+
+  /// Whether a responder that takes `copy:` has something to copy. AppKit asks that of a menu item's target before
+  /// it enables the item. The Copy item is aimed at this controller, so AppKit asks here, and the question goes on
+  /// to the responder as AppKit puts it: with an item whose action is `copy:`. A text view answers false while
+  /// nothing is selected. A responder that takes no such question is taken to have something.
+  static func canCopy(_ responder: Any?) -> Bool {
+    let copy = #selector(NSText.copy(_:))
+    guard let responder = responder as? NSObject, responder.responds(to: copy) else { return false }
+    let asked = NSMenuItem(title: "Copy", action: copy, keyEquivalent: "")
+    if responder.responds(to: #selector(NSMenuItemValidation.validateMenuItem(_:))) {
+      return (responder as AnyObject).validateMenuItem(asked)
+    }
+    if responder.responds(to: #selector(NSUserInterfaceValidations.validateUserInterfaceItem(_:))) {
+      return (responder as AnyObject).validateUserInterfaceItem(asked)
+    }
+    return true
+  }
+
   /// Copy goes through `Clipboard`, which keeps AppKit's write of the selection apart from an agent's paste on
-  /// another thread. When an agent's operation holds the board, nothing is copied and the Mac beeps.
-  @objc private func copySelection(_ sender: Any?) {
-    if !Clipboard.copySelection(from: sender) { NSSound.beep() }
+  /// another thread. When an agent's operation holds the board, nothing is copied and the Mac beeps. It is sent
+  /// to the responder that was asked whether it has something to copy, and only when it has.
+  @objc func copySelection(_ sender: Any?) {
+    let responder = copyResponder(sender)
+    guard Self.canCopy(responder), Clipboard.copySelection(to: responder, from: sender) else { return refuseCopy() }
   }
 
   @objc private func checkForUpdates() { updater.checkForUpdates() }
+
+  /// The Edit menu's commands. Copy is the app's own action, aimed at this controller (`copySelection`).
+  func addEditCommands(to menu: NSMenu) {
+    menu.addItem(withTitle: "Copy", action: #selector(copySelection(_:)), keyEquivalent: "c").target = self
+    menu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+  }
 
   private func installMenus() {
     let menu = NSMenu()
@@ -105,9 +134,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       return child
     }
     addAppCommands(to: submenu("Clara Screen"))
-    let edit = submenu("Edit")
-    edit.addItem(withTitle: "Copy", action: #selector(copySelection(_:)), keyEquivalent: "c").target = self
-    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    addEditCommands(to: submenu("Edit"))
     let windows = submenu("Window")
     windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
     windows.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")

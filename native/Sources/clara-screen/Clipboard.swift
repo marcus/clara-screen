@@ -50,20 +50,29 @@ struct Clipboard {
   private static let clock = NSLock()
   private static var heldSince: TimeInterval?
   private static var depth = 0
+  /// The handle of this process's last restore and the board it cleared. While that handle still owns the board,
+  /// nobody has cleared it since, so a board with nothing on it is as that restore left it (`save`). Read and
+  /// written inside a section only.
+  private static var lastRestore: (board: NSPasteboard.Name, handle: Pasteboard)?
   private let board: NSPasteboard
   private let maxBytes: Int
   private let pause: () -> Void
   private let afterPut: () -> Void
+  private let whileEmpty: () -> Void
 
   /// `afterPut` runs after each representation a restore puts back, and once more when all of them are back and
   /// the wait for AppKit begins. Tests use the board there, as another request's thread or another process can.
+  /// `whileEmpty` is the wait between two looks at a board with nothing on it (`save`). A test puts there what
+  /// another process was still copying.
   init(on board: NSPasteboard = .general, maxBytes: Int = 8 * 1024 * 1024,
        pause: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.01) },
-       afterPut: @escaping () -> Void = {}) {
+       afterPut: @escaping () -> Void = {},
+       whileEmpty: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.001) }) {
     self.board = board
     self.maxBytes = min(max(maxBytes, 0), 8 * 1024 * 1024)
     self.pause = pause
     self.afterPut = afterPut
+    self.whileEmpty = whileEmpty
   }
 
   static func onBoard<T>(_ body: () throws -> T) rethrows -> T {
@@ -75,9 +84,9 @@ struct Clipboard {
 
   /// As `onBoard` for a caller that does not hold the gate: nil when an operation keeps the board longer than
   /// `moment`. A section that has already run that long is reading late data and will not end soon, so nothing
-  /// queues behind it: the answer is nil at once.
+  /// queues behind it: the answer is nil at once. The thread that holds that section is not behind it, and gets in.
   static func onBoardIfFree<T>(_ body: () throws -> T) rethrows -> T? {
-    guard !heldLong, boardLock.lock(before: Date().addingTimeInterval(moment)) else { return nil }
+    guard heldLong ? boardLock.try() : boardLock.lock(before: Date().addingTimeInterval(moment)) else { return nil }
     entered()
     defer { left(); boardLock.unlock() }
     return try body()
@@ -104,8 +113,9 @@ struct Clipboard {
   /// Copy of a selection in one of this app's own windows, from the menu or by its shortcut. AppKit writes the
   /// general pasteboard for it on the main thread, so it takes the board as every other use in this process does.
   /// False when an agent's operation holds the board: nothing was copied then, and the main thread did not wait.
-  @MainActor static func copySelection(from sender: Any?) -> Bool {
-    copySelection { NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: sender) }
+  /// `responder` is the one that takes the copy, as the caller found it and asked whether it has something to copy.
+  @MainActor static func copySelection(to responder: Any?, from sender: Any?) -> Bool {
+    copySelection { NSApp.sendAction(#selector(NSText.copy(_:)), to: responder, from: sender) }
   }
 
   /// The copy itself is `send`, so that a test can stand in for AppKit.
@@ -251,16 +261,40 @@ struct Clipboard {
   }
 
   /// The board's count and everything on it, as one look that nothing in this process can come between.
+  ///
+  /// Another process can. It writes the board in two steps, a clear and then what was copied, and between the two
+  /// the board has nothing on it. A save that took that for the owner's board had the restore put nothing back,
+  /// over the copy that had arrived by then. Nothing on a board says that more is coming, so a board with nothing
+  /// on it is looked at again until it holds something, for `moment` at most. One that stays empty that long is
+  /// empty. A board that this process left empty itself is saved at first sight: its last restore still owns it,
+  /// so nobody has cleared it since, and the wait is paid once after another's clear and not on every paste.
   private func save() -> Result<(count: Int, items: [NSPasteboardItem]), Failure> {
-    Self.onBoard {
-      let count = board.changeCount
-      switch snapshot() {
-      case .failure(let code): return .failure(Failure(code))
-      case .success(let items):
-        guard board.changeCount == count else { return .failure(Failure(.changed, .skippedChanged)) }
-        return .success((count, items))
+    var deadline: ContinuousClock.Instant?
+    while true {
+      let (look, cleared): (Result<(count: Int, items: [NSPasteboardItem]), Failure>, Bool) = Self.onBoard {
+        let count = board.changeCount
+        switch snapshot() {
+        case .failure(let code): return (.failure(Failure(code)), false)
+        case .success(let items):
+          guard board.changeCount == count else { return (.failure(Failure(.changed, .skippedChanged)), false) }
+          return (.success((count, items)), items.isEmpty && !leftByThisProcess)
+        }
       }
+      guard cleared else { return look }
+      // The moment begins with the first look that finds nothing, so such a board always gets a second look,
+      // however long the first one took.
+      let end = deadline ?? (ContinuousClock.now + .milliseconds(Int(Self.moment * 1000)))
+      deadline = end
+      guard ContinuousClock.now < end else { return look }
+      whileEmpty()
     }
+  }
+
+  /// Whether the board is as this process's last restore left it. That restore's handle owns the board until
+  /// someone clears it: this process through AppKit, or any other. Asked inside a section.
+  private var leftByThisProcess: Bool {
+    guard let last = Self.lastRestore, last.board == board.name else { return false }
+    return PasteboardSynchronize(last.handle).contains(.clientIsOwner)
   }
 
   /// Materialize every representation into fresh writable items before mutation.
@@ -301,6 +335,7 @@ struct Clipboard {
       guard board.changeCount == count else { return (.skippedChanged, nil) }
       guard PasteboardClear(handle) == noErr else { return (.failed, nil) }
       Self.ownWrites += 1
+      Self.lastRestore = (board.name, handle)
       return (put(saved, on: handle), handle)
     }
     // Once cleared, the board is no longer the one that was staged, however the rest went: wait for AppKit.
