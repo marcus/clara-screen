@@ -112,6 +112,52 @@ final class TextReaderTests: XCTestCase {
     XCTAssertEqual(TextReader.settled(boat, by: .joined(left: 452..<517, right: 560..<640), in: image), [boat])
   }
 
+  func testASecondReadingThatIsNotTheLineLeavesItAsItWasRead() throws {
+    try requireRecognizer()
+    let image = try timetable()
+    // The left side takes in only the end of the fare. Read again it is some of the fare's digits, and with the
+    // boat that is not the line that was read: the first reading stands, whole.
+    let both = TextLines.Line("42.75Ferry", CGRect(x: 362, y: 28, width: 154, height: 30))
+    XCTAssertEqual(TextReader.settled(both, by: .joined(left: 392..<432, right: 452..<517), in: image), [both])
+    // The sides that hold the fare and the boat take its place.
+    XCTAssertEqual(TextReader.settled(both, by: .joined(left: 362..<432, right: 452..<517), in: image).map(\.text), ["42.75", "Ferry"])
+  }
+
+  /// Lines of code in a typewriter face at two pixels a point, starting 20 pixels in, with a margin guide two pixels
+  /// wide behind them where the character at `column` starts.
+  private func listing(_ lines: [String], guideAt column: Int) throws -> CGImage {
+    let width = 640, height = 40 + 60 * lines.count
+    let made = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    let ctx = try XCTUnwrap(made)
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let font = CTFontCreateWithName("Menlo" as CFString, 26, nil)
+    let attributes = [NSAttributedString.Key(kCTFontAttributeName as String): font as Any, NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1) as Any]
+    let ten = CTLineCreateWithAttributedString(NSAttributedString(string: "0000000000", attributes: attributes))
+    let advance = CGFloat(CTLineGetTypographicBounds(ten, nil, nil, nil)) / 10
+    ctx.setFillColor(CGColor(gray: 0.82, alpha: 1))
+    ctx.fill(CGRect(x: (20 + CGFloat(column) * advance).rounded() - 1, y: 0, width: 2, height: CGFloat(height)))
+    for (row, text) in lines.enumerated() {
+      ctx.textPosition = CGPoint(x: 20, y: CGFloat(height - 60 * row - 60))
+      CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes)), ctx)
+    }
+    return try XCTUnwrap(ctx.makeImage())
+  }
+
+  func testCodeOverAMarginGuideComesBackAsTheLinesItIs() throws {
+    try requireRecognizer()
+    // The guide is where the ninth character starts: in the first line that is the space after a word, in the
+    // second it is inside one. A rule with text across it is behind the text, so neither line is cut at it.
+    let code = ["harbour office summer", "timetables at noon"]
+    let image = try listing(code, guideAt: 8)
+    let rows = try TextReader.read(image, region: CGRect(x: 0, y: 0, width: 320, height: 80))
+    XCTAssertEqual(rows.map { $0[0] as? String }, code)
+    // Without the second line the same rule could be the border of a cell, and the first line is two cells.
+    let alone = try TextReader.read(try listing([code[0]], guideAt: 8), region: CGRect(x: 0, y: 0, width: 320, height: 50))
+    XCTAssertEqual(alone.map { $0[0] as? String }, ["harbour", "office summer"])
+  }
+
   func testAPictureWithoutTextHasNoLines() throws {
     try requireRecognizer()
     let made = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)

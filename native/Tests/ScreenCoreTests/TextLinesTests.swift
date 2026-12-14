@@ -163,6 +163,132 @@ final class TextLinesTests: XCTestCase {
     XCTAssertNil(TextLines.Picture(width: 200, height: 22, gray: [0, 1, 2]), "a buffer of the wrong size is no picture")
   }
 
+  // MARK: a rule that is not the border of a cell
+
+  /// Two lines of code, one above the other, in a picture 200 x 120: the first in rows 20 to 40, with the gap between
+  /// its two words at columns 70 to 90; the second in rows 70 to 90, one long word whose letters part at `sliver`.
+  func listing(sliver: Range<Int>, _ behind: (inout [UInt8]) -> Void) -> (picture: TextLines.Picture, first: Line, second: Line) {
+    var gray = [UInt8](repeating: 255, count: 200 * 120)
+    behind(&gray)
+    ink(&gray, x: 20..<70, y: 24..<36); ink(&gray, x: 90..<150, y: 24..<36)
+    ink(&gray, x: 20..<sliver.lowerBound, y: 74..<86); ink(&gray, x: sliver.upperBound..<150, y: 74..<86)
+    let first = Line("where sailing.departs(noon)", CGRect(x: 20, y: 20, width: 130, height: 20),
+                     words: [Word("where", CGRect(x: 20, y: 20, width: 59, height: 20)), Word("sailing.departs(noon)", CGRect(x: 81, y: 20, width: 69, height: 20))])
+    return (TextLines.Picture(width: 200, height: 120, gray: gray)!, first, Line("announce(sailing.passengers)", CGRect(x: 20, y: 70, width: 130, height: 20)))
+  }
+
+  func testACutFallsInTheBlankBetweenTwoWordsNeverInsideOne() {
+    // A margin guide two pixels wide runs down the picture behind the code's second word, where two of its
+    // letters part. The blank between the two words holds no rule, so the line is whole. Searching from the middle
+    // of one word to the middle of the next took that rule for the gap between them.
+    var gray = [UInt8](repeating: 255, count: 200 * 60)
+    paint(&gray, x: 111..<113, y: 0..<60, 208)
+    ink(&gray, x: 20..<70, y: 24..<36); ink(&gray, x: 90..<110, y: 24..<36); ink(&gray, x: 114..<150, y: 24..<36)
+    let guide = TextLines.Picture(width: 200, height: 60, gray: gray)!
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: guide), [fareAndCode])
+    XCTAssertNil(TextLines.rule(in: fareAndCode, picture: guide), "and four pixels between two letters are not the space between two cells")
+    // The same guide in the blank between the two words cuts there, as the border of a cell does.
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: sheet { self.paint(&$0, x: 84..<86, y: 0..<60, 208) }).map(\.text), ["12.50", "QF-204"])
+  }
+
+  func testNoLineIsCutAtARuleThatRunsThroughAWordInAnotherLine() {
+    // The guide passes between the two words of the first line and through the one word of the second.
+    let code = listing(sliver: 79..<83) { self.paint(&$0, x: 80..<82, y: 0..<120, 208) }
+    XCTAssertEqual(TextLines.cells(code.first, in: code.picture).map(\.text), ["where", "sailing.departs(noon)"], "alone, the first line looks like two cells")
+    let guides = TextLines.guides(in: [code.first, code.second], picture: code.picture)
+    XCTAssertEqual(guides, [80..<82])
+    XCTAssertEqual(TextLines.cells(code.first, in: code.picture, guides: guides), [code.first], "a rule with text across it is drawn behind the text")
+    // In a table the same rule has no letter near it in any row: nothing is a guide, and every row is cut.
+    let table = listing(sliver: 70..<90) { self.paint(&$0, x: 80..<82, y: 0..<120, 208) }
+    XCTAssertEqual(TextLines.guides(in: [table.first, table.second], picture: table.picture), [])
+    XCTAssertEqual(TextLines.rule(in: table.second, picture: table.picture), .joined(left: 20..<70, right: 90..<151))
+  }
+
+  func testAShadedColumnBehindTextIsNoCellEither() {
+    // A column of the editor is shaded from 80 to 96. In the first line the shade starts in the blank between the
+    // two words. In the second it starts and ends where letters of one word part, four and three pixels wide.
+    var gray = [UInt8](repeating: 255, count: 200 * 120)
+    paint(&gray, x: 80..<96, y: 0..<120, 228)
+    ink(&gray, x: 20..<70, y: 24..<36); ink(&gray, x: 90..<150, y: 24..<36)
+    for letters in [20..<79, 83..<95, 98..<150] { ink(&gray, x: letters, y: 74..<86) }
+    let picture = TextLines.Picture(width: 200, height: 120, gray: gray)!
+    let code = listing(sliver: 79..<83) { _ in }
+    XCTAssertEqual(TextLines.cells(code.first, in: picture).count, 2, "where a fill starts is where a cell does, when nothing says otherwise")
+    let guides = TextLines.guides(in: [code.first, code.second], picture: picture)
+    XCTAssertFalse(guides.isEmpty)
+    XCTAssertEqual(TextLines.cells(code.first, in: picture, guides: guides), [code.first])
+    XCTAssertNil(TextLines.rule(in: code.second, picture: picture, guides: guides), "and the word the shade lies behind is not read again in halves")
+  }
+
+  func testCuttingALineNeverLosesOrChangesACharacter() {
+    // Lines of two to six words over rules, fills and cursors put anywhere: between words, inside them, at their
+    // edges, running the whole height or stopping at the line. Whatever is cut, the pieces in order are the line.
+    var seed: UInt64 = 20_311_204
+    func next(_ below: Int) -> Int { seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407; return Int((seed >> 33) % UInt64(below)) }
+    let pool = ["Outer", "quay", "42.75", "Ferry", "07:40", "QF-204", "pier", "12", "North", "1,170.00"]
+    let width = 420, height = 100
+    var cut = 0, whole = 0, again = 0
+    for round in 0..<400 {
+      // The words: letters a sliver apart, words a space or the paddings of two cells apart. Now and then one word
+      // of the recognizer is the texts of two cells, a wide blank apart.
+      var letters: [[Range<Int>]] = [], x = 12 + next(20)
+      for _ in 0..<(2 + next(5)) {
+        var word: [Range<Int>] = []
+        for _ in 0..<(1 + next(4)) {
+          let letter = 6 + next(12)
+          word.append(x..<(x + letter))
+          x += letter + (next(6) == 0 ? 8 + next(14) : 1 + next(4))
+        }
+        letters.append(word)
+        x = word[word.count - 1].upperBound + 6 + next(26)
+      }
+      let blanks = zip(letters, letters.dropFirst()).map { ($0[$0.count - 1].upperBound + $1[0].lowerBound) / 2 }
+      let slivers = letters.flatMap { word in zip(word, word.dropFirst()).map { ($0.upperBound + $1.lowerBound) / 2 } }
+      // What is drawn behind the text: up to three rules, fills or cursors, in a blank, between two letters or anywhere.
+      var gray = [UInt8](repeating: 255, count: width * height)
+      for _ in 0..<next(4) {
+        let places = [blanks, slivers, [next(width - 4)]][next(3)]
+        let at = places.isEmpty ? next(width - 4) : places[next(places.count)]
+        let rows = [0..<height, 0..<60, 40..<height, 38..<62][next(4)]
+        let wide = next(4) == 0 ? 20 + next(60) : 1 + next(3)
+        paint(&gray, x: max(0, at - 1)..<min(width, at - 1 + wide), y: rows, UInt8(200 + next(36)), width: width)
+      }
+      for word in letters { for letter in word { ink(&gray, x: letter, y: 44..<56, width: width) } }
+      // Boxes that meet in the middle of the blank between two words, as the recognizer draws them.
+      let spans = letters.map { $0[0].lowerBound..<$0[$0.count - 1].upperBound }
+      var words: [Word] = []
+      for (i, span) in spans.enumerated() {
+        let from = i == 0 ? CGFloat(span.lowerBound - 1) : CGFloat(spans[i - 1].upperBound + span.lowerBound) / 2
+        let to = i == spans.count - 1 ? CGFloat(span.upperBound + 1) : CGFloat(span.upperBound + spans[i + 1].lowerBound) / 2
+        words.append(Word(pool[next(pool.count)], CGRect(x: from, y: 40, width: to - from, height: 20)))
+      }
+      let line = Line(words.map(\.text).joined(separator: " "), CGRect(x: words[0].box.minX, y: 40, width: words[words.count - 1].box.maxX - words[0].box.minX, height: 20), words: words)
+      let picture = TextLines.Picture(width: width, height: height, gray: gray)!
+      for guides in [[], TextLines.guides(in: [line], picture: picture)] {
+        let pieces = TextLines.cells(line, in: picture, guides: guides)
+        XCTAssertEqual(pieces.map(\.text).joined(separator: " "), line.text, "round \(round): the pieces read in order are the line")
+        XCTAssertEqual(pieces.flatMap(\.words), line.words, "round \(round): every word is in one piece, as it was read")
+        XCTAssertTrue(zip(pieces, pieces.dropFirst()).allSatisfy { $0.box.maxX <= $1.box.minX }, "round \(round): the pieces lie left to right")
+        XCTAssertTrue(pieces[0].box.minX >= line.box.minX && pieces[pieces.count - 1].box.maxX <= line.box.maxX, "round \(round): inside the line's box")
+        if pieces.count > 1 { cut += 1 } else { whole += 1 }
+        for piece in pieces {
+          switch TextLines.rule(in: piece, picture: picture, guides: guides) {
+          case .bar?: XCTFail("round \(round): no bar was read, so none is taken off")
+          case .joined(let left, let right)?:
+            again += 1
+            XCTAssertTrue(!left.isEmpty && !right.isEmpty && left.upperBound <= right.lowerBound, "round \(round): the two sides lie apart")
+            XCTAssertTrue(CGFloat(left.lowerBound) >= piece.box.minX - 1 && CGFloat(right.upperBound) <= piece.box.maxX + 2, "round \(round): and inside the piece")
+          case nil: break
+          }
+        }
+      }
+    }
+    // Not a test of nothing: some lines are cut, most are not, and a few words are read again as two cells.
+    XCTAssertGreaterThan(cut, 40)
+    XCTAssertGreaterThan(whole, 200)
+    XCTAssertGreaterThan(again, 5)
+  }
+
   // MARK: a rule inside one word
 
   /// The fare and the code read without a space between them: one word, so there is no gap between words to cut at.
@@ -206,6 +332,38 @@ final class TextLinesTests: XCTestCase {
     paint(&gray, x: 80..<82, y: 0..<60, 228); ink(&gray, x: 66..<70, y: 24..<36); ink(&gray, x: 90..<150, y: 24..<36)
     let one = Line("1QF-204", CGRect(x: 64, y: 20, width: 86, height: 20))
     XCTAssertEqual(TextLines.rule(in: one, picture: TextLines.Picture(width: 200, height: 60, gray: gray)!), .joined(left: 64..<70, right: 90..<151))
+  }
+
+  func testTwoCellsInOneWordAreABlankApartThatNoTwoLettersAre() {
+    // A chart's grid line runs between two digits of a figure, four pixels apart: one figure, not two cells.
+    var gray = [UInt8](repeating: 255, count: 200 * 60)
+    paint(&gray, x: 81..<83, y: 0..<60, 200)
+    ink(&gray, x: 20..<80, y: 24..<36); ink(&gray, x: 84..<150, y: 24..<36)
+    let figure = Line("48,457", CGRect(x: 20, y: 20, width: 130, height: 20))
+    XCTAssertNil(TextLines.rule(in: figure, picture: TextLines.Picture(width: 200, height: 60, gray: gray)!))
+    // Six pixels in a line twenty high is the least that parts two cells: three tenths of the line's height.
+    XCTAssertEqual(TextLines.width(of: figure), 6)
+    for (blank, joined) in [(77..<82, false), (77..<83, true)] {
+      var cells = [UInt8](repeating: 255, count: 200 * 60)
+      paint(&cells, x: 79..<81, y: 0..<60, 200)
+      ink(&cells, x: 20..<blank.lowerBound, y: 24..<36); ink(&cells, x: blank.upperBound..<150, y: 24..<36)
+      let rule = TextLines.rule(in: figure, picture: TextLines.Picture(width: 200, height: 60, gray: cells)!)
+      XCTAssertEqual(rule, joined ? .joined(left: 20..<blank.lowerBound, right: blank.upperBound..<151) : nil, "a blank of \(blank.count) pixels")
+    }
+  }
+
+  func testASecondReadingStandsOnlyWhenItHoldsTheCharactersOfTheFirst() {
+    let both = Line("42.75Ferry", CGRect(x: 20, y: 20, width: 130, height: 20))
+    func read(_ texts: String...) -> [Line] { texts.map { Line($0, CGRect(x: 0, y: 0, width: 10, height: 10)) } }
+    XCTAssertTrue(TextLines.adds(read("42.75", "Ferry"), upTo: both))
+    XCTAssertTrue(TextLines.adds(read("42.75", "Fer", "ry"), upTo: both), "in as many pieces as they came")
+    XCTAssertTrue(TextLines.adds(read("Outer quay", "42.75"), upTo: Line("Outer quay42.75", .zero)), "spaces aside")
+    // Shorter, longer, or a character read differently: the first reading stands.
+    XCTAssertFalse(TextLines.adds(read("42.75", "Ferr"), upTo: both))
+    XCTAssertFalse(TextLines.adds(read("42.75", "Ferry."), upTo: both))
+    XCTAssertFalse(TextLines.adds(read("S", "ailing.departs(noon)"), upTo: Line("sailing.departs(noon)", .zero)))
+    XCTAssertFalse(TextLines.adds(read("Ferry", "42.75"), upTo: both), "in order")
+    XCTAssertFalse(TextLines.adds([], upTo: both))
   }
 
   func testARuleReadAsABarIsTakenOffTheText() {

@@ -90,14 +90,22 @@ public enum TextLines {
   static let contrast = 10
   /// The share of the rows above, in and below the line that a rule must cross. A text cursor crosses a third.
   static let crossed = 0.85
+  /// How wide the blank around a rule must be, as a share of the line's height, before one word of the recognizer
+  /// is taken for the texts of two cells. Two letters of a word are closer than this, also in a typewriter face.
+  static let apart = 0.3
 
   /// A line as the cells it spans. The recognizer joins a number at the right of one cell to the text at the left of
   /// the next: they are a few points apart, like two words. What tells them apart is the grid line between them, so
-  /// the line is cut at a gap between two words that a vertical rule runs through: a column of pixels that stands
-  /// out from the paper in the line itself and for a line's height above and below. A cursor, a `|` and a letter's
-  /// stem stop at the line's own height, and no rule means no cut. Each piece keeps its words and ends where the
-  /// gap begins, so its middle is inside its own cell.
-  public static func cells(_ line: Line, in picture: Picture) -> [Line] {
+  /// the line is cut at the blank between two words that a vertical rule runs through: a column of pixels that
+  /// stands out from the paper in the line itself and for a line's height above and below. A cursor, a `|` and a
+  /// letter's stem stop at the line's own height, and no rule means no cut.
+  ///
+  /// A cut never costs a character. It falls in the blank between two words, never inside one; each piece keeps its
+  /// words as they were read, and the pieces in order are the line. A rule that runs through a word somewhere is no
+  /// place to cut in any line (`guides`): the margin guide of a code editor and the grid line of a chart cross
+  /// text, and the border of a cell does not. Each piece ends where the blank begins, so its middle is inside its
+  /// own cell.
+  public static func cells(_ line: Line, in picture: Picture, guides: [Range<Int>] = []) -> [Line] {
     guard line.words.count > 1, let band = bands(of: line, in: picture) else { return [line] }
     var out: [Line] = []
     var piece = [line.words[0]], left = line.box.minX
@@ -106,7 +114,7 @@ public enum TextLines {
                       confidence: line.confidence, words: piece))
     }
     for (a, b) in zip(line.words, line.words.dropFirst()) {
-      if let gap = ruledGap(from: a.box.midX, to: b.box.midX, line: band.middle, around: band.around, in: picture) {
+      if let gap = blank(between: a, and: b, band: band, in: picture, guides: guides) {
         close(at: CGFloat(gap.lowerBound))
         piece = [b]; left = CGFloat(gap.upperBound)
       } else {
@@ -119,51 +127,116 @@ public enum TextLines {
     return out
   }
 
+  /// The blank between two words next to each other, when a rule runs through it that is the border of a cell.
+  /// The recognizer's boxes for two words meet inside the blank between them, so the blank is the run of columns
+  /// free of ink that holds that place. A run anywhere else between the middles of the two words is the gap
+  /// between two letters, and a rule in it runs through the word.
+  static func blank(between a: Word, and b: Word, band: Bands, in picture: Picture, guides: [Range<Int>]) -> Range<Int>? {
+    let low = Int(min(a.box.maxX, b.box.minX)) - 1, high = Int(max(a.box.maxX, b.box.minX)) + 1
+    for run in ruled(from: a.box.midX, to: b.box.midX, band: band, in: picture) where run.gap.lowerBound <= high && run.gap.upperBound > low {
+      return crosses(run, guides) ? nil : run.gap
+    }
+    return nil
+  }
+
+  /// The rules that run through a word in some line, as the columns of the picture they are in. Such a rule is
+  /// drawn behind text: a margin guide or a shaded column in an editor, a grid line of a chart. No line is cut at
+  /// it. The border of a cell never has a letter close on both sides of it, so where the blank around a rule is as
+  /// wide as the space between two cells (`apart`), or the rule is less than a letter into the box (the recognizer
+  /// draws a box a little wide, into the cell next door), it is not counted here.
+  public static func guides(in lines: [Line], picture: Picture) -> [Range<Int>] {
+    var out: [Range<Int>] = []
+    for line in lines {
+      guard let band = bands(of: line, in: picture) else { continue }
+      let wide = width(of: line), reach = max(2, Int(line.box.height) / 3)
+      for span in line.words.isEmpty ? [line.box] : line.words.map({ $0.box.intersection(line.box) }) where !span.isNull {
+        let start = max(0, Int(span.minX)), end = min(picture.width, Int(span.maxX) + 1)
+        for run in ruled(from: span.minX, to: span.maxX, band: band, in: picture, least: 1) where run.gap.count < wide {
+          guard run.gap.lowerBound - start >= reach, end - run.gap.upperBound >= reach,
+                inked(from: start, to: run.gap.lowerBound, line: band.middle, in: picture),
+                inked(from: run.gap.upperBound, to: end, line: band.middle, in: picture) else { continue }
+          out += run.rule
+        }
+      }
+    }
+    return out
+  }
+
+  /// Whether the rule of a run is one of `guides`: its columns are theirs, or lie right beside them, as the two
+  /// sides of a change of shade do.
+  static func crosses(_ run: Ruled, _ guides: [Range<Int>]) -> Bool {
+    run.rule.contains { rule in guides.contains { $0.lowerBound <= rule.upperBound + 1 && rule.lowerBound <= $0.upperBound + 1 } }
+  }
+
+  /// The narrowest blank, in pixels, that parts the texts of two cells in a line of this height.
+  static func width(of line: Line) -> Int { max(3, Int((line.box.height * apart).rounded(.up))) }
+
   /// What a rule that runs through one word of a line means for it.
   public enum Rule: Equatable {
     /// The recognizer took the rule for a `|` at the start or the end of the text. The line without it.
     case bar(Line)
     /// Two cells were read as one word, with no space to cut at: the picture's columns on each side of the rule.
-    /// Which characters belong to which side cannot be told from the text, so each side is read again on its own.
+    /// Which characters belong to which side cannot be told from the text, so each side is read again on its own,
+    /// and the two readings stand only when together they are the word that was read (`adds`).
     case joined(left: Range<Int>, right: Range<Int>)
   }
 
   /// A rule inside one of the line's words, when it matters. A rule that only grazes a box drawn a little wide is
   /// nothing: the text has no `|` there, and there is ink on one side of it only. Nor is a box that also takes in
   /// the last pixels of the text next door: that ink goes on past the box, and what is inside is thinner than a
-  /// letter. It is the neighbour's, which is read as a line of its own.
-  public static func rule(in line: Line, picture: Picture) -> Rule? {
+  /// letter. It is the neighbour's, which is read as a line of its own. And a rule with a letter close on each
+  /// side runs through a word, as a margin guide does: only across a blank as wide as the space between two cells
+  /// (`apart`), and never at one of `guides`, is the word taken for two cells.
+  public static func rule(in line: Line, picture: Picture, guides: [Range<Int>] = []) -> Rule? {
     guard let band = bands(of: line, in: picture) else { return nil }
     let start = max(0, Int(line.box.minX)), end = min(picture.width, Int(line.box.maxX) + 1)
     let spans = line.words.isEmpty ? [line.box] : line.words.map { $0.box.intersection(line.box) }
     // Ink no further into the box than a third of the line's height is thinner than most letters.
-    let reach = max(2, Int(line.box.height) / 3)
+    let reach = max(2, Int(line.box.height) / 3), wide = width(of: line)
     for (i, span) in spans.enumerated() where !span.isNull {
-      guard let gap = ruledGap(from: span.minX, to: span.maxX, line: band.middle, around: band.around, in: picture) else { continue }
-      var before = inked(from: max(start, Int(span.minX)), to: gap.lowerBound, line: band.middle, in: picture)
-      var after = inked(from: gap.upperBound, to: min(end, Int(span.maxX) + 1), line: band.middle, in: picture)
-      if before, i == 0, inked(from: start - 2, to: start, line: band.middle, in: picture),
-         !inked(from: start + reach, to: gap.lowerBound, line: band.middle, in: picture) { before = false }
-      if after, i == spans.count - 1, inked(from: end, to: end + 2, line: band.middle, in: picture),
-         !inked(from: gap.upperBound, to: end - reach, line: band.middle, in: picture) { after = false }
-      if before, after { return .joined(left: start..<gap.lowerBound, right: gap.upperBound..<end) }
-      if i == 0, !before, line.text.hasPrefix("|") {
-        let text = String(line.text.dropFirst()).trimmingCharacters(in: .whitespaces)
-        let left = after ? CGFloat(gap.upperBound) : line.box.maxX - 1
-        return .bar(Line(text, CGRect(x: left, y: line.box.minY, width: max(1, line.box.maxX - left), height: line.box.height), confidence: line.confidence))
-      }
-      if i == spans.count - 1, !after, line.text.hasSuffix("|") {
-        let text = String(line.text.dropLast()).trimmingCharacters(in: .whitespaces)
-        return .bar(Line(text, CGRect(x: line.box.minX, y: line.box.minY, width: max(1, CGFloat(gap.lowerBound) - line.box.minX), height: line.box.height),
-                         confidence: line.confidence))
+      for run in ruled(from: span.minX, to: span.maxX, band: band, in: picture) {
+        let gap = run.gap
+        var before = inked(from: max(start, Int(span.minX)), to: gap.lowerBound, line: band.middle, in: picture)
+        var after = inked(from: gap.upperBound, to: min(end, Int(span.maxX) + 1), line: band.middle, in: picture)
+        if before, i == 0, inked(from: start - 2, to: start, line: band.middle, in: picture),
+           !inked(from: start + reach, to: gap.lowerBound, line: band.middle, in: picture) { before = false }
+        if after, i == spans.count - 1, inked(from: end, to: end + 2, line: band.middle, in: picture),
+           !inked(from: gap.upperBound, to: end - reach, line: band.middle, in: picture) { after = false }
+        if before, after {
+          guard gap.count >= wide, !crosses(run, guides) else { continue }
+          return .joined(left: start..<gap.lowerBound, right: gap.upperBound..<end)
+        }
+        if i == 0, !before, line.text.hasPrefix("|") {
+          let text = String(line.text.dropFirst()).trimmingCharacters(in: .whitespaces)
+          let left = after ? CGFloat(gap.upperBound) : line.box.maxX - 1
+          return .bar(Line(text, CGRect(x: left, y: line.box.minY, width: max(1, line.box.maxX - left), height: line.box.height), confidence: line.confidence))
+        }
+        if i == spans.count - 1, !after, line.text.hasSuffix("|") {
+          let text = String(line.text.dropLast()).trimmingCharacters(in: .whitespaces)
+          return .bar(Line(text, CGRect(x: line.box.minX, y: line.box.minY, width: max(1, CGFloat(gap.lowerBound) - line.box.minX), height: line.box.height),
+                           confidence: line.confidence))
+        }
       }
     }
     return nil
   }
 
-  /// The rows of the picture a line is judged by: `middle`, where its letters are looked for, and `around`, which a
-  /// rule must cross. Nil for a line too thin to judge, or with too little picture above and below it.
-  static func bands(of line: Line, in picture: Picture) -> (middle: Range<Int>, around: Range<Int>)? {
+  /// Whether these pieces, in order, hold the characters of the line: all of them and no other, spaces aside. A
+  /// second reading of a part of the picture stands in for the first only when it does. One that is shorter, or
+  /// that reads a character differently, loses to what was read first.
+  public static func adds(_ pieces: [Line], upTo line: Line) -> Bool {
+    func bare(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+    return !pieces.isEmpty && bare(pieces.map(\.text).joined()) == bare(line.text)
+  }
+
+  /// The rows of the picture a line is judged by: `box`, the rows it covers; `middle`, where its letters are looked
+  /// for; and `around`, which a rule must cross.
+  struct Bands {
+    var box: Range<Int>, middle: Range<Int>, around: Range<Int>
+  }
+
+  /// The rows a line is judged by. Nil for a line too thin to judge, or with too little picture above and below it.
+  static func bands(of line: Line, in picture: Picture) -> Bands? {
     let top = max(0, Int(line.box.minY.rounded(.down))), bottom = min(picture.height, Int(line.box.maxY.rounded(.up)))
     let height = bottom - top
     guard height >= 5 else { return nil }
@@ -172,7 +245,7 @@ public enum TextLines {
     guard (below - above) * 2 >= height * 3 else { return nil }
     // Letters are looked for in the middle three fifths of the line: a box drawn a little tall takes in the row
     // line under the text, which would make every column look inked.
-    return ((top + height / 5)..<(bottom - height / 5), above..<below)
+    return Bands(box: top..<bottom, middle: (top + height / 5)..<(bottom - height / 5), around: above..<below)
   }
 
   /// Whether a column from `from` up to `to` holds ink in the rows of `line`: a brightness that varies down them.
@@ -187,11 +260,19 @@ public enum TextLines {
     return false
   }
 
-  /// The gap in a stretch of a line, such as from the middle of one word to the middle of the next, that a vertical
-  /// rule runs through. `line` is the rows letters are looked for in, `around` the rows a rule must cross.
-  static func ruledGap(from: CGFloat, to: CGFloat, line: Range<Int>, around: Range<Int>, in p: Picture) -> Range<Int>? {
+  /// A rule through a stretch of a line: `gap`, the run of columns free of ink that it lies in, and `rule`, the
+  /// columns of that run that are the rule itself.
+  struct Ruled: Equatable {
+    var gap: Range<Int>
+    var rule: [Range<Int>]
+  }
+
+  /// The runs of columns free of ink that a vertical rule runs through, in a stretch of a line such as one word or
+  /// from the middle of one word to the middle of the next, left to right. A run narrower than `least` is skipped.
+  static func ruled(from: CGFloat, to: CGFloat, band: Bands, in p: Picture, least: Int = 3) -> [Ruled] {
     let first = max(0, Int(from)), last = min(p.width, Int(to) + 1)
-    guard last - first >= 3, !line.isEmpty else { return nil }
+    let line = band.middle, around = band.around
+    guard last - first >= 3, !line.isEmpty else { return [] }
     // Each column down the line: its brightness when it has one, or -1 where the brightness varies, which is ink.
     var level = [Int](repeating: -1, count: last - first)
     for x in first..<last {
@@ -202,11 +283,11 @@ public enum TextLines {
     // The paper is what most even columns are: the gap and the slivers between letters. The others are a rule, the
     // stem of a letter or a cursor.
     let even = level.filter { $0 >= 0 }.sorted()
-    guard even.count >= 3 else { return nil }
+    guard even.count >= 3 else { return [] }
     let paper = even[even.count / 2]
     let blank = (first..<last).filter { level[$0 - first] >= 0 && abs(level[$0 - first] - paper) <= contrast }
     let marks = (first..<last).filter { level[$0 - first] >= 0 && abs(level[$0 - first] - paper) > contrast }
-    guard !blank.isEmpty, !marks.isEmpty else { return nil }
+    guard !blank.isEmpty, !marks.isEmpty else { return [] }
     // A mark is a rule when it stands out from the paper in nearly every row around the line as well. The paper of
     // a row is the middle brightness of its blank columns, so a shaded row above does not hide the rule in it.
     var hits = [Int](repeating: 0, count: marks.count)
@@ -218,19 +299,23 @@ public enum TextLines {
       for (i, x) in marks.enumerated() where abs(p.at(x, y) - here) > contrast { hits[i] += 1 }
     }
     let needed = Int((Double(around.count) * crossed).rounded(.up))
-    var open = [Bool](repeating: false, count: last - first), ruled = open
+    var open = [Bool](repeating: false, count: last - first), rule = open
     for x in blank { open[x - first] = true }
-    for (i, x) in marks.enumerated() where hits[i] >= needed { open[x - first] = true; ruled[x - first] = true }
-    // The gap is the widest run of blank and ruled columns that holds a rule. A sliver between two letters holds
-    // none, and neither does the margin of a box drawn a little wide.
-    var gap = 0..<0, start: Int?
+    for (i, x) in marks.enumerated() where hits[i] >= needed { open[x - first] = true; rule[x - first] = true }
+    // A run of blank and ruled columns that holds a rule. A sliver between two letters holds none, and neither
+    // does the margin of a box drawn a little wide.
+    var out: [Ruled] = [], start: Int?
     for x in first...last {
-      if x < last, open[x - first] { start = start ?? x } else if let s = start {
-        if x - s > gap.count, (s..<x).contains(where: { ruled[$0 - first] }) { gap = s..<x }
-        start = nil
+      if x < last, open[x - first] { start = start ?? x; continue }
+      guard let from = start else { continue }
+      start = nil
+      var ruled: [Range<Int>] = [], began: Int?
+      for column in from...x {
+        if column < x, rule[column - first] { began = began ?? column } else if let b = began { ruled.append(b..<column); began = nil }
       }
+      if x - from >= least, !ruled.isEmpty { out.append(Ruled(gap: from..<x, rule: ruled)) }
     }
-    return gap.count >= 3 ? gap : nil
+    return out
   }
 
   // MARK: look-alike letters

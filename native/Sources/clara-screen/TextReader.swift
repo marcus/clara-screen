@@ -17,8 +17,10 @@ enum TextReader {
     // The picture's pixels are looked at only when there is text to place in them.
     if !found.isEmpty, let pixels = picture(image) {
       var again = 0
-      found = found.flatMap { TextLines.cells($0, in: pixels) }.flatMap { line -> [TextLines.Line] in
-        let rule = TextLines.rule(in: line, picture: pixels)
+      // A rule that runs through a word somewhere is drawn behind the text: no line is cut at it.
+      let guides = TextLines.guides(in: found, picture: pixels)
+      found = found.flatMap { TextLines.cells($0, in: pixels, guides: guides) }.flatMap { line -> [TextLines.Line] in
+        let rule = TextLines.rule(in: line, picture: pixels, guides: guides)
         if case .joined? = rule {
           guard again < readAgainLimit else { return [line] }
           again += 1
@@ -30,9 +32,11 @@ enum TextReader {
   }
 
   /// A line as it stands, or without a rule that was read as a `|`, or as the two cells it joins without a space,
-  /// each read again on its own. When a side comes back empty, or is too thin for the recognizer to take (it
-  /// refuses a picture under three pixels), the line stays as it was: text is never dropped, and one line that
-  /// cannot be read again is no reason to fail the read of a whole window.
+  /// each read again on its own. The two readings take the line's place only when together they hold its
+  /// characters, all of them and no other (`TextLines.adds`): a second reading never costs or changes a character
+  /// of the first. When a side comes back empty or different, or is too thin for the recognizer to take (it refuses
+  /// a picture under three pixels), the line stays as it was read, and one line that cannot be read again is no
+  /// reason to fail the read of a whole window.
   static func settled(_ line: TextLines.Line, by rule: TextLines.Rule?, in image: CGImage) -> [TextLines.Line] {
     switch rule {
     case nil: return [line]
@@ -48,7 +52,7 @@ enum TextReader {
               let read = try? lines(in: cut), !read.isEmpty else { return [line] }
         sides += read.map { TextLines.Line($0.text, $0.box.offsetBy(dx: part.minX, dy: part.minY), confidence: $0.confidence) }
       }
-      return sides
+      return TextLines.adds(sides, upTo: line) ? sides : [line]
     }
   }
 
