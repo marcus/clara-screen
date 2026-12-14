@@ -77,6 +77,10 @@ A key the file or one of its profiles does not take, such as a misspelt `default
 
 The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.
 
+## Apps an agent starts
+
+`desktop_open` (CLI `open`) starts an app with the `open` command of macOS, and a browser that is not running is started the same way before a page is opened in it. By that command’s manual, an app it starts is handed the environment the command was run with. A program that runs agents often carries keys and tokens in its environment, and variables that change how a program runs, such as `NODE_OPTIONS`. None of that goes with the commands that look an app up, start it and ask it to quit. They run with a short environment of their own: the person’s home, user name and shell from the account record, the system’s path (`/usr/bin:/bin:/usr/sbin:/sbin`), the temporary folder macOS keeps for the person, and the locale. So an app that is started for an agent knows whose it is, and gets nothing that was set where the agent’s program runs: a proxy, a path or the socket of an SSH agent that was set there does not reach it.
+
 ## Pages an agent opens
 
 `desktop_open` with a `url` (CLI `open --url`) opens a web page in a browser window of the caller’s own. It is an act on the browser, decided as any act on that app is: a background act, or a foreground act with `activate`. A `look` or `hidden` rule on the browser refuses it. A `prompt` rule puts it to a person, who is told the host and the browser (`open example.com in Safari`) and nothing else of the address. The audit line holds the host too, never the path or the query. A stop and a locked screen refuse it as they refuse starting an app.
