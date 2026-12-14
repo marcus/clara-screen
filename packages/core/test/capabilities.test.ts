@@ -188,6 +188,13 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.deepEqual([miss.code, miss.detail?.reason, miss.detail?.options, miss.detail?.opened, miss.detail?.closed, miss.detail?.tookFocus, miss.detail?.focusRestored, miss.detail?.valueAfter],
     ['unavailable', 'option_not_found', ['Main deck', 'Upper deck'], 'ax_press', false, true, false, 'Car deck'])
   assert.equal('options' in refusalFromHelper({ error: 'failed', options: 'Main deck' }).detail!, false, 'a list or nothing')
+  // A text that fits several options, or part of one: the candidates, how many there are, where they are when
+  // they read the same, and how many entries of the list could be read.
+  const several = refusalFromHelper({ error: 'failed', retryable: false, detail: '2 options read "Main deck"', reason: 'option_ambiguous', matches: 2, candidates: ['Main deck', 'Main deck', 7], positions: [1, 3, 'x'] })
+  assert.deepEqual([several.detail?.reason, several.detail?.matches, several.detail?.candidates, several.detail?.positions], ['option_ambiguous', 2, ['Main deck', 'Main deck'], [1, 3]])
+  const partly = refusalFromHelper({ error: 'failed', retryable: false, detail: 'the list was not read in full', reason: 'options_unread', options: ['Main deck'], read: 1000 })
+  assert.deepEqual([partly.code, partly.retryable, partly.detail?.reason, partly.detail?.read, partly.detail?.options], ['unavailable', false, 'options_unread', 1000, ['Main deck']])
+  assert.deepEqual(['candidates' in refusalFromHelper({ error: 'failed', candidates: 'Main deck' }).detail!, 'read' in refusalFromHelper({ error: 'failed', read: 'all' }).detail!], [false, false])
   // A choose aimed at what holds no options: the role that was found.
   const notOne = refusalFromHelper({ error: 'bad_request', retryable: false, detail: 'e3 is a button "Save"; nothing was sent', reason: 'not_a_dropdown', role: 'AXButton' })
   assert.deepEqual([notOne.code, notOne.retryable, notOne.detail?.reason, notOne.detail?.role], ['bad_request', false, 'not_a_dropdown', 'AXButton'])

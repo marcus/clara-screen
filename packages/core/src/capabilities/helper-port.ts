@@ -107,8 +107,13 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.count === 'number' ? { count: message.count } : {}),
       ...(typeof message.sent === 'number' ? { sent: message.sent } : {}),
       ...(typeof message.grammar === 'string' ? { grammar: message.grammar } : {}),
-      // A choose that chose nothing: what the control offers, what was opened for it, and whether the keyboard is back.
+      // A choose that chose nothing: what the control offers or which options the text fits (and where they are, when
+      // they read the same), how many entries could be read, what was opened for it, and whether the keyboard is back.
       ...(Array.isArray(message.options) ? { options: message.options.filter((o: unknown) => typeof o === 'string') } : {}),
+      ...(Array.isArray(message.candidates) ? { candidates: message.candidates.filter((o: unknown) => typeof o === 'string') } : {}),
+      ...(typeof message.matches === 'number' ? { matches: message.matches } : {}),
+      ...(Array.isArray(message.positions) ? { positions: message.positions.filter((n: unknown) => typeof n === 'number') } : {}),
+      ...(typeof message.read === 'number' ? { read: message.read } : {}),
       ...(typeof message.opened === 'string' ? { opened: message.opened } : {}),
       ...(message.closed === false ? { closed: false } : {}),
       ...(typeof message.value_after === 'string' ? { valueAfter: message.value_after } : {}),

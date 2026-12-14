@@ -57,7 +57,11 @@ contains a line break. Submission is a separate flag. The action `choose`
 contributes `option`, the option text the caller asked for, beside the
 dropdown's own role and label. The helper then chooses only an option that
 reads exactly so, apart from case and spacing. A text that names an option
-in part is refused, because the host approved the text and not the match.
+in part is refused with the options that hold it (`option_inexact`), because
+the host approved the text and not the match. One approval covers one route
+of a `choose`: the focus, the option's text typed into a combo box's field,
+the presses, a click and the Escape that closes a list the call opened are
+all part of the one act the host saw.
 
 Secure labels are blank. The description omits typed content and AX values.
 An option text that looks like a URL or a path, or is longer than 512 units,

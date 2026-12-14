@@ -57,17 +57,23 @@ Commands
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
          intent choose --target "Deck" --text "Upper deck" brings a dropdown to that option: a pop-up button,
          a page's select, a combo box or a list. set_field does not set one. The text is matched exactly,
-         then ignoring case, then as the one option it is part of. detail has chosen, valueAfter, verified
-         and already (nothing was touched). A miss is not_found with the options it offers in error.detail.options,
-         and what it opened is closed again. A list that only opens as a menu takes the keyboard of the whole
-         desktop, so the background route leaves it closed and the foreground route opens it
+         then ignoring case, then as the one option it is part of, and the option is sent once. detail has
+         chosen, valueAfter, verified (the control read the option back) and already (it read as chosen, so
+         nothing was sent). A text that fits no option is not_found with error.detail.options; one that fits
+         several, or only part of a name where the name is needed in full, is not_found with candidates.
+         A list that could not be read in full is not a miss: error.detail.reason is options_unread.
+         What the call opened is closed again, or closed: false says that a list may still be open.
+         A list that only opens as a menu takes the keyboard of the whole desktop, so the background route
+         leaves it closed and the foreground route opens it. One approval per route covers what the route
+         sends: a focus, the keys, the presses, a click and the Escape
   act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
-         method it stays in the background and answers needs_foreground where a menu has to open
+         method it stays in the background and answers needs_foreground where a menu has to open or keys
+         would not reach the window. retryable is true only where nothing was sent and the same call may work
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
   act and intent accept --expect '{"ax":{"exactName":"Subject","focused":true},"waitMs":1500}'

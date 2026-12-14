@@ -12,6 +12,7 @@ import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
+import type { CheckedRoute } from '../src/router/router.ts'
 import { ScreenRefusal, nearestKey, refuseUnknownKeys } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
 
@@ -379,7 +380,7 @@ test('choose brings a dropdown to an option with the helper\'s own verb, and tak
   const b = setup()
   b.desktop.tree = DECK
   b.desktop.onAct = f => {
-    if (f.method !== 'foreground') throw helperSaid('needs_foreground', 'its list opens as a menu that takes the whole desktop\'s keyboard', 'opens_menu', {}, true)
+    if (f.method !== 'foreground') throw helperSaid('needs_foreground', 'its list opens as a menu that takes the whole desktop\'s keyboard', 'opens_menu')
     return chose({ method_used: 'foreground', took_focus: true, opened: 'ax_press' })
   }
   const loud = await b.router.choose(MAIL, { ref: 'e9' }, 'Upper deck')
@@ -387,7 +388,7 @@ test('choose brings a dropdown to an option with the helper\'s own verb, and tak
   assert.deepEqual(b.desktop.of('act').at(-1), { act: 'action', name: 'choose', window: MAIL, target: { ref: 'e9' }, text: 'Upper deck', method: 'foreground' })
   assert.deepEqual([loud.detail?.opened, loud.detail?.tookFocus, loud.detail?.methodUsed], ['ax_press', true, 'foreground'])
 
-  // Already on the option: ok, and it says nothing was touched.
+  // Already on the option: ok, and it says that nothing was sent.
   const c = setup()
   c.desktop.tree = DECK
   c.desktop.onAct = () => chose({ effect: 'no_effect', chosen: 'Main deck', value_after: 'Main deck', delivery: 'none', already: true })
@@ -459,16 +460,26 @@ test('choose stops where the option is not there, is not one option, or was pres
   assert.deepEqual(none.result.error?.detail?.options, offered, 'what is on offer comes back with the miss')
   assert.match(none.result.error!.message, /it offers Main deck, Upper deck/)
 
-  const two = await run(() => { throw helperSaid('unavailable', '"deck" matches 2 options: Main deck, Upper deck. Name one in full.', 'option_ambiguous', { options: offered }) }, 'deck')
-  assert.deepEqual([two.result.error?.code, two.result.triedBackends, two.acts], ['bad_request', ['ax'], 1])
+  // Several options fit the text: not found as named, with the candidates, the way a name that fits several
+  // controls comes back. It says what was opened to see them, and that it is closed again.
+  const two = await run(() => { throw helperSaid('unavailable', '"deck" matches 2 options: Main deck, Upper deck. Name one in full. The list was closed again. Nothing was chosen.', 'option_ambiguous', { matches: 2, candidates: offered, opened: 'ax_press' }) }, 'deck')
+  assert.deepEqual([two.result.error?.code, two.result.error?.retryable, two.result.triedBackends, two.acts], ['not_found', false, ['ax'], 1])
+  assert.deepEqual([two.result.error?.detail?.matches, two.result.error?.detail?.candidates, two.result.error?.detail?.opened, two.result.error?.detail?.closed], [2, offered, 'ax_press', undefined])
+  assert.match(two.result.error!.message, /Name one in full\. The list was closed again\./)
+  // Options that read the same: the positions come back, and the sentence does not ask for a name.
+  const same = await run(() => { throw helperSaid('unavailable', '2 options read "Main deck" and cannot be told apart by their text: they are number 1 and 3 of the 3 that were read. choose takes no position. Read the control and press the one that is meant by its ref. Nothing was sent.', 'option_ambiguous', { matches: 2, candidates: ['Main deck', 'Main deck'], positions: [1, 3] }) }, 'Main deck')
+  assert.deepEqual([same.result.error?.code, same.result.error?.detail?.positions, same.result.triedBackends], ['not_found', [1, 3], ['ax']])
+  // Part of a name, where the name is needed in full: the option that holds the text comes back the same way.
+  const part = await run(() => { throw helperSaid('unavailable', 'no option is exactly "Upper", and here an option is named in full. One holds the text: Upper deck. Name it in full. Nothing was sent.', 'option_inexact', { matches: 1, candidates: ['Upper deck'] }) }, 'Upper')
+  assert.deepEqual([part.result.error?.code, part.result.error?.detail?.candidates, part.result.triedBackends, part.acts], ['not_found', ['Upper deck'], ['ax'], 1])
 
-  const off = await run(() => { throw helperSaid('unavailable', 'option "Upper deck" is disabled; nothing was chosen', 'disabled') }, 'Upper deck')
-  assert.deepEqual([off.result.error?.code, off.result.triedBackends], ['unavailable', ['ax']])
+  const off = await run(() => { throw helperSaid('unavailable', 'option "Upper deck" is disabled: it cannot be chosen until the control enables it. Nothing was sent.', 'disabled') }, 'Upper deck')
+  assert.deepEqual([off.result.error?.code, off.result.error?.retryable, off.result.error?.detail?.reason, off.result.triedBackends], ['unavailable', false, 'disabled', ['ax']])
 
-  // Pressed, and the control still shows what it showed: not done, and not pressed again another way.
+  // Sent, and the control still shows what it showed: not done, and not sent again another way.
   const still = await run(() => chose({ effect: 'no_effect', verified: false, value_after: 'Main deck' }), 'Upper deck')
   assert.deepEqual([still.result.ok, still.result.error?.code, still.result.error?.retryable, still.result.triedBackends, still.acts], [false, 'no_effect', false, ['ax'], 1])
-  assert.match(still.result.error!.message, /"Upper deck".*still shows "Main deck"/)
+  assert.equal(still.result.error!.message, '"Upper deck" was sent once and nothing was seen to change: the control shows "Main deck". It is not sent again. Read the control before choosing again.')
   assert.deepEqual([still.result.error?.detail?.verified, still.result.error?.detail?.valueAfter], [false, 'Main deck'])
 
   // Pressed, and something changed that the control does not show (an action menu): done, and marked unverified.
@@ -482,35 +493,62 @@ test('choose stops where the option is not there, is not one option, or was pres
   }
 })
 
-test('choose sends an option once: the foreground route follows only a refusal that says nothing was sent', async () => {
-  const run = async (onAct: (f: Record<string, any>) => HelperReply) => {
+test('choose sends an option once: the foreground route follows only a refusal that says no option was sent and that it may do better', async () => {
+  const run = async (onAct: (f: Record<string, any>) => HelperReply, ctx: CheckedRoute = {}) => {
     const { desktop, router } = setup()
     desktop.tree = DECK
     desktop.onAct = onAct
-    const result = await router.choose(MAIL, 'Deck', 'Upper deck')
+    const result = await router.run({ verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' }, ctx)
     return { result, acts: desktop.of('act').length }
   }
   const inFront = (f: Record<string, any>) => f.method === 'foreground'
-  const menu = 'its list opens as a menu that takes the whole desktop\'s keyboard'
+  const menu = 'its list opens as a menu that takes the whole desktop\'s keyboard, so it is left closed in the background. Send choose again with method foreground. Nothing was sent.'
 
-  // Nothing left the helper: the route with the window in front may choose.
-  const quiet = await run(f => { if (!inFront(f)) throw helperSaid('needs_foreground', menu, 'opens_menu', {}, true); return chose({ method_used: 'foreground' }) })
-  assert.deepEqual([quiet.result.ok, quiet.result.triedBackends, quiet.acts], [true, ['ax', 'foreground'], 2])
-  const untaken = await run(f => { if (!inFront(f)) throw helperSaid('unavailable', 'option "Upper deck" takes no press here', 'unsupported_action', {}, true); return chose({ method_used: 'foreground' }) })
-  assert.deepEqual([untaken.result.ok, untaken.result.triedBackends, untaken.acts], [true, ['ax', 'foreground'], 2])
+  // The helper says by its reason that no option was sent and what the window in front would change: a menu can
+  // open there, keys reach the control, a list that could not be read may be read. `retryable` is false on each:
+  // the same call would be refused again.
+  const goesOn: [code: string, message: string, reason: string, extra?: Record<string, unknown>][] = [
+    ['needs_foreground', menu, 'opens_menu'],
+    ['needs_foreground', 'keys sent in the background would not be sure to reach window 7. So nothing was typed into the control. Send choose again with method foreground. Nothing was chosen.', 'key_window'],
+    ['unavailable', 'no option matches "Upper deck": the control listed no options, so what it offers could not be read. Nothing was chosen.', 'options_unread', { options: [], read: 0 }],
+    ['unavailable', 'no option matches "Upper deck" among the 1000 entries that could be read, and the list was not read in full, so the option may be in the rest.', 'options_unread', { options: ['Main deck'], read: 1000 }],
+  ]
+  for (const [code, message, reason, extra] of goesOn) {
+    const quiet = await run(f => { if (!inFront(f)) throw helperSaid(code, message, reason, extra); return chose({ method_used: 'foreground' }) })
+    assert.deepEqual([quiet.result.ok, quiet.result.backendUsed, quiet.result.triedBackends, quiet.acts], [true, 'foreground', ['ax', 'foreground'], 2], reason)
+    // With a postcondition to check too: a refusal that sent no option is not taken for a delivery.
+    let checks = 0
+    const checked = await run(f => { if (!inFront(f)) throw helperSaid(code, message, reason, extra); return chose({ method_used: 'foreground' }) },
+      { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+    assert.deepEqual([checked.result.ok, checked.result.triedBackends, checked.acts, checks], [true, ['ax', 'foreground'], 2, 1], reason)
+  }
+  // Nothing at all was sent, and the helper says the same call may work: the next route may send it.
+  const changed = await run(f => { if (!inFront(f)) throw helperSaid('unavailable', 'the list of options changed while choosing; read the window again. Nothing was sent.', 'options_changed', {}, true); return chose({ method_used: 'foreground' }) })
+  assert.deepEqual([changed.result.ok, changed.result.triedBackends, changed.acts], [true, ['ax', 'foreground'], 2])
 
-  // Something left the helper, and it asks for the foreground: an option may have gone out, so no route sends it again.
-  const sent = await run(() => { throw helperSaid('needs_foreground', menu, 'opens_menu', {}, false) })
-  assert.deepEqual([sent.result.ok, sent.result.error?.code, sent.result.error?.retryable, sent.result.triedBackends, sent.acts], [false, 'needs_foreground', false, ['ax'], 1])
+  // A list that was read in part by both routes: what comes back is that, with what was read, and not "no such option".
+  const partly = await run(() => { throw helperSaid(...goesOn[3]!) })
+  assert.deepEqual([partly.result.ok, partly.result.error?.code, partly.result.error?.detail?.reason, partly.result.error?.detail?.read, partly.result.error?.detail?.options, partly.result.triedBackends, partly.acts],
+    [false, 'unavailable', 'options_unread', 1000, ['Main deck'], ['ax', 'foreground'], 2])
 
-  // The helper says that a step that may have chosen went out.
+  // The helper says that a step that may have chosen went out: no route sends the option again.
   const unknown = await run(() => { throw helperSaid('unavailable', 'the option went away. The option may have been chosen: it was sent once and is not sent again.', 'delivery_unknown') })
-  assert.deepEqual([unknown.result.error?.code, unknown.result.error?.detail?.reason, unknown.result.triedBackends, unknown.acts], ['unavailable', 'delivery_unknown', ['ax'], 1])
+  assert.deepEqual([unknown.result.error?.code, unknown.result.error?.retryable, unknown.result.error?.detail?.reason, unknown.result.triedBackends, unknown.acts], ['unavailable', false, 'delivery_unknown', ['ax'], 1])
 
-  // Any other refusal of the helper that does not say "nothing was sent" ends the intent too.
-  for (const [message, reason] of [['option "Upper deck" takes no press here', 'unsupported_action'], ['the option went away before it was pressed; read the window again', ''], ['the field holds text that could not be replaced; nothing was typed', 'unsupported_action']] as const) {
-    const ended = await run(() => { throw helperSaid('unavailable', message, reason) })
-    assert.deepEqual([ended.result.ok, ended.result.triedBackends, ended.acts], [false, ['ax'], 1], message)
+  // Every other refusal of the helper ends the intent: the window in front would change nothing about it. One that
+  // names no reason at all is read as "may have been delivered", whatever its code.
+  const ends: [code: string, message: string, reason: string][] = [
+    ['unavailable', 'option "Upper deck" takes no press, no selection and no click here. Read the control and act on the option by its ref. Nothing was sent.', 'unsupported_action'],
+    ['unavailable', 'the field holds text that could not be replaced, so nothing was typed into it.', 'unsupported_action'],
+    ['unavailable', 'option "Upper deck" is disabled: it cannot be chosen until the control enables it. Nothing was sent.', 'disabled'],
+    ['unavailable', 'keyboard focus is in a password field, so typing stopped; nothing more was typed. Nothing was chosen.', 'secure_field'],
+    ['unavailable', 'keyboard focus left window 7 during input, so no more keys were sent. Nothing was chosen.', 'focus_changed'],
+    ['unavailable', 'the option went away before it was pressed; read the window again. The list was closed again. Nothing was chosen.', 'options_changed'],
+    ['needs_foreground', 'a refusal of a helper that names no reason', ''],
+  ]
+  for (const [code, message, reason] of ends) {
+    const ended = await run(() => { throw helperSaid(code, message, reason) })
+    assert.deepEqual([ended.result.ok, ended.result.error?.retryable, ended.result.triedBackends, ended.acts], [false, false, ['ax'], 1], message)
   }
 
   // No answer came back for a request that was written: it may have been done.
@@ -545,7 +583,7 @@ test('a session carries choose to the helper once, under the window lease, and a
   const loud = sessionFor()
   loud.desktop.tree = DECK
   loud.desktop.onAct = f => {
-    if (f.method !== 'foreground') throw helperSaid('needs_foreground', 'its list opens as a menu', 'opens_menu', {}, true)
+    if (f.method !== 'foreground') throw helperSaid('needs_foreground', 'its list opens as a menu', 'opens_menu')
     return chose({ method_used: 'foreground', took_focus: true, opened: 'ax_press' })
   }
   const front = await loud.session.intent(alice, { verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })

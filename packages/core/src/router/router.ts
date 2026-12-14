@@ -104,6 +104,15 @@ export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
     { retryable: false, detail: { methodUsed: result.methodUsed, ...(result.clipboardChanged ? { clipboardChanged: true } : {}), effect: result.effect, columnHeader: true } })
 }
 
+/**
+ * The helper's reasons for which a choose goes on to its next route: no option was sent, and with the window in
+ * front a menu can open (`opens_menu`), keys reach the control (`key_window`), and a list that could not be read,
+ * or not in full, may be read (`options_unread`).
+ */
+const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'options_unread'])
+/** The reasons with which the text itself is the trouble: it fits no option, several, or only part of one. Every route would read the same list. */
+const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'option_ambiguous', 'option_inexact'])
+
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
@@ -112,6 +121,8 @@ function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.ok) return true
   if (outcome.code === 'not_found') return !!outcome.detail
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
+  // choose names the refusals after which no option was sent and another route may still choose.
+  if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && outcome.retryable === true) return false
   return !TERMINAL.has(outcome.code)
 }
@@ -546,10 +557,11 @@ export class IntentRouter {
         try { result = await send(ref) } catch (thrown) { return this.chooseRefused(thrown, step, ref) }
         const outcome = this.acted(result, { ref, ...result.choice })
         const choice = result.choice
-        // Chosen, and the control still shows what it showed: not done, and not something to press again another way.
+        // Sent, and the control still shows what it showed. Nothing was seen to change, and still the option may
+        // have acted (it can be a command, and the control then shows what it showed): it is not sent another way.
         if (outcome.ok && choice?.verified === false && result.effect === 'no_effect') {
           return { ok: false, code: 'no_effect', terminal: true, retryable: false, detail: outcome.detail,
-            message: `"${choice.chosen}" was chosen and the control still shows "${choice.valueAfter}". Read it before choosing again.` }
+            message: `"${choice.chosen}" was sent once and nothing was seen to change: the control shows "${choice.valueAfter}". It is not sent again. Read the control before choosing again.` }
         }
         return outcome
       },
@@ -573,10 +585,12 @@ export class IntentRouter {
 
   /**
    * A choose that did not come back with a choice, as the route's outcome. An option is sent once per intent: it may
-   * be a command, and a control may act on every change. So the next route runs only after a refusal in which the
-   * helper says that nothing left it (`retryable`), which is how it answers a list that can only open as a menu.
-   * Every other refusal of the helper ends the intent, above all one that follows a step that may have chosen
-   * (`reason: delivery_unknown`), and so does a request whose answer never came.
+   * be a command, and a control may act on every change. So the next route runs only after a refusal that says no
+   * option was sent and that another route may do better: one of the reasons in CHOOSE_GOES_ON, or `retryable`
+   * (nothing at all was sent, and the same call may work). A text that fits no option, several, or only part of
+   * one is `not_found`, with what the helper read. Every other refusal of the helper ends the intent, above all one
+   * that follows a step that may have chosen (`reason: delivery_unknown`), and so does a request whose answer never
+   * came.
    */
   private chooseRefused(thrown: unknown, step: RouteStep, ref: string): Outcome {
     if (!(thrown instanceof ScreenRefusal) || replyLost(thrown)) {
@@ -589,13 +603,12 @@ export class IntentRouter {
     const refused = this.fromThrown(thrown)
     // A refusal of the session itself (policy, a lease) came before anything was written to the helper.
     if (refused.ok || refused.detail?.helper !== true) return refused
-    // The helper names why nothing was chosen. Neither a missing option nor two that match is a reason to bring the
-    // window forward and look again: the list would be the same one.
-    const reason = refused.detail.reason
-    if (reason === 'option_not_found') return { ...refused, code: 'not_found', terminal: true }
-    if (reason === 'option_ambiguous') return { ...refused, code: 'bad_request', terminal: true }
-    if (refused.retryable !== true) return { ...refused, terminal: true, retryable: false }
-    return refused
+    // The helper names why nothing was chosen. A text that singles out no option is no reason to bring the window
+    // forward and look again: the list would be the same one.
+    const reason = String(refused.detail.reason ?? '')
+    if (CHOOSE_NOT_FOUND.has(reason)) return { ...refused, code: 'not_found', terminal: true, retryable: false }
+    if (refused.retryable === true || CHOOSE_GOES_ON.has(reason)) return refused
+    return { ...refused, terminal: true, retryable: false }
   }
 
   // menu: ax menu bar -> pointer model, one instruction per level -> the app brought forward and the ax walk again

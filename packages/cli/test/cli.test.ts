@@ -109,6 +109,8 @@ test('help, version and tools need no helper, and a bad command line exits 2', a
   assert.equal(help.code, 0)
   for (const word of ['install-skill', 'health', 'policy show|profiles|check', 'windows', 'look', 'ax', 'intent', 'vla-check', '--vla-url']) assert.ok(help.out.includes(word), word)
   for (const word of ['intent <click|drag|set_field|menu|scroll_until|choose>', 'intent choose --target "Deck" --text "Upper deck"', 'act action --name choose --text "Upper deck"', 'set_field does not set one']) assert.ok(help.out.includes(word), word)
+  // What choose promises is in the help: already means that nothing was sent, a list read in part is not a miss, and one approval covers a route.
+  for (const word of ['nothing was sent)', 'error.detail.reason is options_unread', 'not_found with candidates', 'One approval per route covers what the route', 'a focus, the keys, the presses, a click and the Escape']) assert.ok(help.out.includes(word), word)
   assert.equal((await run('--help')).code, 0)
   assert.match((await run('version')).out, /^\d+\.\d+\.\d+$/)
   const tools = await run('tools', '--compact')
@@ -867,6 +869,9 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
   await assert.rejects(callTool(rt, 'desktop_intent', { window: 11 }), /verb is one of/)
   assert.deepEqual((intent.inputSchema.properties.verb as { enum: string[] }).enum, ['click', 'drag', 'set_field', 'menu', 'scroll_until', 'choose'])
   assert.match(intent.description, /choose: ax > foreground/)
+  assert.match(intent.description, /One approval per route covers its focus, keys, presses, click and Escape\./)
+  assert.match(intent.description, /already \(nothing was sent\); no match, or several, is not_found with error\.detail\.options or candidates\./)
+  assert.doesNotMatch(intent.description, /pop-up button|combo box/, 'the roles are in the docs: the description says "a dropdown"')
   assert.match(intent.description, /Verbs: click, drag, set_field, menu, scroll_until, choose\./)
   assert.match((intent.inputSchema.properties.text as { description: string }).description, /choose: the option/)
   assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'event', 'foreground'])
@@ -1401,6 +1406,23 @@ test('choose reaches the helper from an intent and from an act, a compact receip
   assert.deepEqual([act.code, act.detail?.reason, act.detail?.options], ['unavailable', 'option_not_found', ['Main deck', 'Upper deck']])
   const blank = await callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck' }) as any
   assert.deepEqual([blank.ok, blank.error.code, blank.error.message], [false, 'bad_request', 'choose needs a target and text: the option to choose'])
+
+  // A text that fits several options comes back as not_found with the candidates, and their places where they read the same.
+  helper.act = () => { throw refusalFromHelper({ error: 'failed', retryable: false, detail: '2 options read "Main deck" and cannot be told apart by their text: they are number 1 and 3 of the 3 that were read. choose takes no position. Read the control and press the one that is meant by its ref. Nothing was sent.',
+    reason: 'option_ambiguous', matches: 2, candidates: ['Main deck', 'Main deck'], positions: [1, 3] }) }
+  const twins = await callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck', text: 'Main deck' }) as any
+  assert.deepEqual([twins.ok, twins.error.code, twins.error.retryable, twins.error.detail.matches, twins.error.detail.candidates, twins.error.detail.positions, twins.triedBackends],
+    [false, 'not_found', false, 2, ['Main deck', 'Main deck'], [1, 3], ['ax']])
+  // A list read in part is not a miss, and the route with the window in front is tried.
+  helper.act = () => { throw refusalFromHelper({ error: 'failed', retryable: false, detail: 'no option matches "Lower" among the 1000 entries that could be read, and the list was not read in full, so the option may be in the rest.', reason: 'options_unread', options: ['Main deck'], read: 1000 }) }
+  const partly = await callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck', text: 'Lower' }) as any
+  assert.deepEqual([partly.ok, partly.error.code, partly.error.detail.reason, partly.error.detail.read, partly.triedBackends[0]], [false, 'unavailable', 'options_unread', 1000, 'ax'])
+  // choose takes no position: an argument that names one is refused, and nothing is sent for it.
+  const before = sent.length
+  for (const extra of [{ index: 2 }, { position: 2 }]) {
+    await assert.rejects(callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck', text: 'Main deck', ...extra }), { code: 'bad_request' }, JSON.stringify(extra))
+  }
+  assert.equal(sent.length, before)
   await rt.session.close()
 })
 
@@ -2052,6 +2074,8 @@ test('a command refuses an option it does not take, with the nearest it does, an
   assert.match(await stray('act', 'type', '--window', '11', '--text', 'Harbour', '--ref', 'e5'), /act does not take --ref \(did you mean --target\?\)\. It takes --window, --target, --from, --to, /)
   assert.match(await stray('intent', 'click', '--window', '11', '--name', 'Save', '--role', 'button'), /intent does not take --name \(did you mean --target\?\), --role \(did you mean --target\?\)\. It takes /)
   assert.match(await stray('look', '--window', '11', '--ref', 'e5'), /look does not take --ref\. It takes --window, --out, /)
+  // choose takes no position, on the command line as over MCP: the option that is meant is pressed by its ref.
+  assert.match(await stray('intent', 'choose', '--window', '11', '--target', 'Deck', '--text', 'Main deck', '--index', '2'), /intent does not take --index\. It takes /)
   assert.match(await stray('look', '--window', '11', '--querry', 'Save'), /look does not take --querry\. It takes --window, --out, /)
   assert.match(await stray('health', '--window', '11'), /health does not take --window\. It takes --force and the options every command does/)
   assert.match(await stray('open', '--app', 'Timetable', '--timeout', '500'), /open does not take --timeout \(did you mean --timeout-ms\?\)/)

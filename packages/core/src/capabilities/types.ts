@@ -156,11 +156,11 @@ export interface Choice {
   chosen: string
   /** What the control showed afterwards. */
   valueAfter: string
-  /** The control was read back showing the option. False is a choice nobody saw land: look before choosing again. */
+  /** The control itself read the option as chosen afterwards: its value, a row that reads selected, or text it wrote into its field. Text the act typed there does not count. False is a choice nobody saw land: look before choosing again. */
   verified: boolean
   /** `ax_press`, `ax_select` or `click`: the one step that took the option. `none` when nothing was pressed. */
   delivery: string
-  /** The control showed the option before anything was sent. */
+  /** The control read the option as chosen and nothing was sent, not even to open its list. */
   already?: true
   /** How its list was opened, when it had to be: `ax_show_menu`, `ax_press`, `focus` or `click`. */
   opened?: string

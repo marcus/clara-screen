@@ -2013,23 +2013,38 @@ public final class Runner<P: Platform> {
       throws -> (effect: Effect, extra: JSON, sentEvents: Bool, menuReleased: Bool?) {
     let want = try OptionFlow.wanted(a.text)
     let events = a.method != .ax
-    /// Keys and clicks as their own acts, through the same guards. The counts of a type or keys act are not this
-    /// verb's to report: its reply says how the option was chosen.
+    /// Keys as their own acts, through the same guards. They go to whatever holds the keyboard in the window, so
+    /// they are sent as keys with no target are: the sender then refuses text where a password field has the
+    /// focus. An Escape is no text to the sender, so the driver asks that itself before it sends one. The counts
+    /// of a type or keys act are not this verb's to report: its reply says how the option was chosen.
     func send(_ edit: (inout ActRequest) throws -> Void) throws {
       var c = a
       c.target = nil; c.mods = []; c.confirm = false
       try edit(&c)
       let typed = d.typed, combos = d.combosSent
       defer { d.typed = typed; d.combosSent = combos }
-      _ = try sendEvents(c, w, element: e, globalPoint: nil, start: start, foreground: foreground, d)
+      _ = try sendEvents(c, w, element: nil, globalPoint: nil, start: start, foreground: foreground, d)
     }
     let hooks = AXOptionDriver<P>.Hooks(
       willSend: { try self.checkCancelled(start, a, foreground) },
       didSend: { d.left = true },
       refuseDenied: { try self.refuseDenied($0) },
       keysReach: {
-        guard events else { throw ScreenError(.failed, "method ax sends no keys", retryable: false, extra: ["reason": "unsupported_action"]) }
-        if !foreground { return try self.checkKeyWindow(w) }
+        guard events else {
+          throw ScreenError(.failed, "method ax sends no keys, so nothing was typed into the control. Send choose again without method ax",
+                            retryable: false, extra: ["reason": "unsupported_action"])
+        }
+        if !foreground {
+          // Keys in the background go to the app's key window. Where that is another window, or the app names
+          // none, nothing is typed, and the refusal says so in a word and names the way that works: with the
+          // window in front the keys reach it. A window in front that holds the keyboard keeps its own sentence.
+          do { return try self.checkKeyWindow(w) } catch var refused as ScreenError {
+            if refused.extra["reason"] == nil { refused.extra["reason"] = "key_window" }
+            guard refused.code == .needsForeground, refused.extra["blocked_by"] == nil else { throw refused }
+            throw ScreenError(.needsForeground, "keys sent in the background would not be sure to reach window \(w.id): \(w.app)'s keyboard focus is in another window, or it names none. "
+                              + "So nothing was typed into the control. Send choose again with method foreground", extra: refused.extra)
+          }
+        }
         if w.systemChrome { return }
         let owner = w.bundle == Stacking.openSavePanelBundle ? self.platform.keyboardFocusPid() : self.platform.focusedPid()
         guard owner == w.pid, self.otherKeyWindow(w) == nil else {

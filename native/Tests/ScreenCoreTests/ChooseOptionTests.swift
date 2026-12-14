@@ -8,6 +8,11 @@ final class FakeDropdown: OptionDriver {
   var listsWhileClosed = false
   var searchable = false
   var freeText = false                  // a field: it shows whatever is typed, and lists nothing
+  var field = false                     // a combo box: what its field holds is text, not an option it reads as chosen
+  var writes: String?                   // what the control writes into its field when an option is chosen
+  var selectsRow = false                // the chosen option's row reads selected afterwards
+  var cannotOpen = false                // nothing opens it, and nothing is sent to try
+  var cutAt: Int?                       // only this many of its options can be read
   var opensAt = "ax_press"
   var needsFront = false                // its list is a menu: left closed, and the flow is told why
   var choosingSetsValue = true
@@ -25,18 +30,21 @@ final class FakeDropdown: OptionDriver {
   private(set) var opened = ""
   private(set) var heldBack: ScreenError?
   private(set) var sent = false
+  private(set) var touched = false
   private var typedFrom: String?
 
   init(value: String = "", options: [String]) { self.value = value; all = options }
 
-  func current() -> String { value }
+  func current() -> String { field || freeText ? "" : value }
+  func shown() -> String { value }
+  var complete: Bool { cutAt == nil }
   func options() -> [String] {
     guard isOpen || listsWhileClosed else { return [] }
     if searchable {
       guard let f = filterText else { return [] }          // a searchable list shows nothing until something is typed
       return all.filter { $0.lowercased().contains(f.lowercased()) }
     }
-    return all
+    return cutAt.map { Array(all.prefix($0)) } ?? all
   }
   func isChosen(_ index: Int) -> Bool { chosenRow == index }
   func isDisabled(_ index: Int) -> Bool { disabled.contains(index) }
@@ -46,23 +54,26 @@ final class FakeDropdown: OptionDriver {
       heldBack = ScreenError(.needsForeground, "the list opens as a menu.", extra: ["reason": "opens_menu"])
       return false
     }
-    isOpen = true; opened = opensAt
+    if cannotOpen { return false }
+    isOpen = true; opened = opensAt; touched = true
     return true
   }
   func filter(_ text: String) throws -> String? {
     log.append("filter:\(text)")
-    if freeText { typedFrom = value; value = text; return "typed" }
+    if freeText { typedFrom = value; value = text; touched = true; return "typed" }
     guard searchable else { return nil }
-    filterText = text
+    filterText = text; touched = true
+    if field { typedFrom = value; value = text }
     return "typed"
   }
   func choose(_ index: Int) throws -> String {
     let label = options()[index]
     log.append("choose:\(label)")
     if let failChoosing { throw failChoosing }
-    sent = true; chose = index
+    sent = true; touched = true; chose = index
     if let failAfterSending { throw failAfterSending }
-    if choosingSetsValue { value = label }
+    if choosingSetsValue { value = writes ?? label }
+    if selectsRow { chosenRow = index }
     if !staysListed { isOpen = false; listsWhileClosed = false }
     return "ax_press"
   }
@@ -171,8 +182,10 @@ final class ChooseOptionTests: XCTestCase {
     // A field takes any text. Typing "Standard" into one that lists nothing chose no option: set_field does that.
     let d = FakeDropdown(value: "", options: []); d.freeText = true
     let e = refusal { try OptionFlow.run(d, want: "Standard", waitMs: 200) }
-    XCTAssertEqual(e?.extra["reason"] as? String, "option_not_found")
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread", "nothing was read: that is not \"no such option\"")
     XCTAssertEqual(e?.extra["options"] as? [String], [])
+    XCTAssertEqual(e?.extra["read"] as? Int, 0)
+    XCTAssertEqual(e?.retryable, false, "text was typed and taken out: not a call to send again as it is")
     XCTAssertTrue(e?.detail.contains("the control listed no options") == true, e?.detail ?? "")
     XCTAssertEqual(d.value, "", "the text is taken out again")
     XCTAssertEqual(d.log, ["open", "filter:Standard", "close"])
@@ -188,8 +201,8 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(d.value, "One way")
     XCTAssertFalse(d.sent)
     XCTAssertFalse(d.log.contains { $0.hasPrefix("choose") }, "\(d.log)")
-    XCTAssertNil(e?.retryable, "left to the runner, which knows that nothing left the helper")
-    XCTAssertTrue(e?.detail.hasSuffix("Nothing was chosen.") == true, e?.detail ?? "")
+    XCTAssertEqual(e?.retryable, false, "the same call would be refused again: the reason names the way")
+    XCTAssertTrue(e?.detail.hasSuffix("Nothing was sent.") == true, e?.detail ?? "")
   }
 
   func testARefusalSaysWhatTheControlShowsWhenTheTypedTextCouldNotBeTakenOut() {
@@ -232,7 +245,8 @@ final class ChooseOptionTests: XCTestCase {
     let early = refusal { try OptionFlow.run(before, want: "Refund ticket") }
     XCTAssertEqual(early?.code, .needsForeground)
     XCTAssertEqual(early?.extra["reason"] as? String, "opens_menu")
-    XCTAssertNil(early?.retryable)
+    XCTAssertEqual(early?.retryable, false)
+    XCTAssertTrue(early?.detail.hasSuffix("Nothing was sent.") == true, early?.detail ?? "")
   }
 
   func testADisabledEntryIsNotOnOfferAndNeverCompetesWithAnOptionThatFitsAsWell() throws {
@@ -245,7 +259,7 @@ final class ChooseOptionTests: XCTestCase {
     // The title starts with the words too. It is not an option: two are, and they are the candidates.
     let two = refusal { try OptionFlow.run(menu(grouped, off: [1, 4]), want: "Island", waitMs: 0) }
     XCTAssertEqual(two?.extra["reason"] as? String, "option_ambiguous")
-    XCTAssertEqual(two?.extra["options"] as? [String], ["Island Express", "Island Local"])
+    XCTAssertEqual(two?.extra["candidates"] as? [String], ["Island Express", "Island Local"])
     // With one option left beside the title, that option is what the words mean.
     let one = menu(["Harbor Loop", "Islands", "Island Express"], off: [1])
     XCTAssertEqual(try OptionFlow.run(one, want: "island").chosen, "Island Express")
@@ -260,7 +274,7 @@ final class ChooseOptionTests: XCTestCase {
     let e = refusal { try OptionFlow.run(off, want: "Standard", waitMs: 0) }
     XCTAssertEqual(e?.extra["reason"] as? String, "disabled")
     XCTAssertEqual(e?.retryable, false)
-    XCTAssertEqual(e?.detail, "option \"Standard\" is disabled. Nothing was chosen.")
+    XCTAssertEqual(e?.detail, "option \"Standard\" is disabled: it cannot be chosen until the control enables it. Nothing was sent.")
     XCTAssertNil(off.chose, "a disabled option is never sent")
     XCTAssertFalse(off.log.contains { $0.hasPrefix("choose") }, "\(off.log)")
     // Asked for by its own name, a group's title is refused the same way.
@@ -276,6 +290,219 @@ final class ChooseOptionTests: XCTestCase {
     // A disabled option that the control is on already is still "already": nothing is to be sent.
     let placeholder = menu(["Choose a route", "Harbor Loop"], off: [0], shows: "Choose a route")
     XCTAssertTrue(try OptionFlow.run(placeholder, want: "Choose a route").already)
+  }
+
+  // MARK: already and verified
+
+  func testAlreadyIsSaidOnlyWhereNothingWasSent() throws {
+    // The row reads as chosen once the list is open. It is not pressed, but a press opened the list and something
+    // closed it again: the reply says that, and does not say "already".
+    let d = FakeDropdown(options: ["None", "Full board"]); d.chosenRow = 1
+    let out = try OptionFlow.run(d, want: "Full board")
+    XCTAssertFalse(out.already, "something was sent")
+    XCTAssertEqual(out.delivery, "none", "nothing was sent to choose it")
+    XCTAssertTrue(out.verified)
+    XCTAssertEqual(out.effect, .noEffect)
+    XCTAssertEqual(out.opened, "ax_press")
+    XCTAssertEqual(d.log, ["open", "close"])
+    XCTAssertNil(out.json["already"])
+    XCTAssertEqual(out.json["opened"] as? String, "ax_press")
+
+    // Read while closed, the same row is "already": nothing went out.
+    let closed = FakeDropdown(options: ["None", "Full board"]); closed.listsWhileClosed = true; closed.chosenRow = 1
+    let quiet = try OptionFlow.run(closed, want: "Full board")
+    XCTAssertTrue(quiet.already)
+    XCTAssertFalse(closed.touched)
+  }
+
+  func testTheTextInAFieldIsNotAnOptionItIsOn() throws {
+    // The field holds the words, typed some time ago and never chosen. That is not "already": the list is opened
+    // and the option is pressed.
+    let d = FakeDropdown(value: "Suite", options: ["Inside cabin", "Suite"]); d.field = true; d.selectsRow = true
+    let out = try OptionFlow.run(d, want: "Suite")
+    XCTAssertFalse(out.already)
+    XCTAssertEqual(d.log, ["open", "choose:Suite", "dismiss"])
+    XCTAssertEqual(out.delivery, "ax_press")
+    XCTAssertTrue(out.verified, "the row reads selected afterwards")
+  }
+
+  func testVerifiedIsReadFromTheControlAndNotFromWhatThisCallTyped() throws {
+    func combo(_ shows: String = "") -> FakeDropdown {
+      let d = FakeDropdown(value: shows, options: ["Inside cabin", "Suite"]); d.field = true; d.searchable = true
+      return d
+    }
+    // The option's text was typed as a filter and the press committed nothing: the field holds the words because
+    // this call put them there.
+    let typed = combo(); typed.choosingSetsValue = false
+    var out = try OptionFlow.run(typed, want: "Suite", waitMs: 100)
+    XCTAssertTrue(out.filtered)
+    XCTAssertFalse(out.verified, "the field shows what was typed, whatever was chosen")
+    XCTAssertEqual(out.valueAfter, "Suite")
+    XCTAssertEqual(out.json["verified"] as? Bool, false)
+
+    // The same, and the control writes the same words itself: still nothing to tell the two apart.
+    let same = combo()
+    XCTAssertFalse(try OptionFlow.run(same, want: "Suite", waitMs: 100).verified)
+
+    // A row that reads selected after the press is the control's own word.
+    let row = combo(); row.selectsRow = true
+    XCTAssertTrue(try OptionFlow.run(row, want: "Suite", waitMs: 100).verified)
+
+    // Part of the name was typed, and the field reads the whole option afterwards: the control wrote that.
+    let part = combo()
+    out = try OptionFlow.run(part, want: "sui", waitMs: 100)
+    XCTAssertTrue(out.verified)
+    XCTAssertEqual(out.valueAfter, "Suite")
+
+    // Nothing was typed: the list opened with the option in it. A field that changes to the option reads it.
+    let listed = FakeDropdown(value: "", options: ["Inside cabin", "Suite"]); listed.field = true
+    out = try OptionFlow.run(listed, want: "Suite", waitMs: 100)
+    XCTAssertFalse(out.filtered)
+    XCTAssertTrue(out.verified)
+    // One that held the words before, and holds them after, says nothing new.
+    let held = FakeDropdown(value: "Suite", options: ["Inside cabin", "Suite"]); held.field = true
+    out = try OptionFlow.run(held, want: "Suite", waitMs: 100)
+    XCTAssertFalse(out.verified)
+    XCTAssertEqual(out.effect, .changed, "the list closed on the press")
+  }
+
+  // MARK: a miss
+
+  func testNoSuchOptionIsSaidOnlyOfAListThatWasReadToItsEnd() {
+    // Nothing could be read, and nothing was sent: the same call may be sent again.
+    let shut = FakeDropdown(value: "One way", options: ["One way", "Season"]); shut.cannotOpen = true
+    let unread = refusal { try OptionFlow.run(shut, want: "Season", waitMs: 0) }
+    XCTAssertEqual(unread?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(unread?.extra["read"] as? Int, 0)
+    XCTAssertEqual(unread?.retryable, true)
+    XCTAssertEqual(unread?.detail, "no option matches \"Season\": the control listed no options, so what it offers could not be read. Nothing was sent.")
+
+    // The list was cut where reading stops. The option may be further down: what was read comes back, and the
+    // refusal does not say that the option is not there.
+    let berths = (1...1200).map { "Berth \($0)" }
+    let long = FakeDropdown(value: "Berth 1", options: berths); long.listsWhileClosed = true; long.cutAt = 1000
+    let partly = refusal { try OptionFlow.run(long, want: "Berth 1100", waitMs: 0) }
+    XCTAssertEqual(partly?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(partly?.extra["read"] as? Int, 1000)
+    XCTAssertEqual((partly?.extra["options"] as? [String])?.count, 20)
+    XCTAssertEqual(partly?.retryable, false, "the same call would read the same part")
+    XCTAssertTrue(partly?.detail.hasPrefix("no option matches \"Berth 1100\" among the 1000 entries that could be read, and the list was not read in full") == true, partly?.detail ?? "")
+    XCTAssertTrue(partly?.detail.contains("and 980 more. Read the control and press the option by its ref.") == true, partly?.detail ?? "")
+
+    // Read to its end, the same miss is "no such option".
+    long.cutAt = nil
+    let whole = refusal { try OptionFlow.run(long, want: "Berth 1300", waitMs: 0) }
+    XCTAssertEqual(whole?.extra["reason"] as? String, "option_not_found")
+    XCTAssertEqual(whole?.retryable, false)
+    XCTAssertNil(whole?.extra["read"])
+  }
+
+  func testFromAListReadInPartOnlyAnOptionNamedInFullIsTaken() throws {
+    // "Cabin 12" fits "Cabin 120" alone among the entries that were read, and "Cabin 12" itself is further down:
+    // taking the only one that was seen would choose another option than the one that was named.
+    let seats = (1...1000).map { "Seat \($0)" }
+    let long = FakeDropdown(value: "", options: ["Cabin 120"] + seats + ["Cabin 12"]); long.listsWhileClosed = true; long.cutAt = 1000
+    let e = refusal { try OptionFlow.run(long, want: "Cabin 12", waitMs: 0) }
+    XCTAssertEqual(e?.extra["reason"] as? String, "option_inexact")
+    XCTAssertEqual(e?.extra["candidates"] as? [String], ["Cabin 120"])
+    XCTAssertEqual(e?.extra["read"] as? Int, 1000)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "\"Cabin 12\" is only part of Cabin 120, and the list was not read to its end (1000 entries were read), "
+      + "so the text may fit another option as well or better. Name the option in full. Nothing was sent.")
+    XCTAssertNil(long.chose)
+
+    // Named in full, the option that was read is taken; and a list read to its end is searched as ever.
+    XCTAssertEqual(try OptionFlow.run(long, want: "cabin 120", waitMs: 0).chosen, "Cabin 120")
+    let whole = FakeDropdown(value: "", options: ["Cabin 120"] + seats + ["Cabin 12"]); whole.listsWhileClosed = true
+    XCTAssertEqual(try OptionFlow.run(whole, want: "Cabin 12", waitMs: 0).chosen, "Cabin 12")
+    XCTAssertEqual(whole.chose, 1001)
+    let near = FakeDropdown(value: "", options: ["Cabin 120"] + seats); near.listsWhileClosed = true
+    XCTAssertEqual(try OptionFlow.run(near, want: "Cabin 12", waitMs: 0).chosen, "Cabin 120", "the only one that starts so, in a list read to its end")
+  }
+
+  func testARefusalIsBoundedInBytesWhateverTheOptionsAreMadeOf() throws {
+    // Sixty characters, each a letter under two hundred combining marks: 24 KB an option.
+    let fat = String(repeating: "e" + String(repeating: "\u{0301}", count: 200), count: 60)
+    XCTAssertEqual(fat.count, 60)
+    let d = FakeDropdown(options: (1...25).map { "\($0)" + fat }); d.listsWhileClosed = true
+    let e = refusal { try OptionFlow.run(d, want: "Owner", waitMs: 0) }
+    let offered = e?.extra["options"] as? [String] ?? []
+    XCTAssertFalse(offered.isEmpty)
+    XCTAssertTrue(offered.allSatisfy { $0.utf8.count <= 120 }, "\(offered.map { $0.utf8.count })")
+    XCTAssertLessThanOrEqual(offered.map { $0.utf8.count }.reduce(0, +), 1200)
+    XCTAssertLessThanOrEqual(e?.detail.utf8.count ?? .max, 1600, "the sentence lists them once more, and no longer")
+    XCTAssertTrue(e?.detail.contains("more") == true, "what was left out is counted")
+
+    // The candidates of a text that fits several, and the option a reply names, are held to bytes the same way.
+    let many = FakeDropdown(options: (1...25).map { "Berth \($0) " + fat }); many.listsWhileClosed = true
+    let amb = refusal { try OptionFlow.run(many, want: "Berth", waitMs: 0) }
+    XCTAssertEqual(amb?.extra["matches"] as? Int, 25)
+    XCTAssertLessThanOrEqual((amb?.extra["candidates"] as? [String] ?? []).map { $0.utf8.count }.reduce(0, +), 8 * 120)
+    XCTAssertLessThanOrEqual(amb?.detail.utf8.count ?? .max, 1300)
+    let one = FakeDropdown(value: "", options: ["Suite " + fat]); one.listsWhileClosed = true
+    let out = try OptionFlow.run(one, want: "Suite")
+    XCTAssertLessThanOrEqual((out.json["chosen"] as? String ?? "").utf8.count, 800)
+    XCTAssertLessThanOrEqual((out.json["value_after"] as? String ?? "").utf8.count, 800)
+    XCTAssertEqual(refusal { try OptionFlow.wanted("Suite " + fat) }?.code, .badRequest, "sixty characters, and far too many bytes")
+
+    // An option keeps its own characters: what a caller reads in the list is what it can send back.
+    XCTAssertEqual(OptionFlow.cut("Captain \"Hook\"'s table"), "Captain \"Hook\"'s table")
+    XCTAssertEqual(OptionFlow.cut(String(repeating: "x", count: 61)).count, 61)
+    XCTAssertTrue(OptionFlow.cut(String(repeating: "\u{1F6A2}", count: 40)).utf8.count <= 120)
+  }
+
+  func testOptionsThatReadTheSameAreNotToldToBeNamedInFull() {
+    let d = FakeDropdown(value: "Night boat", options: ["Standard", "Night boat", "Standard", "Standard Plus"]); d.listsWhileClosed = true
+    let e = refusal { try OptionFlow.run(d, want: "Standard", waitMs: 0) }
+    XCTAssertEqual(e?.extra["reason"] as? String, "option_ambiguous")
+    XCTAssertEqual(e?.extra["matches"] as? Int, 2)
+    XCTAssertEqual(e?.extra["candidates"] as? [String], ["Standard", "Standard"])
+    XCTAssertEqual(e?.extra["positions"] as? [Int], [1, 3], "where they are in the list, counted from one")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "2 options read \"Standard\" and cannot be told apart by their text: they are number 1 and 3 of the 4 that were read. "
+      + "choose takes no position. Read the control and press the one that is meant by its ref. Nothing was sent.")
+    XCTAssertFalse(e?.detail.contains("Name one in full") == true)
+    XCTAssertNil(d.chose)
+
+    // Three that fit a part of their name can still be named: the sentence stays as it was.
+    let part = refusal { try OptionFlow.run(d, want: "Stand", waitMs: 0) }
+    XCTAssertEqual(part?.extra["matches"] as? Int, 3)
+    XCTAssertNil(part?.extra["positions"])
+    XCTAssertTrue(part?.detail.contains("Name one in full") == true, part?.detail ?? "")
+  }
+
+  // MARK: what a refusal promises
+
+  func testARefusalSaysSendItAgainOnlyWhereNothingWasSentAndItMayWork() {
+    // The person took the window before anything went out: the same call may work in a moment.
+    let busy = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); busy.listsWhileClosed = true
+    busy.failChoosing = ScreenError(.userActive, "The user started using the window. Action cancelled. Check again in a few seconds")
+    let early = refusal { try OptionFlow.run(busy, want: "Refund ticket") }
+    XCTAssertEqual(early?.code, .userActive)
+    XCTAssertEqual(early?.retryable, true)
+    XCTAssertEqual(early?.extra["reason"] as? String, "user_active", "a refusal that sent nothing says why in a word")
+    XCTAssertTrue(early?.detail.hasSuffix("Nothing was sent.") == true, early?.detail ?? "")
+
+    // The same once a list was opened for the call: something went out, so it is not a call to send again unread.
+    let opened = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"])
+    opened.failChoosing = ScreenError(.userActive, "The user started using the window. Action cancelled. Check again in a few seconds")
+    let late = refusal { try OptionFlow.run(opened, want: "Refund ticket") }
+    XCTAssertEqual(late?.retryable, false)
+    XCTAssertEqual(late?.extra["reason"] as? String, "user_active")
+    XCTAssertTrue(late?.detail.hasSuffix("The list was closed again. Nothing was chosen.") == true, late?.detail ?? "")
+
+    // Keys that could not reach the window: no reason came with it, and it gets one. It is refused again as asked.
+    let keys = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); keys.listsWhileClosed = true
+    keys.failChoosing = ScreenError(.needsForeground, "Target's key window is another window, so keys would go there; retry with foreground: true")
+    let reach = refusal { try OptionFlow.run(keys, want: "Refund ticket") }
+    XCTAssertEqual([reach?.extra["reason"] as? String, reach?.retryable.map { "\($0)" }], ["key_window", "false"])
+
+    // A refusal that is not this verb's own (a lease, a lock) keeps what it says of itself.
+    let lock = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); lock.listsWhileClosed = true
+    lock.failChoosing = ScreenError(.locked, "the screen is locked or asleep")
+    let locked = refusal { try OptionFlow.run(lock, want: "Refund ticket") }
+    XCTAssertNil(locked?.retryable)
+    XCTAssertNil(locked?.extra["reason"])
   }
 
   func testAnOptionThatIsNotThereClosesTheListAndSaysWhatIsOffered() {
@@ -301,7 +528,7 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "option_not_found")
     XCTAssertFalse(d.log.contains("open"))
     XCTAssertNil(e?.extra["opened"])
-    XCTAssertTrue(e?.detail.hasSuffix("it offers Standard, Night boat. Nothing was chosen.") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.hasSuffix("it offers Standard, Night boat. Nothing was sent.") == true, e?.detail ?? "")
   }
 
   func testARefusalListsAtMostTwentyOptionsAndClipsLongOnes() {
@@ -319,14 +546,20 @@ final class ChooseOptionTests: XCTestCase {
     let d = FakeDropdown(options: ["Standard"]); d.staysOpen = true
     let e = refusal { try OptionFlow.run(d, want: "Owner", waitMs: 100) }
     XCTAssertEqual(e?.extra["closed"] as? Bool, false)
-    XCTAssertTrue(e?.detail.contains("still open") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.contains("A list this call opened may still be open: close it before going on.") == true, e?.detail ?? "")
   }
 
   func testTwoCandidatesAreNotAChoice() {
     let d = FakeDropdown(options: ["Standard", "Standard Plus", "Night boat"])
     let e = refusal { try OptionFlow.run(d, want: "Stand", waitMs: 100) }
     XCTAssertEqual(e?.extra["reason"] as? String, "option_ambiguous")
-    XCTAssertEqual(e?.extra["options"] as? [String], ["Standard", "Standard Plus"], "the candidates, not the whole list")
+    XCTAssertEqual(e?.extra["candidates"] as? [String], ["Standard", "Standard Plus"], "the candidates, not the whole list")
+    XCTAssertEqual(e?.extra["matches"] as? Int, 2)
+    XCTAssertNil(e?.extra["positions"])
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "\"Stand\" matches 2 options: Standard, Standard Plus. Name one in full. The list was closed again. Nothing was chosen.",
+                   "it says that a list was opened for this and is closed again")
+    XCTAssertEqual(e?.extra["opened"] as? String, "ax_press")
     XCTAssertEqual(d.log.last, "close")
     XCTAssertFalse(d.log.contains { $0.hasPrefix("choose") })
   }
@@ -335,10 +568,18 @@ final class ChooseOptionTests: XCTestCase {
     // A host approved the words "Del": they must not turn into "Delete account" after it looked.
     let d = FakeDropdown(value: "Keep account", options: ["Delete account", "Keep account"]); d.listsWhileClosed = true
     let e = refusal { try OptionFlow.run(d, want: "Del", exact: true, waitMs: 0) }
-    XCTAssertEqual(e?.extra["reason"] as? String, "option_not_found")
-    XCTAssertTrue(e?.detail.contains("named in full") == true, e?.detail ?? "")
-    XCTAssertEqual(e?.extra["options"] as? [String], ["Delete account", "Keep account"])
+    // Not a miss: the option that holds the words is the candidate, and the caller is told to name it in full.
+    XCTAssertEqual(e?.extra["reason"] as? String, "option_inexact")
+    XCTAssertEqual(e?.extra["candidates"] as? [String], ["Delete account"])
+    XCTAssertEqual(e?.extra["matches"] as? Int, 1)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "no option is exactly \"Del\", and here an option is named in full. One holds the text: Delete account. Name it in full. Nothing was sent.")
     XCTAssertFalse(d.log.contains { $0.hasPrefix("choose") })
+    // Two hold the words: both are named. A text that no option holds is a miss as before.
+    let two = refusal { try OptionFlow.run(d, want: "account", exact: true, waitMs: 0) }
+    XCTAssertEqual(two?.extra["candidates"] as? [String], ["Delete account", "Keep account"])
+    XCTAssertTrue(two?.detail.contains("2 hold the text: Delete account, Keep account.") == true, two?.detail ?? "")
+    XCTAssertEqual(refusal { try OptionFlow.run(d, want: "Owner", exact: true, waitMs: 0) }?.extra["reason"] as? String, "option_not_found")
     let out = try OptionFlow.run(d, want: "delete account", exact: true)
     XCTAssertEqual(out.chosen, "Delete account")
     XCTAssertTrue(out.verified)
@@ -387,6 +628,7 @@ final class ChooseOptionTests: XCTestCase {
       init(_ shown: String, after: String) { self.shown = shown; self.after = after }
       let opened = ""; let heldBack: ScreenError? = nil
       var sent = false
+      var touched: Bool { sent }
       func current() -> String { shown }
       func options() -> [String] { ["Newest", "Oldest"] }
       func isChosen(_ index: Int) -> Bool { false }
