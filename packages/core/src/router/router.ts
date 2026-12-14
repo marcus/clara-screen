@@ -64,7 +64,7 @@ export interface RouterOptions {
 
 type Outcome = { ok: true; detail?: Record<string, unknown> }
   | { ok: false; code: RouteErrorCode; message: string; terminal?: boolean; retryable?: boolean; detail?: Record<string, unknown>
-    /** The target was never resolved, so nothing was sent anywhere. */
+    /** Nothing was sent anywhere: the target was never resolved, or the route refused before its first act. */
     unsent?: true }
 interface Route {
   step: RouteStep
@@ -92,6 +92,9 @@ const named = (t: TargetSpec): boolean => Boolean(t.ref || t.exactName || t.name
 const ok = (detail?: Record<string, unknown>): Outcome => ({ ok: true, ...(detail ? { detail } : {}) })
 const fail = (code: RouteErrorCode, message: string, extra: { terminal?: boolean; detail?: Record<string, unknown> } = {}): Outcome => ({ ok: false, code, message, ...extra })
 const notFound = (what: string): Outcome => fail('not_found', `${what} was not found`)
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+/** How long a text is in characters, as the helper counts them: a letter with its accents is one, and so is an emoji. */
+const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
 /**
  * Whether a route aims at what the intent names. Every route of a click, a drag, a field and a choice does, each
  * its own way. A scroll is aimed at its container only where it is sent as an event: the tree and a page scroll to
@@ -195,7 +198,7 @@ const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'opti
  * The helper's reasons for which a value goes on to its next route: none of the text was sent. The control read as
  * it did before a write, with nothing sent after it (`write_ignored`), or its text could not be shown to be
  * selected, so nothing was typed over it (`selection_unconfirmed`). The same call would end the same way, so the
- * helper does not call these retryable. One up to 0.2.1 did, and is read the same way.
+ * helper does not call these retryable. One up to 0.2.2 did, and is read the same way.
  */
 const VALUE_GOES_ON: ReadonlySet<string> = new Set(['write_ignored', 'selection_unconfirmed'])
 
@@ -239,6 +242,9 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // there. Never one that names input it sent on the way (a click for the keyboard, typed characters, pressed keys):
   // what that did is the caller's to read first.
   if (outcome.detail?.helper && VALUE_GOES_ON.has(String(outcome.detail.reason)) && !sentInput(outcome.detail)) return false
+  // set_field's own miss is read the same way: it read the field after the write and did not find the text there,
+  // with nothing else sent.
+  if (outcome.code === 'no_effect' && outcome.detail?.reason === 'write_ignored') return false
   // A dialog of the app has the keyboard, and the helper held the act back for it: nothing was sent.
   if (outcome.detail?.helper && outcome.detail.reason === 'blocked' && !sentInput(outcome.detail)) return false
   // choose names the refusals after which no option was sent and another route may still choose.
@@ -952,12 +958,17 @@ export class IntentRouter {
   private setFieldRoutes(intent: SetFieldIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, text } = intent, t = spec(intent.target), r = this.registry
     // What the field held once its accessibility write was known to have changed nothing. What a route types lands
-    // at the caret, beside what the field holds, so after such a write only a field that reads empty is typed into.
+    // at the caret, beside what the field holds, so after such a write a field is typed into only when it reads
+    // empty, or by a helper that replaces what it holds.
     let ignored: string | undefined
+    // `afterWrite`: the accessibility route sent its write. `inField`: the helper said of that write that the field
+    // holds the value and only the submit is missing. A route that types at the caret after either does not type
+    // into a field that holds the text by then.
+    let afterWrite = false, inField = false
     // The same text whatever its line ends and however its accented letters are composed.
     const plain = (s: string) => s.normalize('NFC').replace(/\r\n?/g, '\n')
-    /** How far what the field holds is from the text. Lengths only, never the text. */
-    const lengths = (value: string) => ({ expectedLength: plain(text).length, actualLength: plain(value).length })
+    /** How far what the field holds is from the text. Lengths only, never the text, in characters as the helper counts them. */
+    const lengths = (value: string) => ({ expectedLength: characters(plain(text)), actualLength: characters(plain(value)) })
     /**
      * The write changed nothing, nothing was sent after it, and the field does not hold the text. The same call
      * would be ignored again, so it is not retryable: another route goes on from it, and the message names what
@@ -966,25 +977,39 @@ export class IntentRouter {
     const unwritten = (how: string, ref: string, value: string, message: string): Outcome => (
       { ok: false, code: 'no_effect', message, retryable: false, detail: { reason: 'write_ignored', effect: 'no_effect', methodUsed: how, ref, ...lengths(value) } })
     /**
-     * The field read empty after the write it ignored and cannot be read now, so nothing is typed: empty is not
-     * known any more. Nothing was sent since the write, and a read can work the next time, so the same call is safe
-     * to send again.
+     * The field cannot be read now, so what it holds after the write is not known and nothing is typed: it may hold
+     * the text, or other text that keys would add to. Nothing was sent since the write, and a read can work the next
+     * time, so the same call is safe to send again. `what` is what is known of the write.
      */
-    const unread = (ref: string): Outcome => ({ ok: false, code: 'unavailable', terminal: true, retryable: true, detail: { reason: 'value_unknown', methodUsed: 'ax', ref },
-      message: 'The field ignored the write and could not be read again before typing, so nothing was typed. Read the window, then send this set_field again.' })
+    const unread = (ref: string, what: string): Outcome => ({ ok: false, code: 'unavailable', terminal: true, retryable: true, detail: { reason: 'value_unknown', methodUsed: 'ax', ref },
+      message: `${what} Read the window, then send this set_field again.` })
     /**
-     * What the field holds, when it can be read: the text, or something else. An app that shows a write late gets
+     * What the field holds: the text, or something else, with the field's role. An app that shows a write late gets
      * a moment before something else is believed, since typing on top of a write that did land would double the
-     * text. `late` is the text showing at a look after the first.
+     * text. `late` is the text showing at a look after the first. `never` is a field whose value is not read at all,
+     * as a password field's. Nothing back is a read that did not work: what the field holds is not known.
      */
-    const look = async (ref: string): Promise<{ holds: true; late: boolean } | { holds: false; value: string } | undefined> => {
+    const look = async (ref: string): Promise<{ holds: true; late: boolean } | { holds: false; value: string; role?: string } | 'never' | undefined> => {
       for (let again = 2; ; again--) {
-        const value = await r.ax?.fieldValue(window, ref)
-        if (value === undefined) return undefined
-        if (plain(value) === plain(text)) return { holds: true, late: again < 2 }
-        if (!again) return { holds: false, value }
+        const read = await r.ax?.fieldRead(window, ref)
+        if (read?.value === undefined) return read?.never ? 'never' : undefined
+        if (plain(read.value) === plain(text)) return { holds: true, late: again < 2 }
+        if (!again) return { holds: false, value: read.value, ...(read.role ? { role: read.role } : {}) }
         await this.sleep(150)
       }
+    }
+    /** A one-line field shows what is typed into it. A text area need not (a terminal, a code editor): the helper draws the same line. */
+    const mirrors = (role: string | undefined): boolean => role === 'textfield' || role === 'searchfield' || role === 'combobox'
+    /**
+     * The text went out, the act was answered ok, and the field reads as it did before, where that settles nothing:
+     * not every field shows what is typed into it, and a text that ends a line can leave a field as it found it.
+     * That is not `no_effect`, which invites the same text again, and would put it there twice. The receipt says
+     * what is known, `effect: unknown` with the reason `text_unseen`, in place of the helper's verdict and what that
+     * rested on. Nothing more is sent.
+     */
+    const notShown = (outcome: Outcome): Outcome => {
+      const { basis: _, ...detail } = outcome.detail ?? {}
+      return { ...outcome, detail: { ...detail, effect: 'unknown', reason: 'text_unseen' } }
     }
     /**
      * The text went out, `how` says which way, and the field does not hold it. Another route would only add to it,
@@ -1017,6 +1042,13 @@ export class IntentRouter {
         if (mayHaveArrived(thrown)) {
           return { ok: false, code: thrown.code, terminal: true, retryable: false, detail: { ...thrown.detail, reason: 'delivery_unknown' },
             message: `${thrown.message.replace(/[\s.]*$/, '')}. No other route was tried: the text may have been delivered, and another route would send it a second time.` }
+        }
+        // Keys went for the text, and the helper would not submit a field it did not find the text in. It says that
+        // the field did not accept the text, which is not known: not every field shows what is typed into it.
+        if (thrown.detail?.helper === true && thrown.detail.reason === undefined && typeof thrown.detail.typedChars === 'number' && thrown.detail.typedChars > 0
+            && /did not accept the text/.test(thrown.message)) {
+          return { ok: false, code: thrown.code, terminal: true, retryable: false, detail: { ...thrown.detail, reason: 'delivery_unknown' },
+            message: 'Keys were sent for the text, the helper did not find it in the field afterwards, and nothing was submitted. Not every field shows what is typed into it, so the text may be there: read the window before sending anything more. No other route was tried.' }
         }
         if (thrown.detail?.reason !== 'value_mismatch') throw thrown
         return { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail }
@@ -1055,27 +1087,60 @@ export class IntentRouter {
         // submitted), one that holds other text has it selected and typed over, and ok means the field holds the
         // text. So nothing is read here first, and what the field held after an ignored write does not stop it.
         if ('ref' in target && replaces()) {
-          return sent(backend!.setValue(window, target.ref, text, options), replaced => this.acted(replaced, intent.submit ? { ref: target.ref, ...hit?.found } : { ...hit?.found }))
+          return sent(backend!.setValue(window, target.ref, text, options), replaced => {
+            const outcome = this.acted(replaced, intent.submit ? { ref: target.ref, ...hit?.found } : { ...hit?.found })
+            // Keys or a paste went and the helper saw the field read as before: one up to 0.2.2 says `no_effect`
+            // for a text that ends a line. A write that found the field holding the value sent nothing.
+            const quiet = replaced.effect === 'no_effect' && (replaced.methodUsed !== 'ax' || replaced.raw.fallback !== undefined)
+            return outcome.ok && !intent.submit && quiet ? notShown(outcome) : outcome
+          })
         }
-        // The field read empty when its write was checked. An approval can lie between that and this route, so the
-        // field is looked at once more, and typed into only if it still reads empty.
-        if (ignored !== undefined && 'ref' in target) {
-          const now = await r.ax?.fieldValue(window, target.ref)
-          // The write showed after all, so there is nothing to type. With submit that is not the whole intent.
-          if (now !== undefined && plain(now) === plain(text)) return intent.submit ? unsubmitted(target.ref) : ok({ ref: target.ref, effect: 'changed' })
-          if (now === undefined) return unread(target.ref)
-          // The write showed late and in another form, or somebody else is in the field. Nothing is typed.
-          if (now !== '') return spent('ax', target.ref, ignored, now)
+        // From here on the text is typed at the caret, beside what the field holds.
+        const ref = 'ref' in target ? target.ref : undefined
+        // The field holds the text already and the intent is to submit it too: a write of the same value does
+        // that, and no key is sent for the text.
+        let confirms = false
+        // So after a write the field is read first. The write may have gone in although it was refused (the value
+        // is written and the submit is not sent), or shown late, and an approval can lie between the write and this
+        // route.
+        if (ref !== undefined && (ignored !== undefined || afterWrite)) {
+          const read = inField ? { value: text } : await r.ax?.fieldRead(window, ref)
+          const now = read?.value
+          const holds = now !== undefined && plain(now) === plain(text)
+          if (ignored !== undefined) {
+            // The write showed after all, so there is nothing to type. With submit that is not the whole intent.
+            if (holds) return intent.submit ? unsubmitted(ref) : ok({ ref, effect: 'changed' })
+            if (now === undefined) return unread(ref, 'The field ignored the write and could not be read again before typing, so nothing was typed.')
+            // The write showed late and in another form, or somebody else is in the field. Nothing is typed.
+            if (now !== '') return spent('ax', ref, ignored, now)
+          } else if (holds) {
+            // Whether the refused write put it there or the field held it before is not known.
+            if (!intent.submit) return ok({ ref, effect: 'unknown' })
+            confirms = true
+          } else if (intent.submit && now === undefined && !read?.never) {
+            // The read did not work, so the field may hold the text already, and what is typed with a submit is
+            // sent. A field whose value is never read (a password field, a control that is no text field) is typed
+            // into as before: nothing more can be known of it. Without submit the text stays where it can be seen.
+            return unread(ref, 'The write was refused, and the field could not be read before typing, so it is not known whether it holds the text already. Nothing was typed, and nothing was submitted.')
+          }
         }
-        return sent(backend!.type(window, text, { target, ...options }), async typed => {
-          const outcome = this.acted(typed, { ...hit?.found })
-          // A Tab or a Return in the text moves on from the field, and so does a submit: its value says nothing then.
-          if (ignored === undefined || !outcome.ok || !('ref' in target) || intent.submit || /[\t\r\n]/.test(text)) return outcome
-          const seen = await look(target.ref)
-          if (!seen) return outcome
-          // The field read empty before the keys and holds the text now: they changed it, whatever the helper saw.
+        return sent(confirms && ref !== undefined ? backend!.setValue(window, ref, text, options) : backend!.type(window, text, { target, ...options }), async typed => {
+          const outcome = this.acted(typed, confirms ? { ref, ...hit?.found } : { ...hit?.found })
+          // A submit moves on from the field: its value says nothing then.
+          if (!outcome.ok || intent.submit) return outcome
+          // The helper saw the field read as before, after keys that went out.
+          const quiet = typed.effect === 'no_effect'
+          // A Tab or a Return in the text moves on from the field too, or sends what it holds: the field is not
+          // read then, and one that reads as before to the helper settles as little.
+          if (ignored === undefined || ref === undefined || /[\t\r\n]/.test(text)) return quiet ? notShown(outcome) : outcome
+          const seen = await look(ref)
+          if (!seen || seen === 'never') return quiet ? notShown(outcome) : outcome
+          // The field did not hold the text before the keys and holds it now: they changed it, whatever the helper saw.
           if (seen.holds) return { ...outcome, detail: { ...outcome.detail, effect: 'changed' } }
-          return spent(typed.methodUsed, target.ref, '', seen.value, typed.methodUsed === 'ax_menu' || typed.raw.fallback === 'paste')
+          // It reads as it did before the keys. A one-line field would show them, so there they went somewhere else
+          // or were dropped. A text area need not show them.
+          if (plain(seen.value) === plain(ignored) && !mirrors(seen.role)) return notShown(outcome)
+          return spent(typed.methodUsed, ref, ignored, seen.value, typed.methodUsed === 'ax_menu' || typed.raw.fallback === 'paste')
         })
       },
     })
@@ -1090,40 +1155,72 @@ export class IntentRouter {
           // Without submit the helper may repair a write that a field ignores. With submit it refuses such a write
           // itself, before anything is submitted. A pinned strategy ax stays a plain accessibility write.
           const repair = !intent.submit && intent.strategy !== 'ax'
+          const unpinned = intent.strategy === 'ax' ? ' without strategy ax' : ''
+          // What an ignored write is answered with. An empty field can be typed into by the next route, and a helper
+          // that replaces a field's text by keys is asked for that by the next route, whatever the field holds. A
+          // route that types at the caret would add to text that is there: those stand aside then, and `caret` says
+          // what does replace it. Every form names what works, since the same call would only be ignored again.
+          const miss = (how: string, value: string, caret: string): Outcome => {
+            // With submit the field was not read before the write, and the helper's words do not tell a write the
+            // field ignored from one it took in another form: that it does not hold the text is all that is known.
+            const first = intent.submit ? 'The field does not hold the text after the write, so nothing was submitted.'
+              : 'The field ignored the write: its value did not change and is not the text that was sent.'
+            const next = unpinned ? `: send this set_field${unpinned}` : ''
+            return unwritten(how, ref, value, value === '' ? `${first} Another route can type it${next}.` : replaces() ? `${first} Another route can replace it${next}.` : `${first} ${caret}`)
+          }
+          // A caller that pins strategy ax has said: no key events. The helper submits by the field's own confirm
+          // action, and sends a Return key to a field that has none. So under the pin the field's actions are read
+          // before the write, and a field that does not list the action is sent nothing: the refusal names what works.
+          if (intent.submit && intent.strategy === 'ax') {
+            const actions = await r.ax!.actionsOf(window, ref)
+            if (!actions) return { ok: false, code: 'unavailable', retryable: true, unsent: true, detail: { reason: 'state_unknown', ref },
+              message: 'The actions of the field could not be read, so it is not known whether it can be submitted without a key, and strategy ax sends none. Nothing was written. Read the window, then send this set_field again.' }
+            if (!actions.includes('confirm')) return { ok: false, code: 'unavailable', retryable: false, unsent: true, detail: { reason: 'unsupported_action', ref },
+              message: 'The field has no confirm action, so it can only be submitted by a Return key, and strategy ax sends none. Nothing was written. Send this set_field without strategy ax, or without submit to write the value alone.' }
+          }
+          afterWrite = true
           const write = sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}) }), async wrote => {
             const outcome = this.acted(wrote, { ref, ...found })
             // No change is what a field that already held the text reports, and what one that ignored the write
-            // reports. Its value tells the two apart, when it can be read.
+            // reports. Its value tells the two apart.
             if (!outcome.ok || intent.submit || wrote.effect !== 'no_effect') return outcome
             const seen = await look(ref)
-            if (!seen) return outcome
+            // The helper's repair typed or pasted the text already.
+            const typed = wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu'
+            // A password field, or something that is not a text field, is never read here: the helper's answer stands.
+            if (seen === 'never') return typed ? notShown(outcome) : outcome
+            // The field is one that can be read, and this read did not work. Ok would say that the field holds the
+            // text or needed nothing, and neither is known. Nothing was sent after the write. A caller that gave a
+            // check of its own is answered by that check, as before: what the field holds is its to say.
+            if (!seen) return typed ? notShown(outcome) : ctx.verify ? outcome : unread(ref, 'The write showed no change and the field could not be read afterwards, so it is not known whether it holds the text. Nothing was typed.')
             // Nothing changed because the field already held the text: nothing needed doing, and the result says
             // so. A field that shows the text only at a later look, or that the helper had to repair, did not hold
             // it before, so the write changed it.
-            const typed = wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu'
             if (seen.holds) return seen.late || typed || wrote.raw.fallback !== undefined ? this.acted({ ...wrote, effect: 'changed' }, { ref }) : this.acted(wrote, { ref, already: true })
-            // The helper's repair typed or pasted the text already, and the field kept what it had.
-            if (typed) return spent(wrote.methodUsed, ref, seen.value, seen.value)
+            // The helper's repair typed or pasted the text already, and the field reads as it did. A one-line field
+            // would show the text. A text area need not.
+            if (typed) return mirrors(seen.role) ? spent(wrote.methodUsed, ref, seen.value, seen.value) : notShown(outcome)
             ignored = seen.value
-            // An empty field can be typed into by the next route. One that holds text cannot: the keys would add to
-            // it. The typing routes stand aside then, and this miss says what does replace a field's text. Either
-            // way it names what works, since the same call would only be ignored again.
-            const unpinned = intent.strategy === 'ax' ? ' without strategy ax' : ''
-            return unwritten(wrote.methodUsed, ref, seen.value, seen.value === ''
-              ? `The field ignored the write: its value did not change and is not the text that was sent. Another route can type it${unpinned ? `: send this set_field${unpinned}` : ''}.`
-              : `The field ignored the write: its value did not change and is not the text that was sent. Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${unpinned}.`)
+            return miss(wrote.methodUsed, seen.value, `Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${unpinned}.`)
           })
           if (!intent.submit) return write
-          // With submit the helper reads the field itself and refuses to submit one that did not take the text. That
-          // is an ignored write too, and the routes after it type at the caret all the same. The helper says it in
-          // words only.
+          // With submit the helper reads the field itself and refuses to submit one that does not hold the text. It
+          // says that in words only, and they do not tell an ignored write from a late one, or from a field that
+          // could not be read.
           return write.catch(async thrown => {
-            if (thrown instanceof ScreenRefusal && thrown.detail?.helper === true && /did not accept the text/.test(thrown.message)) {
-              const seen = await look(ref)
-              if (seen?.holds) return unsubmitted(ref)
-              if (seen) ignored = seen.value
+            if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true) throw thrown
+            if (!/did not accept the text/.test(thrown.message)) {
+              // The value is written and the submit was not sent: the Return needs the keyboard, or the window in front.
+              if (/nothing was submitted/.test(thrown.message)) inField = true
+              throw thrown
             }
-            throw thrown
+            const seen = await look(ref)
+            // A field that is never read here keeps the helper's answer.
+            if (seen === 'never') throw thrown
+            if (!seen) return unread(ref, 'The helper did not find the text in the field after the write, and the field could not be read afterwards, so what it holds is not known. Nothing was typed, and nothing was submitted.')
+            if (seen.holds) return unsubmitted(ref)
+            ignored = seen.value
+            return miss('ax', seen.value, `Nothing was typed either, because typing adds to the text a field holds. Send this set_field without submit${unpinned ? ' and without strategy ax' : ''}, which lets the helper replace the text, and then again with submit.`)
           })
         },
       },
