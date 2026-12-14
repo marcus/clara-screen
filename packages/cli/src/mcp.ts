@@ -17,6 +17,7 @@ import {
   SocketHelperPort, VlaBackend, callerColour, hexColour, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
 import { InitialFocusRefusal, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
 import type { Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
@@ -128,7 +129,7 @@ const STATUS_ITEMS = 'For right-side status items (NSStatusItem or tray icons), 
 const MENUBAR = 'On an app window, menubar: true reads the left-side main menu bar (File, Edit). ' + STATUS_ITEMS
 const WINDOW = { type: 'integer', description: 'Window number from desktop_windows. Pages attached over CDP have numbers below zero.' }
 const TARGET = {
-  description: 'What to act on: a name as a string ("Save"), or "ref:e12", "point:120,40" (window points), "shot:<id>:x,y" (pixels of a desktop_look image), "selector:#save", "text:Save", "role:button"; or an object with any of ref, role, name, text, selector, point {x,y}, shotPoint {shot,x,y}, description.',
+  description: 'What to act on: a name as a string ("Save"), or "ref:e12", "point:120,40" (window points), "shot:<id>:x,y" (pixels of a desktop_look image), "selector:#save", "text:Save", "role:button"; or an object with any of ref, role, name, exactName, text, selector, point {x,y}, shotPoint {shot,x,y}, description.',
   anyOf: [{ type: 'string' }, { type: 'object' }],
 }
 const POINT_TARGET = {
@@ -194,13 +195,13 @@ const STEP = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates. A named target is looked for once past the visible part of the window unless its match in view is exact. choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
         ...VLA_CONTROLS, expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
         intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
-        text: { type: 'string', description: 'set_field: the text to put in the field. choose: the option, as its list writes it.' },
+        text: { type: 'string', description: 'set_field: the text to put in the field. choose: the option, as its list writes it. One line, at most 200 characters and 800 bytes.' },
         path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'menu: whole item titles from the menu bar down to a command, as ["File","Export","PNG"] or "File>Export>PNG" (› also separates). A trailing … may be left out. A path that stops short presses nothing and says where.' },
         targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
         container: TARGET,
@@ -223,7 +224,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_windows',
-    description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).',
+    description: 'List windows: number, app, bundle, title, frame. Start here. If only attached pages answered, nativeError says why. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
       titleContains: { type: 'string', description: 'Only titles containing this, in any case.' },
@@ -265,13 +266,13 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A shot target is refused as stale_shot once its window changed, you scrolled it or its owner was seen using it. The owner is seen only while you hold the window, so no refusal does not prove the image is current. The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker. A page act that raises a JavaScript dialog returns it as dialog. Nothing else reaches that page (dialog_open) until act dialog answers it with name accept or dismiss and optional text for a prompt. Closing the connection dismisses an open dialog.',
+    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. Native scroll with no target scrolls at the middle of the window. Page scroll takes a point and optional mods. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A shot target is refused as stale_shot once its window changed, you scrolled it or its owner was seen using it. The owner is seen only while you hold the window, so no refusal does not prove the image is current. The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker. A page act that raises a JavaScript dialog returns it as dialog. Nothing else reaches that page (dialog_open) until act dialog answers it with name accept or dismiss and optional text for a prompt. Closing the connection dismisses an open dialog.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
-        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one.' }, name: { type: 'string', description: 'For act "action": an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
+        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect.' },
@@ -598,14 +599,14 @@ const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request',
  * then is the later step's picture, whether or not that step attaches it, and it never goes out under the earlier
  * step's line.
  */
-async function batchImages(args: Args, batch: BatchResult): Promise<{ content: unknown[]; omitted: number[] }> {
+async function batchImages(args: Args, batch: BatchResult, structured: boolean): Promise<{ content: unknown[]; omitted: number[] }> {
   const steps: unknown[] = Array.isArray(args.steps) ? args.steps : []
   const attached: { step: number; shot: unknown; data: Buffer }[] = [], omitted: number[] = []
   // The files later looks wrote, by what they are and not by how they were spelled.
   const written = new Set<string>()
-  // The reply carries the result twice, as text and as structured content. The rest is for imagesOmitted and the envelope.
+  // Count the escaped text and any structured copy. The rest is for imagesOmitted and the envelope.
   const text = JSON.stringify(batch)
-  let room = MAX_BATCH_REPLY_BYTES - Buffer.byteLength(JSON.stringify(text)) - Buffer.byteLength(text) - 2048
+  let room = MAX_BATCH_REPLY_BYTES - Buffer.byteLength(JSON.stringify(text)) - (structured ? Buffer.byteLength(text) : 0) - 2048
   // A picture in base64, its block and the line naming it.
   const cost = (bytes: number): number => Math.ceil(bytes / 3) * 4 + 128
   for (let i = batch.results.length - 1; i >= 0; i--) {
@@ -863,7 +864,7 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
     if (m[1] === 'exactName') { if (!words(m[2])) throw alone(); return { exactName: m[2]!.trim() } }
     return { [m[1]!]: m[2] }
   }
-  if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, text, selector, point, shotPoint, description`)
+  if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, exactName, text, selector, point, shotPoint, description`)
   targetKeys(value, what, INTENT_TARGET)
   if (value.exactName !== undefined && (!words(value.exactName) || (value.role !== undefined && !words(value.role)) || Object.keys(value).some(k => k !== 'exactName' && k !== 'role' && value[k] !== undefined))) throw alone()
   const { shot, x, y, ...rest } = value
@@ -1015,7 +1016,7 @@ export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record
       drag: ['target', 'to', 'path', 'button', 'mods'], scroll: ['target', 'dx', 'dy', 'unit'], type: ['target', 'text', 'confirm'],
       keys: ['target', 'keys', 'text', 'mods'], set_value: ['target', 'text', 'confirm'], focus: ['target'],
     } satisfies Record<ActKind, readonly string[]>,
-    page: {} satisfies Partial<Record<ActKind, readonly string[]>>,
+    page: { scroll: ['mods'] } satisfies Partial<Record<ActKind, readonly string[]>>,
   },
   desktop_intent: {
     by: 'verb',
@@ -1031,6 +1032,17 @@ export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record
 const given = (args: Args, key: string): boolean => args[key] !== undefined && args[key] !== null
 /** Whether an act is for a page and not a window: method cdp, or a window below zero, as the session routes it. */
 const toPage = (args: Args): boolean => args.method === 'cdp' || Number(args.window) < 0
+
+const chooses = (args: Args): boolean => args.act === 'action' && typeof args.name === 'string' && args.name.toLowerCase() === 'choose'
+
+// Match OptionFlow.wanted and target-facts.optionText in rehearsal, before a batch can send any input.
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+function optionText(value: unknown): void {
+  if (typeof value !== 'string' || !value.trim()) throw bad('choose needs text: the option to choose, as the list writes it')
+  if (Buffer.byteLength(value) > 800 || [...graphemes.segment(value)].length > 200 || /[\n\r\t\v\f\x85\p{Zl}\p{Zp}]/u.test(value)) {
+    throw bad("choose takes one option's text: one line, at most 200 characters and 800 bytes")
+  }
+}
 
 /** What the helper and the router use for a key that is left out. */
 const DEFAULTS: Readonly<Record<string, unknown>> = { button: 'left', count: 1, unit: 'line', dx: 0, dy: 0, direction: 'down' }
@@ -1050,7 +1062,7 @@ const idle = (args: Args, key: string): boolean => {
  */
 function kindKeys(tool: string, kind: string, args: Args): void {
   const { by, takes, page = {}, meant } = KINDS[tool]!
-  const reads = [...takes[kind]!, ...(kind === 'action' && args.name === 'choose' ? ['text'] : []), ...(toPage(args) ? page[kind] ?? [] : [])], some = [...Object.values(takes), ...Object.values(page)].flat()
+  const reads = [...takes[kind]!, ...(chooses(args) ? ['text'] : []), ...(toPage(args) ? page[kind] ?? [] : [])], some = [...Object.values(takes), ...Object.values(page)].flat()
   const stray = Object.keys(args).filter(key => given(args, key) && !idle(args, key) && some.includes(key) && !reads.includes(key))
   if (!stray.length) return
   const suggestions: Record<string, string> = {}
@@ -1063,7 +1075,7 @@ function kindKeys(tool: string, kind: string, args: Args): void {
     // The kinds that read it for a window and a page alike, or failing those the ones that read it for a page.
     const [both, paged] = [takes, page].map(rows => Object.keys(rows).filter(k => rows[k]!.includes(key))) as [string[], string[]]
     const readers = both.length ? both : paged
-    const aim = tool === 'desktop_act' && key === 'name' && typeof args.name === 'string' ? `, as its action; to aim by name give target ${echo ? JSON.stringify(`name:${args.name}`) : '"name:..."'}` : ''
+    const aim = tool === 'desktop_act' && key === 'name' && typeof args.name === 'string' ? `, to aim by name give target ${echo ? JSON.stringify(`name:${args.name}`) : '"name:..."'}` : ''
     return `${key} (${readers.join(', ')} ${readers.length > 1 ? 'take' : 'takes'} it${both.length ? '' : ' for a page'}${aim})`
   }).join(', ')}. It takes ${accepted.join(', ')}`
   throw new ScreenRefusal('bad_request', Buffer.byteLength(say(true)) > 200 ? say(false) : say(true), { detail: { unknown: stray, suggestions } })
@@ -1073,7 +1085,7 @@ function kindKeys(tool: string, kind: string, args: Args): void {
  * The keys the helper asks of each kind of act, asked before the session is, in the helper's words: no lease is
  * taken for an act that cannot run, and a batch knows before its first step. What a target must be for its act is
  * still the helper's to say, and an act sent to a page (method cdp, a window below zero) is the page's to judge,
- * but for keys with no key in them: a page has no word for that, and presses nothing.
+ * except that combinations and modifiers use the page parser here too, before earlier steps can run.
  */
 function actNeeds(args: Args): void {
   const kind = args.act as ActKind, has = (key: string): boolean => given(args, key)
@@ -1089,7 +1101,18 @@ function actNeeds(args: Args): void {
   // No key at all, left out or as a text with nothing in it, is none on either route: a page pressed nothing and
   // answered done, and the helper was asked, lease and all, for what it refuses.
   if (kind === 'keys' && !has('keys') && !args.text) throw bad('keys needs keys')
-  if (toPage(args)) return
+  if (kind === 'dialog') {
+    if (args.name !== 'accept' && args.name !== 'dismiss') throw bad('a dialog act needs name accept or dismiss, and takes text for a prompt')
+    if (args.method && args.method !== 'cdp') throw bad(`a dialog act goes to the page over DevTools: it takes no method but cdp, and ${args.method} was given`)
+    return
+  }
+  if (chooses(args)) optionText(args.text)
+  if (toPage(args)) {
+    const mods = (args.mods ?? []) as string[]
+    modifierFlags(mods)
+    if (kind === 'keys') parseKeys((args.keys as string | string[] | undefined) ?? [...mods, args.text === '+' ? 'plus' : args.text].join('+'))
+    return
+  }
   const needs = (met: boolean, message: string): void => { if (!met) throw bad(message) }
   switch (kind) {
     case 'press': case 'click': needs(has('target'), `${kind} needs target`); break
@@ -1100,7 +1123,6 @@ function actNeeds(args: Args): void {
     // A path that is not a list is the tool's to refuse, in its own words.
     case 'drag': needs(has('target') && (has('to') || (has('path') && !(Array.isArray(args.path) && !args.path.length))), 'drag needs target and to'); break
     case 'type': needs(has('text'), 'type needs text'); break
-    // Blank is nothing to the helper, which divides what is written at its spaces. To a page it names the space bar.
     case 'keys': needs([args.keys ?? args.text].flat().some(key => typeof key === 'string' && !!key.trim()), 'keys needs keys'); break
   }
 }
@@ -1117,6 +1139,10 @@ function intentNeeds({ verb, hint, text, path, targetText, ...intent }: Args): v
   if (verb === 'click' && !aims('target') && !hint) throw bad('click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model')
   if (verb === 'drag' && !(aims('from') && aims('to')) && !hint) throw bad('drag needs from and to, or a hint for a pointer model')
   if (verb === 'set_field' && !(aims('target') && typeof text === 'string')) throw bad('set_field needs a target and text')
+  if (verb === 'choose') {
+    if (!(aims('target') && typeof text === 'string' && text.trim())) throw bad('choose needs a target and text: the option to choose')
+    optionText(text)
+  }
   if (verb === 'menu' && !(Array.isArray(path) && path.length && path.every(item => typeof item === 'string' && item.trim()))) throw bad('menu needs a path of item names')
   if (verb === 'scroll_until' && !(typeof targetText === 'string' && targetText.trim())) throw bad('scroll_until needs targetText')
 }
@@ -1243,7 +1269,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       const filter = { ...(typeof args.app === 'string' ? { app: args.app } : {}), ...pick(args, ['titleContains', 'systemChrome']), onScreenOnly: args.onScreenOnly === true }
       // waitMs makes the listing a wait. gone alone goes there too, to be refused: listed, it would read as "none left".
       const wait = pick(args, ['waitMs', 'gone'])
-      const { windows, ...metadata } = (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) ? { windows: await session.windows(caller, filter) }
+      const { windows, ...metadata } = (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) ? await session.listing(caller, filter)
         : await session.waitWindows(caller, { ...filter, ...wait, ...(cancelled ? { signal: cancelled } : {}) } as WindowsWait)
       return args.lines === true ? { ...metadata, lines: windowLines(windows) } : { ...metadata, windows }
     }
@@ -1466,7 +1492,7 @@ export class McpServer {
           let result = await this.cancellable(id, cancelled => callTool(this.runtime, name, args, cancelled))
           // Per MCP a cancelled request gets no reply.
           if (result === CANCELLED) return undefined
-          const pictures = name === 'desktop_batch' ? await batchImages(args, result as BatchResult) : undefined
+          const pictures = name === 'desktop_batch' ? await batchImages(args, result as BatchResult, this.runtime.structuredContent !== false) : undefined
           if (pictures?.omitted.length) result = { ...(result as BatchResult), imagesOmitted: pictures.omitted }
           const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]
           if (name === 'desktop_look' && args.image !== false) {

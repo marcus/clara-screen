@@ -113,7 +113,8 @@ Commands
          menu takes --path as whole item titles from the menu bar down to a command; > or › separates them and
          a trailing … may be left out. A path that cannot be followed is refused with nothing pressed
          intent choose --target "Deck" --text "Upper deck" brings a dropdown to that option: a pop-up button,
-         a page's select, a combo box or a list. set_field does not set one. The text is matched exactly,
+         a page's select, a combo box or a list. set_field does not set one. Give one line of at most
+         200 characters and 800 bytes. The text is matched exactly,
          then ignoring case, then as the one option it is part of, and the option is sent once. detail has
          chosen, valueAfter, verified (the control read the option back) and already (it read as chosen, so
          nothing was sent). A text that fits no option is not_found with error.detail.options; one that fits
@@ -133,7 +134,7 @@ Commands
          set_value --target P --text s [--confirm]
          focus [--target P], or --method foreground alone to bring the window forward
          each kind reads its own options, and one of another kind is refused, not dropped: --name is the
-         action of act action, never an aim. --confirm needs a ref or a name as its target
+         action of act action or the answer to act dialog, never an aim. --confirm needs a ref or a name as its target
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          a menu bar command by ref is needs_foreground, reason key_window, while another window of its app is
          the key window: press it in a batch with --hold-foreground. the Apple menu is refused by path and by ref
@@ -143,7 +144,8 @@ Commands
          would not reach the window. retryable is true only where nothing was sent and the same call may work
 
          --keys takes combinations separated by commas or spaces. A comma straight after a plus is the comma key: "cmd+,"
-         scroll with no --target scrolls at the middle of the window
+         use space for the space bar. Page scroll requires a point and accepts --mods shift
+         native scroll with no --target scrolls at the middle of the window
          --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a page that is slow to show it
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
