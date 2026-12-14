@@ -867,6 +867,12 @@ public enum AXTree {
       && i.actions.allSatisfy { structuralActions.contains($0) }
   }
 
+  /// An element an act goes to: one with an action of its own beyond scrolling to it and its context menu, or a
+  /// text field.
+  static func takesInput(_ i: NodeInfo) -> Bool {
+    textRoles.contains(i.role) || i.actions.contains { !structuralActions.contains($0) }
+  }
+
   /// A static text or heading child whose label simply repeats its listed parent's label (WebKit puts an AXHeading
   /// and AXStaticText inside nearly every AXLink and AXTextField), carrying no distinct value or action of its own.
   public static func isRedundantChild(_ i: NodeInfo, parentLabel: String?) -> Bool {
@@ -1014,7 +1020,9 @@ public enum AXTree {
       if zero { show = false }
       else if options.webOnly && !inWeb { show = false }
       else if depth == 0 && raw == 0 { show = options.includeRoot && (!filtering || options.matches(info)) }
-      else if filtering { show = options.matches(info) }
+      // A search leaves out the text that only repeats the name of the listed element it is in, when that element
+      // is the one to act on: the text inside a link that matched takes no press, so the link alone is the match.
+      else if filtering { show = options.matches(info) && !isRedundantChild(info, parentLabel: parentLabel) }
       else { show = listedInTree(info, parentLabel: parentLabel) }
       var nextIndent = indent
       var listed: String?
@@ -1090,7 +1098,9 @@ public enum AXTree {
         }
         return
       }
-      let childParentLabel = nextParentLabel(info, shown: show, parentLabel: parentLabel)
+      // In a search the name goes down only from a match that can be acted on (a link, a button, a field): a
+      // heading that repeats its page's title is a match of its own, as it was.
+      let childParentLabel = nextParentLabel(info, shown: show && (!filtering || takesInput(info)), parentLabel: parentLabel)
       let childContext = contextName(info) ?? context
       let cap = !filtering && options.capCollections && collectionRoles.contains(info.role)
       let childLimit = cap ? min(limit, out.utf8.count + Int(Double(maxBytes) * options.collectionShare)) : limit
