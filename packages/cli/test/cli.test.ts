@@ -12,6 +12,8 @@ import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
+import { CapabilityRegistry, DesktopSession } from '../../core/src/index.ts'
+import type { Runtime } from '../src/mcp.ts'
 import { pointerModel } from '../../core/test/pointer-model.ts'
 import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
@@ -1008,6 +1010,43 @@ test('serveStdio sweeps leases and shots on a tick, survives a tick that fails, 
   const ticks = swept
   await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(swept, ticks, 'no tick after the server has ended')
+})
+
+/** A runtime on a clock the test moves, with the tick serveStdio runs: one sweep a second. */
+function timed(helper: HelperPort): { tick(seconds: number): void; rt: Runtime } {
+  const clock = { now: 1_000_000 }
+  const registry = new CapabilityRegistry({ helper })
+  const session = new DesktopSession({ registry, now: () => clock.now, userActive: () => false })
+  const tick = (seconds: number) => { for (let s = 0; s < seconds; s++) { clock.now += 1_000; session.sweep() } }
+  return { tick, rt: { session, registry, caller: { id: 'tester', name: 'tester' }, warnings: [] } }
+}
+
+test('the tick ends no lease a running call rests on: a batch keeps the window it opened another from, and a long call its own', async () => {
+  const helper = new ScriptedHelper()
+  const { tick, rt } = timed(helper)
+  const child = { window: 22, bundle: 'com.apple.Mail', app: 'Mail', generation: 7 }
+  // The click brings the child up. Each act in the child then takes eight seconds, and one of them seventy.
+  helper.act = f => {
+    if (f.window === 11) helper.extraWindows.push(child)
+    else tick(f.text === 'slow' ? 70 : 8)
+    return { effect: 'changed' }
+  }
+  const inChild = (text: string) => ({ tool: 'desktop_act', waitMs: 0, args: { window: '$new', act: 'type', text } })
+  const steps = [{ tool: 'desktop_act', args: { window: 11, act: 'click', target: 'point:10,20' } }, ...Array.from({ length: 9 }, () => inChild('x')), inChild('slow'), inChild('x')]
+  const batch = await callTool(rt, 'desktop_batch', { steps }) as any
+  assert.deepEqual([batch.ok, batch.completed, batch.results.find((r: any) => !r.ok)?.error], [true, 12, undefined])
+  assert.deepEqual([rt.session.leases.all().map(l => l.key), helper.of('lease_clear')], [[11, 22], []])
+  // The batch has ended, so what it used is idle from here: a minute later the tick ends both.
+  tick(59)
+  assert.equal(rt.session.leases.all().length, 2)
+  tick(1)
+  assert.deepEqual([rt.session.leases.all(), helper.of('lease_clear').length], [[], 2])
+
+  // One call over MCP that is longer than the idle minute, as a pointer model run can be.
+  helper.act = () => { tick(70); return { effect: 'changed' } }
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { act: 'type', window: 11, text: 'a long text' } } })
+  assert.deepEqual([(reply!.result as { isError: boolean }).isError, rt.session.leases.all().map(l => l.key), helper.of('lease_clear').length], [false, [11], 2])
+  await rt.session.close()
 })
 
 test('serveStdio serializes backpressured writes and waits for their callbacks after EOF', async () => {

@@ -6,6 +6,7 @@
  *
  * Porcelain is `intent()`, `open()` and `quit()`. Plumbing is `windows`, `look`, `ax`, `act`, `vla`, `cdp` and `health`.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
@@ -334,6 +335,10 @@ function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined,
 
 type LeaveForeground = () => Promise<boolean | undefined>
 interface ForegroundHold { depth: number; owned?: Lease }
+/** One call a host runs through `DesktopSession.during`: the leases it has taken or used so far. */
+interface Call { leases: Set<Lease> }
+/** The call the running code is part of, if its host said so. */
+const calls = new AsyncLocalStorage<Call>()
 
 /** The helper answered the initial focus act but could not focus the target. */
 export class InitialFocusRefusal extends ScreenRefusal {
@@ -370,6 +375,8 @@ export class DesktopSession {
   private stoppedCallers = new Set<string>()
   /** Callers with cancelled calls still running, and how many. They get no input until those calls have ended. */
   private halted = new Map<string, number>()
+  /** The calls running through `during`. */
+  private running = new Set<Call>()
 
   constructor(options: SessionOptions) {
     this.options = options
@@ -785,10 +792,9 @@ export class DesktopSession {
     if (this.halted.has(caller.id)) throw new ScreenRefusal('stopped', 'A call this client cancelled is still ending. Try again when it has', { retryable: true, detail: { reason: 'cancelled' } })
     const previous = this.leases.get(window)
     const lease = await this.leases.acquire(window, caller, timeoutMs)
-    // The holder is about to use its lease, so it is not idle, and a window's term starts again while nobody waits
-    // for it. A sweep on a tick then never ends a lease under the input it was taken for. The foreground keeps its cap.
-    this.leases.touch(window)
-    if (lease === previous && window !== 'foreground' && !this.leases.waiting(window).length) this.leases.renew(window, caller.id)
+    // The holder is about to use its lease, and it goes on resting on it for as long as the call this is part of runs.
+    this.inUse(lease)
+    calls.getStore()?.leases.add(lease)
     try { await this.announce(lease, reason) } catch (error) {
       if (previous !== lease && this.leases.get(window) === lease) this.leases.release(window, caller.id)
       throw error
@@ -819,8 +825,32 @@ export class DesktopSession {
       else this.halted.delete(caller.id)
     }
   }
-  /** Ends idle and expired leases. Call on a tick. */
-  sweep(): void { this.leases.sweep(); this.shots.prune(this.now()) }
+  /**
+   * A lease in use is not idle, and a window's term starts again while nobody waits for it. So a sweep on a tick
+   * never ends a lease under the input it was taken for. The foreground keeps its cap.
+   */
+  private inUse(lease: Lease): void {
+    this.leases.touch(lease.key)
+    if (lease.key !== 'foreground' && !this.leases.waiting(lease.key).length) this.leases.renew(lease.key, lease.caller.id)
+  }
+  /**
+   * Runs one call for a host that sweeps on a tick. A lease the call takes or uses is in use until the call returns,
+   * whichever window its later steps go to: a batch that opened a window and works in it still rests on the window
+   * it opened it from. The idle minute of those leases starts when the call returns.
+   */
+  async during<T>(run: () => Promise<T>): Promise<T> {
+    const call: Call = { leases: new Set() }
+    this.running.add(call)
+    try { return await calls.run(call, run) } finally {
+      this.running.delete(call)
+      for (const lease of call.leases) if (this.leases.get(lease.key) === lease) this.leases.touch(lease.key)
+    }
+  }
+  /** Ends idle and expired leases. Call on a tick. What a call running through `during` has used is in use. */
+  sweep(): void {
+    for (const call of this.running) for (const lease of call.leases) if (this.leases.get(lease.key) === lease) this.inUse(lease)
+    this.leases.sweep(); this.shots.prune(this.now())
+  }
 
   /** The helper checks input against its own lease table, so it is told about ours. */
   private async announce(lease: Lease, reason?: string): Promise<void> {

@@ -637,7 +637,8 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "TextEdit"')
       return session.quit(caller, { app: args.app, ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
     }
-    case 'desktop_batch': return runBatch(runtime, args, cancelled)
+    // What a batch has used it rests on until it ends, so none of it is swept as idle under a later step.
+    case 'desktop_batch': return session.during(() => runBatch(runtime, args, cancelled))
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       return { result: await session.cdp(caller, { window: windowOf(args), method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }) }
@@ -702,7 +703,8 @@ export class McpServer {
     const tracked = typeof id === 'string' || typeof id === 'number'
     if (tracked) this.running.set(id, cancel)
     try {
-      const result = await run(cancel.signal)
+      // Inside `during`, so the server's tick ends no lease the call is still using.
+      const result = await this.runtime.session.during(() => run(cancel.signal))
       return cancel.signal.aborted ? CANCELLED : result
     } catch (error) {
       if (cancel.signal.aborted) return CANCELLED

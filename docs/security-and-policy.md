@@ -55,7 +55,7 @@ The session acquires a window lease for input. Different windows can have differ
 
 Interacting with a held window can pause or cancel input. Re-read state after `user_active`. Respect `user_denied`. Press **Control + Option + Command + Period** to stop input when the event tap is active. Disconnect clients before re-arming. Locked screens and system prompts may require a person.
 
-**Stop** on an agent’s pill stops that one agent. A client that is running, such as an MCP server, then refuses that agent’s input as `stopped` until you re-arm or restart the client. Each CLI call is a new process and does not remember the stop. When an MCP client cancels a call, the server gives back the windows the caller holds and runs none of the call’s remaining steps. The MCP server ends a window lease after a minute without input.
+**Stop** on an agent’s pill stops that one agent. A client that is running, such as an MCP server, then refuses that agent’s input as `stopped` until you re-arm or restart the client. Each CLI call is a new process and does not remember the stop. When an MCP client cancels a call, the server gives back the windows the caller holds and runs none of the call’s remaining steps. The MCP server ends a window lease after a minute without input. A lease that a call still running has used is not idle, so a long batch keeps the windows it works in and the one it opened them from.
 
 ## Audit and approval hooks
 

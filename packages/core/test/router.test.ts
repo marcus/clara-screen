@@ -986,6 +986,20 @@ test('a sweep ends a lease left idle for a minute and tells the helper, and neve
   assert.equal((await session.act(alice, press(MAIL))).methodUsed, 'auto')
   assert.equal(session.leases.get(MAIL), mine)
   assert.equal(desktop.of('lease_clear').length, 1)
+
+  // A call the host runs through `during` rests on every lease it has used until it returns: three minutes of
+  // work in Notes do not make Mail idle. The idle minute of both counts from the return.
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+  await session.during(async () => {
+    await session.act(alice, press(MAIL))
+    for (let t = 0; t < 180_000; t += 20_000) { clock.now += 20_000; session.sweep(); await session.act(alice, press(NOTES)) }
+    assert.equal(session.leases.get(MAIL), mine)
+    clock.now += 30_000
+  })
+  clock.now += 59_000; session.sweep()
+  assert.deepEqual(session.leases.all().map(l => l.key), [MAIL, NOTES])
+  clock.now += 1_000; session.sweep()
+  assert.deepEqual([session.leases.all(), desktop.of('lease_clear').length], [[], 3])
   await session.close()
 })
 
