@@ -1337,9 +1337,9 @@ test('offscreen and in go only to a helper whose hello says it reads them, and t
 test('a search that finds nothing in view looks once past it, for a caller that can act on what is there', async () => {
   const below = 'e9 AXButton "Send order" press offscreen @20,860 120×24\n'
   const note = '… at least 5 elements out of view not searched; scroll, or search with offscreen\n'
-  let visible: boolean | ScreenRefusal = true
+  let visible: boolean | 'unsaid' | ScreenRefusal = true, effect: string | undefined
   const port = new MemoryHelper((op, f) => {
-    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', visible } }
+    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', ...(effect ? { effect } : {}), ...(visible === 'unsaid' ? {} : { visible }) } }
     if (f.offscreen) return { text: f.query === 'Send order' ? below : '', refs: f.query === 'Send order' ? 1 : 0, truncated: false, window: 11 }
     if (f.query === 'Sailings') return { text: 'e2 AXHeading "Sailings"\n', refs: 1, truncated: false, window: 11, offscreen: 5 }
     // An older helper, and a window with nothing outside it, send no count.
@@ -1366,15 +1366,24 @@ test('a search that finds nothing in view looks once past it, for a caller that 
   assert.deepEqual(await ax.findAll(11, { name: 'Nowhere' }, { offscreen: true }), [])
   assert.equal(port.of('ax_tree').length, 1)
 
-  // Bringing a hit into view: true only when the helper says it is in the window afterwards.
+  // Bringing a hit into view: shown only when the helper says it is in the window afterwards.
   port.calls = []
-  assert.equal(await ax.reveal(11, 'e9', 'L1'), true)
+  assert.equal(await ax.reveal(11, 'e9', 'L1'), 'shown')
   assert.deepEqual(port.of('act'), [{ act: 'action', window: 11, target: { ref: 'e9' }, name: 'scroll_to', method: 'ax', lease: 'L1' }])
+  // The app took the scroll and the element is still outside: that is not the same as one that could not be asked.
   visible = false
-  assert.equal(await ax.reveal(11, 'e9'), false, 'it scrolled and is still outside')
+  assert.equal(await ax.reveal(11, 'e9'), 'away', 'no scroll reaches it')
+  effect = 'no_effect'
+  assert.equal(await ax.reveal(11, 'e9'), 'away', 'it did not move')
+  // It moved and is not in view yet: a scroll does reach it, and a page that scrolls slowly is still bringing it.
+  effect = 'changed'
+  assert.equal(await ax.reveal(11, 'e9'), 'unsure', 'on its way')
+  effect = undefined
+  visible = 'unsaid'
+  assert.equal(await ax.reveal(11, 'e9'), 'unsure', 'the frames could not say')
   // What the helper's `failed` comes through as.
   visible = refusalFromHelper({ error: 'failed', detail: 'link cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', retryable: false, reason: 'unsupported_action' })
-  assert.equal(await ax.reveal(11, 'e9'), false, 'an element that cannot scroll itself stays where it is')
+  assert.equal(await ax.reveal(11, 'e9'), 'stayed', 'an element that cannot scroll itself stays where it is')
   visible = new ScreenRefusal('not_leased', 'window 11 is not held')
   await assert.rejects(ax.reveal(11, 'e9'), refusal('not_leased'), 'anything else is the act\'s own failure')
 })
@@ -4054,8 +4063,11 @@ test("a name that only the title bar's button has in view is looked for past it,
     assert.deepEqual(await rig([caption], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, said)
     assert.deepEqual(await rig([fares], 5, whole, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e4', line: minimize }, said)
   }
-  // A control of that very name down there is as good a match, and is the one meant, in a read that was cut too.
-  assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e9', line: below, offscreen: true })
+  // A control of that very name down there is as good a match, and is the one meant. Where the read that found it
+  // was cut it is a candidate, as any one match of a cut look is: another of the name may be in what it left out.
+  assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), {
+    message: '1 or more AXButton elements match "Close". Aim at one by its ref.', detail: { matches: 1, truncated: true, candidates: [below], offscreen: true },
+  })
   assert.deepEqual(await rig([fares.replace('Minimize fares', 'Minimize')], 5, true, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e8', line: fares.replace('Minimize fares', 'Minimize'), offscreen: true })
   // Where the name only partly fits the title bar's own label, what holds the words out of view does not take the
   // place of what holds them in view, as for any other element. One of that very name there does.

@@ -437,11 +437,16 @@ final class Helper {
       }
     } else {
       let root = root!
+      // A read by ref starts below the window: what it is shown in, and what is above it, are read on the way up.
+      var above: [AXTree.Above] = []
       let viewport = Self.axViewport(clip: clip, ref: ref, systemChrome: w.systemChrome) {
-        AX.scopedClip(root, window: w, deadline: options.deadline)
+        let placed = AX.placed(root, window: w, deadline: options.deadline)
+        above = placed.above
+        return placed.viewport
       }
       res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: viewport,
-                          maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface, surfaces: open.map(El.init)) {
+                          maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface, surfaces: open.map(El.init),
+                          above: above) {
         self.refs.ref(for: $0, window: wid, info: $1)
       }
     }

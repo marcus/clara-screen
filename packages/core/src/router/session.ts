@@ -17,9 +17,9 @@ import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from 
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
-import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, AxTreeReply, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
-import { exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
+import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
@@ -33,7 +33,7 @@ import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
-import { actAudit, actRefusal, refusalAudit } from './act-audit.ts'
+import { actAudit, actRefusal, awayAudit, refusalAudit } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
@@ -114,15 +114,21 @@ export interface Verification {
   reason?: string
   /** Rows of a long table or outline the read did not list. A check that found its element holds all the same. */
   omitted?: number
+  /**
+   * The element the check read lies outside the visible part of the window. Nothing of it was in view, so the check
+   * looked past it: an element that has scrolled out of view is still there, and `exists: false` fails on it.
+   */
+  offscreen?: true
   /** The window was gone when the check was made. That verifies `ax.exists: false` and `window.closed: true`. */
   closed?: true
   sheetInParentWindow?: number
 }
 
-type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean }
+type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean; offscreen?: true }
 /**
- * What one read shows of the element an `expect.ax` names. `unread`: nothing, and why. Otherwise what it found, and
+ * What one look shows of the element an `expect.ax` names. `unread`: nothing, and why. Otherwise what it found, and
  * `cut` when the read left part of the window out: it then shows what is there, and cannot show what is not.
+ * `offscreen`: what it found lies outside the visible part of the window.
  */
 type AxLook = { unread: string; sheet?: number } | (AxObservation & { cut?: 'truncated' | 'omitted'; omitted?: number })
 type OwnerSnapshot = { owner: WindowInfo; windows: WindowInfo[] }
@@ -2692,22 +2698,39 @@ export class DesktopSession {
   }
 
   /**
-   * One fresh read for an `expect.ax`. A read that settles nothing says which kind it was. A read that left part of
+   * One fresh look for an `expect.ax`. A read that settles nothing says which kind it was. A read that left part of
    * the window out (rows of a long table it did not list, or a text cut at the size limit) still shows what it
    * found: that is `cut`, and only what the read cannot show (that an element is gone, or after a cut text that it is
    * the only one) is left open.
+   *
+   * The look is at what is in view. Where that shows nothing of the element and says it left elements outside the
+   * visible part of the window, the element may only have scrolled out of view, so the look goes on past it, once:
+   * a button a press scrolled away is not gone, and a row out of view has a state to read. Only a whole first read
+   * counts, as for a named target (leftOutOfView), and only a helper that reads past the view counts what it left.
+   * `beyond` starts there: the act's target was found out of view and stayed there.
    */
   private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string, beyond = false): Promise<AxLook> {
     const ax = this.registry.ax
     if (!ax || info.window < 0) return { unread: 'not_native' }
     const { exactName, role } = query
-    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(beyond ? { offscreen: true } : {}) })
-    // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
-    const sheet = tree.raw.sheet_in_parent_window
-    if (sheet) return { unread: 'sheet_in_parent_window', ...(Number.isInteger(sheet) ? { sheet } : {}) }
-    if (tree.window !== info.window) return { unread: 'another_window' }
-    if (tree.raw.cached) return { unread: 'cached' }
-    if (tree.raw.timed_out) return { unread: 'timed_out' }
+    const read = (past: boolean) => ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(past ? { offscreen: true } : {}) })
+    const unread = (tree: AxTreeReply): AxLook | undefined => {
+      // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
+      const sheet = tree.raw.sheet_in_parent_window
+      if (sheet) return { unread: 'sheet_in_parent_window', ...(Number.isInteger(sheet) ? { sheet } : {}) }
+      if (tree.window !== info.window) return { unread: 'another_window' }
+      if (tree.raw.cached) return { unread: 'cached' }
+      if (tree.raw.timed_out) return { unread: 'timed_out' }
+      return undefined
+    }
+    let tree = await read(beyond)
+    let settlesNothing = unread(tree)
+    if (settlesNothing) return settlesNothing
+    if (!beyond && tree.refs === 0 && tree.offscreen && !tree.truncated) {
+      tree = await read(true)
+      settlesNothing = unread(tree)
+      if (settlesNothing) return settlesNothing
+    }
     const nodes = parseAxText(tree.text)
     if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs) return { unread: 'unreadable' }
     const omitted = Number(tree.raw.omitted) > 0 ? Number(tree.raw.omitted) : 0
@@ -2717,8 +2740,10 @@ export class DesktopSession {
       (!role || normaliseRole(n.role) === normaliseRole(role)) && (!exactName || n.label === exactName))
     // The native exact-name filter also matches folded punctuation and AX subroles.
     if (!matches.length && (tree.refs || ref)) return { unread: ref ? 'unreadable' : 'inexact_match' }
+    // Found, and all of it outside the visible part of the window: said beside the verdict, which holds either way.
+    const away = matches.length > 0 && matches.every(n => n.offscreen) ? { offscreen: true as const } : {}
     // A cut text may have lost another match: the one it kept is there, and is not known to be the one meant.
-    if (matches.length !== 1 || tree.truncated) return { matches: matches.length, ...partial }
+    if (matches.length !== 1 || tree.truncated) return { matches: matches.length, ...partial, ...away }
     const node = matches[0]!
     const flags = node.rest.replace(/"(?:[^"\\]|\\.)*"/g, '').split(/\s+/)
     let value = node.value
@@ -2747,7 +2772,7 @@ export class DesktopSession {
       if (value === '1' || value === 'true') selected = true
       if (value === '0' || value === 'false') selected = false
     }
-    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial }
+    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial, ...away }
   }
 
   /**
@@ -2776,7 +2801,7 @@ export class DesktopSession {
       // `final`: no later read can say anything else (the read was refused, or the window has gone), so a wait ends here.
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'> & { final?: true }> => {
         const checks: Verification['checks'] = {}
-        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'closed' | 'sheetInParentWindow'> = {}
+        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'offscreen' | 'closed' | 'sheetInParentWindow'> = {}
         // Why the first check that could not be made could not. A check that was made is a verdict, and needs no reason.
         let reason: string | undefined
         const settle = (check: string, verdict: Verdict, why: string) => { checks[check] = verdict; if (verdict === 'inconclusive') reason ??= why }
@@ -2823,7 +2848,7 @@ export class DesktopSession {
               for (const check of ['exists', ...state]) settle(check, 'inconclusive', look.unread)
             } else {
               const hit = look
-              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {})
+              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {}, hit.offscreen ? { offscreen: true } : {})
               // A read that found the element shows it is there, whatever it left out. One that found nothing shows
               // that it is gone only when it left nothing out.
               settle('exists', hit.matches > 0 || !hit.cut ? compare(hit.matches > 0, ax.exists ?? true) : 'inconclusive', hit.cut ?? 'read_failed')
@@ -3033,6 +3058,10 @@ export class DesktopSession {
     let found: Pick<SessionActResult, 'offscreen' | 'scrolledIntoView'> | undefined
     // Whether the act has been handed to the helper or the page. Until then nothing of it can have gone out.
     let handed = false
+    // What the helper said of the target when it was described for a person or a classifier: out of view, or not.
+    let unseen: { offscreen?: true; destinationOffscreen?: true } = {}
+    // Where the element was, for the trail: found out of view by its name, or described so.
+    const away = () => ({ ...unseen, ...found })
     try {
       // A person may have been asked, and the lease may have been waited for. After an answer the window is read
       // again whatever was read before. Else a reading that is still fresh is used as it is.
@@ -3062,10 +3091,15 @@ export class DesktopSession {
         // helper act is approved on its own, so none is added and the act goes to the element where it is.
         if (beyond && named.offscreen) {
           handed = true
-          const scrolledIntoView = !guarded && await revealAndTrack(
+          const shown = guarded ? undefined : await revealAndTrack(
             () => this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation),
             () => this.shots.noteScroll(info.window, caller.id))
-          found = { offscreen: true, scrolledIntoView }
+          // Asked to come into view and still outside it: no scroll reaches it, so its name is not enough to act on it.
+          if (shown === 'away') {
+            const refused = awayFromView(named, { name: target.exactName })
+            throw new ScreenRefusal('stale_ref', refused.message, { retryable: false, detail: { window: info.window, ...refused.detail } })
+          }
+          found = { offscreen: true, scrolledIntoView: shown === 'shown' }
         }
       } else if (target) resolved = this.target(target, current, caller)
       else if (request.act === 'scroll') {
@@ -3091,6 +3125,7 @@ export class DesktopSession {
       // A postcondition may have read the window first, too.
       if (!guarded) stillGood()
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
+        unseen = { ...(facts.offscreen ? { offscreen: true } : {}), ...(facts.destination?.offscreen ? { destinationOffscreen: true } : {}) }
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
         // A picture that went stale while a person was asked is refused before the foreground is asked for.
         stillGood()
@@ -3152,11 +3187,11 @@ export class DesktopSession {
       const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...focusAudit(result), ...pasteboardOf(result) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result) } })
       return result
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined), ...pasteboardOf(error instanceof ScreenRefusal ? error.detail : undefined) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...awayAudit(away()), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined), ...pasteboardOf(error instanceof ScreenRefusal ? error.detail : undefined) } })
       // Refused before anything went out, and nothing was scrolled into view for it: the window is as it was.
       if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease)
       throw await this.withBlocker(error, request.window)
@@ -3500,7 +3535,10 @@ export class DesktopSession {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',
       ...(result.error ? { reason: guarded ? result.error.code : refusalAudit(result.error, intent) } : {}),
       detail: {
-        verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs, ...(result.blocker ? { blocker: result.blocker.kind } : {}),
+        verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs,
+        ...(result.blocker ? { blocker: result.blocker.kind } : {}),
+        // A target found outside the visible part of the window, and whether it came into view before the act.
+        ...(result.detail?.offscreen === true ? { offscreen: true, scrolledIntoView: result.detail.scrolledIntoView === true } : {}),
         // What any of its routes said of the pasteboard: a paste, or one that was kept from it.
         ...Object.assign({}, ...result.attempts.map(attempt => pasteboardOf(attempt.detail)), pasteboardOf(result.detail)),
       },

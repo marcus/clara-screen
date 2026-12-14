@@ -18,6 +18,10 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     tree: undefined as (() => string) | undefined,
     /** Elements a read leaves outside the visible part of the window: the named target is then found only past it. */
     outside: 0, trees: [] as Record<string, unknown>[],
+    /** What the helper says of the target when it is described: out of view, in view, or nothing (an older helper). */
+    away: undefined as boolean | undefined,
+    /** The same of where a drag ends. */
+    endAway: undefined as boolean | undefined,
   }
   const helper: HelperPort = {
     state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true, act_no_paste: true } } }),
@@ -39,6 +43,8 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
             { role: 'AXMenuItem', label: state.label, secure: false, menuPath: ['File', state.label] }),
           ...(fields.target && 'point' in (fields.target as object) ? { pointLabels: ['Envelope', 'Send'] } : {}),
           ...(fields.act === 'keys' ? { keys: fields.keys?.toString() === 'cmd+c' ? ['cmd+c'] : ['cmd+s'] } : {}), ref: state.ref,
+          ...(state.away !== undefined ? { offscreen: state.away } : {}),
+          ...(fields.to ? { destination: { role: 'AXRow', label: 'Pier 2', secure: false, ref: (fields.to as { ref: string }).ref, ...(state.endAway !== undefined ? { offscreen: state.endAway } : {}) } } : {}),
           browserHost: state.host, value: 'omitted' }
       }
       if (op === 'clipboard') {
@@ -47,7 +53,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
       }
       if (op === 'act') {
         state.acts.push(fields)
-        return { acted: { role: 'menuItem', label: state.label } }
+        return { acted: { role: 'menuItem', label: state.label }, ...(fields.name === 'scroll_to' ? { visible: true } : {}) }
       }
       if (op === 'lease_set') state.leases.push(fields)
       if (op === 'window_manage') {
@@ -154,6 +160,112 @@ test('an act line names its target in an ordinary session and holds no screen te
   ])
   assert.doesNotMatch(JSON.stringify(f.trail), /Send|Compose|sample|MenuItem|Envelope/i)
   await f.session.close()
+})
+
+test('an approval for an act on a target that is out of view says so, and so does the trail', async () => {
+  const decided = (f: ReturnType<typeof fixture>) => f.audit.filter(e => e.event === 'policy.decision' && e.actionClass !== 'observe.ax').map(e => e.detail as Record<string, unknown>)
+  const acted = (f: ReturnType<typeof fixture>) => f.trail.filter(e => e.event === 'screen.act').map(e => e.detail)
+  const f = fixture('prompt')
+  f.away = true
+  await f.session.act(caller, press)
+  // The person and the classifier are told, the decision is recorded with it, and so is the act.
+  assert.deepEqual([f.approvals.map(a => a.facts?.offscreen), f.classified.map(c => c.offscreen)], [[true], [true]])
+  assert.deepEqual(decided(f).map(d => [d.offscreen, (d.approval as { approved: boolean }).approved]), [[true, true]])
+  assert.deepEqual(acted(f), [{ window: 1, act: 'press', methodUsed: 'auto', offscreen: true, target: { ref: 'e1' } }])
+  // The helper holds the act to what it said, so it is sent back as it came.
+  assert.equal((f.acts[0]!.expected_facts as { offscreen?: boolean }).offscreen, true)
+  // A refusal says what was refused: an act on something nobody could look at.
+  const refused = fixture('deny')
+  refused.away = true
+  await assert.rejects(refused.session.act(caller, press), { code: 'policy_denied' })
+  assert.deepEqual([decided(refused).map(d => d.offscreen), acted(refused)], [[true], [{ window: 1, act: 'press', offscreen: true, target: { ref: 'e1' } }]])
+  // In view is what saying nothing means: no word to the person or in the trail, and the helper is sent its no.
+  const seen = fixture('prompt')
+  seen.away = false
+  await seen.session.act(caller, press)
+  assert.deepEqual(['offscreen' in seen.approvals[0]!.facts!, 'offscreen' in seen.classified[0]!, 'offscreen' in decided(seen)[0]!], [false, false, false])
+  assert.deepEqual(acted(seen), [{ window: 1, act: 'press', methodUsed: 'auto', target: { ref: 'e1' } }])
+  assert.equal((seen.acts[0]!.expected_facts as { offscreen?: boolean }).offscreen, false)
+  // A helper that does not say is sent back nothing of it, and nobody is told anything.
+  const older = fixture('prompt')
+  await older.session.act(caller, press)
+  assert.deepEqual(['offscreen' in older.approvals[0]!.facts!, 'offscreen' in (older.acts[0]!.expected_facts as object)], [false, false])
+  assert.doesNotMatch(JSON.stringify([f.audit, f.trail, refused.audit, refused.trail]), /Send|Compose|MenuItem/)
+  await Promise.all([f, refused, seen, older].map(x => x.session.close()))
+})
+
+test('where a drag ends out of view is said of the destination, to the person and in the trail', async () => {
+  const f = fixture('prompt')
+  f.away = false
+  f.endAway = true
+  await f.session.act(caller, { window: 1, act: 'drag', target: { ref: 'e1' }, to: { ref: 'e2' } })
+  const facts = f.approvals[0]!.facts!
+  assert.deepEqual(['offscreen' in facts, facts.destination], [false, { role: 'AXRow', label: 'Pier 2', secure: false, ref: 'e2', offscreen: true }])
+  assert.equal(f.audit.find(e => e.actionClass !== 'observe.ax')!.detail!.destinationOffscreen, true)
+  assert.deepEqual(f.trail.filter(e => e.event === 'screen.act').map(e => e.detail), [{ window: 1, act: 'drag', methodUsed: 'auto', destinationOffscreen: true, target: { ref: 'e1' }, to: { ref: 'e2' } }])
+  assert.deepEqual(f.acts[0]!.expected_facts, { window: 1, pid: 2, bundle: 'example.test', generation: 1, title: 'Compose', role: 'AXMenuItem', label: 'Send', secure: false, ref: 'e1', menuPath: ['File', 'Send'], offscreen: false, browserHost: 'example.test', destination: { role: 'AXRow', label: 'Pier 2', secure: false, ref: 'e2', offscreen: true } })
+  assert.doesNotMatch(JSON.stringify([f.audit, f.trail]), /Pier|Send/)
+  await f.session.close()
+})
+
+test('an approval that did not say out of view is not used once the target has left the view; one that said it holds wherever the target is', async () => {
+  // The page scrolls while the person reads the approval: what was approved in view is out of view now.
+  for (const end of [false, true]) {
+    const f = fixture('prompt')
+    f.away = false
+    f.endAway = false
+    f.change = () => { if (end) f.endAway = true; else f.away = true }
+    const request = { window: 1, act: end ? 'drag' : 'press', target: { ref: 'e1' }, ...(end ? { to: { ref: 'e2' } } : {}) } as const
+    await assert.rejects(f.session.act(caller, request), { code: 'stale_ref', message: 'Target changed during approval' })
+    assert.deepEqual([f.approvals.length, f.acts.length], [1, 0])
+    await f.session.close()
+  }
+  // The person scrolled to look at it before answering: that does not undo the answer.
+  for (const end of [false, true]) {
+    const f = fixture('prompt')
+    f.away = !end
+    f.endAway = end
+    f.change = () => { f.away = false; f.endAway = false }
+    await f.session.act(caller, { window: 1, act: end ? 'drag' : 'press', target: { ref: 'e1' }, ...(end ? { to: { ref: 'e2' } } : {}) })
+    assert.deepEqual([f.approvals.length, f.acts.length], [1, 1])
+    // The helper is sent what was approved, and holds the act to that.
+    const sent = f.acts[0]!.expected_facts as { offscreen?: boolean; destination?: { offscreen?: boolean } }
+    assert.deepEqual([sent.offscreen, sent.destination?.offscreen], end ? [false, true] : [true, undefined])
+    await f.session.close()
+  }
+  // Anything else that changed still refuses, whichever way the view went.
+  const f = fixture('prompt')
+  f.away = true
+  f.change = () => { f.away = false; f.label = 'Delete' }
+  await assert.rejects(f.session.act(caller, press), { code: 'stale_ref' })
+  assert.equal(f.acts.length, 0)
+  await f.session.close()
+})
+
+test('the trail says when a named target was found out of view, and whether it came into view before the act', async () => {
+  const acted = (f: ReturnType<typeof fixture>) => f.trail.filter(e => e.event === 'screen.act').map(e => e.detail)
+  const byName = { window: 1, act: 'press', target: { exactName: 'Send' } } as const
+  // An ordinary session scrolls it into view first.
+  const open = fixture(undefined)
+  open.outside = 4
+  const result = await open.session.act(caller, byName)
+  assert.deepEqual([result.offscreen, result.scrolledIntoView], [true, true])
+  assert.deepEqual(acted(open), [{ window: 1, act: 'press', methodUsed: 'auto', offscreen: true, scrolledIntoView: true, target: { exactName: 'Send' }, acted: { role: 'menuItem', label: 'Send' } }])
+  const routed = await open.session.intent(caller, { window: 1, verb: 'click', target: { exactName: 'Send' } })
+  const line = open.trail.filter(e => e.event === 'intent.result').at(-1)!.detail as Record<string, unknown>
+  assert.deepEqual([routed.ok, line.offscreen, line.scrolledIntoView], [true, true, true])
+  // Under a target policy nothing is added to what was asked: it is acted on where it is, and the line says that.
+  const f = fixture('allow')
+  f.outside = 4
+  await f.session.act(caller, byName)
+  assert.deepEqual(acted(f), [{ window: 1, act: 'press', methodUsed: 'auto', offscreen: true, scrolledIntoView: false, target: { exactName: true } }])
+  // In view, the line is as it was.
+  const near = fixture(undefined)
+  await near.session.act(caller, byName)
+  assert.deepEqual(acted(near), [{ window: 1, act: 'press', methodUsed: 'auto', target: { exactName: 'Send' }, acted: { role: 'menuItem', label: 'Send' } }])
+  const plain = await near.session.intent(caller, { window: 1, verb: 'click', target: { exactName: 'Send' } })
+  assert.deepEqual([plain.ok, 'offscreen' in (near.trail.filter(e => e.event === 'intent.result').at(-1)!.detail as object)], [true, false])
+  await Promise.all([open, f, near].map(x => x.session.close()))
 })
 
 test('target facts still take a label that the audit leaves out for reading like an address', async () => {

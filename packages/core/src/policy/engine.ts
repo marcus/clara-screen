@@ -328,6 +328,9 @@ export class PolicyEngine {
           ...(decision.code ? { code: decision.code } : {}),
           ...pageFacts(decision),
           ...(!request.facts && request.targetDescription ? { targetDescription: request.targetDescription } : {}),
+          // Of the facts, the one that names nothing on the screen: what was decided on could not be seen.
+          ...(request.facts?.offscreen === true ? { offscreen: true } : {}),
+          ...(request.facts?.destination?.offscreen === true ? { destinationOffscreen: true } : {}),
           ...(response ? { approval: request.facts ? { approved: response.approved === true } : response } : {}),
         },
       })

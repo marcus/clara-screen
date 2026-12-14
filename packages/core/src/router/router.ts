@@ -7,7 +7,8 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
-import { AX_CHOICE_ROLES, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
+import { AX_CHOICE_ROLES, awayFromView, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
+import type { AxReveal } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
@@ -31,13 +32,16 @@ export function deliveryUnknown(error: unknown): boolean {
   return (error instanceof ScreenRefusal && error.detail?.reason === 'delivery_unknown') || replyLost(error)
 }
 
-/** A reveal that moved the view or lost its reply invalidates earlier pictures, just like a wheel step. */
-export async function revealAndTrack(reveal: () => Promise<boolean>, scrolled?: () => void): Promise<boolean> {
-  let visible: boolean
-  try { visible = await reveal() }
+/**
+ * A reveal that the app took, or that lost its reply, invalidates earlier pictures, just like a wheel step: the view
+ * may have moved, whether or not the element is in it now. One the element could not take moved nothing.
+ */
+export async function revealAndTrack(reveal: () => Promise<AxReveal>, scrolled?: () => void): Promise<AxReveal> {
+  let shown: AxReveal
+  try { shown = await reveal() }
   catch (error) { if (deliveryUnknown(error)) scrolled?.(); throw error }
-  if (visible) scrolled?.()
-  return visible
+  if (shown !== 'stayed') scrolled?.()
+  return shown
 }
 
 export const CDP_ROI_ERROR = 'ROI is unsupported on CDP pages. Use a native helper window or omit roi.'
@@ -110,8 +114,8 @@ const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
 const aimsAt = (intent: Intent, step: RouteStep): boolean => intent.verb === 'scroll_until' ? step === 'window_event' || step === 'foreground' : intent.verb !== 'menu'
 /** How a name is looked up: in the menu bar, among some roles first, as the dropdown a choice is made in. */
 type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean }
-/** An element a name stands for, by reading alone. `offscreen`: it lies outside the visible part of the window. */
-type Looked = { ref: string; offscreen?: true }
+/** An element a name stands for, by reading alone, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
+type Looked = { ref: string; line?: string; offscreen?: true }
 /** One lookup of a name: the same window, words, role and way of looking are the same question. */
 const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true])
 /** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
@@ -122,15 +126,17 @@ const EXACT_NAME_OR_HINT = 'exactName does not go with hint. A pointer model aim
 export const HINTED_VERBS: ReadonlySet<Intent['verb']> = new Set(['click', 'drag', 'scroll_until'])
 
 /**
- * A name that is not one element: several elements fit it, or no element has an exact name. Thrown where a route
- * resolves its target, and it ends the intent there. The routes after it would read the same tree and take the
- * first of several, or ask a page or a pointer model to pick one.
+ * A name that is not one element to act on: several elements fit it, no element has an exact name, or the one it
+ * means stayed out of view when asked to scroll there. Thrown where a route resolves its target, and it ends the
+ * intent there. The routes after it would read the same tree and take the first of several, or ask a page or a
+ * pointer model to pick one.
  */
 class Unresolved extends Error {
   readonly outcome: Extract<Outcome, { ok: false }>
-  constructor(message: string, detail: Record<string, unknown>) {
+  /** `final`: the same call would end the same way, and the message names the way on. */
+  constructor(message: string, detail: Record<string, unknown>, final = false) {
     super(message)
-    this.outcome = { ok: false, code: 'not_found', message, terminal: true, detail, unsent: true }
+    this.outcome = { ok: false, code: 'not_found', message, terminal: true, detail, unsent: true, ...(final ? { retryable: false } : {}) }
   }
 }
 
@@ -757,11 +763,14 @@ export class IntentRouter {
    * that nothing matched, which the next route may still find its own way. A name that fits several elements, or
    * an exact name that is not one element, ends the intent with their lines (Unresolved).
    *
-   * A named target is looked for once past the visible part of the window unless its match in view is exact
-   * (AxBackend.named, AxBackend.only), by the same rule: one element there is the target, several alike are the
-   * candidates. One found there is brought into view before the act where it can scroll itself there. Under a
-   * target policy it is not: every helper act is approved on its own there, so none is slipped in ahead of the one
-   * asked for, and the act goes to the element where it is.
+   * A named target is looked for once past the visible part of the window unless what is in view settles it: an
+   * element with the exact name, or for words a control of that very name (AxBackend.named, AxBackend.only). The
+   * rule there is the same: one element is the target, several alike are the candidates. One found there is
+   * brought into view before the act where it can scroll itself there. One that was asked to and is still outside
+   * the window is not acted on by its name: no scroll reaches it, so a person cannot see it (a page parks a skip
+   * link or a trap field at `left: -9999px`). The intent ends with its line, and its ref is the way on. Under a
+   * target policy nothing is scrolled: every helper act is approved on its own there, so none is slipped in ahead
+   * of the one asked for, and the act goes to the element where it is.
    *
    * What was looked up ahead of the routes (settle) is taken by the first route that is asked for, when it starts
    * within SETTLED_MS of the read, so the tree is read once for a name. A route after that one reads again. Only
@@ -776,8 +785,13 @@ export class IntentRouter {
     const found = ahead && this.now() - ahead.at <= SETTLED_MS ? ahead.found : await this.lookUp(window, t, options)
     if (!found) return undefined
     if (!found.offscreen) return { ref: found.ref }
-    const scrolledIntoView = !ctx.guarded && await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
-    return { ref: found.ref, found: { offscreen: true, scrolledIntoView } }
+    const shown = ctx.guarded ? undefined : await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
+    // Asked to come into view and still outside it: no scroll reaches it, so the name is not enough to act on it.
+    if (shown === 'away') {
+      const refused = awayFromView(found, { name: t.exactName ?? words(t), role: t.role })
+      throw new Unresolved(refused.message, refused.detail, true)
+    }
+    return { ref: found.ref, found: { offscreen: true, scrolledIntoView: shown === 'shown' } }
   }
 
   /** The reading half of axRef: the one element a named target stands for, and whether it is out of view. Nothing is sent. */
@@ -794,7 +808,7 @@ export class IntentRouter {
       if (!chosen) return undefined
       if (!('ref' in chosen)) throw new Unresolved(chosen.message, chosen.detail)
     }
-    return { ref: found.ref, ...(found.offscreen ? { offscreen: true as const } : {}) }
+    return { ref: found.ref, ...(found.line ? { line: found.line } : {}), ...(found.offscreen ? { offscreen: true as const } : {}) }
   }
 
   /**

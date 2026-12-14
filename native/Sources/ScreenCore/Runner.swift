@@ -777,7 +777,7 @@ public final class Runner<P: Platform> {
     // A queued action and the cursor glide can both outlast the original observation.
     if let expected = a.expectedFacts {
       let current = try describe(a, expectedPid: Int(w.pid), expectedBundle: w.bundle)
-      guard NSDictionary(dictionary: current).isEqual(to: expected) else {
+      guard Self.unchanged(current, since: expected) else {
         throw ScreenError(.staleRef, "target changed after classification")
       }
       try checkCancelled(start, a, foreground)
@@ -3187,32 +3187,12 @@ public final class Runner<P: Platform> {
         throw unsupported("\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead")
       }
       let frame = info.frame
-      /// The element's frame now, and whether it is in view: the frame meets the window's and that of every parent
-      /// up to the window, so a row its list hides is not in view. Out of view where it misses the window or a scroll
-      /// area above it. nil where the frames cannot say: one of them could not be read, the parents end before a
-      /// window, the frame misses a parent that is not a scroll area (a box on a page that clips its rows and one
-      /// that lets them show past its edge read the same), or it is a point thick or thinner, which is what a
-      /// browser that clips its own frames reports for an element its list hides, and what a rule across a page is.
+      /// The element's frame now, and whether it is in view, by the test a read lists it with (`AXTree.inView`): out
+      /// of view where it misses the window or a scroll area above it, so a row its list hides is not in view, and
+      /// nil where the frames cannot say.
       func look() -> (frame: CGRect?, visible: Bool?) {
         guard let f = platform.box(e)?.frame else { return (nil, nil) }
-        guard f.width > 0, f.height > 0 else { return (f, nil) }
-        guard f.intersects(platform.window(w.id)?.frame ?? w.frame) else { return (f, false) }
-        var sure = min(f.width, f.height) > 1
-        var top = false   // the walk reached the window, or what else the element is shown in
-        var x = e
-        for _ in 0..<64 {
-          guard let p = platform.parent(x) else { break }
-          x = p
-          guard let b = platform.box(p) else { sure = false; continue }
-          if b.role == "AXWindow" || b.role == "AXApplication" || AXTree.surfaceRoles.contains(b.role) { top = true; break }
-          guard let pf = b.frame else { sure = false; continue }
-          if b.role == "AXScrollArea" {
-            if pf.isEmpty || !f.intersects(pf) { return (f, false) }
-          } else if !pf.isEmpty, !f.intersects(pf) {
-            sure = false
-          }
-        }
-        return (f, sure && top ? true : nil)
+        return (f, AXTree.inView(f, viewport: platform.window(w.id)?.frame ?? w.frame, above: parents(of: e)))
       }
       // Always sent, also to an element that reads in view: a frame read before the action may be an old one (a page
       // in a browser moves a moment after it answers), and asking again costs an element in view nothing.
@@ -3227,6 +3207,20 @@ public final class Runner<P: Platform> {
       let seen: JSON = now.visible.map { ["visible": $0] } ?? [:]
       return { (moved, seen) }
     }
+  }
+
+  /// An element's parents, nearest first, each read as it is asked for: the walk up them for `AXTree.inView` stops
+  /// at the window, so nothing above it costs a round trip. Past `until` no more are read, and the test then says
+  /// what it can of the ones it has.
+  func parents(of e: P.Element, until: Date? = nil, now: @escaping () -> Date = Date.init) -> AnySequence<AXTree.Above> {
+    var x = e
+    return AnySequence(AnyIterator { [platform] in
+      if let until, now() >= until { return nil }
+      guard let p = platform.parent(x) else { return nil }
+      x = p
+      guard let b = platform.box(p) else { return AXTree.Above(role: nil, frame: nil) }
+      return AXTree.Above(role: b.role, frame: b.frame)
+    })
   }
 
   /// choose is for a dropdown: one of OptionControl's roles, or a text field that names a list of its own or says
