@@ -997,7 +997,8 @@ public final class Runner<P: Platform> {
         // Only where the app names another window as the one with its keyboard. One that does not say which window
         // has it gets no focus write and no click: nothing read after them would tell where the keys go, so the
         // refusal stays the one that sent nothing.
-        guard a.op == .type, let element, let info = elementInfo, keysGoToAnotherWindow(w),
+        // And never under a modal window of the app, which keeps the keyboard whatever is clicked behind it.
+        guard a.op == .type, !Self.heldByModalWindow(refused), let element, let info = elementInfo, keysGoToAnotherWindow(w),
               try focusFieldByClick(a, w, element, info, start: start, d) else { throw refused }
         // The click went. A window that is still not key gets no key, and the refusal says that a click did go.
         do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground { throw stillNotKey(w, still) }
@@ -1159,8 +1160,11 @@ public final class Runner<P: Platform> {
           // Return would go to the app's key window, which is not this one. The refusal says what it is: the value
           // is written and nothing was submitted, so it needs the foreground, not a generic failure. Writing the same
           // value again is harmless, so a set_value is safe to send again; typed text would be typed twice.
+          // Under a modal window of the app the same call would write the value and be held back again: its
+          // refusal keeps its own flag.
           do { try checkKeyWindow(w) } catch let e as ScreenError where e.code == .needsForeground {
-            throw ScreenError(.needsForeground, "nothing was submitted: \(e.detail)", retryable: a.op == .setValue ? true : e.retryable, extra: e.extra)
+            throw ScreenError(.needsForeground, "nothing was submitted: \(e.detail)",
+                              retryable: a.op == .setValue && !Self.heldByModalWindow(e) ? true : e.retryable, extra: e.extra)
           }
         }
         guard platform.setFocused(element), platform.state(element)?.focused == true else {
@@ -1443,7 +1447,14 @@ public final class Runner<P: Platform> {
     if let keyBefore { noteKeyWindowTaken(agent: agent, pid: w.pid, raised: w.id, over: keyBefore, front: before, since: start) }
     if keyboard, let k = otherKeyWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
-        throw ScreenError(.failed, "\(b.phrase) is in front of window \(w.id) and has its keyboard; nothing was sent. Act in window \(b.window.id) instead",
+        // A modal window keeps the keyboard however often the window behind it is raised: the same call would end
+        // the same way, so it is not one to send again, and it names the reason a caller acts on (checkKeyWindow).
+        // Any other window that kept it may give it up the next time.
+        if b.modal {
+          throw ScreenError(.failed, "\(b.phrase) is a dialog and still has the keyboard instead of window \(w.id); nothing was sent. Act in window \(b.window.id) instead",
+                            retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
+        }
+        throw ScreenError(.failed, "\(b.phrase) still has the keyboard instead of window \(w.id); nothing was sent. Act in window \(b.window.id) instead",
                           retryable: true, extra: ["blocked_by": b.json])
       }
       throw ScreenError(.failed, "window \(k) of \(w.app) stayed the key window after raising window \(w.id); nothing was sent", retryable: true)
@@ -2639,8 +2650,9 @@ public final class Runner<P: Platform> {
             do { try checkKeyWindow(w) } catch let refused as ScreenError where refused.code == .needsForeground {
               // As for a type by ref, a click in the field can make its window the key one. Only where the caller
               // asked for the keys (a repair does not reach into a window that is not key), and only where the app
-              // names another window as the one with its keyboard: one that does not say gets no click.
-              guard !repair, keysGoToAnotherWindow(w), try focusFieldByClick(a, w, e, info, start: start, d) else { throw refused }
+              // names another window as the one with its keyboard: one that does not say gets no click. A modal
+              // window of the app keeps the keyboard whatever is clicked behind it, so there is no click for that.
+              guard !repair, !Self.heldByModalWindow(refused), keysGoToAnotherWindow(w), try focusFieldByClick(a, w, e, info, start: start, d) else { throw refused }
               extra["focus_click"] = true
               // The click went. A window that is still not key gets no key, and the refusal says that a click did go.
               do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground { throw stillNotKey(w, still) }
@@ -3375,18 +3387,36 @@ public final class Runner<P: Platform> {
 
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
   /// typing never lands in another window of the same app, perhaps the one the user is typing in.
+  ///
+  /// Nothing was sent, and what comes next depends on the window that has the keyboard, which the refusal names
+  /// (`blocked_by`). It says that the window has the keyboard, never that it is in front of this one: an app's
+  /// windows are listed front to back whether or not they overlap, so a second document beside this one is listed too.
+  /// - A modal window has the keyboard with the app in front as well. The refusal is not retryable and names its own
+  ///   reason (`blocked`), as a menu command's does (checkKeyWindowForMenu): whoever chooses a way by it has none to
+  ///   try but the modal window, and nobody brings the app forward for keys that would be refused there again.
+  /// - A second window of the app gives the keyboard up when this one comes forward. The refusal keeps the flag of
+  ///   one that sent nothing and names method foreground, with the other window as the second place to act.
+  /// - An Open or Save panel does not give it up, and is not marked modal (Blocker): the way on is in it.
   private func checkKeyWindow(_ w: WindowInfo) throws {
     guard let k = platform.focusedWindow(pid: w.pid) ?? keyWindowByLadder(w) else {
       throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground")
     }
     if k != w.id, !platform.ownsFocusedWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
-        throw ScreenError(.needsForeground, "\(b.phrase) is in front of window \(w.id) and has its keyboard; act in window \(b.window.id) instead",
-                          extra: ["blocked_by": b.json])
+        if b.modal {
+          throw ScreenError(.needsForeground, "\(b.phrase) is a dialog and has the keyboard, so keys would not reach window \(w.id) in front either; act in window \(b.window.id) instead",
+                            retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
+        }
+        let way = b.panel ? "; act in window \(b.window.id) instead" : ", so keys would go there; retry with method foreground, or act in window \(b.window.id)"
+        throw ScreenError(.needsForeground, "\(b.phrase) has the keyboard, not window \(w.id)" + way, extra: ["blocked_by": b.json])
       }
       throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so keys would go there; retry with method foreground")
     }
   }
+
+  /// Whether a refusal of checkKeyWindow names a modal window of the app (`blocked`). A click in a field behind one
+  /// does not bring the keyboard over, since the modal window keeps it, so none is sent for it.
+  static func heldByModalWindow(_ refused: ScreenError) -> Bool { refused.extra["reason"] as? String == "blocked" }
 
   /// A command of the app's menu bar acts on the key window, as keys do (checkKeyWindow), and is refused while that
   /// is another window, with the reason `key_window` for a caller to act on. A press on the item cannot bring the

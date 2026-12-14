@@ -2220,6 +2220,19 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertTrue(e?.detail.contains("So nothing was typed into the control. Send choose again with method foreground.") == true, e?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty)
 
+    // A modal window of the app has the keyboard: the keys would not reach this window in front either. The refusal
+    // is the modal window's, with its own reason, so no route brings the window forward to choose there.
+    let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
+    mac.blockerList = [Blocker(window: dialog, modal: true)]
+    e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual((e?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
+    XCTAssertTrue(e?.detail.contains("is a dialog and has the keyboard, so keys would not reach window 7 in front either; act in window 9 instead") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    mac.blockerList = []
+
     // Method ax sends no keys at all, wherever the keyboard is: refused as it stands, with the way that works.
     mac.keyWindow = 7
     e = error { try self.choose("combo", "Suite") { $0.method = .ax } }
