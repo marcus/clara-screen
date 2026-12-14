@@ -1329,4 +1329,206 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(quiet["method_used"] as? String, "ax_menu")
     XCTAssertTrue(mac.posted.isEmpty, "the paste was pressed, so no key carries the text again")
   }
+  // MARK: 7. text and keys with no target
+
+  /// A browser window as it is right after a page load. The app names the frame it draws around the page as its
+  /// keyboard focus, while the page has fields of its own. What the keys then do is what was seen there:
+  /// characters reach no field, and a Tab enters the page at its first field, where the rest is typed.
+  private func browser(focus: String?) {
+    let window = mac.windows[7]!.frame, below = CGRect(x: window.minX, y: window.minY + 48, width: window.width, height: window.height - 48)
+    mac.nodes["frame"] = NodeInfo(role: "AXGroup", label: "Ferry notes - Browser", frame: window)
+    mac.nodes["bar"] = NodeInfo(role: "AXToolbar", label: "", frame: CGRect(x: window.minX, y: window.minY + 24, width: window.width, height: 24))
+    mac.nodes["tabs"] = NodeInfo(role: "AXTabGroup", label: "", frame: CGRect(x: window.minX, y: window.minY, width: window.width, height: 24))
+    mac.nodes["holder"] = NodeInfo(role: "AXGroup", label: "", frame: below)
+    mac.nodes["page"] = NodeInfo(role: "AXWebArea", label: "Ferry notes", frame: below)
+    mac.parents = ["bar": "frame", "tabs": "frame", "holder": "frame", "page": "holder", "other": "page", "field": "page", "pw": "page"]
+    mac.webArea = ["other", "field", "pw"]
+    mac.focused = focus
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down else { return }
+      if self.mac.focused == "frame" {
+        if k.keyCode == 48 { self.mac.focused = "other" }   // the Tab enters the page at its first field
+        return                                               // and a character is dropped
+      }
+      if let field = self.mac.focused, let s = k.unicode { self.mac.values[field, default: ""] += s }
+    }
+  }
+
+  /// How many times a key went down, by its key code.
+  private func downs(_ code: UInt16) -> Int {
+    mac.posted.filter { if case .key(let k) = $0 { return k.down && k.keyCode == code }; return false }.count
+  }
+
+  func testTextWithNoTargetIsNotSentWhileTheKeyboardIsOnTheFrameAroundAPage() throws {
+    browser(focus: "frame")
+    // A name, a Tab and words meant for the field after it. Sent as they are, the name is lost and the words are
+    // typed in clear into the page's first field.
+    let e = error { try self.act(.type, nil) { $0.text = "ada\tquiet words\n" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false, "the same call would be refused again")
+    XCTAssertEqual(e?.extra["reason"] as? String, "no_text_focus")
+    XCTAssertEqual(e?.detail, "Target has its keyboard focus on \(AXTree.shortRole("AXGroup")) \"Ferry notes - Browser\", which holds the page and takes no text, so nothing was typed. Name the field by its ref, or click it first")
+    XCTAssertNil(e?.extra["typed_chars"])
+    XCTAssertTrue(mac.posted.isEmpty, "no key went")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("focus ") }, "and nothing was focused")
+    XCTAssertNil(mac.values["other"])
+    XCTAssertEqual(mac.focused, "frame")
+    // One character is text too, and so is text that begins with a Tab: where that Tab lands is not known here.
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "a" } }?.extra["reason"] as? String, "no_text_focus")
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "\tquiet words" } }?.extra["reason"] as? String, "no_text_focus")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // The window in front changes nothing about where the keyboard is.
+    try foregroundLease()
+    let front = error { try self.act(.type, nil) { $0.text = "ada"; $0.method = .foreground } }
+    XCTAssertEqual(front?.extra["reason"] as? String, "no_text_focus")
+    XCTAssertEqual(front?.retryable, false)
+    XCTAssertEqual(keysPosted, "")
+  }
+
+  func testKeysThatMakeTextAreNotSentWhileTheKeyboardIsOnTheFrameAroundAPage() throws {
+    browser(focus: "frame")
+    // Two signs a page listens for. From the frame the page hears neither.
+    let e = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("shift+,,shift+.") } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "no_text_focus")
+    XCTAssertEqual(e?.detail, "Target has its keyboard focus on \(AXTree.shortRole("AXGroup")) \"Ferry notes - Browser\", which holds the page, so keys that make text would reach nothing in it; no key was sent. Click in the page first, or name the element by its ref")
+    XCTAssertNil(e?.extra["combos_sent"])
+    XCTAssertTrue(mac.posted.isEmpty, "no key went")
+    // A letter, a digit and a space are text, alone or after a key that moves.
+    for sequence in ["x", "7", "space", "shift+a", "tab,x"] {
+      XCTAssertEqual(error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence(sequence) } }?.extra["reason"] as? String, "no_text_focus", sequence)
+    }
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.focused, "frame")
+    // What an app takes anywhere still goes from the frame: a shortcut, an Escape, an arrow, a Return, a Tab.
+    for sequence in ["cmd+l", "ctrl+a", "opt+x", "escape", "down", "return", "delete", "f5", "shift+tab", "tab"] {
+      mac.posted = []; mac.focused = "frame"
+      do {
+        _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence(sequence) }
+        XCTAssertFalse(mac.posted.isEmpty, sequence)
+      } catch { XCTFail("\(sequence): \(error)") }
+    }
+    // Once the keyboard is in the page, on the page itself or in a field of it, the same signs go.
+    for inPage in ["page", "other"] {
+      mac.posted = []; mac.focused = inPage
+      let sent = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("shift+,,shift+.") }
+      XCTAssertEqual(sent["method_used"] as? String, "event", inPage)
+      XCTAssertEqual(downs(43), 1, inPage)
+      XCTAssertEqual(downs(47), 1, inPage)
+    }
+  }
+
+  func testKeysThatMoveThroughAWindowStillGoFromTheFrameAndTheTextAfterThemIsNamed() throws {
+    browser(focus: "frame")
+    // A Tab alone is how one gets into the page, as a `type` and as a key.
+    let tab = try act(.type, nil) { $0.text = "\t" }
+    XCTAssertEqual(tab["method_used"] as? String, "event")
+    XCTAssertEqual((tab["acted"] as? JSON)?["label"] as? String, "Ferry notes - Browser", "the reply says what the Tab was sent to")
+    XCTAssertEqual(mac.focused, "other")
+    mac.focused = "frame"
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("tab") }
+    XCTAssertEqual(mac.focused, "other")
+    // The keyboard is in a field of the page now. The text goes there, and the reply says where it went.
+    mac.values["other"] = ""
+    let typed = try act(.type, nil) { $0.text = "north" }
+    XCTAssertEqual(typed["effect"] as? String, "changed")
+    XCTAssertEqual((typed["acted"] as? JSON)?["role"] as? String, AXTree.shortRole("AXTextField"))
+    XCTAssertEqual((typed["acted"] as? JSON)?["label"] as? String, "Search")
+    XCTAssertEqual(mac.values["other"], "north")
+  }
+
+  func testTextWithNoTargetStillGoesToAFocusThatIsNotATextControlAndTheReplyNamesIt() throws {
+    // Keys act on a row, a page and a canvas too, so those are typed at as before. What the app named is in the
+    // reply. Only the one shape that was seen is refused: the others here are near it, and are not it.
+    let whole = CGRect(x: 100, y: 100, width: 600, height: 400), part = CGRect(x: 300, y: 100, width: 400, height: 400)
+    let cases: [(what: String, node: String, role: String, label: String, frame: CGRect?, inPage: Bool, holds: CGRect?)] = [
+      ("a row of a list", "row", "AXRow", "Harbour log", nil, false, nil),
+      ("the page itself", "page", "AXWebArea", "Ferry notes", whole, false, nil),
+      ("a canvas that fills the page", "canvas", "AXGroup", "Chart", whole, true, nil),
+      ("a frame inside a page, which holds a page of its own", "inner", "AXGroup", "Embedded", whole, true, whole),
+      ("a group that fills the window with no page in it", "board", "AXGroup", "Board", whole, false, nil),
+      ("a pane that holds a page and is not the whole window", "pane", "AXGroup", "Reading pane", part, false, part),
+      ("a group that fills the window with a page at its side only", "shell", "AXGroup", "Shell", whole, false, CGRect(x: 100, y: 100, width: 150, height: 400)),
+      ("a group that says no size", "bare", "AXGroup", "Unsized", nil, false, whole),
+      ("something that fills the window around a page and is not a group", "split", "AXSplitGroup", "Panes", whole, false, whole),
+    ]
+    for c in cases {
+      setUp()
+      browser(focus: nil)
+      mac.nodes[c.node] = NodeInfo(role: c.role, label: c.label, frame: c.frame)
+      if let holds = c.holds { mac.nodes["nested"] = NodeInfo(role: "AXWebArea", label: "Inner page", frame: holds); mac.parents["nested"] = c.node }
+      if c.inPage { mac.webArea.insert(c.node); mac.parents[c.node] = "page" }
+      mac.focused = c.node
+      mac.onPost = nil
+      do {
+        let r = try act(.type, nil) { $0.text = "ab" }
+        XCTAssertEqual(keysPosted, "ab", c.what)
+        XCTAssertEqual(r["effect"] as? String, "unknown", c.what)
+        XCTAssertEqual((r["acted"] as? JSON)?["role"] as? String, AXTree.shortRole(c.role), c.what)
+        XCTAssertEqual((r["acted"] as? JSON)?["label"] as? String, c.label, c.what)
+        // Keys that make text go there too.
+        mac.posted = []
+        _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") }
+        XCTAssertEqual(downs(7), 1, c.what)
+      } catch { XCTFail("\(c.what): \(error)") }
+    }
+    // An app that names nothing is typed at as before, and there is nothing to name.
+    setUp()
+    browser(focus: nil)
+    mac.onPost = nil
+    let silent = try act(.type, nil) { $0.text = "ab" }
+    XCTAssertEqual(keysPosted, "ab")
+    XCTAssertNil(silent["acted"])
+    // A password field is still the first thing looked for, and is never named.
+    mac.posted = []
+    mac.focused = "pw"
+    let secure = error { try self.act(.type, nil) { $0.text = "ab" } }
+    XCTAssertEqual(secure?.extra["reason"] as? String, "secure_field")
+    XCTAssertFalse(secure?.detail.contains("Passphrase") ?? true)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testTheLookForAPageUnderTheWindowsMiddleIsBounded() {
+    let middle = CGPoint(x: 400, y: 300), over = CGRect(x: 100, y: 100, width: 600, height: 400)
+    // Five levels down is found. Past twelve levels the walk gives up, and the type is sent as it was before.
+    func chain(_ depth: Int) {
+      mac.nodes["top"] = NodeInfo(role: "AXGroup", label: "Top", frame: over)
+      var above = "top"
+      for i in 0..<depth {
+        mac.nodes["g\(i)"] = NodeInfo(role: "AXGroup", label: "", frame: over)
+        mac.parents["g\(i)"] = above
+        above = "g\(i)"
+      }
+      mac.nodes["deep"] = NodeInfo(role: "AXWebArea", label: "Deep page", frame: over)
+      mac.parents["deep"] = above
+    }
+    chain(4)
+    XCTAssertTrue(runner.holdsWebArea("top", at: middle))
+    XCTAssertFalse(runner.holdsWebArea("deep", at: middle), "a page does not hold itself")
+    XCTAssertFalse(runner.holdsWebArea("top", at: CGPoint(x: 50, y: 50)), "nor is a page found where it does not reach")
+    setUp()
+    chain(14)
+    XCTAssertFalse(runner.holdsWebArea("top", at: middle))
+    // A row of three hundred tabs beside the page is not read through: only the row itself is looked at.
+    setUp()
+    chain(4)
+    mac.nodes["strip"] = NodeInfo(role: "AXTabGroup", label: "", frame: CGRect(x: 100, y: 100, width: 600, height: 24))
+    mac.parents["strip"] = "top"
+    for i in 0..<300 {
+      mac.nodes["tab\(i)"] = NodeInfo(role: "AXRadioButton", label: "Tab \(i)", frame: CGRect(x: 100 + i, y: 100, width: 1, height: 24))
+      mac.parents["tab\(i)"] = "strip"
+    }
+    XCTAssertTrue(runner.holdsWebArea("top", at: middle))
+    // Three hundred elements over the middle are too many to look through, and the look ends without an answer.
+    setUp()
+    mac.nodes["top"] = NodeInfo(role: "AXGroup", label: "Top", frame: over)
+    for i in 0..<300 {
+      mac.nodes["layer\(i)"] = NodeInfo(role: "AXGroup", label: "", frame: over)
+      mac.parents["layer\(i)"] = "top"
+    }
+    mac.nodes["zz"] = NodeInfo(role: "AXWebArea", label: "Last", frame: over)
+    mac.parents["zz"] = "top"
+    XCTAssertFalse(runner.holdsWebArea("top", at: middle))
+  }
 }
