@@ -141,11 +141,16 @@ function targetOf(target: unknown, guarded: boolean): Record<string, unknown> | 
 }
 
 /**
- * Roles the helper never names by their own value (AXTree.valueRoles, less static text). Anything else typed into
- * may be named by what it holds, which can be what an earlier act typed.
+ * Roles whose name is not what they hold, so the line of an act that typed into one may keep it. Anything else may
+ * be named by its content, which can be what an earlier act typed.
+ *
+ * The helper never names these by their own value (AXTree.valueRoles, less static text). It names some of them by
+ * the text inside them when they have no title (AXTree.childNamedRoles). For a check box, a radio button and a
+ * disclosure triangle that text is the caption. For a pop-up button and a menu button it is the current choice, so
+ * those two are not here.
  */
 const NAMED_APART_FROM_VALUE = new Set([
-  'textField', 'textArea', 'comboBox', 'searchField', 'slider', 'checkBox', 'radioButton', 'popUpButton', 'menuButton',
+  'textField', 'textArea', 'comboBox', 'searchField', 'slider', 'checkBox', 'radioButton',
   'progressIndicator', 'incrementor', 'disclosureTriangle', 'tabGroup', 'valueIndicator', 'levelIndicator',
 ])
 

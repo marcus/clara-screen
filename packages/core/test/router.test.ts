@@ -1026,6 +1026,13 @@ test('an act line says what was acted on, and never what was typed', async () =>
   // Typing into something that is not a text control: its label may be its own content, so only the role is kept.
   assert.deepEqual(await acted({ role: 'group', label: 'hunter2 so far' }, 'type'), { role: 'group' })
   assert.deepEqual(await acted({ role: 'searchField', label: 'Search' }, 'set_value'), { role: 'searchField', label: 'Search' })
+  // A pop-up or menu button with no title is named by the text inside it, which is its current choice.
+  assert.deepEqual(await acted({ role: 'popUpButton', label: 'Quarterly' }, 'set_value'), { role: 'popUpButton' })
+  assert.deepEqual(await acted({ role: 'menuButton', label: 'Quarterly' }, 'type'), { role: 'menuButton' })
+  assert.deepEqual(await acted({ role: 'popUpButton', label: 'Frequency' }), { role: 'popUpButton', label: 'Frequency' }, 'a press or a click names it')
+  // What the helper names by a title or a caption alone keeps its name.
+  assert.deepEqual(await acted({ role: 'slider', label: 'Volume' }, 'set_value'), { role: 'slider', label: 'Volume' })
+  assert.deepEqual(await acted({ role: 'checkBox', label: 'Remember me' }, 'set_value'), { role: 'checkBox', label: 'Remember me' })
   // Keys aimed at an element type into it as `type` does, so the same holds.
   const keyed = async (reply: HelperReply) => {
     desktop.onAct = () => ({ method_used: 'ax', acted: reply })
