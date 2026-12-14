@@ -5,19 +5,34 @@ import ScreenCore
 
 let selfPid = getpid()
 
-/// Password managers and Apple Pay sheets stay hidden even if core forgets to say so.
-let builtinHidden: Set<String> = [
-  "com.1password.1password", "com.agilebits.onepassword7", "com.agilebits.onepassword-osx",
-  "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.Passwords.MenuBarExtra",
-  "com.apple.PassbookUIService", "com.apple.PassKit.PaymentAuthorizationUIExtension", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
-]
-
+/// The apps hidden from agents, as the request a thread is handling sees them: the built-in list (password managers,
+/// sign-in and payment sheets stay hidden whatever a client says) and the app rules that request states itself.
+/// HiddenRules reads them as core does. Nothing is kept: a request that states no rules is judged by the built-in
+/// list alone, so one client's rules never outlive its request and never decide for another client.
 final class HiddenApps {
-  private let lock = NSLock()
-  private var fromCore: Set<String> = []
-  func update(_ list: [String]?) { if let list { lock.withLock { fromCore = Set(list) } } }
-  func contains(_ bundle: String) -> Bool { !bundle.isEmpty && (builtinHidden.contains(bundle) || lock.withLock { fromCore.contains(bundle) }) }
-  var all: Set<String> { lock.withLock { fromCore.union(builtinHidden) } }
+  private static let key = "clara-screen.app-rules"
+  private let builtinOnly = HiddenRules()
+
+  /// Handles a request under the app rules it states, in two lists.
+  func judging<T>(_ r: Request, _ body: () throws -> T) rethrows -> T {
+    try with(HiddenRules(hidden: r.strings("hidden_bundles") ?? [], visible: r.strings("visible_bundles") ?? []), body)
+  }
+  /// Runs `body` with `rules` in force on this thread, then puts back what was in force before.
+  func with<T>(_ rules: HiddenRules, _ body: () throws -> T) rethrows -> T {
+    let values = Thread.current.threadDictionary, before = values[Self.key]
+    values[Self.key] = rules
+    defer { values[Self.key] = before }
+    return try body()
+  }
+  /// Work a request leaves running (a watch for an app that takes focus late) is still that request's: the returned
+  /// closure runs it under the rules in force here, on whatever thread it is called.
+  func carrying(_ work: @escaping () -> Void) -> () -> Void {
+    let rules = current
+    return { [self] in with(rules, work) }
+  }
+  /// The rules in force on this thread: a request's while it is handled, the built-in list otherwise.
+  var current: HiddenRules { Thread.current.threadDictionary[Self.key] as? HiddenRules ?? builtinOnly }
+  func contains(_ bundle: String) -> Bool { current.isHidden(bundle) }
 }
 let hiddenApps = HiddenApps()
 

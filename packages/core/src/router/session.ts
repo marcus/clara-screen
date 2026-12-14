@@ -402,6 +402,7 @@ export class DesktopSession {
     const helper = this.registry.helper
     if (helper) {
       helper.hiddenBundles = this.policy.hiddenBundles()
+      helper.visibleBundles = this.policy.visibleBundles()
       // A preference that is on by default: only an explicit `false`, here or in the policy file, switches it off.
       if (options.systemChrome !== undefined) helper.systemChrome = options.systemChrome
       else if (!this.policy.systemChrome) helper.systemChrome = false

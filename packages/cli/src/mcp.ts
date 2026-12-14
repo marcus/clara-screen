@@ -1013,7 +1013,10 @@ async function runTool(runtime: Runtime, name: string, args: Args): Promise<unkn
       }
       if (action !== 'show') throw bad('action is show, profiles or check')
       const binding = session.policy.profileFor(who)
-      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles: session.policy.bundleRules(), ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
+      // The user's rules in full, and the built-in hidden list by its keys alone: no rule replaces an entry on it.
+      const rules = session.policy.bundleRules()
+      const bundles = rules.filter(r => r.source === 'set'), builtinHidden = rules.filter(r => r.source === 'default').map(r => r.bundle)
+      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles, builtinHidden, ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     default: throw bad(`unknown tool ${name}`)
   }

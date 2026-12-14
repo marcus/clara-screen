@@ -1,7 +1,12 @@
 /**
  * The policy file. Read loosely so a hand edit cannot stop the service, but never loosely in the permissive
  * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
- * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`.
+ * reference becomes `readonly`, a missing effect becomes `deny`, an app written twice keeps the stricter of its two
+ * rules) and is named in `warnings`.
+ *
+ * What has no stricter reading is the exception, and stops the file as `bad_config`: an app rule whose key cannot
+ * be read. It names no app to be strict about, so read loosely it is the default instead of the rule that was
+ * meant: `com.*.vault` hides nothing.
  *
  * A key the file does not take stops it as `bad_config`: a misspelt rule has no stricter reading, only the
  * default. Read loosely, `defaultProfle` is the default profile and `bundels` hides nothing. A key that begins
@@ -10,7 +15,7 @@
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
 import { ScreenRefusal, refuseUnknownKeys } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundlePattern, insideHiddenDefaults, stricter } from './profiles.ts'
 import type { ActionClass, BundleAccess, Effect, PolicyConfig, RiskProfile } from './types.ts'
 
 export const POLICY_CONFIG_VERSION = 1
@@ -23,7 +28,14 @@ export interface ParsedPolicyConfig {
   migrated: boolean
 }
 
-const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/
+/**
+ * The key of an app rule: a bundle id, or the start of one followed by `*` for every app whose id starts with it.
+ * ASCII letters, digits, `.`, `-` and `_` only, the first a letter or digit. That is the documented alphabet of a
+ * bundle id and `_` besides, which macOS does not refuse and real ids carry. A letter outside ASCII is refused on
+ * purpose: JS and Swift lower-case a few of them differently (a capital sigma at the end of a word), and a rule
+ * has to read the same in core and in the helper.
+ */
+const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\*?$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const entries = (v: unknown): [string, unknown][] => isObject(v) ? Object.entries(v) : []
@@ -88,11 +100,31 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   }
 
   const bundles: Record<string, BundleAccess> = {}
+  // Bundle ids compare without regard to case, so one app can be written twice. How each is spelled in `bundles`,
+  // by the section it came from.
+  const spelled = { apps: new Map<string, string>(), bundles: new Map<string, string>() }
   // Legacy `apps` first, so a current `bundles` entry for the same app wins.
-  for (const [bundle, access] of [...entries(file.apps), ...entries(file.bundles)]) {
-    if (!BUNDLE.test(bundle)) { warnings.push(`app ${bundle} dropped: not a bundle id`); continue }
-    if (BUNDLE_ACCESS.includes(access as BundleAccess)) bundles[bundle] = access as BundleAccess
-    else { bundles[bundle] = 'hidden'; warnings.push(`app ${bundle} has unknown access ${String(access)}; hiding it`) }
+  for (const section of ['apps', 'bundles'] as const) for (const [bundle, value] of entries(file[section])) {
+    const pattern = bundlePattern(bundle)
+    // The engine refuses the same key. Dropped with a warning, a rule meant to hide an app would leave it open.
+    if (!pattern) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a * goes once, at the end of a bundle id`)
+    if (!BUNDLE.test(bundle)) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id is up to 255 ASCII letters, digits, ".", "-" and "_", and starts with a letter or digit`)
+    let access: BundleAccess = 'hidden'
+    if (BUNDLE_ACCESS.includes(value as BundleAccess)) access = value as BundleAccess
+    else warnings.push(`app ${bundle} has unknown access ${String(value)}; hiding it`)
+    // Kept as written, and said: the engine and the helper both ask the built-in list first.
+    if (access !== 'hidden' && insideHiddenDefaults(pattern)) warnings.push(`app ${bundle} stays hidden: it is on the built-in hidden list, which no rule opens`)
+    const key = bundle.toLowerCase(), twin = spelled[section].get(key)
+    if (twin !== undefined) {
+      // Twice in one section. The last one read used to win, and a save sorts the keys, so the answer could change.
+      bundles[twin] = stricter(bundles[twin]!, access)
+      warnings.push(`app ${bundle} is also written ${twin}; keeping the stricter of the two rules, ${bundles[twin]}`)
+      continue
+    }
+    const legacy = section === 'bundles' ? spelled.apps.get(key) : undefined
+    if (legacy !== undefined) delete bundles[legacy]
+    bundles[bundle] = access
+    spelled[section].set(key, bundle)
   }
 
   const bindings = (what: string, value: unknown): Record<string, string> => {

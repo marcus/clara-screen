@@ -220,6 +220,17 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
   assert.equal(port.of('lease_clear')[0]!.lease, 'L1')
 })
 
+test('the rules that keep an app visible ride with the hidden ones, each list only when it has entries', async () => {
+  const port = new MemoryHelper()
+  const client = new HelperClient(port)
+  await client.request('windows')
+  client.visibleBundles = ['com.apple.Passwords']
+  await client.request('windows')
+  client.hiddenBundles = ['com.example.*']
+  await client.request('windows')
+  assert.deepEqual(port.of('windows'), [{}, { visible_bundles: ['com.apple.Passwords'] }, { hidden_bundles: ['com.example.*'], visible_bundles: ['com.apple.Passwords'] }])
+})
+
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
   let seq = 0
   const port = new MemoryHelper((op, fields) => {

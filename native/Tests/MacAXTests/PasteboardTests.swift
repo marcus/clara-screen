@@ -29,7 +29,7 @@ final class PasteboardTests: XCTestCase {
     board.clearContents()
     board.setString("previous copy", forType: .string)
     _ = AX.pasteText("abc@example.test", on: board) { "Edit > Paste" }
-    XCTAssertEqual(board.string(forType: .string), "previous copy")
+    XCTAssertEqual(board.settledString("previous copy"), "previous copy")
   }
 
   func testCleanupPreservesANewerCopy() {
