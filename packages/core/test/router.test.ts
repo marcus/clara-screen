@@ -446,6 +446,13 @@ test('an intent target takes exactName as a named act does: the whole label of o
     assert.deepEqual([bad.error?.code, bad.error?.message, bad.triedBackends], ['bad_request', 'target: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree', []], JSON.stringify(target))
   }
   assert.equal((await router.drag(MAIL, 'Harbour line', { exactName: 'To', text: 'To' } as never)).error?.message, 'to: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree')
+  // Nor beside a hint, which is all a pointer model is given: it would act on the hint, and the name would go unread.
+  const hinted = [
+    await router.click(MAIL, { exactName: 'close' }, { count: 2, hint: 'the red dot' }),
+    await router.drag(MAIL, { exactName: 'From' }, 'To', { hint: 'the first field onto the second' }),
+    await router.scrollUntil(MAIL, { exactName: 'Harbour line' }, 'Sailing 40', { strategy: 'vla', hint: 'scroll the list down' }),
+  ]
+  assert.deepEqual(hinted.map(r => [r.error?.code, r.error?.message.split('. ')[0], r.triedBackends]), ['target', 'from', 'container'].map(key => ['bad_request', `${key}: exactName does not go with hint`, []]))
   assert.equal(desktop.calls.length, 0)
   assert.deepEqual([model.instructions, page.log], [[], []], 'a page and a pointer model are never asked for an exact name')
 })

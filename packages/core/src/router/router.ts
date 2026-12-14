@@ -106,6 +106,10 @@ type Looked = { ref: string; offscreen?: true }
 const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true])
 /** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
 const EXACT_NAME_ALONE = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
+/** A pointer model is given the hint and never the name, so the two together would act on whatever the hint finds. */
+const EXACT_NAME_OR_HINT = 'exactName does not go with hint. A pointer model aims by the hint and never reads the name: leave one of them out'
+/** The verbs with a route that hands the hint to a pointer model. */
+export const HINTED_VERBS: ReadonlySet<Intent['verb']> = new Set(['click', 'drag', 'scroll_until'])
 
 /**
  * A name that is not one element: several elements fit it, or no element has an exact name. Thrown where a route
@@ -475,6 +479,7 @@ export class IntentRouter {
       const s: Record<string, unknown> = aim === undefined ? {} : { ...spec(aim) }
       if (s.exactName === undefined) continue
       if (!filled(s.exactName) || (s.role !== undefined && !filled(s.role)) || Object.keys(s).some(k => k !== 'exactName' && k !== 'role' && s[k] !== undefined)) return `${key}: ${EXACT_NAME_ALONE}`
+      if (intent.hint && HINTED_VERBS.has(intent.verb)) return `${key}: ${EXACT_NAME_OR_HINT}`
     }
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
     if (intent.verb === 'drag' && (empty(intent.from) || empty(intent.to)) && !intent.hint) return 'drag needs from and to, or a hint for a pointer model'

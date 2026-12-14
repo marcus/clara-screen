@@ -19,7 +19,7 @@ import {
 import { InitialFocusRefusal, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
-import { vlaFocus } from '../../core/src/router/router.ts'
+import { HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
@@ -1131,6 +1131,10 @@ function intentNeeds({ verb, hint, text, path, targetText, ...intent }: Args): v
   const aims = (key: string): boolean => {
     const t = intent[key]
     return typeof t === 'string' ? !!t : isObject(t) && ['ref', 'exactName', 'name', 'text', 'role', 'selector', 'point', 'shotPoint', 'description'].some(part => t[part])
+  }
+  for (const key of ['target', 'from', 'to', 'container']) {
+    const t = intent[key]
+    if (hint && HINTED_VERBS.has(verb as Intent['verb']) && isObject(t) && t.exactName !== undefined) throw bad(`${key}: exactName does not go with hint. A pointer model aims by the hint and never reads the name: leave one of them out`)
   }
   if (verb === 'click' && !aims('target') && !hint) throw bad('click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model')
   if (verb === 'drag' && !(aims('from') && aims('to')) && !hint) throw bad('drag needs from and to, or a hint for a pointer model')

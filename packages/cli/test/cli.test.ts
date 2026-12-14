@@ -3750,6 +3750,13 @@ test('an intent target takes exactName in every spelling, and a name that fits s
     assert.equal(await said(target), `target: ${only}`, JSON.stringify(target))
   }
   assert.equal(await said({ exactName: 'Done', text: 'Done' }, 'to'), `to: ${only}`)
+  // Nor beside a hint: a pointer model would act on the hint, and the name would never be looked up.
+  const hinted = 'exactName does not go with hint. A pointer model aims by the hint and never reads the name: leave one of them out'
+  assert.equal((await refusal(callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'exactName:close', count: 2, hint: 'the red dot' }))).message, `target: ${hinted}`)
+  assert.equal((await refusal(callTool(rt, 'desktop_intent', { verb: 'drag', window: 11, from: 'Card', to: { exactName: 'Done' }, hint: 'the card onto the last column' }))).message, `to: ${hinted}`)
+  assert.equal((await refusal(callTool(rt, 'desktop_intent', { verb: 'scroll_until', window: 11, container: { exactName: 'Sailings' }, targetText: 'Sailing 40', hint: 'scroll the list down' }))).message, `container: ${hinted}`)
+  const hintedLate = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { exactName: 'close' }, hint: 'the red dot' } }] }))
+  assert.equal(hintedLate.message, `steps[1]: target: ${hinted}`)
   assert.equal(await said({ exactName: 'close', rol: 'AXButton' }), 'target does not take rol (did you mean role?). It takes ref, role, name, exactName, text, selector, point, shotPoint, description, shot, x, y')
   const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { exactName: 'close', name: 'close' } } }] }))
   assert.equal(batch.message, `steps[1]: target: ${only}`)
@@ -3760,6 +3767,10 @@ test('an intent target takes exactName in every spelling, and a name that fits s
   // The help and the tool table say so.
   assert.match((await run('help')).out, /exactName:Go Back/)
   assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /\{exactName, role\?\}.*error\.detail\.candidates|error\.detail\.candidates.*\{exactName, role\?\}/)
+  // A hint beside an exact name is read by nothing where no pointer model takes the verb: a field is set by its name.
+  const before2 = helper.of('act').length
+  const field = await callTool(rt, 'desktop_intent', { verb: 'set_field', window: 11, target: { exactName: 'close' }, text: 'Quay 4', hint: 'the last field' }) as any
+  assert.deepEqual([field.ok, helper.of('act').length - before2], [true, 1])
   rt.session.close()
 })
 
