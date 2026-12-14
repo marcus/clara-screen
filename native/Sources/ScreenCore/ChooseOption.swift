@@ -84,6 +84,12 @@ public protocol OptionDriver: AnyObject {
   var truncated: Bool { get }
   /// Whether the option at `index` of the last `options()` reads as chosen.
   func isChosen(_ index: Int) -> Bool
+  /// Whether the option at `index` of the last `options()` can no longer come to read as chosen: it has no chosen
+  /// state of its own, as a menu item has none, or the list it was read from is gone.
+  func isSpent(_ index: Int) -> Bool
+  /// Whether the control is no longer there to be read. A choice can take it away, as a select does that leaves
+  /// its page. Not so while its app is only slow to answer.
+  var gone: Bool { get }
   /// Whether the entry at `index` of the last `options()` is disabled: an option that cannot be chosen now, or the
   /// title of a group of options, which an open menu lists in the same way.
   func isDisabled(_ index: Int) -> Bool
@@ -127,6 +133,8 @@ public extension OptionDriver {
   var unlisted: ScreenError? { nil }
   var listedNothing: ScreenError? { nil }
   func isDisabled(_ index: Int) -> Bool { false }
+  func isSpent(_ index: Int) -> Bool { false }
+  var gone: Bool { false }
 }
 
 public enum OptionFlow {
@@ -421,6 +429,11 @@ public enum OptionFlow {
           break
         }
         if waited >= 800 { break }
+        // Nothing is left that could come to read as chosen, so nothing more is waited for. The option's row
+        // cannot. And the control cannot either: it does not say what it is on and its field shows the option's
+        // own name to the letter, which is no word of the control's here (this call typed it, or the field showed
+        // it before); or the control went away with the choice, as a select does that leaves its page.
+        if d.isSpent(i), (now.isEmpty && text == label) || d.gone { break }
         d.pause(100); waited += 100
       }
       if !out.verified {
@@ -707,6 +720,25 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     let shown = shownNow()
     if OptionMatch.isCurrent(shown, label) { return true }
     return !found.contains { OptionMatch.isCurrent(shown, $0.label) }
+  }
+
+  /// A menu item has no chosen state of its own. A row of a list that came up for this call has none once that
+  /// list is gone: a browser may go on answering for the row, with what it read when the list was up. A row of a
+  /// list that is the control stays.
+  func isSpent(_ index: Int) -> Bool {
+    guard rowsSelect, found.indices.contains(index) else { return true }
+    return source != .ownList && !listShowing()
+  }
+
+  /// The control's app says that the element is gone, or what answers in its place is no longer the control: an
+  /// element of another role, as is left of one whose page went away with the choice. An app that does not answer
+  /// in time still has the control, and so does one that answers for it as before.
+  var gone: Bool {
+    switch platform.liveInfo(element) {
+    case .gone: return true
+    case .ok(let now): return now.role != role
+    case .denied, .unresponsive: return false
+    }
   }
 
   /// The menu items under an element, in the menu's order: an open menu's choices, or the ones a pop-up button
@@ -1150,7 +1182,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     func took(_ way: String) {
       left()
       sent = true; how = way
-      _ = settle(500, chosen)
+      _ = settle(500, { chosen() || self.gone })
     }
     func press(_ target: P.Element) throws {
       try hooks.willSend()

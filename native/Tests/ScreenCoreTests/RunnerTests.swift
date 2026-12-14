@@ -234,7 +234,12 @@ final class FakeMac: Platform {
   func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)") }
   func finishCursor(agent: Agent, interrupted: Bool) { cursorInterruptions.append(interrupted) }
   var onPause: (() -> Void)?
-  func pause(_ seconds: Double) { onPause?() }
+  /// Every pause in order, by its length in seconds: what was waited for, and how long. Kept under a lock: a test
+  /// that leaves the runner's late-focus watch running has that watch pause on a thread of its own.
+  var paused: [Double] { pauseLock.withLock { pauses } }
+  private var pauses: [Double] = []
+  private let pauseLock = NSLock()
+  func pause(_ seconds: Double) { pauseLock.withLock { pauses.append(seconds) }; onPause?() }
   /// Menu items by key equivalent; a hit is logged and its path returned.
   var menu: [(MenuShortcut, String)] = []
   var unpressedMenu: FakeAX?
