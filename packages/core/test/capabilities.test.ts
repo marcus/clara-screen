@@ -179,6 +179,13 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
     ['no_window', 42, { x: 10, y: 20, width: 300, height: 200 }, 'Audacity', 'Export', 'look', false])
   const partial = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_changed', combos_sent: 2 })
   assert.deepEqual([partial.retryable, partial.detail?.reason, partial.detail?.combosSent], [false, 'focus_changed', 2])
+  // How much of a typed text arrived reaches the caller as lengths, and so does a click that went out to focus the field.
+  const short = refusalFromHelper({ error: 'failed', retryable: false, reason: 'value_mismatch', detail: 'the field changed', expected_length: 15, actual_length: 9, typed_length: 12, typed_chars: 12 })
+  assert.deepEqual([short.detail?.reason, short.detail?.expectedLength, short.detail?.actualLength, short.detail?.typedLength, short.detail?.typedChars], ['value_mismatch', 15, 9, 12, 12])
+  const notHere = refusalFromHelper({ error: 'needs_foreground', retryable: true, reason: 'focus_elsewhere', focus_click: true })
+  assert.deepEqual([notHere.code, notHere.retryable, notHere.detail?.reason, notHere.detail?.focusClick], ['needs_foreground', true, 'focus_elsewhere', true])
+  const wrongKind = refusalFromHelper({ error: 'failed', expected_length: 'Window seat', actual_length: null, focus_click: 'yes' })
+  assert.deepEqual([wrongKind.detail?.expectedLength, wrongKind.detail?.actualLength, wrongKind.detail?.focusClick], [undefined, undefined, undefined], 'only a number is a length, so text cannot ride in its place')
   const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })
   assert.deepEqual([badKey.code, badKey.detail?.reason, badKey.detail?.index, badKey.detail?.count, badKey.detail?.sent, badKey.detail?.grammar],
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])

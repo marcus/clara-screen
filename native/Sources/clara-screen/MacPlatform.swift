@@ -378,6 +378,25 @@ final class MacPlatform: Platform {
     let el = fw as! AXUIElement
     return AX.windowID(el) == w.id || AX.owningWindowID(el) == w.id
   }
+  /// What the app says about its keyboard focus by window, asked when it names no focused window (KeyTarget.resolve).
+  /// An element in a sheet or a dialog counts as its owner's, as `elementWindowID` has it; one in a menu or a
+  /// popover has no window to give. The windows on screen are the ones an agent is shown.
+  func keyFocus(pid: Int32) -> KeyFocus {
+    let app = AX.app(pid)
+    func read(_ attribute: String, _ window: (AXUIElement) -> UInt32?) -> WindowReading {
+      var value: AnyObject?
+      let code = AXUIElementCopyAttributeValue(app, attribute as CFString, &value).rawValue
+      return WindowReading.read(code: code, window: AX.element(value).flatMap(window))
+    }
+    let displays = Windows.displayFrames()
+    let onScreen = Windows.raw([.optionOnScreenOnly, .excludeDesktopElements]).filter {
+      $0.pid == pid && $0.onscreen && $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40
+        && Windows.isAppWindow($0, displays: displays)
+    }.map(\.id)
+    return KeyFocus(element: read(kAXFocusedUIElementAttribute) { self.elementWindowID(El(e: $0)) },
+                    focused: read(kAXFocusedWindowAttribute, AX.windowID), main: read(kAXMainWindowAttribute, AX.windowID),
+                    onScreen: onScreen)
+  }
   func activate(pid: Int32) -> Bool { Focus.activate(pid) }
   func raise(window w: WindowInfo) -> Bool {
     if w.systemChrome { return false }

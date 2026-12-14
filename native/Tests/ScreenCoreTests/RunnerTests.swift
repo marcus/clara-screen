@@ -105,7 +105,13 @@ final class FakeMac: Platform {
   var openMenuElement: String?
   func openMenu(window: WindowInfo) -> String? { log.append("open-menu?"); return openMenuElement }
   var onFocus: ((String) -> Void)?
-  func setFocused(_ e: String) -> Bool { log.append("focus \(e)"); onFocus?(e); if stealFocusOnFocus { front = 200 }; return true }
+  /// Elements that refuse an AXFocused write, as custom editors and some web inputs do.
+  var refusesFocus: Set<String> = []
+  func setFocused(_ e: String) -> Bool {
+    log.append("focus \(e)")
+    if refusesFocus.contains(e) { return false }
+    onFocus?(e); if stealFocusOnFocus { front = 200 }; return true
+  }
   func setSelected(_ e: String) -> Bool { log.append("select \(e)"); return true }
   func value(_ e: String) -> String? { nodes[e]?.secure == true ? nil : values[e] }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
@@ -126,6 +132,9 @@ final class FakeMac: Platform {
   var ownsFocused = false
   func focusedWindow(pid: Int32) -> UInt32? { keyWindow }
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { keyWindow == w.id || ownsFocused }
+  /// What the app says about its focus by window when it names no focused window; nil is an app that cannot be read.
+  var keyFocusReply: KeyFocus?
+  func keyFocus(pid: Int32) -> KeyFocus { keyFocusReply ?? .unreadable }
   var raiseTakesKey = true
   var activateWorks = true                    // false: the app never comes forward
   func activate(pid: Int32) -> Bool { log.append("activate \(pid)"); if activateWorks { front = pid }; return activateWorks }
@@ -564,12 +573,20 @@ final class RunnerTests: XCTestCase {
     XCTAssertNil(r["raised"])
   }
 
-  func testTypingFallsBackToInsertingTextWhenKeysDidNothing() throws {
+  func testKeysThatLeftTheFieldAsItWasAreAMissAndNothingFollowsThem() throws {
     mac.values["field"] = "draft"
-    let r = try act(.type, ref("field")) { $0.text = " more" }
-    XCTAssertEqual(r["fallback"] as? String, "insert_text")
-    XCTAssertEqual(mac.values["field"], "draft more")
-    XCTAssertEqual(mac.posted.count, 10, "five characters, down and up")
+    mac.onPaste = { _ in XCTFail("nothing is pasted after keys that may have landed elsewhere"); return "Edit > Paste" }
+    var e: ScreenError?
+    XCTAssertThrowsError(try act(.type, ref("field")) { $0.text = " more" }) { e = $0 as? ScreenError }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.retryable, false, "the keys went, so the same call is not safe to send again")
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 5)
+    XCTAssertFalse(e?.detail.contains("more") ?? true, "typed text is never repeated")
+    XCTAssertEqual(mac.values["field"], "draft")
+    XCTAssertEqual(mac.posted.count, 10, "five characters, down and up, once")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("insert ") || $0.hasPrefix("paste ") || $0.hasPrefix("replace-selection ") },
+                   "no second path carries the text")
   }
 
   func testUserClickingTheWindowCancelsTheActionInFlight() throws {

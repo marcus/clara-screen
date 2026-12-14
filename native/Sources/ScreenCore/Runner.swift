@@ -152,6 +152,9 @@ public protocol Platform: AnyObject {
   func frontmostWindow(pid: Int32) -> UInt32?
   /// True when the app's focused window is `w` itself or an attached sheet owned by `w`.
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool
+  /// What the app says about its keyboard focus by window, for an app that names no focused window: the window of
+  /// its focused element, its focused and main windows, and its windows on screen (KeyTarget.resolve).
+  func keyFocus(pid: Int32) -> KeyFocus
   func activate(pid: Int32) -> Bool
   func raise(window: WindowInfo) -> Bool
   func pointer() -> CGPoint
@@ -280,6 +283,7 @@ public extension Platform {
   func frontmostWindow(pid: Int32) -> UInt32? { nil }
   func finishCursor(agent: Agent, interrupted: Bool) {}
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
+  func keyFocus(pid: Int32) -> KeyFocus { .unreadable }
   func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {
     pasteText(text, pid: pid)
   }
@@ -589,7 +593,6 @@ public final class Runner<P: Platform> {
     var extra: JSON = [:]
     var typeTarget: (element: P.Element, before: String?)?
     var pastedType = false
-    var attemptedTypePaste = false
     var menuItems: [String?] = []   // per key combination: the menu item it pressed, or nil when sent as events
     let pointerBefore = foreground ? platform.pointer() : nil
 
@@ -860,7 +863,6 @@ public final class Runner<P: Platform> {
         try checkKeyWindow(w)
         typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: false, start: start, foreground: false, d)
-        attemptedTypePaste = paste.attempted
         if paste.pasted {
           pastedType = true
           methodUsed = "ax_menu"; extra["fallback"] = "paste"
@@ -884,11 +886,10 @@ public final class Runner<P: Platform> {
         extra["focus_click"] = true
       }
       d.left = true
-      if let element, !platform.setFocused(element) { throw ScreenError(.failed, "the element refused focus") }
+      if let element { try focusForKeys(a, w, element, elementInfo, start: start, foreground: false, d, &extra) }
       if a.op == .type {
         typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: false, d)
-        attemptedTypePaste = paste.attempted
         if paste.pasted {
           pastedType = true
           methodUsed = "ax_menu"; extra["fallback"] = "paste"
@@ -921,11 +922,13 @@ public final class Runner<P: Platform> {
       if let element, a.op == .type || a.op == .keys { _ = platform.setFocused(element) }
       // Put the pointer back, unless the user has taken the mouse meanwhile.
       defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
+      if let element, Self.confirmsFocus(a, elementInfo) {
+        try focusForKeys(a, w, element, elementInfo, start: start, foreground: true, d, &extra)
+      }
       probeBefore()
       if a.op == .type {
         typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: true, d)
-        attemptedTypePaste = paste.attempted
         if paste.pasted {
           pastedType = true
           extra["fallback"] = "paste"
@@ -953,10 +956,12 @@ public final class Runner<P: Platform> {
       platform.pause(a.settle)
     }
 
-    // Typing by events into a text field: on a ref, if its value did not change, try AXSelectedText, then
-    // clipboard-preserving Edit > Paste (never for secure fields). When char-by-char events did change the field,
-    // check readback for corruption (such as macOS Text Replacement expanding mid-stream), repairing via selection
-    // when empty or failing honestly with value_mismatch.
+    // Typing by events into a text field is read back. Once the keys have gone nothing else carries the text: an
+    // insert or a paste on top of keys that left the field as it was could land the text twice. A one-line field
+    // always shows what is typed into it, so one that reads as before is a miss and the caller reads the window; a
+    // text area need not (a terminal, a code editor), so it stays no_effect. When the keys did change the field,
+    // the readback is checked for corruption (such as macOS Text Replacement expanding mid-stream, or dropped
+    // keys), repairing via selection when it was empty or failing honestly with value_mismatch.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
     if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
        !text.contains(where: Self.movesFocus), let target = typeTarget, let before = target.before {
@@ -964,28 +969,21 @@ public final class Runner<P: Platform> {
       if stillSameTarget {
         var after = platform.value(target.element)
         func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
-        if plan == .focusThenEvents, let element {
-          if unchanged(), platform.insertText(element, text) == .ok {
-            methodUsed = "ax"; extra["fallback"] = "insert_text"
-            after = platform.value(element)
-          }
-          if unchanged(), a.method == .auto, !attemptedTypePaste,
-             (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
-            methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
-            after = platform.value(element)
-          }
+        if d.typed > 0, unchanged(), !TypedReadback.holds(before, text), mirrorsTyping(target.element, elementInfo) {
+          // A slow app gets half a second to show the keys before they count as lost.
+          after = waitForChange(target.element, from: before) ?? after
+          if unchanged() { throw Self.typedNowhere(pasted: false) }
         }
         if (methodUsed == "event" || methodUsed == "foreground"),
            let current = after, !unchanged(),
-           Self.isCorruptedTypeReadback(before: before, text: text, after: current) {
+           let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "") {
           if before.isEmpty, a.method != .event,
              platform.replaceTextViaSelection(target.element, text) == .ok, waitForText(target.element, text) {
             if !foreground { methodUsed = "ax"; extra["fallback"] = "selected_text" }
             extra["repaired"] = true
             after = platform.value(target.element)
           } else {
-            let maxExpected = before.isEmpty ? nil : Self.normalizeLineEnds(before).count + Self.normalizeLineEnds(text).count
-            throw Self.valueMismatch(expected: text, actual: current, maxExpected: maxExpected)
+            throw Self.valueMismatch(expected: text, actual: current, wrong)
           }
         }
         if after != nil { axEffect = unchanged() ? .noEffect : .changed }
@@ -1620,7 +1618,7 @@ public final class Runner<P: Platform> {
   /// Moves keyboard focus into a text field of a window that is not key, with a window-targeted click at its middle.
   /// Only a plain text field, and only when that field (not a button, link or send control over it) is what is under
   /// the point in this window. True when the click went.
-  private func focusFieldByClick(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, _ d: Delivery) throws -> Bool {
+  private func focusFieldByClick(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, foreground: Bool = false, _ d: Delivery) throws -> Bool {
     guard AXTree.textRoles.contains(info.role), !info.secure, let f = info.frame else { return false }
     let p = WindowSpace.center(f)
     guard w.frame.contains(p) else { return false }
@@ -1633,9 +1631,54 @@ public final class Runner<P: Platform> {
     d.left = true
     _ = platform.setFocused(e)
     var c = a; c.op = .click; c.button = .left; c.count = 1; c.mods = []
-    try sendPointer(c, w, p, start: start, foreground: false, d)
+    try sendPointer(c, w, p, start: start, foreground: foreground, d)
     platform.pause(0.1)
     return true
+  }
+
+  /// Gets the keyboard onto the text field a `type` names before any key goes, and notes in the reply how it got
+  /// there. The app's own answer decides (FocusStep.next). A field it already names as its focus is typed into with
+  /// nothing written, since Safari comes forward for a moment on every AXFocused write to a web field. Otherwise the
+  /// field is focused through accessibility, and clicked at its middle when it refuses that or the app goes on
+  /// naming another element. An app that still names another element gets no keys. `focus_confirmed: false` in the
+  /// reply means the app did not name the field (it named nothing, or only something the field is inside), so the
+  /// keys went on the strength of the write or the click alone.
+  /// Anything else keeps the old rule (`confirmsFocus`): focus it, and fail if it refuses.
+  private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
+                            foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
+    guard Self.confirmsFocus(a, info), let info else {
+      if !platform.setFocused(e) { throw ScreenError(.failed, "the element refused focus") }
+      return
+    }
+    var wrote: Bool?
+    var clicked = extra["focus_click"] != nil
+    var under: [P.Element]?
+    var focus = fieldFocus(e, pid: w.pid, under: &under)
+    while true {
+      switch FocusStep.next(focus, wrote: wrote, clicked: clicked) {
+      case .type:
+        if focus != .onField {
+          extra["focus_confirmed"] = false
+          // An app that names nothing was not waited for: give the write a moment to land.
+          if focus == .unknown, wrote == true, !clicked { platform.pause(0.05) }
+        }
+        return
+      case .axFocus:
+        let took = platform.setFocused(e)
+        wrote = took
+        focus = took ? settledFieldFocus(e, pid: w.pid, under: &under) : fieldFocus(e, pid: w.pid, under: &under)
+      case .click:
+        guard try focusFieldByClick(a, w, e, info, start: start, foreground: foreground, d) else {
+          if wrote == false { throw ScreenError(.failed, "the element refused focus") }
+          throw focusElsewhere(w, info, foreground: foreground, clicked: clicked)
+        }
+        clicked = true
+        extra["focus_click"] = true
+        focus = settledFieldFocus(e, pid: w.pid, under: &under)
+      case .refuse:
+        throw focusElsewhere(w, info, foreground: foreground, clicked: clicked)
+      }
+    }
   }
 
   func point(_ t: Target?, element: NodeInfo?, window w: WindowInfo) throws -> CGPoint? {
@@ -1736,8 +1779,10 @@ public final class Runner<P: Platform> {
 
   /// Reserve proactive paste for likely replacement triggers and non-ASCII input. Ordinary typing should
   /// leave clipboard history alone and avoid bracketed paste in terminals.
-  /// Returns `pasted: true` when paste was delivered (either confirmed changed, replaced an identical selection,
-  /// or unreadable so events must not double-send), or `pasted: false` when events should run instead.
+  /// Returns `pasted: true` when paste was pressed (confirmed changed, replaced an identical selection, unreadable,
+  /// or not shown by a text area: events must not double-send), or `pasted: false` when events should run instead:
+  /// no paste was pressed. One that was pressed and does not show in a one-line field throws, and keys never follow
+  /// a pressed paste.
   private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: (element: P.Element, before: String?)?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
     guard a.op == .type, a.method != .event, !w.systemChrome, let target,
@@ -1760,21 +1805,13 @@ public final class Runner<P: Platform> {
       if Self.normalizeLineEnds(before).contains(Self.normalizeLineEnds(text)) {
         return (true, true, path, false)
       }
-      return (true, false, nil, nil)
+      // The paste was pressed and the field does not show it. A one-line field would have: the paste went to
+      // whatever has the keyboard, or nowhere. A text area need not show it. Either way no key follows it, since
+      // keys sent now would go where the paste went.
+      if mirrorsTyping(target.element, nil) { throw Self.typedNowhere(pasted: true) }
+      return (true, true, path, false)
     }
     return (true, true, path, nil)
-  }
-
-  /// Whether char-by-char typing into a text field produced corrupted readback (such as macOS Text Replacement
-  /// expanding a trigger mid-stream and appending the remaining characters). For an empty field, the whole value
-  /// must match `text`; for a non-empty field where caret/selection is unknown, growing by more characters than
-  /// `text` proves mid-stream expansion.
-  static func isCorruptedTypeReadback(before: String, text: String, after: String) -> Bool {
-    let normAfter = normalizeLineEnds(after)
-    let normText = normalizeLineEnds(text)
-    if before.isEmpty { return normAfter != normText }
-    let normBefore = normalizeLineEnds(before)
-    return normAfter.count > normBefore.count + normText.count
   }
 
   /// Honest failure when a text field's readback does not match what was written. Never includes the text itself.
@@ -1995,8 +2032,9 @@ public final class Runner<P: Platform> {
       // Typing into wherever the app's focus is, rather than a named field, never starts in a password field.
       if element == nil, platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
       var moved = false
-      for ch in a.text ?? "" {
-        if moved { try checkContinuation() }
+      for (i, ch) in (a.text ?? "").enumerated() {
+        // Every few characters too: a dialog that opens midway takes the keyboard without a Tab or Return.
+        if TypingWatch.looks(before: i, afterFocusMove: moved) { try checkContinuation() }
         // A key that went down always comes up, even when the action is cancelled between them.
         for k in Keys.textEvents(String(ch)) {
           if k.down { try post(.key(k), w, start, a, foreground: foreground, d); d.typed += 1 }
@@ -2067,7 +2105,7 @@ public final class Runner<P: Platform> {
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
   /// typing never lands in another window of the same app, perhaps the one the user is typing in.
   private func checkKeyWindow(_ w: WindowInfo) throws {
-    guard let k = platform.focusedWindow(pid: w.pid) else {
+    guard let k = platform.focusedWindow(pid: w.pid) ?? keyWindowByLadder(w) else {
       throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true")
     }
     if k != w.id, !platform.ownsFocusedWindow(w) {

@@ -32,6 +32,13 @@ For right-side status items (`NSStatusItem` or tray icons), including apps with 
 
 If a background action reports `targetAlreadyFront`, the app was already in front during user activity. Check focus before sending more input.
 
+## Type into a field
+
+- Name the field: `desktop_act` with `act: "type"` and its ref. No key is sent until the app names that field as its keyboard focus. `reason: "focus_elsewhere"` means an address bar or another input kept the keyboard and nothing was typed. Retry with `method: "foreground"`.
+- A `type` with no target goes to whatever holds the window's keyboard focus. Use it only when you know what that is.
+- Do not send the text again after `reason: "delivery_unknown"` (it went out and the field reads as before), `"value_mismatch"` (the field changed and does not hold it; the detail has lengths) or `"focus_changed"` (another window took the keyboard; `typedChars` says how far it got). Read the window first.
+- A terminal or a code editor can keep typed text out of its accessibility value, so `effect: "no_effect"` or `"unknown"` after typing there proves nothing. Check with `desktop_look`.
+
 ## Hold focus for dependent steps
 
 Native drags need `foreground`. Background menus that return `needs_foreground`, inline Finder rename and some Electron or web controls can need it too. Check policy before taking focus.

@@ -296,10 +296,13 @@ final class TextReplacementTests: XCTestCase {
     var pasted: [String] = []
     mac.onPaste = { text in pasted.append(text); return "Edit > Paste" }
     mac.values["field"] = ""
+    mac.onPost = { [unowned self] ev in
+      if case .key(let k) = ev, k.down, let s = k.unicode { self.mac.values["field", default: ""] += s }
+    }
 
     // 1. Single character never uses paste proactively.
     _ = try act(.type, ref("field")) { $0.text = "@" }
-    XCTAssertTrue(pasted.isEmpty, "single-char type should not paste proactively when events change or are followed by insert")
+    XCTAssertTrue(pasted.isEmpty, "single-char type should not paste proactively: the key carries it")
     XCTAssertFalse(mac.posted.isEmpty)
 
     // 2. Focus-moving keys (Tab/Return) never use paste.
@@ -312,9 +315,6 @@ final class TextReplacementTests: XCTestCase {
     // 3. Explicit method: .event respects raw key events and never uses paste.
     mac.posted = []
     pasted = []
-    mac.onPost = { [unowned self] ev in
-      if case .key(let k) = ev, k.down, let s = k.unicode { self.mac.values["field", default: ""] += s }
-    }
     mac.values["field"] = ""
     let raw = try act(.type, ref("field")) { $0.method = .event; $0.text = "abc@example.test" }
     XCTAssertEqual(raw["method_used"] as? String, "event")

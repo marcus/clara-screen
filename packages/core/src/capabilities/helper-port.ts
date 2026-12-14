@@ -83,6 +83,11 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.reason === 'string' ? { reason: message.reason } : {}),
       ...(typeof message.combos_sent === 'number' ? { combosSent: message.combos_sent } : {}),
       ...(typeof message.typed_chars === 'number' ? { typedChars: message.typed_chars } : {}),
+      // How much of a text arrived, as lengths. The text itself never rides on a refusal.
+      ...(typeof message.expected_length === 'number' ? { expectedLength: message.expected_length } : {}),
+      ...(typeof message.actual_length === 'number' ? { actualLength: message.actual_length } : {}),
+      ...(typeof message.typed_length === 'number' ? { typedLength: message.typed_length } : {}),
+      ...(message.focus_click === true ? { focusClick: true } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(typeof message.window === 'number' ? { window: message.window } : {}),
       ...(message.frame && typeof message.frame === 'object' ? { frame: frameOf(message.frame) } : {}),

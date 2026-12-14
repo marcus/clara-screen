@@ -343,7 +343,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "iams again")
   }
 
-  func testPasteFallbackRunsWhenEventsAndInsertAreIgnoredNeverForSecureFields() throws {
+  func testPasteFallbackRunsForAnIgnoredWriteNeverAfterTypedKeysOrForSecureFields() throws {
     mac.values["field"] = "old"
     mac.ignoreSetValue = true
     mac.menu = [(MenuShortcut(char: "A"), "Edit > Select All")]
@@ -354,13 +354,14 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["menu_item"] as? String, "Edit > Paste")
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertEqual(mac.values["field"], "iams")
-    // Also works for focusThenEvents type when both events and insertText leave the value unchanged.
+    // A type whose keys left the field as it was is not pasted on top: the keys may have landed somewhere else.
     mac.values["field"] = ""
-    mac.insertResult = .unsupported("AXError -25205")
-    let t = try act(.type, "field") { $0.text = "chobani" }
-    XCTAssertEqual(t["method_used"] as? String, "ax_menu")
-    XCTAssertEqual(t["fallback"] as? String, "paste")
-    XCTAssertEqual(t["effect"] as? String, "changed")
+    mac.log = []
+    XCTAssertThrowsError(try act(.type, "field") { $0.text = "chobani" }) {
+      XCTAssertEqual(($0 as? ScreenError)?.extra["reason"] as? String, "delivery_unknown")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste ") || $0.hasPrefix("insert ") })
+    XCTAssertEqual(mac.values["field"], "")
     // Secure fields never touch the pasteboard.
     mac.log = []
     _ = try act(.setValue, "pw") { $0.text = "secret" }
