@@ -564,18 +564,20 @@ async function lookForBlocker(runtime: Runtime, window: unknown): Promise<Blocke
 
 /**
  * A failed step says all of a blocker that is up, whatever its tool and whatever was said before: the step may have
- * failed because of it, and a failed batch must not leave it to an earlier step that said its kind alone. The
- * session has looked already for an intent, whose result holds all of it once what a shortened one left out is put
- * back, and for an act it failed or refused mid-act, whose error names it. Any other failure (a read that was
- * refused, an act the batch failed for lack of effect, a window that did not move) is looked at here, once, and
- * the blocker goes in the step's error detail, where a refused act has it, or beside a result that has no error.
+ * failed because of it, and a failed batch must not leave it to an earlier step that said its kind alone. Three
+ * kinds of step have been looked at by their own call and are not looked at again: an intent, whose result holds
+ * all of it once what a shortened one left out is put back, an act that answers `ok: false` or was refused mid-act,
+ * whose error names it, and a pointer model call with a run that did not finish. Any other failure is looked at
+ * here: a read that was refused, a step the batch failed for lack of effect, and a result of any other tool that
+ * says it failed and names none, so that a tool cannot fail a batch and leave what is in the way unsaid. The
+ * blocker goes in the step's error detail, where a refused act has it, or beside a result that has no error.
  */
 async function blockerOnFailedStep(runtime: Runtime, entry: BatchStepResult, window: unknown): Promise<BatchStepResult> {
   const result = isObject(entry.result) ? entry.result : undefined
   const whole = result && BLOCKER_LEFT_OUT.get(result)
   if (whole) { result.blocker = whole; tellBlocker(runtime, whole) }
   if (isObject(result?.blocker) || namesBlocker(result?.error) || namesBlocker(entry.error)) return entry
-  if (result && (entry.tool === 'desktop_intent' || (entry.tool === 'desktop_act' && result.ok === false))) return entry
+  if (result && (entry.tool === 'desktop_intent' || ((entry.tool === 'desktop_act' || entry.tool === 'desktop_vla') && toolFailed(entry.tool, result)))) return entry
   const blocker = await lookForBlocker(runtime, entry.window ?? window)
   if (!blocker) return entry
   return entry.error ? { ...entry, error: naming(entry.error, blocker) } : result ? { ...entry, result: { ...result, blocker } } : entry
@@ -817,7 +819,9 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     case 'desktop_vla': {
       const results = await session.vla(caller, { window: windowOf(args), ...vlaControls(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
-      return { results, ...vlaFocus(results) }
+      // A run that did not finish is a failed result, and like any other it says what a person must clear.
+      const blocker = results.some(run => run.ok === false) ? await lookForBlocker(runtime, args.window) : undefined
+      return { results, ...vlaFocus(results), ...(blocker ? { blocker } : {}) }
     }
     case 'desktop_open': {
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')

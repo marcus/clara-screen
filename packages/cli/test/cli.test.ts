@@ -1347,11 +1347,22 @@ test('a failed result says all of a blocker that is up, whatever was said before
   assert.deepEqual([act.ok, act.error?.code, act.error?.detail?.blocker], [false, 'no_effect', whole])
   const moved = await call('desktop_window', { window: 11, width: 500 })
   assert.deepEqual([moved.ok, moved.blocker, toolFailed('desktop_window', moved)], [false, whole, true])
-
-  // In a batch the step that failed says it, and the steps that passed keep to the kind. An intent or an act the
-  // session failed has been looked at once and is not looked at again.
-  const step = { tool: 'desktop_intent', args: click }
+  // So does a pointer model call with a run that did not finish, beside its results. One whose runs finished is not looked at.
+  const runs = rt.session.vla.bind(rt.session)
+  const point = { window: 11, instruction: 'Press Save' }
+  rt.session.vla = async () => [{ ok: false } as never]
   let seen = looks()
+  const run = await call('desktop_vla', point)
+  assert.deepEqual([run.blocker, toolFailed('desktop_vla', run), looks() - seen], [whole, true, 1])
+  rt.session.vla = async () => [{ ok: true } as never]
+  seen = looks()
+  assert.deepEqual([(await call('desktop_vla', point)).blocker, looks() - seen], [undefined, 0])
+  rt.session.vla = async () => [{ ok: false } as never]
+
+  // In a batch the step that failed says it, and the steps that passed keep to the kind. A step whose own result
+  // says it failed has been looked at once and is not looked at again.
+  const step = { tool: 'desktop_intent', args: click }
+  seen = looks()
   const second = await batch([step, { tool: 'desktop_intent', args: { ...click, expect: unmet } }])
   assert.deepEqual([second.ok, said(second), looks() - seen], [false, [[true, undefined, kind, undefined], [false, 'no_effect', whole, undefined]], 2])
   const last = await batch([step, step], { expect: unmet })
@@ -1359,8 +1370,12 @@ test('a failed result says all of a blocker that is up, whatever was said before
   seen = looks()
   const pressed = await batch([step, { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3', expect: unmet } }])
   assert.deepEqual([pressed.ok, said(pressed), looks() - seen], [false, [[true, undefined, kind, undefined], [false, 'no_effect', undefined, whole]], 2])
+  seen = looks()
   const resized = await batch([step, { tool: 'desktop_window', args: { window: 11, width: 500 } }])
-  assert.deepEqual([resized.ok, said(resized)], [false, [[true, undefined, kind, undefined], [false, undefined, whole, undefined]]])
+  assert.deepEqual([resized.ok, said(resized), looks() - seen], [false, [[true, undefined, kind, undefined], [false, undefined, whole, undefined]], 2])
+  seen = looks()
+  const model = await batch([step, { tool: 'desktop_vla', args: point }])
+  assert.deepEqual([model.ok, said(model), looks() - seen], [false, [[true, undefined, kind, undefined], [false, undefined, whole, undefined]], 2])
 
   // A step of any other kind is looked at here: a read that was refused, an act the batch failed for lack of effect.
   seen = looks()
@@ -1374,12 +1389,6 @@ test('a failed result says all of a blocker that is up, whatever was said before
   seen = looks()
   const refused = await batch([step, { tool: 'desktop_act', args: { act: 'click', window: 11, target: 'point:5,5', method: 'event' } }])
   assert.deepEqual([said(refused), looks() - seen], [[[true, undefined, kind, undefined], [false, 'needs_foreground', undefined, whole]], 2])
-  // A pointer model run that did not finish has a result and no error of the step's: the blocker goes beside the result.
-  const runs = rt.session.vla.bind(rt.session)
-  rt.session.vla = async () => [{ ok: false } as never]
-  const model = await batch([step, { tool: 'desktop_vla', args: { window: 11, instruction: 'Press Save' } }])
-  assert.deepEqual([model.ok, said(model)], [false, [[true, undefined, kind, undefined], [false, undefined, whole, undefined]]])
-  rt.session.vla = runs
 
   // Said in full again is said: the five minutes run from the last time, here a step the batch failed after its intent passed.
   const clock = performance.now.bind(performance)
@@ -1395,11 +1404,34 @@ test('a failed result says all of a blocker that is up, whatever was said before
   assert.deepEqual(said(await batch([{ tool: 'desktop_ax', args: { window: 999 } }])), [[false, 'no_window', undefined, undefined]])
   helper.extraWindows = [prompt]
   assert.deepEqual((await call('desktop_intent', click)).blocker, whole)
-  // Nor does the batch look a second time where the session has looked and found nothing.
+  // Nor does the batch look a second time at an intent, an act or a pointer model call whose own call looked and found nothing.
   helper.extraWindows = []
   seen = looks()
-  const nothing = await batch([{ tool: 'desktop_intent', args: { ...click, expect: unmet } }, { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3', expect: unmet } }], { continueOnError: true })
-  assert.deepEqual([said(nothing), looks() - seen], [[[false, 'no_effect', undefined, undefined], [false, 'no_effect', undefined, undefined]], 2])
+  const nothing = await batch([{ tool: 'desktop_intent', args: { ...click, expect: unmet } }, { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3', expect: unmet } },
+    { tool: 'desktop_vla', args: point }], { continueOnError: true })
+  const none = [undefined, undefined]
+  assert.deepEqual([said(nothing), looks() - seen], [[[false, 'no_effect', ...none], [false, 'no_effect', ...none], [false, undefined, ...none]], 3])
+  // An intent the batch fails after it passed has been looked at as well.
+  seen = looks()
+  assert.deepEqual([said(await batch([{ ...step, requireEffect: 'changed' }])), looks() - seen], [[[false, 'no_effect', ...none]], 1])
+  // The failed result of any other tool is looked at by the batch whatever its own call did, so that no tool can fail
+  // a batch and leave what is in the way unsaid: here a window change that names nothing itself.
+  seen = looks()
+  assert.deepEqual([said(await batch([{ tool: 'desktop_window', args: { window: 11, width: 500 } }])), looks() - seen], [[[false, undefined, ...none]], 2])
+  const frames = rt.session.windowFrame.bind(rt.session)
+  rt.session.windowFrame = async () => ({ window: 11, ok: false } as never)
+  helper.extraWindows = [prompt]
+  assert.deepEqual(said(await batch([{ tool: 'desktop_window', args: { window: 11, width: 500 } }])), [[false, undefined, whole, undefined]])
+  rt.session.windowFrame = frames
+  helper.extraWindows = []
+  // Each look is at the window the failure was in, so what is named is what is in the way there: here a wall on its page.
+  const desktop = rt.registry.detectBlocker.bind(rt.registry)
+  const wall = { kind: 'verification_gate', message: 'a human verification page is waiting for a person (Just a moment)', surface: 'local-macos', detectedBy: 'page_text', title: 'Just a moment', window: 11 }
+  rt.registry.detectBlocker = async window => window === 11 ? wall as BlockerInfo : desktop(window)
+  assert.deepEqual((await call('desktop_vla', point)).blocker, wall)
+  assert.deepEqual(said(await batch([{ tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' }, requireEffect: 'changed' }])), [[false, 'no_effect', undefined, wall]])
+  rt.registry.detectBlocker = desktop
+  rt.session.vla = runs
 
   // Said in full on a failed step is said: a session that has seen nothing else is told by it.
   const fresh = await runtime()
@@ -1415,6 +1447,9 @@ test('a failed result says all of a blocker that is up, whatever was said before
   held.helper.request = async (op, fields) => op === 'act' ? { ...await acts(op, fields), ok: false, took_focus: false, error: { message: 'dialog open' } } : acts(op, fields)
   const unfocused = await callTool(held.rt, 'desktop_batch', { holdForeground: true, steps: [{ tool: 'desktop_act', args: { act: 'keys', keys: ['tab'], window: 11 } }] }) as Batch
   assert.deepEqual([unfocused.ok, unfocused.results, unfocused.error?.detail], [false, [], { window: 11, blocker: whole }])
+  held.rt.registry.detectBlocker = async window => window === 11 ? wall as BlockerInfo : undefined
+  const walled = await callTool(held.rt, 'desktop_batch', { holdForeground: true, steps: [{ tool: 'desktop_act', args: { act: 'keys', keys: ['tab'], window: 11 } }] }) as Batch
+  assert.deepEqual(walled.error?.detail, { window: 11, blocker: wall })
   await rt.session.close(); await fresh.rt.session.close(); await held.rt.session.close()
 })
 
