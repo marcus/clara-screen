@@ -150,8 +150,8 @@ Commands
          --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a page that is slow to show it
          it is refused over DevTools (--method cdp, or a headless page), where no effect is read
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
-         whether the window that was in front is in front again, and focusNote beside a false says why it was
-         left, when the helper knows: a window the app opened or the user chose keeps the keyboard on purpose
+         whether the window that was in front is in front again, and focusNote beside a false says why not: an
+         app the user went to or clicked in, or a window the app opened or the user chose, is left alone on purpose
          act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
          question before leaving a page) on a page attached over DevTools. The act that raised it returns it as
          dialog, and that page takes nothing else until it is answered. Only the connection that saw it open can

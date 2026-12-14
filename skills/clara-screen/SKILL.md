@@ -110,7 +110,7 @@ If a background action reports `targetAlreadyFront`, the app was already in fron
 
 Native drags need `foreground`. Background menus that return `needs_foreground`, inline Finder rename and some Electron or web controls can need it too. Check policy before taking focus.
 
-Group dependent actions in one `desktop_batch` with `holdForeground: true`. Put the target window first and set `method: "foreground"` on the actions that need it. For example, after verifying the Finder selection, send Return, type the new name and send Return in the same batch. Focus restores once at the end. Check top-level `tookFocus` and `focusRestored`. A null value leaves handback unconfirmed. Beside a false, `focusNote` says why the keyboard was left where it is, when the helper knows: a window the app opened or the user chose is left alone on purpose. A hold ends after two minutes, at whichever step it has reached, so keep such a batch short.
+Group dependent actions in one `desktop_batch` with `holdForeground: true`. Put the target window first and set `method: "foreground"` on the actions that need it. For example, after verifying the Finder selection, send Return, type the new name and send Return in the same batch. Focus restores once at the end. Check top-level `tookFocus` and `focusRestored`. A null value leaves handback unconfirmed. Beside a false, `focusNote` says why the front was left as it is: an app the user went to or clicked in, or a window the app opened or the user chose, is left alone on purpose. A hold ends after two minutes, at whichever step it has reached, so keep such a batch short.
 
 ## Click inside a web page
 
