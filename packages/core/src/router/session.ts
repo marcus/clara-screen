@@ -1442,7 +1442,11 @@ export class DesktopSession {
     }
   }
 
-  /** Move or resize a native window in global points, without raising it. Readback decides success. */
+  /**
+   * Move or resize a native window in global points, without raising it. Readback decides success. A result that
+   * answers `ok: false` names the blocker on the desktop, when there is one, and so does the detail of a refusal
+   * once the change has its window, its permission and its lease, as with an act.
+   */
   async windowFrame(caller: Caller, request: WindowFrameRequest): Promise<WindowFrameResult> {
     const { window, x, y, width, height, display } = request
     const id = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n > 0 && n <= 0xffffffff
@@ -1475,7 +1479,8 @@ export class DesktopSession {
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window } })
-      throw error
+      // A change refused while it was being made names what a person must clear, as a refused act does.
+      throw await this.withBlocker(error, window)
     } finally {
       this.windowCache.delete(window)
     }
@@ -2622,8 +2627,9 @@ export class DesktopSession {
   /**
    * One low-level act, delivered the way the request says. Holds the window for the caller. `method: foreground`
    * takes the foreground lease for the length of the act (policy permitting) and gives it back afterwards, so a
-   * caller never has to hold it first. A refusal names the blocker on the desktop, when there is one, in its detail,
-   * and so does the error of a result that answers `ok: false`.
+   * caller never has to hold it first. Once the act has its window, its permission and its lease, a refusal names
+   * the blocker on the desktop, when there is one, in its detail, and so does the error of a result that answers
+   * `ok: false`. A refusal before that (`no_window`, `policy_denied`) names none.
    */
   async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
     const info = await this.windowInfo(request.window)

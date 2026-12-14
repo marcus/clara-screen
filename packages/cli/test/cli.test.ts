@@ -2037,6 +2037,42 @@ test('--structured-content off sends each result as its text block alone: the sa
   await both.rt.session.close(); await text.rt.session.close()
 })
 
+test('with --structured-content off a batch\'s pictures have the room a second copy of its result would have taken', async t => {
+  // A server may attach to a batch's reply the pictures of its look steps, as many as fit a reply of a megabyte.
+  // What the result itself takes of that is counted once when it is sent once. Each look here writes a picture
+  // of 300 KB, 400 KB in base64, to a file of its own, as the real helper does.
+  const reading = async (structuredContent: boolean, windows: number) => {
+    const made = await runtime({ structuredContent })
+    const answer = made.helper.request.bind(made.helper)
+    let pictures = 0
+    made.helper.request = async (op, fields) => {
+      const reply = await answer(op, fields)
+      if (op === 'capture') {
+        reply.path = join(scratch, `room-${pictures}.jpg`)
+        writeFileSync(reply.path as string, Buffer.alloc(300_000, ++pictures))
+      }
+      return reply
+    }
+    made.helper.extraWindows = Array.from({ length: windows }, (_, i) => ({ window: 100 + i, bundle: 'com.example.ferrydesk', app: 'Ferry Desk', title: `Sailing ${i}, Harbour to Island `.padEnd(120, '.'), frame: { x: 0, y: 0, width: 640, height: 480 }, onscreen: true }))
+    // A list of windows and then two looks.
+    const steps = [{ tool: 'desktop_windows' }, { tool: 'desktop_look', args: { window: 11 } }, { tool: 'desktop_look', args: { window: 11 } }]
+    try {
+      const sent = (await new McpServer(made.rt).handle({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps } } }))!
+      const reply = sent.result as { content: { type: string; text?: string }[]; isError: boolean }
+      return { failed: reply.isError, text: Buffer.byteLength(reply.content[0]!.text!), attached: reply.content.filter(c => c.type === 'image').length, bytes: Buffer.byteLength(JSON.stringify(sent)) }
+    } finally { await made.rt.session.close() }
+  }
+  // As many windows as make the result about 125 KB of JSON, whatever a window's object holds. At that size a
+  // megabyte has room for both pictures beside one copy of the result, and for one picture beside two.
+  const sample = await reading(false, 100), long = Math.round(100 * 125_000 / sample.text)
+  const once = await reading(false, long)
+  assert.deepEqual([once.failed, once.text > 110_000 && once.text < 140_000], [false, true], `${once.text}`)
+  if (once.attached === 0) { t.skip('this server attaches no pictures to a batch'); return }
+  assert.deepEqual([once.attached, once.bytes <= 1_000_000], [2, true], `${once.bytes}`)
+  const twice = await reading(true, long)
+  assert.deepEqual([twice.attached, twice.bytes <= 1_000_000], [1, true], `${twice.bytes}`)
+})
+
 test('malformed and unknown requests get JSON-RPC errors', async () => {
   const { rt } = await runtime()
   const server = new McpServer(rt)
@@ -2741,6 +2777,18 @@ test('a failed result says all of a blocker that is up, whatever was said before
   seen = looks()
   assert.deepEqual([(await call('desktop_vla', point)).blocker, looks() - seen], [undefined, 0])
   rt.session.vla = async () => [{ ok: false } as never]
+  // A window change refused while it was being made names it in its refusal, as a refused act does, for one look.
+  // One refused before that, for a window that is not there, names none and is not looked at.
+  const answers = helper.request
+  helper.request = async (op, fields) => { if (op === 'window_frame') throw new ScreenRefusal('unavailable', 'the window did not answer'); return answers(op, fields) }
+  seen = looks()
+  await assert.rejects(call('desktop_window', { window: 11, width: 500 }), (error: ScreenRefusal) => { assert.deepEqual([error.code, error.detail?.blocker, looks() - seen], ['unavailable', whole, 1]); return true })
+  await assert.rejects(call('desktop_window', { window: 999, width: 500 }), (error: ScreenRefusal) => { assert.deepEqual([error.code, error.detail?.blocker, looks() - seen], ['no_window', undefined, 1]); return true })
+  // As a batch step it has been looked at by then, and is not looked at again.
+  seen = looks()
+  const unmoved = await batch([{ tool: 'desktop_intent', args: click }, { tool: 'desktop_window', args: { window: 11, width: 500 } }])
+  assert.deepEqual([unmoved.ok, said(unmoved), looks() - seen], [false, [[true, undefined, kind, undefined], [false, 'unavailable', undefined, whole]], 2])
+  helper.request = answers
 
   // In a batch the step that failed says it, and the steps that passed keep to the kind. A step whose own result
   // says it failed has been looked at once and is not looked at again.
@@ -2813,6 +2861,9 @@ test('a failed result says all of a blocker that is up, whatever was said before
   rt.registry.detectBlocker = async window => window === 11 ? wall as BlockerInfo : desktop(window)
   assert.deepEqual((await call('desktop_vla', point)).blocker, wall)
   assert.deepEqual(said(await batch([{ tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' }, requireEffect: 'changed' }])), [[false, 'no_effect', undefined, wall]])
+  // The window is read as the call read it. Its digits as a string, which a command line and some clients send, are the same window.
+  assert.deepEqual((await call('desktop_vla', { ...point, window: '11' })).blocker, wall)
+  assert.deepEqual(said(await batch([{ tool: 'desktop_act', args: { act: 'press', window: '11', target: 'ref:e3' }, requireEffect: 'changed' }])), [[false, 'no_effect', undefined, wall]])
   rt.registry.detectBlocker = desktop
   rt.session.vla = runs
 
