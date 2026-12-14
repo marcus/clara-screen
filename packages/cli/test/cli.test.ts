@@ -1572,7 +1572,8 @@ test('an act reports its effect at the top level, and a batch step that requires
   const guarded = await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: true }, type] }) as Batch
   assert.deepEqual([guarded.ok, guarded.completed, guarded.failedAt, guarded.stopped, guarded.results.length, typed()], [false, 0, 0, true, 1, 1])
   const failed = guarded.results[0]!
-  assert.deepEqual([failed.ok, failed.result.effect, failed.error!.code, failed.error!.retryable, failed.error!.detail], [false, 'no_effect', 'no_effect', true, { step: 0, effect: 'no_effect', required: 'not_no_effect', methodUsed: 'auto' }])
+  // The click was delivered, so the gate's refusal is not one to send again as it is: a second click is not a retry.
+  assert.deepEqual([failed.ok, failed.result.effect, failed.error!.code, failed.error!.retryable, failed.error!.detail], [false, 'no_effect', 'no_effect', false, { step: 0, effect: 'no_effect', required: 'not_no_effect', methodUsed: 'auto' }])
   assert.match(failed.error!.message, /steps\[0\] was delivered by auto and changed nothing.*method foreground/)
   assert.equal(toolFailed('desktop_batch', guarded), true)
   // expectChanged is the same flag, and continueOnError still runs the rest.
@@ -1583,7 +1584,7 @@ test('an act reports its effect at the top level, and a batch step that requires
   click = 'unknown'
   assert.equal((await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: true }, type] }) as Batch).ok, true)
   const strict = await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: 'changed' }, type] }) as Batch
-  assert.deepEqual([strict.ok, strict.results[0]!.error!.code, strict.results[0]!.error!.detail.effect, strict.results[0]!.error!.detail.required, typed()], [false, 'no_effect', 'unknown', 'changed', 3])
+  assert.deepEqual([strict.ok, strict.results[0]!.error!.code, strict.results[0]!.error!.retryable, strict.results[0]!.error!.detail.effect, strict.results[0]!.error!.detail.required, typed()], [false, 'no_effect', false, 'unknown', 'changed', 3])
   click = 'changed'
   const fine = await callTool(rt, 'desktop_batch', { steps: [{ ...cell, requireEffect: 'changed' }, { ...type, requireEffect: true }] }) as Batch
   assert.deepEqual([fine.ok, fine.completed, typed()], [true, 2, 4])
