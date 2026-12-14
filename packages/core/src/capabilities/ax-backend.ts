@@ -642,21 +642,45 @@ export class AxBackend implements CapabilityBackend {
   private static readonly textRoles: ReadonlySet<string> = new Set(['textfield', 'textarea', 'searchfield', 'combobox'])
 
   /**
-   * What a text field holds now, from one fresh read of that element. Nothing when that cannot be known: a password
-   * field, an element that is not a text field, a value cut at the byte budget, a read from a cache or one that ran
-   * out of time, and a read that fails.
+   * One element as one fresh read of its ref gives it. Nothing when this read did not give it and another may: it
+   * came from a cache, ran out of time, failed, or answered for another element.
    */
-  async fieldValue(window: number, ref: string): Promise<string | undefined> {
+  private async freshElement(window: number, ref: string): Promise<Record<string, any> | undefined> {
     try {
       const read = await this.tree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 65536 })
       const element = read.raw.element
-      if (read.window !== window || read.raw.cached || read.raw.timed_out || !element || typeof element !== 'object') return undefined
-      if (element.ref !== ref || element.secure || typeof element.role !== 'string' || !AxBackend.textRoles.has(normaliseRole(element.role))) return undefined
-      return typeof element.value === 'string' && (element.valueTruncated === false || (element.valueTruncated === undefined && element.value.length < 32768))
-        ? element.value : undefined
+      return read.window !== window || read.raw.cached || read.raw.timed_out || !element || typeof element !== 'object' || element.ref !== ref ? undefined : element
     } catch {
       return undefined
     }
+  }
+
+  /**
+   * What a text field holds now, from one fresh read of that element: its `value`, and its `role` without the AX.
+   * `never` is a field whose value no read here gives: a password field, an element that is not a text field, a
+   * value cut at the byte budget. Neither is there when this read did not give the value and another may: it came
+   * from a cache, ran out of time, failed, answered for another element, or the app did not give the value.
+   *
+   * A value that was not given is not an empty one, and the helper leaves it out of the element. An older helper
+   * sends "" for it, and nothing in its reply tells that from an empty field: with such a helper it reads as empty.
+   */
+  async fieldRead(window: number, ref: string): Promise<{ value?: string; role?: string; never?: true }> {
+    const element = await this.freshElement(window, ref)
+    if (!element) return {}
+    if (element.secure || typeof element.role !== 'string' || !AxBackend.textRoles.has(normaliseRole(element.role))) return { never: true }
+    const value = element.value
+    if (typeof value !== 'string') return {}
+    if (!(element.valueTruncated === false || (element.valueTruncated === undefined && value.length < 32768))) return { never: true }
+    return { value, role: normaliseRole(element.role) }
+  }
+
+  /**
+   * The actions an element lists, by the helper's short names (`press`, `confirm`), from one fresh read of that
+   * element. Nothing when the read did not give them.
+   */
+  async actionsOf(window: number, ref: string): Promise<string[] | undefined> {
+    const actions = (await this.freshElement(window, ref))?.actions
+    return Array.isArray(actions) ? actions.filter((action): action is string => typeof action === 'string') : undefined
   }
 
   focus(window: number, ref: string, lease?: string): Promise<ActResult> {

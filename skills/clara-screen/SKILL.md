@@ -92,7 +92,7 @@ If a background action reports `targetAlreadyFront`, the app was already in fron
 - `reason: "focus_unknown"` means the app did not answer where its keyboard is. With `retryable: true` nothing was sent: send the call again. With `typedChars` or `combosSent` the input stopped midway and the keyboard may not have moved: read the window, then send the rest.
 - A `type` with no target goes to whatever holds the window's keyboard focus. Use it only when you know what that is.
 - Do not send anything again after `reason: "delivery_unknown"` (keys or a paste went out and the field reads as before, or with `focusClick: true` a click went and the app then did not say where its keyboard is), `"value_mismatch"` (the field changed and what was typed does not account for the change) or `"focus_changed"` (another window took the keyboard; `typedChars` says how far it got). Read the window first. A mismatch carries lengths, never the text: `actualLength`, and `expectedLength`, which is an upper bound (what the field held plus what was typed) whenever `typedLength` is there too.
-- A terminal or a code editor can keep typed text out of its accessibility value, so typing there answers `effect: "unknown"`, which proves nothing either way. Check with `desktop_look` or `desktop_read_text`. With `confirm` nothing is submitted on keys that do not show (`reason: "delivery_unknown"`): check, then send Return with `act: "keys"`.
+- A terminal or a code editor can keep typed text out of its accessibility value, so typing there answers `effect: "unknown"`, which proves nothing either way. Check with `desktop_look` or `desktop_read_text`. Where an older helper says `effect: "no_effect"` after such keys, `set_field` answers `effect: "unknown"` with `reason: "text_unseen"` in its place: the same call again would type the text twice. With `confirm` nothing is submitted on keys that do not show (`reason: "delivery_unknown"`): check, then send Return with `act: "keys"`.
 
 ## Set a field's value
 
@@ -105,6 +105,7 @@ If a background action reports `targetAlreadyFront`, the app was already in fron
 - `reason: "secure_field"`: a password field has the page's focus, where a written value would go. Click the field you mean first.
 - A terminal or a code editor that keeps typed text out of its accessibility value gets `reason: "delivery_unknown"` from a `set_value` by keys, where a `type` answers ok with `effect: "unknown"`. Both mean that what the keys did is not known: `set_value` says ok only for a value it can read back. Check with `desktop_read_text` before sending anything again.
 - `reason: "value_mismatch"`: the field changed and holds something else (a slider kept to its steps, a field rewrote the text). Read it before sending more.
+- `desktop_intent` `set_field` with `strategy: "ax"` and `submit` sends no key. A field with no confirm action, as an input in a web page, is refused with `reason: "unsupported_action"` and nothing is written: send it without `strategy`, which submits with Return, or without `submit`.
 
 ## Hold focus for dependent steps
 
