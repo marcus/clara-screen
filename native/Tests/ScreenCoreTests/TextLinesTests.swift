@@ -404,6 +404,130 @@ final class TextLinesTests: XCTestCase {
     XCTAssertNil(TextLines.rule(in: start, picture: drawn))
   }
 
+  /// The fare, a bar the recognizer read where the rule is, and the code: three words. The bar's box is under a
+  /// pixel wide, as the recognizer draws it.
+  func barred(_ words: [(String, ClosedRange<CGFloat>)]) -> Line {
+    let boxes = words.map { Word($0.0, CGRect(x: $0.1.lowerBound, y: 20, width: $0.1.upperBound - $0.1.lowerBound, height: 20)) }
+    let from = boxes[0].box.minX, to = boxes[boxes.count - 1].box.maxX
+    return Line(boxes.map(\.text).joined(separator: " "), CGRect(x: from, y: 20, width: to - from, height: 20), confidence: 0.5, words: boxes)
+  }
+
+  func testARuleReadAsABarOfItsOwnIsLeftOut() {
+    // Between two cells: each comes back on its own, ending and starting where the blank around the rule does.
+    let between = barred([("12.50", 20...79), ("|", 80.4...81), ("QF-204", 83...150)])
+    let cells = TextLines.cells(between, in: ruledSheet)
+    XCTAssertEqual(cells.map(\.text), ["12.50", "QF-204"])
+    XCTAssertEqual(cells.map(\.box), [CGRect(x: 20, y: 20, width: 50, height: 20), CGRect(x: 90, y: 20, width: 60, height: 20)])
+    XCTAssertEqual(cells.flatMap(\.words).map(\.text), ["12.50", "QF-204"], "and it is no word of either")
+    // At the end of a line and at its start: the cell's right border and its left one.
+    let after = TextLines.cells(barred([("12.50", 20...78), ("|", 80.4...81)]), in: ruledSheet)
+    XCTAssertEqual(after.map(\.text), ["12.50"])
+    XCTAssertEqual(after.map(\.box), [CGRect(x: 20, y: 20, width: 50, height: 20)])
+    let before = TextLines.cells(barred([("|", 79...83), ("QF-204", 84...150)]), in: ruledSheet)
+    XCTAssertEqual(before.map(\.text), ["QF-204"])
+    XCTAssertEqual(before.map(\.box), [CGRect(x: 90, y: 20, width: 60, height: 20)])
+    // The rule of a table's last row ends there: still the rule.
+    let totals = sheet { g in self.paint(&g, x: 0..<200, y: 46..<48, 208); self.paint(&g, x: 80..<82, y: 0..<48, 208) }
+    XCTAssertEqual(TextLines.cells(between, in: totals).map(\.text), ["12.50", "QF-204"])
+    // Row lines that cross the rule in its own grey do not break it.
+    let grid = sheet { g in self.paint(&g, x: 80..<82, y: 0..<60, 208); for y in [8, 44] { self.paint(&g, x: 0..<200, y: y..<(y + 2), 208) } }
+    XCTAssertEqual(TextLines.cells(between, in: grid).map(\.text), ["12.50", "QF-204"])
+    // A rule that runs behind text is left out as well, and parts no cells.
+    let behind = TextLines.cells(between, in: ruledSheet, guides: [80..<82])
+    XCTAssertEqual(behind.map(\.text), ["12.50 QF-204"])
+    XCTAssertEqual(behind.map(\.box), [between.box])
+  }
+
+  func testABarThatWasTypedIsText() {
+    let typed = barred([("12.50", 20...76), ("|", 78...84), ("QF-204", 86...150)])
+    // As tall as the line and no taller.
+    XCTAssertEqual(TextLines.cells(typed, in: sheet { self.paint(&$0, x: 80..<82, y: 21..<39, 30) }), [typed])
+    // Pale, and still drawn.
+    XCTAssertEqual(TextLines.cells(typed, in: sheet { self.paint(&$0, x: 80..<82, y: 21..<39, 200) }), [typed])
+    // One in each line of a terminal, a row of paper between two of them: they cross nine rows in ten, like a
+    // rule, and a rule has no row of paper in it. Whatever is cut there, no bar is lost.
+    let stacked = sheet { g in for y in [0, 20, 40] { self.paint(&g, x: 80..<82, y: y..<(y + 19), 30) } }
+    XCTAssertEqual(TextLines.ruled(from: 45, to: 120, band: TextLines.bands(of: typed, in: stacked)!, in: stacked),
+                   [TextLines.Ruled(gap: 70..<90, rule: [80..<82], solid: [])], "a rule to cut at, and not one that is drawn through")
+    XCTAssertEqual(TextLines.cells(typed, in: stacked).flatMap(\.words), typed.words)
+    for line in [Line("|QF-204", CGRect(x: 78, y: 20, width: 72, height: 20)), Line("12.50 |", CGRect(x: 20, y: 20, width: 63, height: 20)), Line("|", CGRect(x: 76, y: 20, width: 10, height: 20))] {
+      XCTAssertNil(TextLines.rule(in: line, picture: stacked), "\(line.text) keeps its bar")
+    }
+    // The same with the row between two bars half grey, as the edge of a glyph is drawn.
+    let faint = sheet { g in for y in [0, 20, 40] { self.paint(&g, x: 80..<82, y: y..<(y + 19), 30); self.paint(&g, x: 80..<82, y: (y + 19)..<(y + 20), 150) } }
+    XCTAssertEqual(TextLines.cells(typed, in: faint).flatMap(\.words), typed.words)
+    // Bars that join line over line are one line down the picture, and nothing tells that from a rule.
+    XCTAssertEqual(TextLines.cells(typed, in: sheet { self.paint(&$0, x: 80..<82, y: 0..<60, 30) }).map(\.text), ["12.50", "QF-204"])
+  }
+
+  func testABarWhereNothingIsDrawnIsLeftOut() {
+    // The recognizer now and then ends a code with a bar that is not in the picture: its box is a pixel wide and
+    // holds blank paper. The line is the code.
+    let after = TextLines.cells(barred([("QF-204", 88...151), ("|", 154.4...155)]), in: sheet())
+    XCTAssertEqual(after.map(\.text), ["QF-204"])
+    XCTAssertEqual(after.flatMap(\.words).map(\.text), ["QF-204"])
+    // Between two words there is no cell border to cut at: one line, without the bar.
+    XCTAssertEqual(TextLines.cells(barred([("12.50", 20...76), ("|", 79.4...80), ("QF-204", 86...150)]), in: sheet()).map(\.text), ["12.50 QF-204"])
+    // Ink in its box is a character, whatever it is.
+    let dot = sheet { self.paint(&$0, x: 154..<156, y: 30..<36, 30) }
+    let kept = barred([("QF-204", 88...151), ("|", 153...157)])
+    XCTAssertEqual(TextLines.cells(kept, in: dot), [kept])
+  }
+
+  func testALineWrittenFromTheRightIsLeftWhole() {
+    // The words of a line in a script written from the right come in reading order, each left of the one before,
+    // and so do those of a line the recognizer read upside down. Nothing is cut and no bar is judged there.
+    let words = [Word("QF-204", CGRect(x: 88, y: 20, width: 63, height: 20)), Word("|", CGRect(x: 80.4, y: 20, width: 0.6, height: 20)), Word("12.50", CGRect(x: 20, y: 20, width: 57, height: 20))]
+    let line = Line("QF-204 | 12.50", CGRect(x: 20, y: 20, width: 131, height: 20), words: words)
+    for picture in [ruledSheet, sheet()] {
+      XCTAssertEqual(TextLines.cells(line, in: picture), [line])
+      XCTAssertEqual(TextLines.cells(Line("QF-204 12.50", line.box, words: [words[0], words[2]]), in: picture).map(\.text), ["QF-204 12.50"])
+    }
+    XCTAssertTrue(TextLines.ruled(from: 120, to: 45, band: TextLines.bands(of: line, in: ruledSheet)!, in: ruledSheet).isEmpty)
+    XCTAssertTrue(TextLines.guides(in: [line], picture: ruledSheet).isEmpty)
+  }
+
+  func testOnlyABarThatWasNotDrawnIsEverLeftOut() {
+    // Lines of two to five words, some of them bars: typed as tall as the line, standing on a rule, or in a blank
+    // where nothing is drawn. The words that come back, in order, are the line's without the last two kinds.
+    var seed: UInt64 = 5_150_907
+    func next(_ below: Int) -> Int { seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407; return Int((seed >> 33) % UInt64(below)) }
+    let pool = ["Outer", "quay", "42.75", "Ferry", "07:40", "QF-204"]
+    let width = 420, height = 100
+    var typed = 0, ruled = 0, blank = 0
+    for round in 0..<300 {
+      var gray = [UInt8](repeating: 255, count: width * height)
+      var words: [Word] = [], kept: [Word] = [], x = 12 + next(20)
+      let count = 2 + next(4)
+      for i in 0..<count {
+        // A bar is never the only thing between two bars: a word stands on each side of it or it ends the line.
+        if i > 0, words[words.count - 1].text != "|", next(3) == 0 {
+          let kind = next(3), at = x + 4 + next(6)
+          switch kind {
+          case 0: paint(&gray, x: at..<(at + 2), y: 41..<59, 30, width: width); typed += 1
+          case 1: paint(&gray, x: at..<(at + 2), y: 0..<height, UInt8(190 + next(40)), width: width); ruled += 1
+          default: blank += 1
+          }
+          let bar = Word("|", CGRect(x: CGFloat(at) + (kind == 0 ? -2 : 0.4), y: 40, width: kind == 0 ? 6 : 0.6, height: 20))
+          words.append(bar)
+          if kind == 0 { kept.append(bar) }
+          x = at + 2 + 6 + next(8)
+        } else {
+          let wide = 14 + next(40)
+          ink(&gray, x: x..<(x + wide), y: 44..<56, width: width)
+          let word = Word(pool[next(pool.count)], CGRect(x: x - 1, y: 40, width: wide + 2, height: 20))
+          words.append(word); kept.append(word)
+          x += wide + 6 + next(20)
+        }
+      }
+      let line = Line(words.map(\.text).joined(separator: " "), CGRect(x: words[0].box.minX, y: 40, width: words[words.count - 1].box.maxX - words[0].box.minX, height: 20), words: words)
+      let pieces = TextLines.cells(line, in: TextLines.Picture(width: width, height: height, gray: gray)!)
+      XCTAssertEqual(pieces.flatMap(\.words), kept, "round \(round): \(line.text)")
+      XCTAssertEqual(pieces.map(\.text).joined(separator: " "), kept.map(\.text).joined(separator: " "), "round \(round): \(line.text)")
+    }
+    XCTAssertTrue(typed > 20 && ruled > 20 && blank > 20, "all three kinds were drawn: \(typed) typed, \(ruled) on a rule, \(blank) on nothing")
+  }
+
   // MARK: look-alike letters
 
   func testCyrillicLookAlikesInACodeAreWrittenAsTheLatinTheyWereDrawnAs() {

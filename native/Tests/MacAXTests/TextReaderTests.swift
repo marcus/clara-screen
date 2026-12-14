@@ -123,24 +123,29 @@ final class TextReaderTests: XCTestCase {
     XCTAssertEqual(TextReader.settled(both, by: .joined(left: 362..<432, right: 452..<517), in: image).map(\.text), ["42.75", "Ferry"])
   }
 
-  /// Lines of code in a typewriter face at two pixels a point, starting 20 pixels in, with a margin guide two pixels
-  /// wide behind them where the character at `column` starts.
-  private func listing(_ lines: [String], guideAt column: Int) throws -> CGImage {
-    let width = 640, height = 40 + 60 * lines.count
+  private static let typewriter = [NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Menlo" as CFString, 26, nil) as Any,
+                                   NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1) as Any]
+  /// How far one character of the typewriter face is from the next, in pixels.
+  private static var advance: CGFloat {
+    CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(NSAttributedString(string: "0000000000", attributes: typewriter)), nil, nil, nil)) / 10
+  }
+
+  /// Lines of code in a typewriter face at two pixels a point, starting 20 pixels in and `pitch` pixels apart, with
+  /// a margin guide two pixels wide behind them where the character at `column` starts.
+  private func listing(_ lines: [String], guideAt column: Int? = nil, pitch: Int = 60) throws -> CGImage {
+    let width = 640, height = 40 + pitch * lines.count
     let made = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
     let ctx = try XCTUnwrap(made)
     ctx.setFillColor(CGColor(gray: 1, alpha: 1))
     ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    let font = CTFontCreateWithName("Menlo" as CFString, 26, nil)
-    let attributes = [NSAttributedString.Key(kCTFontAttributeName as String): font as Any, NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1) as Any]
-    let ten = CTLineCreateWithAttributedString(NSAttributedString(string: "0000000000", attributes: attributes))
-    let advance = CGFloat(CTLineGetTypographicBounds(ten, nil, nil, nil)) / 10
-    ctx.setFillColor(CGColor(gray: 0.82, alpha: 1))
-    ctx.fill(CGRect(x: (20 + CGFloat(column) * advance).rounded() - 1, y: 0, width: 2, height: CGFloat(height)))
+    if let column {
+      ctx.setFillColor(CGColor(gray: 0.82, alpha: 1))
+      ctx.fill(CGRect(x: (20 + CGFloat(column) * Self.advance).rounded() - 1, y: 0, width: 2, height: CGFloat(height)))
+    }
     for (row, text) in lines.enumerated() {
-      ctx.textPosition = CGPoint(x: 20, y: CGFloat(height - 60 * row - 60))
-      CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes)), ctx)
+      ctx.textPosition = CGPoint(x: 20, y: CGFloat(height - pitch * row - pitch))
+      CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: Self.typewriter)), ctx)
     }
     return try XCTUnwrap(ctx.makeImage())
   }
@@ -156,6 +161,29 @@ final class TextReaderTests: XCTestCase {
     // Without the second line the same rule could be the border of a cell, and the first line is two cells.
     let alone = try TextReader.read(try listing([code[0]], guideAt: 8), region: CGRect(x: 0, y: 0, width: 320, height: 50))
     XCTAssertEqual(alone.map { $0[0] as? String }, ["harbour", "office summer"])
+  }
+
+  func testBarsTypedOneUnderTheOtherStayInTheText() throws {
+    try requireRecognizer()
+    // A table typed in a terminal, in its face at its own line height. The bars stand one under the other with two
+    // pixels of paper between them and cross nine rows in ten of the picture, as a rule does.
+    let typed = ["north | 07:40", "south | 09:15", "outer | 12:30", "inner | 16:05"]
+    let image = try listing(typed, pitch: 30)
+    let pixels = try XCTUnwrap(TextReader.picture(image))
+    // The third line as the recognizer returns it when it reads the bar: three words, each where it was typed.
+    func word(_ text: String, at column: Int) -> TextLines.Word {
+      TextLines.Word(text, CGRect(x: 20 + CGFloat(column) * Self.advance, y: 68, width: CGFloat(text.count) * Self.advance, height: 30))
+    }
+    let words = [word("outer", at: 0), word("|", at: 6), word("12:30", at: 8)]
+    let line = TextLines.Line(typed[2], CGRect(x: 20, y: 68, width: 13 * Self.advance, height: 30), words: words)
+    XCTAssertEqual(TextLines.cells(line, in: pixels).flatMap(\.words), words, "the bar is a character of the line")
+    // Read without a space before the time, the bar is no rule at the start of a cell either.
+    let glued = TextLines.Line("|12:30", CGRect(x: words[1].box.minX, y: 68, width: 7 * Self.advance, height: 30))
+    XCTAssertNil(TextLines.rule(in: glued, picture: pixels))
+    // And whatever the recognizer makes of the picture, every character of it comes back.
+    let read = try TextReader.read(image, region: CGRect(x: 0, y: 0, width: 320, height: 80)).compactMap { $0[0] as? String }
+    let found = TextLines.order(try TextReader.lines(in: image)).map(\.text)
+    XCTAssertEqual(read.joined(separator: " "), found.joined(separator: " "))
   }
 
   /// A boxed table in the middle of a page at two pixels a point, with white above and below it: a row of headings,
