@@ -520,9 +520,10 @@ final class AXTextTests: XCTestCase {
     }
   }
 
-  func testNoReadShowsWhatAPasswordFieldHolds() {
+  func testNoReadOfTheTreeShowsWhatAPasswordFieldHolds() {
     // A password field's value is dropped when its info is built and nothing inside the field is read, so there is
-    // nothing for `full` or a read of the field itself to show.
+    // nothing for `full` or a read of the field itself to show. This is the accessibility tree of a native window:
+    // a page attached over DevTools is read from the page by other code, which this test says nothing about.
     var src = app()
     src.nodes["pass"] = (NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Passphrase", value: "tern-kestrel-42",
                                   frame: at(5)), ["dots"])

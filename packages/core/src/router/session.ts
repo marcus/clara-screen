@@ -223,7 +223,7 @@ export interface AxElement {
   /** Its value, likewise. Left out when it has none or only repeats the name (a static text's does). A text field's is always given. */
   value?: string
   selectedText?: string
-  /** A password field: its value is never read. */
+  /** A password field of a native window: the helper reads neither its value nor its selection, so no read of the accessibility tree has them. A page attached over DevTools is read from the page, not through here. */
   secure?: true
   /** UTF-8 bytes of the name, the value or the selected text that maxBytes left out. Null: cut, by a helper that does not say how much is left. A helper from before `full` cuts the selected text without saying so. */
   labelLeft?: number
