@@ -2418,6 +2418,8 @@ test('a page whose browser cannot be named is held to the strictest rule a Chrom
     // A person who is asked reads the same thing, and is not asked to approve a browser that this may not be.
     const asked: ApprovalRequest[] = []
     const approving = unboundPage({ bundles: { 'com.google.Chrome': 'prompt' } }, remote, { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    await assert.rejects(approving.session.act(alice, { window: approving.window, act: 'scroll', dy: 5, settleMs: 100 }), refusal('bad_request'))
+    assert.equal(asked.length, 0, 'an unsupported page timing option cannot require approval')
     assert.deepEqual((await approving.session.cdp(alice, { window: approving.window, method: 'Page.reload' })), { ok: true })
     assert.deepEqual(asked.map(r => r.reason), [said('needs approval before it is driven', 'com.google.Chrome')])
     // The generic id can carry a rule of its own.
@@ -4730,18 +4732,16 @@ test('what an act typed stays out of its own line, and a later act on text that 
   assert.deepEqual(await typed({ role: 'textField', label: 'Subject' }, 'type', ' \n'), { role: 'textField', label: 'Subject' }, 'and neither does white space')
   assert.doesNotMatch(JSON.stringify(audit), /sesame/)
 
-  // A character or two is in most labels by chance, and leaving those labels out would hide what was typed into.
-  // So a text under four characters counts as shown only when it is the whole label.
-  assert.deepEqual(await typed({ role: 'textField', label: 'Digit 1' }, 'type', '1'), { role: 'textField', label: 'Digit 1' })
+  // A field may echo a short code alongside a label. Keep the role only, even for coincidental matches.
+  assert.deepEqual(await typed({ role: 'comboBox', label: 'Code 123' }, 'type', '123'), { role: 'comboBox' })
+  assert.deepEqual(await typed({ role: 'textField', label: 'Digit 1' }, 'type', '1'), { role: 'textField' })
   assert.deepEqual(await typed({ role: 'textField', label: '1' }, 'type', '1'), { role: 'textField' })
-  assert.deepEqual(await typed({ role: 'textField', label: 'Look' }, 'type', 'ok'), { role: 'textField', label: 'Look' })
-  assert.deepEqual(await typed({ role: 'comboBox', label: 'xabcx' }, 'set_value', 'abc'), { role: 'comboBox', label: 'xabcx' }, 'three characters are short')
+  assert.deepEqual(await typed({ role: 'textField', label: 'Look' }, 'type', 'ok'), { role: 'textField' })
+  assert.deepEqual(await typed({ role: 'comboBox', label: 'xabcx' }, 'set_value', 'abc'), { role: 'comboBox' })
   assert.deepEqual(await typed({ role: 'comboBox', label: ' abc\n' }, 'set_value', 'abc'), { role: 'comboBox' }, 'the whole label, whatever the spacing')
-  // From four characters on it counts anywhere in the label.
-  assert.deepEqual(await typed({ role: 'comboBox', label: 'xabcdx' }, 'set_value', 'abcd'), { role: 'comboBox' }, 'four are not')
+  assert.deepEqual(await typed({ role: 'comboBox', label: 'xabcdx' }, 'set_value', 'abcd'), { role: 'comboBox' })
   assert.deepEqual(await typed({ role: 'textField', label: 'Tax Return 2025' }, 'type', '2025'), { role: 'textField' })
-  // Characters are counted as they are written, not as a string stores them.
-  assert.deepEqual(await typed({ role: 'textField', label: 'Mood 😀😀' }, 'type', '😀😀'), { role: 'textField', label: 'Mood 😀😀' })
+  assert.deepEqual(await typed({ role: 'textField', label: 'Mood 😀😀' }, 'type', '😀😀'), { role: 'textField' })
   // Case is ignored, for a short text and a long one.
   assert.deepEqual(await typed({ role: 'textField', label: 'OK' }, 'type', 'ok'), { role: 'textField' })
   assert.deepEqual(await typed({ role: 'textField', label: 'Find: OPEN SESAME42' }, 'type', 'Open Sesame42'), { role: 'textField' })

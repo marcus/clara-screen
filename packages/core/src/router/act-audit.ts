@@ -31,8 +31,6 @@ const AUDIT_LABEL_LIMIT = 64
 const AUDIT_LABEL_READ = 256
 /** The most of a refusal's own sentence that one line keeps. */
 const AUDIT_REASON_LIMIT = 256
-/** A typed text shorter than this many characters counts as shown by a label only when it is the whole label. */
-const OWN_TEXT_WITHIN = 4
 /** The helper takes at most this many key combinations in one act. */
 const MOST_KEYS = 32
 
@@ -194,9 +192,7 @@ const NAMED_APART_FROM_VALUE = new Set([
 ])
 
 /**
- * Whether a label shows the text its own act typed, in any case. A text of OWN_TEXT_WITHIN characters or more is
- * looked for anywhere in the label. A shorter one has to be the whole label: one or two characters are in a label
- * by chance more often than not (`1` in `Digit 1`), and leaving those labels out would hide what was typed into.
+ * Withhold a matching label even for a short code. A coincidental match costs only the label.
  *
  * The text is looked for in the part of the label that is read. A long text is looked for by its start. A line
  * keeps the label's first AUDIT_LABEL_LIMIT characters, which take up to twice as many places in the string, and
@@ -207,7 +203,6 @@ function showsOwnText(label: unknown, text: string | undefined): boolean {
   if (typeof label !== 'string' || !text) return false
   const typed = lead(text), shown = caseless(lead(label))
   if (!typed) return false
-  if ([...typed].length < OWN_TEXT_WITHIN) return shown === caseless(typed)
   return shown.includes(caseless(typed).slice(0, AUDIT_LABEL_READ - 2 * AUDIT_LABEL_LIMIT))
 }
 

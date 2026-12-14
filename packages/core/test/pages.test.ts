@@ -586,7 +586,7 @@ test('input to a page ends at a stop: what would press, type or scroll next is n
   const run = async (n: number, input: (page: CdpBackend) => Promise<unknown>) => {
     const { page, sockets, heard } = scriptedPage(() => ({}))
     const ended = await untilStopped(after(n, sockets), () => input(page)).then(() => undefined, (error: unknown) => error)
-    return { ended, heard: heard()[0] ?? [] }
+    return { ended, heard: heard()[0] ?? [], sent: sockets[0]?.sent }
   }
 
   // Text: the stop is asked about before each character, and a key that is down when it comes still comes up.
@@ -613,7 +613,7 @@ test('input to a page ends at a stop: what would press, type or scroll next is n
     assert.deepEqual(none.heard, [])
   }
 
-  // The pointer: a press is not begun, and a button that is down comes up. A drag that has begun is finished.
+  // The pointer: a press is not begun, and a button that is down comes up. A drag releases at its last position.
   const unpressed = await run(1, page => page.click(40, 30))
   assert.ok(stoppedWith()(unpressed.ended))
   assert.deepEqual(unpressed.heard, ['mouseMoved'])
@@ -623,7 +623,9 @@ test('input to a page ends at a stop: what would press, type or scroll next is n
   assert.ok(stoppedWith()(twice.ended))
   assert.deepEqual(twice.heard, ['mouseMoved', 'mousePressed', 'mouseReleased'])
   const dragged = await run(3, page => page.drag({ x: 10, y: 10 }, { x: 22, y: 10 }, { steps: 2 }))
-  assert.deepEqual([dragged.ended, dragged.heard], [undefined, ['mouseMoved', 'mousePressed', 'mouseMoved', 'mouseMoved', 'mouseReleased']])
+  assert.ok(stoppedWith()(dragged.ended))
+  assert.deepEqual(dragged.heard, ['mouseMoved', 'mousePressed', 'mouseMoved', 'mouseReleased'])
+  assert.equal(dragged.sent?.at(-1)?.params.x, 16)
   // What reads the page, and what only moves the pointer or lets go, is never asked.
   const reads = await run(0, async page => { await page.send('Runtime.evaluate', { expression: '1' }); await page.mouse('mouseMoved', 1, 1); await page.mouse('mouseReleased', 1, 1); await page.send(KEY, { type: 'keyUp', key: 'a' }); await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }) })
   assert.deepEqual([reads.ended, reads.heard], [undefined, ['Runtime.evaluate', 'mouseMoved', 'mouseReleased', 'up a', 'Input.dispatchTouchEvent']])

@@ -154,7 +154,7 @@ function refuseAfterStop(): void {
 /** Whether a call presses, types or scrolls, as against moving the pointer or letting go of what is held. */
 function startsInput(method: string, params: Record<string, unknown>): boolean {
   if (!method.startsWith('Input.')) return false
-  if (method === 'Input.dispatchMouseEvent') return params.type === 'mousePressed' || params.type === 'mouseWheel'
+  if (method === 'Input.dispatchMouseEvent') return params.type === 'mousePressed' || params.type === 'mouseWheel' || (params.type === 'mouseMoved' && !!params.buttons)
   if (method === 'Input.dispatchKeyEvent') return params.type !== 'keyUp'
   if (method === 'Input.dispatchTouchEvent') return params.type === 'touchStart'
   return true
@@ -810,8 +810,18 @@ export class CdpBackend implements CapabilityBackend {
     await this.input(async () => {
       await this.mouse('mouseMoved', from.x, from.y, { buttons: 0, ...held })
       await this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1, ...held })
-      for (let i = 1; i <= steps; i++) {
-        await this.mouse('mouseMoved', from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps, { button: 'left', buttons: 1, ...held })
+      let last = from
+      try {
+        for (let i = 1; i <= steps; i++) {
+          const next = { x: from.x + (to.x - from.x) * i / steps, y: from.y + (to.y - from.y) * i / steps }
+          await this.mouse('mouseMoved', next.x, next.y, { button: 'left', buttons: 1, ...held })
+          last = next
+        }
+      } catch (error) {
+        if (error instanceof ScreenRefusal && stopped.has(error)) {
+          await this.mouse('mouseReleased', last.x, last.y, { button: 'left', buttons: 0, clickCount: 1, ...held })
+        }
+        throw error
       }
       if (options.holdMs) await new Promise(r => setTimeout(r, options.holdMs))
       await this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1, ...held })

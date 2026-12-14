@@ -2671,6 +2671,9 @@ export class DesktopSession {
    */
   async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
     this.refuseStopped(caller)
+    if (request.settleMs !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
+      throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
+    }
     const info = await this.windowInfo(request.window)
     const { sensitive, targetDescription, method, target, to, path, expect, ...rest } = request
     const foreground = method === 'foreground'
@@ -2855,7 +2858,6 @@ export class DesktopSession {
     const window = info.window
     const page = this.registry.cdpFor(window)
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${window}`)
-    if (request.settleMs !== undefined) throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
     // A point is the window's, as on every other route. The page takes its own, so where the page shows in the window
     // is found first, once for an act, and every point is placed before any of them is sent.
     let frame: Promise<PageFrame | undefined> | undefined
