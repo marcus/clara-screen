@@ -28,7 +28,8 @@ Commands
   clipboard read [--types] | write --text TEXT | copy --window N [--types]
   windows [--app Numbers] [--on-screen-only] [--no-system-chrome] [--lines]
                                         filter by app name or bundle id. Skip off-screen windows for a faster list
-                                        --no-system-chrome leaves out the menu bar, the Dock and status items
+                                        --no-system-chrome leaves out what sits above app windows: the menu bar, the
+                                        Dock, status items and open menus, an app's own among them
                                         --lines prints a line per window in about a third of the bytes: number, app,
                                         "title", @x,y width×height, then front, minimized, offscreen or system
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]

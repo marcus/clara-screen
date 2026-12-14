@@ -196,7 +196,7 @@ export const TOOLS: readonly ToolDef[] = [
       includeTypes: { type: 'boolean', description: 'Include type names on read or copy.' },
     } },
   },
-  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). lines: true is the same list in about a third of the bytes.', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' }, lines: { type: 'boolean', description: 'A line per window instead of an object: number, app, "title", @x,y width×height, then what applies of front, minimized, offscreen, system, display N, panel for "App", held by "caller". No bundle id or pid.' }, systemChrome: { type: 'boolean', description: 'false leaves out macOS\'s own windows: the menu bar, the Dock, status items.' } } } },
+  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). lines: true is the same list in about a third of the bytes.', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' }, lines: { type: 'boolean', description: 'A line per window instead of an object: number, app, "title", @x,y width×height, then what applies of front, minimized, offscreen, system, display N, panel for "App", held by "caller". No bundle id or pid.' }, systemChrome: { type: 'boolean', description: 'false leaves out what sits above app windows: the menu bar, the Dock, status items, open menus.' } } } },
   {
     name: 'desktop_window',
     description: 'Move or resize a native app window in the background. Give at least one coordinate, dimension or display. Global points start at the main display’s top left. Returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame.',
@@ -759,8 +759,8 @@ type Listed = Awaited<ReturnType<DesktopSession['windows']>>[number] & { heldBy?
 
 /**
  * A window list as text, a line a window: `4800 Ferry Desk "Timetable" @40,38 1440×900 front`. A line has what a
- * window is picked by (its number, app, title and frame, and whether it is in front, minimized, off screen or macOS's
- * own) in about a third of the bytes of the object. The frame is written as a tree line writes one. A display is
+ * window is picked by (its number, app, title and frame, and whether it is in front, minimized, off screen or system
+ * chrome) in about a third of the bytes of the object. The frame is written as a tree line writes one. A display is
  * named only when the list spans several. The bundle id and pid are left to the objects, except that a window whose
  * owner has no name is called by its bundle id.
  */

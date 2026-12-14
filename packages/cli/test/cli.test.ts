@@ -1580,7 +1580,7 @@ test('windows --on-screen-only reaches the helper and filters a legacy listing i
   await rt.session.close()
 })
 
-test('windows --lines says each window on a line with what it is picked by, and --no-system-chrome leaves macOS\'s own out', async () => {
+test('windows --lines says each window on a line with what it is picked by, and --no-system-chrome leaves out what sits above app windows', async () => {
   assert.deepEqual(toolCall(['windows'], { lines: true, 'no-system-chrome': true }), { name: 'desktop_windows', args: { lines: true, systemChrome: false } })
   // Both are switches: last on the line each stands alone and the command runs, here as far as the helper that is off.
   for (const option of ['--lines', '--no-system-chrome']) {
@@ -1633,6 +1633,25 @@ test('windows --lines says each window on a line with what it is picked by, and 
   // Only the answer is narrowed: the helper is asked as before, so a status item is still found by naming its app.
   assert.equal(helper.calls.some(c => 'system_chrome' in c.fields), false)
   assert.deepEqual((await callTool(rt, 'desktop_windows', { app: 'Window Server', lines: true }) as { lines: string[] }).lines, ['61 Window Server "Menubar" @0,0 1728×37 system'])
+
+  // What goes is whatever the helper marks, and that is more than macOS's own: an app's status item and a menu it
+  // has open sit above the app windows too. The option's description says so.
+  const above = [
+    { ...desk, window: 4810, title: '', frame: { x: 1500, y: 0, width: 30, height: 24 }, system_chrome: true },
+    { ...desk, window: 4811, title: '', frame: { x: 60, y: 90, width: 220, height: 300 }, system_chrome: true },
+  ]
+  helper.extraWindows.push(...above)
+  const own = (await callTool(rt, 'desktop_windows', { app: 'ferry', lines: true }) as { lines: string[] }).lines
+  assert.deepEqual(own.slice(-2), ['4810 Ferry Desk "" @1500,0 30×24 system display 1', '4811 Ferry Desk "" @60,90 220×300 system display 1'])
+  assert.deepEqual((await callTool(rt, 'desktop_windows', { app: 'ferry', systemChrome: false }) as { windows: { window: number }[] }).windows.map(w => w.window), [4800, 4801, 4802])
+  assert.match((schema.properties.systemChrome as { description?: string }).description ?? '', /above app windows.*status items.*open menus/)
+
+  // It narrows this one answer and nothing else. A prompt it left out is still named by desktop_health and on an intent.
+  helper.extraWindows.push({ ...desk, window: 77, pid: 640, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 644, y: 220, width: 440, height: 300 }, system_chrome: true })
+  assert.equal((await callTool(rt, 'desktop_windows', { systemChrome: false }) as { windows: { window: number }[] }).windows.some(w => w.window === 77), false)
+  assert.equal((await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { blocker?: { window?: number } }).blocker?.window, 77)
+  assert.equal((await callTool(rt, 'desktop_health') as { blocker?: { window?: number } }).blocker?.window, 77)
+  helper.extraWindows.splice(-3)
 
   // Over MCP the lines are the result itself, so a client that hands its model either copy hands it the short one.
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_windows', arguments: { lines: true, systemChrome: false } } })
