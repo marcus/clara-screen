@@ -784,6 +784,14 @@ test('every act on the lock screen or on a password, consent or Gatekeeper promp
   await assert.rejects(ruled.session.act(alice, press(driven)), named('approval_unavailable', 'tcc_modal', driven))
   assert.equal(ruled.desktop.of('act').length, 0)
 
+  // Copying the selection out of one sends Command+C to it: an act on the prompt, even under a profile that allows the clipboard.
+  const clip = sessionFor({ config: { defaultProfile: 'clip', profiles: { clip: { name: 'clip', effects: {
+    'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'allow',
+  } } } } })
+  const copied = show(clip.desktop, 'com.apple.UserNotificationCenter')
+  await assert.rejects(clip.session.clipboard(alice, { action: 'copy', window: copied }), named('approval_unavailable', 'tcc_modal', copied))
+  assert.deepEqual([clip.desktop.of('clipboard').length, clip.desktop.of('lease_set').length], [0, 0])
+
   // A host that passes its own list replaces the default one.
   const host = sessionFor({ sensitiveBundles: ['com.apple.Mail'] })
   assert.equal((await host.session.act(alice, press(show(host.desktop, 'com.apple.UserNotificationCenter')))).methodUsed, 'auto')

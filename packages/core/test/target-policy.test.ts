@@ -8,7 +8,7 @@ import type { ApprovalRequest, AuditEntry, Effect, HelperPort, TargetFacts, Poli
 const caller = { id: 'fixture', name: 'Test' }
 const press = { window: 1, act: 'press', target: { ref: 'e1' } } as const
 
-function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyConfig = {}, active = false) {
+function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyConfig = {}, active = false, bundle = 'example.test') {
   const state = {
     ref: 'e1', label: 'Send', generation: 1, missing: false, secure: false, host: 'example.test', approvals: [] as ApprovalRequest[],
     classified: [] as TargetFacts[], audit: [] as AuditEntry[], change: () => {},
@@ -18,7 +18,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true } }),
     onEvent: () => () => {},
     async request(op, fields = {}) {
-      const window = { window: 1, pid: 2, bundle: 'example.test', frame: { x: 0, y: 0, width: 100, height: 80 } }
+      const window = { window: 1, pid: 2, bundle, frame: { x: 0, y: 0, width: 100, height: 80 } }
       if (op === 'window_info') return { window }
       if (op === 'windows') return { windows: [window] }
       if (op === 'ax_tree') return { window: 1, generation: 1, refs: 1, unique_ref: 'e1', text: 'e1 AXMenuItem "Send"' }
@@ -131,6 +131,36 @@ test('secure targets keep sensitive and foreground gates', async () => {
   await assert.rejects(f.session.act(caller, { ...press, method: 'foreground' }), { code: 'user_active' })
   assert.equal(f.acts.length, 1)
   await f.session.close()
+})
+
+test('a system prompt window stays sensitive whatever the classifier returns', async () => {
+  const CONSENT = 'com.apple.UserNotificationCenter'
+  // The classifier sees an ordinary control and allows it. The window is one of the system's own prompts, so the
+  // session still asks about act.sensitive, with the same facts the classifier saw.
+  const f = fixture('allow', {}, false, CONSENT)
+  await f.session.act(caller, press)
+  assert.deepEqual(f.approvals.map(a => [a.actionClass, a.bundle, a.facts?.label]), [['act.sensitive', CONSENT, 'Send']])
+  assert.equal(f.classified.length > 0, true)
+  assert.equal(f.acts.length, 1)
+  await f.session.close()
+  // The same control in an ordinary app is not asked about.
+  const ordinary = fixture('allow')
+  await ordinary.session.act(caller, press)
+  assert.deepEqual([ordinary.approvals.length, ordinary.acts.length], [0, 1])
+  await ordinary.session.close()
+  // A profile that denies sensitive acts refuses before the prompt is described or classified.
+  const strict = fixture('allow', { defaultProfile: 'strict', profiles: { strict: { name: 'strict', effects: {
+    'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'deny',
+    'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow',
+  } } } }, false, CONSENT)
+  await assert.rejects(strict.session.act(caller, press), { code: 'policy_denied' })
+  assert.deepEqual([strict.reads.length, strict.classified.length, strict.acts.length], [0, 0, 0])
+  await strict.session.close()
+  // A profile that allows them asks nobody, as before.
+  const unattended = fixture('allow', { defaultProfile: 'unattended' }, false, CONSENT)
+  await unattended.session.act(caller, press)
+  assert.deepEqual([unattended.approvals.length, unattended.acts.length], [0, 1])
+  await unattended.session.close()
 })
 
 test('a full URL or an opaque delivery cannot bypass classification', async () => {
