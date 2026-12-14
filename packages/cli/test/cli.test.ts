@@ -518,7 +518,7 @@ test('quit asks an app to stop from the command line and over MCP, and the help 
 
 test('open and quit take a bundle id, and refuse an app that is not installed with the closest installed names', async () => {
   const numbers = { window: 31, bundle: 'com.apple.iWork.Numbers', app: 'Numbers', title: 'Untitled', frame: { x: 0, y: 0, width: 900, height: 600 }, onscreen: true }
-  const IDS: Record<string, string> = { numbers: 'com.apple.iWork.Numbers', 'com.apple.iwork.numbers': 'com.apple.iWork.Numbers' }
+  const IDS: Record<string, string> = { numbers: 'com.apple.iWork.Numbers', 'com.apple.iwork.numbers': 'com.apple.iWork.Numbers', calculator: 'com.apple.calculator' }
   const helper = new MemoryHelper()
   const app = { running: false, launches: [] as string[], quits: [] as string[] }
   const launcher = {
@@ -546,16 +546,20 @@ test('open and quit take a bundle id, and refuse an app that is not installed wi
   assert.deepEqual([batch.ok, batch.completed, batch.results[0]!.error], [false, 0, refused])
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_quit', arguments: { app: 'Calculater' } } })
   assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent], [true, { error: refused }])
+  // A path is the full one: a relative path, or one under ~, is a bad request from either tool.
+  for (const [tool, path] of [['desktop_open', 'Numbers.app/'], ['desktop_quit', '~/Applications/Numbers.app']] as const) {
+    await assert.rejects(callTool(rt, tool, { app: path }), (e: unknown) => refusedAs('bad_request')(e) && /has to be absolute, starting with \//.test((e as ScreenRefusal).message), tool)
+  }
   assert.deepEqual([app.launches.length, app.quits.length], [1, 1], 'none of those started or stopped anything')
   rt.session.close()
 
   // The tools and the help say what an app can be named by.
   for (const name of ['desktop_open', 'desktop_quit']) {
     const described = TOOLS.find(t => t.name === name)!.inputSchema.properties.app as { description: string }
-    assert.match(described.description, /its bundle id or the path of its bundle/, name)
+    assert.match(described.description, /its bundle id or the full path of its bundle/, name)
   }
   const help = (await run('help')).out
-  for (const words of ['--app is a name, a bundle id (com.apple.TextEdit) or the path of the .app, for quit too', 'an app that is not installed is refused at once']) assert.ok(help.includes(words), words)
+  for (const words of ['--app is a name, a bundle id (com.apple.TextEdit) or the full path of the .app, for quit too', 'an app that is not installed is refused at once']) assert.ok(help.includes(words), words)
 })
 
 /** A helper whose windows, captures and act replies a test sets. */

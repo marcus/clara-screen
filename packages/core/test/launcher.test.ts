@@ -1,18 +1,38 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { test } from 'node:test'
 import { macLauncher } from '../src/router/index.ts'
+import { commandRunner, createMacLauncher } from '../src/router/session.ts'
+import type { Ran, Run } from '../src/router/session.ts'
 import { ScreenRefusal } from '../src/types.ts'
 
-// The real launcher, against the Mac the tests run on. Nothing here starts an app or draws anything: a lookup asks
-// Launch Services and reads a bundle, and the only launches tried are of an app that does not exist and of a bundle
-// with no executable in it.
+// The real launcher, against the Mac the tests run on. Nothing here starts an app a person would see, or draws
+// anything: a lookup asks Launch Services and reads a bundle, and the launches tried are of an app that does not
+// exist and of a bundle with no executable in it. The one thing started is a scratch bundle of this file's own
+// whose executable is a shell script that sleeps: no window, no Dock icon, and it is stopped before its test ends.
 const mac = { skip: process.platform === 'darwin' ? false : 'the launcher is for macOS' }
 const TEXTEDIT = '/System/Applications/TextEdit.app', CALCULATOR = '/System/Applications/Calculator.app'
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+/** A scratch app bundle in `folder`. With `script` it can be started: that is its executable. */
+async function scratchApp(folder: string, name: string, keys: Record<string, string | true>, script?: string): Promise<string> {
+  const app = join(folder, `${name}.app`), executable = join(app, 'Contents', 'MacOS', name)
+  await mkdir(join(app, 'Contents', 'MacOS'), { recursive: true })
+  const plist = Object.entries<string | true>({ CFBundleExecutable: name, CFBundlePackageType: 'APPL', ...keys }).map(([key, value]) => `  <key>${key}</key>${value === true ? '<true/>' : `<string>${value}</string>`}`)
+  await writeFile(join(app, 'Contents', 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n${plist.join('\n')}\n</dict></plist>\n`)
+  if (script) { await writeFile(executable, script); await chmod(executable, 0o755) }
+  return app
+}
+const refused = (expected: Record<string, unknown>) => (error: unknown): true => {
+  assert.ok(error instanceof ScreenRefusal, String(error))
+  assert.deepEqual(error.toJSON(), expected)
+  return true
+}
+const lookupFailed = (message: string, retryable: boolean) => refused({ code: 'unavailable', message, retryable, detail: { reason: 'lookup_failed' } })
+const noBundleId = (path: string) => refused({ code: 'unavailable', message: `${path} is an app with no bundle id, so it cannot be opened or quit here`, detail: { reason: 'no_bundle_id' } })
 
 test('an app that is not installed is undefined at once, by name, by bundle id and by path', mac, async () => {
   // The AppleScript lookup this replaced put a Choose Application panel up for such a name and held the call for
@@ -45,28 +65,25 @@ test('looking an app up does not start it', mac, async t => {
   assert.equal(await macLauncher.isRunning!(bundle), false, `${name} was started by a lookup`)
 })
 
-test('a bundle outside the usual folders is found by its path, and what is not an app is not', mac, async t => {
+test('a bundle outside the usual folders is found by its full path, and what is not an app is not', mac, async t => {
   const folder = await mkdtemp(join(tmpdir(), 'cs-launcher-'))
   t.after(() => rm(folder, { recursive: true, force: true }))
-  const app = join(folder, 'Ferry Timetable.app')
-  await mkdir(join(app, 'Contents', 'MacOS'), { recursive: true })
-  await writeFile(join(app, 'Contents', 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>org.example.ferry-timetable</string>
-  <key>CFBundleExecutable</key><string>Ferry Timetable</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-</dict></plist>
-`)
+  const app = await scratchApp(folder, 'Ferry Timetable', { CFBundleIdentifier: 'org.example.ferry-timetable' })
   await symlink(app, join(folder, 'Linked.app'))
-  await mkdir(join(folder, 'Empty.app'))
   await mkdir(join(folder, 'Timetables'))
 
   for (const path of [app, app + '/', join(folder, 'Linked.app')]) assert.equal(await macLauncher.bundleOf(path), 'org.example.ferry-timetable', path)
-  // A plain folder (the AppleScript lookup answered "????" for one), a bundle with nothing in it, the inside of a
-  // bundle, a file and a path that is not there.
-  for (const path of [join(folder, 'Timetables'), join(folder, 'Empty.app'), join(app, 'Contents'), join(app, 'Contents', 'Info.plist'), join(folder, 'Missing.app')]) {
+  // A plain folder (the AppleScript lookup answered "????" for one), the inside of a bundle, a file and a path that
+  // is not there.
+  for (const path of [join(folder, 'Timetables'), join(app, 'Contents'), join(app, 'Contents', 'Info.plist'), join(folder, 'Missing.app')]) {
     assert.equal(await macLauncher.bundleOf(path), undefined, path)
   }
+  // A path has to be absolute. The same bundle by a relative path is no app: that would be read from whatever
+  // folder this process runs in. `~` is not expanded either.
+  const fromHere = relative(process.cwd(), app)
+  assert.ok(!fromHere.startsWith('/') && existsSync(fromHere), fromHere)
+  for (const path of [fromHere, `./${fromHere}`, `${fromHere}/`, '~/Applications/Ferry Timetable.app']) assert.equal(await macLauncher.bundleOf(path), undefined, path)
+
   // A launch hands the bundle to open. This one has no executable in it, so nothing starts and open's words come
   // back: right after its lookup, and again with no lookup before it.
   const failed = (error: unknown) => error instanceof ScreenRefusal && error.code === 'unavailable' && error.detail?.reason === 'launch_failed' && error.message.startsWith(`could not open ${app}: `)
@@ -75,17 +92,150 @@ test('a bundle outside the usual folders is found by its path, and what is not a
   await assert.rejects(macLauncher.launch(app, { activate: true }), failed)
 })
 
+test('an app bundle that has no bundle id is said to be one, and is not "no such app"', mac, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'cs-launcher-'))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  // Windows, policy and quitting all go by the bundle id. A bundle whose Info.plist has none, and a folder that is
+  // only named like an app, are both applications to macOS.
+  const unnamed = await scratchApp(folder, 'Ferry Timetable', {})
+  await mkdir(join(folder, 'Empty.app'))
+  for (const path of [unnamed, join(folder, 'Empty.app')]) {
+    await assert.rejects(macLauncher.bundleOf(path), noBundleId(path), path)
+    await assert.rejects(macLauncher.launch(path, { activate: false }), noBundleId(path), path)
+  }
+})
+
 test('launching an app that is not installed is refused before anything is handed to open', mac, async () => {
   for (const app of ['Ferry Timetable Nine', 'org.example.ferry-timetable-nine', '-b com.apple.TextEdit']) {
     await assert.rejects(macLauncher.launch(app, { activate: false }), (error: unknown) => error instanceof ScreenRefusal && error.code === 'unavailable' && error.detail?.reason === 'no_such_app', app)
   }
 })
 
-test('the installed apps are listed by the names they are opened by', mac, async () => {
+test('an app that is running is found by the name and the bundle id it runs under, where Launch Services has not filed it', mac, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'cs-launcher-'))
+  const pidFile = join(folder, 'pid')
+  let pid: number | undefined
+  t.after(async () => {
+    if (pid) try { process.kill(pid) } catch { /* it has stopped */ }
+    await rm(folder, { recursive: true, force: true })
+  })
+  // A name and a bundle id nothing else has, so that runs side by side do not find each other's. It has no window
+  // and no Dock icon: it writes down who it is and sleeps, for half a minute at most if nobody stops it.
+  const tag = folder.slice(-6), name = `Ferry Timetable ${tag}`, id = `org.example.ferry-timetable.${tag}`
+  const app = await scratchApp(folder, name, { CFBundleIdentifier: id, LSBackgroundOnly: true }, `#!/bin/sh\necho $$ > '${pidFile}'\nexec /bin/sleep 30\n`)
+  const within = async (ms: number, asked: string, expected: string | undefined): Promise<string | undefined> => {
+    const deadline = Date.now() + ms
+    for (;;) {
+      const found = await macLauncher.bundleOf(asked)
+      if (found === expected || Date.now() >= deadline) return found
+      await sleep(100)
+    }
+  }
+
+  // It is in a folder Launch Services does not look in, so until it runs only its path finds it.
+  assert.equal(await macLauncher.bundleOf(name), undefined, 'not found by name before it runs')
+  assert.equal(await macLauncher.bundleOf(id), undefined, 'nor by bundle id')
+  assert.equal(await macLauncher.bundleOf(app), id)
+  await macLauncher.launch(app, { activate: false })
+  for (const deadline = Date.now() + 15_000; !pid && Date.now() < deadline;) {
+    pid = Number((await readFile(pidFile, 'utf8').catch(() => '')).trim()) || undefined
+    if (!pid) await sleep(50)
+  }
+  assert.ok(pid, 'the scratch app started')
+  // Running, it is found the way its windows would be listed: by name and by bundle id, in any letter case.
+  for (const asked of [name, name.toUpperCase(), name.toLowerCase(), id, id.toUpperCase()]) assert.equal(await within(5_000, asked, id), id, asked)
+  // Stopped, it is no app again.
+  process.kill(pid)
+  pid = undefined
+  for (const asked of [name, id]) assert.equal(await within(5_000, asked, undefined), undefined, asked)
+})
+
+test('the apps a person opens are listed by the names they are opened by, without the system\'s own agents', mac, async () => {
   const apps = await macLauncher.installed!()
   assert.deepEqual(apps, [...new Set(apps)].sort((a, b) => a.localeCompare(b)), 'each name once, in order')
   assert.ok(apps.every(name => name && !name.includes('/')))
   for (const [path, name] of [[TEXTEDIT, 'TextEdit'], [CALCULATOR, 'Calculator'], ['/System/Applications/Utilities/Terminal.app', 'Terminal'], ['/System/Library/CoreServices/Finder.app', 'Finder']] as const) {
     if (existsSync(path)) assert.ok(apps.includes(name), name)
   }
+  // CoreServices holds over a hundred agents nobody opens by name: of that folder, only the Finder is a suggestion.
+  for (const agent of ['Dock', 'loginwindow', 'SystemUIServer']) {
+    assert.ok(!apps.includes(agent), `${agent} is a system agent`)
+  }
+})
+
+// What the launcher makes of the lookup command's answer. These hand it the answer, so they run anywhere.
+
+const answering = (ran: Partial<Ran>) => createMacLauncher(async () => ({ ok: true, stdout: '', stderr: '', ...ran }))
+
+test('what the lookup answers is an app, no app, or a lookup that failed', async () => {
+  assert.equal(await answering({ stdout: '{"path":"/Applications/Ferry Timetable.app","bundle":"org.example.ferry-timetable"}\n' }).bundleOf('Ferry Timetable'), 'org.example.ferry-timetable')
+  assert.equal(await answering({ stdout: '{}\n' }).bundleOf('Ferry Timetable'), undefined)
+
+  // The command failed: the first line it wrote is why. Before, each of these read "there is no app named
+  // Calculator on this Mac", with Calculator itself as the closest name.
+  await assert.rejects(answering({ ok: false, stderr: 'osascript: no such component "JavaScript".\nand more' }).bundleOf('Calculator'), lookupFailed('could not look up Calculator: osascript: no such component "JavaScript".', false))
+  await assert.rejects(answering({ ok: false }).bundleOf('Calculator'), lookupFailed('could not look up Calculator: the lookup could not be run', false))
+  await assert.rejects(answering({ ok: false, stderr: 'x'.repeat(500) }).bundleOf('Calculator'), lookupFailed(`could not look up Calculator: ${'x'.repeat(200)}`, false))
+  // It was stopped for taking too long, which another try may not be.
+  await assert.rejects(answering({ ok: false, timedOut: true, stderr: 'Command failed' }).bundleOf('Calculator'), lookupFailed('could not look up Calculator: the lookup did not answer in time', true))
+  // It ended well and wrote nothing, or something that is not an answer.
+  for (const stdout of ['', '\n', 'null', '[]', '"com.apple.calculator"', 'com.apple.calculator', '/System/Applications/Calculator.app', '{"path":']) {
+    await assert.rejects(answering({ stdout }).bundleOf('Calculator'), lookupFailed('could not look up Calculator: the lookup gave no answer', false), JSON.stringify(stdout))
+  }
+  // An app with no bundle id.
+  await assert.rejects(answering({ stdout: '{"path":"/Applications/Ferry Timetable.app","bundle":""}' }).bundleOf('Ferry Timetable'), noBundleId('/Applications/Ferry Timetable.app'))
+})
+
+test('a launch starts the bundle its lookup found, by path, and looks the app up again only when it has to', async () => {
+  const CALC = '{"path":"/System/Applications/Calculator.app","bundle":"com.apple.calculator"}'
+  const answers: Record<string, string> = { Calculator: CALC, 'com.apple.calculator': CALC }
+  const calls: string[][] = []
+  let opens = true
+  const launcher = createMacLauncher(async (file, args) => {
+    // Without the script, which is the one long argument.
+    calls.push([file, ...args.filter(arg => arg.length < 200)])
+    if (file === '/usr/bin/open') return { ok: opens, stdout: '', stderr: opens ? '' : 'The application cannot be opened.' }
+    return { ok: true, stdout: answers[args.at(-1)!] ?? '{}', stderr: '' }
+  })
+  // The app is the script's one argument, after `--`: never an option of osascript.
+  const lookup = (app: string) => ['/usr/bin/osascript', '-l', 'JavaScript', '-e', '--', app]
+  const taken = () => calls.splice(0)
+
+  assert.equal(await launcher.bundleOf('Calculator'), 'com.apple.calculator')
+  await launcher.launch('Calculator', { activate: false })
+  assert.deepEqual(taken(), [lookup('Calculator'), ['/usr/bin/open', '-g', '-a', '/System/Applications/Calculator.app']])
+  // In front when asked. The lookup before was used up, so this launch makes its own.
+  await launcher.launch('Calculator', { activate: true })
+  assert.deepEqual(taken(), [lookup('Calculator'), ['/usr/bin/open', '-a', '/System/Applications/Calculator.app']])
+  // So does a launch of another app than the one looked up last.
+  await launcher.bundleOf('Calculator')
+  await launcher.bundleOf('Ferry Timetable')
+  await launcher.launch('com.apple.calculator', { activate: false })
+  assert.deepEqual(taken(), [lookup('Calculator'), lookup('Ferry Timetable'), lookup('com.apple.calculator'), ['/usr/bin/open', '-g', '-a', '/System/Applications/Calculator.app']])
+  // An app that is not there is never handed to open, and open's own refusal is passed on in its words.
+  await assert.rejects(launcher.launch('Ferry Timetable', { activate: false }), refused({ code: 'unavailable', message: 'could not open Ferry Timetable: there is no such app on this Mac', detail: { reason: 'no_such_app' } }))
+  assert.deepEqual(taken(), [lookup('Ferry Timetable')])
+  opens = false
+  await assert.rejects(launcher.launch('Calculator', { activate: false }), refused({ code: 'unavailable', message: 'could not open Calculator: The application cannot be opened.', detail: { reason: 'launch_failed' } }))
+})
+
+test('the Mac\'s own lookup command, failing: stopped at its time limit, not startable, and not able to run the script', mac, async () => {
+  // A millisecond is not enough for osascript to start, so it is stopped: worth another try.
+  await assert.rejects(createMacLauncher(commandRunner(1)).bundleOf('Calculator'), lookupFailed('could not look up Calculator: the lookup did not answer in time', true))
+  // An argument with a NUL in it cannot be handed to any command: the command is never started.
+  await assert.rejects(macLauncher.bundleOf('Calc\0ulator'), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.deepEqual([error.code, error.retryable, error.detail], ['unavailable', false, { reason: 'lookup_failed' }])
+    assert.match(error.message, /^could not look up Calc\0ulator: .*null bytes/)
+    return true
+  })
+  // osascript without the language the script is written in, as on a Mac where that component cannot be read.
+  const run = commandRunner()
+  const noLanguage: Run = (file, args) => run(file, file.endsWith('/osascript') ? ['-l', 'NoSuchLanguage', ...args.slice(2)] : args)
+  await assert.rejects(createMacLauncher(noLanguage).bundleOf('Calculator'), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.deepEqual([error.code, error.retryable, error.detail], ['unavailable', false, { reason: 'lookup_failed' }])
+    assert.match(error.message, /^could not look up Calculator: .*NoSuchLanguage/)
+    return true
+  })
 })

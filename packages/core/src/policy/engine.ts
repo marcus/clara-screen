@@ -92,7 +92,22 @@ export class PolicyEngine {
   }
 
   /** Pure and synchronous: what policy says, before anyone is asked. */
-  evaluate(request: PolicyRequest): PolicyDecision {
+  evaluate(request: PolicyRequest): PolicyDecision { return this.decideFor(request, this.rule(request.bundle)) }
+
+  /**
+   * The denial for a caller whose profile denies a class whatever the app is, or undefined when some app could be
+   * allowed and the decision has to wait for it. A caller that may not act at all can be refused before anything is
+   * looked up for it, and so learns nothing about what is installed. Recorded like any other denial.
+   */
+  deniedWhateverApp(caller: Caller, actionClass: PolicyRequest['actionClass']): PolicyDecision | undefined {
+    // The profile's own answer: what `evaluate` says of an app that has no rule of its own.
+    const decision = this.decideFor({ caller, actionClass, userActive: false }, { bundle: '', access: 'drive', source: 'default' })
+    if (decision.effect !== 'deny' || decision.matchedRule !== `profile:${decision.profile}:${actionClass}`) return undefined
+    this.audit({ caller, actionClass }, decision)
+    return decision
+  }
+
+  private decideFor(request: PolicyRequest, rule: BundleRule): PolicyDecision {
     const { actionClass, bundle } = request
     const { profile, source } = this.profileFor(request.caller)
     const decide = (effect: PolicyDecision['effect'], matchedRule: string, reason: string, code?: ScreenErrorCode, retryable?: boolean): PolicyDecision => ({
@@ -102,7 +117,6 @@ export class PolicyEngine {
     if (!ACTION_CLASSES.includes(actionClass)) return decide('deny', 'unknown-action-class', `unknown action class ${String(actionClass)}`, 'bad_request')
 
     const act = isActClass(actionClass) || (actionClass === 'clipboard' && !!bundle)
-    const rule = this.rule(bundle)
     const allowedChrome = !bundle && request.systemChrome === true && this.systemChrome
     const app = rule.label ?? bundle ?? (allowedChrome ? 'system chrome' : 'an app without a bundle id')
     const ruleName = bundle ? `${rule.source === 'default' ? 'default' : 'bundle'}:${rule.bundle}:${rule.access}` : 'bundle:unidentified:look'

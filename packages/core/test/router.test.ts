@@ -1403,16 +1403,33 @@ test('quit asks an app to stop, waits for it to go, and says what is left when i
   assert.equal(broken.audit.find(e => e.event === 'screen.quit')!.effect, 'refused')
 })
 
-test('an app that is not installed is refused with the closest installed names, by open and quit alike', async () => {
-  const installed = ['Calculator', 'Harbor Chart', 'Harbor Ledger', 'Harbor Log', 'Harbor Master', 'Home', 'Numbers', 'Passwords', 'TextEdit']
-  const started: string[] = []
-  const launcher = { bundleOf: async () => undefined, launch: async (app: string) => { started.push(app) }, quit: async (bundle: string) => { started.push(bundle) }, isRunning: async () => true, installed: async () => installed }
-  const { session, audit } = sessionFor({ launcher })
-  const noApp = (message: string, closest?: string[]) => (error: unknown) => {
-    assert.ok(error instanceof ScreenRefusal)
-    assert.deepEqual([error.code, error.message, error.detail], ['unavailable', message, { reason: 'no_such_app', ...(closest ? { closest } : {}) }])
-    return true
+/** A launcher over made-up installed apps, name to bundle id, that keeps what it was asked. */
+function launcherOf(apps: Record<string, string>) {
+  const made = {
+    asked: [] as string[], listed: 0, started: [] as string[],
+    launcher: {
+      bundleOf: async (app: string): Promise<string | undefined> => { made.asked.push(app); return apps[app] },
+      launch: async (app: string) => { made.started.push(app) },
+      quit: async (bundle: string) => { made.started.push(bundle) },
+      isRunning: async () => true,
+      installed: async () => { made.listed++; return Object.keys(apps) },
+    },
   }
+  return made
+}
+const noApp = (message: string, closest?: string[]) => (error: unknown): true => {
+  assert.ok(error instanceof ScreenRefusal, String(error))
+  assert.deepEqual([error.code, error.message, error.detail], ['unavailable', message, { reason: 'no_such_app', ...(closest ? { closest } : {}) }])
+  return true
+}
+
+test('an app that is not installed is refused with the closest installed names, by open and quit alike', async () => {
+  const lengthy = `Quay ${'Timetable'.repeat(27)}`
+  const made = launcherOf({
+    Calculator: 'com.apple.calculator', 'Harbor Chart': 'org.example.harbor.chart', 'Harbor Ledger': 'org.example.harbor.ledger', 'Harbor Log': 'org.example.harbor.log',
+    'Harbor Master': 'org.example.harbor.master', Home: 'com.apple.Home', Numbers: 'com.apple.iWork.Numbers', TextEdit: 'com.apple.TextEdit', [lengthy]: 'org.example.quay',
+  })
+  const { session, audit } = sessionFor({ launcher: made.launcher })
   // The name an app is known by is inside the one it is installed under.
   await assert.rejects(session.open(alice, { app: 'Ledger' }), noApp('there is no app named Ledger on this Mac. Did you mean Harbor Ledger?', ['Harbor Ledger']))
   await assert.rejects(session.quit(alice, { app: 'Ledger' }), noApp('there is no app named Ledger on this Mac. Did you mean Harbor Ledger?', ['Harbor Ledger']))
@@ -1431,13 +1448,134 @@ test('an app that is not installed is refused with the closest installed names, 
   // Nothing close, or too little to guess from: the refusal alone.
   await assert.rejects(session.open(alice, { app: 'Ferry Timetable Nine' }), noApp('there is no app named Ferry Timetable Nine on this Mac'))
   await assert.rejects(session.quit(alice, { app: 'Ca' }), noApp('there is no app named Ca on this Mac'))
+  // Letters are only counted between names about as long as each other, and a slip in a long name is still found.
+  const slip = lengthy.replace('Quay', 'Quai')
+  await assert.rejects(session.open(alice, { app: slip }), noApp(`there is no app named ${slip} on this Mac. Did you mean ${lengthy}?`, [lengthy]))
   // A launcher that cannot list the installed apps, or fails to, refuses as plainly.
   const mute = sessionFor({ launcher: { bundleOf: async () => undefined, launch: async () => {} } })
   await assert.rejects(mute.session.open(alice, { app: 'Ledger' }), noApp('there is no app named Ledger on this Mac'))
   const failing = sessionFor({ launcher: { bundleOf: async () => undefined, launch: async () => {}, installed: async () => { throw new Error('no such folder') } } })
   await assert.rejects(failing.session.quit(alice, { app: 'Ledger' }), noApp('there is no app named Ledger on this Mac'))
   // Nothing was started, asked to quit or put on the audit trail as an act.
-  assert.deepEqual([started, audit.filter(e => e.event === 'screen.open' || e.event === 'screen.quit')], [[], []])
+  assert.deepEqual([made.started, audit.filter(e => e.event === 'screen.open' || e.event === 'screen.quit')], [[], []])
+})
+
+test('a refusal never names an app that policy hides from agents', async () => {
+  const apps = {
+    Passwords: 'com.apple.Passwords', 'Password Notes': 'org.example.password-notes', Ledger: 'org.example.ledger', 'Ledger Lite': 'org.example.ledger-lite', Reader: 'org.example.reader',
+    'Ferry Atlas': 'org.example.ferry.atlas', 'Ferry Board': 'org.example.ferry.board', 'Ferry Chart': 'org.example.ferry.chart', 'Ferry Dock': 'org.example.ferry.dock',
+    'Ferry Engine': 'org.example.ferry.engine', 'Ferry Fleet': 'org.example.ferry.fleet', 'Ferry Gate': 'org.example.ferry.gate', 'Ferry Harbor': 'org.example.ferry.harbor',
+  }
+  // Hidden by default: Passwords is the nearest name to both of these, and is not said.
+  const byDefault = sessionFor({ launcher: launcherOf(apps).launcher })
+  await assert.rejects(byDefault.session.open(alice, { app: 'Passw' }), noApp('there is no app named Passw on this Mac. Did you mean Password Notes?', ['Password Notes']))
+  await assert.rejects(byDefault.session.quit(alice, { app: 'Passwrods' }), noApp('there is no app named Passwrods on this Mac'))
+  // Hidden by the owner: the same. An app that may be looked at is named, and so is a default the owner opened up.
+  const owned = sessionFor({ launcher: launcherOf(apps).launcher, config: { bundles: { 'org.example.ledger': 'hidden', 'org.example.reader': 'look', 'com.apple.Passwords': 'drive' } } })
+  await assert.rejects(owned.session.open(alice, { app: 'Ledgr' }), noApp('there is no app named Ledgr on this Mac'))
+  await assert.rejects(owned.session.quit(alice, { app: 'Ledg' }), noApp('there is no app named Ledg on this Mac. Did you mean Ledger Lite?', ['Ledger Lite']))
+  await assert.rejects(owned.session.open(alice, { app: 'Readr' }), noApp('there is no app named Readr on this Mac. Did you mean Reader?', ['Reader']))
+  await assert.rejects(owned.session.open(alice, { app: 'Passw' }), noApp('there is no app named Passw on this Mac. Did you mean Passwords or Password Notes?', ['Passwords', 'Password Notes']))
+
+  // The names said are the nearest three that may be, out of the six nearest: those are looked up, and no more.
+  const hide = (...names: string[]) => ({ bundles: Object.fromEntries(names.map(name => [`org.example.ferry.${name}`, 'hidden' as const])) })
+  const two = launcherOf(apps)
+  await assert.rejects(sessionFor({ launcher: two.launcher, config: hide('dock', 'gate') }).session.open(alice, { app: 'Ferry' }),
+    noApp('there is no app named Ferry on this Mac. Did you mean Ferry Atlas, Ferry Board or Ferry Chart?', ['Ferry Atlas', 'Ferry Board', 'Ferry Chart']))
+  assert.deepEqual(two.asked, ['Ferry', 'Ferry Dock', 'Ferry Gate', 'Ferry Atlas', 'Ferry Board', 'Ferry Chart', 'Ferry Fleet'])
+  await assert.rejects(sessionFor({ launcher: launcherOf(apps).launcher, config: hide('dock', 'gate', 'atlas', 'board') }).session.quit(alice, { app: 'Ferry' }),
+    noApp('there is no app named Ferry on this Mac. Did you mean Ferry Chart or Ferry Fleet?', ['Ferry Chart', 'Ferry Fleet']))
+  // A near name whose own lookup fails or finds nothing cannot be checked against policy, and is not said.
+  const flaky = launcherOf(apps), known = flaky.launcher.bundleOf
+  flaky.launcher.bundleOf = async app => {
+    if (app === 'Ferry Atlas') throw new ScreenRefusal('unavailable', 'could not look up Ferry Atlas: the lookup did not answer in time', { retryable: true, detail: { reason: 'lookup_failed' } })
+    return app === 'Ferry Board' ? undefined : known(app)
+  }
+  await assert.rejects(sessionFor({ launcher: flaky.launcher, config: hide('dock', 'gate') }).session.open(alice, { app: 'Ferry' }),
+    noApp('there is no app named Ferry on this Mac. Did you mean Ferry Chart or Ferry Fleet?', ['Ferry Chart', 'Ferry Fleet']))
+})
+
+test('a caller whose profile lets it open nothing is refused before any app is looked up', async () => {
+  const made = launcherOf({ Calculator: 'com.apple.calculator', Notes: 'com.apple.Notes', Passwords: 'com.apple.Passwords' })
+  const carol: Caller = { id: 'agent-c', name: 'Agent C' }
+  const backstage = { name: 'backstage', effects: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'deny', 'act.sensitive': 'deny' } } as const
+  const { session, audit, desktop } = sessionFor({ launcher: made.launcher, config: { callers: { 'agent-b': 'readonly', 'agent-c': 'backstage' }, profiles: { backstage }, bundles: { 'com.apple.Notes': 'look' } } })
+  const denied = (profile: string, actionClass: string) => (error: unknown): true => {
+    assert.ok(error instanceof ScreenRefusal, String(error))
+    assert.deepEqual(error.toJSON(), { code: 'policy_denied', message: `the profile bound to this caller (${profile}) denies ${actionClass}`, detail: { profile, matchedRule: `profile:${profile}:${actionClass}` } })
+    return true
+  }
+  // An app that is there, one that is not, a near miss, one policy hides and one it lets be looked at, by name, by
+  // bundle id and by path: the same words for each, so nothing tells them apart.
+  const names = ['Calculator', 'Ferry Timetable Nine', 'Calculater', 'Passw', 'Passwords', 'Notes', 'com.apple.calculator', '/Applications/Calculator.app']
+  for (const app of names) {
+    await assert.rejects(session.open(bob, { app }), denied('readonly', 'act.background'), app)
+    await assert.rejects(session.quit(bob, { app }), denied('readonly', 'act.background'), app)
+  }
+  assert.deepEqual([made.asked, made.listed, made.started, desktop.of('windows').length], [[], 0, [], 0])
+  // Each is on the audit trail as the denial it is, with no app in it.
+  const denials = audit.filter(e => e.event === 'policy.decision' && e.effect === 'deny')
+  assert.equal(denials.length, names.length * 2)
+  assert.ok(denials.every(e => e.caller?.id === 'agent-b' && e.actionClass === 'act.background' && e.bundle === undefined && e.detail?.code === 'policy_denied'))
+
+  // Bringing an app forward is a class of its own. A profile that denies only that refuses `activate` the same way,
+  // and has the app looked up when it is to open in the background.
+  await assert.rejects(session.open(carol, { app: 'Calculater', activate: true }), denied('backstage', 'act.foreground'))
+  assert.deepEqual([made.asked, made.listed], [[], 0])
+  await assert.rejects(session.open(carol, { app: 'Calculater' }), noApp('there is no app named Calculater on this Mac. Did you mean Calculator?', ['Calculator']))
+  // And the caller beside them, under the default profile, is answered as ever.
+  await assert.rejects(session.quit(alice, { app: 'Passwords' }), refusal('hidden_app'))
+  await assert.rejects(session.quit(alice, { app: 'Notes' }), refusal('look_only'))
+  assert.deepEqual(made.started, [])
+})
+
+test('a lookup that failed is passed on as that, and is never an app that is not installed', async () => {
+  const failure = new ScreenRefusal('unavailable', 'could not look up Calculator: osascript: no such component "JavaScript".', { retryable: false, detail: { reason: 'lookup_failed' } })
+  const made = launcherOf({ Calculator: 'com.apple.calculator' })
+  made.launcher.bundleOf = async app => { made.asked.push(app); throw failure }
+  const { session, audit } = sessionFor({ launcher: made.launcher })
+  for (const call of [() => session.open(alice, { app: 'Calculator' }), () => session.quit(alice, { app: 'Calculator' }), () => session.open(alice, { app: 'Calculater', activate: true })]) {
+    await assert.rejects(call(), (error: unknown) => error === failure)
+  }
+  // The installed apps were not read for a closest name: before, this was "there is no app named Calculator on this
+  // Mac. Did you mean Calculator?".
+  assert.deepEqual([made.asked, made.listed, made.started], [['Calculator', 'Calculator', 'Calculater'], 0, []])
+  assert.deepEqual(audit.filter(e => e.event === 'screen.open' || e.event === 'screen.quit'), [])
+})
+
+test('a name too long to be an app\'s, and a path that is not absolute, are refused before anything is looked up', async () => {
+  const made = launcherOf({ Calculator: 'com.apple.calculator' })
+  const { session } = sessionFor({ launcher: made.launcher })
+  const bad = (message: string) => (error: unknown): true => {
+    assert.ok(error instanceof ScreenRefusal, String(error))
+    assert.deepEqual([error.code, error.message], ['bad_request', message])
+    return true
+  }
+  const tooLong = (bytes: number) => bad(`an app's name or bundle id is at most 255 bytes long and its path at most 1024: this one is ${bytes}`)
+  // 300,000 letters were compared with every installed name, which held the whole process for seconds. The name is
+  // not said back.
+  const long = 'Calculater'.repeat(30_000)
+  await assert.rejects(session.open(alice, { app: long }), tooLong(300_000))
+  await assert.rejects(session.quit(alice, { app: long }), tooLong(300_000))
+  // Bytes, as a file name is measured: 128 letters of two bytes are one too many. A path may be longer than a name.
+  await assert.rejects(session.open(alice, { app: 'é'.repeat(128) }), tooLong(256))
+  await assert.rejects(session.quit(alice, { app: `/${'a'.repeat(1024)}` }), tooLong(1025))
+  // A relative path would be read from whatever folder this process runs in, and ~ is not expanded.
+  for (const app of ['Calculator.app/', './Calculator.app', 'Applications/Calculator.app', '../Calculator.app', '~/Applications/Calculator.app']) {
+    const relative = bad(`the path of an app has to be absolute, starting with /: ${app} is a relative path, which is not followed, and ~ is not expanded`)
+    await assert.rejects(session.open(alice, { app }), relative, app)
+    await assert.rejects(session.quit(alice, { app }), relative, app)
+  }
+  // Nothing an app is named: empty, an option, a NUL.
+  for (const app of ['', '   ', '-b', 'Calc\0ulator']) {
+    await assert.rejects(session.open(alice, { app }), bad('open needs an app name such as "Numbers"'), JSON.stringify(app))
+    await assert.rejects(session.quit(alice, { app }), bad('quit needs an app name such as "TextEdit"'), JSON.stringify(app))
+  }
+  assert.deepEqual([made.asked, made.listed], [[], 0], 'none of them reached the launcher')
+  // At the limits a name and a path are looked up like any other.
+  await assert.rejects(session.open(alice, { app: 'a'.repeat(255) }), refusal('unavailable'))
+  await assert.rejects(session.open(alice, { app: `/${'a'.repeat(1023)}` }), refusal('unavailable'))
+  assert.deepEqual(made.asked, ['a'.repeat(255), `/${'a'.repeat(1023)}`])
 })
 
 test('an app asked for by its bundle id is told from its Open and Save panels by looking the panel\'s app up', async () => {
@@ -1482,7 +1620,7 @@ test('an app asked for by its bundle id is told from its Open and Save panels by
 
 test('with the Mac\'s own launcher an app that is not installed is refused at once, and a near miss is named', { skip: process.platform === 'darwin' ? false : 'the launcher is for macOS' }, async () => {
   // The real launcher is this one test's, so it is brought in here.
-  const { macLauncher } = await import('../src/router/session.ts')
+  const { commandRunner, createMacLauncher, macLauncher } = await import('../src/router/session.ts')
   const { session, desktop } = sessionFor()
   const started = performance.now()
   await assert.rejects(session.open(alice, { app: 'Ferry Timetable Nine' }), (error: unknown) => {
@@ -1502,6 +1640,19 @@ test('with the Mac\'s own launcher an app that is not installed is refused at on
     })
   }
   assert.equal(desktop.of('windows').length, 0, 'nothing was asked of the desktop')
+
+  // A lookup command that cannot run the script, as on a Mac where that component cannot be read, is a lookup that
+  // failed, in the command's own words: no app is said to be missing, and none is suggested.
+  const run = commandRunner()
+  const broken = sessionFor({ launcher: createMacLauncher((file, args) => run(file, file.endsWith('/osascript') ? ['-l', 'NoSuchLanguage', ...args.slice(2)] : args)) })
+  for (const call of [() => broken.session.open(alice, { app: 'Calculator' }), () => broken.session.quit(alice, { app: 'Calculater' })]) {
+    await assert.rejects(call(), (error: unknown) => {
+      assert.ok(error instanceof ScreenRefusal)
+      assert.deepEqual([error.code, error.retryable, error.detail], ['unavailable', false, { reason: 'lookup_failed' }])
+      assert.match(error.message, /^could not look up Calculat[oe]r: .*NoSuchLanguage/)
+      return true
+    })
+  }
 
   // Asked for by bundle id, the real lookup tells the app's own Open panel from another app's. Nothing is started.
   if (existsSync('/System/Applications/TextEdit.app') && existsSync('/System/Applications/Preview.app')) {
