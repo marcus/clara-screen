@@ -2005,6 +2005,14 @@ test('initialize negotiates a version and names the server; notifications get no
   assert.match(result.instructions, /menubar: true.*left-side.*Window Server.*Menubar.*desktop_ax.*query/)
   const newer = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2099-01-01' } })
   assert.equal((newer!.result as { protocolVersion: string }).protocolVersion, MCP_PROTOCOL_VERSIONS[0])
+  // A revision the server speaks is answered with itself, the latest included: a client is not sent back to an older
+  // one. One it does not know is answered with the latest.
+  const answered = async (protocolVersion: string) => ((await server.handle({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion } }))!.result as { protocolVersion: string }).protocolVersion
+  for (const version of ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']) assert.equal(await answered(version), version)
+  assert.equal(await answered('2025-11-26'), '2025-11-25')
+  // 2025-11-25 has tasks, and the server offers none: a call that asks to run as one is run and answered as any other.
+  const plain = await server.handle({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'desktop_policy', arguments: { action: 'profiles' }, task: { ttl: 60_000 } } })
+  assert.deepEqual([Object.keys(plain!.result as object), (plain!.result as { isError: boolean }).isError], [['content', 'structuredContent', 'isError'], false])
 
   assert.equal(server.initialized, false)
   assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), undefined)
@@ -2029,10 +2037,27 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
   for (const name of ['desktop_intent', 'desktop_clipboard', 'desktop_windows', 'desktop_look', 'desktop_ax', 'desktop_act', 'desktop_vla', 'desktop_health', 'desktop_policy']) assert.ok(names.includes(name), name)
   assert.equal(names[0], 'desktop_intent', 'porcelain first')
   assert.equal(new Set(names).size, names.length)
+  // No schema names a dialect, so from the 2025-11-25 revision on a client reads each as JSON Schema 2020-12. None may
+  // use a form that is not valid there or reads otherwise: a list of schemas as `items`, a boolean exclusive bound,
+  // `definitions`, `dependencies`, `additionalItems`, or a `$ref`. The keys of `properties` are argument names.
+  const dialect = (schema: unknown, at: string): void => {
+    if (!schema || typeof schema !== 'object') return
+    for (const [key, value] of Object.entries(schema)) {
+      const here = `${at}.${key}`
+      if (key === 'properties') { for (const [name, sub] of Object.entries(value as object)) dialect(sub, `${here}.${name}`); continue }
+      if (['description', 'default', 'enum', 'required'].includes(key)) continue
+      assert.ok(!['$schema', '$ref', 'definitions', 'dependencies', 'additionalItems'].includes(key), here)
+      assert.ok(!(key === 'items' && Array.isArray(value)) && !(/^exclusiveM(in|ax)imum$/.test(key) && typeof value === 'boolean'), here)
+      for (const part of Array.isArray(value) ? value : [value]) dialect(part, here)
+    }
+  }
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', tool.name)
     assert.ok(tool.description.length > 20, tool.name)
     for (const key of tool.inputSchema.required ?? []) assert.ok(key in tool.inputSchema.properties, `${tool.name}.${key}`)
+    // What the same revision asks of a name: letters, digits, underscore, hyphen and dot, 128 at most.
+    assert.match(tool.name, /^[A-Za-z0-9_.-]{1,128}$/)
+    dialect(tool.inputSchema, tool.name)
   }
   const menubar = tools.find(tool => tool.name === 'desktop_ax')!.inputSchema.properties.menubar as { description: string }
   assert.match(menubar.description, /left-side main menu bar.*File, Edit.*right-side status items.*Window Server.*Menubar/)
