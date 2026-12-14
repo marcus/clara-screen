@@ -19,7 +19,7 @@ import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backen
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
 import type { NoPage } from '../capabilities/helper-port.ts'
-import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
+import { CONNECTION_LOST, HelperVlaSurface, bounded, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import { countingSent } from '../capabilities/sent.ts'
@@ -724,20 +724,6 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 
 /** Roles whose value is what was typed into them: it is given even when empty, or the same as the name. */
 const TEXT_ROLES: ReadonlySet<string> = new Set(['textfield', 'textarea', 'combobox', 'searchfield'])
-const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-/** A text in at most `limit` UTF-8 bytes, cut between characters, and how many of its bytes that left out. */
-function bounded(text: string, limit: number): { text: string; left: number } {
-  const whole = Buffer.byteLength(text)
-  if (whole <= limit) return { text, left: 0 }
-  let end = 0, used = 0
-  for (const { segment, index } of GRAPHEMES.segment(text)) {
-    const size = Buffer.byteLength(segment)
-    if (used + size > limit) break
-    used += size
-    end = index + segment.length
-  }
-  return { text: text.slice(0, end), left: whole - used }
-}
 /** The bytes a read's text may take, as the helper counts them: 8192 unasked, 512 to 65536, and any size down to 0 for a read by ref. */
 const axByteLimit = (options: Pick<AxTreeOptions, 'maxBytes' | 'ref'>): number =>
   Math.min(65536, Math.max(options.ref ? 0 : 512, Number.isFinite(options.maxBytes) ? Math.floor(options.maxBytes!) : 8192))

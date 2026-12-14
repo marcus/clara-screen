@@ -114,14 +114,38 @@ const triedOf = (raw: unknown): ActResult['tried'] => {
   return out.length ? out : undefined
 }
 
-/** What a refused click found over its target: a role, a name, and a ref to click it on purpose. */
-const coverOf = (raw: unknown): { ref?: string; role?: string; label?: string } | undefined => {
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+/** A text in at most `limit` UTF-8 bytes, cut between characters, and how many of its bytes that left out. */
+export function bounded(text: string, limit: number): { text: string; left: number } {
+  const whole = Buffer.byteLength(text)
+  if (whole <= limit) return { text, left: 0 }
+  let end = 0, used = 0
+  for (const { segment, index } of GRAPHEMES.segment(text)) {
+    const size = Buffer.byteLength(segment)
+    if (used + size > limit) break
+    used += size
+    end = index + segment.length
+  }
+  return { text: text.slice(0, end), left: whole - used }
+}
+
+/** The most bytes of the label of what covers a refused click's target: the limit of the label of what an act acted on. */
+const COVER_LABEL_BYTES = 512
+
+/**
+ * What a refused click found over its target: a role, a name, and a ref to click it on purpose. The name is the
+ * label of an element on the screen, which can be of any length and which the helper sends whole. It is held to
+ * COVER_LABEL_BYTES here, cut between characters, with `labelLeft` for the bytes that leaves out, as the label of
+ * what an act acted on is. Nothing in core reads the label, so it is held where the refusal is read.
+ */
+const coverOf = (raw: unknown): { ref?: string; role?: string; label?: string; labelLeft?: number } | undefined => {
   if (!raw || typeof raw !== 'object') return undefined
   const c = raw as Record<string, unknown>
+  const label = typeof c.label === 'string' ? bounded(c.label, COVER_LABEL_BYTES) : undefined
   const out = {
     ...(typeof c.ref === 'string' ? { ref: c.ref } : {}),
     ...(typeof c.role === 'string' ? { role: c.role } : {}),
-    ...(typeof c.label === 'string' ? { label: c.label } : {}),
+    ...(label ? { label: label.text, ...(label.left ? { labelLeft: label.left } : {}) } : {}),
   }
   return Object.keys(out).length ? out : undefined
 }
