@@ -34,7 +34,8 @@ export function hexColour(value: unknown): string | undefined {
 // Where the hash of a name starts. Not FNV-1a's own value but one found by trying them in turn: from here the twelve
 // client names in the test get twelve different colours, and the four the app's setup writes get four that are far
 // apart to every eye. A name outside the twelve gets no such favour. Change the list, its order or the hash and
-// the value has to be found again: the test says so.
+// the value has to be found again: the test says so, and holds the search that found this one (it is skipped
+// unless asked for: `CALLER_COLOUR_SEARCH=1 node --test packages/core/test/caller-colour.test.ts`).
 const START = 0x81866ebf
 
 /**

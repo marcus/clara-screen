@@ -87,6 +87,68 @@ test('names that share nothing are spread over the twelve, and the likeliest cli
   }
 })
 
+// Where the hash of a name starts (START in caller-colour.ts), and that hash with its start given, for the search
+// below. The first test keeps this copy equal to the one callerColour runs.
+const START = 0x81866ebf
+/** What callerColour makes of an id before it hashes: the bytes of the name, and the number at its end as a step. */
+function parts(id: string): { bytes: Uint8Array; step: number } {
+  let end = id.length, step = 0
+  while (end > 0 && id.charCodeAt(end - 1) >= 48 && id.charCodeAt(end - 1) <= 57) end--
+  for (let at = end; at < id.length; at++) step = (step * 10 + id.charCodeAt(at) - 48) % CALLER_COLOURS.length
+  if (end < id.length && end > 0 && '-_. '.includes(id[end - 1]!)) end--
+  return { bytes: new TextEncoder().encode(id.slice(0, end)), step }
+}
+/** Where in the list those parts land when the hash starts at `start`. */
+function placeFrom(start: number, { bytes, step }: { bytes: Uint8Array; step: number }): number {
+  let hash = start
+  for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01000193)
+  hash ^= hash >>> 16
+  hash = Math.imul(hash, 0x85ebca6b)
+  hash ^= hash >>> 13
+  hash = Math.imul(hash, 0xc2b2ae35)
+  hash ^= hash >>> 16
+  return ((hash >>> 0) + step) % CALLER_COLOURS.length
+}
+const colourFrom = (start: number, id: string): string => CALLER_COLOURS[placeFrom(start, parts(id))]!
+/** Whether the four names the setup writes get colours that are 0.08 or more apart to every eye. */
+const setupApart = (colourOf: (id: string) => string): boolean =>
+  SETUP.every((a, i) => SETUP.slice(i + 1).every(b => Object.keys(EYES).every(eye => apart(colourOf(a), colourOf(b), eye) >= 0.08)))
+
+test('the search for where the hash starts runs the hash that callerColour runs', () => {
+  const ids = [...CLIENTS, 'agent-4', 'agent-007', 'worker_95', 'v1.8', 'run 2026', 'mcp-proof-40123', 'büro-2', 'agent-', '-7', '7', '', 'agent-٤', `agent-${'9'.repeat(400)}`]
+  for (const id of ids) assert.equal(colourFrom(START, id), callerColour(id), id)
+  // Started anywhere else it is another hash: FNV-1a's own start puts two of the client names on one colour.
+  assert.ok(new Set(CLIENTS.map(id => colourFrom(0x811c9dc5, id))).size < 12)
+  assert.equal(setupApart(callerColour), true)
+})
+
+// How START was found, and how to find it again when the list of colours, its order, the client names or the hash
+// change:
+//
+//   CALLER_COLOUR_SEARCH=1 node --test packages/core/test/caller-colour.test.ts
+//
+// It counts up from FNV-1a's own start, 0x811c9dc5, through 12,000,000 values. 643 of them give the twelve client
+// names twelve colours, which is what chance gives (twelve names fall on twelve colours once in 18,614 tries). 3 of
+// the 643 also put the four names the setup writes 0.08 or more apart to every eye, and START is the first of them.
+// After a change, put the first value it finds in START here and in caller-colour.ts, and the new counts below.
+test('where the hash starts is the first value that keeps the twelve client names and the setup\'s four apart', { skip: process.env.CALLER_COLOUR_SEARCH ? false : 'a search through 12,000,000 values: set CALLER_COLOUR_SEARCH=1 to run it' }, () => {
+  const FNV_START = 0x811c9dc5, TRIED = 12_000_000
+  const clients = CLIENTS.map(parts), all = (1 << CALLER_COLOURS.length) - 1
+  const twelve: number[] = [], apartToo: number[] = []
+  for (let start = FNV_START; start < FNV_START + TRIED; start++) {
+    let seen = 0
+    for (const client of clients) {
+      const colour = 1 << placeFrom(start, client)
+      if (seen & colour) break
+      seen |= colour
+    }
+    if (seen !== all) continue
+    twelve.push(start)
+    if (setupApart(id => colourFrom(start, id))) apartToo.push(start)
+  }
+  assert.deepEqual([twelve.length, apartToo.length, apartToo[0]], [643, 3, START], `the three are ${apartToo.map(start => `0x${start.toString(16)}`).join(', ')}`)
+})
+
 test('each colour reads on a light and on a dark screen, and no two are close, to a red-green colour-blind eye either', () => {
   for (const colour of CALLER_COLOURS) {
     // The pill sets white text on it, and the outline is drawn round light and dark windows alike.

@@ -500,13 +500,29 @@ test('a legacy screen-control.json migrates its app rules', () => {
   assert.deepEqual([engine.access('com.apple.Safari'), engine.access('com.apple.Passwords'), engine.access('com.example.Bank'), engine.access('com.apple.Passbook')], ['look', 'hidden', 'hidden', 'hidden'])
 })
 
-test('a rule in the file that names only built-in hidden apps is kept, has no effect and is named in warnings', () => {
+test('a rule in the file for apps on the built-in hidden list is kept, opens none of them and is named in warnings', () => {
   const { config, warnings } = parsePolicyConfig({ bundles: {
     'com.1password.1password': 'drive', 'COM.Bitwarden.*': 'prompt', 'com.agilebits.onepassword7*': 'look', 'com.apple.Passbook': 'nonsense',
     'com.apple.Passwords*': 'drive', 'com.apple.*': 'look', 'com.example.Notes': 'drive',
   } })
   const stays = (rule: string): string => `app ${rule} stays hidden: it is on the built-in hidden list, which no rule opens`
-  assert.deepEqual(warnings, [stays('com.1password.1password'), stays('COM.Bitwarden.*'), stays('com.agilebits.onepassword7*'), 'app com.apple.Passbook has unknown access nonsense; hiding it'])
+  // A family that reaches past the list decides for the other apps it names, and the ones on the list are named:
+  // `com.apple.Passwords*: drive` drives PasswordsHelper and leaves Passwords hidden.
+  const underApple = ['com.apple.keychainaccess', 'com.apple.Passwords', 'com.apple.Passwords.MenuBarExtra', 'com.apple.AuthenticationServices*',
+    'com.apple.PassKit.PaymentAuthorizationUIExtension', 'com.apple.AMSUIPaymentViewService', 'com.apple.Passbook', 'com.apple.PassbookUIService']
+  assert.deepEqual(warnings, [
+    stays('com.1password.1password'), stays('COM.Bitwarden.*'), stays('com.agilebits.onepassword7*'), 'app com.apple.Passbook has unknown access nonsense; hiding it',
+    'app com.apple.Passwords* does not open com.apple.Passwords, com.apple.Passwords.MenuBarExtra: they are on the built-in hidden list, which no rule opens',
+    `app com.apple.* does not open ${underApple.join(', ')}: they are on the built-in hidden list, which no rule opens`,
+  ])
+  // One app under it is named as one, a vendor's whole family as the list writes it, and in any case. A family
+  // that hides, and one that reaches nothing on the list, say nothing.
+  const covering = parsePolicyConfig({ bundles: { 'COM.APPLE.KEYCHAIN*': 'prompt', 'com.1pass*': 'look', 'com.apple.Pass*': 'hidden', 'com.example.*': 'drive', 'com.apple.Passwordsx*': 'drive' } })
+  assert.deepEqual(covering.warnings, [
+    'app COM.APPLE.KEYCHAIN* does not open com.apple.keychainaccess: it is on the built-in hidden list, which no rule opens',
+    'app com.1pass* does not open com.1password.*: it is on the built-in hidden list, which no rule opens',
+  ])
+  assert.deepEqual(Object.keys(HIDDEN_DEFAULTS).filter(key => key.toLowerCase().startsWith('com.apple.')), underApple, 'every built-in under com.apple. is named')
   assert.equal(config.bundles['com.1password.1password'], 'drive', 'what the owner wrote is not rewritten')
   const engine = new PolicyEngine({ ...config, defaultProfile: 'unattended' })
   assert.deepEqual(['com.1password.1password', 'com.bitwarden.desktop', 'com.agilebits.onepassword7', 'com.apple.Passbook', 'com.apple.Passwords'].map(b => engine.access(b)), Array(5).fill('hidden'))
@@ -630,6 +646,14 @@ test('an app rule whose key cannot be read stops the file, as it stops the engin
     assert.match(refused({ [key]: 'hidden' }), /^app rule ".*cannot be read: a bundle id is up to 255 ASCII letters, digits, "\.", "-" and "_", and starts with a letter or digit$/, key)
   }
   assert.equal(refused({ 'com.example.app': 'hidden', 'com.example.-app.9': 'look', '9com.example.*': 'drive', 'com.example.my_app': 'prompt', 'a_': 'look' }), 'read')
+  // Made of the right characters and still no bundle id: the period left behind when a final * is deleted, and two
+  // periods together. Each names no app, so read as written it is a rule that never applies, with nothing said.
+  assert.equal(refused({ 'com.example.bank.': 'hidden' }), 'app rule "com.example.bank." cannot be read: a bundle id does not end in "."; for every app whose id starts with it, end the key in "*"')
+  for (const key of ['com.example..app', 'com..example.*', 'com.example..', 'com.example..*']) {
+    assert.equal(refused({ [key]: 'hidden' }), `app rule ${JSON.stringify(key)} cannot be read: a bundle id has no ".." in it`, key)
+  }
+  assert.equal(refused({ 'com.example.Bank': 'hidden', 'com.example.bank.': 'drive' }), 'app rule "com.example.bank." cannot be read: a bundle id does not end in "."; for every app whose id starts with it, end the key in "*"')
+  assert.equal(refused({ 'com.example.bank.*': 'hidden', 'com.example.bank': 'look', 'a.*': 'look', 'a.b': 'look' }), 'read', 'a family ends in a period before its *')
   // The other rules in the file do not make up for it, and neither does a rule that would only have opened an app.
   assert.notEqual(refused({ 'com.example.Bank': 'hidden', 'com.*.vault': 'drive' }), 'read')
   assert.equal(refused({ ['com.example.' + 'a'.repeat(250)]: 'hidden' }).length < 180, true, 'a long key is cut in the message')

@@ -6,7 +6,7 @@
  *
  * What has no stricter reading is the exception, and stops the file as `bad_config`: an app rule whose key cannot
  * be read. It names no app to be strict about, so read loosely it is the default instead of the rule that was
- * meant: `com.*.vault` hides nothing.
+ * meant: `com.*.vault` hides nothing, and neither does `com.example.bank.`, which is no app's id.
  *
  * A key the file does not take stops it as `bad_config`: a misspelt rule has no stricter reading, only the
  * default. Read loosely, `defaultProfle` is the default profile and `bundels` hides nothing. A key that begins
@@ -15,7 +15,7 @@
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
 import { ScreenRefusal, refuseUnknownKeys } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundlePattern, insideHiddenDefaults, stricter } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundlePattern, hiddenDefaultsUnder, insideHiddenDefaults, stricter } from './profiles.ts'
 import type { ActionClass, BundleAccess, Effect, PolicyConfig, RiskProfile } from './types.ts'
 
 export const POLICY_CONFIG_VERSION = 1
@@ -109,11 +109,19 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     // The engine refuses the same key. Dropped with a warning, a rule meant to hide an app would leave it open.
     if (!pattern) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a * goes once, at the end of a bundle id`)
     if (!BUNDLE.test(bundle)) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id is up to 255 ASCII letters, digits, ".", "-" and "_", and starts with a letter or digit`)
+    // Made of those characters and still no bundle id: two periods together, or the period left behind when a final
+    // `*` is deleted. Such a key names no app, so read as it stands it is a rule that never applies, and nothing says so.
+    if (bundle.includes('..')) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id has no ".." in it`)
+    if (!pattern.family && bundle.endsWith('.')) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id does not end in "."; for every app whose id starts with it, end the key in "*"`)
     let access: BundleAccess = 'hidden'
     if (BUNDLE_ACCESS.includes(value as BundleAccess)) access = value as BundleAccess
     else warnings.push(`app ${bundle} has unknown access ${String(value)}; hiding it`)
     // Kept as written, and said: the engine and the helper both ask the built-in list first.
     if (access !== 'hidden' && insideHiddenDefaults(pattern)) warnings.push(`app ${bundle} stays hidden: it is on the built-in hidden list, which no rule opens`)
+    // A family that reaches past the list decides for the other apps it names. The ones on the list are named, so
+    // that `com.apple.Passwords*: drive` is not taken to have opened Passwords.
+    const under = access !== 'hidden' ? hiddenDefaultsUnder(pattern) : []
+    if (under.length) warnings.push(`app ${bundle} does not open ${under.join(', ')}: ${under.length > 1 ? 'they are' : 'it is'} on the built-in hidden list, which no rule opens`)
     const key = bundle.toLowerCase(), twin = spelled[section].get(key)
     if (twin !== undefined) {
       // Twice in one section. The last one read used to win, and a save sorts the keys, so the answer could change.
