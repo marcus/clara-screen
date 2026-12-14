@@ -1160,6 +1160,15 @@ public enum AXTree {
     })
   }
 
+  /// The most bytes of a label and of a value in the `element` of a search's only match. A search asked for a line,
+  /// so what comes beside it stays small: 512 bytes, the smallest limit a window read takes, hold a dialog's message
+  /// or a path. A longer text says how much of it is left, and a read of the element by ref has it within `maxBytes`.
+  public static let soleElementBytes = 512
+
+  /// The most bytes of each text in a read's `element`: the read's own limit for the element a ref names, and
+  /// `soleElementBytes` at most for the only match of a search.
+  public static func elementBytes(maxBytes: Int, sole: Bool) -> Int { sole ? min(maxBytes, soleElementBytes) : maxBytes }
+
   /// One element's label and value for a read of that element, in a form a caller can compare: as the app has them,
   /// line breaks and quotes included, each whole up to `maxBytes`. A text that limit cut says how many of its UTF-8
   /// bytes are left. A line of the tree cannot give this: it is one line, inside double quotes.

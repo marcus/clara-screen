@@ -240,7 +240,7 @@ export interface AxResult {
    * listing leaves under `maxBytes`.
    */
   clipped?: number
-  /** The element `ref` names, or the one match of a query, role or exactName whose line is cut. */
+  /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
   element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
 }
@@ -335,6 +335,11 @@ function bounded(text: string, limit: number): { text: string; left: number } {
 /** The bytes a read's text may take, as the helper counts them: 8192 unasked, 512 to 65536, and any size down to 0 for a read by ref. */
 const axByteLimit = (options: Pick<AxTreeOptions, 'maxBytes' | 'ref'>): number =>
   Math.min(65536, Math.max(options.ref ? 0 : 512, Number.isFinite(options.maxBytes) ? Math.floor(options.maxBytes!) : 8192))
+/**
+ * The most bytes of each text in the `element` of a search's only match, as in the helper. A search asked for a line,
+ * so what comes beside it stays small: enough for a dialog's message or a path, and a longer text says what is left.
+ */
+const AX_ONLY_MATCH_BYTES = 512
 
 /**
  * The helper's element as a caller reads it: its text, and nothing its line in the tree already says. Each text is
@@ -1063,7 +1068,8 @@ export class DesktopSession {
     const parent = reply.raw.sheet_in_parent_window
     // A helper from before `clipped` cut the same texts without counting them.
     const clipped = reply.clipped ?? countCutTexts(reply.text)
-    const element = axElement(reply.raw.element, axByteLimit(options))
+    // The element a ref names has the read's bytes for each text. The only match of a search has a small fixed size.
+    const element = axElement(reply.raw.element, options.ref ? axByteLimit(options) : Math.min(axByteLimit(options), AX_ONLY_MATCH_BYTES))
     return {
       ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,

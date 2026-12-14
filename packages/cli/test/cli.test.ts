@@ -1852,6 +1852,31 @@ test('every text of element is held to the caller\'s byte limit, whatever the he
   rt.session.close()
 })
 
+test('the only match of a search brings at most 512 bytes of each text, whatever the helper sent, and says what is left', async () => {
+  // A search asked for a line. A helper that sends the match's whole value (8,192 bytes of a document) is held to the same small size.
+  const helper = new WholeTextHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const bytes = (v: unknown) => Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v))
+  const log = Array.from({ length: 400 }, (_, i) => `Line ${i + 1} of the sailing log.`).join('\n')
+  const line = `e2 AXTextArea "" value="${log.slice(0, 60).replace(/\n/g, ' ')}…" menu\n`
+  helper.tree = () => ({ text: line, refs: 1, truncated: false, clipped: 1, element: { ref: 'e2', role: 'AXTextArea', label: '', value: log.slice(0, 8192), valueTruncated: true, valueLeft: bytes(log) - 8192 } })
+  const found = await callTool(rt, 'desktop_ax', { window: 11, role: 'textArea' }) as Record<string, any>
+  assert.deepEqual(found.element, { ref: 'e2', role: 'AXTextArea', label: '', value: log.slice(0, 512), valueLeft: bytes(log) - 512 })
+  assert.ok(bytes(found) < 800, `${bytes(found)} bytes for a line of ${bytes(line)}`)
+  // The helper holds it to that size itself, and then nothing is taken off.
+  helper.tree = () => ({ text: line, refs: 1, truncated: false, clipped: 1, element: { ref: 'e2', role: 'AXTextArea', label: '', value: log.slice(0, 512), valueTruncated: true, valueLeft: bytes(log) - 512 } })
+  assert.deepEqual((await callTool(rt, 'desktop_ax', { window: 11, query: 'sailing log', maxBytes: 65536 }) as Record<string, any>).element.valueLeft, bytes(log) - 512)
+  // A message of a few hundred bytes is whole, which is what the element is there for.
+  const message = 'The 07:15 sailing is cancelled because the gangway at pier 4 is closed for repair. '.repeat(4)
+  helper.tree = () => ({ text: `e9 AXStaticText "${message.slice(0, 80)}…"\n`, refs: 1, truncated: false, clipped: 1, element: { ref: 'e9', role: 'AXStaticText', label: message, value: message, valueTruncated: false } })
+  assert.deepEqual((await callTool(rt, 'desktop_ax', { window: 11, exactName: message }) as Record<string, any>).element, { ref: 'e9', role: 'AXStaticText', label: message })
+  // A read by ref asked for the element: it has the read's own limit.
+  helper.tree = () => ({ text: line, refs: 1, truncated: false, clipped: 0, element: { ref: 'e2', role: 'AXTextArea', label: '', value: log.slice(0, 8192), valueTruncated: true, valueLeft: bytes(log) - 8192 } })
+  const read = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2' }) as Record<string, any>
+  assert.deepEqual([bytes(read.element.value), read.element.valueLeft], [8192, bytes(log) - 8192])
+  rt.session.close()
+})
+
 test('a name is taken from the start of a text, and only an agent\'s own search asks for the part that matched', async () => {
   // What the helper prints for a search of a sailing log held in one text area, above a field named "Deck notes:".
   // Unasked, each text is listed from its start, as the released helper lists it. Asked (excerpt), a line whose text

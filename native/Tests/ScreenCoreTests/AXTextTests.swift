@@ -864,6 +864,24 @@ final class AXTextTests: XCTestCase {
     XCTAssertEqual(whole.clipped, 0)
   }
 
+  func testTheOnlyMatchBringsASmallPartOfItsTextAndSaysHowMuchIsLeft() {
+    // A search asked for a line. Its only match brings its text along up to 512 bytes of each, whatever the read's
+    // limit, with the rest counted: a document does not come with it.
+    XCTAssertEqual(AXTree.soleElementBytes, 512)
+    XCTAssertEqual(AXTree.elementBytes(maxBytes: 8192, sole: true), 512)
+    XCTAssertEqual(AXTree.elementBytes(maxBytes: 65536, sole: true), 512)
+    // The element a ref names has the read's limit, as it had: that read asked for the element.
+    XCTAssertEqual(AXTree.elementBytes(maxBytes: 8192, sole: false), 8192)
+    XCTAssertEqual(AXTree.elementBytes(maxBytes: 120, sole: false), 120)
+    let document = (1...250).map { "Line \($0) of the sailing log." }.joined(separator: "\n")
+    let only = AXTree.elementText(label: caption, value: document, maxBytes: AXTree.elementBytes(maxBytes: 8192, sole: true))
+    XCTAssertEqual(only["label"] as? String, caption, "a message or a path is whole")
+    XCTAssertNil(only["labelLeft"])
+    XCTAssertEqual((only["value"] as? String)?.utf8.count, 512)
+    XCTAssertEqual(only["valueLeft"] as? Int, document.utf8.count - 512)
+    XCTAssertEqual(only["valueTruncated"] as? Bool, true)
+  }
+
   func testAnExactNameShowsItsNameWholeAndNamesAMatchWithACutValue() {
     let byName = read(app(), AXTree.Options(exactName: caption))
     XCTAssertEqual(byName.text, "caption AXStaticText \"\(caption)\"\n")

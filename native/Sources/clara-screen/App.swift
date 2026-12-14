@@ -398,15 +398,16 @@ final class Helper {
       }
       return j
     }
-    // One element's own text, whole and as the app has it, beside its line: the element a ref names, or the only
-    // match of a search when its line shows that text only in part.
+    // One element's own text, as the app has it, beside its line: the element a ref names, whole within the read's
+    // bytes, or the only match of a search when its line shows that text only in part, up to a small fixed size.
     var named: (ref: String, e: AXUIElement)?
     if let ref, let root {
       named = (ref, root)
     } else if let sole = res.soleRef, let hit = try? refs.resolve(sole, window: wid) {
       named = (sole, hit.e)
     }
-    let element = named.flatMap { AX.elementJSON($0.e, ref: $0.ref, window: w.frame, focused: focused, maxBytes: maxBytes) }
+    let elementBytes = AXTree.elementBytes(maxBytes: maxBytes, sole: ref == nil)
+    let element = named.flatMap { AX.elementJSON($0.e, ref: $0.ref, window: w.frame, focused: focused, maxBytes: elementBytes) }
     let fullRead = role == nil && query == nil && exactName == nil && !skeleton
     let checkParent = res.refs == 0 && ref == nil && !menubar && (fullRead || res.truncated || res.visited == 1)
     let parent = checkParent && !res.timedOut ? AX.sheetParent(of: w, popoverOnly: !fullRead) : nil
