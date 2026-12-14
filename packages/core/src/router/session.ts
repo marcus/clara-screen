@@ -432,7 +432,7 @@ export class DesktopSession {
   }
 
   /** Policy says yes, or this throws the refusal. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts): Promise<void> {
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, beforeAsking?: () => void): Promise<void> {
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
@@ -441,14 +441,17 @@ export class DesktopSession {
       await new Promise(r => setTimeout(r, Math.max(0, this.idleMs - (this.now() - this.watchingSince!))))
     }
     const userActive = this.userActive()
-    const decision = await this.policy.authorize({
+    const request = {
       caller, actionClass,
       ...(info?.bundle ? { bundle: info.bundle } : {}),
       ...(info?.systemChrome ? { systemChrome: true } : {}),
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
-    })
+    }
+    // A rule that denies answers first. What needs no person to refuse is refused before a person is asked.
+    if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
+    const decision = await this.policy.authorize(request)
     if (decision.effect !== 'allow') throw refusalFor(decision)
   }
 
@@ -923,8 +926,10 @@ export class DesktopSession {
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
   async look(caller: Caller, options: LookOptions): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
-    await this.authorize(caller, 'observe.pixels', info)
-    const crop = options.crop ? this.cropRegion(options.crop, info) : undefined
+    const region = () => options.crop ? this.cropRegion(options.crop, info) : undefined
+    // A crop that cannot be taken, such as one read off a picture that is gone, is refused before anyone is asked to allow the look.
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, region)
+    const crop = region()
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
     let result: LookResult, shot: Shot
