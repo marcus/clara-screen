@@ -1402,9 +1402,9 @@ test('a state verb that found nothing to do says already with the state it read,
   }
   assert.equal(typed(), 3)
 
-  // Sent and not taken is still a miss: a press that changed nothing, a scroll_to that moved nothing, an older
-  // helper's plain no_effect, and anything but a plain true.
-  for (said of [{ checked: false }, { visible: true }, {}, { already: 'yes', checked: true }]) {
+  // Sent and not taken is still a miss: a press that changed nothing, a state that belongs to another verb, an
+  // older helper's plain no_effect, and anything but a plain true.
+  for (said of [{ checked: false }, { visible: true }, {}, { already: 'yes' }]) {
     const guarded = await callTool(rt, 'desktop_batch', { steps: [{ ...check, requireEffect: true }, type] }) as any
     assert.deepEqual([guarded.ok, guarded.failedAt, guarded.results[0].error.code, guarded.results.length], [false, 0, 'no_effect', 1], JSON.stringify(said))
     const unguarded = await callTool(rt, 'desktop_batch', { steps: [check, type] }) as any
@@ -1426,11 +1426,47 @@ test('a state verb that found nothing to do says already with the state it read,
   assert.match(help, /select is the element's own selected state: a row, a tab, a cell through its row\. It does not bring a dropdown to an option/)
   assert.match(help, /already: true means it was so: nothing needed doing/)
   assert.match(help, /scroll_to always asks the app to scroll, so it never says already/)
-  assert.match(help, /a state verb that says already: true passes both/)
+  assert.match(help, /the one it names passes both \(already: true,/)
   // And where a batch is written: the step's own requireEffect says what passes it.
   const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
-  assert.match(gate, /A state verb that says already: true passes both/)
+  assert.match(gate, /the one it names passes both \(already: true,/)
   assert.deepEqual(toolCall(['act', 'action'], { window: '11', target: 'e3', name: 'check' }).args, { act: 'action', window: 11, target: { ref: 'e3' }, name: 'check' })
+})
+
+test('a state verb step that read back the state it names passes requireEffect: a scroll_to to an element in view is no miss', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  let said: HelperReply = { effect: 'no_effect', visible: true }
+  helper.act = f => f.act === 'type' ? { method_used: 'event', effect: 'changed' } : { method_used: 'ax', ...said }
+  const verb = (name: string) => ({ tool: 'desktop_act', args: { act: 'action', window: 11, target: 'ref:e3', name } })
+  const type = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }
+  // scroll_to always asks the app, so an element that was in view answers no_effect and never already. The step
+  // asked for it to be in view, and it is: no miss under either form, and not listed as unverified.
+  for (const requireEffect of [true, 'changed', undefined]) {
+    const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ ...verb('scroll_to'), requireEffect }, type] }) as any
+    assert.deepEqual([batch.ok, batch.completed, batch.unverified], [true, 2, undefined], String(requireEffect))
+    assert.deepEqual(batch.results[0].result, { methodUsed: 'ax', effect: 'no_effect', visible: true })
+  }
+  // The rule is the same for every state verb: the state it names was read back, whatever the effect says moved.
+  const states: [name: string, field: string, want: boolean][] = [['check', 'checked', true], ['uncheck', 'checked', false],
+    ['expand', 'expanded', true], ['collapse', 'expanded', false], ['select', 'selected', true], ['scroll_to', 'visible', true]]
+  for (const [name, field, want] of states) {
+    for (const effect of ['changed', 'unknown', 'no_effect']) {
+      said = { effect, [field]: want }
+      for (const requireEffect of [true, 'changed', undefined]) {
+        const batch = await callTool(rt, 'desktop_batch', { steps: [{ ...verb(name), requireEffect }, type] }) as any
+        assert.deepEqual([batch.ok, batch.completed, batch.unverified], [true, 2, undefined], `${name} ${effect} ${requireEffect}`)
+      }
+    }
+  }
+  await rt.session.close()
+
+  // Said where a batch is written, and in the skill.
+  const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
+  const rule = /state verb goes by the state it read back instead: the one it names passes both \(already: true,\s+or visible: true after scroll_to, which always asks\), the other \(checked: false after check\) fails both/
+  assert.match(gate, rule)
+  assert.match((await run('help')).out, rule)
+  assert.match(skillSource, /`visible: true` after a `scroll_to` that moved nothing/)
 })
 
 test('a state verb step that read back the other state does not pass requireEffect, whatever the effect', async () => {
@@ -1481,8 +1517,8 @@ test('a state verb step that read back the other state does not pass requireEffe
 
   // Said where a batch is written.
   const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
-  assert.match(gate, /read back the other state than it names \(checked: false after check\) fails both/)
-  assert.match((await run('help')).out, /read back the other state than it names \(checked: false after check\) fails both/)
+  assert.match(gate, /the other \(checked: false after check\) fails both/)
+  assert.match((await run('help')).out, /the other \(checked: false after check\) fails both/)
 })
 
 test('batch AX snake case filters, waits and byte limits reach the helper and timeouts stop the batch', async () => {

@@ -236,7 +236,7 @@ export const TOOLS: readonly ToolDef[] = [
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
-        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. A state verb that says already: true passes both: nothing needed doing. One that read back the other state than it names (checked: false after check) fails both. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
+        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. A state verb goes by the state it read back instead: the one it names passes both (already: true, or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
         expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean' },
       },
@@ -285,7 +285,7 @@ export interface BatchResult {
   failedAt?: number
   /** True when steps after the failure were not run. */
   stopped?: boolean
-  /** Delivered acts and intents with no observed change, including unknown effects, and a state verb that read back the other state. */
+  /** Delivered acts and intents with no observed change, including unknown effects. A state verb goes by the state it read back: listed when that is the other one. */
   unverified?: number[]
   /** The initial focus act changed focus, or null if the helper did not say. */
   tookFocus?: boolean | null
@@ -432,7 +432,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
             : call.requireEffect ? effectMissed(i, result, call.requireEffect, state) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
-          else if (!verified && (state?.reached === false || (effectOf(result) !== 'changed' && !saidAlready(result)))) unverified.push(i)
+          else if (!verified && (state ? !state.reached : effectOf(result) !== 'changed' && !saidAlready(result))) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
             entry.result = receipt
@@ -489,8 +489,10 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
     { retryable: false, detail: { step, effect, incidentalChange: true } })
-  // A state verb that read back the other state than the one it is for did not do what the step was for, whatever
-  // moved: that is a miss under either form.
+  // A state verb goes by the state it read back. The one it is for passes under either form, moved or not: a
+  // scroll_to always asks the app, so an element that was in view answers no_effect and visible. The other one did
+  // not do what the step was for, whatever moved: that is a miss under either form.
+  if (state?.reached) return undefined
   const other = state?.reached === false
   if (!other) {
     // Nothing needed doing, and the helper read the state to know it: that is not a miss.
