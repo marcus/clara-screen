@@ -1,6 +1,6 @@
 {
   "name": "clara-screen",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "description": "Background-first macOS desktop automation for agents, with window leases, permission profiles, a CLI and a stdio MCP server.",
   "license": "MIT",
