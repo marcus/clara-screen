@@ -53,12 +53,14 @@ export interface RuntimeOptions {
   shotsPath?: string
   /** How long desktop_open watches a just-started app's first window (see SessionOptions.openSettleMs). */
   openSettleMs?: number
+  /** `false` sends each tools/call result as its text block alone (CLARA_SCREEN_STRUCTURED_CONTENT=off). */
+  structuredContent?: boolean
 }
 
 /** Where shots are kept between CLI invocations unless told otherwise. */
 export const defaultShotsPath = (): string => join(homedir(), 'Library/Caches/clara-screen/shots.json')
 
-export interface Runtime { session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string }
+export interface Runtime { session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string; structuredContent?: boolean }
 
 const env = (name: string): string | undefined => process.env[name] || undefined
 const list = (value: string | undefined): string[] => (value ?? '').split(',').map(s => s.trim()).filter(Boolean)
@@ -98,7 +100,10 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
     registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
     ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
   })
-  return { session, registry, caller: { id, name: id }, warnings, ...(policyPath ? { policyPath } : {}) }
+  const copies = options.structuredContent === undefined ? env('CLARA_SCREEN_STRUCTURED_CONTENT') : undefined
+  if (copies !== undefined && copies !== 'on' && copies !== 'off') warnings.push(`structured content: CLARA_SCREEN_STRUCTURED_CONTENT is ${JSON.stringify(copies)}, not on or off, and was not used`)
+  const structuredContent = options.structuredContent ?? copies !== 'off'
+  return { session, registry, caller: { id, name: id }, warnings, ...(policyPath ? { policyPath } : {}), ...(structuredContent ? {} : { structuredContent }) }
 }
 
 // Tools
@@ -879,16 +884,19 @@ export class McpServer {
         const name = params?.name
         if (typeof name !== 'string' || !TOOLS.some(t => t.name === name)) return notification ? undefined : rpcError(id, -32602, `unknown tool ${String(name)}`)
         const args: Args = params?.arguments ?? {}
+        // The result goes twice, as the text block the protocol asks for beside structuredContent. Most clients hand
+        // their model one of the two. One that hands it both can be served the text alone, which every client reads.
+        const structured = (body: unknown): { structuredContent?: unknown } => this.runtime.structuredContent === false ? {} : { structuredContent: body }
         try {
           const result = await callTool(this.runtime, name, args)
           const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]
           if (name === 'desktop_look' && args.image !== false) {
             try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
           }
-          return reply({ content, structuredContent: result, isError: toolFailed(name, result) })
+          return reply({ content, ...structured(result), isError: toolFailed(name, result) })
         } catch (error) {
           const body = error instanceof ScreenRefusal ? { error: error.toJSON() } : { error: { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
-          return reply({ content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body, isError: true })
+          return reply({ content: [{ type: 'text', text: JSON.stringify(body) }], ...structured(body), isError: true })
         }
       }
       default:
@@ -977,6 +985,7 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
       case 'surface': options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
       case 'shots-file': options.shotsPath = value; used(); break
+      case 'structured-content': if (value === 'on' || value === 'off') options.structuredContent = value === 'on'; used(); break
       default: break
     }
   }

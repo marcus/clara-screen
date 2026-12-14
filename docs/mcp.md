@@ -39,6 +39,10 @@ Merge the entry into `mcpServers` in [Cursor’s MCP configuration](https://curs
 
 For a **source checkout**, run `npm ci` first. Use the absolute path from `node -p 'process.execPath'` as the executable and replace the leading `mcp` argument with the absolute path to `packages/cli/src/mcp.ts`. GUI clients may have a different PATH from Terminal. Keep the checkout in place.
 
+## Results
+
+Each tool result is sent twice, as the MCP specification recommends for structured results: as JSON in a text block and as `structuredContent`. Most clients hand their model one of the two. For a client that hands it both, or that leaves out the image of a `desktop_look` when `structuredContent` is present, add `--structured-content off` after `mcp` or set `CLARA_SCREEN_STRUCTURED_CONTENT=off`. Results then carry the text block alone, with the same JSON, the same failure mark and the image.
+
 ## Verify the connection
 
 Restart the client or reload its MCP configuration. In a new session ask it to perform these steps in order.

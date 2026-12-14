@@ -97,7 +97,9 @@ Commands
   lease list|hold|release [--window N|foreground]
   tools                                 the tool table shared with the MCP server
   call <tool> [--args '{...}']          run any tool with JSON arguments
-  mcp                                   serve MCP on stdio (same as clara-screen-mcp)
+  mcp [--structured-content off]        serve MCP on stdio (same as clara-screen-mcp). A result goes as a text block
+                                        and as structuredContent. off sends the text alone, for a client that
+                                        hands its model both (CLARA_SCREEN_STRUCTURED_CONTENT)
 
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
@@ -125,7 +127,7 @@ const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
 const AIMS = Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'name', 'role', 'selector', 'description'].map(name => [name, 'target']))
 /** The options each command reads, beside those. install-skill checks its own. */
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
-  setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
+  setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
   windows: ['app', 'on-screen-only', 'lines', 'no-system-chrome'], window: ['x', 'y', 'width', 'height', 'display'],
   open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
@@ -370,7 +372,12 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       print(report)
       return available ? 0 : 1
     }
-    if (command === 'mcp') { await serveStdio(await createRuntime(options)); return 0 }
+    if (command === 'mcp') {
+      // Any other word would be read as on, and a mistyped off would go on sending both copies unsaid.
+      if (flags['structured-content'] !== undefined && options.structuredContent === undefined) throw new UsageError('--structured-content expects on or off')
+      await serveStdio(await createRuntime(options))
+      return 0
+    }
     const call = toolCall(positional, flags)
     const runtime = await createRuntime(options)
     try {

@@ -30,6 +30,8 @@ const SHOT = join(scratch, 'shot.jpg')
 writeFileSync(SHOT, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
 // Shot ids stay in memory unless a test names a file of its own: nothing here writes to the home folder.
 process.env.CLARA_SCREEN_SHOTS_FILE = 'off'
+// Whoever runs the tests may have told their own server to send the text alone. The servers here send both copies.
+delete process.env.CLARA_SCREEN_STRUCTURED_CONTENT
 // Nothing here may reach a real screen: the helper is off for every process we start.
 const ENV = { ...process.env, HOME: scratch, CLARA_SCREEN_SOCKET: 'off', CLARA_SCREEN_SHOTS_FILE: 'off', CLARA_SCREEN_POLICY: POLICY, CLARA_SCREEN_VLA_URLS: '', CLARA_SCREEN_CDP_URL: '', CLARA_SCREEN_CALLER: '', CLARA_SCREEN_AUDIT: '' }
 const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
@@ -896,6 +898,63 @@ test('tools/call returns text and structured content, marks failures, and attach
   assert.equal((await call('desktop_vla', { window: 11, instruction: 'Click "Save"' })).structuredContent.error.code, 'vla_unavailable')
   assert.equal((await call('desktop_health')).structuredContent.backends.ax.available, true)
   rt.session.close()
+})
+
+test('--structured-content off sends each result as its text block alone: the same JSON, the failure mark and the image, once', async () => {
+  assert.deepEqual(runtimeOptionsFromArgv(['mcp', '--structured-content', 'off']), { structuredContent: false })
+  assert.deepEqual(runtimeOptionsFromArgv(['mcp', '--structured-content=on']), { structuredContent: true })
+  assert.match((await run('help')).out, /mcp \[--structured-content off\]/)
+  assert.equal(COMMAND_OPTIONS.mcp!.includes('structured-content'), true)
+  assert.equal((await run(...OFF, 'windows', '--structured-content', 'off')).code, 2, 'only the server takes it')
+  // A word that is neither is not read as on: the command line refuses it before it serves anything.
+  for (const word of ['of', 'false', '0']) {
+    assert.deepEqual(runtimeOptionsFromArgv(['mcp', '--structured-content', word]), {}, word)
+    const mistyped = await run(...OFF, 'mcp', '--structured-content', word)
+    assert.deepEqual([mistyped.code, mistyped.err.split('\n')[0], mistyped.out], [2, 'clara-screen: --structured-content expects on or off', ''], word)
+  }
+
+  const both = await runtime(), text = await runtime({ structuredContent: false })
+  assert.deepEqual([both.rt.structuredContent, text.rt.structuredContent], [undefined, false])
+  // The option wins over the variable. A variable that is neither on nor off is not used, and health says so.
+  process.env.CLARA_SCREEN_STRUCTURED_CONTENT = 'off'
+  try {
+    const [byVariable, byOption] = [await runtime(), await runtime({ structuredContent: true })]
+    assert.deepEqual([byVariable.rt.structuredContent, byOption.rt.structuredContent, byVariable.rt.warnings], [false, undefined, []])
+    process.env.CLARA_SCREEN_STRUCTURED_CONTENT = 'false'
+    const [unread, unasked] = [await runtime(), await runtime({ structuredContent: false })]
+    assert.deepEqual([unread.rt.structuredContent, unasked.rt.structuredContent, unasked.rt.warnings], [undefined, false, []])
+    assert.deepEqual((await callTool(unread.rt, 'desktop_health') as { warnings: string[] }).warnings, ['structured content: CLARA_SCREEN_STRUCTURED_CONTENT is "false", not on or off, and was not used'])
+    for (const made of [byVariable, byOption, unread, unasked]) await made.rt.session.close()
+  } finally { delete process.env.CLARA_SCREEN_STRUCTURED_CONTENT }
+  type Result = { content: { type: string; text?: string; data?: string }[]; structuredContent?: unknown; isError: boolean }
+  const call = async (rt: typeof both.rt, name: string, args: object = {}) => (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } }))!.result as Result
+  // Two calls are compared, so the time each took is left out.
+  const timeless = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (key, v) => key === 'elapsedMs' || key === 'ms' ? 0 : v))
+  for (const [name, args] of [
+    ['desktop_windows', {}], ['desktop_windows', { lines: true }], ['desktop_act', { act: 'press', window: 11, target: 'ref:e3' }],
+    ['desktop_intent', { verb: 'click', window: 11, target: 'Save', strategy: 'vla' }], ['desktop_act', { act: 'press', window: 12, target: 'ref:e3' }], ['desktop_windows', { colour: 'red' }],
+  ] as const) {
+    const twice = await call(both.rt, name, args), once = await call(text.rt, name, args)
+    assert.deepEqual(Object.keys(once), ['content', 'isError'], name)
+    // What a client reads from the text is what it read from either copy before.
+    assert.deepEqual(timeless(JSON.parse(once.content[0]!.text!)), timeless(twice.structuredContent), name)
+    assert.deepEqual([once.isError, once.content.length], [twice.isError, 1], name)
+  }
+  const look = await call(text.rt, 'desktop_look', { window: 11 })
+  assert.deepEqual([look.content.map(c => c.type), look.content[1]!.data, 'structuredContent' in look], [['text', 'image'], '/9j/2Q==', false])
+
+  // The variable does the same for a client whose settings take an environment and no arguments.
+  const served = await new Promise<string>((resolve, reject) => {
+    const child = spawn(process.execPath, [MCP], { env: { ...ENV, CLARA_SCREEN_STRUCTURED_CONTENT: 'off' }, stdio: ['pipe', 'pipe', 'inherit'] })
+    let out = ''
+    child.stdout.on('data', chunk => { out += chunk })
+    child.on('error', reject)
+    child.on('close', () => resolve(out))
+    child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_policy', arguments: { action: 'profiles' } } }) + '\n')
+  })
+  const profiles = JSON.parse(served).result as Result
+  assert.deepEqual([Object.keys(profiles), Array.isArray(JSON.parse(profiles.content[0]!.text!).profiles)], [['content', 'isError'], true])
+  await both.rt.session.close(); await text.rt.session.close()
 })
 
 test('malformed and unknown requests get JSON-RPC errors', async () => {
