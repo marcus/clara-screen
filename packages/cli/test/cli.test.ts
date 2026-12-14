@@ -3,7 +3,9 @@ import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { createServer as createSocketServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
+import type { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -404,6 +406,90 @@ test('batch runs tool calls in order on one session and one lease, and stops at 
   const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps: [{ tool: 'desktop_act', args: { act: 'click', window: 11, target: { ref: 'e3' }, method: 'event' } }] } } })
   assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.failedAt], [true, 0])
   rt2.session.close()
+})
+
+/**
+ * A helper on a real unix socket that takes an act or a clipboard request and loses the reply: the connection drops
+ * before it answers. The real port then decides what the caller is told. `took` is what it was sent, in order.
+ */
+async function lossyHelper(): Promise<{ path: string; took: string[]; close(): Promise<void> }> {
+  const path = join(scratch, `lossy-${Math.random().toString(36).slice(2, 8)}.sock`)
+  const sockets = new Set<Socket>(), took: string[] = []
+  const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
+  const server = createSocketServer(socket => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket)).on('error', () => {})
+    let buffer = ''
+    socket.setEncoding('utf8').on('data', chunk => {
+      buffer += chunk
+      for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
+        const m = JSON.parse(buffer.slice(0, nl)); buffer = buffer.slice(nl + 1)
+        if (m.op === 'act' || m.op === 'clipboard') { took.push(`${m.op} ${m.text ?? m.act}`); socket.destroy(); return }
+        const reply = m.op === 'hello' ? { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
+          : m.op === 'windows' ? { windows: [window] } : m.op === 'window_info' ? { window }
+          : m.op === 'ax_tree' ? { text: 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24', refs: 2, truncated: false, window: 11, generation: 1 } : {}
+        socket.write(JSON.stringify({ id: m.id, ok: true, ...reply }) + '\n')
+      }
+    })
+  })
+  await new Promise<void>(r => server.listen(path, r))
+  return { path, took, close: () => new Promise(r => { for (const s of sockets) s.destroy(); server.close(() => r()) }) }
+}
+
+test('an act whose reply was lost comes out of the CLI, of MCP and of a batch step as not safe to send again', async () => {
+  const helper = await lossyHelper()
+  const lost = { code: 'unavailable', message: 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again', retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } }
+  const socket = ['--socket', helper.path, '--policy', POLICY]
+  try {
+    const act = await run(...socket, 'act', 'type', '--window', '11', '--text', 'Harbour Island', '--compact')
+    assert.deepEqual([act.code, act.json], [1, { error: lost }])
+    assert.deepEqual(helper.took, ['act Harbour Island'], 'the text went out once')
+
+    // A batch stops at that step and says the same in the step's error: the next step is not typed on top of it.
+    const steps = [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Gull Rock' } }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'after' } }]
+    const batch = await run(...socket, 'batch', '--steps', JSON.stringify(steps), '--compact')
+    assert.deepEqual([batch.code, batch.json.ok, batch.json.completed, batch.json.failedAt, batch.json.stopped, batch.json.results.length], [1, false, 0, 0, true, 1])
+    assert.deepEqual(batch.json.results[0].error, lost)
+    assert.deepEqual(helper.took, ['act Harbour Island', 'act Gull Rock'])
+
+    // Over MCP the same refusal is the error result of the call.
+    const rt = await createRuntime({ socket: helper.path, policyPath: POLICY, caller: 'tester' })
+    try {
+      const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { act: 'type', window: 11, text: 'Tern Bank' } } })
+      assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent], [true, { error: lost }])
+      assert.equal(helper.took.length, 3)
+    } finally { await rt.session.close() }
+  } finally { await helper.close() }
+})
+
+test('a batch ends at a step whose delivery is unknown, even when told to go on', async () => {
+  const helper = await lossyHelper()
+  const socket = ['--socket', helper.path, '--policy', POLICY]
+  const type = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text } })
+  type Batch = { ok: boolean; completed: number; failedAt: number; stopped?: boolean; results: { ok: boolean; error?: any; result?: any }[] }
+  try {
+    // continueOnError is for a step that did nothing. This one may have typed, and the step after it was planned
+    // for a field that may now hold the text. Its error says what to read first.
+    const typed = await run(...socket, 'batch', '--steps', JSON.stringify([{ tool: 'desktop_windows' }, type('Gull Rock'), type('after')]), '--continue-on-error', '--compact')
+    const batch = typed.json as Batch
+    assert.deepEqual([typed.code, batch.ok, batch.completed, batch.failedAt, batch.stopped, batch.results.map(r => r.ok)], [1, false, 1, 1, true, [true, false]])
+    assert.deepEqual([batch.results[1]!.error.retryable, batch.results[1]!.error.detail.reason], [false, 'delivery_unknown'])
+    assert.deepEqual(helper.took, ['act Gull Rock'], 'the step after it was not sent')
+
+    // An intent fails its step without throwing and carries the reason in its result: the batch ends there as well.
+    const rt = await createRuntime({ socket: helper.path, policyPath: POLICY, caller: 'tester' })
+    try {
+      const steps = [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Book' } }, type('after')]
+      const clicked = await callTool(rt, 'desktop_batch', { steps, continueOnError: true }) as Batch
+      assert.deepEqual([clicked.ok, clicked.failedAt, clicked.stopped, clicked.results.length], [false, 0, true, 1])
+      assert.deepEqual([clicked.results[0]!.result.error.retryable, clicked.results[0]!.result.error.detail.reason], [false, 'delivery_unknown'])
+      assert.deepEqual(helper.took, ['act Gull Rock', 'act press'])
+
+      // A step that certainly did nothing still lets the batch go on.
+      const onward = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: {} }, { tool: 'desktop_windows' }], continueOnError: true }) as Batch
+      assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok), onward.results[0]!.error.code], [false, 0, undefined, [false, true], 'bad_request'])
+    } finally { await rt.session.close() }
+  } finally { await helper.close() }
 })
 
 test('open starts an app in the background, waits for its window, and only comes forward when asked', async () => {
@@ -1826,6 +1912,30 @@ test('clipboard copy stops at a refused lease and never replays a lost reply', a
   await assert.rejects(copy(), error => error instanceof ScreenRefusal && error.code === 'timeout' && error.retryable === false)
   assert.equal(helper.of('clipboard').length, 1)
   assert.equal(helper.of('act').length, 0)
+})
+
+test('a clipboard request whose reply was lost still says to read the clipboard first', async t => {
+  // Through the real port: the write is taken and the connection drops before the receipt.
+  const lossy = await lossyHelper()
+  const real = await createRuntime({ socket: lossy.path, policyPath: POLICY, caller: 'tester', profile: 'unattended' })
+  t.after(async () => { await real.session.close(); await lossy.close() })
+  const refused = (code: string, message: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code && e.message === message
+    && e.retryable === false && e.detail?.reason === 'delivery_unknown' && !JSON.stringify(e.toJSON()).includes('Harbour Island')
+  await assert.rejects(callTool(real, 'desktop_clipboard', { action: 'write', text: 'Harbour Island' }),
+    refused('unavailable', 'Clipboard operation failed. It may have taken effect: read the clipboard before sending it again'))
+  assert.deepEqual(lossy.took, ['clipboard Harbour Island'])
+
+  // A helper that went quiet is still there, so the copy may not be over.
+  const { helper, rt } = await runtime({ profile: 'unattended' })
+  t.after(() => rt.session.close())
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await original(op, fields)
+    if (op === 'clipboard') throw new ScreenRefusal('timeout', 'Clara Screen did not answer clipboard within 30 s. Harbour Island', { retryable: false, detail: { reason: 'delivery_unknown', op: 'clipboard' } })
+    return reply
+  }
+  await assert.rejects(rt.session.clipboard(rt.caller, { action: 'copy', window: 11 }),
+    refused('timeout', 'Clipboard operation failed. It may still be running or may have taken effect: read the clipboard before sending it again'))
 })
 
 test('clipboard write only returns a receipt and a flag-shaped value stays literal', async t => {

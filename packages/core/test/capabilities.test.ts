@@ -186,6 +186,157 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
 })
 
+test('a lost reply to an op that puts input on the desktop is not retryable and says to read the window again; a read still is', async () => {
+  // Each op by the words a caller knows it by, not its name on the wire, and what to read to see what it did.
+  const input: Record<string, string> = {
+    act: 'Clara Screen did not answer the act within 0 s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again',
+    pointer_step: 'Clara Screen did not answer the pointer action within 0 s. The pointer action may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again',
+    window_frame: 'Clara Screen did not answer the window move or resize within 0 s. The window move or resize may still be running (releasing its lease stops it) or may have taken effect: list the windows again before sending it again',
+    window_manage: 'Clara Screen did not answer the window action within 0 s. The window action may still be running (releasing its lease stops it) or may have taken effect: list the windows again before sending it again',
+  }
+  const reads = ['windows', 'window_info', 'ax_tree', 'describe', 'capture', 'stream_frame', 'lease_set', 'lease_clear', 'pointer_release', 'watch_launch']
+  const shape = (e: unknown) => { const r = e as ScreenRefusal; return [r.code, r.retryable, r.detail?.reason, r.detail?.op] }
+  const seen: string[] = []
+  const helper = await socketHelper((message, socket) => {
+    seen.push(message.op)
+    if (message.op === 'hello') return { ok: true }
+    if (message.drop) socket.destroy()
+    return undefined
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  try {
+    // No answer in time. The helper may have typed the text before it went quiet, so sending it again could type it twice.
+    // It is still there, so it may also be typing yet: the message says so, and what stops it.
+    for (const [op, message] of Object.entries(input)) {
+      const lost = await port.request(op, { window: 7 }, 40).then(() => undefined, e => e as ScreenRefusal)
+      assert.deepEqual(shape(lost), ['timeout', false, 'delivery_unknown', op])
+      assert.equal(lost!.message, message)
+    }
+    for (const op of reads) assert.deepEqual(shape(await port.request(op, { window: 7 }, 40).catch(e => e)), ['timeout', true, undefined, undefined], op)
+    assert.equal((await port.request('ax_tree', { window: 7 }, 40).catch(e => e) as ScreenRefusal).message, 'Clara Screen did not answer ax_tree within 0 s')
+    // A clipboard copy sends Command+C to a window and a write replaces what was copied, so neither is asked twice. A read changes nothing.
+    for (const action of ['copy', 'write']) {
+      const lost = await port.request('clipboard', { action, window: 7 }, 40).then(() => undefined, e => e as ScreenRefusal)
+      assert.deepEqual(shape(lost), ['timeout', false, 'delivery_unknown', 'clipboard'], action)
+      assert.equal(lost!.message, 'Clara Screen did not answer the clipboard request within 0 s. The clipboard request may still be running or may have taken effect: read the clipboard before sending it again')
+    }
+    assert.deepEqual(shape(await port.request('clipboard', { action: 'read' }, 40).catch(e => e)), ['timeout', true, undefined, undefined])
+
+    // The connection dropped with both in flight: each is told its own truth.
+    const [act, tree, dropped] = await Promise.all([port.request('act', { act: 'type', text: 'Harbour' }), port.request('ax_tree', { window: 7 }), port.request('window_frame', { drop: true })].map(p => p.catch(e => e)))
+    assert.deepEqual([shape(act), shape(tree), shape(dropped)], [['unavailable', false, 'delivery_unknown', 'act'], ['unavailable', true, undefined, undefined], ['unavailable', false, 'delivery_unknown', 'window_frame']])
+    // A helper that went cannot still be running the act, so that part is left out.
+    assert.equal((act as ScreenRefusal).message, 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again')
+    assert.equal((dropped as ScreenRefusal).message, 'Clara Screen went away: closed. The window move or resize may have taken effect: list the windows again before sending it again')
+    assert.equal(seen.filter(op => op === 'act').length, 2, 'the port sent neither act a second time')
+
+    // Closing the port with an act in flight says the same.
+    const pending = port.request('act', { act: 'press' }).catch(e => e)
+    await new Promise(r => setTimeout(r, 20))
+    port.close()
+    assert.deepEqual(shape(await pending), ['unavailable', false, 'delivery_unknown', 'act'])
+  } finally { port.close(); await helper.close() }
+
+  // A helper that was never reached was never sent the act: that is still safe to try again.
+  const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
+  assert.deepEqual(shape(await none.request('act', { act: 'type', text: 'Harbour' }).catch(e => e)), ['unavailable', true, undefined, undefined])
+  // And so is a refusal the helper itself sent: it says what happened.
+  assert.equal(refusalFromHelper({ error: 'needs_foreground', detail: 'the window is covered', retryable: true }).retryable, true)
+})
+
+test('an act the socket refused to write was never sent, so it stays retryable', async () => {
+  const shape = (e: unknown) => { const r = e as ScreenRefusal; return [r.code, r.retryable, r.detail] }
+  const seen: string[] = []
+  const helper = await socketHelper((message, socket) => {
+    seen.push(message.op)
+    if (message.op === 'hello') return { ok: true }
+    // The helper answers one request and exits: a crash, a quit, an update. The client has not seen the connection close.
+    if (message.op === 'windows') { socket.write(JSON.stringify({ id: message.id, ok: true, windows: [] }) + '\n', () => socket.destroy()); return undefined }
+    return { ok: true }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  try {
+    await port.request('windows')
+    // The next request is written into the dead connection. The write fails under the client, so nothing was sent.
+    const never = await port.request('act', { act: 'type', window: 11, text: 'Harbour Island' }).catch(e => e)
+    assert.deepEqual(shape(never), ['unavailable', true, undefined])
+    assert.match((never as ScreenRefusal).message, /^Clara Screen went away before the act was sent \(E[A-Z]+\)$/)
+    assert.deepEqual(seen, ['hello', 'windows'], 'no helper was sent the act')
+    // A read says the same under its own name, and the port connects again for the next call.
+    assert.equal(await port.connect(), true)
+    await port.request('windows')
+    const read = await port.request('ax_tree', { window: 11 }).catch(e => e)
+    assert.deepEqual(shape(read), ['unavailable', true, undefined])
+    assert.match((read as ScreenRefusal).message, /^Clara Screen went away before ax_tree was sent \(E[A-Z]+\)$/)
+
+    // A port that was closed refuses the write before it starts: that act was not sent either.
+    assert.equal(await port.connect(), true)
+    port.close()
+    const closed = await port.request('act', { act: 'press', window: 11 }).catch(e => e)
+    assert.deepEqual(shape(closed), ['unavailable', true, undefined])
+    assert.match((closed as ScreenRefusal).message, /^Clara Screen went away before the act was sent \(ERR_STREAM_DESTROYED\)$/)
+    assert.deepEqual(seen.filter(op => op === 'act'), [])
+  } finally { port.close(); await helper.close() }
+})
+
+test('an act queued behind another write is not called unsent: the helper may have taken it whole', async () => {
+  const seen: string[] = []
+  const helper = await socketHelper((message, socket) => {
+    seen.push(message.op)
+    // The helper takes the act and goes before it has read what was written after it.
+    if (message.op === 'act') { socket.destroy(); return undefined }
+    return { ok: true }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  try {
+    await port.request('windows')
+    // The helper stalls, so the next line waits in the socket and the two after it wait behind that one.
+    for (const socket of helper.sockets) socket.pause()
+    const first = port.request('windows', { pad: 'x'.repeat(1024 * 1024) }).catch(e => e)
+    const act = port.request('act', { act: 'type', window: 11, text: 'Harbour Island' }).catch(e => e)
+    const last = port.request('windows', { pad: 'x'.repeat(8 * 1024 * 1024) }).catch(e => e)
+    setTimeout(() => { for (const socket of helper.sockets) socket.resume() }, 30)
+    // The act and the line after it went out in one write, which failed on the second line. The error reached the
+    // act's callback too, and the helper had the act: calling it unsent would have it typed twice.
+    const lost = await act as ScreenRefusal
+    assert.deepEqual([lost.code, lost.retryable, lost.detail], ['unavailable', false, { reason: 'delivery_unknown', op: 'act' }])
+    assert.match(lost.message, /^Clara Screen went away: E[A-Z]+\. The act may have taken effect: read the window again before sending it again$/)
+    assert.equal(seen.filter(op => op === 'act').length, 1, 'the helper took the act')
+    await Promise.all([first, last])
+  } finally { port.close(); await helper.close() }
+})
+
+test('an act whose reply is lost ends an intent: no other route sends the input again', async () => {
+  const seen: { op: string; method?: string }[] = []
+  const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
+  const helper = await socketHelper((message, socket) => {
+    seen.push({ op: message.op, ...(message.method ? { method: message.method } : {}) })
+    switch (message.op) {
+      case 'hello': return { ok: true, grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true } }
+      case 'windows': return { ok: true, windows: [window] }
+      case 'ax_tree': return { ok: true, text: 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24', refs: 2, truncated: false, window: 11, generation: 1 }
+      // The press is taken and the connection is lost before the reply.
+      case 'act': socket.destroy(); return undefined
+      default: return { ok: true }
+    }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: port }), userActive: () => false })
+  try {
+    const caller = { id: 'agent-a', name: 'Agent A' }
+    const click = await session.intent(caller, { verb: 'click', window: 11, target: 'Book' })
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.retryable, click.error?.detail?.reason], [false, ['ax'], 'unavailable', false, 'delivery_unknown'])
+    assert.deepEqual(seen.filter(m => m.op === 'act'), [{ op: 'act', method: 'ax' }], 'the press went out once')
+
+    // The plumbing says the same, as a refusal.
+    await assert.rejects(session.act(caller, { act: 'type', window: 11, text: 'Harbour Island' }), (e: unknown) => {
+      const r = e as ScreenRefusal
+      return refusal('unavailable')(e) && r.retryable === false && r.detail?.reason === 'delivery_unknown' && /read the window again/.test(r.message)
+    })
+    assert.equal(seen.filter(m => m.op === 'act').length, 2)
+  } finally { await session.close(); port.close(); await helper.close() }
+})
+
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {
   const port = new MemoryHelper(op => {
     if (op === 'windows') return { windows: [{ window: 11, pid: 90, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 1, y: 2, width: 800, height: 600 }, display: 1, front: true, minimized: false, onscreen: true, held_by: 'agent-1' }, { window: 12, bundle: '', app: 'Helper', title: '', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: false }] }

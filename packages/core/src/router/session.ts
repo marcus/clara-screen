@@ -620,8 +620,12 @@ export class DesktopSession {
       if (typeof status === 'string' && ['unchanged', 'restored', 'skippedChanged', 'failed', 'notRequested'].includes(status)) detail.restoration = status
       if (typeof code === 'string' && ['busy', 'accessDenied', 'unreadable', 'tooLarge', 'changed', 'sendFailed', 'timeout', 'writeFailed', 'restoreFailed'].includes(code)) detail.clipboardCode = code
       if (refusal?.detail?.clipboardChanged === true) detail.clipboardChanged = true
+      // The port's advice for a reply that was lost holds no helper text, so the caller still gets it, in our words.
+      const lost = refusal?.detail?.reason === 'delivery_unknown'
+      if (lost) detail.reason = 'delivery_unknown'
+      const advice = !lost ? '' : `. It ${refusal.code === 'timeout' ? 'may still be running or ' : ''}may have taken effect: read the clipboard before sending it again`
       this.record('screen.clipboard', caller, { ...audit, effect: 'refused' })
-      throw new ScreenRefusal(refusal?.code ?? 'unavailable', 'Clipboard operation failed', { retryable: false, detail })
+      throw new ScreenRefusal(refusal?.code ?? 'unavailable', 'Clipboard operation failed' + advice, { retryable: false, detail })
     } finally {
       if (window) this.windowCache.delete(window)
     }

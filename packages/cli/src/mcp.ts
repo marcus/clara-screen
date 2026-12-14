@@ -238,7 +238,7 @@ export const TOOLS: readonly ToolDef[] = [
       properties: {
         steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
-        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean' },
+        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose delivery is unknown (detail.reason delivery_unknown) still ends the batch: read the window first.' },
       },
     },
   },
@@ -307,6 +307,9 @@ function axArgs(input: Args): Args {
   return args
 }
 const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop_intent'
+/** A step whose reply was lost: a tool throws it as a refusal, an intent returns it in its result. */
+const deliveryUnknown = (entry: BatchStepResult): boolean =>
+  [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && isObject(e.detail) && e.detail.reason === 'delivery_unknown')
 const isOpened = (window: unknown) => window === '$new' || window === '$opened'
 
 function intentArgs(input: Args, prefix = ''): Args {
@@ -442,7 +445,9 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       }
       if (!entry.ok && anchors.has(i)) resolveOpened = undefined
       results.push(entry)
-      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
+      // continueOnError is for a step that did nothing. One whose reply was lost may have run, and the steps after it
+      // were planned for a window it may have changed, so the batch ends there. The step's error says what to read.
+      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || deliveryUnknown(entry)) break }
     }
   }, restored => { focusRestored = restored }, focusWindow).catch(error => {
     if (!(error instanceof InitialFocusRefusal)) throw error
