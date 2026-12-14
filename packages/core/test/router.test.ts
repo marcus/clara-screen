@@ -6041,7 +6041,7 @@ test('a read-only value refused before anything was written lets set_field go on
   const now = { error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys', retryable: false, reason: 'not_settable' }
   const was = { error: 'failed', detail: 'the element refused the value (AXValue is not settable)', retryable: false }
   for (const [line, ok, acts, said] of [
-    [now, true, ['set_value', 'type'], 'not_settable: the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys'],
+    [now, true, ['set_value', 'type'], 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys'],
     [was, false, ['set_value'], 'the element refused the value (AXValue is not settable)'],
   ] as const) {
     const { router, desktop } = setup()
@@ -6050,7 +6050,7 @@ test('a read-only value refused before anything was written lets set_field go on
     const result = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello' }, { verify: async () => { checks++; return verified } })
     // Which acts went out, whatever method each was sent with.
     assert.deepEqual([result.ok, result.backendUsed, desktop.of('act').map(a => a.act), checks], [ok, ok ? 'window_event' : undefined, acts, 1])
-    // The trace says why the accessibility route was refused: `unavailable` alone would read as an outage there too.
+    // The trace says why the accessibility route was refused, once: `unavailable` alone would read as an outage there too.
     const first = result.attempts[0]!
     assert.deepEqual([first.backend, first.ok, first.code, first.message], ['ax', false, 'unavailable', said])
   }
