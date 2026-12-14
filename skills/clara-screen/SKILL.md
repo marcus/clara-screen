@@ -13,6 +13,13 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 **Stop immediately** on any `blocker`, including in `error.detail.blocker`, or if you see a permission prompt (`tcc_modal`), Gatekeeper, login or CAPTCHA. Tell the user what needs attention. Never dismiss or bypass security prompts.
 
+An `unavailable` error that carries `error.detail.reason` comes from a running helper that refused that one act, and its message says why. What to do next depends on the reason:
+
+- `disabled` or `unsupported_action`: the same call gets the same answer. Change the target or the act, or first do what enables the control.
+- `not_settable` (a read-only value): nothing was written, so another way is safe to try, such as `type` into the field.
+- `secure_field` (a password field under the point or holding the keyboard): do not repeat the call.
+- `value_mismatch` or `focus_changed`: text was already sent. Do not send it again. Read the field first.
+
 ## Work in the background first
 
 - Read `desktop_ax` with `fresh: true`. Target a unique role and exact name or a current ref such as `ref:e12`. If an empty sheet or dialog reports `sheetInParentWindow` (helper field `sheet_in_parent_window`), read that parent window's AX tree.

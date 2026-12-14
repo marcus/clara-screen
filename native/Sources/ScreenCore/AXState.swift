@@ -32,6 +32,26 @@ public extension AXOutcome {
   static let deniedReason = "AXError -25211: accessibility is not granted"
   static let denied = AXOutcome.failed(deniedReason)
   var isDenied: Bool { self == .denied }
+
+  /// macOS says the attribute cannot be written, so the write was never sent. Carried as a certain refusal, the way
+  /// `denied` is carried as a failure: a caller that does not ask still falls back as before, and one that asks
+  /// compares the whole outcome with the one built here for the attribute it wrote. The runner gives it a reason.
+  static func notSettable(_ attribute: String) -> AXOutcome { .unsupported("\(attribute) is not settable") }
+  func isNotSettable(_ attribute: String) -> Bool { self == .notSettable(attribute) }
+
+  /// What the answer to "can this attribute be written" proves about a write: nil when it may be sent. Only macOS
+  /// saying no is a statement about the attribute. A question that failed says nothing about it (the element is gone,
+  /// the app did not answer), so that outcome is a refusal of its own and never the read-only one. The write is not
+  /// sent either way, which keeps it certain: whatever a refused write falls back to still follows.
+  static func unwritable(_ code: Int32, settable: Bool, _ attribute: String) -> AXOutcome? {
+    switch code {
+    case AXCode.success: return settable ? nil : .notSettable(attribute)
+    case AXCode.apiDisabled: return .denied
+    case AXCode.invalidUIElement: return .unsupported("the element is gone")
+    case AXCode.attributeUnsupported: return .unsupported("the element has no \(attribute)")
+    default: return .unsupported("macOS did not say whether \(attribute) is settable: AXError \(code)")
+    }
+  }
 }
 
 /// A typed attribute value for a write.

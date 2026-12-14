@@ -1178,7 +1178,7 @@ public final class Runner<P: Platform> {
         throw ScreenError(.failed, "the \(w.app) window \(w.id) is still covered; nothing was sent", retryable: true)
       }
       guard isFront(w, keyboard: keyboard) else {
-        throw ScreenError(.failed, "the \(w.app) window \(w.id) does not have the keyboard (another app does); nothing was sent. Click in it with foreground: true first", retryable: true)
+        throw ScreenError(.failed, "the \(w.app) window \(w.id) does not have the keyboard (another app does); nothing was sent. Click in it with method foreground first", retryable: true)
       }
       return false
     }
@@ -1685,6 +1685,10 @@ public final class Runner<P: Platform> {
     try refuseDenied(r)
     switch r {
     case .ok, .stillRunning: return
+    // A read-only attribute: the write was never sent, so the same call is safe to send again. `left` was set before
+    // asking, and at most a focus for a confirm came first, which the same call repeats.
+    case .unsupported(let why) where r.isNotSettable("AXValue"):
+      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written", retryable: true, extra: ["reason": "not_settable"])
     case .unsupported(let why): throw ScreenError(.failed, "the element refused \(what) (\(why))")
     case .failed(let why): throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying")
     }
@@ -1854,7 +1858,14 @@ public final class Runner<P: Platform> {
       d.left = true
       // Chromium reports AXValue settable on a web tab (AXRadioButton, subrole AXTabButton) and crashes when it is
       // written, so a tab is only ever pressed. Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state_radio.rs.
-      let wrote = info.subrole == "AXTabButton" ? false : try settle(platform.setAttribute(e, "AXValue", .int(want ? 1 : 0)), reached)
+      let r = info.subrole == "AXTabButton" ? nil : platform.setAttribute(e, "AXValue", .int(want ? 1 : 0))
+      let wrote = try r.map { try settle($0, reached) } ?? false
+      // A box whose value is read-only and that has no press does not take the verb, as an element without
+      // AXScrollToVisible does not take scroll_to: nothing was sent, and the same call would be refused again.
+      if r?.isNotSettable("AXValue") == true, !info.actions.contains("AXPress"), !reached() {
+        throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) refused the value (AXValue is not settable) and has no press; nothing was done",
+                          retryable: false, extra: ["reason": "unsupported_action"])
+      }
       // A written value some controls ignore (AppKit buttons) is pressed instead, while it still differs.
       if !(wrote && waitFor(reached)) {
         guard try pressIfStill(reached, e, info) else {
@@ -1934,6 +1945,7 @@ public final class Runner<P: Platform> {
       if !info.secure, before?.value == "" { return (.noEffect, [:]) }
       d.left = true
       let r = platform.setAttribute(e, "AXValue", .string(""))
+      if r.isNotSettable("AXValue") { try write(r, "the value") }   // a read-only value says so, with its reason
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
       guard try settle(r, { self.platform.state(e)?.value == "" }) else { throw ScreenError(.failed, "the element refused the value") }
       return (effect(), [:])
@@ -2077,14 +2089,14 @@ public final class Runner<P: Platform> {
   /// typing never lands in another window of the same app, perhaps the one the user is typing in.
   private func checkKeyWindow(_ w: WindowInfo) throws {
     guard let k = platform.focusedWindow(pid: w.pid) else {
-      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true")
+      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground")
     }
     if k != w.id, !platform.ownsFocusedWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
         throw ScreenError(.needsForeground, "\(b.phrase) is in front of window \(w.id) and has its keyboard; act in window \(b.window.id) instead",
                           extra: ["blocked_by": b.json])
       }
-      throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so keys would go there; retry with foreground: true")
+      throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so keys would go there; retry with method foreground")
     }
   }
 

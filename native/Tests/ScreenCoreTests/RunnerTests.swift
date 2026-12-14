@@ -627,7 +627,10 @@ final class RunnerTests: XCTestCase {
   }
 
   func testDragAutoAsksForForeground() throws {
-    XCTAssertEqual(code { try self.act(.drag, .point(.zero)) { $0.to = .point(CGPoint(x: 50, y: 50)) } }, .needsForeground)
+    let e = error { try self.act(.drag, .point(.zero)) { $0.to = .point(CGPoint(x: 50, y: 50)) } }
+    XCTAssertEqual(e?.code, .needsForeground)
+    // The way out is the act's own `method`: an act takes no `foreground` field.
+    XCTAssertEqual(e?.detail, "drags only work in the foreground; retry with method foreground")
   }
 
   func testScrollDirectionAndTicks() throws {
@@ -659,6 +662,8 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(code { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("cmd+w") } }, .needsForeground)
     XCTAssertEqual(code { try self.act(.type, nil) { $0.text = "x" } }, .needsForeground)
     XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "x" } }?.detail,
+                   "Target's key window is another window, so keys would go there; retry with method foreground")
   }
 
   func testFocusIsRestoredWhenTheActionFails() throws {
@@ -683,6 +688,8 @@ final class RunnerTests: XCTestCase {
     mac.keyWindow = nil
     XCTAssertEqual(code { try self.act(.type, self.ref("field")) { $0.text = "x" } }, .needsForeground)
     XCTAssertFalse(mac.log.contains("focus field"), "nothing moved inside the app")
+    XCTAssertEqual(error { try self.act(.type, self.ref("field")) { $0.text = "x" } }?.detail,
+                   "Target does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground")
   }
 
   func testClearingTheLeaseStopsAnActionInFlight() throws {
@@ -1103,6 +1110,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(e?.code, .failed)
     XCTAssertEqual(e?.retryable, true)
     XCTAssertTrue(e?.detail.contains("does not have the keyboard") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.hasSuffix("nothing was sent. Click in it with method foreground first") == true, e?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty, "no keys sprayed into the app in front")
     a.op = .type; a.text = "~/Downloads"; a.keys = []
     XCTAssertEqual(error { try self.runner.act(a) }?.code, .failed)

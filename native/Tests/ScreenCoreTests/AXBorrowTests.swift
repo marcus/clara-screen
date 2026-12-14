@@ -159,6 +159,27 @@ final class AXBorrowTreeTests: XCTestCase {
     guard case .unsupported = AXCode.grade(AXCode.attributeUnsupported, write: true) else { return XCTFail() }
   }
 
+  /// Only macOS saying no makes an attribute read-only. A question that failed is a refusal of another kind.
+  func testOnlyANoMakesAnAttributeReadOnly() {
+    XCTAssertNil(AXOutcome.unwritable(AXCode.success, settable: true, "AXValue"), "settable: the write may be sent")
+    XCTAssertEqual(AXOutcome.unwritable(AXCode.success, settable: false, "AXValue"), .notSettable("AXValue"))
+    XCTAssertEqual(AXOutcome.unwritable(AXCode.apiDisabled, settable: false, "AXValue"), .denied)
+    XCTAssertEqual(AXOutcome.unwritable(AXCode.invalidUIElement, settable: false, "AXValue"), .unsupported("the element is gone"))
+    XCTAssertEqual(AXOutcome.unwritable(AXCode.attributeUnsupported, settable: false, "AXValue"), .unsupported("the element has no AXValue"))
+    XCTAssertEqual(AXOutcome.unwritable(AXCode.cannotComplete, settable: false, "AXValue"),
+                   .unsupported("macOS did not say whether AXValue is settable: AXError -25204"))
+    for c in [AXCode.failure, AXCode.illegalArgument, AXCode.invalidUIElement, AXCode.cannotComplete, AXCode.attributeUnsupported,
+              AXCode.actionUnsupported, AXCode.notImplemented, AXCode.noValue, -1] {
+      // What came back beside a failed question is not an answer, so it is not read as one.
+      for answer in [false, true] {
+        guard let r = AXOutcome.unwritable(c, settable: answer, "AXValue"), case .unsupported = r else {
+          return XCTFail("\(c): the write is not sent, and that is certain")
+        }
+        XCTAssertFalse(r.isNotSettable("AXValue"), "\(c) says nothing about the attribute")
+      }
+    }
+  }
+
   func testValueCoercion() {
     XCTAssertEqual(ValueCoercion.coerce("true", role: "AXCheckBox", current: .number), .int(1))
     XCTAssertEqual(ValueCoercion.coerce("0", role: "AXCheckBox", current: .number), .int(0))
@@ -271,6 +292,65 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.insertResult = .unsupported("AXError -25205")
     XCTAssertNotNil(error { try self.act(.type, "pw") { $0.text = "x"; $0.method = .ax } })
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("set pw") })
+  }
+
+  /// A read-only field: macOS says its value is not settable, so the write is never sent.
+  func testAValueThatIsNotSettableSaysSoAndIsSafeToSendAgain() {
+    mac.setResult = .notSettable("AXValue")
+    mac.attrResults["AXValue"] = .notSettable("AXValue")
+    mac.insertResult = .unsupported("AXError -25205")
+    func refused(_ what: String, _ e: ScreenError?) {
+      XCTAssertEqual(e?.code, .failed, what)
+      XCTAssertEqual(e?.extra["reason"] as? String, "not_settable", what)
+      XCTAssertEqual(e?.retryable, true, "\(what): nothing was written, so the same call is safe to send again")
+      XCTAssertTrue(e?.detail.hasSuffix("(AXValue is not settable); nothing was written") == true, e?.detail ?? what)
+      XCTAssertFalse(e?.detail.contains("private") == true, "\(what): what was to be typed never goes in an error")
+    }
+    refused("set_value", error { try self.act(.setValue, "field") { $0.text = "private words" } })
+    refused("type", error { try self.act(.type, "field") { $0.text = "private words"; $0.method = .ax } })
+    refused("clear", error { try self.verb("field", "clear") })
+    refused("clear a password field", error { try self.verb("pw", "clear") })
+    XCTAssertEqual(mac.values["field"], "abc", "the field keeps its text")
+    XCTAssertTrue(mac.posted.isEmpty, "no keys went in its place")
+    // Any other refused write keeps its own words, with no reason, and is not called safe to repeat.
+    mac.setResult = .unsupported("AXError -25205")
+    let other = error { try self.act(.setValue, "field") { $0.text = "x" } }
+    XCTAssertEqual(other?.detail, "the element refused the value (AXError -25205)")
+    XCTAssertNil(other?.extra["reason"])
+    XCTAssertEqual(other?.retryable, false)
+    // So does one whose words only end the same way: the outcome is compared whole, for the attribute that was written.
+    mac.setResult = .unsupported("the selection is not settable")
+    let alike = error { try self.act(.setValue, "field") { $0.text = "x" } }
+    XCTAssertEqual(alike?.detail, "the element refused the value (the selection is not settable)")
+    XCTAssertNil(alike?.extra["reason"])
+    XCTAssertEqual(alike?.retryable, false)
+    XCTAssertTrue(AXOutcome.notSettable("AXValue").isNotSettable("AXValue"))
+    XCTAssertFalse(AXOutcome.notSettable("AXSelected").isNotSettable("AXValue"))
+  }
+
+  /// macOS did not answer whether the value can be written: nothing is said about the field and nothing is promised.
+  func testAValueThatCouldNotBeAskedAboutIsNotCalledReadOnly() {
+    for (code, why) in [(AXCode.cannotComplete, "macOS did not say whether AXValue is settable: AXError -25204"),
+                        (AXCode.invalidUIElement, "the element is gone"), (AXCode.attributeUnsupported, "the element has no AXValue")] {
+      let unasked = AXOutcome.unwritable(code, settable: false, "AXValue")!
+      mac.setResult = unasked
+      mac.attrResults["AXValue"] = unasked
+      let e = error { try self.act(.setValue, "field") { $0.text = "private words" } }
+      XCTAssertEqual(e?.code, .failed, why)
+      XCTAssertEqual(e?.detail, "the element refused the value (\(why))")
+      XCTAssertNil(e?.extra["reason"], why)
+      XCTAssertEqual(e?.retryable, false, why)
+      // Nor is a clear of that field. What else a refused clear says is the verb's own business.
+      let cleared = error { try self.verb("field", "clear") }
+      XCTAssertEqual(cleared?.code, .failed, why)
+      XCTAssertNotEqual(cleared?.extra["reason"] as? String, "not_settable", why)
+      XCTAssertNotEqual(cleared?.retryable, true, why)
+      XCTAssertFalse(cleared?.detail.contains("is not settable") == true, cleared?.detail ?? why)
+    }
+    // Accessibility switched off is said as that, not as a field that cannot be written.
+    mac.setResult = AXOutcome.unwritable(AXCode.apiDisabled, settable: false, "AXValue")!
+    XCTAssertEqual(error { try self.act(.setValue, "field") { $0.text = "x" } }?.code, .noGrant)
+    XCTAssertEqual(mac.values["field"], "abc", "the field keeps its text")
   }
 
   func testSetValueReadsBackItsEffect() throws {
@@ -399,6 +479,33 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.attrResults = [:]; mac.ignoredAttrs = ["AXValue"]; mac.log = []
     XCTAssertEqual(try verb("box", "uncheck")["effect"] as? String, "changed")
     XCTAssertEqual(mac.log.filter { $0 == "perform box AXPress" }.count, 1)
+  }
+
+  /// A box whose value macOS says is read-only and that has no press takes nothing by accessibility.
+  func testCheckOnAReadOnlyBoxWithNoPressSaysSoAndSendsNothing() throws {
+    mac.nodes["lamp"] = NodeInfo(role: "AXCheckBox", label: "Lit", value: "0", actions: [], frame: mac.nodes["box"]!.frame)
+    mac.values["lamp"] = "0"
+    mac.attrResults["AXValue"] = .notSettable("AXValue")
+    for name in ["check", "uncheck"] {
+      mac.values["lamp"] = name == "check" ? "0" : "1"
+      let e = error { try self.verb("lamp", name) }
+      XCTAssertEqual(e?.code, .failed, name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action", "\(name): the reason scroll_to gives for an element that does not take it")
+      XCTAssertEqual(e?.retryable, false, "\(name): the same call would be refused again")
+      XCTAssertEqual(e?.detail, "the checkBox refused the value (AXValue is not settable) and has no press; nothing was done")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+    // A read-only box that has a press is pressed, as before.
+    mac.onPress = { [unowned self] e in mac.values[e] = mac.values[e] == "1" ? "0" : "1" }
+    XCTAssertEqual(try verb("box", "check")["effect"] as? String, "changed")
+    XCTAssertEqual(mac.log.filter { $0 == "perform box AXPress" }.count, 1)
+    // A write that was refused for another cause, or taken and ignored, keeps its own words: neither is a read-only
+    // value. What reason each carries is not this test's business.
+    mac.attrResults["AXValue"] = .unsupported("AXError -25205")
+    mac.values["lamp"] = "0"
+    XCTAssertEqual(error { try self.verb("lamp", "check") }?.detail, "the checkBox refused the value and has no press")
+    mac.attrResults = [:]; mac.ignoredAttrs = ["AXValue"]
+    XCTAssertEqual(error { try self.verb("lamp", "check") }?.detail, "the checkBox ignored the value and has no press")
   }
 
   func testUncertainCheckIsReadBackNeverPressed() throws {

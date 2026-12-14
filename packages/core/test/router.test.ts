@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, PageLayout } from '../src/capabilities/index.ts'
 import { pointerModel } from './pointer-model.ts'
+import { refusalFromHelper } from '../src/capabilities/helper-port.ts'
 import { Leases } from '../src/leases.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
 import { SENSITIVE_BUNDLES } from '../src/router/index.ts'
@@ -3306,6 +3307,54 @@ test('partial typing, a secure field and takeover refusals never fall through to
   desktop.onAct = f => { if (f.method === 'ax') throw new ScreenRefusal('busy', 'still queued at position 2', { retryable: true, detail: { position: 2 } }); return { method_used: f.method } }
   const result = await router.setField(MAIL, 'Subject', 'A\tB')
   assert.deepEqual([result.ok, result.attempts.map(a => `${a.backend}:${a.code ?? 'ok'}`).slice(0, 2), desktop.acts().length > 1], [true, ['ax:busy', `${result.backendUsed}:ok`], true])
+})
+
+test('a read-only value refused before anything was written lets set_field go on to typing under a postcondition', async () => {
+  const verified = { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} }
+  // The helper's own line for a value macOS says is read-only, as it is now and as it was before it said `retryable`
+  // and gave a reason. The router sees what `refusalFromHelper` makes of each.
+  const now = { error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written', retryable: true, reason: 'not_settable' }
+  const was = { error: 'failed', detail: 'the element refused the value (AXValue is not settable)', retryable: false }
+  for (const [line, ok, acts, said] of [
+    [now, true, ['set_value', 'type'], 'not_settable: the element refused the value (AXValue is not settable); nothing was written'],
+    [was, false, ['set_value'], 'the element refused the value (AXValue is not settable)'],
+  ] as const) {
+    const { router, desktop } = setup()
+    desktop.onAct = f => { if (f.act !== 'set_value') return { method_used: f.method }; throw refusalFromHelper(line) }
+    let checks = 0
+    const result = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello' }, { verify: async () => { checks++; return verified } })
+    // Which acts went out, whatever method each was sent with.
+    assert.deepEqual([result.ok, result.backendUsed, desktop.of('act').map(a => a.act), checks], [ok, ok ? 'window_event' : undefined, acts, 1])
+    // The trace says why the accessibility route was refused: `unavailable` alone would read as an outage there too.
+    const first = result.attempts[0]!
+    assert.deepEqual([first.backend, first.ok, first.code, first.message], ['ax', false, 'unavailable', said])
+  }
+})
+
+test('an intent that needs the foreground is told the strategy, since it takes no method', async () => {
+  // The helper's sentences for keys it will not send from the background, each naming the way out of an act.
+  for (const line of [
+    { error: 'needs_foreground', detail: "Mail's key window is another window, so keys would go there; retry with method foreground", retryable: true },
+    { error: 'needs_foreground', detail: 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground', retryable: true },
+    { error: 'failed', detail: 'the Mail window 11 does not have the keyboard (another app does); nothing was sent. Click in it with method foreground first', retryable: true },
+  ]) {
+    const act = refusalFromHelper(line)
+    assert.equal(act.message, line.detail, 'an act takes a method, so its refusal keeps the helper\'s words')
+    const { router, desktop } = setup()
+    desktop.onAct = () => { throw act }
+    const result = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello', strategy: 'event' })
+    const said = line.detail.replace('method foreground', 'strategy foreground')
+    assert.deepEqual([result.ok, result.error?.code, result.error?.message, result.attempts.map(a => a.message)], [false, act.code, said, [said]])
+    assert.deepEqual(desktop.acts(), ['type:event'])
+  }
+  // A refusal that is not the helper's keeps its words, whatever they are.
+  const other = setup()
+  other.desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'retry with method foreground', { retryable: true }) }
+  assert.equal((await other.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello', strategy: 'event' })).error?.message, 'retry with method foreground')
+  // The strategy it names is one the intent has: pinned to it, the same field is typed into with the real keyboard.
+  const { router, desktop } = setup()
+  const front = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello', strategy: 'foreground' })
+  assert.deepEqual([front.ok, front.backendUsed, desktop.acts()], [true, 'foreground', ['type:foreground']])
 })
 
 test('waits and exact-name acts require AX permission even when driving the window is allowed', async () => {

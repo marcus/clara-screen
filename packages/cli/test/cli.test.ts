@@ -1613,6 +1613,36 @@ test('policy show names the systemChrome preference, and a policy file switches 
   on.rt.session.close(); off.rt.session.close()
 })
 
+test('a refusal that asks for the foreground names what the tool takes: method for an act, strategy for an intent', async () => {
+  const { helper, rt } = await runtime()
+  const server = new McpServer(rt)
+  const request = helper.request.bind(helper)
+  // The helper's line for keys it will not send from the background.
+  const line = { error: 'needs_foreground', detail: "Mail's key window is another window, so keys would go there; retry with method foreground", retryable: true }
+  helper.request = async (op, fields = {}) => {
+    if (op === 'act' && fields.method !== 'foreground') { helper.calls.push({ op, fields }); throw refusalFromHelper(line) }
+    return request(op, fields)
+  }
+  // Each command line as the tool call the CLI makes of it, sent the way MCP sends it.
+  const call = async (argv: string[], flags: Record<string, string>) => {
+    const made = toolCall(argv, flags)
+    const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: made.name, arguments: made.args } })
+    return reply!.result as { isError: boolean; structuredContent: any }
+  }
+  const act = await call(['act', 'type'], { window: '11', text: 'x' })
+  assert.deepEqual([act.isError, act.structuredContent.error.code, act.structuredContent.error.message], [true, 'needs_foreground', line.detail])
+  const intent = await call(['intent', 'set_field'], { window: '11', target: 'ref:e3', text: 'x', strategy: 'event' })
+  assert.deepEqual([intent.isError, intent.structuredContent.error.code, intent.structuredContent.error.message],
+    [true, 'needs_foreground', "Mail's key window is another window, so keys would go there; retry with strategy foreground"])
+  // Each call does as it was told and gets through.
+  const typed = await call(['act', 'type'], { window: '11', text: 'x', method: 'foreground' })
+  assert.deepEqual([typed.isError, typed.structuredContent.methodUsed], [false, 'foreground'])
+  const set = await call(['intent', 'set_field'], { window: '11', target: 'ref:e3', text: 'x', strategy: 'foreground' })
+  assert.deepEqual([set.isError, set.structuredContent.ok, set.structuredContent.backendUsed], [false, true, 'foreground'])
+  assert.deepEqual(helper.of('act').map(a => `${a.act}:${a.method ?? 'auto'}`), ['type:auto', 'type:event', 'type:foreground', 'type:foreground'])
+  await rt.session.close()
+})
+
 test('a person refusing the foreground and a blocker on the desktop reach the tool result as they are', async () => {
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)
