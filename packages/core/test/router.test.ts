@@ -1603,6 +1603,32 @@ test('a read-only value refused before anything was written lets set_field go on
   }
 })
 
+test('an intent that needs the foreground is told the strategy, since it takes no method', async () => {
+  // The helper's sentences for keys it will not send from the background, each naming the way out of an act.
+  for (const line of [
+    { error: 'needs_foreground', detail: "Mail's key window is another window, so keys would go there; retry with method foreground", retryable: true },
+    { error: 'needs_foreground', detail: 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground', retryable: true },
+    { error: 'failed', detail: 'the Mail window 11 does not have the keyboard (another app does); nothing was sent. Click in it with method foreground first', retryable: true },
+  ]) {
+    const act = refusalFromHelper(line)
+    assert.equal(act.message, line.detail, 'an act takes a method, so its refusal keeps the helper\'s words')
+    const { router, desktop } = setup()
+    desktop.onAct = () => { throw act }
+    const result = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello', strategy: 'event' })
+    const said = line.detail.replace('method foreground', 'strategy foreground')
+    assert.deepEqual([result.ok, result.error?.code, result.error?.message, result.attempts.map(a => a.message)], [false, act.code, said, [said]])
+    assert.deepEqual(desktop.acts(), ['type:event'])
+  }
+  // A refusal that is not the helper's keeps its words, whatever they are.
+  const other = setup()
+  other.desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'retry with method foreground', { retryable: true }) }
+  assert.equal((await other.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello', strategy: 'event' })).error?.message, 'retry with method foreground')
+  // The strategy it names is one the intent has: pinned to it, the same field is typed into with the real keyboard.
+  const { router, desktop } = setup()
+  const front = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello', strategy: 'foreground' })
+  assert.deepEqual([front.ok, front.backendUsed, desktop.acts()], [true, 'foreground', ['type:foreground']])
+})
+
 test('waits and exact-name acts require AX permission even when driving the window is allowed', async () => {
   const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'deny' as const }
   const { desktop, session } = sessionFor({ config: { profiles: { blind: { name: 'blind', description: 'No AX', effects } }, defaultProfile: 'blind' } })

@@ -199,6 +199,8 @@ export class IntentRouter {
         outcome = await route.run()
       } catch (thrown) {
         outcome = this.fromThrown(thrown)
+        // The helper names the way out of an act, `method foreground`. An intent takes no method: its way out is the strategy.
+        if (!outcome.ok && outcome.detail?.helper) outcome = { ...outcome, message: outcome.message.replaceAll('with method foreground', 'with strategy foreground') }
         blocker ??= blockerFromError(thrown, this.registry.surface)
       }
       // Both a returned timeout and a thrown refusal can carry an interrupted drag.
