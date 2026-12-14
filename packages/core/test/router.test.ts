@@ -1813,6 +1813,7 @@ test('window postconditions check same-owner openings, title transitions and clo
   desktop.onAct = () => ({ method_used: 'event', effect: 'changed' })
   const titled = (titleContains: string) => session.act(alice, { window: MAIL, act: 'keys', keys: ['tab'], expect: { window: { titleContains }, waitMs: 0 } })
   assert.deepEqual([(await titled('new TITLE')).verification?.outcome, (await titled('Old title')).verification?.outcome], ['verified', 'failed'])
+  assert.equal((await titled('new\u00a0  title')).verification?.outcome, 'verified', 'and any kind of space, or a run of them, as one')
   desktop.onAct = () => { desktop.windows.shift(); return { method_used: 'ax_menu' } }
   const closed = await session.act(alice, { window: MAIL, act: 'keys', keys: ['cmd+w'], expect: { window: { closed: true }, waitMs: 0 } })
   assert.deepEqual([closed.ok, closed.verification?.outcome], [true, 'verified'])

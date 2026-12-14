@@ -360,8 +360,12 @@ const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\
 /** An op the helper on the other end does not have: an older helper, which is asked the way it does understand. */
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
-/** A name as a person reads it: case and accents apart, like the helper's own app filter. */
-const fold = (v: string): string => v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+/**
+ * A name as a person reads it: case and accents apart, like the helper's own app filter, and every kind of space, or
+ * a run of them, as one plain space. A title has the no-break space its app put there ("9:41\u202fAM"), which nobody
+ * types into a filter.
+ */
+const fold = (v: string): string => v.normalize('NFD').replace(/\p{M}/gu, '').replace(/\s+/gu, ' ').toLowerCase()
 /** The words a listing's titles are kept to, if any. Text only: anything else would be dropped, and every window listed. */
 function titleFilter(options: { titleContains?: unknown }): string | undefined {
   const words = options.titleContains
@@ -637,7 +641,8 @@ export class DesktopSession {
     // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
     const named = (w: WindowInfo): boolean => (!app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app)))
       && (title === undefined || titleHas(w.title, title) === true)
-    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller }, whole)
+    // The helper compares the filter as it is given: it is asked with plain single spaces, as most names have them.
+    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim().replace(/\s+/gu, ' ') } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller }, whole)
     // The window server gives titles only with the Screen Recording grant. Without it every title is empty: the
     // filter would keep nothing, and a wait for a window to go would take that for gone.
     if (title !== undefined && this.registry.helper?.port.state().hello?.grants?.screen === false) {

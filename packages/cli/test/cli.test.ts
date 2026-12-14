@@ -1194,6 +1194,21 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
   assert.deepEqual(await list({ titleContains: 'Timetable' }), { windows: [] })
   assert.deepEqual(numbers(await list({ titleContains: '  ' })), [31, 11, 12], 'a blank filter is no filter')
 
+  // Every kind of space reads as one space, and a run of them as one: a title has the no-break space its app put
+  // there, and nobody types that into a filter. Unmatched, a gone wait would call the window gone.
+  const spaced = (title: string) => { helper.extraWindows = [{ ...form, title }] }
+  for (const [title, words] of [['Order\u00a0Form', 'order form'], ['Sailings 9:41\u202fAM', '9:41 am'], ['Order  Form', 'order form'], ['Order Form', 'order  form'], ['Order\tForm', 'order form'], ['Order Form', ' order\u00a0form ']]) {
+    spaced(title!)
+    assert.deepEqual(numbers(await list({ titleContains: words })), [31], JSON.stringify([title, words]))
+    assert.deepEqual(numbers(await list({ app: 'Mail', titleContains: words, waitMs: 0 })), [31], JSON.stringify([title, words]))
+    assert.equal((await refusal(list({ titleContains: words, gone: true, waitMs: 0 }))).code, 'timeout', JSON.stringify([title, words]))
+  }
+  spaced('OrderForm')
+  assert.deepEqual(numbers(await list({ titleContains: 'order form' })), [], 'a space is still a space')
+  // The app filter is read the same way, and the helper is asked for it with plain single spaces.
+  helper.extraWindows = [{ ...form, app: 'Harbour\u00a0Mail', bundle: 'com.example.harbour-mail' }]
+  assert.deepEqual(numbers(await list({ app: 'harbour  mail' })), [31])
+  assert.equal(helper.of('windows').at(-1)!.app, 'harbour mail')
   // The form opens a moment after it is asked for: the wait answers when it is listed, long before its budget.
   helper.extraWindows = []
   helper.calls = []
