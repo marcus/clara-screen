@@ -70,4 +70,26 @@ final class PageFrameLinesTests: XCTestCase {
       XCTAssertTrue(quoted[2].hasPrefix(" menu @0,121 1240×469"), c.title)
     }
   }
+
+  /// A read with a depth limit stops above what a page holds: two levels down are the window's titled group and the
+  /// pages, and nothing inside a page is walked. So the element limit, which cuts a read of the whole tree short
+  /// inside a large page, is never reached, and every page of the window is listed.
+  func testAReadTwoLevelsDeepListsEveryPageAndWalksIntoNone() {
+    let left = "e1 AXWebArea \"Ferry timetable\" menu @0,121 620×469 in Group \"Ferry timetable - Browser\"\n"
+    let right = "e2 AXWebArea \"Tide table\" menu @620,121 620×469 in Group \"Ferry timetable - Browser\"\n"
+    // Two pages side by side, 7000 elements in the left one.
+    let split = browser(titles: ["Ferry timetable", "Tide table"], rows: 7000)
+    let whole = webAreas(split)
+    XCTAssertTrue(whole.truncated)
+    XCTAssertGreaterThan(whole.visited, AXTree.maxNodes)
+    XCTAssertEqual(whole.text, left + "… truncated at the \(AXTree.maxNodes)-element walk limit; use query, role, ref, or skeleton\n",
+                   "the walk ends inside the left page, and the right one is never listed")
+    let shallow = webAreas(split, depth: 2)
+    XCTAssertFalse(shallow.truncated)
+    XCTAssertEqual(shallow.text, left + right)
+    XCTAssertEqual(shallow.visited, 6, "the window, its group, the toolbar, the unnamed group and the two pages: none of the 7000")
+    // One level is not enough to reach a page, and more levels walk into it.
+    XCTAssertEqual(webAreas(split, depth: 1).text, "")
+    XCTAssertGreaterThan(webAreas(split, depth: 3).visited, AXTree.maxNodes)
+  }
 }

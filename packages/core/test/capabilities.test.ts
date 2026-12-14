@@ -1155,15 +1155,30 @@ test('a page says how its viewport is shown: size with scroll bars, zoom, pinch 
   assert.deepEqual([(await cdp.layout()).zoom, (await cdp.layout()).scale], [1, 1])
 })
 
-/** A window whose tree lists these web areas, with a page attached that says this of its own viewport. */
-function windowWithPage(areas: string[], view: { inner?: [number, number]; zoom?: number; scale?: number; visibility?: string; title?: string } = {}) {
+/**
+ * A window 1240 by 590 whose tree lists these web areas, with a page attached that says this of its own viewport.
+ * `areas` may be a function of the read, for a tree that changes or one a depth limit shows less of. `tree` is the
+ * rest of what the helper answers: whether the read was cut short, and the window's size (`size: null` for a helper
+ * that cannot say).
+ */
+function windowWithPage(
+  areas: string[] | ((read: { max_depth?: number }, nth: number) => string[]),
+  view: { inner?: [number, number]; zoom?: number; scale?: number; visibility?: string; title?: string | (() => string) } = {},
+  tree: { truncated?: boolean | ((read: { max_depth?: number }) => boolean); size?: [number, number] | null } = {},
+) {
   const socket = new FakeSocket()
   socket.respond = m => m.method === 'Page.getLayoutMetrics' ? { cssVisualViewport: { scale: view.scale ?? 1, zoom: view.zoom ?? 1 } }
-    : m.method === 'Runtime.evaluate' ? { result: { value: [...(view.inner ?? [1240, 469]), view.visibility ?? 'visible', view.title ?? 'Ferry timetable'] } } : {}
-  const helper = new MemoryHelper(op => op === 'ax_tree' ? { text: areas.join('\n'), refs: areas.length, truncated: false, window: 42 } : {})
+    : m.method === 'Runtime.evaluate' ? { result: { value: [...(view.inner ?? [1240, 469]), view.visibility ?? 'visible', typeof view.title === 'function' ? view.title() : view.title ?? 'Ferry timetable'] } } : {}
+  let reads = 0
+  const helper = new MemoryHelper((op, fields) => {
+    if (op === 'window_info') return tree.size === null ? {} : { window: { window: 42, frame: { x: 100, y: 50, width: tree.size?.[0] ?? 1240, height: tree.size?.[1] ?? 590 } } }
+    if (op !== 'ax_tree') return {}
+    const lines = typeof areas === 'function' ? areas(fields, reads++) : areas
+    return { text: lines.join('\n'), refs: lines.length, truncated: typeof tree.truncated === 'function' ? tree.truncated(fields) : tree.truncated ?? false, window: 42 }
+  })
   const registry = new CapabilityRegistry({ helper })
   registry.attachCdp(page(socket), { window: 42 })
-  return { registry, helper, socket }
+  return { registry, helper, socket, depths: () => helper.of('ax_tree').map(read => read.max_depth ?? 'whole') }
 }
 const lostAs = (reason: string) => (error: unknown) => refusal('bad_point')(error) && (error as ScreenRefusal).detail?.reason === reason
 
@@ -1171,7 +1186,8 @@ test('the registry finds a page inside its window from the tree\'s web area that
   const toolbar = 'e1 AXWebArea "Ferry timetable" menu @0,121 1240×469 in Group "Ferry timetable - Browser"'
   const plain = windowWithPage([toolbar])
   assert.deepEqual(await plain.registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
-  assert.deepEqual(plain.helper.of('ax_tree'), [{ window: 42, role: 'AXWebArea', fresh: true, max_bytes: 65536 }])
+  // One read, two levels deep: the window's titled group, then the page. Nothing a page holds is walked.
+  assert.deepEqual(plain.helper.of('ax_tree'), [{ window: 42, role: 'AXWebArea', fresh: true, max_bytes: 65536, max_depth: 2 }])
   // Measured every time: a bookmarks bar that appears moves the next answer.
   assert.deepEqual(await windowWithPage(['e1 AXWebArea "Ferry timetable" menu @0,149 1240×441'], { inner: [1240, 441] }).registry.pageFrame(42), { x: 0, y: 149, width: 1240, height: 441, zoom: 1 })
   // At 125 % the page counts 992 by 375 of its own pixels in the same 1240 by 469 points.
@@ -1186,8 +1202,15 @@ test('the registry finds a page inside its window from the tree\'s web area that
   assert.equal((await windowWithPage(split('Bakery order form'), { inner: [620, 469], title: 'Bakery order form' }).registry.pageFrame(42))?.x, 620)
   assert.equal((await windowWithPage(split(`${long.slice(0, 80)}…`), { inner: [620, 469], title: long }).registry.pageFrame(42))?.x, 620)
   assert.equal((await windowWithPage(split('Say \'rye\''), { inner: [620, 469], title: 'Say "rye"' }).registry.pageFrame(42))?.x, 620, 'the tree writes a double quote as a single one')
+  assert.equal((await windowWithPage(split('Rye loaf'), { inner: [620, 469], title: 'Rye\u2028loaf' }).registry.pageFrame(42))?.x, 620, 'and a line break as a space')
+  // Only a title cut at 80 characters ends in an ellipsis that stands for the rest: a short one that does is another title.
+  await assert.rejects(windowWithPage(split('Bakery…'), { inner: [620, 469], title: 'Bakery order form' }).registry.pageFrame(42), lostAs('page_not_found'))
   await assert.rejects(windowWithPage(split('Ferry timetable'), { inner: [620, 469] }).registry.pageFrame(42), lostAs('ambiguous'))
-  await assert.rejects(windowWithPage(split('Bakery order form'), { inner: [620, 469], title: '' }).registry.pageFrame(42), lostAs('ambiguous'))
+  // The title is the page's, or the area is some other page: a page with no title is not either of two that have one,
+  // and a lone area of the right size under another title is not this page.
+  await assert.rejects(windowWithPage(split('Bakery order form'), { inner: [620, 469], title: '' }).registry.pageFrame(42), lostAs('page_not_found'))
+  await assert.rejects(windowWithPage([toolbar], { title: 'Bakery order form' }).registry.pageFrame(42), (error: unknown) => lostAs('page_not_found')(error) && /has the page's title/.test((error as Error).message))
+  assert.deepEqual(await windowWithPage(['e1 AXWebArea "" menu @0,121 1240×469 in Group " - Browser"'], { title: '' }).registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
 
   // Nothing is placed on a guess: a background tab, a pinch zoom, no web area of that size, a title that only looks like bounds.
   await assert.rejects(windowWithPage([toolbar], { visibility: 'hidden' }).registry.pageFrame(42), lostAs('page_hidden'))
@@ -1205,6 +1228,100 @@ test('the registry finds a page inside its window from the tree\'s web area that
   // With no accessibility backend there is no saying where the page is.
   headless.attachCdp(page(new FakeSocket()), { window: 42 })
   await assert.rejects(headless.pageFrame(42), lostAs('no_accessibility'))
+})
+
+test('a read of the tree that was cut short is not the whole window: a page is placed only where no other page could be', async () => {
+  const left = (title: string) => `e1 AXWebArea "${title}" menu @0,121 620×469 in Group "Left page - Browser"`
+  const right = 'e2 AXWebArea "Right page" menu @620,121 620×469 in Group "Left page - Browser"'
+  const cut = '… truncated at the 6000-element walk limit; use query, role, ref, or skeleton'
+  const unknown = (error: unknown) => lostAs('page_frame_unknown')(error) && /cut short/.test((error as Error).message) && /method event/.test((error as Error).message)
+  const half = { inner: [620, 469] as [number, number], title: 'Right page' }
+  // Split view, this page on the right, 7000 elements in the left one: the helper's walk ends inside the left page and
+  // lists that one alone. It is the right size, and it is not this page.
+  await assert.rejects(windowWithPage([left('Left page'), cut], half, { truncated: true }).registry.pageFrame(42), unknown)
+  // Not even when the page that was listed has this page's title: another of that size fits beside it, unseen.
+  const twin = windowWithPage([left('Right page'), cut], half, { truncated: true })
+  await assert.rejects(twin.registry.pageFrame(42), unknown)
+  assert.deepEqual(twin.depths(), [2, 'whole'], 'room beside the page sends the read to the whole tree, and that one was cut')
+  // The shallow reads list both pages and the title picks this one, but the whole tree, which could show a third, was cut.
+  const shallow = windowWithPage(read => read.max_depth ? [left('Left page'), right] : [left('Left page'), cut], half, { truncated: read => !read.max_depth })
+  await assert.rejects(shallow.registry.pageFrame(42), unknown)
+  // With the whole tree read to its end, the same window is told apart by title.
+  assert.equal((await windowWithPage([left('Left page'), right], half).registry.pageFrame(42))?.x, 620)
+
+  // One page across the window, however much it holds: a read two levels deep lists it and never walks into it, so
+  // the limit is not reached. No other page of that size has room in the window, so this is the page.
+  const page = 'e1 AXWebArea "Ferry timetable" menu @0,121 1240×469 in Group "Ferry timetable - Browser"'
+  const heavy = windowWithPage(read => read.max_depth ? [page] : [page, cut], {}, { truncated: read => !read.max_depth })
+  assert.deepEqual(await heavy.registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
+  assert.deepEqual(heavy.depths(), [2])
+  // A browser that keeps its page deeper is found by the whole read. Cut short after the page, that read is still
+  // enough here, for the same reason: nothing of that size fits beside it.
+  const deep = windowWithPage(read => read.max_depth ? [] : [page, cut], {}, { truncated: read => !read.max_depth })
+  assert.deepEqual(await deep.registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
+  assert.deepEqual(deep.depths(), [2, 3, 4, 'whole'])
+  // In a window twice as wide a second such page would fit, so the cut read settles nothing.
+  await assert.rejects(windowWithPage(read => read.max_depth ? [] : [page, cut], {}, { truncated: read => !read.max_depth, size: [2480, 590] }).registry.pageFrame(42), unknown)
+  // A helper that cannot say how large the window is leaves that to the caller, and with neither nothing is assumed.
+  const old = () => windowWithPage(read => read.max_depth ? [] : [page, cut], {}, { truncated: read => !read.max_depth, size: null })
+  await assert.rejects(old().registry.pageFrame(42), unknown)
+  assert.deepEqual(await old().registry.pageFrame(42, { width: 1240, height: 590 }), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
+})
+
+test('a page found once is read again by itself, and found afresh when it is no longer that element', async () => {
+  const view = { inner: [1240, 469] as [number, number], visibility: 'visible' }
+  let lines = ['e7 AXWebArea "Ferry timetable" menu @0,121 1240×469 in Group "Ferry timetable - Browser"']
+  const w = windowWithPage(() => lines, view)
+  assert.deepEqual(await w.registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
+  assert.deepEqual(await w.registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
+  assert.deepEqual(w.depths(), [2, 2], 'one read for each, two levels deep')
+  assert.equal(w.helper.of('window_info').length, 1, 'whether another page could be there is settled when the page is found')
+  // Still measured every time: a bookmarks bar moves the page, and the same element says where to.
+  lines = ['e7 AXWebArea "Ferry timetable" menu @0,149 1240×441 in Group "Ferry timetable - Browser"']
+  view.inner = [1240, 441]
+  assert.deepEqual(await w.registry.pageFrame(42), { x: 0, y: 149, width: 1240, height: 441, zoom: 1 })
+  assert.deepEqual(w.depths(), [2, 2, 2])
+  // The element is known by its ref, so a new title on it is no reason to look again.
+  lines = ['e7 AXWebArea "Ferry timetable 08:10" menu @0,149 1240×441 in Group "Ferry timetable 08:10 - Browser"']
+  assert.equal((await w.registry.pageFrame(42))?.y, 149)
+  assert.deepEqual(w.depths(), [2, 2, 2, 2])
+  // A page load gives the page a new element: the old one is gone from the tree, and the page is found again as it was the first time.
+  lines = ['e31 AXWebArea "Ferry timetable" menu @0,149 1240×441 in Group "Ferry timetable - Browser"']
+  assert.equal((await w.registry.pageFrame(42))?.y, 149)
+  assert.deepEqual(w.depths(), [2, 2, 2, 2, 2, 2])
+  assert.equal(w.helper.of('window_info').length, 2)
+  // The element is there but is not the page's size any more: not trusted, and nothing else in the tree is the page.
+  view.inner = [800, 441]
+  await assert.rejects(w.registry.pageFrame(42), lostAs('page_not_found'))
+  // A page that is not showing is not looked for at all.
+  view.inner = [1240, 441]; view.visibility = 'hidden'
+  const reads = w.depths().length
+  await assert.rejects(w.registry.pageFrame(42), lostAs('page_hidden'))
+  assert.equal(w.depths().length, reads)
+  // Attaching another page to the window forgets the element the last one was.
+  view.visibility = 'visible'
+  assert.equal((await w.registry.pageFrame(42))?.y, 149)
+  w.registry.attachCdp(page(w.socket), { window: 42 })
+  lines = ['e31 AXWebArea "Tide table" menu @0,149 1240×441 in Group "Tide table - Browser"']
+  await assert.rejects(w.registry.pageFrame(42), lostAs('page_not_found'))
+})
+
+test('a tree that is a moment behind the page is read once more before the page is given up', async () => {
+  // The page has its new title already; the tree gets it after the first look.
+  const late = windowWithPage((_read, nth) => [`e1 AXWebArea "${nth < 4 ? 'Ferry timetable' : 'Ferry timetable 08:10'}" menu @0,121 1240×469`], { title: 'Ferry timetable 08:10' })
+  assert.deepEqual(await late.registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
+  assert.deepEqual(late.depths(), [2, 3, 4, 'whole', 2])
+  // So is a tree that does not list the page yet: a browser builds a page's part of it a moment after the page loads.
+  const loading = windowWithPage((_read, nth) => nth < 4 ? [] : ['e1 AXWebArea "Ferry timetable" menu @0,121 1240×469'])
+  assert.deepEqual(await loading.registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
+  // Once more, not for ever: a title the tree never has is another page's.
+  const never = windowWithPage(['e1 AXWebArea "Ferry timetable" menu @0,121 1240×469'], { title: 'Tide table' })
+  await assert.rejects(never.registry.pageFrame(42), lostAs('page_not_found'))
+  assert.deepEqual(never.depths(), [2, 3, 4, 'whole', 2, 3, 4, 'whole'])
+  // A window whose pages are simply another size is not waited for.
+  const other = windowWithPage(['e1 AXWebArea "Ferry timetable" menu @0,121 1240×469'], { inner: [390, 844] })
+  await assert.rejects(other.registry.pageFrame(42), lostAs('page_not_found'))
+  assert.deepEqual(other.depths(), [2, 3, 4, 'whole'])
 })
 
 // Registry

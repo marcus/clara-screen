@@ -42,6 +42,8 @@ class Desktop implements HelperPort {
     { window: NAMELESS, pid: 5, bundle: '', app: 'tool', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
   ]
   tree: string | ((window: number) => string) = TREE
+  /** Whether a read of a window is cut short before the end of the tree. */
+  cutShort = false
   menubar: string[] | (() => string) = ['m1 AXMenuBarItem "File"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
   private menuReads = 0
   /** Decides each act: return a reply, or throw a refusal. */
@@ -67,7 +69,7 @@ class Desktop implements HelperPort {
         const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar[Math.min(this.menuReads++, this.menubar.length - 1)]!) : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
-        return { text: lines.join('\n'), refs: lines.length, truncated: false, window: f.window, generation: 1 }
+        return { text: lines.join('\n'), refs: lines.length, truncated: this.cutShort, window: f.window, generation: 1 }
       }
       case 'capture': return { path: `/tmp/shot-${f.target.window}.jpg`, size: { width: 1600, height: 1200 }, scale: 2, frame: this.windows.find(w => w.window === f.target.window)!.frame, window: f.target.window, generation: 1 }
       case 'stream_start': return { roi: f.roi, stream: `S${f.window}`, window: f.window, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600, fps: 15 }
@@ -1042,7 +1044,7 @@ test('a window point reaches the same place over DevTools as by window events: c
   await session.act(alice, { act: 'click', window: MAIL, target: at, method: 'cdp' })
   assert.deepEqual(desktop.of('act')[0]!.target, at)
   assert.deepEqual(page.log, ['click 300,120'])
-  assert.deepEqual(desktop.of('ax_tree').map(q => [q.window, q.role, q.fresh]), [[MAIL, 'AXWebArea', true]], 'where the page is comes from the tree, read fresh')
+  assert.deepEqual(desktop.of('ax_tree').map(q => [q.window, q.role, q.fresh, q.max_depth]), [[MAIL, 'AXWebArea', true, 2]], 'where the page is comes from the tree, read fresh and no deeper than the page')
 
   await session.act(alice, { act: 'click', window: MAIL, target: at, method: 'cdp', count: 2 })
   await session.act(alice, { act: 'click', window: MAIL, target: at, method: 'cdp', button: 'right' })
@@ -1146,6 +1148,27 @@ test('an intent with a point goes through the page to the same place, and a poin
   const b = setup({ page: bare.cdp })
   b.desktop.tree = `${TREE}\n${WEB_AREA}`
   assert.deepEqual((await b.router.click(MAIL, at)).detail?.point, { x: 300, y: 120 })
+})
+
+test('in a window whose tree was cut short before this page was listed, a point goes by window events and never to the page', async () => {
+  // Split view, this page on the right, and a left page so large that the helper's read of the tree ends inside it:
+  // the one page listed is the right size and is not this page. The point is over the left page.
+  const right = fakePage({ layout: { width: 400 } })
+  const split = sessionFor({ page: right.cdp })
+  split.desktop.tree = `${TREE}\ne8 AXWebArea "Ferry timetable" menu @0,80 400×520 in Group "Ferry timetable - Browser"\n… truncated at the 6000-element walk limit; use query, role, ref, or skeleton`
+  split.desktop.cutShort = true
+  const over = { point: { x: 100, y: 200 } }
+  await assert.rejects(split.session.act(alice, { act: 'click', window: MAIL, target: over, method: 'cdp' }),
+    (error: unknown) => error instanceof ScreenRefusal && error.code === 'bad_point' && error.detail?.reason === 'page_frame_unknown')
+  const fallback = await split.session.intent(alice, { verb: 'click', window: MAIL, target: over })
+  assert.deepEqual([fallback.backendUsed, fallback.attempts.map(a => [a.backend, a.code ?? 'ok'])], ['window_event', [['cdp', 'bad_point'], ['window_event', 'ok']]])
+  assert.deepEqual(right.log, [], 'the page on the right got nothing')
+  // Even when the page that was listed has this page's title.
+  split.desktop.tree = String(split.desktop.tree).replace('"Ferry timetable" menu', '"Board" menu')
+  await assert.rejects(split.session.act(alice, { act: 'click', window: MAIL, target: over, method: 'cdp' }),
+    (error: unknown) => error instanceof ScreenRefusal && error.detail?.reason === 'page_frame_unknown')
+  assert.deepEqual(right.log, [])
+  await split.session.close()
 })
 
 test('where the page is comes from the window\'s tree, so a caller that may not read the tree has no point placed for it', async () => {

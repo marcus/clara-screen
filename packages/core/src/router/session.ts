@@ -1306,7 +1306,7 @@ export class DesktopSession {
    */
   private async pageFrame(caller: Caller, info: WindowInfo): Promise<PageFrame | undefined> {
     if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info)
-    return this.registry.pageFrame(info.window)
+    return this.registry.pageFrame(info.window, info.frame)
   }
 
   private async actOnPage(caller: Caller, info: WindowInfo, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
