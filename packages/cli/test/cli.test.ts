@@ -717,6 +717,38 @@ test('an audit file gets a line per decision', async () => {
   assert.ok(lines.every(l => l.caller.id === 'tester'))
 })
 
+test('an act leaves the same audit line through the CLI, a batch and MCP', async () => {
+  const auditPath = join(scratch, 'audit-parity.jsonl')
+  const { rt, helper } = await runtime({ auditPath })
+  // The helper names the element an act was aimed at in its reply. Keys with no target are aimed at none.
+  const rest = helper.request.bind(helper)
+  helper.request = async (op, fields) => op !== 'act' ? rest(op, fields)
+    : { method_used: 'ax', ...(fields?.target ? { acted: { role: 'textField', label: 'Subject' } } : {}) }
+  const TYPED = 'sesame42 as typed'
+  // Each surface in its own spelling: flags, a step's arguments, and a tools/call with a target written as a string.
+  const cli = [toolCall(['act', 'type'], { window: '11', target: 'e5', text: TYPED }), toolCall(['act', 'keys'], { window: '11', keys: 'cmd+a, 4, opt+n, return' })]
+  for (const call of cli) await callTool(rt, call.name, call.args)
+  const batch = await callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_act', args: { act: 'type', window: 11, target: { ref: 'e5' }, text: TYPED } },
+    { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['cmd+a', '4', 'opt+n', 'return'] } },
+  ] }) as { ok: boolean }
+  assert.equal(batch.ok, true)
+  const server = new McpServer(rt)
+  for (const args of [{ act: 'type', window: 11, target: 'ref:e5', text: TYPED }, { act: 'keys', window: 11, keys: ['cmd+a', '4', 'opt+n', 'return'] }]) {
+    const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: args } })
+    assert.equal((reply!.result as { isError: boolean }).isError, false)
+  }
+
+  const file = readFileSync(auditPath, 'utf8')
+  const acts = file.trim().split('\n').map(l => JSON.parse(l)).filter(l => l.event === 'screen.act').map(({ at: _at, ...line }) => line)
+  assert.equal(acts.length, 6)
+  const [typed, keyed] = acts
+  assert.deepEqual(typed.detail, { window: 11, act: 'type', methodUsed: 'ax', target: { ref: 'e5' }, acted: { role: 'textField', label: 'Subject' }, textLength: TYPED.length })
+  assert.deepEqual(keyed.detail, { window: 11, act: 'keys', methodUsed: 'ax', keys: ['cmd+a', 'char', 'char', 'return'] })
+  assert.deepEqual(acts, [typed, keyed, typed, keyed, typed, keyed], 'line for line, whichever surface the act came through')
+  assert.ok(!file.includes('sesame'), 'and the file holds none of the typed text')
+})
+
 // vla-check
 
 /** Just enough of a vla_protocol server to say hello. */
