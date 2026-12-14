@@ -2179,6 +2179,28 @@ final class AuditActionTests: XCTestCase {
     XCTAssertEqual(try act(.click, ref("close")) { $0.method = .foreground }["method_used"] as? String, "foreground")
   }
 
+  func testAMenuBarCommandIsPressedOnceItsWindowCameForwardInTheSameHold() throws {
+    menuBar()
+    // The app is in front with another of its documents as the key window: that is where the person is.
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 140, y: 140, width: 600, height: 400))
+    mac.front = 200
+    mac.keyWindow = 8
+    let refused = { self.error { try self.act(.press, self.ref("close")) }?.extra["reason"] as? String }
+    XCTAssertEqual(refused(), "key_window", "on its own the press would close the other document")
+    // The way on that the refusal names, as a batch that holds the foreground sends it: one foreground lease, the
+    // window brought forward under it, then the same press.
+    try runner.setForegroundLease(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)), prompt: false)
+    XCTAssertEqual(try act(.focus, nil) { $0.method = .foreground }["took_focus"] as? Bool, false, "the app was in front already")
+    XCTAssertEqual(mac.keyWindow, 7, "the window is its app's key window while the foreground is held")
+    _ = try act(.press, ref("close"))
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") }, ["perform close AXPress"], "pressed once, for the window it was meant for")
+    // The hold ends: the other document has the keyboard again, and a press on its own is refused as it was before.
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.keyWindow, 8, "the document the person was in is the key window again")
+    XCTAssertEqual(refused(), "key_window", "the hold was what let the press through")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") }.count, 1)
+  }
+
   func testNothingInTheAppleMenuIsPressedByRef() throws {
     menuBar()
     try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
