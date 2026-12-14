@@ -121,8 +121,15 @@ export class PolicyEngine {
     const allowedChrome = !bundle && request.systemChrome === true && this.systemChrome
     const app = rule.label ?? bundle ?? (allowedChrome ? 'system chrome' : 'an app without a bundle id')
     const ruleName = bundle ? `${rule.source === 'default' ? 'default' : 'bundle'}:${rule.bundle}:${rule.access}` : 'bundle:unidentified:look'
-    if (bundle && rule.access === 'hidden') return decide('deny', ruleName, `${app} is hidden from agents`, 'hidden_app')
-    if (act && !allowedChrome && rule.access === 'look') return decide('deny', ruleName, bundle ? `${app} is look-only` : 'an app without a bundle id is look-only', 'look_only')
+    // A page whose browser nobody could identify is held to an app's rule without being known to be that app. What
+    // the rule decides is said of the page, with whose rule it is and why, and never of the app.
+    const held = bundle && request.unidentified ? { heldAs: bundle, unidentified: request.unidentified } : undefined
+    const byRule = (effect: PolicyDecision['effect'], verdict: string, code?: ScreenErrorCode): PolicyDecision => ({
+      ...decide(effect, ruleName, held ? `the browser that serves this page could not be identified (${held.unidentified}), so the page is held to the rule for ${app}, which ${verdict}` : `${app} ${verdict}`, code),
+      ...held,
+    })
+    if (bundle && rule.access === 'hidden') return byRule('deny', 'is hidden from agents', 'hidden_app')
+    if (act && !allowedChrome && rule.access === 'look') return bundle ? byRule('deny', 'is look-only', 'look_only') : decide('deny', ruleName, 'an app without a bundle id is look-only', 'look_only')
 
     const effect = profile.effects[actionClass] ?? 'deny'
     const profileRule = `profile:${profile.name}:${actionClass}`
@@ -143,7 +150,7 @@ export class PolicyEngine {
       if (result !== 'allow' && result !== 'act.sensitive') return decide('deny', 'target', 'Target policy denied the action', 'policy_denied')
     }
     if (effect === 'prompt') return decide('prompt', profileRule, `${bound} (${profile.name}) needs approval for ${actionClass}`)
-    if (act && rule.access === 'prompt') return decide('prompt', ruleName, `${app} needs approval before it is driven`)
+    if (act && rule.access === 'prompt') return byRule('prompt', 'needs approval before it is driven')
     return decide('allow', profileRule, `${bound} (${profile.name}) allows ${actionClass}`)
   }
 
@@ -207,6 +214,7 @@ export class PolicyEngine {
         detail: {
           profile: decision.profile, matchedRule: decision.matchedRule, requireApproval: decision.requireApproval,
           ...(decision.code ? { code: decision.code } : {}),
+          ...(decision.heldAs ? { heldAs: decision.heldAs, unidentified: decision.unidentified } : {}),
           ...(!request.facts && request.targetDescription ? { targetDescription: request.targetDescription } : {}),
           ...(response ? { approval: request.facts ? { approved: response.approved === true } : response } : {}),
         },
@@ -219,7 +227,7 @@ export class PolicyEngine {
 /** A decision that is not `allow`, as the error a capability call throws. */
 export function refusalFor(decision: PolicyDecision): ScreenRefusal {
   return new ScreenRefusal(decision.code ?? (decision.effect === 'prompt' ? 'approval_unavailable' : 'policy_denied'), decision.reason, {
-    detail: { profile: decision.profile, matchedRule: decision.matchedRule },
+    detail: { profile: decision.profile, matchedRule: decision.matchedRule, ...(decision.heldAs ? { heldAs: decision.heldAs, unidentified: decision.unidentified } : {}) },
     ...(decision.retryable !== undefined ? { retryable: decision.retryable } : {}),
   })
 }

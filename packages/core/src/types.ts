@@ -56,7 +56,7 @@ export interface WindowInfo {
   window: number
   frame: Frame
   pid?: number
-  /** Missing for apps without a bundle id, which policy treats as look-only. */
+  /** Missing for apps without a bundle id, which policy treats as look-only. For a page with `detail`, see there. */
   bundle?: string
   app?: string
   title?: string
@@ -74,6 +74,12 @@ export interface WindowInfo {
    * the app it is shown for (`TextEdit`).
    */
   panelFor?: string
+  /**
+   * Only on a page attached over DevTools whose browser could not be identified. The page is then held to the rule
+   * of an app without being known to be that app: `bundle` is that app's id (`heldAs` repeats it, so nobody has to
+   * guess which of the two a bundle id is), and `unidentified` says why the browser is not known.
+   */
+  detail?: { heldAs: string; unidentified: string }
 }
 
 export interface DisplayInfo { display: number; frame: Frame; scale: number; main?: boolean }

@@ -82,6 +82,11 @@ export interface PolicyRequest {
   actionClass: ActionClass
   /** The target app. Leave out only when there is no single target (window list, display shot). */
   bundle?: string
+  /**
+   * Set for a page attached over DevTools whose browser could not be identified: why not. `bundle` is then the app
+   * whose rule the page is held to, and a decision that goes by that rule says so instead of calling the page that app.
+   */
+  unidentified?: string
   /** True for macOS's own chrome (Window Server Menubar, Dock, Control Center): allowed without a bundle id when systemChrome is on. */
   systemChrome?: boolean
   /** True when the helper will run the live foreground handoff prompt if the person is active. */
@@ -105,4 +110,10 @@ export interface PolicyDecision {
   /** Set whenever the effect is not `allow`. */
   code?: ScreenErrorCode
   retryable?: boolean
+  /**
+   * Set when an app's rule decided for a page whose browser could not be identified: the app whose rule that is,
+   * and why the browser is not known. The page is not known to be that app.
+   */
+  heldAs?: string
+  unidentified?: string
 }

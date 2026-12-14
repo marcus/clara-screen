@@ -67,13 +67,15 @@ export class CapabilityRegistry {
   /**
    * Pages with no real window, as windows: number below zero, the page title, and the bundle id of the browser that
    * serves the page when that is known. `govern` lets policy say which bundle id a page goes by instead, and keep
-   * a page it hides unread: listed with no size and no title.
+   * a page it hides unread: listed with no size and no title. A page that goes by a bundle id while its browser is
+   * not known says so in `detail`: it is held to that app's rule, and is not known to be that app.
    */
   async virtualWindows(govern: PageGovernor = browser => ({ ...(browser.bundle ? { bundle: browser.bundle } : {}) })): Promise<WindowInfo[]> {
     const out: WindowInfo[] = []
     for (const [window, cdp] of this.pages) {
       if (window >= 0) continue
-      const { bundle, unread } = govern(await cdp.browser())
+      const browser = await cdp.browser()
+      const { bundle, unread } = govern(browser)
       let width = 0, height = 0
       if (!unread) {
         try {
@@ -82,7 +84,8 @@ export class CapabilityRegistry {
           if (info.title) cdp.title = info.title
         } catch { /* an unreachable page is still listed, with no size */ }
       }
-      out.push({ window, frame: { x: 0, y: 0, width, height }, ...(bundle ? { bundle } : {}), app: 'CDP page', ...(unread ? {} : { title: cdp.title }), onScreen: true })
+      const held = bundle && !browser.bundle ? { detail: { heldAs: bundle, unidentified: browser.reason ?? 'unknown' } } : {}
+      out.push({ window, frame: { x: 0, y: 0, width, height }, ...(bundle ? { bundle } : {}), app: 'CDP page', ...(unread ? {} : { title: cdp.title }), onScreen: true, ...held })
     }
     return out
   }

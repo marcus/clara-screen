@@ -420,3 +420,42 @@ test('a page goes by its browser\'s bundle id, and an unknown browser by whichev
   assert.deepEqual(['com.apple.Safari', 'org.mozilla.firefox', 'com.google.Chromecast', 'com.example.harbor', ''].map(isChromiumBundle), [false, false, false, false, false])
   assert.ok(CHROMIUM_BUNDLES.includes(UNIDENTIFIED_BROWSER))
 })
+
+test('a page whose browser could not be identified is refused as itself, with whose rule it is held to and why, and never as that app', async () => {
+  const why = 'the browser is not an app with a bundle id'
+  const page = { caller: agent, bundle: 'com.google.Chrome', unidentified: why, userActive: false }
+  const held = (app: string, verdict: string) => `the browser that serves this page could not be identified (${why}), so the page is held to the rule for ${app}, which ${verdict}`
+
+  const look = new PolicyEngine({ bundles: { 'com.google.Chrome': 'look' } })
+  const refused = look.evaluate({ ...page, actionClass: 'act.background' })
+  assert.deepEqual([refused.effect, refused.code, refused.matchedRule, refused.reason], ['deny', 'look_only', 'bundle:com.google.Chrome:look', held('com.google.Chrome', 'is look-only')])
+  assert.deepEqual([refused.heldAs, refused.unidentified], ['com.google.Chrome', why])
+  const error = refusalFor(refused)
+  assert.deepEqual([error.code, error.message, error.detail], ['look_only', refused.reason, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look', heldAs: 'com.google.Chrome', unidentified: why }])
+  // Looking is allowed, and a decision the app's rule had no part in names nobody.
+  const seen = look.evaluate({ ...page, actionClass: 'observe.ax' })
+  assert.deepEqual([seen.effect, seen.heldAs, seen.unidentified], ['allow', undefined, undefined])
+  const byProfile = withProfile('readonly').evaluate({ ...page, actionClass: 'act.background' })
+  assert.deepEqual([byProfile.reason, byProfile.heldAs], ['the default profile (readonly) denies act.background', undefined])
+
+  // Hidden: by a rule, and by default under the app's name.
+  const hidden = new PolicyEngine({ bundles: { 'com.google.Chrome': 'hidden' } }).evaluate({ ...page, actionClass: 'observe.metadata' })
+  assert.deepEqual([hidden.code, hidden.reason, hidden.heldAs], ['hidden_app', held('com.google.Chrome', 'is hidden from agents'), 'com.google.Chrome'])
+  const vault = new PolicyEngine().evaluate({ ...page, bundle: 'com.1password.1password', actionClass: 'observe.ax' })
+  assert.deepEqual([vault.code, vault.reason, vault.heldAs], ['hidden_app', held('1Password', 'is hidden from agents'), 'com.1password.1password'])
+
+  // Prompt: the person who is asked reads the same, and so does the audit trail.
+  const asked: ApprovalRequest[] = []
+  const trail: AuditEntry[] = []
+  const prompting = new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt' } }, { approvals: { requestApproval: async request => { asked.push(request); return { approved: false } } }, audit: { record: entry => { trail.push(entry) } } })
+  const answer = await prompting.authorize({ ...page, actionClass: 'act.background' })
+  assert.deepEqual([answer.effect, answer.code, answer.heldAs, answer.unidentified], ['deny', 'approval_denied', 'com.google.Chrome', why])
+  assert.deepEqual(asked.map(r => [r.bundle, r.reason]), [['com.google.Chrome', held('com.google.Chrome', 'needs approval before it is driven')]])
+  assert.deepEqual([trail[0]!.bundle, trail[0]!.detail?.heldAs, trail[0]!.detail?.unidentified], ['com.google.Chrome', 'com.google.Chrome', why])
+  const nobody = await new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt' } }).authorize({ ...page, actionClass: 'act.background' })
+  assert.deepEqual([nobody.code, nobody.reason], ['approval_unavailable', `${held('com.google.Chrome', 'needs approval before it is driven')}, and nothing is set up to ask`])
+
+  // The same rules on a browser that is known read as they always did.
+  const known = look.evaluate({ caller: agent, bundle: 'com.google.Chrome', actionClass: 'act.background', userActive: false })
+  assert.deepEqual([known.reason, known.heldAs, refusalFor(known).detail], ['com.google.Chrome is look-only', undefined, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look' }])
+})

@@ -440,6 +440,7 @@ export class DesktopSession {
     const decision = await this.policy.authorize({
       caller, actionClass,
       ...(info?.bundle ? { bundle: info.bundle } : {}),
+      ...(info?.detail ? { unidentified: info.detail.unidentified } : {}),
       ...(info?.systemChrome ? { systemChrome: true } : {}),
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
@@ -457,7 +458,7 @@ export class DesktopSession {
   private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
     const classes = new Set<ActionClass>([foreground ? 'act.foreground' : 'act.background', this.actClass(info, foreground, sensitive)])
     for (const actionClass of classes) {
-      const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, systemChrome: info.systemChrome, userActive: false })
+      const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...(info.detail ? { unidentified: info.detail.unidentified } : {}), systemChrome: info.systemChrome, userActive: false })
       if (decision.effect === 'deny') throw refusalFor(decision)
     }
   }
@@ -478,7 +479,7 @@ export class DesktopSession {
 
   /**
    * Pages with no native window, each under the bundle id whose rules govern it: the browser that serves it, or
-   * what policy holds an unknown browser to. A page policy hides is listed unread.
+   * what policy holds an unknown browser to, which the page's `detail` then says. A page policy hides is listed unread.
    */
   private pageWindows(): Promise<WindowInfo[]> {
     return this.registry.virtualWindows(browser => {

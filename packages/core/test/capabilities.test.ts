@@ -1271,7 +1271,13 @@ test('a page is listed under the bundle id of the browser that serves it, with n
   const governed = await registry.virtualWindows(browser => browser.bundle ? { bundle: browser.bundle, unread: true } : { bundle: browser.listener ?? 'org.chromium.Chromium' })
   assert.deepEqual(governed[0], { window: -1, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle: 'com.example.harbor', app: 'CDP page', onScreen: true })
   assert.deepEqual(socket.sent, [])
-  assert.deepEqual([governed[1]!.bundle, governed[1]!.title], ['com.example.tunnel', 'Elsewhere'])
+  // A page held to a rule without being that app says so: whose rule, and why its own browser is not known.
+  const held = { heldAs: 'com.example.tunnel', unidentified: 'the process that listens on the port is not the browser' }
+  assert.deepEqual([governed[1]!.bundle, governed[1]!.title, governed[1]!.detail], ['com.example.tunnel', 'Elsewhere', held])
+  assert.deepEqual((await registry.virtualWindows(() => ({ bundle: 'org.chromium.Chromium', unread: true }))).map(w => [w.bundle, w.title, w.detail]), [
+    ['org.chromium.Chromium', undefined, undefined],
+    ['org.chromium.Chromium', undefined, { heldAs: 'org.chromium.Chromium', unidentified: held.unidentified }],
+  ])
 })
 
 /** A headless Chrome of our own on a free port, with a profile that is removed with it. */

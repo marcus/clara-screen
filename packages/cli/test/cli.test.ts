@@ -358,20 +358,26 @@ test('a page attached with --cdp and no window answers to the browser rules in t
       ['desktop_intent', { verb: 'click', target: 'selector:#save' }], ['desktop_act', { act: 'click', target: 'point:5,5' }], ['desktop_ax', {}], ['desktop_look', {}],
       ['desktop_cdp', { method: 'Runtime.evaluate', params: { expression: 'document.title' } }],
     ] as const) answers[tool] = await code(callTool(rt, tool, { window: -1, ...args }))
-    const { windows } = await callTool(rt, 'desktop_windows') as { windows: { window: number; bundle?: string }[] }
+    const { windows } = await callTool(rt, 'desktop_windows') as { windows: { window: number; bundle?: string; detail?: { heldAs: string; unidentified: string } }[] }
+    const said = await callTool(rt, 'desktop_cdp', { window: -1, method: 'Runtime.evaluate', params: { expression: 'document.title' } }).then(() => undefined, error => error instanceof ScreenRefusal ? error.message : String(error))
     await rt.session.close()
-    return { answers, windows: windows.map(w => [w.window, w.bundle]) }
+    // Nobody could say which browser this is, so each line says whose rule the page is held to, and that this is why.
+    for (const w of windows) assert.deepEqual(w.detail, { heldAs: w.bundle, unidentified: 'no process of this user listens on the port' })
+    return { answers, windows: windows.map(w => [w.window, w.bundle]), said }
   }
+  const held = (app: string, verdict: string) => `the browser that serves this page could not be identified (no process of this user listens on the port), so the page is held to the rule for ${app}, which ${verdict}`
   const all = (answer: string) => ({ desktop_intent: answer, desktop_act: answer, desktop_ax: answer, desktop_look: answer, desktop_cdp: answer })
   const acts = (answer: string) => ({ ...all('unavailable'), desktop_intent: answer, desktop_act: answer, desktop_cdp: answer })
 
   // The page is not there to be reached, so `unavailable` is what a call that policy let through comes back with.
-  assert.deepEqual(await under({ 'com.google.Chrome': 'look' }), { answers: acts('look_only'), windows: [[-1, 'com.google.Chrome']] })
-  assert.deepEqual(await under({ 'com.google.Chrome': 'look', 'com.microsoft.edgemac': 'hidden' }), { answers: all('hidden_app'), windows: [] })
-  assert.deepEqual(await under({ 'com.google.Chrome': 'prompt' }), { answers: acts('approval_unavailable'), windows: [[-1, 'com.google.Chrome']] })
-  assert.deepEqual(await under({ 'com.google.Chrome': 'drive' }), { answers: all('unavailable'), windows: [[-1, 'org.chromium.Chromium']] })
+  const gone = 'the DevTools target at ws://127.0.0.1:9/devtools/page/x is not reachable'
+  const under2 = async (bundles: Record<string, string> | undefined) => { const { said, ...rest } = await under(bundles); return { ...rest, said: said?.startsWith(gone) ? gone : said } }
+  assert.deepEqual(await under2({ 'com.google.Chrome': 'look' }), { answers: acts('look_only'), windows: [[-1, 'com.google.Chrome']], said: held('com.google.Chrome', 'is look-only') })
+  assert.deepEqual(await under2({ 'com.google.Chrome': 'look', 'com.microsoft.edgemac': 'hidden' }), { answers: all('hidden_app'), windows: [], said: held('com.microsoft.edgemac', 'is hidden from agents') })
+  assert.deepEqual(await under2({ 'com.google.Chrome': 'prompt' }), { answers: acts('approval_unavailable'), windows: [[-1, 'com.google.Chrome']], said: `${held('com.google.Chrome', 'needs approval before it is driven')}, and nothing is set up to ask` })
+  assert.deepEqual(await under2({ 'com.google.Chrome': 'drive' }), { answers: all('unavailable'), windows: [[-1, 'org.chromium.Chromium']], said: gone })
   // A policy with no browser rule at all behaves exactly as before.
-  assert.deepEqual(await under(undefined), { answers: all('unavailable'), windows: [[-1, 'org.chromium.Chromium']] })
+  assert.deepEqual(await under2(undefined), { answers: all('unavailable'), windows: [[-1, 'org.chromium.Chromium']], said: gone })
 })
 
 test('batch runs tool calls in order on one session and one lease, and stops at the first failure unless told to go on', async () => {

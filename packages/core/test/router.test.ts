@@ -724,7 +724,7 @@ test('a page with no native window answers to the rule on the browser that serve
     // No rule, and drive: everything works, as it always did.
     for (const config of [{}, { bundles: { [HARBOR]: 'drive' } }] as PolicyConfig[]) {
       const open = unboundPage(config)
-      assert.deepEqual((await open.session.windows(alice)).map(w => [w.window, w.bundle, w.title]), [[-1, HARBOR, 'Board']])
+      assert.deepEqual((await open.session.windows(alice)).map(w => [w.window, w.bundle, w.title, w.detail]), [[-1, HARBOR, 'Board', undefined]])
       assert.deepEqual(await pageTools(open.session, open.window, dir), all('ok'))
       assert.deepEqual(open.log, sent)
     }
@@ -734,7 +734,8 @@ test('a page with no native window answers to the rule on the browser that serve
     assert.deepEqual((await look.session.windows(alice)).map(w => [w.window, w.bundle]), [[-1, HARBOR]])
     assert.deepEqual(await pageTools(look.session, look.window, dir), { intent: 'look_only', act: 'look_only', ax: 'ok', look: 'ok', cdp: 'look_only' })
     assert.deepEqual(look.log, [])
-    await assert.rejects(look.session.cdp(alice, { window: look.window, method: 'Page.captureScreenshot' }), (e: unknown) => refusal('look_only')(e) && (e as ScreenRefusal).detail?.matchedRule === `bundle:${HARBOR}:look`)
+    await assert.rejects(look.session.cdp(alice, { window: look.window, method: 'Page.captureScreenshot' }), (e: unknown) => refusal('look_only')(e) && (e as ScreenRefusal).detail?.matchedRule === `bundle:${HARBOR}:look`
+      && (e as ScreenRefusal).message === `${HARBOR} is look-only` && !('heldAs' in (e as ScreenRefusal).detail!))
 
     // hidden: not listed, every tool refused, and the page is never asked for anything, its title and blocker included.
     const hidden = unboundPage({ bundles: { [HARBOR]: 'hidden' } })
@@ -773,6 +774,7 @@ test('a page whose browser cannot be named is held to the strictest rule a Chrom
     const before = unboundPage({}, remote)
     assert.deepEqual(await listed(before), ['org.chromium.Chromium'])
     assert.deepEqual(await pageTools(before.session, before.window, dir), all('ok'))
+    assert.deepEqual((await before.session.windows(alice))[0]!.detail, { heldAs: 'org.chromium.Chromium', unidentified: 'the endpoint is on another machine' })
     // Rules on apps that are not browsers do not reach it, and a browser left on drive relaxes nothing.
     const unrelated = unboundPage({ bundles: { 'com.apple.Mail': 'hidden', 'com.google.Chrome': 'drive' } }, remote)
     assert.deepEqual(await listed(unrelated), ['org.chromium.Chromium'])
@@ -783,6 +785,16 @@ test('a page whose browser cannot be named is held to the strictest rule a Chrom
     assert.deepEqual(await listed(mixed), ['com.microsoft.edgemac'])
     assert.deepEqual(await pageTools(mixed.session, mixed.window, dir), acts('look_only'))
     assert.deepEqual(mixed.log, [])
+    // It is not that browser, and nothing says it is: the listing and the refusal name whose rule this is, and why.
+    const heldAs = { heldAs: 'com.microsoft.edgemac', unidentified: 'the endpoint is on another machine' }
+    const said = (verdict: string, app = 'com.microsoft.edgemac') => `the browser that serves this page could not be identified (the endpoint is on another machine), so the page is held to the rule for ${app}, which ${verdict}`
+    assert.deepEqual((await mixed.session.windows(alice)).map(w => [w.window, w.bundle, w.detail]), [[-1, 'com.microsoft.edgemac', heldAs]])
+    const refusedAs = async (call: Promise<unknown>) => call.then(() => undefined, (e: ScreenRefusal) => [e.code, e.message, e.detail])
+    for (const call of [mixed.session.act(alice, { act: 'click', window: mixed.window, target: { point: { x: 5, y: 5 } } }), mixed.session.cdp(alice, { window: mixed.window, method: 'Runtime.evaluate', params: { expression: '1' } })]) {
+      assert.deepEqual(await refusedAs(call), ['look_only', said('is look-only'), { profile: 'concurrent', matchedRule: 'bundle:com.microsoft.edgemac:look', ...heldAs }])
+    }
+    const routed = await mixed.session.intent(alice, { verb: 'click', window: mixed.window, target: { selector: '#save' } })
+    assert.deepEqual([routed.error?.code, routed.error?.message, routed.error?.detail], ['look_only', said('is look-only'), { profile: 'concurrent', matchedRule: 'bundle:com.microsoft.edgemac:look', ...heldAs }])
     // prompt is stricter than drive, look than prompt, hidden than all of them.
     const prompting = unboundPage({ bundles: { 'com.google.Chrome': 'prompt', 'com.brave.Browser': 'drive' } }, remote)
     assert.deepEqual(await pageTools(prompting.session, prompting.window, dir), acts('approval_unavailable'))
@@ -790,6 +802,12 @@ test('a page whose browser cannot be named is held to the strictest rule a Chrom
     assert.deepEqual(await listed(hidden), [])
     assert.deepEqual(await pageTools(hidden.session, hidden.window, dir), all('hidden_app'))
     assert.deepEqual([hidden.reads, hidden.log], [[], []])
+    assert.deepEqual(await refusedAs(hidden.session.ax(alice, { window: hidden.window })), ['hidden_app', said('is hidden from agents', 'com.brave.Browser.nightly'), { profile: 'concurrent', matchedRule: 'bundle:com.brave.Browser.nightly:hidden', heldAs: 'com.brave.Browser.nightly', unidentified: heldAs.unidentified }])
+    // A person who is asked reads the same thing, and is not asked to approve a browser that this may not be.
+    const asked: ApprovalRequest[] = []
+    const approving = unboundPage({ bundles: { 'com.google.Chrome': 'prompt' } }, remote, { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    assert.deepEqual((await approving.session.cdp(alice, { window: approving.window, method: 'Page.reload' })), { ok: true })
+    assert.deepEqual(asked.map(r => r.reason), [said('needs approval before it is driven', 'com.google.Chrome')])
     // The generic id can carry a rule of its own.
     const generic = unboundPage({ bundles: { 'org.chromium.Chromium': 'look' } }, remote)
     assert.deepEqual(await pageTools(generic.session, generic.window, dir), acts('look_only'))
