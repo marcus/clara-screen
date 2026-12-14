@@ -642,6 +642,13 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
                 extra: ["reason": "opens_menu"])
   }
 
+  /// Whether `e` is taken for an element of a page of a browser on WebKit: it is in a web area and does not list
+  /// ChromeAXNodeId among its attributes, as every element of a Chromium page does.
+  private func inWebKitPage(_ e: P.Element) -> Bool {
+    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
+    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId")
+  }
+
   /// Whether a keyboard focus written to `e` now would bring its app to the front. A browser on WebKit activates
   /// itself when a field of its page is given the focus through accessibility, so in the background such a field
   /// is left without it. A field is one of a WebKit page where it is in a web area and does not list ChromeAXNodeId
@@ -650,8 +657,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private func focusTakesFront(_ e: P.Element) -> Bool {
     guard !foreground else { return false }
     if platform.focusedPid() == w.pid, platform.focusedWindow(pid: w.pid) == w.id { return false }
-    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
-    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId")
+    return inWebKitPage(e)
   }
 
   /// The refusal for a list that did not come up without the keyboard focus, where that focus was not written. It
@@ -669,8 +675,15 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   /// into the one that has it, or nowhere. A Chromium page sets the value and reports a finished change with it,
   /// as when a field is left, and a page may act on that: its field is typed into by keys instead.
   private func entersValueAsTyping(_ e: P.Element) -> Bool {
-    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
-    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId") && platform.state(e)?.focused == true
+    inWebKitPage(e) && platform.state(e)?.focused == true
+  }
+
+  /// Whether a write through the selection of `e` is one its browser answers and does nothing with, as a browser
+  /// on WebKit does for a field of its page. For this a page has to be known as one of WebKit, and not only as no
+  /// Chromium page: WebKit lists AXBlockQuoteLevel for every element of a page. A field of a page that is neither
+  /// kind is sent the write as before, since its browser may take it, as one on Gecko does.
+  private func ignoresSelectionWrite(_ e: P.Element) -> Bool {
+    inWebKitPage(e) && platform.listsAttribute(e, "AXBlockQuoteLevel")
   }
 
   /// Whether the options were read from rows that have a selected state of their own. A menu item's is only the
@@ -1102,11 +1115,17 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       }
     }
     // The field's whole text is replaced through its selection where the field allows it: no key window is needed.
-    try hooks.willSend()
-    let replaced = platform.replaceTextViaSelection(field, text)
-    try checkFilter(replaced)
-    if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
-    if replaced == .ok, settle(300, holdsText) { return written(asTyping: false) }
+    // A browser on WebKit answers that write for a field of its page and leaves the field as it was. So there it
+    // is not sent: nothing waits for it, and a reply that came late cannot end the choice as a write that may
+    // have reached the field. A field that holds the text already keeps the write: nothing shows there in any
+    // browser, and the refusal for such a field is made ready by it.
+    if held || !ignoresSelectionWrite(field) {
+      try hooks.willSend()
+      let replaced = platform.replaceTextViaSelection(field, text)
+      try checkFilter(replaced)
+      if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
+      if replaced == .ok, settle(300, holdsText) { return written(asTyping: false) }
+    }
     // Keys, where they reach this window, and only into a field that is empty. What a field holds is replaced,
     // never added to, and nothing here selects it all: an app's Select All shortcut may be another command.
     guard (platform.value(field) ?? "").isEmpty else {

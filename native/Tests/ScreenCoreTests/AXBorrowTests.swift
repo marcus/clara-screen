@@ -1488,7 +1488,8 @@ final class AXBorrowRunnerTests: XCTestCase {
   /// keyboard go into it, and `listAfter` pauses after the page last heard text go into the field it draws the list
   /// "menu" with the cabins that hold the text (never, when nil). A press on a row writes its words into the field
   /// and takes the list away. The page also writes a line that holds the field's text, and draws that line again
-  /// as a new element at every pause. The page is a WebKit one unless `chromium`: a focus written to its field
+  /// as a new element at every pause. The page is a WebKit one unless `chromium`: its field lists
+  /// AXBlockQuoteLevel, as every element of such a page does, a focus written to its field
   /// brings the app to the front, a selection written to the field is answered and changes nothing, a press on
   /// the field gives it the page's focus and brings nothing forward (unless `pressFocuses` is false), and a value
   /// written to a field is typed by the page into the field that has its focus, or nowhere, which the page hears
@@ -1502,7 +1503,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.values["combo"] = text
     mac.states["combo"] = AXState(expanded: false)
     mac.webArea = ["combo"]
-    mac.listed["combo"] = chromium ? ["ChromeAXNodeId"] : nil
+    mac.listed["combo"] = chromium ? ["ChromeAXNodeId"] : ["AXBlockQuoteLevel"]
     mac.stealFocusOnFocus = !chromium
     mac.selectionResult = chromium ? .unsupported("no selection write") : .ok
     mac.ignoresSelectionWrite = !chromium
@@ -1790,6 +1791,57 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(steps(), 8)
   }
 
+  func testAFieldOfAWebKitPageGetsNoWriteThroughItsSelection() throws {
+    // A browser on WebKit answers a write through the selection of a field of its page and leaves the field as it
+    // was. So the text is not sent that way there. Behind, a field that takes no press then had nothing at all
+    // sent to it, and the refusal that names the call with the window in front invites that call.
+    comboPage(["Inside cabin", "Suite"], presses: false)
+    let e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(e?.retryable, true, "nothing was sent, and the same act works with the window in front")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection") }, "\(mac.log)")
+    XCTAssertTrue(e?.detail.hasSuffix("Send choose again with method foreground. Nothing was sent.") == true, e?.detail ?? "")
+
+    // With the window in front the text is typed at once: the keys follow the wait for a list, and nothing waits
+    // for a write that changes nothing.
+    comboPage(["Inside cabin", "Outside cabin", "Suite"])
+    mac.log = []; mac.posted = []
+    try inFront()
+    var atKeys: Int?
+    let heard = mac.onPost
+    mac.onPost = { [unowned self] ev in
+      if atKeys == nil, case .key = ev { atKeys = mac.paused.count }
+      heard?(ev)
+    }
+    let f = try choose("combo", "Suite") { $0.method = .foreground }
+    XCTAssertEqual(f["chosen"] as? String, "Suite")
+    XCTAssertEqual(typed(), "Suite")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection") }, "\(mac.log)")
+    XCTAssertEqual(mac.paused[..<(atKeys ?? 0)].last, 0.1, "the last wait before the keys was for a list")
+
+    // A field that holds the text already keeps the write, and the refusal that says so.
+    comboPage(["Standard", "Suite"], holds: "Suite", listAfter: nil)
+    mac.log = []; mac.posted = []
+    let held = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertEqual(held?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertTrue(held?.detail.hasPrefix("the field already held \"Suite\" and listed no options for it") == true, held?.detail ?? "")
+    XCTAssertTrue(mac.log.contains("replace-selection combo Suite"), "\(mac.log)")
+
+    // A page that is no Chromium one and is not known as one of a browser on WebKit either keeps the write: its
+    // browser may take it, as one on Gecko does. Here the field takes the text that way and no key follows it.
+    // This page draws its list for keys and for a written value only, so nothing is listed.
+    setUp()
+    comboPage(["Inside cabin", "Outside cabin", "Suite"])
+    mac.listed["combo"] = nil
+    mac.ignoresSelectionWrite = false
+    try inFront()
+    let other = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertTrue(mac.log.contains("replace-selection combo Suite"), "\(mac.log)")
+    XCTAssertEqual(typed(), "", "the text went in through the selection")
+    XCTAssertEqual(other?.extra["reason"] as? String, "nothing_listed")
+  }
+
   func testARefusalAfterKeysWereTypedDoesNotSayThatNothingWasSent() throws {
     // The field has the keyboard focus and takes no press, so the text is typed into it and nothing else went out
     // before the keys. The page takes the text out again and lists nothing. The keys were sent all the same: the
@@ -1843,6 +1895,19 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty, "\(mac.posted)")
     XCTAssertEqual(e?.retryable, true, "no key went down")
     XCTAssertTrue(e?.detail.hasSuffix("Nothing was sent.") == true, e?.detail ?? "")
+
+    // A field of a WebKit page with the window in front, where no write goes through the selection first.
+    setUp()
+    comboPage(["Inside cabin", "Suite"], listAfter: nil, presses: false)
+    mac.focused = "combo"
+    emptiesTheField()
+    try inFront()
+    e = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertEqual(typed(), "Suite")
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(e?.retryable, false, "keys were typed")
+    XCTAssertTrue(e?.detail.hasSuffix("press the option by its ref. Nothing was chosen.") == true, e?.detail ?? "")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection") }, "\(mac.log)")
   }
 
   func testAFieldOfAWebKitPageIsNotGivenTheKeyboardFocusFromTheBackground() throws {
