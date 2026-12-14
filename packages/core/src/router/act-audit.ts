@@ -70,6 +70,8 @@ const NAMED_KEYS = new Set([
   'arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'leftarrow', 'rightarrow', 'uparrow', 'downarrow',
   ...Array.from({ length: 12 }, (_, i) => `f${i + 1}`),
 ])
+/** The characters the helper has a key for (Keys.chars). Any other single character is not a key. */
+const KEY_CHARACTERS = new Set("abcdefghijklmnopqrstuvwxyz0123456789=-][';\\,/.`")
 /** Punctuation keys by name: each types the character it names. */
 const CHARACTER_NAMES = new Set([
   'plus', 'period', 'dot', 'fullstop', 'comma', 'slash', 'forwardslash', 'minus', 'dash', 'hyphen', 'equal', 'equals',
@@ -97,10 +99,13 @@ function keyName(combination: string): string {
   const parts = combination.split('+').map(part => part.trim().toLowerCase())
   const key = parts.pop() ?? ''
   const mods: (string | undefined)[] = parts.map(part => MODIFIERS[part])
-  const character = [...key].length === 1 || CHARACTER_NAMES.has(key)
+  const character = KEY_CHARACTERS.has(key) || CHARACTER_NAMES.has(key)
   if (mods.includes(undefined) || !(character || NAMED_KEYS.has(key))) return '?'
-  // What the helper counts as text (Keys.isTextKey): a character key or Space, with Shift at most.
-  if ((character || SPACE.has(key)) && mods.every(mod => mod === 'shift')) return 'char'
+  // A character key or Space types a character unless Command or Control is held: Shift gives the upper one, Option
+  // another one (`opt+n`), Fn the same one. The helper's own test (Keys.isTextKey) counts Shift only, for what it
+  // keeps out of a password field. This one decides what a log shows, so it takes every combination that can type.
+  // A key that types nothing (an arrow, a function key, Delete) keeps its name whatever is held.
+  if ((character || SPACE.has(key)) && !mods.includes('cmd') && !mods.includes('ctrl')) return 'char'
   return [...MODIFIER_ORDER.filter(mod => mods.includes(mod)), key].join('+')
 }
 

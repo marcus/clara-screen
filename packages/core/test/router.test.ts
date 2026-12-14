@@ -992,6 +992,15 @@ test('an act line says what was acted on, and never what was typed', async () =>
   assert.deepEqual(last(), { window: MAIL, act: 'keys', methodUsed: 'ax', keys: ['cmd+s'] }, 'one key in text with mods is a key, not typed text')
   await session.act(alice, { act: 'keys', window: MAIL, keys: ['hunter2', 'hyper+k', 'cmd+hunter2', '+'] })
   assert.deepEqual(last()?.keys, ['?', '?', '?', '?'], 'a word that is not a key is not repeated')
+  // A character key types a character unless Command or Control is held: Option picks another one, Fn the same one.
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['fn+h', 'opt+n', 'shift+fn+t', 'opt+shift+2', 'opt+space', 'alt+period'] })
+  assert.deepEqual(last()?.keys, ['char', 'char', 'char', 'char', 'char', 'char'])
+  // With Command or Control it is a shortcut. A key that types nothing keeps its name whatever is held.
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+opt+n', 'opt+ctrl+e', 'ctrl+space', 'fn+f5', 'opt+delete', 'shift+tab', 'fn+left', 'opt+return'] })
+  assert.deepEqual(last()?.keys, ['cmd+opt+n', 'opt+ctrl+e', 'ctrl+space', 'fn+f5', 'opt+delete', 'shift+tab', 'fn+left', 'opt+return'])
+  // A character the helper has no key for is not a key, alone or in a shortcut.
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['é', 'cmd+é', '!', 'shift+ß'] })
+  assert.deepEqual(last()?.keys, ['?', '?', '?', '?'])
 
   // A label is on-screen text. It is cut short, and a URL, a path or a password field's label is left out.
   const acted = async (reply: HelperReply, act: 'click' | 'type' | 'set_value' = 'click') => {
