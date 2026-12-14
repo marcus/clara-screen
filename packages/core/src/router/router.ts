@@ -420,6 +420,12 @@ export class IntentRouter {
         skipped.push({ backend: step, reason: `${WAY_WORDS[way] ?? way} was already delivered and nothing in the window changed` })
         continue
       }
+      // The helper can deliver both a press and a key when the app is already in front.
+      // Reserve the last attempt for the foreground route, including when a page is attached.
+      if (intent.verb === 'click' && delivered.size >= 2 && step !== 'foreground') {
+        skipped.push({ backend: step, reason: 'two activations were already delivered, leaving only the foreground click' })
+        continue
+      }
       const skip = await route.skip()
       if (skip) {
         skipped.push({ backend: step, reason: skip.reason })

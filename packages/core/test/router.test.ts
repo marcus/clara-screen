@@ -308,6 +308,32 @@ test('a click that tried more than one way says which, and one whose ways change
   await d.session.close()
 })
 
+test('after a delivered press and key only the foreground click remains', async () => {
+  for (const attached of [false, true]) {
+    const { cdp, log } = fakePage()
+    const { desktop, router } = setup(attached ? { page: cdp } : {})
+    const page = new TogglePage()
+    desktop.onAct = f => {
+      if (f.method === 'ax') {
+        page.hear('press')
+        page.hear('key')
+        throw ranOut('failed', [['ax', 'no_change', true], ['ax_focus_key', 'no_change', true]])
+      }
+      if (f.method === 'event') {
+        page.hear('pointer')
+        throw ranOut('needs_foreground', [['event', 'no_change', true]])
+      }
+      page.hear('real pointer')
+      return { method_used: 'foreground', effect: 'changed' }
+    }
+    const result = await router.click(MAIL, { name: 'Save', role: 'button' })
+    assert.deepEqual(result.triedBackends, ['ax', 'foreground'])
+    assert.equal(result.ok, true)
+    assert.deepEqual(page.heard, ['press', 'key', 'real pointer'])
+    assert.deepEqual(log, [])
+  }
+})
+
 test('a route does not send again what an earlier refusal lists as delivered', async () => {
   // The act that ran out had already sent its one background pointer event. The window_event route would send the
   // same thing a second time, so the intent goes straight on to the way that is new.
