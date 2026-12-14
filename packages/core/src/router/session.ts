@@ -1850,7 +1850,7 @@ export class DesktopSession {
     this.inUse(lease)
     call?.leases.add(lease)
     try { await this.announce(lease, reason) } catch (error) {
-      this.leases.returnUnused(lease)
+      if (this.leases.returnUnused(lease)) await this.handbacks.get(lease)
       throw this.explain(caller, error, lease)
     }
     return lease
@@ -2014,6 +2014,12 @@ export class DesktopSession {
     try {
       await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? foreground : { window: lease.key }) })
     } catch (error) {
+      if (error instanceof ScreenRefusal && error.code === 'timeout' && error.detail?.helper !== true) {
+        // The grant may already be installed. Remember it for cleanup, never as permission to send input.
+        // A parallel acquisition may have succeeded, in which case its expiry and claim still stand.
+        if (!this.announced.has(lease.id)) this.announced.set(lease.id, 0)
+        if (this.leases.get(lease.key) !== lease) this.forgetHelperLease(lease)
+      }
       const busy = heldByAnotherClient(error)
       if (!busy) throw error
       // The helper decides between clients. A window it gave to another one is not held here either.
