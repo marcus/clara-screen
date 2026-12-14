@@ -1620,6 +1620,72 @@ test('a gone wait that has not seen its match goes on looking for a second befor
   rt.session.close()
 })
 
+test('a wait its caller cancels ends there: it reads no more, and a batch does not go on', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."', refs: 1, cached: false })
+  const key = { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['return'] } }
+  const waits: [string, Record<string, unknown>, string][] = [
+    ['desktop_ax', { window: 11, query: 'Saving', gone: true, waitMs: 8000 }, 'ax_tree'],
+    ['desktop_ax', { window: 11, query: 'Saved', role: 'AXButton', waitMs: 8000 }, 'ax_tree'],
+    ['desktop_windows', { app: 'Mail', titleContains: 'order form', waitMs: 8000 }, 'windows'],
+    ['desktop_windows', { app: 'Mail', gone: true, waitMs: 8000 }, 'windows'],
+  ]
+  for (const [tool, args, op] of waits) {
+    if (args.query === 'Saved') helper.tree = () => ({ text: '', refs: 0, cached: false })
+    // Cancelled 400 ms into its 8 s: the wait is refused there and then, and the helper hears nothing more.
+    helper.calls = []
+    const cancel = new AbortController()
+    setTimeout(() => cancel.abort(), 400)
+    const began = Date.now()
+    const ended = await refusal(onClock(t, callTool(rt, tool, args, cancel.signal)))
+    assert.deepEqual([ended.code, ended.retryable, ended.detail?.reason, ended.detail?.waitedMs, Date.now() - began], ['stopped', true, 'cancelled', 400, 400], JSON.stringify(args))
+    const looks = helper.of(op).length
+    assert.equal(looks, 3, 'the looks at 0, 150 and 300 ms')
+    await onClock(t, new Promise(resolve => setTimeout(resolve, 1000)))
+    assert.equal(helper.of(op).length, looks, 'and none after it was cancelled')
+    // Cancelled before it began, it does not look at all.
+    helper.calls = []
+    assert.equal((await refusal(callTool(rt, tool, args, cancel.signal))).code, 'stopped')
+    assert.deepEqual(helper.calls, [])
+    // As a step, it ends the batch: the key after it is not sent.
+    const again = new AbortController()
+    setTimeout(() => again.abort(), 400)
+    const batch = await onClock(t, callTool(rt, 'desktop_batch', { steps: [{ tool, args }, key] }, again.signal)) as any
+    assert.deepEqual([batch.ok, batch.failedAt, batch.results[0].error.code, batch.results[0].error.detail.reason, helper.of('act').length], [false, 0, 'stopped', 'cancelled', 0], JSON.stringify(args))
+  }
+  // A call nobody cancels is not changed by being able to be.
+  helper.tree = () => ({ text: '', refs: 0, cached: false })
+  const live = new AbortController()
+  assert.equal(((await callTool(rt, 'desktop_ax', { window: 11, query: 'Saving', gone: true, waitMs: 0 }, live.signal)) as any).gone, true)
+  rt.session.close()
+})
+
+test('a cancelled tools/call ends a wait that is in flight', async t => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  // The server learns to cancel a call in another change (notifications/cancelled), which gives the session a way
+  // to end one. This test runs once it has.
+  const ends = rt.session as { during?: unknown; halt?: unknown }
+  if (typeof ends.during !== 'function' && typeof ends.halt !== 'function') { rt.session.close(); t.skip('the server does not cancel calls yet'); return }
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."', refs: 1, cached: false })
+  for (const [name, args, op] of [['desktop_ax', { window: 11, query: 'Saving', gone: true, waitMs: 8000 }, 'ax_tree'], ['desktop_windows', { app: 'Mail', titleContains: 'order form', waitMs: 8000 }, 'windows']] as const) {
+    helper.calls = []
+    const server = new McpServer(rt)
+    const began = Date.now()
+    const pending = server.handle({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args } })
+    setTimeout(() => { void server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7, reason: 'the person stopped the turn' } }) }, 400)
+    assert.equal(await onClock(t, pending), undefined, 'a cancelled request gets no reply')
+    assert.ok(Date.now() - began < 1000, `${name} ended ${Date.now() - began} ms after it began`)
+    const looks = helper.of(op).length
+    await onClock(t, new Promise(resolve => setTimeout(resolve, 1000)))
+    assert.equal(helper.of(op).length, looks, `${name} looked again after it was cancelled`)
+  }
+  rt.session.close()
+})
+
 test('an AX gone wait takes a closed window for gone, not one it cannot read, and a locked screen ends any wait at once', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

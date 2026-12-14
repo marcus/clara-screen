@@ -216,6 +216,8 @@ export interface AxOptions extends AxTreeOptions {
    * of what is in view: an element scrolled out of the window is not read, and one with no size is not listed.
    */
   gone?: boolean
+  /** Cancels a wait: once aborted the wait looks no more and is refused with `stopped`. A look in flight is not cut. */
+  signal?: AbortSignal
 }
 export interface AxResult {
   /** Read this same-process window for the actual sheet controls. */
@@ -248,6 +250,8 @@ export interface WindowsWait extends WindowsFilter {
   waitMs: number
   /** Wait until no window matches, instead of until one does. */
   gone?: boolean
+  /** Cancels the wait, as for `ax`. */
+  signal?: AbortSignal
 }
 export interface WindowsWaitResult {
   /** The windows that match when the wait ends: the ones that showed, or none after a `gone` wait. */
@@ -388,6 +392,21 @@ const restAfter = (tookMs: number): number => Math.min(1_000, Math.max(150, took
 export const NEVER_SEEN_MS = 1_000
 /** What a gone wait asks for while the element is still there: room for a line or two of it, not a page of matches on every look. */
 const GONE_READ_BYTES = 1024
+/**
+ * The rest between two looks of a wait. It ends early when the wait's caller cancels it, and it rests on `sleep`, so
+ * whatever ends a sleep ends the wait as well.
+ */
+const pause = async (ms: number, signal?: AbortSignal): Promise<void> => {
+  if (!signal) return sleep(ms)
+  if (signal.aborted) return
+  let wake = (): void => {}
+  const cancelled = new Promise<void>(resolve => { wake = resolve })
+  signal.addEventListener('abort', wake, { once: true })
+  try { await Promise.race([sleep(ms), cancelled]) } finally { signal.removeEventListener('abort', wake) }
+}
+/** What a wait answers once its caller has cancelled it: nothing more is read, and nothing is known. */
+const cancelledWait = (detail: Record<string, unknown>): ScreenRefusal =>
+  new ScreenRefusal('stopped', 'The wait was cancelled before it had an answer.', { retryable: true, detail: { reason: 'cancelled', ...detail } })
 /** The element lines a filtered read ends with: its matches, after any open surfaces, which a read lists first. */
 function matchLines(text: string, refs: number): string[] {
   const lines = text.split('\n').filter(line => line.trim())
@@ -662,18 +681,20 @@ export class DesktopSession {
    * locked screen is not waited out, and a list without the helper's windows cannot show that one has gone.
    */
   async waitWindows(caller: Caller, options: WindowsWait): Promise<WindowsWaitResult> {
-    const { waitMs, gone, ...filter } = options
+    const { waitMs, gone, signal, ...filter } = options
     if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
     if (waitMs === undefined) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs beside it, the time to wait for no matching window (0 looks once)')
     waitBudget(waitMs)
     if (titleFilter(filter) === undefined && !(typeof filter.app === 'string' && filter.app.trim())) {
       throw new ScreenRefusal('bad_request', 'a window wait needs app or titleContains: say which window to wait for')
     }
+    if (signal?.aborted) throw cancelledWait({ waitedMs: 0 })
     await this.authorize(caller, 'observe.metadata')
     const start = this.now()
     const elapsed = () => Math.round(this.now() - start)
     let seen = false
     for (;;) {
+      if (signal?.aborted) throw cancelledWait({ waitedMs: elapsed() })
       const began = this.now()
       // A host of pages alone has no helper to ask. Anywhere else its windows are part of the answer.
       const windows = await this.matchingWindows(caller, filter, this.registry.surface !== 'headless-cdp')
@@ -689,7 +710,7 @@ export class DesktopSession {
       if (left <= 0) throw new ScreenRefusal('timeout', gone ? 'A matching window was still there when the wait budget ended.' : 'No matching window appeared within the wait budget.', {
         retryable: true, detail: { waitedMs: elapsed(), windows },
       })
-      await sleep(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : [])))
+      await pause(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : [])), signal)
     }
   }
 
@@ -1077,7 +1098,7 @@ export class DesktopSession {
 
   /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
   async ax(caller: Caller, options: AxOptions): Promise<AxResult> {
-    const { waitMs, gone, ...query } = options
+    const { waitMs, gone, signal, ...query } = options
     const readQuery: AxTreeOptions = { ...query, agent: caller }
     if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
     if (waitMs === undefined) {
@@ -1096,6 +1117,7 @@ export class DesktopSession {
     }
     // A page's outline holds controls, headings and labels, 400 at most: text that is not in it was never there to go.
     if (outline && gone) throw new ScreenRefusal('bad_request', 'a gone wait needs the accessibility tree: the outline of a CDP page cannot show that text has gone')
+    if (signal?.aborted) throw cancelledWait({ window: query.window, reads: 0, waitedMs: 0 })
     const authorized = await this.windowInfo(query.window)
     await this.authorize(caller, 'observe.ax', authorized)
     const start = this.now()
@@ -1105,6 +1127,7 @@ export class DesktopSession {
     let reads = 0
     let seen = false   // a look of this wait found a match
     for (;;) {
+      if (signal?.aborted) throw cancelledWait({ window: query.window, reads, waitedMs: elapsed() })
       const began = this.now()
       let result: AxResult | undefined
       let unread: ScreenRefusal | undefined
@@ -1143,7 +1166,7 @@ export class DesktopSession {
       const unseenFor = seen ? 0 : Math.min(left, NEVER_SEEN_MS - elapsed())
       if (gone && result && whole && unseenFor <= 0) return { ...result, gone: true, ...(seen ? {} : { neverSeen: true as const }), reads, waitedMs: elapsed() }
       // The last look is taken when the time is up, so a slow read's long rest costs none of the budget.
-      if (left > 0) { await sleep(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : []))); continue }
+      if (left > 0) { await pause(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : [])), signal); continue }
       const detail = { window: query.window, reads, waitedMs: elapsed(), ...(result ? { truncated: result.truncated } : {}) }
       if (!gone) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.', { retryable: true, detail })
       if (!result) throw new ScreenRefusal('timeout', `Window ${query.window} is still listed but could not be read when the AX wait budget ended, so the wait cannot tell: ${unread?.message}`, {

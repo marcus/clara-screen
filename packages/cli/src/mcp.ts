@@ -343,7 +343,7 @@ function intentArgs(input: Args, prefix = ''): Args {
  * Tool calls in order on one runtime. The session keeps the caller's window lease from one step to the next, so the
  * helper sees one continuous holder. A step fails by throwing a refusal or by a result its own tool counts as failed.
  */
-async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
+async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): Promise<BatchResult> {
   const steps = args.steps
   if (!Array.isArray(steps) || !steps.length) throw bad('steps is a list of {tool, args}, at least one')
   if (steps.length > MAX_BATCH_STEPS) throw bad(`a batch takes at most ${MAX_BATCH_STEPS} steps`)
@@ -448,7 +448,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
           if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role || input.gone)) delete input.waitMs
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
         }
-        const result = await callTool(runtime, call.tool, input)
+        const result = await callTool(runtime, call.tool, input, cancelled)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
             result.backendUsed === 'foreground' || result.backendUsed === 'vla+foreground' ||
             (call.tool === 'desktop_vla' && input.foreground === true))) {
@@ -688,7 +688,7 @@ function nestedKeys(tool: string, args: Args, at = ''): void {
 }
 
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
-export async function callTool(runtime: Runtime, name: string, args: Args = {}): Promise<unknown> {
+export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
   strictArgs(name, args)
@@ -711,14 +711,14 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       // waitMs makes the listing a wait. gone alone goes there too, to be refused: listed, it would read as "none left".
       const wait = pick(args, ['waitMs', 'gone'])
       if (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) return { windows: await session.windows(caller, filter) }
-      return session.waitWindows(caller, { ...filter, ...wait } as WindowsWait)
+      return session.waitWindows(caller, { ...filter, ...wait, ...(cancelled ? { signal: cancelled } : {}) } as WindowsWait)
     }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
     }
-    case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'gone', 'maxBytes']) })
+    case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'gone', 'maxBytes']), ...(cancelled ? { signal: cancelled } : {}) })
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
       const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
@@ -742,7 +742,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "TextEdit"')
       return session.quit(caller, { app: args.app, ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
     }
-    case 'desktop_batch': return runBatch(runtime, args)
+    case 'desktop_batch': return runBatch(runtime, args, cancelled)
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       return { result: await session.cdp(caller, { window: windowOf(args), method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }) }
