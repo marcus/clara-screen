@@ -2116,6 +2116,72 @@ test('every kind of act, verb and clipboard action has its row in the table of k
   await rt.session.close()
 })
 
+/** A real page backend that writes down what it would send over DevTools, attached to the runtime. Returns its window. */
+const recordingPage = (rt: Awaited<ReturnType<typeof createRuntime>>, sent: unknown[]): number => rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.browser', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
+  send: async (method: string, params: unknown) => { sent.push([method, params]); return {} }, evaluate: async () => true,
+  pageInfo: async () => ({ title: 'Timetable', url: 'https://timetable.example/' }), blocker: async () => undefined, viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
+}))
+
+test('the table of kinds can give a key to a kind on one route: read on a page alone, it passes there and is refused for a window', async () => {
+  const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
+  const sent: unknown[] = [], page = recordingPage(rt, sent)
+  // A row is put in the table for the length of this test, and what was there is put back: keys held through a
+  // scroll, which a page can be sent and the helper does not read.
+  const paged = (await import('../src/mcp.ts')).KINDS.desktop_act!.page as Record<string, readonly string[]>
+  const before = { ...paged }
+  paged.scroll = ['mods']
+  try {
+    const scroll = { act: 'scroll', target: 'point:4,5', dy: 3, mods: ['shift'] }
+    await callTool(rt, 'desktop_act', { ...scroll, window: page })
+    assert.equal(sent.length > 0, true, 'the scroll reached the page')
+    // Method cdp is the page's route too, whatever the window: only the page that is not there stops it.
+    assert.equal((await refusal(callTool(rt, 'desktop_act', { ...scroll, window: 11, method: 'cdp' }))).code, 'unavailable')
+    const held = rt.session.leases.all().length
+    const refused = await refusal(callTool(rt, 'desktop_act', { ...scroll, window: 11 }))
+    assert.deepEqual([refused.code, refused.message, refused.detail?.unknown], ['bad_request', 'act scroll does not take mods (press, click, drag, keys take it). It takes expect, window, target, method, dx, dy, unit, sensitive, generation', ['mods']])
+    assert.deepEqual([helper.of('act'), rt.session.leases.all().length], [[], held], 'nothing was asked of the window')
+    // At a value that asks for nothing it passes for a window as any other key does.
+    await callTool(rt, 'desktop_act', { ...scroll, window: 11, mods: [] })
+    assert.deepEqual(helper.of('act').map(a => [a.act, a.mods]), [['scroll', []]])
+    // A key that no kind reads for a window is named as a page's.
+    paged.focus = ['generation']
+    assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, target: 'ref:e3', generation: 3 }))).message.split('.')[0], 'act click does not take generation (focus takes it for a page)')
+  } finally {
+    for (const kind of Object.keys(paged)) delete paged[kind]
+    Object.assign(paged, before)
+  }
+  await rt.session.close()
+})
+
+test('a key that changes what a page is sent is one its kind takes for a page: the table refuses nothing the page route reads', async () => {
+  const { rt } = await runtime({ ...noApps, profile: 'unattended' })
+  const sent: unknown[] = [], page = recordingPage(rt, sent)
+  const at = (x: number, y: number) => ({ point: { x, y } })
+  // The kinds that have a page form, as requests that work there, and for each key a value that asks for something.
+  const calls: Record<string, Record<string, unknown>> = { press: { target: at(4, 5) }, click: { target: at(4, 5) }, drag: { target: at(4, 5), to: at(40, 50) }, scroll: { target: at(4, 5), dy: 3 }, type: { text: 'Harbour' }, keys: { keys: ['Enter'] } }
+  const value: Record<string, unknown> = { target: at(9, 9), to: at(60, 70), path: [at(20, 25), at(60, 70)], button: 'right', count: 2, mods: ['shift'], text: 'Island', keys: ['Tab'], name: 'AXShowMenu', dx: 2, dy: 7, unit: 'pixel', confirm: true }
+  // What the page is sent for a request, and how it ends, asked of the session: below the table, where every key is read or not.
+  const asked = async (request: Record<string, unknown>): Promise<string> => {
+    sent.length = 0
+    const end = await rt.session.act(rt.caller, request as never).then(() => 'done', (error: unknown) => (error as Error).message)
+    return JSON.stringify([end, sent])
+  }
+  const tabled = async (request: Record<string, unknown>): Promise<string> => callTool(rt, 'desktop_act', request).then(() => '', (error: unknown) => /^act \w+ does not take /.test((error as Error).message) ? (error as Error).message : '')
+  let read = 0
+  for (const [kind, call] of Object.entries(calls)) {
+    const request = { act: kind, window: page, ...call }
+    assert.equal(await tabled(request), '', `act ${kind} as a page takes it`)
+    await asked(request)
+    for (const [key, v] of Object.entries(value)) {
+      if (key in call || await asked(request) === await asked({ ...request, [key]: v })) continue
+      read++
+      assert.equal(await tabled({ ...request, [key]: v }), '', `A page reads ${key} for act ${kind}, and the table of kinds refuses it there. Add it to the row of ${kind} in KINDS in packages/cli/src/mcp.ts, or to its page row if the helper does not read it for a window`)
+    }
+  }
+  assert.ok(read >= 6, `the page was asked, and read ${read} of the keys it was given`)
+  await rt.session.close()
+})
+
 test('the reported case is refused on every surface: a name beside a type is not an aim, and nothing is typed', async () => {
   const { helper, rt } = await runtime(noApps)
   const args = { act: 'type', window: 11, text: 'Mainland', name: 'Port' }

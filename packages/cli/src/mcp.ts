@@ -706,8 +706,10 @@ function asked(schema: Schema): string {
 /**
  * What each kind of act, verb of an intent and action of the clipboard reads, beside what every one of them takes.
  * The tool knows the other keys and this kind of call would drop them. `meant` is the other tool's word for a key.
+ * `page` has what a kind of act reads on a page alone (toPage), beside its row in `takes`: there the key passes,
+ * and for a window, where the helper would drop it, it is refused like any other the kind does not read.
  */
-const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record<string, readonly string[]>>; meant?: Readonly<Record<string, Readonly<Record<string, string>>>> }>> = {
+export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record<string, readonly string[]>>; page?: Readonly<Record<string, readonly string[]>>; meant?: Readonly<Record<string, Readonly<Record<string, string>>>> }>> = {
   desktop_act: {
     by: 'act',
     takes: {
@@ -715,6 +717,7 @@ const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record<string
       drag: ['target', 'to', 'path', 'button', 'mods'], scroll: ['target', 'dx', 'dy', 'unit'], type: ['target', 'text', 'confirm'],
       keys: ['target', 'keys', 'text', 'mods'], set_value: ['target', 'text', 'confirm'], focus: ['target'],
     } satisfies Record<ActKind, readonly string[]>,
+    page: {} satisfies Partial<Record<ActKind, readonly string[]>>,
   },
   desktop_intent: {
     by: 'verb',
@@ -728,6 +731,8 @@ const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record<string
 }
 
 const given = (args: Args, key: string): boolean => args[key] !== undefined && args[key] !== null
+/** Whether an act is for a page and not a window: method cdp, or a window below zero, as the session routes it. */
+const toPage = (args: Args): boolean => args.method === 'cdp' || Number(args.window) < 0
 
 /** What the helper and the router use for a key that is left out. */
 const DEFAULTS: Readonly<Record<string, unknown>> = { button: 'left', count: 1, unit: 'line', dx: 0, dy: 0, direction: 'down' }
@@ -746,8 +751,8 @@ const idle = (args: Args, key: string): boolean => {
  * the focus. One that asks for nothing is let through as it always was: nothing was lost by dropping it.
  */
 function kindKeys(tool: string, kind: string, args: Args): void {
-  const { by, takes, meant } = KINDS[tool]!
-  const reads = takes[kind]!, some = Object.values(takes).flat()
+  const { by, takes, page = {}, meant } = KINDS[tool]!
+  const reads = [...takes[kind]!, ...(toPage(args) ? page[kind] ?? [] : [])], some = [...Object.values(takes), ...Object.values(page)].flat()
   const stray = Object.keys(args).filter(key => given(args, key) && !idle(args, key) && some.includes(key) && !reads.includes(key))
   if (!stray.length) return
   const suggestions: Record<string, string> = {}
@@ -757,9 +762,11 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
   const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
     if (suggestions[key]) return `${key} (did you mean ${suggestions[key]}?)`
-    const readers = Object.keys(takes).filter(k => takes[k]!.includes(key))
+    // The kinds that read it for a window and a page alike, or failing those the ones that read it for a page.
+    const [both, paged] = [takes, page].map(rows => Object.keys(rows).filter(k => rows[k]!.includes(key))) as [string[], string[]]
+    const readers = both.length ? both : paged
     const aim = tool === 'desktop_act' && key === 'name' && typeof args.name === 'string' ? `, as its action; to aim by name give target ${echo ? JSON.stringify(`name:${args.name}`) : '"name:..."'}` : ''
-    return `${key} (${readers.join(', ')} ${readers.length > 1 ? 'take' : 'takes'} it${aim})`
+    return `${key} (${readers.join(', ')} ${readers.length > 1 ? 'take' : 'takes'} it${both.length ? '' : ' for a page'}${aim})`
   }).join(', ')}. It takes ${accepted.join(', ')}`
   throw new ScreenRefusal('bad_request', Buffer.byteLength(say(true)) > 200 ? say(false) : say(true), { detail: { unknown: stray, suggestions } })
 }
@@ -784,7 +791,7 @@ function actNeeds(args: Args): void {
   // No key at all, left out or as a text with nothing in it, is none on either route: a page pressed nothing and
   // answered done, and the helper was asked, lease and all, for what it refuses.
   if (kind === 'keys' && !has('keys') && !args.text) throw bad('keys needs keys')
-  if (args.method === 'cdp' || Number(args.window) < 0) return
+  if (toPage(args)) return
   const needs = (met: boolean, message: string): void => { if (!met) throw bad(message) }
   switch (kind) {
     case 'press': case 'click': needs(has('target'), `${kind} needs target`); break
