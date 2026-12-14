@@ -21,7 +21,7 @@ import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilitie
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
-import { BLOCKER_BUNDLE_IDS, blockerFromWindow } from '../capabilities/types.ts'
+import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
 import { Leases, type EndReason } from '../leases.ts'
@@ -541,7 +541,10 @@ export interface AppLauncher {
   launch(app: string, options: { activate: boolean }): Promise<void>
   /** Asks the app with this bundle id to quit, without waiting for it: it may stop to ask about unsaved changes. */
   quit?(bundle: string): Promise<void>
-  /** Whether the app with this bundle id is running. Asking does not start it. */
+  /**
+   * Whether the app with this bundle id is running. Asking does not start it. A check that could not be made is not
+   * "not running": it throws a refusal that says so.
+   */
   isRunning?(bundle: string): Promise<boolean>
   /**
    * The names of the apps a person opens that are installed here, without the system's own agents. A name
@@ -567,6 +570,8 @@ const QUIT_TIMEOUT_MS = 3_000
 const APP_POLL_MS = 150
 /** AppKit's out-of-process Open and Save panels: windows of this service, shown under the name of the app that asked. */
 const PANEL_SERVICE_BUNDLE = 'com.apple.appkit.xpc.openandsavepanelservice'
+/** What a caller is told beside a name that found no app: a name does not reach every app on the Mac, and a path does. */
+const BY_PATH = 'An app outside the Applications folders may be found only by the full path of its bundle'
 /** The longest file name and the longest path macOS takes: no app's name, bundle id or path is longer. */
 const APP_NAME_BYTES = 255, APP_PATH_BYTES = 1024
 /** How many of the nearest names a refusal looks up to learn which of them policy lets it name. */
@@ -711,6 +716,29 @@ async function findApp(exec: Run, app: string): Promise<FoundApp | undefined> {
   return { bundle: found.bundle, path: found.path }
 }
 /**
+ * Whether an app runs, for `macLauncher`: `{"running":true}` or `{"running":false}`, from the list of running apps
+ * by bundle id. Like the lookup it runs in `osascript -l JavaScript`, sends no Apple event to any app and resolves
+ * no app, so a bundle id that nothing is filed under is answered as not running, and an answer that is missing or
+ * is something else is known to be a check that failed.
+ */
+const IS_RUNNING = `ObjC.import('AppKit')
+function run(argv) {
+  const running = ObjC.unwrap($.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]))
+  return JSON.stringify({ running: running.length > 0 })
+}`
+/** Whether the app runs, or the refusal for a check that failed: that is not an app that is not running, and is never said as one. */
+async function appRuns(exec: Run, bundle: string): Promise<boolean> {
+  const failed = (why: string, retryable: boolean): ScreenRefusal =>
+    new ScreenRefusal('unavailable', `could not tell whether ${bundle} is running: ${why}`, { retryable, detail: { reason: 'lookup_failed' } })
+  const r = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', IS_RUNNING, '--', bundle])
+  if (r.timedOut) throw failed('the check did not answer in time', true)
+  if (!r.ok) throw failed(r.stderr.split('\n')[0]!.slice(0, 200) || 'the check could not be run', false)
+  let answer: unknown
+  try { answer = JSON.parse(r.stdout) } catch { /* not an answer: said below */ }
+  if (!isObject(answer) || typeof answer.running !== 'boolean') throw failed('the check gave no answer', false)
+  return answer.running
+}
+/**
  * Where the apps a person opens by name are installed, each read with the folders inside it (Utilities): what
  * `installed` lists, for the names a refusal suggests. CoreServices holds over a hundred agents nobody opens by
  * name, so only its own Applications folder and the Finder are taken from it. Launch Services itself finds an app
@@ -747,10 +775,7 @@ export function createMacLauncher(exec: Run = commandRunner()): AppLauncher {
       const r = await exec('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'ignoring application responses', '-e', 'tell application id (item 1 of argv) to quit', '-e', 'end ignoring', '-e', 'end run', bundle])
       if (!r.ok) throw new ScreenRefusal('unavailable', `could not quit ${bundle}: ${r.stderr}`, { detail: { reason: 'quit_failed' } })
     },
-    async isRunning(bundle) {
-      const r = await exec('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'return application id (item 1 of argv) is running', '-e', 'end run', bundle])
-      return r.stdout.trim() === 'true'
-    },
+    isRunning: bundle => appRuns(exec, bundle),
     async installed() {
       const names = new Set<string>()
       const list = async (folder: string, inside: boolean): Promise<void> => {
@@ -779,6 +804,12 @@ const cancelledCall = (): ScreenRefusal => new ScreenRefusal('stopped', 'The cli
 const stopRefuses = (actionClass: ActionClass): boolean => isActClass(actionClass) || actionClass === 'clipboard'
 /** What a caller is told while the person has everything stopped, in the helper's own words. */
 const allStopped = (): ScreenRefusal => new ScreenRefusal('stopped', 'Screen control is stopped. The user can re-arm it', { retryable: false, detail: { reason: 'all_stopped' } })
+/**
+ * What a caller is told while the screen is locked about a change that does not pass through the helper: the
+ * helper's own words, and the flag its refusal of an act has. Nothing was sent, and the same call works once a
+ * person has unlocked the screen.
+ */
+const screenLocked = (): ScreenRefusal => new ScreenRefusal('locked', blockerMessage('locked'), { retryable: true, detail: { reason: 'locked' } })
 /** A wait. It ends at once, as `stopped`, when the call it is part of is cancelled. */
 const sleep = (ms: number): Promise<void> => new Promise((resolve, reject) => {
   const cancelled = calls.getStore()?.cancelled
@@ -1264,13 +1295,20 @@ export class DesktopSession {
    * The refusal for an app the launcher does not know, with the closest installed apps when the launcher can list
    * them. An app that policy hides is never named: the nearest names are looked up, and only those whose bundle
    * may be seen are kept, three at most.
+   *
+   * A name or a bundle id finds an app that Launch Services has on file, or one that is running. An app in a folder
+   * Launch Services does not look in may be on neither list and be there all the same. So a name that found nothing
+   * is not said to be an app that does not exist: the refusal says that none was found, and that such an app is
+   * found by its path. A path was looked for where it is, and gets the plain answer.
    */
   private async noSuchApp(launcher: AppLauncher, app: string): Promise<ScreenRefusal> {
     const near = closestApps(appNameOf(app), await launcher.installed?.().catch(() => []) ?? []).slice(0, SUGGESTION_LOOKUPS)
     const bundles = await Promise.all(near.map(name => launcher.bundleOf(name).catch(() => undefined)))
     const closest = near.filter((_, i) => bundles[i] && this.policy.access(bundles[i]) !== 'hidden').slice(0, 3)
     const meant = closest.length > 1 ? `${closest.slice(0, -1).join(', ')} or ${closest.at(-1)}` : closest[0]
-    return new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac${meant ? `. Did you mean ${meant}?` : ''}`, { detail: { reason: 'no_such_app', ...(meant ? { closest } : {}) } })
+    const byPath = app.startsWith('/'), asked = meant ? `. Did you mean ${meant}?` : ''
+    const message = byPath ? `there is no app named ${app} on this Mac${asked}` : `no app named ${app} was found on this Mac${asked || '.'} ${BY_PATH}`
+    return new ScreenRefusal('unavailable', message, { detail: { reason: 'no_such_app', ...(meant ? { closest } : {}) } })
   }
 
   /**
@@ -1669,6 +1707,10 @@ export class DesktopSession {
    * `quit` is false, `timedOut` is set, and `windows` holds what it shows (the sheet, or the Save panel macOS runs
    * for it) so the caller can answer it. An app that was not running is `quit: true` at once.
    *
+   * Whether the app runs is asked before it is asked to quit. If that cannot be found out the call is refused and
+   * nothing is sent: a check that failed is not an app that is not running. Once the app was asked, a look that
+   * fails is tried again until the deadline, and a call that could never look ends as `inconclusive`.
+   *
    * Quitting an app on the `sensitiveBundles` list is `act.sensitive`, as opening it is: the agent behind a system
    * prompt is one by default, and quitting it would dismiss the prompt.
    */
@@ -1701,11 +1743,30 @@ export class DesktopSession {
       this.record('screen.quit', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app } })
       throw error
     }
+    // The app has been asked. From here a look that fails is no answer, and it does not stand in for what was done:
+    // the app is looked at again until a look succeeds or the time is up. Windows that are listed are an answer
+    // whatever else failed, since the app is there. No window is one only from a launcher that cannot say whether
+    // the app runs, or beside its answer: a check of the process that failed leaves that open.
+    const after = async (): Promise<{ running?: boolean; windows: WindowInfo[]; unread?: unknown }> => {
+      let running: boolean | undefined, unread: unknown
+      try { running = await launcher.isRunning?.(bundle) } catch (error) { unread = error }
+      try {
+        const windows = await this.appWindows(bundle, app, launcher, hosts, running !== undefined)
+        return { ...(running !== undefined ? { running } : {}), windows, ...(unread !== undefined && !windows.length ? { unread } : {}) }
+      } catch (error) { return { windows: [], unread: unread ?? error } }
+    }
     const deadline = Date.now() + Math.max(0, request.timeoutMs ?? QUIT_TIMEOUT_MS)
-    let state = await read()
-    while (there(state) && Date.now() < deadline) {
+    let state = await after()
+    while ((state.unread !== undefined || there(state)) && Date.now() < deadline) {
       await sleep(Math.min(APP_POLL_MS, Math.max(1, deadline - Date.now())))
-      state = await read()
+      state = await after()
+    }
+    if (state.unread !== undefined) {
+      // Neither the launcher nor the window list could say what became of the app. It was asked, so this is not
+      // the refusal of a call that did nothing, and it is not the answer that the app has gone or is still there.
+      const why = state.unread instanceof Error ? state.unread.message : String(state.unread)
+      this.record('screen.quit', caller, { actionClass, bundle, effect: 'unknown', reason: 'the app was asked to quit and could not be looked at afterwards', detail: { app } })
+      throw new ScreenRefusal('inconclusive', `${app} was asked to quit, and whether it has gone could not be checked: ${why.replace(/\.\s*$/, '')}. List its windows before asking it again`, { retryable: false, detail: { reason: 'quit_unchecked' } })
     }
     const still = there(state)
     this.record('screen.quit', caller, { actionClass, bundle, effect: still ? 'failed' : 'ok', ...(still ? { reason: 'the app was still there at the deadline' } : {}), detail: { app, ...(state.running !== undefined ? { running: state.running } : {}), windows: state.windows.map(w => w.window) } })
@@ -1782,17 +1843,22 @@ export class DesktopSession {
     if (helper?.connected && helper.hello?.armed === false) throw allStopped()
   }
   /**
-   * Starting and quitting an app go through the host, so no helper refuses them after a stop. They are refused here:
-   * for a caller the person stopped, for a call its client cancelled, and for everyone while the helper says that
-   * everything is stopped. No helper, or one that cannot be reached, has no stop to keep.
+   * Starting and quitting an app go through the host, so no helper refuses them after a stop or while the screen is
+   * locked. They are refused here: for a caller the person stopped, for a call its client cancelled, and for
+   * everyone while the helper says that everything is stopped or that the screen is locked. No helper, or one that
+   * was never reached, has no stop to keep, and nothing here says whether the screen is locked then.
    */
   private async launchStop(caller: Caller): Promise<void> {
     const stop = this.stopOf(caller)
     if (stop) throw stop
-    // The hello a connection opens with says whether everything is stopped, and the helper's events keep it current.
+    // The hello a connection opens with says whether everything is stopped and whether the screen is locked, and
+    // the helper's events keep both current. What a helper said last stands while it cannot be reached: a screen
+    // that was locked is not taken to be unlocked on no word at all.
     const port = this.registry.helper?.port
     if (port && !port.state().connected) await port.connect?.().catch(() => false)
-    if (port?.state().hello?.armed === false) throw allStopped()
+    const hello = port?.state().hello
+    if (hello?.armed === false) throw allStopped()
+    if (hello?.locked === true) throw screenLocked()
   }
   /** Why input under these leases is over, when the person's stop, the client's cancel or the foreground limit ended it. */
   private whyEnded(caller: Caller, leases: (Lease | undefined)[]): ScreenRefusal | undefined {
