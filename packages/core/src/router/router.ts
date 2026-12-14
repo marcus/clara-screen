@@ -532,7 +532,7 @@ export class IntentRouter {
     // A name that is not in its menu is not there: the walk's own words say so, and what the menu has instead.
     const missing = (thrown: unknown): Outcome => {
       if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'stale_ref' || typeof thrown.detail?.missing !== 'string') throw thrown
-      return fail('not_found', thrown.message, { detail: thrown.detail })
+      return { ok: false, code: 'not_found', message: thrown.message, retryable: false, detail: thrown.detail }
     }
     // The path's last item was pressed and the press was not confirmed: the walk says so (delivery_unknown). The
     // command may have run, so the intent ends there, and no other route walks the path to press it a second time.

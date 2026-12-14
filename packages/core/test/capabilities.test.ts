@@ -598,9 +598,10 @@ test('ax acts go through accessibility, and a menu path presses only its last it
   assert.deepEqual(port.of('ax_tree').map(t => [t.menubar, t.ref ?? null, t.max_depth, t.fresh, t.query ?? null]),
     [[true, null, 1, true, null], [true, 'm10', 2, true, null], [true, 'm14', 2, true, null], [true, 'm16', 2, true, null]],
     'one fresh read a level and one of the last item, which has no menu under it: no search over the whole bar')
-  await assert.rejects(ax.menu(11, []), refusal('bad_request'))
-  await assert.rejects(ax.menu(11, ['File', ' ']), refusal('bad_request'))
-  await assert.rejects(ax.menu(11, ['File', '...']), refusal('bad_request'))
+  for (const path of [[], ['File', ' '], ['File', '...']]) {
+    await assert.rejects(ax.menu(11, path), (error: unknown) => stopped('bad_request', { reason: 'nameless', path, pressed: false }, path.length ? /^every item of a menu path needs a name$/ : /^a menu path needs at least one item$/)(error)
+      && (error as ScreenRefusal).retryable === false)
+  }
 })
 
 test('a menu path looks each name up under the item before it, not over the whole menu bar', async () => {
@@ -643,12 +644,12 @@ test('a name missing halfway down a menu path presses nothing and says what the 
   const port = menuPort()
   const ax = walker(port)
   const typo = ['Format', 'Colunm', 'Width…']
-  await assert.rejects(ax.menu(11, typo), stopped('stale_ref', { reason: 'missing', path: typo, index: 1, found: ['Format'], missing: 'Colunm', available: ['Cells…', 'Column', 'Row Height'], pressed: false },
-    /^no menu item "Colunm" in Format; its items are in detail\.available\. Nothing was pressed\.$/))
+  await assert.rejects(ax.menu(11, typo), (error: unknown) => stopped('stale_ref', { reason: 'missing', path: typo, index: 1, found: ['Format'], missing: 'Colunm', available: ['Cells…', 'Column', 'Row Height'], pressed: false },
+    /^no menu item "Colunm" in Format; its items are in detail\.available\. Nothing was pressed\.$/)(error) && (error as ScreenRefusal).retryable === false)
   // A path that goes on past a command.
   const past = ['format', 'cells', 'Border']
-  await assert.rejects(ax.menu(11, past), stopped('stale_ref', { reason: 'missing', path: past, index: 2, found: ['Format', 'Cells…'], missing: 'Border', available: [], pressed: false },
-    /^no menu item "Border" in Format > Cells…: "Cells…" has no submenu\. Nothing was pressed\.$/))
+  await assert.rejects(ax.menu(11, past), (error: unknown) => stopped('stale_ref', { reason: 'missing', path: past, index: 2, found: ['Format', 'Cells…'], missing: 'Border', available: [], pressed: false },
+    /^no menu item "Border" in Format > Cells…: "Cells…" has no submenu\. Nothing was pressed\.$/)(error) && (error as ScreenRefusal).retryable === false)
   assert.deepEqual(acts(port), [])
 })
 
@@ -738,8 +739,8 @@ test('a disabled item on a menu path is not pressed, and the refusal names that 
   const path = ['Format', 'Column', 'Width…']
   const leaf = menuPort(BAR.replace('"Width…" cancel,press,pick', '"Width…" cancel,press,pick disabled'))
   await assert.rejects(walker(leaf).menu(11, path, { lease: 'L1' }), (error: unknown) => stopped('needs_foreground', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', pressed: false },
-    /^menu item "Format > Column > Width…" is disabled; an app in the background disables some of its menu items\. Nothing was pressed\.$/)(error)
-    && (error as ScreenRefusal).retryable === true)
+    /^menu item "Format > Column > Width…" is disabled; an app in the background disables some of its menu items, so choose the path with strategy foreground\. Nothing was pressed\.$/)(error)
+    && (error as ScreenRefusal).retryable === false, 'the same path gets the same answer until the app is in front, and the words name that way on')
   assert.deepEqual(acts(leaf), [], 'neither the disabled item nor the menus above it')
 
   // A disabled submenu stops the path there: nothing under it is read.
@@ -791,9 +792,10 @@ test('a menu that lists nothing until it opens is opened to be read, and closed 
   // In the background a press can open nothing. With the app in front the same is a missing item.
   const shut = scene(false)
   await assert.rejects(shut.ax.menu(11, path), (error: unknown) => stopped('needs_foreground', { reason: 'empty', path, index: 2, found: ['File', 'Open Recent'], pressed: false, opened: ['File > Open Recent'], closed: true },
-    /^File > Open Recent lists no items, opened or closed; an app in the background does not always fill its menus\./)(error) && (error as ScreenRefusal).retryable === true)
+    /^File > Open Recent lists no items, opened or closed; an app in the background does not always fill its menus, so choose the path with strategy foreground\. No command was pressed\./)(error) && (error as ScreenRefusal).retryable === false)
   assert.deepEqual(acts(shut.port), ['press:m3'], 'nothing reads open, so nothing is cancelled')
-  await assert.rejects(scene(false).ax.menu(11, path, { front: true }), stopped('stale_ref', { reason: 'missing', path, index: 2, found: ['File', 'Open Recent'], missing: 'fares.txt', available: [], pressed: false, opened: ['File > Open Recent'], closed: true }))
+  await assert.rejects(scene(false).ax.menu(11, path, { front: true }), (error: unknown) => stopped('stale_ref', { reason: 'missing', path, index: 2, found: ['File', 'Open Recent'], missing: 'fares.txt', available: [], pressed: false, opened: ['File > Open Recent'], closed: true })(error)
+    && (error as ScreenRefusal).retryable === false)
 
   // A press that is refused opened nothing: its refusal is passed on as it came, and there is nothing to cancel.
   const refused = scene(false, new ScreenRefusal('policy_denied', 'not allowed here'))

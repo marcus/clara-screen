@@ -429,7 +429,7 @@ test('a menu path is resolved under each parent on every route, and a name that 
   b.desktop.onAct = f => { if (f.act === 'focus') forward = true; return { method_used: f.method, ...(f.act === 'focus' ? { took_focus: true } : {}) } }
   const recovered = await b.router.menu(MAIL, path)
   assert.deepEqual([recovered.ok, recovered.backendUsed, recovered.triedBackends], [true, 'foreground', ['ax', 'foreground']])
-  assert.deepEqual([recovered.attempts[0]!.code, recovered.attempts[0]!.message], ['needs_foreground', 'menu item "Format > Column > AutoFit Selection" is disabled; an app in the background disables some of its menu items. Nothing was pressed.'])
+  assert.deepEqual([recovered.attempts[0]!.code, recovered.attempts[0]!.message], ['needs_foreground', 'menu item "Format > Column > AutoFit Selection" is disabled; an app in the background disables some of its menu items, so choose the path with strategy foreground. Nothing was pressed.'])
   assert.deepEqual(refs(b.desktop), [`focus:foreground:${MAIL}`, 'press:ax:m24'])
 
   // Two items of one menu have the title. The request is what is wrong, so nothing comes forward to try again.
@@ -484,7 +484,7 @@ test('a menu path is resolved under each parent on every route, and a name that 
     let checks = 0
     const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
     const typo = await e.router.run({ verb: 'menu', window: MAIL, path: ['Format', name, 'AutoFit Selection'] }, { verify })
-    assert.deepEqual([typo.ok, typo.triedBackends, typo.error?.code, typo.verification], [false, ['ax'], 'not_found', undefined])
+    assert.deepEqual([typo.ok, typo.triedBackends, typo.error?.code, typo.error?.retryable, typo.verification], [false, ['ax'], 'not_found', false, undefined])
     assert.equal(typo.error?.message, `no menu item "${name}" in Format; its items are in detail.available. Nothing was pressed.`)
     assert.deepEqual(typo.error?.detail, { reason: 'missing', path: ['Format', name, 'AutoFit Selection'], index: 1, found: ['Format'], missing: name, available: ['Column', 'Row Height'], pressed: false })
     assert.deepEqual(typo.attempts.map(a => [a.backend, a.code, a.message]), [['ax', 'not_found', typo.error?.message]])
@@ -546,7 +546,8 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   // Pinned to accessibility it stays in the background and says what it needs.
   const pinned = scene(true)
   const refused = await pinned.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'], strategy: 'ax' })
-  assert.deepEqual([refused.ok, refused.error?.code, refused.error?.detail?.reason], [false, 'needs_foreground', 'disabled'])
+  assert.deepEqual([refused.ok, refused.error?.code, refused.error?.retryable, refused.error?.detail?.reason], [false, 'needs_foreground', false, 'disabled'])
+  assert.match(refused.error!.message, /, so choose the path with strategy foreground\. Nothing was pressed\.$/)
   assert.deepEqual(pinned.acts(), [], 'nothing came forward, and nothing was pressed')
 
   // While the person is working the foreground is not ours to take: no focus is sent at all.

@@ -242,23 +242,23 @@ class MenuStop {
   readonly code: ScreenErrorCode
   readonly message: string
   readonly detail: Record<string, unknown>
-  readonly retryable?: boolean
-  constructor(code: ScreenErrorCode, message: string, detail: Record<string, unknown>, retryable?: boolean) {
-    this.code = code; this.message = message; this.detail = detail
-    if (retryable !== undefined) this.retryable = retryable
+  /** Whether the same path may work when it is sent again as it is: only for a read that ran out of time. */
+  readonly retryable: boolean
+  constructor(code: ScreenErrorCode, message: string, detail: Record<string, unknown>, retryable: boolean) {
+    this.code = code; this.message = message; this.detail = detail; this.retryable = retryable
   }
   /** The refusal a caller gets. `after` says what was opened to be read, and `aside` is the same for the detail. */
   refusal(after?: string, aside?: Record<string, unknown>): ScreenRefusal {
-    return new ScreenRefusal(this.code, `${this.message}. ${after ? `No command was pressed. ${after}.` : 'Nothing was pressed.'}`, {
-      ...(this.retryable !== undefined ? { retryable: this.retryable } : {}), detail: { ...this.detail, pressed: false, ...aside },
-    })
+    return new ScreenRefusal(this.code, `${this.message}. ${after ? `No command was pressed. ${after}.` : 'Nothing was pressed.'}`,
+      { retryable: this.retryable, detail: { ...this.detail, pressed: false, ...aside } })
   }
 }
 
 /** A path has names, and each name a title to look up: refused before anything is read. */
 function checkNames(path: readonly string[]): void {
-  if (!path.length) throw new ScreenRefusal('bad_request', 'a menu path needs at least one item')
-  if (path.some(name => !withoutEllipsis(menuTitle(name)))) throw new ScreenRefusal('bad_request', 'every item of a menu path needs a name')
+  const refused = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message, { retryable: false, detail: { reason: 'nameless', path: [...path], pressed: false } })
+  if (!path.length) throw refused('a menu path needs at least one item')
+  if (path.some(name => !withoutEllipsis(menuTitle(name)))) throw refused('every item of a menu path needs a name')
 }
 
 export class AxBackend implements CapabilityBackend {
@@ -333,7 +333,8 @@ export class AxBackend implements CapabilityBackend {
    *   - the path ends at a menu, not a command: `bad_request` (`submenu`), its items in detail.available. It is not
    *     opened: an open menu left on screen takes the next keys and clicks
    *   - an item is disabled: `needs_foreground` (`disabled`), because macOS disables some items while their app is
-   *     in the background and a caller may bring it forward; `unavailable` when it already is in front
+   *     in the background, and the refusal names the way on, strategy foreground; `unavailable` when it already is
+   *     in front
    *   - a menu was not read whole: `timeout` (`slow`) when the app took too long, to be tried again, and
    *     `bad_request` (`truncated`) when it holds more than one read lists
    *   - the Apple menu and the Services menu: `bad_request`. Their items are the Mac's (Restart, Shut Down, Log Out)
@@ -343,6 +344,9 @@ export class AxBackend implements CapabilityBackend {
    * detail.found has the titles resolved before the stop, detail.pressed is false, and detail.opened and
    * detail.closed are there when a menu was opened to be read. A menu's items are listed once, in detail and not
    * in the message, and not at all for a menu that names what the owner has open (see holds): detail.withheld.
+   * Every one of them names its reason and says whether the same path may be sent again as it is: only where a
+   * read ran out of time or an opening press was not confirmed. The rest are not retryable, and their words name
+   * what to do instead.
    *
    * The press of the last item is the command, and it goes out once. When it was not confirmed (mayHaveRun) the
    * refusal keeps the helper's code and says that the command may have run: detail.reason `delivery_unknown`, not
@@ -370,8 +374,8 @@ export class AxBackend implements CapabilityBackend {
         const menu = titles(walk.items), index = walk.items.length, base = { path: [...path], index, found: walk.items.map(i => i.label) }
         if (opened.includes(menu)) {
           throw front
-            ? new MenuStop('stale_ref', `no menu item "${path[index]}" in ${menu}: it lists no items, opened or closed`, { reason: 'missing', ...base, missing: path[index], available: [] })
-            : new MenuStop('needs_foreground', `${menu} lists no items, opened or closed; an app in the background does not always fill its menus`, { reason: 'empty', ...base }, true)
+            ? new MenuStop('stale_ref', `no menu item "${path[index]}" in ${menu}: it lists no items, opened or closed`, { reason: 'missing', ...base, missing: path[index], available: [] }, false)
+            : new MenuStop('needs_foreground', `${menu} lists no items, opened or closed; an app in the background does not always fill its menus, so choose the path with strategy foreground`, { reason: 'empty', ...base }, false)
         }
         bar = walk.items[0]!.label
         opening = menu
@@ -448,7 +452,7 @@ export class AxBackend implements CapabilityBackend {
         const held = await this.holds(window, items, pool), under = items.at(-1)?.ref
         // The ref of the item the menu is under goes along when the menu has to be read to see all of it.
         throw new MenuStop('stale_ref', `no menu item "${name}" in ${where}; ${said(held, under)}`,
-          { reason: 'missing', ...base, missing: name, ...held, ...(under && ('withheld' in held || held.more) ? { ref: under } : {}) })
+          { reason: 'missing', ...base, missing: name, ...held, ...(under && ('withheld' in held || held.more) ? { ref: under } : {}) }, false)
       }
       if (matches.length > 1) {
         const candidates = matches.map(m => ({ ref: m.ref, label: m.label, position: pool.indexOf(m) + 1, ...(m.disabled ? { disabled: true } : {}) }))
@@ -462,7 +466,7 @@ export class AxBackend implements CapabilityBackend {
       if (item.disabled) {
         throw front
           ? new MenuStop('unavailable', `menu item "${titles(items)}" is disabled with the app in front, so that is the app's own state (nothing selected, nothing to undo)`, { reason: 'disabled', ...base, item: item.label, front: true }, false)
-          : new MenuStop('needs_foreground', `menu item "${titles(items)}" is disabled; an app in the background disables some of its menu items`, { reason: 'disabled', ...base, item: item.label }, true)
+          : new MenuStop('needs_foreground', `menu item "${titles(items)}" is disabled; an app in the background disables some of its menu items, so choose the path with strategy foreground`, { reason: 'disabled', ...base, item: item.label }, false)
       }
       level = await this.menuLevel(window, item)
       const last = index === path.length - 1
@@ -485,7 +489,7 @@ export class AxBackend implements CapabilityBackend {
       }
       if (!level.items.length) {
         throw new MenuStop('stale_ref', `no menu item "${path[index + 1]}" in ${titles(items)}: "${item.label}" has no submenu`,
-          { reason: 'missing', path: [...path], index: index + 1, found: items.map(i => i.label), missing: path[index + 1], available: [] })
+          { reason: 'missing', path: [...path], index: index + 1, found: items.map(i => i.label), missing: path[index + 1], available: [] }, false)
       }
     }
     return { items }
