@@ -133,6 +133,13 @@ final class FakeMac: Platform {
   var parents: [String: String] = [:]
   func parent(_ e: String) -> String? { parents[e] }
   func children(_ e: String) -> [String] { parents.filter { $0.value == e }.map(\.key).sorted() }
+  /// How often each element was glanced at. A look over a whole page glances at the page once.
+  var glanced: [String: Int] = [:]
+  func glance(_ e: String) -> (role: String, name: String, children: [String])? {
+    glanced[e, default: 0] += 1
+    guard let i = info(e) else { return nil }
+    return (i.role, i.label.isEmpty && i.role == "AXStaticText" ? i.value ?? "" : i.label, children(e))
+  }
   /// What a control names as its own elsewhere in the tree: a combo box's list (aria-controls).
   var linked: [String: [String]] = [:]
   func linkedElements(_ e: String) -> [String] { linked[e] ?? [] }
@@ -257,9 +264,11 @@ final class FakeMac: Platform {
   var selectionResult: AXOutcome = .unsupported("no selection write")
   /// Fields that store line ends as \n, as many text views do.
   var storesNewlines = false
+  /// The field answers a selection write with ok and keeps what it held, as a WebKit page's field does.
+  var ignoresSelectionWrite = false
   func replaceTextViaSelection(_ e: String, _ s: String) -> AXOutcome {
     log.append("replace-selection \(e) \(s)")
-    if selectionResult == .ok { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
+    if selectionResult == .ok, !ignoresSelectionWrite { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
     return selectionResult
   }
   /// The window each element says it is in; absent means it cannot say.

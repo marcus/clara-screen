@@ -91,10 +91,19 @@ public protocol OptionDriver: AnyObject {
   func open() throws -> Bool
   /// How this driver opened the control; "" when it did not.
   var opened: String { get }
-  /// Why the list was left closed although it could be opened: opening it takes the keyboard and this call may not.
+  /// Why the list was left as it is although more could be done with the window in front: opening it takes the
+  /// keyboard of the whole desktop, or the keyboard focus it needs would bring the app to the front.
   var heldBack: ScreenError? { get }
-  /// Types into the control's own text field, as a combo box's filter. Never into a closed list: keys there move
-  /// through its options. How it was typed, or nil when nothing here takes typing.
+  /// Why nothing was listed for the text although the field holds it. Said where no option could be read at all.
+  var unlisted: ScreenError? { get }
+  /// The refusal for a text that went into the control's field in this call, in a way the field's app hears as
+  /// typing, and for which the control listed nothing. nil where the text did not go in or is no longer there.
+  /// It ends the choice before `heldBack` is looked at: with the window in front the same text would go into the
+  /// same field.
+  var listedNothing: ScreenError? { get }
+  /// Types into the control's own text field, as a combo box's filter: by a write the field's app enters as typing
+  /// where there is one, else by keys. Never into a closed list: keys there move through its options. How it was
+  /// typed, or nil when nothing here takes typing.
   func filter(_ text: String) throws -> String?
   /// Chooses the option at `index` of the last `options()` in one step that can land on no other option, and sends
   /// such a step once. Returns how it was chosen.
@@ -115,6 +124,8 @@ public extension OptionDriver {
   func shown() -> String { current() }
   var complete: Bool { true }
   var truncated: Bool { !complete }
+  var unlisted: ScreenError? { nil }
+  var listedNothing: ScreenError? { nil }
   func isDisabled(_ index: Int) -> Bool { false }
 }
 
@@ -212,9 +223,9 @@ public enum OptionFlow {
   /// is in a list that was read in part, where a text that is part of a name cannot be shown to fit one option only.
   /// "No such option" is said only of a list that was read to its end.
   ///
-  /// What a refusal promises: `retryable` is true only where nothing at all was sent and the same call may work if
-  /// sent again; every refusal that sent no option carries a reason; and one that follows a step that may have
-  /// chosen is `delivery_unknown`.
+  /// What a refusal promises: `retryable` is true only where nothing at all was sent, and either the same call may
+  /// work if sent again or the same act works with the window in front (`needs_foreground`); every refusal that
+  /// sent no option carries a reason; and one that follows a step that may have chosen is `delivery_unknown`.
   public static func run(_ d: any OptionDriver, want: String, exact: Bool = false, waitMs: Int = 1500) throws -> Outcome {
     let was = d.current()      // the option the control reads as chosen
     let showed = d.shown()     // what it shows, the text of a field included
@@ -262,13 +273,16 @@ public enum OptionFlow {
         end.append("The option may have been chosen: it was sent once and is not sent again. Read the control before choosing again.")
       } else {
         // No option was sent. The refusal says why in a word, and says "send the same call again" only where nothing
-        // at all went out and the same call may then work. A refusal of another kind (a lease, a lock) keeps what
-        // it says of itself.
+        // at all went out and the same call may then work, or the same act works with the window in front. A
+        // refusal of another kind (a lease, a lock) keeps what it says of itself.
         let own = e.code == .failed || e.code == .needsForeground || e.code == .userActive
         let reason = e.extra["reason"] as? String ?? (e.code == .userActive ? "user_active" : e.code == .needsForeground ? "key_window" : "not_chosen")
         if own {
           e.extra["reason"] = reason
-          e.retryable = e.retryable != false && !d.touched && again.contains(reason)
+          // `needs_foreground` that sent nothing keeps the flag of its kind: the same act works with the window in
+          // front. Not where a window in the way holds the keyboard, which it does in front as well.
+          let inFront = e.code == .needsForeground && e.extra["blocked_by"] == nil
+          e.retryable = e.retryable != false && !d.touched && (again.contains(reason) || inFront)
         }
         if now != showed {
           e.extra["value_after"] = cut(now, maxText, bytes: maxBytes)
@@ -294,8 +308,13 @@ public enum OptionFlow {
       typed = how
       found = look(waitMs)
     }
-    // The list could not be looked at from here: that, not "no such option", is the answer.
-    if found.hit == .none, let why = d.heldBack { throw leaving(why) }
+    // The text went into the control's field and the control listed nothing for it: that is the answer, and the
+    // choice ends here. What was held back for a call with the window in front would put the same text into the
+    // same field there.
+    if found.hit == .none, found.options.isEmpty, typed != nil, let why = d.listedNothing { throw leaving(why) }
+    // The list could not be looked at from here: that, not "no such option", is the answer. Not where a list was
+    // read after all: then what it offers is the answer.
+    if found.hit == .none, found.options.isEmpty, let why = d.heldBack { throw leaving(why) }
 
     let wanted = short(want)
     /// A text that does not single out one option is refused with the options it fits, as candidates.
@@ -332,7 +351,10 @@ public enum OptionFlow {
       // "No such option" is said only of a list that was read to its end. One that could not be read, or was read
       // in part, may hold the option: that is what the refusal says, with what was read.
       if found.options.isEmpty {
-        throw leaving(ScreenError(.failed, what + ": the control listed no options, so what it offers could not be read",
+        // The field held the text before this call wrote it there, and no list came up for it: that is what is in
+        // the way, and it has a way on of its own.
+        if let why = d.unlisted { throw leaving(why) }
+        throw leaving(ScreenError(.failed, what + ": the control listed no options, so what it offers could not be read. Open the control with a press or a click, read the window, and press the option by its ref",
                                   extra: ["reason": "options_unread", "options": offered.data, "read": 0]))
       }
       if !d.complete {
@@ -426,8 +448,9 @@ private let menuRoles: Set<String> = ["AXPopUpButton", "AXMenuButton", "AXComboB
 ///
 /// Options are read from, in order: the control's own menu items (a pop-up button can list them while closed); the
 /// control's own rows when it is a list; a list inside it or one it names as its own (aria-controls, aria-owns); a
-/// menu that opened on the app during this call; and, in a page, a list that came up since the control was opened,
-/// or where none did, what appeared since then that carries the wanted text.
+/// menu that opened on the app during this call; and, in a page, a list that came up since the control was opened.
+/// From nothing else: an option is something the control offers in a list or a menu. Text in the page that holds
+/// the wanted words is not one, however lately it appeared.
 final class AXOptionDriver<P: Platform>: OptionDriver {
   /// What the runner lends: its guards and its senders. Every sender checks the lease and the user's own input first.
   struct Hooks {
@@ -490,12 +513,29 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   /// The text field that took the keyboard focus when this call opened the list: a dropdown's own search field.
   private var searchField: P.Element?
   private var typedInto: (field: P.Element, old: String)?
+  /// Why nothing was listed for the text: the field held it before this call wrote it there.
+  private(set) var unlisted: ScreenError?
+  /// The field this call put its text into in a way the field's app hears as typing, and that text.
+  private var heard: (field: P.Element, text: String)?
+  /// The text is in that field still and nothing was listed for it. With the window in front the same text would
+  /// be typed into the same field, so the refusal names that call only for a list that comes up nowhere else.
+  var listedNothing: ScreenError? {
+    guard let heard, Runner<P>.sameText(platform.value(heard.field) ?? "", heard.text) else { return nil }
+    let lists = "the \(AXTree.shortRole(role)) listed nothing for it"
+    let why = foreground
+      ? "the text was typed into the field with the window in front, and \(lists). Open the control with a press or a click, read the window, and press the option by its ref"
+      : "the text went into the field, and \(lists). Most likely it offers nothing for this text: read the window, or send another text. If its list comes up only with the window in front, send choose again with method foreground"
+    return ScreenError(.failed, "no option matches \"\(OptionFlow.short(heard.text))\": \(why)", retryable: false, extra: ["reason": "nothing_listed", "read": 0])
+  }
   private var page: P.Element?
-  private var baseline: Set<P.Element>?
-  private var listsAtStart: Set<P.Element> = []
+  /// The lists that were showing in the page before this call opened the control, and what each read as (its role,
+  /// its name and where it starts). nil until the page was looked over to its end.
+  private var listsAtStart: (elements: Set<P.Element>, reads: Set<String>)?
   /// The lists that came up in the page since this call opened the control.
   private var pageLists: [P.Element] = []
-  private var wideLooks = 0
+  /// How often the page was looked over since this call last did something that can bring a list up, the flow's
+  /// pauses so far, and the pause at which the next look is due.
+  private var looks = 0, pauses = 0, nextLook = 0
   /// This call typed into the control: that moves a list's highlight, and many lists mark the highlighted row as
   /// selected.
   private var stirred = false
@@ -509,20 +549,25 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     labelAtStart = info.label
     let value = platform.value(element) ?? ""
     shownAtStart = !value.isEmpty ? value : (AXTree.textRoles.contains(info.role) || info.secure ? "" : info.label)
-    // The platform's own check walks a few parents only; a control deep in a page is still in the page.
-    var web = platform.isInsideWebArea(element)
-    var cur = platform.parent(element)
-    for _ in 0..<60 where !web {
-      guard let c = cur else { break }
-      if platform.glance(c)?.role == "AXWebArea" { web = true }
-      cur = platform.parent(c)
-    }
-    inWeb = web
+    inWeb = Self.isInPage(platform, element)
     menuAtStart = platform.openMenu(window: window)
     focusAtStart = platform.focusedElement(pid: window.pid)
   }
 
-  func pause(_ ms: Int) { platform.pause(Double(ms) / 1000) }
+  /// Whether an element is in a web page. The platform's own check walks a few parents only; a control deep in a
+  /// page is still in the page.
+  private static func isInPage(_ platform: P, _ e: P.Element) -> Bool {
+    if platform.isInsideWebArea(e) { return true }
+    var cur = platform.parent(e)
+    for _ in 0..<60 {
+      guard let c = cur else { return false }
+      if platform.glance(c)?.role == "AXWebArea" { return true }
+      cur = platform.parent(c)
+    }
+    return false
+  }
+
+  func pause(_ ms: Int) { pauses += 1; platform.pause(Double(ms) / 1000) }
 
   var complete: Bool { !cut }
   var truncated: Bool { stopped }
@@ -579,6 +624,37 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private func needsFront(_ why: String) -> ScreenError {
     ScreenError(.needsForeground, "\(why); its list opens as a menu that takes the whole desktop's keyboard, so it is left closed in the background. Send choose again with method foreground.",
                 extra: ["reason": "opens_menu"])
+  }
+
+  /// Whether a keyboard focus written to `e` now would bring its app to the front. A browser on WebKit activates
+  /// itself when a field of its page is given the focus through accessibility, so in the background such a field
+  /// is left without it. A field is one of a WebKit page where it is in a web area and does not list ChromeAXNodeId
+  /// among its attributes, as every element of a Chromium page does. Those, and an app's own fields, take the
+  /// focus where they are. So does any field of a window that is in front already: there is no front left to take.
+  private func focusTakesFront(_ e: P.Element) -> Bool {
+    guard !foreground else { return false }
+    if platform.focusedPid() == w.pid, platform.focusedWindow(pid: w.pid) == w.id { return false }
+    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
+    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId")
+  }
+
+  /// The refusal for a list that did not come up without the keyboard focus, where that focus was not written. It
+  /// says what was held back and nothing about what else went out: the flow adds that.
+  private func needsFrontToFocus() -> ScreenError {
+    ScreenError(.needsForeground, "the options of this \(AXTree.shortRole(role)) could not be read in the background: no list came up for it, and what is left is to give its field the keyboard focus. "
+                  + "Written to a field of this page from the background, that brings \(w.app) to the front, so it was not written. Send choose again with method foreground.",
+                extra: ["reason": "takes_front"])
+  }
+
+  /// Whether a value written to `e` now is typed by its page into `e` itself. A browser on WebKit hands a value
+  /// written to a field of its page to the page's editor, which clears and types into the field that has the page's
+  /// focus: the page hears that as it hears keys, and it takes no key, no keyboard focus and no window in front. So
+  /// only a field of a WebKit page that says it has the focus. Written to any other field, the text would be typed
+  /// into the one that has it, or nowhere. A Chromium page sets the value and reports a finished change with it,
+  /// as when a field is left, and a page may act on that: its field is typed into by keys instead.
+  private func entersValueAsTyping(_ e: P.Element) -> Bool {
+    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
+    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId") && platform.state(e)?.focused == true
   }
 
   /// Whether the options were read from rows that have a selected state of their own. A menu item's is only the
@@ -654,11 +730,12 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   /// A table's row has no name of its own and is what the selection is kept on: it is the option, named by its
   /// first text. A group with a title around options (role group in a list box, an optgroup) is a section: its
   /// title is not an option, and what it holds is. A heading is a title too.
-  private func listOptions(under list: P.Element) -> [Entry] {
+  private func listOptions(under list: P.Element, limit: Int = .max) -> [Entry] {
     var out: [Entry] = []
     var seen = 0
     func walk(_ e: P.Element, _ depth: Int) {
       for k in platform.children(e) {
+        guard out.count < limit else { return }
         guard seen < 800 else { cut = true; stopped = true; return }
         seen += 1
         guard let i = platform.info(k), i.role != "AXHeading" else { continue }
@@ -711,8 +788,8 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   }
 
   /// The lists a control holds or names as its own: a combo box's list inside it, and what aria-controls or
-  /// aria-owns point at. Only rows that are showing count: a list kept in the page while closed lists nothing.
-  private func ownLists() -> [Entry] {
+  /// aria-owns point at.
+  private func ownedLists() -> [P.Element] {
     var lists = platform.linkedElements(element).filter { listRoles.contains(platform.info($0)?.role ?? "") }
     var queue = platform.children(element).prefix(40).map { ($0, 1) }
     var head = 0
@@ -722,38 +799,37 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       if listRoles.contains(i.role), i.role != "AXMenu" { if !lists.contains(e) { lists.append(e) }; continue }
       if depth < 3 { queue += platform.children(e).prefix(40).map { ($0, depth + 1) } }
     }
-    return lists.flatMap { listOptions(under: $0) }.filter { width($0.element) > 1 }
+    return lists
   }
 
-  /// One look over the whole page: the lists that are showing, and the elements whose name holds the wanted text.
-  private struct PageLook {
-    var lists: [P.Element] = []
-    var hits: [(label: String, element: P.Element, role: String)] = []
+  /// Their options. Only rows that are showing count: a list kept in the page while closed lists nothing.
+  private func ownLists() -> [Entry] {
+    ownedLists().flatMap { listOptions(under: $0) }.filter { width($0.element) > 1 }
   }
 
-  /// nil when the look could not reach the end, so that "new" cannot be told from "was there".
-  private func lookOverPage() -> PageLook? {
+  /// One look over the whole page for the lists that are showing, each with what it reads as: its role, its name
+  /// and where it starts. nil when the look could not reach the end, so that "new" cannot be told from "was there".
+  private func lookOverPage() -> [(element: P.Element, reads: String)]? {
     guard let page else { return nil }
-    let q = OptionMatch.norm(want)
-    var seen = PageLook()
+    var lists: [(element: P.Element, reads: String)] = []
     var queue = [page], head = 0
     let deadline = Date().addingTimeInterval(1.2)
     while head < queue.count {
       if head >= 5000 || (head % 64 == 0 && Date() > deadline) { return nil }
       let e = queue[head]; head += 1
       guard let g = platform.glance(e) else { continue }
-      if listRoles.contains(g.role), width(e) > 1 { seen.lists.append(e) }
-      if !g.name.isEmpty, OptionMatch.norm(g.name).contains(q) { seen.hits.append((label: g.name, element: e, role: g.role)) }
+      if listRoles.contains(g.role), let f = platform.info(e)?.frame, f.width > 1 {
+        lists.append((e, "\(g.role) \(g.name) " + String(format: "%.0f,%.0f", Double(f.minX), Double(f.minY))))
+      }
       queue += g.children
     }
-    return seen
+    return lists
   }
 
-  /// Before a control in a page is opened: the lists that are showing and what already carries the wanted text, so
-  /// a list the page draws somewhere else can be told from what was there. A select's own menu is not in the page,
-  /// so it needs none.
+  /// Before a control in a page is opened: the lists that are showing, so that a list the page draws somewhere else
+  /// can be told from one that was there. A select's own menu is not in the page, so it needs none.
   private func takeBaseline() {
-    guard inWeb, baseline == nil, page == nil, !opensNativeMenu() else { return }
+    guard inWeb, listsAtStart == nil, page == nil, !opensNativeMenu() else { return }
     var cur: P.Element? = element
     for _ in 0..<60 {
       guard let c = cur else { break }
@@ -761,8 +837,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       cur = platform.parent(c)
     }
     guard let seen = lookOverPage() else { return }
-    baseline = Set(seen.hits.map(\.element))
-    listsAtStart = Set(seen.lists)
+    listsAtStart = (Set(seen.map(\.element)), Set(seen.map(\.reads)))
   }
 
   func options() -> [String] {
@@ -779,10 +854,10 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       if list.isEmpty { list = listOptions(under: menu) }
       from = .openMenu; up = true
     }
-    // A dropdown drawn elsewhere in the page, which the control does not name. Only when the look before opening
-    // saw the whole page.
-    if list.isEmpty, tried, let baseline {
-      list = pageOptions(baseline)
+    // A dropdown drawn elsewhere in the page, which the control does not name: a list that came up since this call
+    // opened the control or typed into it. Only when the look before that saw the whole page.
+    if list.isEmpty, tried || typedFilter, let listsAtStart {
+      list = pageOptions(listsAtStart)
       from = .page; up = true
     }
     found = list
@@ -794,21 +869,25 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   }
 
   /// A list that was not showing before the control was opened is the control's: every option in it, so a miss can
-  /// say what is offered and a text that fits two options is seen to. Such a list is read again while it shows;
-  /// the page is looked over again only while none has come up, and a few times at most: a long page takes a
-  /// while each time. After that the last answer stands for as long as it is showing.
-  private func pageOptions(_ baseline: Set<P.Element>) -> [Entry] {
-    pageLists.removeAll { width($0) <= 1 }
-    var seen: PageLook?
+  /// say what is offered and a text that fits two options is seen to. Only a list counts. Text that appeared in the
+  /// page and holds the wanted words is not an option, however lately it came: a page writes such text for reasons
+  /// of its own (a status line, an echo of what was typed), and a click on it would be a click on the page. A list
+  /// that the page drew again where one was showing, under the same name, is not new either.
+  ///
+  /// A list that came up is read again while it shows. While none has, the page is looked over once after each thing
+  /// this call did that can bring one up (a way of opening, the typed text), and then at widening gaps while the
+  /// flow waits, six times at most after each: a long page takes a while each time.
+  private func pageOptions(_ atStart: (elements: Set<P.Element>, reads: Set<String>)) -> [Entry] {
+    let had = pageLists.count
+    pageLists.removeAll { !showing($0) }
     if pageLists.isEmpty {
-      guard wideLooks < 6, let now = lookOverPage() else {
-        // What was seen last stands, as far as it went: the page was not looked over to its end this time.
-        cut = true
-        return source == .page ? found.filter { width($0.element) > 1 } : []
-      }
-      wideLooks += 1
-      seen = now
-      pageLists = now.lists.filter { !listsAtStart.contains($0) && !isSameOrInside($0, element) }
+      // A list that was up is gone: what stands in its place, if anything does, is looked for at once.
+      if had > 0 { nextLook = pauses }
+      guard looks < 6, pauses >= nextLook else { return [] }
+      looks += 1; nextLook = pauses + looks
+      guard let now = lookOverPage() else { return [] }
+      pageLists = now.filter { !atStart.elements.contains($0.element) && !atStart.reads.contains($0.reads) && !isSameOrInside($0.element, element) }
+        .map(\.element)
     }
     var list: [Entry] = []
     for fresh in pageLists {
@@ -817,39 +896,36 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
         if !twice { list.append(option) }
       }
     }
-    // Where no list came up, only what carries the wanted text can be found: that is not all the control offers.
-    if list.isEmpty, let seen {
-      list = freshHits(seen, baseline)
-      if !list.isEmpty { cut = true }
-    }
     return list
   }
 
-  /// Where no list came up: what appeared in the page since the control was opened and carries the wanted text,
-  /// in something list-like when anything of it is.
-  private func freshHits(_ now: PageLook, _ baseline: Set<P.Element>) -> [Entry] {
-    var fresh = now.hits.filter { hit in
-      guard optionRoles.contains(hit.role), !baseline.contains(hit.element) else { return false }
-      return !isSameOrInside(hit.element, element) && width(hit.element) > 1
+  /// This call did something that can bring a list up: the page is looked over for one at once, and then again as
+  /// the flow waits.
+  private func stirredPage() { looks = 0; nextLook = pauses }
+
+  /// Whether an element that was read before is still in the page. A browser goes on answering for an element the
+  /// page has taken out (a list it closed), and with a frame it borrows from what is around it: so in a page the
+  /// element has to be among its parent's children.
+  private func attached(_ e: P.Element) -> Bool {
+    guard inWeb else { return true }
+    guard let p = platform.parent(e) else { return false }
+    return platform.children(p).contains(e)
+  }
+
+  /// Whether an element that was read before is in the page now, with a size.
+  private func showing(_ e: P.Element) -> Bool { width(e) > 1 && attached(e) }
+
+  /// Whether the list the options were read from is showing now. It is read again: the rows that were read before
+  /// may be gone while the list stands, and may go on answering once the page has closed it.
+  private func listShowing() -> Bool {
+    let flags = (cut, stopped)
+    defer { (cut, stopped) = flags }
+    let hasRows: (P.Element) -> Bool = { list in self.listOptions(under: list, limit: 8).contains { self.width($0.element) > 1 } }
+    switch source {
+    case .linked: return ownedLists().contains(where: hasRows)
+    case .page: return pageLists.contains { self.showing($0) && hasRows($0) }
+    case .none, .ownMenu, .ownList, .openMenu: return false
     }
-    let inList = fresh.filter { hit in
-      var cur = platform.parent(hit.element)
-      for _ in 0..<5 {
-        guard let c = cur else { return false }
-        if listRoles.contains(platform.info(c)?.role ?? "") { return true }
-        cur = platform.parent(c)
-      }
-      return false
-    }
-    if !inList.isEmpty { fresh = inList }
-    var list: [Entry] = []
-    // A row and the text inside it both carry the words: the outer one is the option. Whether it is enabled is
-    // read when it is chosen.
-    for hit in fresh {
-      let inner = list.contains { $0.element != hit.element && isSameOrInside(hit.element, $0.element, limit: 3) }
-      if !inner { list.append((label: hit.label, element: hit.element, enabled: true)) }
-    }
-    return list
   }
 
   private func isOpen() -> Bool {
@@ -864,10 +940,10 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   }
 
   /// Whether the list the options were read from is still up.
-  private func listStillUp(_ option: P.Element) -> Bool {
+  private func listStillUp() -> Bool {
     switch source {
     case .ownMenu, .openMenu: return platform.state(element)?.expanded == true || ownMenu() != nil
-    case .linked, .page: return width(option) > 1
+    case .linked, .page: return listShowing()
     case .ownList, .none: return false
     }
   }
@@ -886,6 +962,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     /// Whether the control shows as open after `how`: it says so, or options appeared.
     func cameOpen(_ how: String) -> Bool {
       tried = true; lastWay = how
+      stirredPage()
       guard settle(300, isOpen) || !options().isEmpty else { return false }
       opened = how
       return true
@@ -909,12 +986,18 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     if !inWeb, menuRoles.contains(role), info.actions.contains("AXShowMenu"), try act("AXShowMenu", "ax_show_menu") { return true }
     if info.actions.contains("AXPress"), try act("AXPress", "ax_press") { return true }
     // A control that takes text may open its list when it takes the keyboard focus. No key follows: a key that
-    // opens a list also moves through its options, and the control may act on each one it passes.
-    if AXTree.textRoles.contains(role), !info.secure {
-      try hooks.willSend()
-      if platform.setFocused(element) {
-        left()
-        if settle(200, { self.focusIsOn(self.element) }), cameOpen("focus") { return true }
+    // opens a list also moves through its options, and the control may act on each one it passes. One that has the
+    // focus already gets nothing from a second write. And a field of a WebKit page is not given the focus in the
+    // background: its browser would come to the front for it. That is left to a call with the window in front.
+    if AXTree.textRoles.contains(role), !info.secure, !focusIsOn(element) {
+      if focusTakesFront(element) {
+        heldBack = needsFrontToFocus()
+      } else {
+        try hooks.willSend()
+        if platform.setFocused(element) {
+          left()
+          if settle(200, { self.focusIsOn(self.element) }), cameOpen("focus") { return true }
+        }
       }
     }
     // Last, a pointer click on it: it still reads closed, so this cannot close it again.
@@ -938,28 +1021,71 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     }
     guard let field = target, let fi = platform.info(field), !fi.secure, fi.enabled else { return nil }
     let before = platform.value(field) ?? ""
+    // The field holds this very text already. Writing it again is nothing every page hears of, and what the field
+    // reads afterwards cannot tell: only a list that comes up shows that it did something.
+    let held = Runner<P>.sameText(before, text)
     stirred = true; typedFilter = true
+    let holdsText = { Runner<P>.sameText(self.platform.value(field) ?? "", text) }
+    /// The text is in the field by a write that took no key. A write that the field's app enters as typing was
+    /// heard whatever the field held. After any other write to a field that held the text before, what the field
+    /// reads cannot tell that the write did anything, so the refusal for a field that then lists nothing is made
+    /// ready.
+    func written(asTyping: Bool) -> String {
+      if held, !asTyping {
+        unlisted = ScreenError(.failed, "the field already held \"\(OptionFlow.short(text))\" and listed no options for it, and none came up when the same text was written again. "
+                                 + "Empty the field first (set_field with no text), then choose again",
+                               retryable: false, extra: ["reason": "unsupported_action"])
+      } else {
+        heard = (field, text)
+      }
+      stirredPage()
+      return "typed"
+    }
+    // Behind, a field of a WebKit page that has the page's focus takes the text as its value. The page types it
+    // there in place of what the field held and hears it as it hears keys: no key goes, no keyboard focus is
+    // written, and the browser stays where it is. Not while the app names a password field as its keyboard focus:
+    // a value could go there unseen. With the window in front the text is typed by keys, as before.
+    if !foreground, entersValueAsTyping(field), !platform.isFocusedSecure(pid: w.pid) {
+      try hooks.willSend()
+      let entered = platform.setValue(field, text, otherKind: false)
+      try hooks.refuseDenied(entered)
+      if case .unsupported = entered {} else {
+        left(); typedInto = (field, before)
+        if settle(300, holdsText) { return written(asTyping: true) }
+      }
+    }
     // The field's whole text is replaced through its selection where the field allows it: no key window is needed.
     try hooks.willSend()
     let replaced = platform.replaceTextViaSelection(field, text)
     if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
-    if replaced == .ok, settle(300, { Runner<P>.sameText(self.platform.value(field) ?? "", text) }) { return "typed" }
+    if replaced == .ok, settle(300, holdsText) { return written(asTyping: false) }
     // Keys, where they reach this window, and only into a field that is empty. What a field holds is replaced,
     // never added to, and nothing here selects it all: an app's Select All shortcut may be another command.
     guard (platform.value(field) ?? "").isEmpty else {
-      throw ScreenError(.failed, "the field holds text that could not be replaced, so nothing was typed into it. Empty the field first (set_field with no text), then choose again",
+      let what = held ? "the field already holds this text and lists no options for it" : "the field holds text that could not be replaced"
+      throw ScreenError(.failed, "\(what), so nothing was typed into it. Empty the field first (set_field with no text), then choose again",
                         retryable: false, extra: ["reason": "unsupported_action"])
     }
     try hooks.keysReach()
-    try hooks.willSend()
-    guard platform.setFocused(field) else { return nil }
-    left()
-    // Keys go to whatever holds the keyboard: only once that is this field. The sender asks once more whether a
-    // password field holds it, and refuses the text if one does.
-    guard settle(250, { self.focusIsOn(field) }) else { return nil }
+    // Keys go to whatever holds the keyboard: only once that is this field. A field that holds it already is not
+    // given it again. One of a WebKit page is not given it in the background at all, where the write would bring
+    // its browser to the front: nothing is typed, and the refusal names the call that types it.
+    if !focusIsOn(field) {
+      if focusTakesFront(field) {
+        heldBack = heldBack ?? needsFrontToFocus()
+        return nil
+      }
+      try hooks.willSend()
+      guard platform.setFocused(field) else { return nil }
+      left()
+      guard settle(250, { self.focusIsOn(field) }) else { return nil }
+    }
+    // The sender asks once more whether a password field holds the keyboard, and refuses the text if one does.
     sentEvents = true
     typedInto = (field, before)   // before the keys: text that stopped halfway is taken out again too
     try hooks.type(text)
+    heard = (field, text)
+    stirredPage()
     return "typed"
   }
 
@@ -1001,7 +1127,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       if OptionMatch.isCurrent(now, label) { return true }
       if now != before, OptionMatch.norm(now).contains(OptionMatch.norm(label)) { return true }
       if rows, selectedBefore != true, platform.state(option)?.selected == true { return true }
-      return wasUp && !listStillUp(option)   // the list closed on the press
+      return wasUp && !listStillUp()   // the list closed on the press
     }
     /// How the option was taken, once a step went out that the app took or may have taken. An option may be a
     /// command, and a control may act on every change: so past that point nothing more is sent that could choose,
@@ -1057,7 +1183,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private func pageListUp() -> Bool {
     guard tried || typedFilter else { return false }
     if platform.state(element)?.expanded == true { return true }
-    return (source == .linked || source == .page) && found.contains { width($0.element) > 1 }
+    return listShowing()
   }
 
   /// Whether the keyboard focus of the window's app is on the control, on one of the options that were read or the
@@ -1104,8 +1230,22 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
           try? hooks.key("escape")
           _ = settle(300, { !self.pageListUp() })
         }
+        // A list that a press on the control put up, and that is up still: the same press once more takes it away
+        // where the control is a toggle, as a button with a list of its own is. It needs no keyboard, and it is
+        // the press this call already sent to the same control. Where the list stays, the reply says so.
+        if opened == "ax_press", pageListUp(), (try? hooks.willSend()) != nil {
+          let again = platform.perform(element, action: "AXPress", timeout: 2)
+          if case .unsupported = again {} else {
+            left()
+            _ = settle(300, { !self.pageListUp() })
+          }
+        }
       }
     }
+    // After a choice nothing more is sent. A page that closed its list on the press can still read as it did for a
+    // moment, where its browser hands the tree over a little later than the page changes: the list gets that moment
+    // before the reply says that it is still up.
+    if afterChoice, pageListUp() { _ = settle(300, { !self.pageListUp() }) }
     return ownMenu() == nil && !pageListUp()
   }
 }

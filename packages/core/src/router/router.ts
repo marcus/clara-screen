@@ -195,10 +195,11 @@ function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown 
 
 /**
  * The helper's reasons for which a choose goes on to its next route: no option was sent, and with the window in
- * front a menu can open (`opens_menu`), keys reach the control (`key_window`), and a list that could not be read,
- * or not in full, may be read (`options_unread`).
+ * front a menu can open (`opens_menu`), keys reach the control (`key_window`), its field can be given the keyboard
+ * focus without the app coming forward for it (`takes_front`), and a list that could not be read, or not in full,
+ * may be read (`options_unread`).
  */
-const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'options_unread'])
+const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'takes_front', 'options_unread'])
 /** The reasons with which the text itself is the trouble: it fits no option, several, or only part of one. Every route would read the same list. */
 const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'option_ambiguous', 'option_inexact'])
 /**
@@ -1346,6 +1347,20 @@ export class IntentRouter {
   private chooseRoutes(intent: ChooseIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, text } = intent, t = spec(intent.target), r = this.registry
     const lease = ctx.lease ? { lease: ctx.lease } : {}
+    // What a route that chose nothing left the control showing: text it typed as a filter and could not take out
+    // again. The route after it finds that text there and says "nothing was chosen" of itself, so the refusal that
+    // ends the intent is told what the call left behind.
+    let left: { step: RouteStep; shows: string } | undefined
+    const told = (step: RouteStep, refused: Outcome): Outcome => {
+      if (refused.ok) return refused
+      const shows = refused.detail?.valueAfter
+      if (typeof shows === 'string') {
+        if (shows) left = { step, shows }
+        return refused
+      }
+      if (!left) return refused
+      return { ...refused, message: `${refused.message.replace(/\s+$/, '')} The ${left.step} route of this call left the control showing "${left.shows}".`, detail: { ...refused.detail, valueAfter: left.shows } }
+    }
     const route = (step: 'ax' | 'foreground', send: (ref: string) => Promise<ActResult>): Route => ({
       step,
       skip: () => this.noHelper(window, step === 'ax' ? r.ax : r.foreground, step) ?? (named(t) ? undefined : { reason: `${step} needs a ref, a role or a name`, code: 'bad_request' }),
@@ -1356,7 +1371,7 @@ export class IntentRouter {
         if (!aim) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
         const ref = aim.ref
         let result: ActResult
-        try { result = await send(ref) } catch (thrown) { return this.chooseRefused(thrown, step, ref) }
+        try { result = await send(ref) } catch (thrown) { return told(step, this.chooseRefused(thrown, step, ref)) }
         const outcome = this.acted(result, { ref, ...aim.found, ...result.choice })
         const choice = result.choice
         // Sent, and the control still shows what it showed. Nothing was seen to change, and still the option may
