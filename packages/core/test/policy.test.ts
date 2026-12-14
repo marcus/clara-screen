@@ -418,6 +418,10 @@ test('a page goes by its browser\'s bundle id, and an unknown browser by whichev
 
   assert.deepEqual(['com.google.Chrome', 'com.google.chrome.for.testing', 'com.microsoft.edgemac.Beta', 'org.chromium.Chromium', 'company.thebrowser.Browser'].map(isChromiumBundle), [true, true, true, true, true])
   assert.deepEqual(['com.apple.Safari', 'org.mozilla.firefox', 'com.google.Chromecast', 'com.example.harbor', ''].map(isChromiumBundle), [false, false, false, false, false])
+  // Opera names its channels in the id itself, with no dot before them.
+  assert.deepEqual(['com.operasoftware.Opera', 'com.operasoftware.OperaNext', 'com.operasoftware.OperaDeveloper', 'com.operasoftware.OperaGX', 'COM.OPERASOFTWARE.OPERANEXT', 'com.operasoftware.Opera.beta'].map(isChromiumBundle), [true, true, true, true, true, true])
+  assert.deepEqual(['com.operasoftware', 'com.operasoftware.Installer', 'com.example.operasoftware.Opera'].map(isChromiumBundle), [false, false, false])
+  assert.equal(engine({ 'com.google.Chrome': 'prompt', 'com.operasoftware.OperaNext': 'look' }).pageBundle(unknown), 'com.operasoftware.OperaNext')
   assert.ok(CHROMIUM_BUNDLES.includes(UNIDENTIFIED_BROWSER))
 })
 

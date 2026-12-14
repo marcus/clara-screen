@@ -24,8 +24,8 @@ export const BUILTIN_PROFILES: Readonly<Record<BuiltinProfileName, RiskProfile>>
 })
 
 /**
- * Chromium-family browsers by bundle id; their beta, dev and canary builds add a suffix. A page served over
- * DevTools by a browser nobody can name is held to the strictest rule the policy has for any of these.
+ * Chromium-family browsers by bundle id; their beta, dev and canary builds add a suffix after a dot. A page served
+ * over DevTools by a browser nobody can name is held to the strictest rule the policy has for any of these.
  */
 export const CHROMIUM_BUNDLES: readonly string[] = Object.freeze([
   'org.chromium.Chromium', 'com.google.Chrome', 'com.microsoft.edgemac', 'com.brave.Browser', 'com.vivaldi.Vivaldi',
@@ -34,9 +34,12 @@ export const CHROMIUM_BUNDLES: readonly string[] = Object.freeze([
 /** What such a page goes by when no rule is stricter: the id every page had before browsers were identified. */
 export const UNIDENTIFIED_BROWSER = 'org.chromium.Chromium'
 
+/** Opera names its channels in the id itself, with no dot before them: OperaNext, OperaDeveloper, OperaGX. */
+const OPERA = 'com.operasoftware.opera'
+
 export const isChromiumBundle = (bundle: string): boolean => {
   const id = bundle.toLowerCase()
-  return CHROMIUM_BUNDLES.some(known => id === known.toLowerCase() || id.startsWith(`${known.toLowerCase()}.`))
+  return id.startsWith(OPERA) || CHROMIUM_BUNDLES.some(known => id === known.toLowerCase() || id.startsWith(`${known.toLowerCase()}.`))
 }
 
 /** Hidden unless the user says otherwise: a screenshot of one puts secrets into a model provider's logs. */
