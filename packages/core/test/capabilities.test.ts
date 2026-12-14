@@ -579,6 +579,87 @@ test('the size after a text a full read cut is a part of its own: the line parse
   }
 })
 
+test('a line marked offscreen parses as outside the visible part of the window', () => {
+  const nodes = parseAxText([
+    'e1 AXWebArea "Timetable"',
+    '  e2 AXHeading "Sailings"',
+    '  e3 AXButton "Send order" press offscreen @20,860 120×24',
+    '  e4 AXStaticText "The offscreen berth" value="offscreen"',
+    'e5 AXLink "Fares" press disabled offscreen in Dialog "Notice"',
+    '… at least 3 more elements out of view; scroll, or read with offscreen',
+  ].join('\n'))
+  assert.deepEqual(nodes.map(n => [n.ref, n.offscreen ?? false]), [['e1', false], ['e2', false], ['e3', true], ['e4', false], ['e5', true]],
+    'the mark is a bare word, not a label or a value that says so, and the note is no element')
+  assert.deepEqual([nodes[4]!.disabled, nodes[4]!.surface], [true, 'dialog'], 'the marks beside it read as before')
+  assert.deepEqual(matchAxNodes(nodes, { name: 'Send order' }).map(n => [n.ref, n.offscreen]), [['e3', true]])
+})
+
+test('offscreen and in go only to a helper whose hello says it reads them, and the count of what lies outside comes back', async () => {
+  const port = new MemoryHelper(op => op === 'ax_tree' ? { text: 'e1 AXHeading "Sailings"\n', refs: 1, truncated: false, window: 11, offscreen: 5 } : {})
+  const client = new HelperClient(port)
+  const unsupported = (reason: string, words: RegExp) => (e: unknown) => {
+    const r = e as ScreenRefusal
+    return refusal('unavailable')(e) && r.retryable === false && r.detail?.reason === reason && r.detail?.helperVersion === '1.0.0' && words.test(r.message)
+  }
+  // A helper reads only the fields it knows: one from before these would read the visible part, or the whole window, and say nothing.
+  await assert.rejects(client.axTree({ window: 11, offscreen: true }), unsupported('offscreen_unsupported', /only the visible part.*[Ss]croll/))
+  await assert.rejects(client.axTree({ window: 11, in: 'web' }), unsupported('in_unsupported', /whole window/))
+  assert.equal(port.of('ax_tree').length, 0)
+  const plain = await client.axTree({ window: 11 })
+  assert.equal(plain.offscreen, 5)
+  assert.deepEqual(port.of('ax_tree')[0], { window: 11 })
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true, ax_web_scope: true } }
+  await client.axTree({ window: 11, offscreen: true, in: 'web', query: 'sailing' })
+  assert.deepEqual(port.of('ax_tree')[1], { window: 11, query: 'sailing', offscreen: true, in: 'web' })
+  // Nothing outside the window, or a helper that does not count it: nothing is made up here.
+  const none = new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: '', refs: 0, truncated: false, window: 11, offscreen: 0 } : {}))
+  assert.equal('offscreen' in await none.axTree({ window: 11 }), false)
+})
+
+test('a search that finds nothing in view looks once past it, for a caller that can act on what is there', async () => {
+  const below = 'e9 AXButton "Send order" press offscreen @20,860 120×24\n'
+  const note = '… at least 5 elements out of view not searched; scroll, or search with offscreen\n'
+  let visible: boolean | ScreenRefusal = true
+  const port = new MemoryHelper((op, f) => {
+    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', visible } }
+    if (f.offscreen) return { text: f.query === 'Send order' ? below : '', refs: f.query === 'Send order' ? 1 : 0, truncated: false, window: 11 }
+    if (f.query === 'Sailings') return { text: 'e2 AXHeading "Sailings"\n', refs: 1, truncated: false, window: 11, offscreen: 5 }
+    // An older helper, and a window with nothing outside it, send no count.
+    return { text: f.query === 'Nowhere' ? '' : note, refs: 0, truncated: false, window: 11, ...(f.query === 'Nowhere' ? {} : { offscreen: 5 }) }
+  })
+  // A helper that counts what it left outside the window also reads there when asked: its hello says so.
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  const ax = new AxBackend(new HelperClient(port))
+  // In view: one read, as before.
+  assert.deepEqual((await ax.findAll(11, { name: 'Sailings' }, { offscreen: true })).map(n => [n.ref, n.offscreen ?? false]), [['e2', false]])
+  assert.equal(port.of('ax_tree').length, 1)
+  // Not in view, and the read left elements outside it: one more read, past the visible part.
+  port.calls = []
+  assert.deepEqual((await ax.findAll(11, { name: 'Send order' }, { offscreen: true })).map(n => [n.ref, n.offscreen]), [['e9', true]])
+  assert.deepEqual(port.of('ax_tree').map(t => [t.query, t.offscreen ?? false, t.maxBytes ?? t.max_bytes]), [['Send order', false, 16384], ['Send order', true, 16384]])
+  assert.equal((await ax.find(11, { name: 'Send order' }, { offscreen: true }))?.ref, 'e9')
+  // A caller that asks what is on screen, such as the check after a scroll step, does not look past it.
+  port.calls = []
+  assert.deepEqual(await ax.findAll(11, { name: 'Send order' }), [])
+  assert.deepEqual(await ax.findAll(11, { name: 'Send order' }, { fresh: true }), [])
+  assert.equal(port.of('ax_tree').length, 2)
+  // Nothing was left outside the window: there is nothing more to read.
+  port.calls = []
+  assert.deepEqual(await ax.findAll(11, { name: 'Nowhere' }, { offscreen: true }), [])
+  assert.equal(port.of('ax_tree').length, 1)
+
+  // Bringing a hit into view: true only when the helper says it is in the window afterwards.
+  port.calls = []
+  assert.equal(await ax.reveal(11, 'e9', 'L1'), true)
+  assert.deepEqual(port.of('act'), [{ act: 'action', window: 11, target: { ref: 'e9' }, name: 'scroll_to', method: 'ax', lease: 'L1' }])
+  visible = false
+  assert.equal(await ax.reveal(11, 'e9'), false, 'it scrolled and is still outside')
+  // What the helper's `failed` comes through as.
+  visible = refusalFromHelper({ error: 'failed', detail: 'link cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', retryable: false, reason: 'unsupported_action' })
+  assert.equal(await ax.reveal(11, 'e9'), false, 'an element that cannot scroll itself stays where it is')
+  visible = new ScreenRefusal('not_leased', 'window 11 is not held')
+  await assert.rejects(ax.reveal(11, 'e9'), refusal('not_leased'), 'anything else is the act\'s own failure')
+})
 
 test('ax acts go through accessibility and the menu bar is walked one level at a time', async () => {
   const bars = ['m1 AXMenuBarItem "File"\nm2 AXMenuBarItem "Edit"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n  m6 AXMenuItem "Print…"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']

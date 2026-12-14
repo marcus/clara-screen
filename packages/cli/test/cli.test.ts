@@ -2085,6 +2085,142 @@ test('a name is taken from the start of a text, and only an agent\'s own search 
   rt.session.close()
 })
 
+/** A helper that reads past the visible part of the window and keeps a read to the page: its hello says so. */
+class WideHelper extends ScriptedHelper {
+  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    const reply = await super.request(op, fields)
+    return op === 'hello' ? { ...reply, capabilities: { ax_full_text: true, ax_offscreen: true, ax_web_scope: true } } : reply
+  }
+}
+
+test('ax --offscreen reads past the visible part of the window on a helper that can, and a plain read says what it left outside', async () => {
+  const call = toolCall(['ax'], { window: '11', query: 'Final notice', offscreen: true })
+  assert.deepEqual(call, { name: 'desktop_ax', args: { window: 11, query: 'Final notice', offscreen: true } })
+  assert.deepEqual(toolCall(['ax'], { window: '11', in: 'web', 'wait-ms': '2000', query: 'Roster ready' }),
+    { name: 'desktop_ax', args: { window: 11, query: 'Roster ready', in: 'web', waitMs: 2000 } })
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  assert.deepEqual([tool.inputSchema.properties.offscreen, tool.inputSchema.properties.in], [{ type: 'boolean' }, { type: 'string', enum: ['web'] }])
+  assert.match(tool.description, /offscreen counts what lies outside it.*offscreen: true reads and searches there too.*in: "web" keeps a read to the page/)
+  const help = (await run('help')).out
+  for (const words of ['[--offscreen]', '[--in web]', 'offscreen counts what a read left outside', '--offscreen reads and searches there too', '--in web keeps a read to the page']) assert.ok(help.includes(words), words)
+
+  const helper = new WideHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const note = '… at least 121 elements out of view not searched; scroll, or search with offscreen\n'
+  const hit = 'e40 AXStaticText "Final notice: gangway seven closes at dusk" offscreen in WebArea "Timetable"\n'
+  helper.tree = f => f.offscreen ? { text: hit, refs: 1, truncated: false } : { text: note, refs: 0, truncated: false, offscreen: 121 }
+  const clipped = await callTool(rt, 'desktop_ax', { window: 11, query: 'Final notice' }) as Record<string, any>
+  assert.deepEqual([clipped.refs, clipped.truncated, clipped.offscreen, clipped.text], [0, false, 121, note], 'not in view is not the same as not there')
+  const wide = await callTool(rt, call.name, call.args) as Record<string, any>
+  assert.deepEqual([wide.refs, wide.text, 'offscreen' in wide], [1, hit, false])
+  assert.deepEqual(helper.of('ax_tree').map(t => [t.query, t.offscreen ?? false]), [['Final notice', false], ['Final notice', true]])
+
+  // The page scope goes to the helper as it was given, with a wait or without, and a scope that is not one stops here.
+  await callTool(rt, 'desktop_ax', { window: 11, in: 'web', offscreen: true, query: 'Final notice', waitMs: 500 })
+  assert.deepEqual([helper.of('ax_tree').at(-1)!.in, helper.of('ax_tree').at(-1)!.offscreen, helper.of('ax_tree').at(-1)!.fresh], ['web', true, true])
+  await callTool(rt, 'desktop_ax', { window: 11 })
+  assert.deepEqual(['in' in helper.of('ax_tree').at(-1)!, 'offscreen' in helper.of('ax_tree').at(-1)!], [false, false], 'a plain read asks for nothing new')
+  const sent = helper.of('ax_tree').length
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, in: 'page' }), (e: any) => e.code === 'bad_request' && /web/.test(e.message))
+  assert.equal(helper.of('ax_tree').length, sent)
+  // A batch step takes both, and a slip of a key is named.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, offscreen: true, in: 'web' } }] }) as { ok: boolean }
+  assert.equal(batch.ok, true)
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, offscren: true }), (e: any) => e.code === 'bad_request' && e.detail.suggestions.offscren === 'offscreen')
+  // A word in the place of true is not read as true: the visible part would come back and stand for the whole window.
+  const read = helper.of('ax_tree').length
+  const said = async (call: Promise<unknown>) => { const e = await refusal(call); assert.equal(e.code, 'bad_request'); return e.message }
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, offscreen: 'yes' })), 'offscreen is true or false, not "yes"')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, offscreen: 1 })), 'offscreen is true or false, not 1')
+  assert.equal(await said(callTool(rt, 'desktop_ax', { window: 11, in: 5 })), 'in is one of web, not 5')
+  assert.equal(await said(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11 } }, { tool: 'desktop_ax', args: { window: 11, offscreen: 'yes' } }] })), 'steps[1]: offscreen is true or false, not "yes"')
+  assert.equal(await said(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, in: 'page' } }] })), 'steps[0]: in is one of web, not "page"')
+  assert.equal(helper.of('ax_tree').length, read, 'nothing was read')
+  rt.session.close()
+  // The command line holds both the same way, before a helper is asked for anything.
+  const usage = async (...argv: string[]) => { const result = await run(...OFF, 'ax', '--window', '11', ...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err.split('\n')[0] }
+  assert.equal(await usage('--offscreen=maybe'), 'clara-screen: --offscreen expects true or false')
+  assert.equal(await usage('--offscreen', 'true'), 'clara-screen: --offscreen is a switch and takes no value: write it alone, or write --offscreen=true')
+  assert.equal(await usage('--offscreen', 'yes'), 'clara-screen: ax takes no word after it, not yes')
+  const scope = await run(...OFF, 'ax', '--window', '11', '--in', 'page')
+  assert.deepEqual([scope.code, scope.json?.error?.code, scope.json?.error?.message], [1, 'bad_request', 'in is one of web, not "page"'])
+
+  // A helper from before these reads only the fields it knows: it would read the visible part, or the whole window, and say nothing.
+  const old = new ScriptedHelper()
+  const oldRt = await createRuntime({ helper: old, policyPath: POLICY })
+  await assert.rejects(callTool(oldRt, call.name, call.args), (e: any) =>
+    e.code === 'unavailable' && e.retryable === false && e.detail.reason === 'offscreen_unsupported' && e.detail.helperVersion === '1.0.0')
+  await assert.rejects(callTool(oldRt, 'desktop_ax', { window: 11, in: 'web' }), (e: any) => e.code === 'unavailable' && e.detail.reason === 'in_unsupported')
+  assert.equal(old.of('ax_tree').length, 0, 'nothing was read')
+  // Its plain reads carry no count, and none is made up.
+  assert.equal('offscreen' in (await callTool(oldRt, 'desktop_ax', { window: 11 }) as object), false)
+  oldRt.session.close()
+})
+
+test('act on a named target that is not in view finds it past the visible part, scrolls it into view and says so', async () => {
+  const line = 'e9 AXButton "Send order" press offscreen\n'
+  const press = { act: 'press', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }
+  const rig = async () => {
+    const helper = new WideHelper()
+    helper.tree = f => f.offscreen ? { text: line, refs: 1, unique_ref: 'e9', truncated: false, generation: 1 } : { text: '', refs: 0, truncated: false, generation: 1, offscreen: 5 }
+    helper.act = f => ({ method_used: 'ax', ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return { helper, rt: await createRuntime({ helper, policyPath: POLICY }) }
+  }
+  const a = await rig()
+  const result = await callTool(a.rt, 'desktop_act', press) as Record<string, any>
+  assert.deepEqual([result.offscreen, result.scrolledIntoView, result.methodUsed], [true, true, 'ax'])
+  assert.deepEqual(a.helper.of('ax_tree').map(t => [t.exact_name, t.role, t.offscreen ?? false, t.fresh]), [['Send order', 'AXButton', false, true], ['Send order', 'AXButton', true, true]])
+  assert.deepEqual(a.helper.of('act').map(x => [x.act, x.name, x.target.ref, x.generation]), [['action', 'scroll_to', 'e9', 1], ['press', undefined, 'e9', 1]])
+  a.rt.session.close()
+
+  // It cannot scroll itself into view: the press goes to it where it is, and the result says it stayed there.
+  const b = await rig()
+  b.helper.act = f => {
+    if (f.name === 'scroll_to') throw new ScreenRefusal('unavailable', 'button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'unsupported_action' } })
+    return { method_used: 'ax' }
+  }
+  const stayed = await callTool(b.rt, 'desktop_act', press) as Record<string, any>
+  assert.deepEqual([stayed.offscreen, stayed.scrolledIntoView], [true, false])
+  assert.deepEqual(b.helper.of('act').map(x => x.act), ['action', 'press'])
+  // A check on it reads where the act found it: a press that was delivered is not called a failure.
+  const checked = await callTool(b.rt, 'desktop_act', { ...press, expect: { ax: { exists: true }, waitMs: 0 } }) as Record<string, any>
+  assert.deepEqual([checked.ok, checked.verification.outcome, checked.scrolledIntoView], [true, 'verified', false])
+  assert.deepEqual(b.helper.of('ax_tree').slice(-1).map(t => [t.exact_name, t.offscreen]), [['Send order', true]])
+  b.rt.session.close()
+
+  // Two of that name outside the window: still no unique target, and the count says where it looked.
+  const c = await rig()
+  c.helper.tree = f => f.offscreen ? { text: line + 'e12 AXButton "Send order" press offscreen\n', refs: 2, truncated: false, generation: 1 } : { text: '', refs: 0, truncated: false, generation: 1, offscreen: 5 }
+  await assert.rejects(callTool(c.rt, 'desktop_act', press), (e: any) => e.code === 'stale_ref' && e.detail.matches === 2 && e.detail.offscreen === true)
+  // Their lines come back to choose from, each saying where it is, and the message says why none was pressed.
+  const twins = await refusal(callTool(c.rt, 'desktop_act', press))
+  assert.equal(twins.message, '2 elements are named "Send order" with role AXButton. Aim at one by its ref.')
+  assert.deepEqual(twins.detail?.candidates, ['e9 AXButton "Send order" press offscreen', 'e12 AXButton "Send order" press offscreen'])
+  assert.equal(c.helper.of('act').length, 0)
+  c.rt.session.close()
+
+  // Nothing was left outside the window, or the first read was cut short: one read, and the refusal as it always was.
+  const d = await rig()
+  d.helper.tree = () => ({ text: '', refs: 0, truncated: false, generation: 1 })
+  await assert.rejects(callTool(d.rt, 'desktop_act', press), (e: any) => e.code === 'stale_ref' && e.detail.matches === 0 && !('offscreen' in e.detail))
+  d.helper.tree = () => ({ text: '', refs: 0, truncated: true, generation: 1, offscreen: 5 })
+  await assert.rejects(callTool(d.rt, 'desktop_act', press), (e: any) => e.code === 'stale_ref' && e.detail.truncated === true)
+  assert.deepEqual(d.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, false])
+  d.rt.session.close()
+
+  // In view: no second read, no scroll, no word about it.
+  const e = await rig()
+  e.helper.tree = () => ({ text: 'e3 AXButton "Send order" press\n', refs: 1, unique_ref: 'e3', truncated: false, generation: 1, offscreen: 5 })
+  const near = await callTool(e.rt, 'desktop_act', press) as Record<string, any>
+  assert.deepEqual(['offscreen' in near, 'scrolledIntoView' in near, e.helper.of('ax_tree').length, e.helper.of('act').map(x => x.act)], [false, false, 1, ['press']])
+  // It came into view between the two reads: found by the second, and already where it should be.
+  let reads = 0
+  e.helper.tree = () => ++reads === 1 ? { text: '', refs: 0, truncated: false, generation: 1, offscreen: 5 } : { text: 'e3 AXButton "Send order" press\n', refs: 1, unique_ref: 'e3', truncated: false, generation: 1 }
+  const arrived = await callTool(e.rt, 'desktop_act', press) as Record<string, any>
+  assert.deepEqual(['offscreen' in arrived, e.helper.of('act').map(x => x.act)], [false, ['press', 'press']])
+  e.rt.session.close()
+})
+
 test('desktop_ax surfaces a sheet parent without reusing its refs or claiming absence', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
@@ -2980,7 +3116,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
   // A value for each option that takes one. An option that is not here is a switch.
   const VALUE: Record<string, string> = {
     window: '11', app: 'Timetable', x: '40', y: '60', width: '640', height: '480', display: 'main', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
-    query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
+    query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', in: 'web', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift',
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local',

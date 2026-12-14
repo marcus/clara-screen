@@ -30,15 +30,20 @@ enum AX {
   /// An element's children. When AXChildren fails, AXChildrenInNavigationOrder and then AXContents stand in; an
   /// element that is gone or hung is not asked twice. Follows vercel-labs/agent-desktop (Apache-2.0),
   /// tree/properties/element.rs.
-  static func children(_ e: AXUIElement) -> [AXUIElement] {
+  static func children(_ e: AXUIElement) -> [AXUIElement] { childrenRead(e).elements }
+
+  /// As `children`, with whether the app answered. One too busy to say (cannotComplete) may have children all the
+  /// same, so a tree walk marks its read incomplete instead of taking the element for an empty one.
+  static func childrenRead(_ e: AXUIElement) -> (elements: [AXUIElement], answered: Bool) {
     var v: AnyObject?
     let err = AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &v)
-    if err == .success { return v as? [AXUIElement] ?? [] }
-    if err == .invalidUIElement || err == .cannotComplete { return [] }
+    if err == .success { return (v as? [AXUIElement] ?? [], true) }
+    if AXCode.unanswered(err.rawValue) { return ([], false) }
+    if err == .invalidUIElement { return ([], true) }
     for a in ["AXChildrenInNavigationOrder", kAXContentsAttribute] {
-      if let kids = attr(e, a) as? [AXUIElement] { return kids }
+      if let kids = attr(e, a) as? [AXUIElement] { return (kids, true) }
     }
-    return []
+    return ([], true)
   }
 
   /// The attribute a collection's children are read from, with how many it holds: AXColumns for a browser,
@@ -764,13 +769,21 @@ enum AX {
 /// since cells in an Open panel all report AXFocused. Without it, cells are never marked.
 struct LiveAX: AXSource {
   var focused: AXUIElement?
+  /// Children reads the app did not answer, kept by reference so every copy of this source counts into one place.
+  final class Silence { var count = 0 }
+  let silence = Silence()
+  var unanswered: Int { silence.count }
   func info(_ e: El) -> NodeInfo {
     guard var i = AX.info(e.e) else { return NodeInfo(role: "AXUnknown") }
     if let focused { i.focused = CFEqual(e.e, focused) }
     else if i.role == "AXCell" { i.focused = false }
     return i
   }
-  func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
+  func children(_ e: El) -> [El] {
+    let read = AX.childrenRead(e.e)
+    if !read.answered { silence.count += 1 }
+    return read.elements.map(El.init)
+  }
   // Collections are read a page at a time. Follows vercel-labs/agent-desktop (Apache-2.0), tree/query/child_read.rs.
   func visibleRowPage(_ e: El) -> AXRowPage<El>? { AX.visibleRows(e.e) }
   func childCount(_ e: El) -> Int? { AX.childSource(e.e)?.count }

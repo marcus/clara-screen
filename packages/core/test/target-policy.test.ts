@@ -13,15 +13,21 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     ref: 'e1', label: 'Send', generation: 1, missing: false, secure: false, host: 'example.test', approvals: [] as ApprovalRequest[],
     classified: [] as TargetFacts[], audit: [] as AuditEntry[], change: () => {},
     reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[],
+    /** Elements a read leaves outside the visible part of the window: the named target is then found only past it. */
+    outside: 0, trees: [] as Record<string, unknown>[],
   }
   const helper: HelperPort = {
-    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true } }),
+    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true } } }),
     onEvent: () => () => {},
     async request(op, fields = {}) {
       const window = { window: 1, pid: 2, bundle: 'example.test', frame: { x: 0, y: 0, width: 100, height: 80 } }
       if (op === 'window_info') return { window }
       if (op === 'windows') return { windows: [window] }
-      if (op === 'ax_tree') return { window: 1, generation: 1, refs: 1, unique_ref: 'e1', text: 'e1 AXMenuItem "Send"' }
+      if (op === 'ax_tree') {
+        state.trees.push(fields)
+        if (state.outside && !fields.offscreen) return { window: 1, generation: 1, refs: 0, text: '', offscreen: state.outside }
+        return { window: 1, generation: 1, refs: 1, unique_ref: 'e1', text: `e1 AXMenuItem "Send"${state.outside ? ' offscreen' : ''}` }
+      }
       if (op === 'describe') {
         state.reads.push(fields)
         if (state.missing) return {}
@@ -86,6 +92,21 @@ test('Send by exact name in a batch exposes only facts to approval and pins deli
   assert.doesNotMatch(JSON.stringify([f.reads, f.approvals, f.classified]), /sample|omitted/)
   assert.doesNotMatch(JSON.stringify(f.audit), /Send|Compose|sample/)
   assert.equal(f.acts[0]?.generation, 1)
+  await f.session.close()
+})
+
+test('a named target found past the visible part is approved and acted on where it is: no scroll is added to what was asked', async () => {
+  const f = fixture('prompt')
+  f.outside = 4
+  const result = await f.session.act(caller, { window: 1, act: 'press', target: { exactName: 'Send' } })
+  assert.deepEqual(f.trees.map(t => t.offscreen ?? false), [false, true], 'one more read, past the visible part')
+  assert.deepEqual([result.offscreen, result.scrolledIntoView], [true, false])
+  assert.equal(f.approvals.length, 1, 'one approval, for the press')
+  assert.deepEqual(f.acts.map(a => a.act), ['press'])
+  // A check on that target reads where the act found it, so a press that was delivered is not called a failure.
+  const checked = await f.session.act(caller, { window: 1, act: 'press', target: { exactName: 'Send' }, expect: { ax: { exists: true }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.verification?.outcome, checked.scrolledIntoView], [true, 'verified', false])
+  assert.equal(f.trees.at(-1)!.offscreen, true)
   await f.session.close()
 })
 

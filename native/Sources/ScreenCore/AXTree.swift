@@ -55,11 +55,15 @@ public protocol AXSource {
   /// A table's or outline's rows on screen, in order, when they are a contiguous run; nil otherwise.
   func visibleRows(_ e: Element) -> [Element]?
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>?
+  /// How many times `children` got no answer since the source was made: the app was too busy to say, so an element
+  /// read as having none may have some. A walk compares this before and after.
+  var unanswered: Int { get }
 }
 
 /// Sources that read every child at once (test fakes, menus) leave these out; collections are then read whole.
 public extension AXSource {
   func childCount(_ e: Element) -> Int? { nil }
+  var unanswered: Int { 0 }
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]? { nil }
   func visibleRows(_ e: Element) -> [Element]? { nil }
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>? {
@@ -68,10 +72,12 @@ public extension AXSource {
 }
 
 /// Why a skeleton walk stopped, set inside its recursive walk.
-final class SkeletonFlags { var stopped = false; var timedOut = false; var incompleteRows = false }
+final class SkeletonFlags { var stopped = false; var timedOut = false; var incompleteRows = false; var outside = 0 }
 
 struct SkeletonEntry<E> {
   var element: E; var info: NodeInfo; var level: Int; var total = 0; var actionable = 0
+  /// Outside the visible part of the window: only an offscreen skeleton lists it.
+  var away = false
 }
 
 public enum AXTree {
@@ -162,8 +168,16 @@ public enum AXTree {
     /// The one match of a query, role or exact-name read, when its line shows its text only in part: its text is
     /// then read beside the line (`elementText`), so the text gets no closing line about the cut.
     public var soleRef: String?
-    /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL.
-    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut }
+    /// Elements, and rows of a table or list, that lie outside the visible part of the window and were not read. A
+    /// floor: each counts once, whatever is inside it. `Options.offscreen` reads them. Apart from `truncated` and
+    /// `omitted`, which are about what a limit left out.
+    public var offscreen: Int = 0
+    /// Elements that did not answer when asked for their children (the app was busy), so what they hold is unread.
+    /// Such a read is `truncated`.
+    public var unanswered: Int = 0
+    /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL, nor a
+    /// read the app did not finish answering.
+    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut && unanswered == 0 }
   }
 
   /// How a walk lists elements. Without `query` or `role` it lists the pruned tree, indented; with either it lists every
@@ -205,13 +219,20 @@ public enum AXTree {
     /// reads the lines itself. Never for one that takes a name from them: without it each text is listed from its
     /// start, as the released helper lists it, so a document that mentions a name deep inside is not taken for it.
     public var excerpt = false
+    /// Only what is inside a web page: the elements below an AXWebArea. A browser's toolbar and tabs carry the
+    /// page's name before any of the page is there, and so does the web area itself, so none of those is listed.
+    public var webOnly = false
+    /// Read past the visible part of the window. Elements outside `clip` are listed, each line marked `offscreen`,
+    /// and a table's or list's rows are read in pages from the first instead of only those on screen. The byte limit,
+    /// the element limit and the deadline bound the read as they bound any other.
+    public var offscreen = false
     /// The walk stops when `now()` reaches this, with what it read so far.
     public var deadline: Date?
     public var now: () -> Date = Date.init
     public init(allowZeroFrame: Bool = false, query: String? = nil, role: String? = nil, exactName: String? = nil, includeRoot: Bool = false,
                 capCollections: Bool = true, inline: Bool = false, windowFrame: CGRect? = nil, skeleton: Bool = false,
                 breadcrumbs: Bool = false, collapseAppleMenu: Bool = false, full: Bool = false, excerpt: Bool = false,
-                deadline: Date? = nil, now: @escaping () -> Date = Date.init) {
+                webOnly: Bool = false, offscreen: Bool = false, deadline: Date? = nil, now: @escaping () -> Date = Date.init) {
       self.allowZeroFrame = allowZeroFrame; self.query = query; self.role = role; self.includeRoot = includeRoot
       self.exactName = exactName
       self.capCollections = capCollections
@@ -219,6 +240,7 @@ public enum AXTree {
       self.windowFrame = windowFrame; self.skeleton = skeleton; self.breadcrumbs = breadcrumbs
       self.collapseAppleMenu = collapseAppleMenu
       self.full = full; self.excerpt = excerpt
+      self.webOnly = webOnly; self.offscreen = offscreen
       self.deadline = deadline; self.now = now
     }
     var filtering: Bool { exactName != nil || !(query ?? "").isEmpty || !(role ?? "").isEmpty }
@@ -391,9 +413,10 @@ public enum AXTree {
     var cuts: Int { (label == nil ? 0 : 1) + (value == nil ? 0 : 1) }
   }
 
-  /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused`.
+  /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused offscreen`. `offscreen`
+  /// marks an element outside the visible part of the window, which only an offscreen read lists.
   static func line(_ r: String, _ info: NodeInfo, indent: Int, window: CGRect? = nil, counts: (total: Int, actionable: Int)? = nil,
-                   context: String? = nil, text: LineText = LineText()) -> Line {
+                   context: String? = nil, text: LineText = LineText(), offscreen: Bool = false) -> Line {
     let acts = info.actions.filter { !ignoredActions.contains($0) }
     var head = String(repeating: "  ", count: min(indent, 16)) + r + " " + info.role + " \""
     var tail = ""
@@ -401,6 +424,7 @@ public enum AXTree {
     if !acts.isEmpty { tail += " " + acts.map(shortAction).joined(separator: ",") }
     if !info.enabled { tail += " disabled" }
     if info.focused { tail += " focused" }
+    if offscreen { tail += " offscreen" }
     if let window, let f = info.frame, !f.isEmpty, hasBounds(info) { tail += " " + localBounds(f, in: window) }
     if let counts { tail += " (\(counts.total) elements, \(counts.actionable) actionable)" }
     if let context { tail += " in " + context }
@@ -593,6 +617,13 @@ public enum AXTree {
     dialogRoles.contains(i.role) || dialogRoles.contains(i.subrole) || webDialogSubroles.contains(i.subrole)
   }
 
+  /// Whether an element lies wholly outside the viewport a walk is clipped to. One with no frame, or an empty one,
+  /// is not placed anywhere, so it is not outside.
+  static func isOutside(_ info: NodeInfo, _ clip: CGRect?) -> Bool {
+    guard let f = info.frame, let clip else { return false }
+    return f.width > 0 && f.height > 0 && !f.intersects(clip)
+  }
+
   /// A popover attached to this tree may extend beyond its host. Only that branch
   /// gets the popover's own viewport. Coordinates still use the requested window.
   private static func childClip(_ info: NodeInfo, in clip: CGRect?) -> CGRect? {
@@ -688,7 +719,8 @@ public enum AXTree {
   }
 
   /// Walks from `root`, giving each listed element a ref through `ref`. `clip` is the window's frame in global points;
-  /// elements entirely outside it are skipped with their subtree. `surface` is an open menu the app shows outside the
+  /// elements entirely outside it are skipped with their subtree and counted (`Result.offscreen`), or with
+  /// `Options.offscreen` listed with the mark `offscreen` on their line. `surface` is an open menu the app shows outside the
   /// window's tree (a context menu hangs off the application): it is read first, unclipped, with up to half the bytes,
   /// and listed after the window under an `open menu:` line. `surfaces` are what is open over the window (sheets,
   /// dialogs, popovers, menus): they lead the text under an `open surfaces:` line, so a modal overlay is never missed.
@@ -747,6 +779,7 @@ public enum AXTree {
       res.surfaces = surfaceList
       return res
     }
+    let unansweredBefore = source.unanswered
     var out = "", refs = 0, visited = 0, nodeLimit = maxNodes
     // `stopped` ends the walk (node limit, deadline, an incomplete exact-name search); `counting` follows the byte
     // limit: nothing more is listed, but showable elements are still counted so the footer says how many were left.
@@ -758,6 +791,11 @@ public enum AXTree {
     var matchRef: String?
     var lastRef: String?
     var capHit = false   // a capped collection's share ran out; the collection notes what it left out
+    var capNoted = false   // such a note was written: rows were left out, so the read is not whole
+    var outside = 0        // elements outside the viewport that a clipped walk met and did not go into
+    var rowsOutside = 0    // rows of a paged collection left unread for lying outside it; counted in `omitted` too
+    var inWeb = false      // under a web area
+    var webAreas = 0
     var marks: [(ref: String, frame: CGRect)] = []
     var seen = Set<S.Element>()
     let windowClip = clip
@@ -782,7 +820,15 @@ public enum AXTree {
       if visited > nodeLimit { truncated = true; stopped = true; nodeHit = true; return }
       if options.expired() { truncated = true; stopped = true; timedOut = true; return }
       if depth > maxDepth || raw > maxRawDepth { return }
-      if let f = info.frame, let clip, f.width > 0, f.height > 0, !f.intersects(clip) { return }
+      // Outside the viewport: a clipped walk counts it and goes no further, an offscreen one marks its line.
+      let away = isOutside(info, clip)
+      if away, !options.offscreen {
+        // A page that is out of view is a page all the same: counted, and the window is not said to have none.
+        let page = info.role == "AXWebArea"
+        if page { webAreas += 1 }
+        if !options.webOnly || inWeb || page { outside += 1 }
+        return
+      }
       if isSeparator(info) { return }
       let inheritedClip = clip
       clip = childClip(info, in: inheritedClip)
@@ -790,6 +836,7 @@ public enum AXTree {
       let zero = !options.allowZeroFrame && (info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
       let show: Bool
       if zero { show = false }
+      else if options.webOnly && !inWeb { show = false }
       else if depth == 0 && raw == 0 { show = options.includeRoot && (!filtering || options.matches(info)) }
       else if filtering { show = options.matches(info) }
       else { show = listedInTree(info, parentLabel: parentLabel) }
@@ -802,7 +849,9 @@ public enum AXTree {
         let requested = raw == 0 && options.includeRoot
         let lineIndent = filtering ? 0 : indent, lineContext = options.showsContext ? context : nil
         let window = options.windowFrame
-        func write(_ text: LineText) -> Line { line(r, info, indent: lineIndent, window: window, context: lineContext, text: text) }
+        func write(_ text: LineText) -> Line {
+          line(r, info, indent: lineIndent, window: window, context: lineContext, text: text, offscreen: away)
+        }
         // Every line is the released helper's: a label and a value from their start, cut at the listing width. The
         // element a ref read asked for shows its value whole within the bytes, as it always did.
         var text = LineText(room: requested ? limit - out.utf8.count : .max, requested: requested, query: needle)
@@ -838,6 +887,10 @@ public enum AXTree {
       let outerDialog = inDialog
       if isDialog(info) { inDialog = true }
       defer { inDialog = outerDialog }
+      // What is under a web area is the page. The web area's own line is not: it carries the page's name.
+      let outerWeb = inWeb
+      if info.role == "AXWebArea" { inWeb = true; webAreas += 1 }
+      defer { inWeb = outerWeb }
       if options.collapseAppleMenu, !filtering, raw > 0, isAppleMenu(info) {
         if let listed, !counting {
           let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… Apple menu not expanded; read it with ref \(listed) or a query\n"
@@ -885,14 +938,15 @@ public enum AXTree {
             truncated = true; counting = true
             return
           }
-          appendLine(note)
+          appendLine(note); capNoted = true
           return
         }
       }
     }
     /// A collection's children as its visible rows, or as a count to read in pages; nil reads them all at once.
+    /// An offscreen read wants every row, so it pages through them from the first.
     func pagedSource(_ e: S.Element) -> (rows: [S.Element]?, total: Int)? {
-      if let page = source.visibleRowPage(e) {
+      if !options.offscreen, let page = source.visibleRowPage(e) {
         if page.incomplete { incompleteRows = true; unreadRows = true }
         return (page.elements, page.total)
       }
@@ -900,8 +954,9 @@ public enum AXTree {
       return nil
     }
     /// Walks a big collection without reading all of it: its visible rows, or pages of children read only while the
-    /// node and byte budgets last, stopping at the first row below the clip. Children never read are added to
-    /// `omitted` as a floor, so a 5,000-row table costs a page of reads rather than 5,000.
+    /// node and byte budgets last, stopping at the first row below the clip (an offscreen read goes on past it).
+    /// Children never read are added to `omitted` as a floor, so a 5,000-row table costs a page of reads rather
+    /// than 5,000.
     func walkPaged(_ e: S.Element, _ paged: (rows: [S.Element]?, total: Int), info: NodeInfo, depth: Int, raw: Int, indent: Int,
                    limit: Int, childLimit: Int, cap: Bool, listed: String?, parentLabel: String?, context: String?) {
       var page = paged.rows ?? [], at = 0, read = page.count, walked = 0
@@ -921,7 +976,7 @@ public enum AXTree {
         let ci = source.info(c)
         // Rows come in order: once one lies wholly below the window (or a browser column past its right edge), so
         // does everything after it.
-        if let f = ci.frame, let clip, f.width > 0, f.height > 0,
+        if !options.offscreen, let f = ci.frame, let clip, f.width > 0, f.height > 0,
            f.minY >= clip.maxY || (info.role == "AXBrowser" && f.minX >= clip.maxX) {
           walked -= 1; break
         }
@@ -937,7 +992,7 @@ public enum AXTree {
             truncated = true; counting = true
             return
           }
-          appendLine(note)
+          appendLine(note); capNoted = true
           return
         }
       }
@@ -946,29 +1001,33 @@ public enum AXTree {
       omitted += unread; unreadRows = true
       // A failed page leaves the search incomplete, so no match can be called unique.
       if failed { incompleteRows = true }
+      // Rows left where they are for lying outside the window, as opposed to ones a limit or a failed read left.
+      let away = !failed && !counting && !stopped
+      if away { rowsOutside += unread }
       if !filtering, !counting, !stopped {
-        let how = failed ? "could not be read" : "not read"
-        let note = String(repeating: "  ", count: min(indent, 16)) + "… \(unread) more rows \(how); scroll"
-          + (listed.map { " or read with ref " + $0 } ?? "") + "\n"
+        let how = failed ? "could not be read; scroll" + (listed.map { " or read with ref " + $0 } ?? "")
+          : "not read; scroll or read with " + (listed.map { "ref " + $0 + " and " } ?? "") + "offscreen"
+        let note = String(repeating: "  ", count: min(indent, 16)) + "… \(unread) more rows \(how)\n"
         if out.utf8.count + note.utf8.count <= limit { appendLine(note) }
       }
     }
     seen.insert(root)
     // An open menu first, so a long window cannot crowd it out; it is listed after the window.
-    var menuText = "", menuTruncated = false, menuAtLeast = false, menuVisited = 0, menuOmitted = 0
+    var menuText = "", menuTruncated = false, menuAtLeast = false, menuVisited = 0, menuOmitted = 0, menuRowsOutside = 0
     var menuCuts: [CutLine] = []
     if let surface, seen.insert(surface).inserted {
       let menuInfo = source.info(surface)
       clip = nil; budget = budget / 2; nodeLimit = maxNodes / 2
       walk(surface, menuInfo, depth: 1, raw: 1, indent: 0, limit: budget, parentLabel: nil, context: contextName(menuInfo))
       menuAtLeast = (counting && stopped) || unreadRows
-      menuTruncated = truncated; menuVisited = visited; menuOmitted = omitted
+      menuTruncated = truncated; menuVisited = visited; menuOmitted = omitted; menuRowsOutside = rowsOutside
       if !out.isEmpty {
         let title = "open menu:\n"
         menuText = title + out + (menuTruncated ? "… menu truncated; raise maxBytes\n" : "")
         menuCuts = cuts.map { var l = $0; l.start += title.utf8.count; return l }
       }
       out = ""; truncated = false; stopped = false; counting = false; capHit = false; visited = 0; omitted = 0; unreadRows = false
+      rowsOutside = 0
       removable.removeAll(); cuts.removeAll()
       nodeLimit = maxNodes; clip = windowClip
       budget = max(0, maxBytes - head.utf8.count - menuText.utf8.count)
@@ -978,7 +1037,7 @@ public enum AXTree {
     walk(root, rootInfo, depth: 0, raw: 0, indent: 0, limit: budget, parentLabel: nil, context: nil)
     // Interrupted counts and unread rows give only a lower bound.
     let atLeast = (counting && stopped) || unreadRows || menuAtLeast || incompleteRows
-    let notice: String
+    var notice: String
     if incompleteRows && !truncated {
       notice = "… incomplete collection read; row coverage unknown\n"
       truncated = true
@@ -991,10 +1050,19 @@ public enum AXTree {
     } else {
       notice = ""
     }
+    // An element that did not say what it holds leaves the read incomplete, whatever else it listed.
+    let unanswered = source.unanswered - unansweredBefore
+    if unanswered > 0 { notice += unansweredNote(unanswered); truncated = true }
+    // What lies outside the window is said once, apart from what a limit left out.
+    let outsideTotal = outside + rowsOutside + menuRowsOutside
+    let noPage = options.webOnly && webAreas == 0 && !stopped && unanswered == 0
     func footer() -> String {
-      var text = ""
-      if omitted > 0 {
-        text += "… \(atLeast ? "at least " : "")\(omitted) more element\(omitted == 1 ? "" : "s") not listed; \(counting ? "try skeleton" : "scroll, or use query or ref")\n"
+      var text = noPage ? "… no web page in this window\n" : ""
+      if outsideTotal > 0, !counting { text += outsideNote(outsideTotal, searched: filtering) }
+      // Rows outside the window are in `omitted` as well; the line above has said them.
+      let left = omitted - rowsOutside
+      if left > 0 {
+        text += "… \(atLeast ? "at least " : "")\(left) more element\(left == 1 ? "" : "s") not listed; \(counting ? "try skeleton" : "scroll, or use query or ref")\n"
       }
       if timedOut && counting { text += "… the count stopped at the time budget\n" }
       return text + notice
@@ -1026,9 +1094,37 @@ public enum AXTree {
     truncated = truncated || valueClipped
     // Offscreen rows do not compete with visible matches. Failed reads set truncated.
     let uniqueRef = refs == 1 && !truncated && !menuTruncated ? matchRef : nil
-    return Result(text: end.text, refs: refs, truncated: truncated || menuTruncated, visited: visited + menuVisited, uniqueRef: uniqueRef,
+    // A table that said how many rows its share of the bytes left out is not a whole read either.
+    return Result(text: end.text, refs: refs, truncated: truncated || menuTruncated || capNoted, visited: visited + menuVisited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList,
-                  clipped: end.clipped, soleRef: end.sole ? lastRef : nil)
+                  clipped: end.clipped, soleRef: end.sole ? lastRef : nil, offscreen: outsideTotal, unanswered: unanswered)
+  }
+
+  /// Whether a read is kept to the web page in its window, from the request's `in` field: only `web` is a scope.
+  /// It goes with a whole-window read. A `ref` read is already scoped, a menu bar has no page, and a skeleton lists
+  /// containers, the browser's own among them.
+  public static func webScope(_ value: String?, ref: Bool, menubar: Bool, skeleton: Bool) throws -> Bool {
+    guard let value else { return false }
+    guard value == "web" else { throw ScreenError(.badRequest, "in takes web: only what is inside the window's web page") }
+    if ref || menubar || skeleton {
+      throw ScreenError(.badRequest, "in: web keeps a whole-window read to its page: not with ref, menubar or skeleton")
+    }
+    return true
+  }
+
+  /// The line after a read that left elements, or rows, outside the visible part of the window: how many at least
+  /// (each may hold more), and how to reach them. A search says that it did not look there. A listing the byte limit
+  /// cut leaves the line out, since its notes already run past that limit; the count is in the result all the same.
+  static func outsideNote(_ n: Int, searched: Bool) -> String {
+    let s = n == 1 ? "" : "s"
+    return searched
+      ? "… at least \(n) element\(s) out of view not searched; scroll, or search with offscreen\n"
+      : "… at least \(n) more element\(s) out of view; scroll, or read with offscreen\n"
+  }
+
+  /// The line after a read in which elements did not answer when asked for their children.
+  static func unansweredNote(_ n: Int) -> String {
+    "… \(n) element\(n == 1 ? "" : "s") did not answer and may hold more; read again\n"
   }
 
   /// The line after a listing whose labels or values were cut: how many. How to read one whole is in the tool's
@@ -1047,6 +1143,7 @@ public enum AXTree {
   static func renderSkeleton<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, options: Options,
                                           cuts: inout [CutLine], ref: (S.Element, NodeInfo) -> String) -> Result? {
     typealias Entry = SkeletonEntry<S.Element>
+    let unansweredBefore = source.unanswered
     var entries: [Entry] = []
     var visited = 1
     let flags = SkeletonFlags()
@@ -1092,14 +1189,15 @@ public enum AXTree {
         visited += 1
         if visited > maxNodes { flags.stopped = true; break }
         if options.expired() { flags.stopped = true; flags.timedOut = true; break }
-        if let f = ci.frame, let clip, f.width > 0, f.height > 0, !f.intersects(clip) { continue }
+        let away = isOutside(ci, clip)
+        if away, !options.offscreen { flags.outside += 1; continue }
         if isSeparator(ci) { continue }
         let zero = !options.allowZeroFrame && (ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
         let shown = !zero && listedInTree(ci, parentLabel: parentLabel)
         if shown { total += 1; if isActionable(ci) { actionable += 1 } }
         let container = !zero && isSkeletonContainer(ci)
         var index: Int?
-        if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1)) }
+        if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1, away: away)) }
         let (t, a) = walk(c, ci, raw: raw + 1, level: container ? level + 1 : level,
                           parentLabel: nextParentLabel(ci, shown: shown, parentLabel: parentLabel), inheritedClip: clip)
         if let index { entries[index].total = t; entries[index].actionable = a }
@@ -1121,7 +1219,8 @@ public enum AXTree {
       if left > 0 { left += 1; continue }
       let r = ref(en.element, en.info)
       let info = en.info, level = en.level, counts = (en.total, en.actionable), window = options.windowFrame
-      func write(_ text: LineText) -> Line { line(r, info, indent: level, window: window, counts: counts, text: text) }
+      let away = en.away
+      func write(_ text: LineText) -> Line { line(r, info, indent: level, window: window, counts: counts, text: text, offscreen: away) }
       // As in `render`: the released helper's line, with the value of the container a ref read asked for whole
       // within the bytes, and its label cut where they end only when the line has no room otherwise.
       let requested = options.includeRoot && level == 0
@@ -1147,8 +1246,13 @@ public enum AXTree {
     if flags.timedOut { out += "… counts are partial: the walk stopped at the time budget\n" }
     else if flags.stopped { out += "… counts are partial: the walk stopped at the \(maxNodes)-element limit\n" }
     if flags.incompleteRows { truncated = true; out += "… counts are partial: row coverage unknown\n" }
+    let unanswered = source.unanswered - unansweredBefore
+    if unanswered > 0 { truncated = true; out += "… counts are partial: \(unanswered) element\(unanswered == 1 ? "" : "s") did not answer\n" }
     if options.includeRoot && out.utf8.count > maxBytes { out = body; truncated = true }
-    return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut)
+    let outside = outsideNote(flags.outside, searched: false)
+    if flags.outside > 0, !options.includeRoot || out.utf8.count + outside.utf8.count <= maxBytes { out += outside }
+    return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut,
+                  offscreen: flags.outside, unanswered: unanswered)
   }
 
   /// Keep whole characters, even when a ref's byte limit falls inside a multi-byte value.

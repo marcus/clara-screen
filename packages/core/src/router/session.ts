@@ -15,7 +15,7 @@ import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-ba
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
-import { exactAxTarget } from '../capabilities/ax-backend.ts'
+import { exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -179,6 +179,13 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
 }
 export interface SessionActResult extends ActResult {
   matchedMenu?: string
+  /** The named target was not in view: a second read found it past the visible part of the window. */
+  offscreen?: true
+  /**
+   * With `offscreen`: whether it was brought into view before the act. False when it cannot scroll itself there, or
+   * under a target policy, where no act is added to the one asked for: the act then went to it where it is.
+   */
+  scrolledIntoView?: boolean
   incidentalChange?: true
   verification?: Verification
   ok?: boolean
@@ -243,6 +250,13 @@ export interface AxResult {
    * listing leaves under `maxBytes`.
    */
   clipped?: number
+  /**
+   * How many elements, and rows of a table or list, lie outside the visible part of the window and were not read:
+   * below the fold of a page, scrolled out of a list. At least that many: each counts once, whatever is inside it.
+   * `refs: 0` with this set means not in view, not that it is not there. Pass `offscreen: true` to read and search
+   * them too. Not `truncated`, which is about what a limit left out.
+   */
+  offscreen?: number
   /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
   element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
@@ -1060,8 +1074,10 @@ export class DesktopSession {
   }
 
   private async readAx(options: AxTreeOptions): Promise<AxResult> {
+    if (options.in !== undefined && options.in !== 'web') throw new ScreenRefusal('bad_request', 'in takes "web": only what is inside the window\'s web page')
     const page = this.registry.cdpFor(options.window)
     if (page && (options.window < 0 || !this.registry.ax)) {
+      // The outline of an attached page is of the page alone and of all of it, in view or not: `in` and `offscreen` already hold.
       if (options.full) throw new ScreenRefusal('bad_request', 'full reads a native window. A page attached over DevTools has an outline only, its labels cut at 80 characters: read the page text with desktop_cdp')
       const text = String(await page.evaluate(DOM_OUTLINE) ?? '')
       const lines = options.query ? text.split('\n').filter(l => l.toLowerCase().includes(options.query!.toLowerCase())) : text.split('\n')
@@ -1078,7 +1094,7 @@ export class DesktopSession {
     return {
       ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
-      ...(clipped > 0 ? { clipped } : {}), ...(element ? { element } : {}),
+      ...(clipped > 0 ? { clipped } : {}), ...(reply.offscreen ? { offscreen: reply.offscreen } : {}), ...(element ? { element } : {}),
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
@@ -1163,11 +1179,15 @@ export class DesktopSession {
     }
   }
 
-  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string): Promise<AxObservation | undefined> {
+  /**
+   * What a fresh read says of the element a check names. A check reads what is in view. `beyond` has it read past the
+   * visible part of the window too: for the check after an act whose target was found there and stayed there.
+   */
+  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string, beyond = false): Promise<AxObservation | undefined> {
     const ax = this.registry.ax
     if (!ax || info.window < 0) return undefined
     const { exactName, role } = query
-    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536 })
+    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(beyond ? { offscreen: true } : {}) })
     if (tree.window !== info.window || tree.truncated || tree.raw.sheet_in_parent_window || tree.raw.cached || tree.raw.timed_out) return undefined
     const nodes = parseAxText(tree.text)
     if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs || tree.raw.omitted > 0) return undefined
@@ -1206,7 +1226,12 @@ export class DesktopSession {
     return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected }
   }
 
-  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown): Promise<() => Promise<Verification>> {
+  /**
+   * The check after an act, prepared before it. `beyond`, or `found.offscreen` when the check is run, has its AX
+   * reads look past the visible part of the window: the act's target was found there and was not brought into view,
+   * so a read of what is in view could not see it and would call a delivered act a failure.
+   */
+  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, beyond = false): Promise<(found?: { offscreen?: boolean }) => Promise<Verification>> {
     validateExpectation(expect)
     const win = expect.window
     let ax = expect.ax
@@ -1221,8 +1246,9 @@ export class DesktopSession {
     if (ax) await this.authorize(caller, 'observe.ax', info)
     if (win) await this.authorize(caller, 'observe.metadata', info)
     const before = win ? await this.snapshot(info) : undefined
-    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref) : undefined
-    return async () => {
+    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref, beyond) : undefined
+    return async found => {
+      const past = beyond || found?.offscreen === true
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'>> => {
         const checks: Verification['checks'] = {}
         const evidence: Pick<Verification, 'matches' | 'ref' | 'opened'> = {}
@@ -1243,7 +1269,7 @@ export class DesktopSession {
           if (ax) {
             const current = await this.helperWindow(info.window) ?? await this.windowInfo(info.window)
             if (!sameOwner(current, info)) throw new ScreenRefusal('no_window', 'Window ownership changed.')
-            const hit = await this.observeAx(info, ax, ref)
+            const hit = await this.observeAx(info, ax, ref, past)
             if (hit) Object.assign(evidence, { matches: hit.matches, ref: hit.ref })
             checks.exists = compare(hit && hit.matches > 0, ax.exists ?? true)
             if (ax.value !== undefined) {
@@ -1311,9 +1337,10 @@ export class DesktopSession {
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
+    let found: Pick<SessionActResult, 'offscreen' | 'scrolledIntoView'> | undefined
     try {
       let resolved: ActTarget | undefined
-      let found: SessionActResult['found']
+      let one: SessionActResult['found']   // the element an exact name stood for
       if (isObject(target) && 'exactName' in target) {
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
             || Object.keys(target).some(k => k !== 'exactName' && k !== 'role')
@@ -1321,20 +1348,30 @@ export class DesktopSession {
           throw new ScreenRefusal('bad_request', 'an AX target needs an exactName and optional role')
         }
         const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true }
-        const tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
+        let tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
+        // Nothing in view has that name, and the read left elements outside the visible part of the window: look
+        // there once. Only a whole first read counts, and what is in view is never outvoted by what is not.
+        const beyond = leftOutOfView(tree, info.window)
+        if (beyond) tree = await this.readAx({ ...lookup, offscreen: true, agent: caller })
         // One element or none: which it is, and the lines of the ones it could be, are the router's answer too.
+        // Several out of view are refused like several in view: the first of them would be a guess.
         const named = exactAxTarget(tree, lookup)
-        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, { detail: { window: info.window, ...named.detail } })
-        found = named
+        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, { detail: { window: info.window, ...named.detail, ...(beyond ? { offscreen: true } : {}) } })
+        one = { ref: named.ref, ...(named.line ? { line: named.line } : {}) }
         resolved = { ref: named.ref }
         rest.generation ??= tree.generation
+        // Found out of view: bring it into view first, where it can scroll itself there. Under a target policy every
+        // helper act is approved on its own, so none is added and the act goes to the element where it is.
+        if (beyond && named.offscreen) {
+          found = { offscreen: true, scrolledIntoView: guarded ? false : await this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation) }
+        }
       } else if (target) resolved = this.target(target, info)
       const points = {
         ...(resolved ? { target: resolved } : {}),
         ...(to ? { to: this.target(to, info) } : {}),
         ...(path ? { path: path.map(p => this.target(p, info)) } : {}),
       }
-      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
+      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target, found?.scrolledIntoView === false)
       if (foreground && !guarded) leave = await this.enterForeground(caller, describe)
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
@@ -1351,10 +1388,11 @@ export class DesktopSession {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
       }
-      if (found) result.found = found
+      if (one) result.found = one
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }
+      if (found) result = { ...result, ...found }
       const missed = unchangedHeader(result)
       if (missed) { result.ok = false; result.error = missed.toJSON() }
       if (verify) {
@@ -1368,7 +1406,7 @@ export class DesktopSession {
         if (typeof menu === 'string') result.matchedMenu = menu
       }
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed, ...found } })
       return result
     } catch (error) {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
@@ -1487,7 +1525,7 @@ export class DesktopSession {
     let info: WindowInfo
     let lease: Lease
     let routed: Intent
-    let verify: (() => Promise<Verification>) | undefined
+    let verify: CheckedRoute['verify']
     try {
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.

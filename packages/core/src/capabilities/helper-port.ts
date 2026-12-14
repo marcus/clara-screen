@@ -287,6 +287,13 @@ export interface AxTreeOptions {
    * each text from its start, as it always has. A helper from before it lists the same lines without the part.
    */
   excerpt?: boolean
+  /**
+   * Read past the visible part of the window: what is below the fold of a page or scrolled out of a table is listed
+   * too, each such line marked `offscreen`, within `maxBytes`. Refused for a helper whose hello lacks `capabilities.ax_offscreen`.
+   */
+  offscreen?: boolean
+  /** `web`: only what is inside the web page of a browser window, not its toolbar and tabs. Refused for a helper whose hello lacks `capabilities.ax_web_scope`. */
+  in?: 'web'
   inline?: boolean
   fresh?: boolean
   maxBytes?: number
@@ -298,6 +305,8 @@ export interface AxTreeReply {
   text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number
   /** Labels and values the text shows only in part, when the helper counts them. */
   clipped?: number
+  /** Elements and rows outside the visible part of the window that the read did not go into, when there are any and the helper counts them. A floor: each may hold more. */
+  offscreen?: number
   raw: HelperReply
 }
 export interface LeaseSetOptions {
@@ -438,18 +447,25 @@ export class HelperClient {
 
   async axTree(options: AxTreeOptions): Promise<AxTreeReply> {
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
-    if (options.full) {
-      // A helper reads only the fields it knows. One from before `full` would answer with its cut lines as if they were whole.
+    // A helper reads only the fields it knows. One from before a field would answer as if it had not been sent, and
+    // its reply would pass for what was asked: cut lines for whole ones, the visible part for all of it, the window for its page.
+    const asked: [unknown, string, string, string][] = [
+      [options.full, 'ax_full_text', 'full', 'would cut long labels and values all the same. Read one element by ref for its whole text'],
+      [options.offscreen, 'ax_offscreen', 'offscreen', 'would read only the visible part of the window all the same. Scroll and read again'],
+      [options.in, 'ax_web_scope', 'in', 'would read the whole window all the same. Read the web area by its ref'],
+    ]
+    for (const [value, capability, name, why] of asked) {
+      if (!value) continue
       const hello = await this.hello()
-      if (hello.capabilities?.ax_full_text !== true) {
-        throw new ScreenRefusal('unavailable', `the running Clara Screen helper${hello.helper_version ? ` (${hello.helper_version})` : ''} is older than full and would cut long labels and values all the same. Read one element by ref for its whole text, or update the app`, {
-          retryable: false, detail: { reason: 'full_unsupported', ...(hello.helper_version ? { helperVersion: hello.helper_version } : {}) },
-        })
-      }
+      if (hello.capabilities?.[capability] === true) continue
+      throw new ScreenRefusal('unavailable', `the running Clara Screen helper${hello.helper_version ? ` (${hello.helper_version})` : ''} is older than ${name} and ${why}, or update the app`, {
+        retryable: false, detail: { reason: `${name}_unsupported`, ...(hello.helper_version ? { helperVersion: hello.helper_version } : {}) },
+      })
     }
     const reply = await this.request('ax_tree', defined({
       window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
-      skeleton: options.skeleton, full: options.full, excerpt: options.excerpt || undefined, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
+      skeleton: options.skeleton, full: options.full, excerpt: options.excerpt || undefined, offscreen: options.offscreen, in: options.in,
+      inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
     }))
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
@@ -458,6 +474,7 @@ export class HelperClient {
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.unique_ref === 'string' && !truncated ? { uniqueRef: reply.unique_ref } : {}),
       ...(typeof reply.clipped === 'number' ? { clipped: reply.clipped } : {}),
+      ...(typeof reply.offscreen === 'number' && reply.offscreen > 0 ? { offscreen: reply.offscreen } : {}),
       raw: reply,
     }
   }

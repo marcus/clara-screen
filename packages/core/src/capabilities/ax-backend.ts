@@ -12,6 +12,8 @@ export interface AxNode {
   ref: string; role: string; label: string; depth: number; value?: string; rest: string
   /** The tree marks it `disabled`: it takes no press. */
   disabled?: boolean
+  /** The tree marks it `offscreen`: it lies outside the visible part of the window, and only an offscreen read lists it. */
+  offscreen?: boolean
   /** The open surface it is in: under an `open menu:` line, inside a listed sheet, popover or menu, or `in Dialog "Save"` on its line. */
   surface?: AxSurface
 }
@@ -20,10 +22,17 @@ export interface AxMatchOptions {
   /** Put what is in an open surface first. Off for a menu-bar read, where every item is in a menu. Default true. */
   surfaces?: boolean
 }
+export interface AxFindOptions {
+  menubar?: boolean
+  fresh?: boolean
+  /** When nothing in view matches, look once past the visible part of the window. */
+  offscreen?: boolean
+}
 
 const LINE = /^(\s*)(\S+) (\S+) "((?:[^"\\]|\\.)*)"(.*)$/
 const VALUE = / value="((?:[^"\\]|\\.)*)"/
 const DISABLED = /(^|\s)disabled(\s|$)/
+const OFFSCREEN = /(^|\s)offscreen(\s|$)/
 const QUOTED = /"(?:[^"\\]|\\.)*"/g
 /** The breadcrumb a flat query result ends with: `in Dialog "Save"`, `in Sheet`, `in Popover`, `in Menu "File"`. */
 const CRUMB = / in (Dialog|Sheet|Popover|Menu)(?: "")?$/
@@ -76,11 +85,12 @@ export function parseAxText(text: string): AxNode[] {
     const own = listing ? undefined : heads.get(m[2]!) ?? SURFACE_ROLES[role]
     if (own) open.push({ indent, surface: own })
     const value = VALUE.exec(m[5]!)
-    // The flag is a bare word after the quoted parts, so a value that says "disabled" is not one.
-    const disabled = DISABLED.test(bare)
+    // A flag is a bare word after the quoted parts, so a value that says "disabled" or "offscreen" is not one.
+    const disabled = DISABLED.test(bare), offscreen = OFFSCREEN.test(bare)
     nodes.push({
       ref: m[2]!, role: m[3]!, label: m[4]!, depth: Math.floor(indent / 2), rest: m[5]!.trim(),
-      ...(value ? { value: value[1]! } : {}), ...(disabled ? { disabled: true } : {}), ...(surface ? { surface } : {}),
+      ...(value ? { value: value[1]! } : {}), ...(disabled ? { disabled: true } : {}), ...(offscreen ? { offscreen: true } : {}),
+      ...(surface ? { surface } : {}),
     })
   }
   return nodes
@@ -135,12 +145,24 @@ export function bestAxNodes(nodes: readonly AxNode[], query: AxQuery, options: A
   return alike.filter(r => !seen.has(r.node.ref) && seen.add(r.node.ref)).map(r => r.node)
 }
 
-/** The element a name stands for, with its line where the read has one. */
-export interface AxFound { ref: string; line?: string }
-/** Why a name is not one element: what to say, how many it fits, and up to AX_CANDIDATES of their lines. */
-export interface AxUnresolved { message: string; detail: { matches: number; truncated?: boolean; candidates?: string[] } }
+/** The element a name stands for, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
+export interface AxFound { ref: string; line?: string; offscreen?: true }
+/**
+ * Why a name is not one element: what to say, how many it fits, and up to AX_CANDIDATES of their lines.
+ * `offscreen`: nothing in view matched, and these are what a look past the visible part of the window found.
+ */
+export interface AxUnresolved { message: string; detail: { matches: number; truncated?: boolean; candidates?: string[]; offscreen?: true } }
 /** A read by exact name, as the helper answered it. */
-export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean }
+export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean; offscreen?: number }
+
+/**
+ * Whether a read by exact name found nothing in view and left elements outside the visible part of the window: the
+ * one case in which the name is looked for once more, there. Only a whole read of the window asked for counts, and
+ * only a helper that reads past the visible part counts what it left there, so the count is also the go-ahead.
+ */
+export function leftOutOfView(read: AxNamedRead, window: number): boolean {
+  return read.window === window && read.refs === 0 && Boolean(read.offscreen) && !read.truncated && !read.timedOut && !read.cached
+}
 
 /**
  * The one element an exact name stands for, or why there is not one. The name is the whole label, and it is one
@@ -149,12 +171,12 @@ export interface AxNamedRead { window: number; text: string; refs: number; trunc
  * read says which: no element has the name, or this many do. The lines of the ones it counted come back with it.
  */
 export function exactAxTarget(read: AxNamedRead, query: { window: number; exactName: string; role?: string }): AxFound | AxUnresolved {
-  const lines = parseAxText(read.text).map(axLine)
+  const nodes = parseAxText(read.text), lines = nodes.map(axLine)
   const here = read.window === query.window
   const whole = here && !read.truncated && !read.timedOut && !read.cached && Number.isInteger(read.generation)
   if (whole && read.refs === 1 && read.uniqueRef) {
-    const line = lines.find(l => l.startsWith(`${read.uniqueRef} `))
-    return { ref: read.uniqueRef, ...(line ? { line } : {}) }
+    const at = nodes.findIndex(n => n.ref === read.uniqueRef)
+    return { ref: read.uniqueRef, ...(at >= 0 ? { line: lines[at]! } : {}), ...(nodes[at]?.offscreen ? { offscreen: true as const } : {}) }
   }
   const named = `named ${JSON.stringify(query.exactName)}${query.role ? ` with role ${query.role}` : ''}`
   const message = here && read.refs > 1 ? `${read.refs}${read.truncated || read.timedOut ? ' or more' : ''} elements are ${named}. Aim at one by its ref${query.role ? '' : ', or narrow by role'}.`
@@ -204,43 +226,63 @@ export class AxBackend implements CapabilityBackend {
 
   tree(options: AxTreeOptions): Promise<AxTreeReply> { return this.helper.axTree(options) }
 
-  /** Elements matching a query, best match first (see matchAxNodes). Empty when nothing matches. */
-  async findAll(window: number, query: AxQuery, options: { menubar?: boolean; fresh?: boolean } = {}): Promise<AxNode[]> {
+  /**
+   * Elements matching a query, best match first (see matchAxNodes). Empty when nothing matches. The search is of what
+   * is in view. With `offscreen`, a search that finds nothing there and left elements outside the visible part of the
+   * window looks once more, past it: those matches are marked `offscreen`. For a caller that will act on what it
+   * finds, never for one asking what is on screen.
+   */
+  async findAll(window: number, query: AxQuery, options: AxFindOptions = {}): Promise<AxNode[]> {
     if (query.ref) return [{ ref: query.ref, role: query.role ?? '', label: query.name ?? '', depth: 0, rest: '' }]
     const words = query.name ?? query.text
     if (!words && !query.role) return []
-    const reply = await this.helper.axTree({
+    const read = (offscreen: boolean) => this.helper.axTree({
       window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
-      ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), maxBytes: 16 * 1024,
+      ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}), maxBytes: 16 * 1024,
     })
-    return matchAxNodes(parseAxText(reply.text), query, options.menubar ? { surfaces: false } : {})
+    const match = (reply: AxTreeReply) => matchAxNodes(parseAxText(reply.text), query, options.menubar ? { surfaces: false } : {})
+    const reply = await read(false)
+    const found = match(reply)
+    // Only a helper that reads past the visible part counts what it left there, so the count is also the go-ahead.
+    return found.length || !options.offscreen || !reply.offscreen ? found : match(await read(true))
   }
 
-  async find(window: number, query: AxQuery, options: { menubar?: boolean; fresh?: boolean } = {}): Promise<AxNode | undefined> {
+  async find(window: number, query: AxQuery, options: AxFindOptions = {}): Promise<AxNode | undefined> {
     return (await this.findAll(window, query, options))[0]
   }
 
-  /** The one element with exactly this name, read fresh, or why there is not one (see exactAxTarget). */
-  async named(window: number, exactName: string, role?: string): Promise<AxFound | AxUnresolved> {
+  /**
+   * The one element with exactly this name, read fresh, or why there is not one (see exactAxTarget). With
+   * `offscreen`, a name that nothing in view has is looked for once past the visible part of the window, by the same
+   * rule: one element there is found and marked `offscreen`, several are not one element.
+   */
+  async named(window: number, exactName: string, role?: string, options: Pick<AxFindOptions, 'offscreen'> = {}): Promise<AxFound | AxUnresolved> {
     const query = { window, exactName, ...(role ? { role } : {}) }
-    const reply = await this.helper.axTree({ ...query, fresh: true })
-    return exactAxTarget({ ...reply, cached: reply.raw.cached === true, timedOut: reply.raw.timed_out === true }, query)
+    const read = async (offscreen: boolean): Promise<AxNamedRead> => {
+      const reply = await this.helper.axTree({ ...query, fresh: true, ...(offscreen ? { offscreen: true } : {}) })
+      return { ...reply, cached: reply.raw.cached === true, timedOut: reply.raw.timed_out === true }
+    }
+    const inView = await read(false)
+    if (!options.offscreen || !leftOutOfView(inView, window)) return exactAxTarget(inView, query)
+    const found = exactAxTarget(await read(true), query)
+    return 'ref' in found ? found : { ...found, detail: { ...found.detail, offscreen: true } }
   }
 
   /**
    * The one element a query means: its best match, when no other match is like it (see bestAxNodes). Nothing when
    * nothing matches. When several are alike, none of them is taken: they come back as lines to choose from.
    */
-  async only(window: number, query: AxQuery, options: { menubar?: boolean; fresh?: boolean; prefer?: readonly string[] } = {}): Promise<AxFound | AxUnresolved | undefined> {
+  async only(window: number, query: AxQuery, options: AxFindOptions & { prefer?: readonly string[] } = {}): Promise<AxFound | AxUnresolved | undefined> {
     if (query.ref) return { ref: query.ref }
     const found = await this.findAll(window, query, options)
     const alike = bestAxNodes(found, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
     const best = alike[0], words = query.name ?? query.text
     if (!best) return undefined
-    if (alike.length === 1) return { ref: best.ref, line: axLine(best) }
+    // Out of view is said of the one element found there, and of candidates when every one of them is there.
+    if (alike.length === 1) return { ref: best.ref, line: axLine(best), ...(best.offscreen ? { offscreen: true as const } : {}) }
     return {
       message: words ? `${alike.length} ${best.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${alike.length} elements have role ${best.role}. Aim at one by its ref, or add a name.`,
-      detail: { matches: alike.length, candidates: alike.slice(0, AX_CANDIDATES).map(axLine) },
+      detail: { matches: alike.length, candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },
     }
   }
 
@@ -263,6 +305,23 @@ export class AxBackend implements CapabilityBackend {
 
   /** Brings an element into view inside its scroll area (AXScrollToVisible). */
   scrollTo(window: number, ref: string, lease?: string): Promise<ActResult> { return this.action(window, ref, 'scroll_to', lease) }
+
+  /**
+   * Brings an element found outside the visible part of the window into view before an act on it. True when the
+   * helper says it is in the window afterwards. False when it is not, or when the element could not scroll itself
+   * there (it has no AXScrollToVisible, or the action failed): it stays where it is, where an accessibility act
+   * still reaches it and a pointer act says that it is outside the window. Any other refusal (a lost lease, a stale
+   * ref, a timeout) is the act's own.
+   */
+  async reveal(window: number, ref: string, lease?: string, generation?: number): Promise<boolean> {
+    try {
+      const result = await this.helper.act({ act: 'action', window, target: { ref }, name: 'scroll_to', method: 'ax', ...(lease ? { lease } : {}), ...(generation !== undefined ? { generation } : {}) })
+      return result.raw.visible === true
+    } catch (error) {
+      if (error instanceof ScreenRefusal && error.detail?.helperCode === 'failed') return false
+      throw error
+    }
+  }
 
   /**
    * Walks the app's menu bar: presses each item of the path in turn, reading the bar again after each one opens.

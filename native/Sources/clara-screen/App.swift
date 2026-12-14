@@ -17,7 +17,9 @@ final class Helper {
   private var announced: [UInt32: Int] = [:]   // last generation broadcast per leased window
   private var tracked: [String: CGRect] = [:]   // lease id -> last outline frame
   private let trackLock = NSLock()
-  private struct Cached { let text: String; let refs: Int; let truncated: Bool; let omitted: Int; let clipped: Int; let element: JSON?; let at: Date }
+  private struct Cached {
+    let text: String; let refs: Int; let truncated: Bool; let omitted: Int; let clipped: Int; let offscreen: Int; let element: JSON?; let at: Date
+  }
   private var axCache: [String: Cached] = [:]
   private let cacheLock = NSLock()
 
@@ -196,7 +198,7 @@ final class Helper {
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "watch_launch": true, "ax_full_text": true, "ax_excerpt": true]]
+                             "watch_launch": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -301,12 +303,16 @@ final class Helper {
     // On a query read, the part of a cut text around the match, in a part of its own (`match="…"`). Asked for by a
     // caller that reads the lines itself; one that takes a name from them never asks, and gets the lines it always got.
     let excerpt = (r.bool("excerpt") ?? false) && query != nil
+    // Past the visible part of the window too: elements outside it are listed and marked (hello says `ax_offscreen`).
+    let offscreen = r.bool("offscreen") ?? false
+    // `in: web` keeps a whole-window read to the page inside it (hello says `ax_web_scope`).
+    let webOnly = try AXTree.webScope(r.raw["in"] == nil ? nil : r.string("in") ?? "", ref: ref != nil, menubar: wantsMenubar, skeleton: skeleton)
     if r.raw["exact_name"] != nil, exactName == nil || ref != nil || query != nil || wantsMenubar {
       throw ScreenError(.badRequest, "exact_name needs a name, with or without role, for a whole-window read: not with ref, query or menubar")
     }
     let gen = refs.observe(wid, size: w.frame.size).generation
     // Filtered and scoped reads are cached apart from full ones. The window number leads, for invalidate.
-    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", "\(wholeText)", "\(excerpt)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
+    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", "\(wholeText)", "\(excerpt)", "\(offscreen)", "\(webOnly)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
     // Even a three-second cached tree can miss a newly launched status item or its open menu.
     let cacheTree = exactName == nil && !statusBar
     if cacheTree, r.bool("fresh") != true, let c = cacheLock.withLock({ axCache[key] }), Date().timeIntervalSince(c.at) < 3 {
@@ -314,6 +320,7 @@ final class Helper {
                          "window": Int(wid)]
       if let e = c.element { reply["element"] = e }
       if c.omitted > 0 { reply["omitted"] = c.omitted }
+      if c.offscreen > 0 { reply["offscreen"] = c.offscreen }
       return reply
     }
     let t0 = Date()
@@ -362,7 +369,8 @@ final class Helper {
     // Frames on lines are window-local; menu bar frames are on the screen, so they carry none. A read gets 6 seconds.
     let options = AXTree.Options(allowZeroFrame: menubar, query: query, role: role, exactName: exactName, includeRoot: ref != nil,
                                  inline: inline, windowFrame: menubar ? nil : w.frame, skeleton: skeleton, breadcrumbs: true,
-                                 collapseAppleMenu: menubar, full: wholeText, excerpt: excerpt, deadline: Date().addingTimeInterval(6))
+                                 collapseAppleMenu: menubar, full: wholeText, excerpt: excerpt, webOnly: webOnly, offscreen: offscreen,
+                                 deadline: Date().addingTimeInterval(6))
     // What is open over a whole window (sheets, dialogs, popovers, a menu) leads the text. A context or pop-up menu is
     // not in the window's tree, so it is also read in full after the window.
     let windowRoot = w.systemChrome ? nil : root
@@ -415,8 +423,8 @@ final class Helper {
     if cacheTree {
       cacheLock.withLock {
         axCache[key] = !checkParent && res.cacheable && (status?.skipped ?? 0) == 0
-          ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, clipped: res.clipped, element: element,
-                   at: Date()) : nil
+          ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, clipped: res.clipped,
+                   offscreen: res.offscreen, element: element, at: Date()) : nil
       }
     }
     var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "clipped": res.clipped,
@@ -426,6 +434,9 @@ final class Helper {
     if let uniqueRef = res.uniqueRef { reply["unique_ref"] = uniqueRef }
     if !surfaces.isEmpty { reply["surfaces"] = surfaces }
     if res.omitted > 0 { reply["omitted"] = res.omitted }
+    // What a clipped read left outside the visible part of the window, and elements that did not answer.
+    if res.offscreen > 0 { reply["offscreen"] = res.offscreen }
+    if res.unanswered > 0 { reply["unanswered"] = res.unanswered }
     if res.timedOut { reply["timed_out"] = true }
     if let status, let statusShift {
       reply["status_items"] = status.items.count
