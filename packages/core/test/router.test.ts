@@ -391,8 +391,9 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   const empty = wire(setup(), '', ignoresWrites)
   const typed = await empty.router.setField(MAIL, 'Subject', 'Ada Harbour')
   assert.deepEqual([typed.ok, typed.backendUsed, typed.triedBackends, empty.desktop.acts(), empty.field.value], [true, 'window_event', ['ax', 'window_event'], ['set_value:auto', 'type:event'], 'Ada Harbour'])
-  // The miss is believed after three looks at the field, a moment apart. The typed text is there at the first look.
-  assert.deepEqual([typed.attempts[0]?.code, empty.reads(), empty.waits], ['no_effect', 4, [150, 150]])
+  // The miss is believed after three looks at the field, a moment apart. The route that types looks once more
+  // before it does, and the typed text is there at the first look after.
+  assert.deepEqual([typed.attempts[0]?.code, empty.reads(), empty.waits], ['no_effect', 5, [150, 150]])
 
   // An app that shows the write late is not typed into: the text is there at the second look.
   const late = wire(setup(), '', () => ({ method_used: 'ax', effect: 'no_effect' }))
@@ -415,13 +416,71 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   assert.match(missed.error!.message, /^The field ignored the write: /)
   assert.ok(!/Borealis|Aurora/.test(JSON.stringify(missed)))
 
-  // Typing lands at the caret. When the field then holds something else than the text, the intent says so and ends:
-  // the keys are spent, and the real keyboard would only add to them.
+  // Typing lands at the caret, beside what a field holds. So a field that holds text after a write it ignored is not
+  // typed into by any route: both texts would be in it. The intent ends at the miss, as it does pinned to
+  // accessibility, the typing routes are not attempted, and the message names what does replace a field's text.
   const mixed = wire(setup(), 'Ferry Aurora', ignoresWrites)
   const wrong = await mixed.router.setField(MAIL, 'Subject', 'Ferry Borealis')
-  assert.deepEqual([wrong.ok, wrong.error?.code, wrong.error?.retryable, wrong.error?.detail?.reason, wrong.triedBackends, mixed.desktop.acts()],
-    [false, 'no_effect', false, 'value_mismatch', ['ax', 'window_event'], ['set_value:auto', 'type:event']])
-  assert.match(wrong.error!.message, /^The text was typed and the field does not hold it\. /)
+  assert.deepEqual([wrong.ok, wrong.error?.code, wrong.error?.detail, wrong.triedBackends, mixed.desktop.acts(), mixed.field.value],
+    [false, 'no_effect', missed.error?.detail, ['ax'], ['set_value:auto'], 'Ferry Aurora'])
+  assert.deepEqual(wrong.skipped.slice(-2), ['window_event', 'foreground'].map(backend => ({ backend, reason: `the field holds text, and ${backend} types at the caret, which would add to it` })))
+  assert.match(wrong.error!.message, /^The field ignored the write: .* Nothing was typed, because typing adds to the text a field holds\. .* bring this window forward \(act focus with method foreground\) and send this set_field again\.$/)
+  // Pinned to accessibility the helper's repairs are off, so the same call again would not replace it either.
+  assert.match(missed.error!.message, / and send this set_field again without strategy ax\.$/)
+  // A field that takes the write and shows it in its own form reads the same way, as a write that changed nothing:
+  // one that trims, and a date. Neither is typed into.
+  const inItsOwnForm = (form: (s: string) => string) => (f: Record<string, any>, field: { value: string }): HelperReply => {
+    const before = field.value
+    field.value = form(f.act === 'set_value' ? f.text : before + f.text)
+    return { method_used: f.act === 'set_value' ? 'ax' : f.method, effect: before === field.value ? 'no_effect' : 'changed' }
+  }
+  const isoDate = (s: string) => s.replace(/^(\d\d)\/(\d\d)\/(\d{4})$/, '$3-$1-$2')
+  for (const [held, text, form] of [['Ada Harbour', 'Ada Harbour ', (s: string) => s.trim()], ['2026-12-14', '12/14/2026', isoDate]] as const) {
+    const shown = wire(setup(), held, inItsOwnForm(form))
+    const kept = await shown.router.setField(MAIL, 'Subject', text)
+    assert.deepEqual([kept.ok, kept.error?.code, kept.triedBackends, shown.desktop.acts(), shown.field.value], [false, 'no_effect', ['ax'], ['set_value:auto'], held], text)
+  }
+
+  // An approval can lie between the miss and the route that types, so that route looks at the field once more. `at`
+  // is what the field shows from the fourth read on, after the three that found it empty.
+  const by = (at: (field: { value: string }) => void) => {
+    const made = wire(setup(), '', ignoresWrites)
+    const read = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => { if (op === 'ax_tree' && fields?.ref && made.reads() === 3) at(made.field); return read(op, fields) }
+    return made
+  }
+  // The write showed after all: nothing is typed, and the answer is ok.
+  const landed = by(field => { field.value = 'Ada Harbour' })
+  const after = await landed.router.setField(MAIL, 'Subject', 'Ada Harbour')
+  assert.deepEqual([after.ok, after.backendUsed, after.detail, landed.desktop.acts(), landed.field.value], [true, 'window_event', { ref: 'e5', effect: 'changed' }, ['set_value:auto'], 'Ada Harbour'])
+  // The field holds something else by then: nothing is typed, and no further route is tried.
+  const edited = by(field => { field.value = 'Ada H' })
+  const stopped = await edited.router.setField(MAIL, 'Subject', 'Ada Harbour')
+  assert.deepEqual([stopped.ok, stopped.error?.detail?.reason, stopped.error?.retryable, stopped.triedBackends, edited.desktop.acts(), edited.field.value],
+    [false, 'value_mismatch', false, ['ax', 'window_event'], ['set_value:auto'], 'Ada H'])
+  assert.match(stopped.error!.message, /^The field changed after the write and does not hold the text that was sent\. Nothing was typed\. /)
+  // The field cannot be read by then: empty is not known, so nothing is typed.
+  const unread = by(() => { throw new ScreenRefusal('stale_ref', 'e5 is no longer in the window; read it again') })
+  const unknown = await unread.router.setField(MAIL, 'Subject', 'Ada Harbour')
+  assert.deepEqual([unknown.ok, unknown.error?.code, unknown.triedBackends, unread.desktop.acts(), unread.field.value], [false, 'no_effect', ['ax', 'window_event'], ['set_value:auto'], ''])
+  assert.match(unknown.error!.message, / could not be read again before typing, so nothing was typed\. /)
+
+  // With submit the helper reads the field itself and refuses to submit one that did not take the text. The same
+  // holds then: a field that holds text is not typed into, and nothing is submitted. An empty one is typed into and
+  // submitted, and not read afterwards, since a submit can take the field away.
+  const refusesToSubmit = (f: Record<string, any>, field: { value: string }): HelperReply => {
+    if (f.act === 'set_value') throw new ScreenRefusal('unavailable', 'the field did not accept the text; nothing was submitted', { retryable: false, detail: { helper: true, helperCode: 'failed' } })
+    field.value += f.text
+    return { method_used: f.method, effect: 'unknown', confirmed: 'return' }
+  }
+  const search = wire(setup(), 'tide tables', refusesToSubmit)
+  const unsent = await search.router.setField(MAIL, 'Subject', 'ferry times', { submit: true })
+  assert.deepEqual([unsent.ok, unsent.error?.code, unsent.error?.message, unsent.triedBackends, unsent.skipped.slice(-2).map(s => s.backend), search.desktop.acts(), search.field.value],
+    [false, 'unavailable', 'the field did not accept the text; nothing was submitted', ['ax'], ['window_event', 'foreground'], ['set_value:ax'], 'tide tables'])
+  const blank = wire(setup(), '', refusesToSubmit)
+  const went = await blank.router.setField(MAIL, 'Subject', 'ferry times', { submit: true })
+  assert.deepEqual([went.ok, went.backendUsed, blank.desktop.acts(), blank.desktop.of('act').at(-1)?.confirm, blank.field.value, blank.reads()],
+    [true, 'window_event', ['set_value:ax', 'type:event'], true, 'ferry times', 4])
 
   // So does a field that kept what it had after the helper's repair typed the text: one that shows a number in its
   // own form, say. The keys are not sent a second time by another route.
