@@ -61,6 +61,8 @@ class Desktop implements HelperPort {
   menubar: string | (() => string) = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Export"\n      m6 AXMenu "Export"\n        m8 AXMenuItem "PNG"'
   /** The dialog of the app that holds the menu bar's commands back, as the helper names it on a read of the bar. */
   dialog: Record<string, unknown> | undefined
+  /** The refs of the menus that are open: an open menu has a size, and a closed one has none. */
+  menusOpen = new Set<string>()
   /** Decides each act: return a reply, or throw a refusal. */
   onAct: (fields: Record<string, any>) => HelperReply = fields => ({ method_used: fields.method ?? 'auto' })
   /** Decides each lease the helper is told about: return a reply, or throw a refusal (a person saying no to the foreground). */
@@ -83,7 +85,7 @@ class Desktop implements HelperPort {
       case 'ax_tree': {
         const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar) : typeof this.tree === 'function' ? this.tree(f.window, f) : this.tree
         // A menu path reads the bar a level at a time: its own items, then what is under one of them.
-        if (f.menubar && (f.ref !== undefined || f.max_depth !== undefined)) return { ...readMenuBar(text, f), generation: 1, ...(this.dialog && f.ref === undefined ? { blocked_by: this.dialog } : {}) }
+        if (f.menubar && (f.ref !== undefined || f.max_depth !== undefined)) return { ...readMenuBar(text, f, this.menusOpen), generation: 1, ...(this.dialog && f.ref === undefined ? { blocked_by: this.dialog } : {}) }
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
         // What a read of the visible part left outside it, as the helper counts it.
@@ -2453,12 +2455,13 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   assert.deepEqual([denied.ok, denied.error?.code], [false, 'user_active'])
   assert.ok(waiting.desktop.of('act').every(a => a.act !== 'focus'))
 
-  // An item that stays disabled in front as well (nothing is selected): that is the app's own state, so the answer is
-  // no longer that it needs the foreground. Nothing is pressed, and focus still goes back.
+  // An item that reads disabled in front as well is no longer answered with "it needs the foreground". This helper
+  // does not say that its read of the menu bar looks for a dialog, so File is not opened to ask the app again (the
+  // next test has a helper that does). Nothing is pressed, and focus still goes back.
   const stuck = scene(true, false)
   const still = await stuck.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'] })
   assert.deepEqual([still.ok, still.error?.code, still.error?.retryable, still.triedBackends], [false, 'unavailable', false, ['ax', 'foreground']])
-  assert.match(still.error!.message, /^menu item "File > Duplicate" is disabled with the app in front/)
+  assert.match(still.error!.message, /^menu item "File > Duplicate" is disabled with the app in front, and File was not opened for the app to decide it again: /)
   assert.deepEqual(still.error?.detail, { reason: 'disabled', path: ['File', 'Duplicate'], index: 1, found: ['File'], item: 'Duplicate', front: true, pressed: false })
   assert.deepEqual(stuck.acts(), [`focus:foreground:${MAIL}`, `focus:foreground:${NOTES}`])
   assert.equal(stuck.state.active, false)
@@ -2471,6 +2474,85 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   assert.equal(same.ok, true)
   assert.deepEqual(front.acts().filter(a => a.startsWith('focus')), [`focus:foreground:${MAIL}`])
   assert.equal(same.detail?.focusRestored, undefined)
+})
+
+test('in front a menu item that reads disabled is asked for again with its menu open, and no menu is opened over a dialog of the app', async () => {
+  // An app decides which items of a menu it enables as the menu opens, so the closed File menu of an app that has
+  // just come forward still says what it decided while it was behind. `own` is an item the app disables in front
+  // as well. The helper's hello says that its read of the menu bar looks for a dialog of the app, unless `capable`
+  // is false.
+  const path = ['File', 'Duplicate']
+  const scene = (script: { own?: boolean; capable?: boolean } = {}) => {
+    const s = sessionFor()
+    const d = s.desktop
+    s.registry.ax!.menuSettleMs = 0
+    // Notes is in front; Mail, the target, is behind it.
+    d.windows.find(w => w.window === NOTES)!.front = true
+    if (script.capable !== false) d.hello = { ...d.hello, capabilities: { skylight_post: true, ax_menubar_dialog: true } }
+    // `decided`: File has been open with Mail in front.
+    const state = { active: false, decided: false }
+    const off = () => script.own === true || !(state.active && state.decided)
+    d.menubar = () => `m1 AXMenuBarItem "File" cancel,press,pick\n  m2 AXMenu "File" cancel\n    m5 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick${off() ? ' disabled' : ''}`
+    d.onAct = f => {
+      if (f.act === 'focus' && f.method === 'foreground') { state.active = f.window === MAIL; return { method_used: 'foreground', took_focus: true } }
+      if (f.act === 'press' && f.target.ref === 'm1') { d.menusOpen.add('m2'); state.decided = state.active }
+      if (f.act === 'action' && f.name === 'cancel' && f.target.ref === 'm2') d.menusOpen.clear()
+      if (f.act === 'press' && f.target.ref === 'm5' && off()) throw new ScreenRefusal('unavailable', 'm5 (MenuItem "Duplicate") is disabled; nothing was done', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'disabled' } })
+      return { method_used: f.method }
+    }
+    const acts = () => d.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
+    return { ...s, state, acts }
+  }
+  const walk = [`focus:foreground:${MAIL}`, 'press:ax:m1', 'action:ax:m2', 'press:ax:m5', `focus:foreground:${NOTES}`]
+
+  // The item was last decided behind. In front File is opened once and cancelled, the path is read again, and the
+  // command is pressed with the menu shut. Then the app that was in front gets its place back.
+  const stale = scene()
+  const chosen = await stale.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.equal(chosen.error, undefined)
+  assert.deepEqual([chosen.ok, chosen.backendUsed, chosen.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+  assert.deepEqual(stale.acts(), walk)
+  assert.deepEqual(chosen.detail, { methodUsed: 'ax', path, focused: true, focusRestored: true })
+  assert.deepEqual([stale.desktop.menusOpen.size, stale.state.active], [0, false], 'no menu is left open, and Mail is behind Notes again')
+
+  // Asked for by name the foreground route is the same walk, and its check of the path before the app comes
+  // forward opens nothing.
+  const asked = scene()
+  const named = await asked.session.intent(alice, { verb: 'menu', window: MAIL, path, strategy: 'foreground' })
+  assert.deepEqual([named.ok, named.triedBackends], [true, ['foreground']])
+  assert.deepEqual(asked.acts(), walk)
+
+  // Pinned to accessibility nothing is opened: only a walk in front asks again.
+  const pinned = scene()
+  const refused = await pinned.session.intent(alice, { verb: 'menu', window: MAIL, path, strategy: 'ax' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.error?.detail?.reason, pinned.acts()], [false, 'needs_foreground', 'disabled', []])
+
+  // Still disabled once File has been open in front: that is the app's own state, and only then does the refusal
+  // say so, in its words and in detail.validated.
+  const own = scene({ own: true })
+  const still = await own.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([still.ok, still.error?.code, still.error?.retryable, still.triedBackends], [false, 'unavailable', false, ['ax', 'foreground']])
+  assert.match(still.error!.message, /^menu item "File > Duplicate" is disabled with the app in front, and was still disabled after File had been open, so that is the app's own state \(nothing selected, nothing to undo\)\. No command was pressed\. File was opened to be read and is closed again\.$/)
+  assert.deepEqual(still.error?.detail, { reason: 'disabled', path, index: 1, found: ['File'], item: 'Duplicate', front: true, validated: true, pressed: false, opened: ['File'], closed: true })
+  assert.deepEqual(own.acts(), [`focus:foreground:${MAIL}`, 'press:ax:m1', 'action:ax:m2', `focus:foreground:${NOTES}`], 'File is opened once, nothing is pressed after the cancel, and focus goes back')
+  assert.equal(own.desktop.menusOpen.size, 0)
+
+  // A dialog of the app that the read in front names ends the path there: no menu is opened over it.
+  const modal = scene()
+  const dialog = { window: 31, title: 'Save changes?', app: 'Mail' }
+  const act = modal.desktop.onAct
+  modal.desktop.onAct = f => { const reply = act(f); if (f.act === 'focus') modal.desktop.dialog = modal.state.active ? dialog : undefined; return reply }
+  const held = await modal.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([held.ok, held.error?.code, held.error?.retryable, held.error?.detail?.reason, held.error?.detail?.blockedBy], [false, 'blocked', false, 'blocked', dialog])
+  assert.deepEqual(modal.acts(), [`focus:foreground:${MAIL}`, `focus:foreground:${NOTES}`], 'the dialog is named by the read in front, and neither File nor the command is pressed')
+
+  // A helper whose read does not look for a dialog names none, so no menu is opened for it, and the refusal makes
+  // no claim about the app's state.
+  const old = scene({ capable: false })
+  const unasked = await old.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([unasked.ok, unasked.error?.code, unasked.error?.detail?.validated], [false, 'unavailable', undefined])
+  assert.match(unasked.error!.message, /^menu item "File > Duplicate" is disabled with the app in front, and File was not opened for the app to decide it again: the running Clara Screen helper \(1\.0\.0\) does not say that its read of the menu bar looks for a dialog of the app, so update the app\. Nothing was pressed\.$/)
+  assert.deepEqual(old.acts(), [`focus:foreground:${MAIL}`, `focus:foreground:${NOTES}`])
 })
 
 test('a menu command whose press may have happened ends the intent, and no other route presses it again', async () => {
@@ -2708,7 +2790,7 @@ test('a menu path that stops at an item a dialog of the app has disabled ends th
   const checked = await c.router.run({ verb: 'menu', window: MAIL, path }, { verify })
   assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.code, checked.verification, checks], [false, ['ax'], 'blocked', undefined, 0])
 
-  // With no dialog about, or a helper that names none (up to 0.2.2), a disabled item is what it was: a reason to
+  // With no dialog about, or a helper that names none (up to 0.2.3), a disabled item is what it was: a reason to
   // walk the path again with the window in front.
   const n = sessionFor()
   const plainActs = script(n.desktop, null)
@@ -7062,8 +7144,9 @@ test('a page outline marks and counts a label it cut, and has no whole-text read
   const page = registry.attachCdp(cdp)
   const session = new DesktopSession({ registry })
   const outline = await session.ax(alice, { window: page })
-  assert.deepEqual(outline.text.split('\n'), ['button "Save" 10,10 300x20', `h1 "${long.slice(0, 80)}…" 10,40 300x20`, `h2 "${exact}" 10,70 300x20`, `label "Say 'when' twice" 10,100 300x20`])
-  assert.deepEqual([outline.clipped, outline.truncated], [1, false])
+  // The count is said to a reader of the text alone too, in a last line that is no element, as an AX read says it.
+  assert.deepEqual(outline.text.split('\n'), ['button "Save" 10,10 300x20', `h1 "${long.slice(0, 80)}…" 10,40 300x20`, `h2 "${exact}" 10,70 300x20`, `label "Say 'when' twice" 10,100 300x20`, '… 1 text cut short'])
+  assert.deepEqual([outline.clipped, outline.truncated, outline.refs], [1, false, 4])
   assert.equal('clipped' in await session.ax(alice, { window: page, query: 'save' }), false)
   assert.equal((await session.ax(alice, { window: page, query: 'quay' })).clipped, 1)
   assert.equal((await session.ax(alice, { window: page, query: 'quay .' })).clipped, 1)
@@ -9360,79 +9443,156 @@ test('a window that is still listed and cannot be read is not called closed, and
   await session.close(); await still.session.close()
 })
 
-test('a submit is looked at: one that shows says so, and one that shows nothing is inconclusive, never called a miss', async () => {
+/** The field a set_field with submit writes in `submitRig`, as the app has it. */
+interface SubmitField {
+  ref: string; role: string; label: string; value: string; focused?: boolean
+  /** Whether the window still has the field. */
+  there: boolean
+  secure?: boolean
+  /** The window is listed and gives no tree, as one does while it closes. */
+  treeless?: boolean
+  /** How the app stores what it was given: a read answers with this. */
+  reads?(value: string): string
+}
+/** What the write and each look after the confirm find. */
+interface SubmitScript {
+  confirmed?: 'ax_confirm' | 'return'
+  /** How the field starts. */
+  field?: Partial<SubmitField>
+  /** What the write alone does, before the confirm goes out. */
+  onWrite?(field: SubmitField, desktop: Desktop): void
+  /** What the app does as it takes the confirm, inside the act. */
+  onConfirm?(field: SubmitField, desktop: Desktop): void
+  /** What shows from the look numbered `look` on (1 is the first after the confirm). */
+  onLook?(field: SubmitField, look: number, desktop: Desktop): void
+  /** What the act's reply leaves out, as a helper that does not say it would. */
+  silent?: readonly ('acted' | 'title')[]
+  /** What a read of the window by role and name answers, where it is not what the tree holds. */
+  named?(): HelperReply
+  /** Other lines of the tree, beside the field's. */
+  also?: readonly string[]
+}
+
+/**
+ * A field in MAIL that a set_field with submit writes and confirms, answered as the helper answers. The act's reply
+ * names the element it acted on and the title the window had as the confirm went out. A read by ref gives the
+ * field's value and whether it has the keyboard, and refuses a ref the window no longer has under that number,
+ * which is what every ref becomes when the window changes size. `owner` is whether the owner is at work.
+ */
+function submitRig(options: Partial<SessionOptions> & { config?: PolicyConfig } = {}) {
+  const { config, ...rest } = options
   const { desktop, registry } = setup()
   withWindowInfo(desktop)
-  desktop.tree = 'e5 AXTextField "Go to" value="Harbour"'
-  const session = new DesktopSession({ registry, userActive: () => false, router: new IntentRouter(registry, { sleep: async () => {} }) })
-  // What the field and its window look like after the submit, from the look numbered `late` on (the first, unless set).
-  let after: { element?: Record<string, unknown>; gone?: boolean; title?: string; late?: number } = {}
-  let confirmed = 'ax_confirm'
-  let submitted = false
-  const looks = () => desktop.of('ax_tree').filter(f => f.ref === 'e5' && f.max_depth === 1).length
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  const mail = desktop.windows[0]!
+  const fresh = (): SubmitField => ({ ref: 'e5', role: 'AXTextField', label: 'Go to', value: '', focused: true, there: true })
+  let field = fresh()
+  let script: SubmitScript = {}
+  // The looks after the confirm: the router rests before every one but the first.
+  let confirmed = false, rests = 0, looks = 0
+  const state: { owner: boolean | undefined } = { owner: false }
+  const line = (f: SubmitField): string => `  ${f.ref} ${f.role} "${f.label}" value="${f.value}"`
+  desktop.tree = () => ['e1 AXWindow "Inbox"', ...(field.there ? [line(field)] : []), ...(script.also ?? [])].join('\n')
   const request = desktop.request.bind(desktop)
   desktop.request = async (op, fields) => {
-    if (op === 'ax_tree' && fields?.ref === 'e5' && fields.max_depth === 1) {
-      desktop.calls.push({ op, fields })
-      const shows = submitted && looks() >= (after.late ?? 1)
-      if (shows && after.gone) throw new ScreenRefusal('stale_ref', 'e5 is not in the window any more')
-      return { text: 'e5 AXTextField "Go to"', refs: 1, truncated: false, window: MAIL, generation: 1,
-        element: { ref: 'e5', role: 'AXTextField', value: 'Harbour', focused: true, ...(shows ? after.element : {}) } }
-    }
-    return request(op, fields)
+    // What a look asks: the window, its tree, and the list of its owner's windows. The first of them after a rest
+    // starts the next look, and what the script shows from that look on is there.
+    const looking = op === 'ax_tree' || op === 'window_info' || (op === 'windows' && fields?.owner_bundle !== undefined)
+    if (confirmed && looking) for (; looks < rests + 1; looks++) script.onLook?.(field, looks + 1, desktop)
+    if (op !== 'ax_tree') return request(op, fields)
+    const window = fields?.window
+    if (!desktop.windows.some(w => w.window === window)) { desktop.calls.push({ op, fields: fields ?? {} }); throw new ScreenRefusal('no_window', `window ${window} is gone`) }
+    if (field.treeless) { desktop.calls.push({ op, fields: fields ?? {} }); throw new ScreenRefusal('no_window', `Mail exposes no accessibility window for ${window}`) }
+    if (fields?.exact_name !== undefined && script.named) { desktop.calls.push({ op, fields }); return script.named() }
+    if (fields?.ref === undefined || fields.max_depth !== 1) return request(op, fields)
+    desktop.calls.push({ op, fields })
+    if (!field.there || fields.ref !== field.ref) throw new ScreenRefusal('stale_ref', `${fields.ref} is not in window ${window}'s current tree; read it again`)
+    const { ref, role, label, focused, secure } = field
+    return { text: line(field).trim(), refs: 1, truncated: false, window, generation: 1,
+      element: { ref, role, label, ...(secure ? { secure: true } : { value: field.reads ? field.reads(field.value) : field.value }), ...(focused === undefined ? {} : { focused }) } }
   }
   desktop.onAct = f => {
-    if (f.confirm) { submitted = true; if (after.title) desktop.windows[0]!.title = after.title }
-    return { method_used: 'ax', effect: 'unknown', ...(f.confirm ? { confirmed } : {}) }
+    if (f.act === 'set_value' || f.act === 'type') { field.value = f.text; script.onWrite?.(field, desktop) }
+    // Read as the confirm goes out: after the write, and before the app takes it.
+    const title = desktop.windows.find(w => w.window === f.window)?.title
+    if (f.confirm) { confirmed = true; rests = 0; looks = 0; script.onConfirm?.(field, desktop) }
+    const role = field.role.replace(/^AX(.)/, (_, first: string) => first.toLowerCase())
+    return {
+      method_used: f.method === 'event' ? 'event' : 'ax', effect: 'unknown',
+      ...(script.silent?.includes('acted') ? {} : { acted: { role, label: field.secure ? '' : field.label, ...(field.secure ? { secure: true } : {}) } }),
+      ...(f.confirm ? { confirmed: script.confirmed ?? 'ax_confirm', ...(script.silent?.includes('title') ? {} : { title_at_confirm: title }) } : {}),
+    }
   }
-  const submit = async (seen: typeof after, how = 'ax_confirm', extra: object = {}) => {
-    after = seen; confirmed = how; submitted = false; desktop.windows[0]!.title = 'Inbox'; desktop.calls = []
+  const session = new DesktopSession({ registry, userActive: () => state.owner, ...(config ? { policy: config } : {}), ...rest,
+    router: new IntentRouter(registry, { sleep: async () => { rests += 1 } }) })
+  /** The window and the field as they were, and what happens from here on. */
+  const prepare = (how: SubmitScript = {}): void => {
+    script = how; confirmed = false; rests = 0; looks = 0; field = { ...fresh(), ...how.field }
+    if (!desktop.windows.includes(mail)) desktop.windows.unshift(mail)
+    mail.title = 'Inbox'; desktop.calls = []
+  }
+  const submit = (how: SubmitScript = {}, extra: object = {}) => {
+    prepare(how)
     return session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Harbour', submit: true, ...extra })
   }
+  /** The refs the field was read by, in order: one for each read by ref. */
+  const reads = (): string[] => desktop.of('ax_tree').filter(f => f.ref !== undefined && f.max_depth === 1).map(f => f.ref)
+  return { desktop, registry, session, state, prepare, submit, reads, looks: () => looks }
+}
+/** What a set_field with submit said of its submit: ok, the sign it saw, and the reason when it saw none. */
+const submitted = (r: { ok: boolean; detail?: Record<string, unknown>; error?: { detail?: Record<string, unknown> } }) => [r.ok, r.detail?.submitted, r.detail?.sign, r.error?.detail?.reason]
+
+test('a submit is looked at: one that shows says so, and one that shows nothing is inconclusive, never called a miss', async () => {
+  const { desktop, session, submit, reads, looks } = submitRig()
 
   // The app took the confirm and nothing shows it: same text, same window, same title. That is not known to be a
   // miss (a search field looks the same after its search), and it is not ok either.
-  const unseen = await submit({})
+  const unseen = await submit()
   assert.deepEqual([unseen.ok, unseen.backendUsed, unseen.triedBackends, unseen.error?.code, unseen.error?.retryable, unseen.error?.detail, unseen.detail?.submitted, unseen.detail?.confirmed, unseen.detail?.effect],
     [false, 'ax', ['ax'], 'inconclusive', false, { reason: 'submit_not_seen', confirmed: 'ax_confirm' }, undefined, 'ax_confirm', 'unknown'])
   assert.equal(unseen.error!.message, 'Submit not seen: it was sent (the confirm action) and nothing shows that the app took it. The field still holds the text, and its window is open under the same title. It may have worked: read the window before sending it again, or give the step an expect that tells.')
   assert.deepEqual(desktop.acts(), ['set_value:ax'], 'no other route wrote the text again')
-  assert.equal(looks(), 4, 'four looks before it says so')
+  assert.deepEqual([looks(), reads()], [4, ['e5', 'e5', 'e5', 'e5']], 'four looks before it says so')
+  assert.equal(unseen.detail?.titleAtConfirm, undefined, 'the title the look goes by is not put on the receipt')
   // After Return the keyboard is part of what stayed.
-  assert.match((await submit({}, 'return')).error!.message, /^Submit not seen: it was sent \(Return\) and nothing shows that the app took it\. The field still holds the text and the keyboard, /)
+  assert.match((await submit({ confirmed: 'return' })).error!.message, /^Submit not seen: it was sent \(Return\) and nothing shows that the app took it\. The field still holds the text and the keyboard, /)
 
   // Each sign that it was taken.
-  for (const [seen, how, sign] of [[{ gone: true }, 'ax_confirm', 'field_gone'], [{ element: { value: '' } }, 'ax_confirm', 'value_changed'], [{ title: 'Harbour' }, 'ax_confirm', 'title_changed'], [{ element: { focused: false } }, 'return', 'focus_left']] as const) {
-    const taken = await submit(seen, how)
-    assert.deepEqual([taken.ok, taken.detail?.submitted, taken.detail?.sign, taken.detail?.confirmed, taken.detail?.effect, taken.error], [true, true, sign, how, 'changed', undefined], sign)
-    assert.equal(looks(), sign === 'title_changed' ? 0 : 1, 'one look is enough, and a new title is seen before the field is read')
+  const signs: [SubmitScript, string][] = [
+    [{ onLook: f => { f.there = false } }, 'field_gone'],
+    [{ onLook: f => { f.value = '' } }, 'value_changed'],
+    [{ onLook: (_f, _look, d) => { d.windows[0]!.title = 'Harbour' } }, 'title_changed'],
+    [{ onConfirm: (_f, d) => { d.windows[0]!.title = 'Harbour' } }, 'title_changed'],
+    [{ confirmed: 'return', onLook: f => { f.focused = false } }, 'focus_left'],
+  ]
+  for (const [script, sign] of signs) {
+    const taken = await submit(script)
+    assert.deepEqual([taken.ok, taken.detail?.submitted, taken.detail?.sign, taken.detail?.confirmed, taken.detail?.effect, taken.error], [true, true, sign, script.confirmed ?? 'ax_confirm', 'changed', undefined], sign)
+    assert.deepEqual([looks(), reads().length], [1, sign === 'title_changed' ? 0 : 1], 'one look is enough, and a new title is seen before the field is read')
   }
   // The confirm action goes to a field whether or not it has the keyboard, so where the keyboard is says nothing.
-  assert.equal((await submit({ element: { focused: false } })).error?.detail?.reason, 'submit_not_seen')
+  assert.deepEqual(submitted(await submit({ onLook: f => { f.focused = false } })), [false, undefined, undefined, 'submit_not_seen'])
   // A value with other line ends is the same text, as it is for the helper.
-  assert.equal((await submit({ element: { value: 'Harbour\r' } }, 'ax_confirm', { text: 'Harbour\n' })).error?.detail?.reason, 'submit_not_seen')
+  assert.deepEqual(submitted(await submit({ field: { reads: v => v.replace('\n', '\r') } }, { text: 'Harbour\n' })), [false, undefined, undefined, 'submit_not_seen'])
   // A sign may take a moment to show.
-  const slow = await submit({ element: { value: '' }, late: 3 })
-  assert.deepEqual([slow.ok, slow.detail?.sign, looks()], [true, 'value_changed', 3])
-  // The window the field was in closed.
-  desktop.windows.push({ ...desktop.windows[0]!, window: 31, title: 'Go to the folder' })
-  desktop.onAct = f => { if (f.confirm) desktop.windows = desktop.windows.filter(w => w.window !== 31); return { method_used: 'ax', effect: 'unknown', confirmed: 'return' } }
-  const closed = await session.intent(alice, { verb: 'set_field', window: 31, target: { ref: 'e7' }, text: 'Harbour', submit: true })
-  assert.deepEqual([closed.ok, closed.detail?.submitted, closed.detail?.sign, closed.detail?.confirmed], [true, true, 'window_closed', 'return'])
+  const slow = await submit({ onLook: (f, look) => { if (look === 3) f.value = '' } })
+  assert.deepEqual([submitted(slow), looks()], [[true, true, 'value_changed', undefined], 3])
+  // The window the field was in closed: its owner no longer lists it.
+  const closed = await submit({ confirmed: 'return', onConfirm: (_f, d) => { without(d, MAIL) } })
+  assert.deepEqual([submitted(closed), closed.detail?.confirmed], [[true, true, 'window_closed', undefined], 'return'])
 
   // A field that does not give its value shows no sign and is not said to hold the text: nothing is claimed.
-  desktop.onAct = f => { if (f.confirm) submitted = true; return { method_used: f.method ?? 'ax', effect: 'unknown', ...(f.confirm ? { confirmed } : {}) } }
-  const secret = await submit({ element: { secure: true, value: undefined } })
+  const secret = await submit({ field: { role: 'AXSecureTextField', secure: true } })
   assert.deepEqual([secret.ok, secret.detail?.submitted, secret.detail?.confirmed, secret.error, looks()], [true, undefined, 'ax_confirm', undefined, 1])
-  // With expect the caller's own check decides, and nothing more is read.
-  const checked = await submit({}, 'ax_confirm', { expect: { ax: { exactName: 'Go to', exists: true }, waitMs: 0 } })
-  assert.deepEqual([checked.ok, checked.verification?.outcome, checked.detail?.submitted, looks()], [true, 'verified', undefined, 0])
+  // With expect the caller's own check decides, and the field is not looked at.
+  const checked = await submit({}, { expect: { ax: { exactName: 'Go to', exists: true }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.verification?.outcome, checked.detail?.submitted, reads()], [true, 'verified', undefined, []])
   // A helper without replacement support inserts at the caret. The field may also hold other text.
-  const typed = await submit({}, 'return', { strategy: 'event' })
+  const typed = await submit({ confirmed: 'return' }, { strategy: 'event' })
   assert.deepEqual([typed.ok, typed.backendUsed, typed.detail?.confirmed, typed.detail?.submitted, looks()], [true, 'window_event', 'return', undefined, 0])
   // With replacement support the whole field is known, even on the event route.
-  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
-  const replaced = await submit({}, 'return', { strategy: 'event' })
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true, set_value_keys: true } }
+  const replaced = await submit({ confirmed: 'return' }, { strategy: 'event' })
   assert.deepEqual([replaced.ok, replaced.backendUsed, replaced.error?.detail?.reason, looks(), desktop.acts()],
     [false, 'window_event', 'submit_not_seen', 4, ['set_value:event']])
   // Without submit nothing is watched, and a helper that does not say it confirmed is taken at its word.
@@ -9440,8 +9600,160 @@ test('a submit is looked at: one that shows says so, and one that shows nothing 
   const plain = await session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Harbour' })
   assert.deepEqual([plain.ok, plain.detail?.submitted, plain.detail?.confirmed, desktop.of('ax_tree').length], [true, undefined, undefined, 0])
   desktop.onAct = () => ({ method_used: 'ax', effect: 'unknown' })
-  const silent = await submit({})
+  const silent = await submit()
   assert.deepEqual([silent.ok, silent.detail?.submitted, looks()], [true, undefined, 0])
+  await session.close()
+})
+
+test('a title the write changed is not a sign of a submit: a new title counts against the one the confirm went out under', async () => {
+  const { session, submit, reads } = submitRig()
+  // The write marks the document edited, and the confirm does nothing with it.
+  const edited = await submit({ onWrite: (_f, d) => { d.windows[0]!.title = 'Inbox (edited)' } })
+  assert.deepEqual([submitted(edited), reads().length], [[false, undefined, undefined, 'submit_not_seen'], 4])
+  assert.match(edited.error!.message, /its window is open under the same title\./)
+  // The confirm changes it after that: a sign, as before.
+  const both = await submit({ onWrite: (_f, d) => { d.windows[0]!.title = 'Inbox (edited)' }, onLook: (_f, look, d) => { if (look === 2) d.windows[0]!.title = 'Sent' } })
+  assert.deepEqual(submitted(both), [true, true, 'title_changed', undefined])
+  await session.close()
+})
+
+test('a title that changed while a person was asked to approve the route is not a sign of a submit', async () => {
+  const asked: string[] = []
+  let mail: Record<string, unknown> | undefined
+  const { desktop, session, submit } = submitRig({ config: { bundles: { 'com.apple.Mail': 'prompt' } },
+    approvals: { requestApproval: async request => { asked.push(request.actionClass); mail!.title = 'Inbox (3 unread)'; return { approved: true, by: 'reviewer' } } } })
+  mail = desktop.windows[0]
+  const waited = await submit()
+  assert.deepEqual([asked.length > 0, submitted(waited), desktop.acts()], [true, [false, undefined, undefined, 'submit_not_seen'], ['set_value:ax']])
+  await session.close()
+})
+
+test('a helper that does not say which title the confirm went out under gets no title sign', async () => {
+  const { session, submit } = submitRig()
+  // A title from before the write would be no baseline: a new title is no sign, and the window is not said to have
+  // kept its title.
+  const untold = await submit({ silent: ['title'], onLook: (_f, _look, d) => { d.windows[0]!.title = 'Harbour' } })
+  assert.deepEqual(submitted(untold), [false, undefined, undefined, 'submit_not_seen'])
+  assert.match(untold.error!.message, /The field still holds the text, and its window is open\. It may have worked/)
+  // The other signs are seen as they are.
+  assert.deepEqual(submitted(await submit({ silent: ['title'], onLook: f => { f.value = '' } })), [true, true, 'value_changed', undefined])
+  await session.close()
+})
+
+test('a field whose ref the helper dropped is looked for by its role and name, and watched on under the ref it has now', async () => {
+  const { desktop, session, submit, reads, looks } = submitRig()
+  const tree = desktop.tree
+  // The window changed size, so the helper dropped its refs: the field is there under another one. That is no sign.
+  const resized = await submit({ onLook: (f, look) => { if (look === 2) f.ref = 'e9' } })
+  assert.deepEqual([submitted(resized), looks(), reads()], [[false, undefined, undefined, 'submit_not_seen'], 4, ['e5', 'e5', 'e9', 'e9', 'e9']])
+  assert.deepEqual(desktop.of('ax_tree').filter(f => f.exact_name !== undefined).map(f => [f.exact_name, f.role, f.fresh]), [['Go to', 'textField', true]], 'one fresh read by role and name found it again')
+  // A sign that shows afterwards is seen under the new ref.
+  const emptied = await submit({ onLook: (f, look) => { if (look === 2) f.ref = 'e9'; if (look === 3) f.value = '' } })
+  assert.deepEqual([submitted(emptied), reads()], [[true, true, 'value_changed', undefined], ['e5', 'e5', 'e9', 'e9']])
+  // A field with no label is known by its role alone: the one such field is it.
+  const bare: SubmitScript = { field: { label: '' }, also: ['  e7 AXTextField "Subject" value=""', '  e8 AXButton "" press'] }
+  assert.deepEqual([submitted(await submit({ ...bare, onLook: (f, look) => { if (look === 2) f.ref = 'e9' } })), reads()], [[false, undefined, undefined, 'submit_not_seen'], ['e5', 'e5', 'e9', 'e9', 'e9']])
+  // It scrolled out of view as well: nothing of that name in view, elements left outside it, and one read past it.
+  desktop.outside = 3
+  desktop.tree = (_window, f) => f.offscreen ? 'e9 AXTextField "Go to" value="Harbour" offscreen' : 'e1 AXWindow "Inbox"'
+  const below = await submit({ onLook: (f, look) => { if (look === 2) f.ref = 'e9' } })
+  assert.deepEqual([submitted(below), reads()], [[false, undefined, undefined, 'submit_not_seen'], ['e5', 'e5', 'e9', 'e9', 'e9']])
+  assert.deepEqual(desktop.of('ax_tree').filter(f => f.exact_name !== undefined).map(f => f.offscreen === true), [false, true])
+  // A helper that does not say what a read left out of view still finds a field that is in view.
+  desktop.outside = 0; desktop.tree = tree
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true } }
+  assert.deepEqual(submitted(await submit({ onLook: (f, look) => { if (look === 2) f.ref = 'e9'; if (look === 3) f.value = '' } })), [true, true, 'value_changed', undefined])
+  await session.close()
+})
+
+test('a field is gone only when a fresh, whole read of the window has none of its role and name', async () => {
+  const { desktop, session, submit } = submitRig()
+  const gone = (script: SubmitScript = {}) => submit({ ...script, onLook: f => { f.there = false } })
+  // Reads that do not settle it claim nothing: ok, with the effect left unknown.
+  const unsettled: [string, SubmitScript][] = [
+    ['two fields of that name', { also: ['  e7 AXTextField "Go to" value=""', '  e8 AXTextField "Go to" value=""'] }],
+    ['a read cut at its size limit', { named: () => ({ text: '', refs: 0, truncated: true, cached: false, window: MAIL, generation: 1 }) }],
+    ['a read that ran out of time', { named: () => ({ text: '', refs: 0, truncated: false, timed_out: true, cached: false, window: MAIL, generation: 1 }) }],
+    ['a read with rows it did not list', { named: () => ({ text: '', refs: 0, truncated: false, omitted: 40, cached: false, window: MAIL, generation: 1 }) }],
+    ['a read from before the confirm', { named: () => ({ text: '', refs: 0, truncated: false, cached: true, window: MAIL, generation: 1 }) }],
+    ['a read of another window', { named: () => ({ text: '', refs: 0, truncated: false, cached: false, window: NOTES, generation: 1 }) }],
+    ['a helper that did not say what it acted on', { silent: ['acted'] }],
+    ['a password field, which the helper leaves unnamed', { field: { role: 'AXSecureTextField', secure: true } }],
+  ]
+  for (const [what, script] of unsettled) {
+    const unknown = await gone(script)
+    assert.deepEqual([submitted(unknown), unknown.detail?.effect, unknown.error], [[true, undefined, undefined, undefined], 'unknown', undefined], what)
+  }
+  // A helper that does not say what a read left out of view cannot show that the field is not there.
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true } }
+  assert.deepEqual(submitted(await gone()), [true, undefined, undefined, undefined])
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+
+  // No such field in view and none past it: gone, by two reads.
+  desktop.outside = 3
+  assert.deepEqual(submitted(await gone()), [true, true, 'field_gone', undefined])
+  assert.deepEqual(desktop.of('ax_tree').filter(f => f.exact_name !== undefined).map(f => [f.exact_name, f.role, f.fresh, f.offscreen === true]), [['Go to', 'textField', true, false], ['Go to', 'textField', true, true]])
+  desktop.outside = 0
+  // A field with no label is known by its role: gone when the window has no such field without one.
+  assert.deepEqual(submitted(await gone({ field: { label: '' }, also: ['  e7 AXTextField "Subject" value=""', '  e8 AXButton "" press'] })), [true, true, 'field_gone', undefined])
+  await session.close()
+})
+
+test('a window is closed only when its owner no longer lists it: a read refused as no_window is not a sign', async () => {
+  const { desktop, registry, session, prepare, submit, looks } = submitRig()
+  // The helper refuses a window that has no tree as it refuses one that has gone. While its owner lists it, that is
+  // no sign, and what the field holds is not known: nothing is claimed.
+  const treeless = await submit({ onLook: f => { f.treeless = true } })
+  assert.deepEqual([submitted(treeless), treeless.detail?.effect, treeless.error, looks()], [[true, undefined, undefined, undefined], 'unknown', undefined, 4])
+  // A look that could not read it is followed by the next: the last one read the field, so the answer is the usual one.
+  assert.deepEqual(submitted(await submit({ onLook: (f, look) => { f.treeless = look === 1 } })), [false, undefined, undefined, 'submit_not_seen'])
+  // Gone from its owner's list is the sign, whichever read is refused first: the window's, or the field's.
+  assert.deepEqual(submitted(await submit({ onLook: (_f, look, d) => { if (look === 2) without(d, MAIL) } })), [true, true, 'window_closed', undefined])
+  assert.deepEqual(submitted(await submit({ silent: ['title'], onLook: (_f, look, d) => { if (look === 2) without(d, MAIL) } })), [true, true, 'window_closed', undefined])
+  // A router with no host to ask for that list does not claim it.
+  const alone = new IntentRouter(registry, { sleep: async () => {} })
+  prepare({ onConfirm: (_f, d) => { without(d, MAIL) } })
+  const unhosted = await alone.setField(MAIL, { ref: 'e5' }, 'Harbour', { submit: true })
+  assert.deepEqual([submitted(unhosted), desktop.windows.some(w => w.window === MAIL)], [[true, undefined, undefined, undefined], false])
+  await session.close()
+})
+
+test('a field that stores the text in another Unicode form still holds it', async () => {
+  const { session, submit } = submitRig()
+  // The app stores an accented letter as a letter and an accent. That is the same text, as it is for the helper.
+  const composed = await submit({ field: { reads: v => v.normalize('NFD') } }, { text: 'café ferry' })
+  assert.deepEqual(submitted(composed), [false, undefined, undefined, 'submit_not_seen'])
+  assert.match(composed.error!.message, /The field still holds the text, /)
+  // And the other way round: the text was sent as a letter and an accent, and the field gives the one character.
+  assert.deepEqual(submitted(await submit({ field: { reads: v => v.normalize('NFC') } }, { text: 'café ferry' })), [false, undefined, undefined, 'submit_not_seen'])
+  await session.close()
+})
+
+test('text the app put in the field by itself is no sign of a submit, and an emptied field is one', async () => {
+  const { session, submit, looks } = submitRig()
+  // The app completes what was written. Other text is no sign, and is not said to be the text that was sent.
+  const completed = await submit({ onLook: (f, look) => { if (look === 2) f.value = 'harbour.example' } })
+  assert.deepEqual([submitted(completed), completed.error?.code, completed.error?.retryable, looks()], [[false, undefined, undefined, 'submit_not_seen'], 'inconclusive', false, 4])
+  assert.match(completed.error!.message, /The field holds other text than was sent, and its window is open under the same title\. An app can change what a field holds by itself, so that is no sign\. It may have worked/)
+  // Emptied is the sign: a chat composer after its message went.
+  assert.deepEqual(submitted(await submit({ onLook: (f, look) => { if (look === 2) f.value = '' } })), [true, true, 'value_changed', undefined])
+  await session.close()
+})
+
+test('the keyboard leaving the field is no sign of a submit while the owner is using the window', async () => {
+  const { session, state, submit, looks } = submitRig()
+  // After Return the keyboard left the field while the owner was at work in the window: they may have moved it.
+  state.owner = true
+  const moved = await submit({ confirmed: 'return', onLook: (f, look) => { if (look === 3) f.focused = false } })
+  assert.deepEqual([submitted(moved), looks()], [[false, undefined, undefined, 'submit_not_seen'], 4])
+  assert.match(moved.error!.message, /The field still holds the text, and its window is open under the same title\. The keyboard left the field while the owner was using the window, so that is no sign\. It may have worked/)
+  // The other signs do not wait for the owner.
+  assert.deepEqual(submitted(await submit({ confirmed: 'return', onLook: f => { f.focused = false; f.value = '' } })), [true, true, 'value_changed', undefined])
+  // With the owner idle, or not known to be at work, it is the sign it was.
+  for (const owner of [false, undefined]) {
+    state.owner = owner
+    assert.deepEqual(submitted(await submit({ confirmed: 'return', onLook: (f, look) => { if (look === 3) f.focused = false } })), [true, true, 'focus_left', undefined], String(owner))
+  }
   await session.close()
 })
 
@@ -9458,10 +9770,21 @@ test('an act that had nothing to do says already: the element is selected, has t
 
   element = { role: 'AXRadioButton', value: '1', focused: false }
   assert.deepEqual(said(await press()), ['no_effect', true, true, undefined])
+  // Chosen is read as `select` reads it: what the app answers for AXSelected and, where it answers nothing, the
+  // value. Where the app gives both and they differ, neither is believed, and nothing is said.
+  for (const split of [{ role: 'AXRadioButton', value: '1', selected: false }, { role: 'AXRadioButton', subrole: 'AXTabButton', value: 1, selected: false }, { role: 'AXRadioButton', value: '0', selected: true }]) {
+    element = split
+    assert.deepEqual(said(await press()), ['no_effect', undefined, undefined, undefined], JSON.stringify(split))
+  }
+  // A tab that says it is selected and gives no value is chosen too, and so is one where both agree.
+  for (const chosen of [{ role: 'AXRadioButton', selected: true }, { role: 'AXRadioButton', subrole: 'AXTabButton', value: 1, selected: true }]) {
+    element = chosen
+    assert.deepEqual(said(await press()), ['no_effect', true, true, undefined], JSON.stringify(chosen))
+  }
   element = { role: 'AXTextField', value: 'Harbour', focused: true }
   assert.deepEqual(said(await press('click')), ['no_effect', true, undefined, true])
   // Not so: a tab that is not selected, a box a press would have toggled, a button that merely has the keyboard.
-  for (const other of [{ role: 'AXRadioButton', value: '0' }, { role: 'AXCheckBox', value: '1' }, { role: 'AXButton', focused: true }, { role: 'AXTextField', focused: false }, {}]) {
+  for (const other of [{ role: 'AXRadioButton', value: '0' }, { role: 'AXRadioButton', selected: false }, { role: 'AXCheckBox', value: '1' }, { role: 'AXButton', focused: true }, { role: 'AXTextField', focused: false }, {}]) {
     element = other
     assert.deepEqual(said(await press()), ['no_effect', undefined, undefined, undefined], JSON.stringify(other))
   }

@@ -1116,6 +1116,35 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(r["confirmed"] as? String, "return")
   }
 
+  func testASubmitSaysTheTitleItsWindowHadWhenTheConfirmWentOut() throws {
+    mac.windows[7]!.title = "Draft"
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    // The write changes the title, as a document does when it marks itself edited, and the confirm changes nothing.
+    mac.onPause = { [unowned self] in if mac.values["field"] == "Harbour" { mac.windows[7]!.title = "Draft (edited)" } }
+    let written = try act(.setValue, ref("field")) { $0.text = "Harbour"; $0.confirm = true }
+    XCTAssertEqual(written["confirmed"] as? String, "ax_confirm")
+    XCTAssertEqual(written["title_at_confirm"] as? String, "Draft (edited)", "read after the write, not before the act")
+    XCTAssertEqual(written["window_title"] as? String, "Draft (edited)", "the act changed the title, which alone does not say that the confirm did")
+    // The confirm changes it: the title at the confirm is the one from before, and the new one is beside it.
+    mac.onPause = nil
+    mac.onPerform = { [unowned self] _ in mac.windows[7]!.title = "Sent" }
+    let taken = try act(.setValue, ref("field")) { $0.text = "Quay"; $0.confirm = true }
+    XCTAssertEqual(taken["title_at_confirm"] as? String, "Draft (edited)")
+    XCTAssertEqual(taken["window_title"] as? String, "Sent")
+    // A field with no confirm action is sent Return, and the title is the one Return went out under.
+    mac.onPerform = nil
+    mac.nodes["field"]!.actions = []
+    mac.states["field"] = AXState(focused: true)
+    mac.onPost = { [unowned self] _ in mac.windows[7]!.title = "Results" }
+    let keyed = try act(.setValue, ref("field")) { $0.text = "Pier"; $0.confirm = true }
+    XCTAssertEqual(keyed["confirmed"] as? String, "return")
+    XCTAssertEqual(keyed["title_at_confirm"] as? String, "Sent")
+    XCTAssertEqual(keyed["window_title"] as? String, "Results")
+    // A write that confirms nothing has no such title to say.
+    mac.onPost = nil
+    XCTAssertNil(try act(.setValue, ref("field")) { $0.text = "Mole" }["title_at_confirm"])
+  }
+
   func testTypedTextRefusedAtConfirmIsNotOfferedForResending() throws {
     mac.nodes["field"]!.actions = ["AXConfirm"]
     mac.performResults["AXConfirm"] = .unsupported("refused")
@@ -2593,6 +2622,7 @@ final class AuditActionTests: XCTestCase {
     // The window has the keyboard, so a command acts on it, whatever stands in front of it.
     mac.blockerList = [Blocker(window: dialog, modal: true)]
     XCTAssertNil(runner.dialogHoldingMenuCommands(target), "a window at the modal level that does not have the keyboard holds no command back")
+    XCTAssertTrue(runner.menuBarReadFields(target, menubar: true, ref: nil).isEmpty, "and the read's reply names none")
     _ = error { try self.act(.press, self.ref("close")) }
     XCTAssertTrue(mac.log.contains("perform close AXPress"), "and the press is not held back")
     // Another document has the keyboard: the window in front is all that is missing, and no dialog is named.
@@ -2603,6 +2633,15 @@ final class AuditActionTests: XCTestCase {
     mac.keyWindow = 9
     mac.blockerList = [Blocker(window: dialog, modal: true), Blocker(window: other, modal: false)]
     XCTAssertEqual(runner.dialogHoldingMenuCommands(target), Blocker(window: dialog, modal: true))
+    // The reply to a read of the menu bar carries it as `blocked_by`, in the shape a refused press has it in. A read
+    // under a ref is of one menu, and a read of the window is not of its menu bar: neither says it.
+    let fields = runner.menuBarReadFields(target, menubar: true, ref: nil)
+    XCTAssertEqual(Array(fields.keys), ["blocked_by"])
+    let named = try XCTUnwrap(fields["blocked_by"] as? JSON)
+    XCTAssertEqual([named["window"] as? Int, named.count], [9, 3])
+    XCTAssertEqual([named["title"] as? String, named["app"] as? String], ["Save changes?", "Target"])
+    XCTAssertTrue(runner.menuBarReadFields(target, menubar: true, ref: "e3").isEmpty)
+    XCTAssertTrue(runner.menuBarReadFields(target, menubar: false, ref: nil).isEmpty)
     XCTAssertEqual((error { try self.act(.press, self.ref("close")) }?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
     // The same for an app that does not say which window is key, unless the window is the frontmost one of the app
     // in front: there a command acts on it.

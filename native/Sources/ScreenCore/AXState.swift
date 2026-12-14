@@ -121,6 +121,14 @@ public struct AXState: Equatable {
   }
   /// Checked: a checkbox, radio button or switch's value is 1 (2 is mixed).
   public var checked: Bool? { value.flatMap { ValueCoercion.flag($0) } }
+
+  /// Whether an element is open, for a verb that acts on it, from what the app answers for AXDisclosing and
+  /// AXExpanded. Either one true is open: a browser answers AXDisclosing false for a disclosure of a page whose
+  /// AXExpanded says it is open. Otherwise the answer there is, as it comes (AXDisclosing first), and nil where
+  /// the app gave none.
+  public static func open(disclosing: Bool?, expanded: Bool?) -> Bool? {
+    disclosing == true || expanded == true ? true : disclosing ?? expanded
+  }
 }
 
 extension Effect {

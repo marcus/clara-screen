@@ -62,15 +62,16 @@ export const AX_CONTAINER_ROLES: ReadonlySet<string> = new Set([
 ])
 
 /**
- * Whether a field holds a text, as the helper decides it before it confirms a write: line ends alike, and a
- * stepper's number as a number. `element` is the one a read by ref answers with. Undefined when it does not give
- * its value: a secure field, or a value too long to come whole.
+ * Whether a field holds a text, as the helper decides it before it confirms a write: line ends alike, an accented
+ * letter the same letter however it is composed (an app may store `é` as `e` and an accent), and a stepper's number
+ * as a number. `element` is the one a read by ref answers with. Undefined when it does not give its value: a secure
+ * field, or a value too long to come whole.
  */
 export function fieldHolds(element: Record<string, unknown>, text: string): boolean | undefined {
   const value = element.value
   if (element.secure || typeof value !== 'string' || element.valueTruncated === true) return undefined
-  const lines = (s: string): string => s.replace(/\r\n?/g, '\n')
-  if (lines(value) === lines(text)) return true
+  const plain = (s: string): string => s.normalize('NFC').replace(/\r\n?/g, '\n')
+  if (plain(value) === plain(text)) return true
   const a = value.trim(), b = text.trim()
   return element.role === 'AXIncrementor' && a !== '' && b !== '' && Number(a) === Number(b)
 }
@@ -241,7 +242,7 @@ export function exactAxTarget(read: AxNamedRead, query: { window: number; exactN
   const message = here && read.refs > 1 ? `${read.refs}${read.truncated || read.timedOut ? ' or more' : ''} elements are ${named}. Aim at one by its ref${query.role ? '' : ', or narrow by role'}.`
     : whole && read.refs === 0 ? `No element is ${named}. An exact name is the whole label, in the same case. Read the window for what is there.`
     : `No unique AX target${here && (read.truncated || read.timedOut) ? `: the read ${read.truncated ? 'was cut short' : 'ran out of time'} and may not list every match` : ''}. Read the window and narrow by role or use a ref.`
-  // A read that counted nothing has no candidates, whatever its text is (a page's outline, where there is no tree).
+  // A read that counted nothing has no candidates, whatever its text is.
   return { message, detail: { matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) } }
 }
 
@@ -283,7 +284,11 @@ function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchO
 
 export interface MenuOptions {
   lease?: string
-  /** The app was brought forward for this walk, so a disabled item is the app's own state and not the background's. */
+  /**
+   * The app was brought forward for this walk, and is held there for as long as it runs. A disabled item is then
+   * not the background's doing, and it is taken for the app's own state once the menu that holds it has been
+   * opened, which only a walk in front does (see AxBackend.menu).
+   */
   front?: boolean
 }
 
@@ -440,6 +445,18 @@ function checkNames(path: readonly string[]): void {
   const refused = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message, { retryable: false, detail: { reason: 'nameless', path: [...path], pressed: false } })
   if (!path.length) throw refused('a menu path needs at least one item')
   if (path.some(name => !withoutEllipsis(menuTitle(name)))) throw refused('every item of a menu path needs a name')
+}
+
+/**
+ * A path that stopped at a disabled item with the app in front (see AxBackend.menu). `trail` holds the items from the
+ * menu bar down to that one. Gives the menu that holds the item, by its titles, and the items to press to open it,
+ * the menu bar's first: all of the trail but the item itself. An item of the menu bar is held by no menu. Undefined
+ * for any other stop.
+ */
+function disabledInFront(stop: unknown, trail: readonly AxNode[]): { stop: MenuStop; menu?: string; openers: readonly AxNode[] } | undefined {
+  if (!(stop instanceof MenuStop) || stop.detail.reason !== 'disabled' || stop.detail.front !== true || !trail.length) return undefined
+  const openers = trail.slice(0, -1)
+  return { stop, openers, ...(openers.length ? { menu: titles(openers) } : {}) }
 }
 
 /**
@@ -608,11 +625,42 @@ export class AxBackend implements CapabilityBackend {
   }
 
   /**
+   * Where an element is now that a read by its ref no longer finds, by what was known of it: its role and its whole
+   * label. The helper drops a window's refs when the window changes size, so a ref it refuses says nothing about
+   * the element. This is one fresh read of the window for that role and label and, when it found none and left
+   * elements outside the visible part, one more past it. `ref`: exactly one element is that, under this ref now.
+   * `gone`: a whole read found none, from a helper that says what a read left out of view. Nothing when the reads
+   * do not settle it: several such elements, or a read that fell short (cut at its size limit, out of time, from a
+   * cache, of another window, with rows it did not list).
+   */
+  async again(window: number, role: string, label: string): Promise<{ ref: string } | { gone: true } | undefined> {
+    const like = normaliseRole(role)
+    const read = async (offscreen: boolean): Promise<{ refs: string[]; outside: boolean } | undefined> => {
+      const reply = await this.helper.axTree({ window, role, ...(label ? { exactName: label } : {}), fresh: true, maxBytes: 65536, ...(offscreen ? { offscreen: true } : {}) })
+      if (reply.window !== window || reply.truncated || reply.raw.cached || reply.raw.timed_out || Number(reply.raw.omitted) > 0 || !Number.isInteger(reply.raw.refs)) return undefined
+      const nodes = parseAxText(reply.text)
+      if (nodes.length < reply.refs) return undefined
+      // By name the helper keeps the elements whose whole label it is. A read for a role alone lists every element
+      // of that role, and the ones with no label are picked out here.
+      return { refs: nodes.filter(n => normaliseRole(n.role) === like && (label !== '' || n.label === '')).map(n => n.ref), outside: Boolean(reply.offscreen) }
+    }
+    let seen = await read(false)
+    if (seen && !seen.refs.length && seen.outside) seen = await read(true)
+    if (!seen || seen.refs.length > 1) return undefined
+    if (seen.refs.length) return { ref: seen.refs[0]! }
+    return !seen.outside && this.helper.port.state().hello?.capabilities?.ax_offscreen === true ? { gone: true } : undefined
+  }
+
+  /**
    * Why an act on an element that changed nothing may have had nothing to do, read off the element now. Without
-   * `text`, for a press: it is the chosen one of its kind (`selected`: a radio button or a tab whose value is 1), or
-   * it is a text field that has the keyboard (`focused`). With `text`, for a write: it holds that text (an empty
-   * answer). Undefined for anything else, and when the element cannot be read: a checkbox or a switch is toggled by
-   * a press, and a button that has the keyboard still does its work when pressed.
+   * `text`, for a press: it is the chosen one of its kind (`selected`: a radio button or a tab), or it is a text
+   * field that has the keyboard (`focused`). With `text`, for a write: it holds that text (an empty answer).
+   * Undefined for anything else, and when the element cannot be read: a checkbox or a switch is toggled by a press,
+   * and a button that has the keyboard still does its work when pressed.
+   *
+   * Chosen is read as the helper's `select` reads it: what the app answers for AXSelected and, where it answers
+   * nothing, the element's value. Where the app gives both and they differ (a value of 1 on a tab it calls not
+   * selected), neither is believed and nothing is said.
    */
   async alreadySo(window: number, ref: string, text?: string): Promise<{ selected?: true; focused?: true } | undefined> {
     const reply = await this.helper.axTree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
@@ -620,7 +668,12 @@ export class AxBackend implements CapabilityBackend {
     if (reply.raw.cached || reply.raw.timed_out || reply.window !== window || !element || typeof element !== 'object' || element.ref !== ref) return undefined
     const role = normaliseRole(String(element.role ?? ''))
     if (text !== undefined) return fieldHolds(element, text) ? {} : undefined
-    if ((role === 'radiobutton' || role === 'tab') && ['1', 'true', 1, true].includes(element.value)) return { selected: true }
+    if (role === 'radiobutton' || role === 'tab') {
+      const { value, selected } = element
+      const byValue = ['1', 'true', 1, true].includes(value) ? true : ['0', 'false', 0, false].includes(value) ? false : undefined
+      const said = typeof selected === 'boolean' ? selected : undefined
+      return (said ?? byValue) === true && (byValue ?? said) === true ? { selected: true } : undefined
+    }
     if (['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield'].includes(role) && element.focused === true) return { focused: true }
     return undefined
   }
@@ -750,6 +803,20 @@ export class AxBackend implements CapabilityBackend {
    * read ran out of time or an opening press was not confirmed. The rest are not retryable, and their words name
    * what to do instead.
    *
+   * With the app in front (options.front) a closed menu is not taken at its word for a disabled item. An app decides
+   * which items of a menu it enables when the menu opens, so a closed one shows what was decided the last time,
+   * which can be from while the app was behind. The menu that holds the item is therefore opened once and cancelled
+   * again (the menus above it first, as a person opens a submenu), and the path is read again from the menu bar:
+   * what is still disabled then is the app's own state. Only then does the refusal say so, with the menu that was
+   * opened and detail.validated. Where the app was not seen to decide again, the refusal says why and makes no
+   * claim: the item stands in the menu bar itself, its menu did not read open, an item on the way down read
+   * disabled in the open menu above it, or the helper does not say that it looks for a dialog. No menu is opened
+   * over a dialog of the app: a read of the menu bar names one (see underDialog) and the path ends there, so a
+   * menu is opened only for a helper whose hello says that its read looks (`capabilities.ax_menubar_dialog`). The
+   * command itself is pressed once the menus opened for this are shut again: when the cancel is not confirmed,
+   * the path ends there (`unclosed`) and the command is not pressed. A walk in the background opens nothing for
+   * this, and neither does the check of a path (checkMenuPath).
+   *
    * The press of the last item is the command, and it goes out once. When it was not confirmed (mayHaveRun) the
    * refusal keeps the helper's code and says that the command may have run: detail.reason `delivery_unknown`, not
    * retryable, and no detail.pressed. It is for the caller to read the window before the path is chosen again. Any
@@ -758,14 +825,79 @@ export class AxBackend implements CapabilityBackend {
   async menu(window: number, path: readonly string[], options: MenuOptions = {}): Promise<ActResult> {
     checkNames(path)
     const front = options.front === true
+    // The menus this call pressed open, for whatever reason, as a refusal names them.
     const opened: string[] = []
+    // Those it opened to have them listed: they stay open for the walk that reads them.
+    const filled = new Set<string>()
+    // The menus this call had open and cancelled again so that the app would decide which of their items it enables.
+    // Each has `true` once it was seen open, and else what was seen in its place, in the words of the refusal.
+    const asked = new Map<string, string | true>()
     // The menu bar item over what this call opens, and the menu whose opening press has not come back yet.
     let bar: string | undefined, opening: string | undefined
+    // Whether that press opens a menu to have its items decided, not to have them listed.
+    let checking = false
     // Set once the path's last item is pressed: the one press that is the command.
     let chosen = false
     try {
       for (;;) {
-        const walk = await this.menuPath(window, path, front)
+        // Filled as the path resolves: where the path stops, these are the items down to that one.
+        const trail: AxNode[] = []
+        let walk: { items: AxNode[]; unlisted?: true }
+        try { walk = await this.menuPath(window, path, front, trail) }
+        catch (stop) {
+          // In front, an item that reads disabled is asked for again once its menu has been open (see above).
+          const held = front ? disabledInFront(stop, trail) : undefined
+          if (!held) throw stop
+          const item = titles(trail), said = held.stop.message, detail = held.stop.detail
+          const unseen = (why: string): MenuStop => new MenuStop('unavailable', `${said}, and ${why}`, detail, false)
+          if (!held.menu) throw unseen('it stands in the menu bar itself, where no menu holds it that could be opened for the app to decide again')
+          // A menu that this call opened to be read is open now, and what it lists was decided as it opened.
+          const seen = asked.get(held.menu) ?? (filled.has(held.menu) ? true : undefined)
+          if (seen === true) {
+            throw new MenuStop('unavailable', `${said}, and was still disabled after ${held.menu} had been open, so that is the app's own state (nothing selected, nothing to undo)`, { ...detail, validated: true }, false)
+          }
+          if (seen !== undefined) throw unseen(`${seen}, so the app was not seen to decide it again`)
+          // No menu is opened over a dialog of the app. A read of the menu bar names one, and the path then ends
+          // before it gets here (underDialog): that holds for a helper whose read looks, which its hello says.
+          const hello = await this.helper.hello()
+          if (hello.capabilities?.ax_menubar_dialog !== true) {
+            throw unseen(`${held.menu} was not opened for the app to decide it again: the running Clara Screen helper${hello.helper_version ? ` (${hello.helper_version})` : ''} does not say that its read of the menu bar looks for a dialog of the app, so update the app`)
+          }
+          bar = trail[0]!.label
+          checking = true
+          // `reached` is the lowest menu that came up, and `unopened` says why the one that holds the item did not.
+          let reached: string | undefined, unopened: string | undefined, under: AxNode[] = []
+          for (const [index, prior] of held.openers.entries()) {
+            const menu = titles(held.openers.slice(0, index + 1))
+            // Below the bar an item is looked up again by its title in the open menu, where it can be a new element.
+            const now = index ? under.filter(i => i.label === prior.label) : []
+            if (index && now.length !== 1) throw unseen(`${menu} was not unique or was missing in the open menu`)
+            const opener = index ? now[0]! : prior
+            // An item that reads disabled in the open menu above it was decided just now. It is not pressed: the path
+            // is read again and stops at it.
+            if (opener.disabled) { unopened = `${menu} was not opened, since "${opener.label}" read disabled in the open ${reached}`; break }
+            opening = menu
+            const came = await this.openMenu(window, opener, options.lease)
+            opening = undefined
+            if (!came.up && !came.pressed) throw unseen(`${menu} no longer reads as a menu`)
+            if (came.pressed && !opened.includes(menu)) opened.push(menu)
+            under = came.items
+            // Nothing under a menu that is not up is pressed: with every menu shut that press would be a command.
+            if (!came.up) { unopened = `${menu} did not read open after the press that opens it`; asked.set(menu, unopened); break }
+            asked.set(menu, true)
+            reached = menu
+          }
+          checking = false
+          asked.set(held.menu, unopened ?? true)
+          const shut = await this.closeMenu(window, bar, options.lease)
+          if (!shut.closed) {
+            throw new MenuStop('unavailable', `${reached ?? bar} was opened for the app to decide which of its items it enables, and the cancel that closes it was not confirmed, so "${item}" was not pressed`,
+              { ...detail, reason: 'unclosed' }, false)
+          }
+          // A menu that was open to be listed went with the rest, and is opened again by the walk that needs it.
+          filled.clear()
+          continue
+        }
         const last = walk.items.at(-1)!
         if (!walk.unlisted) {
           chosen = true
@@ -774,7 +906,7 @@ export class AxBackend implements CapabilityBackend {
         // The menu under this item lists nothing while it is closed. Open it once, then walk the path again from
         // the menu bar: what an open menu holds can be new elements.
         const menu = titles(walk.items), index = walk.items.length, base = { path: [...path], index, found: walk.items.map(i => i.label) }
-        if (opened.includes(menu)) {
+        if (filled.has(menu)) {
           throw front
             ? new MenuStop('stale_ref', `no menu item "${path[index]}" in ${menu}: it lists no items, opened or closed`, { reason: 'missing', ...base, missing: path[index], available: [] }, false)
             : new MenuStop('needs_foreground', `${menu} lists no items, opened or closed; an app in the background does not always fill its menus, so choose the path with strategy foreground`, { reason: 'empty', ...base }, false)
@@ -782,14 +914,16 @@ export class AxBackend implements CapabilityBackend {
         bar = walk.items[0]!.label
         opening = menu
         await this.press(window, last.ref, options.lease)
-        opened.push(menu)
+        if (!opened.includes(menu)) opened.push(menu)
+        filled.add(menu)
         opening = undefined
         await this.settle()
       }
     } catch (thrown) {
       const shut = bar === undefined ? undefined : await this.closeMenu(window, bar, options.lease)
       // A press that was refused opened nothing. One that failed later can have: then its menu was on screen just now.
-      if (opening && shut?.seen) opened.push(opening)
+      // Under a menu that was already open for the check, what was on screen says nothing of the one below it.
+      if (opening && shut?.seen && (!checking || opening === bar) && !opened.includes(opening)) opened.push(opening)
       const aside = opened.length ? { opened: [...opened], closed: shut?.closed === true } : undefined
       const after = aside ? `${opened.join(', ')} was opened to be read and ${aside.closed ? 'is closed again' : 'may still be open'}` : undefined
       if (thrown instanceof MenuStop) throw thrown.refusal(after, aside)
@@ -801,7 +935,7 @@ export class AxBackend implements CapabilityBackend {
         throw chosen
           ? new ScreenRefusal(thrown.code, `"${path.join(' > ')}" was pressed and the press was not confirmed (${thrown.message}). The command may have run: read the window before choosing it again.${closing}`,
             { retryable: false, detail: { ...thrown.detail, reason: 'delivery_unknown', path: [...path], ...aside } })
-          : new ScreenRefusal(thrown.code, `${opening} lists nothing while it is closed, and the press that opens it was not confirmed (${thrown.message}). No command was pressed.${closing}`,
+          : new ScreenRefusal(thrown.code, `${checking ? `${opening} was being opened so that the app would decide which of its items it enables` : `${opening} lists nothing while it is closed`}, and the press that opens it was not confirmed (${thrown.message}). No command was pressed.${closing}`,
             { retryable: true, detail: { ...thrown.detail, reason: 'opening', path: [...path], pressed: false, ...aside } })
       }
       if (!aside || !(thrown instanceof ScreenRefusal)) throw thrown
@@ -829,8 +963,7 @@ export class AxBackend implements CapabilityBackend {
    * of two items, a disabled item (with the dialog of the app that holds the commands back, when the read of the
    * bar named one), a last name that is a menu, the Apple or the Services menu, or a level that was not read whole.
    */
-  private async menuPath(window: number, path: readonly string[], front: boolean): Promise<{ items: AxNode[]; unlisted?: true }> {
-    const items: AxNode[] = []
+  private async menuPath(window: number, path: readonly string[], front: boolean, items: AxNode[] = []): Promise<{ items: AxNode[]; unlisted?: true }> {
     let level = await this.menuLevel(window)
     const dialog = level.dialog
     // The application menu stands right after the Apple menu. The one menu in it that fills only when it opens is
@@ -870,7 +1003,7 @@ export class AxBackend implements CapabilityBackend {
       if (item.disabled) {
         if (dialog) throw underDialog(window, dialog, titles(items), { ...base, item: item.label })
         throw front
-          ? new MenuStop('unavailable', `menu item "${titles(items)}" is disabled with the app in front, so that is the app's own state (nothing selected, nothing to undo)`, { reason: 'disabled', ...base, item: item.label, front: true }, false)
+          ? new MenuStop('unavailable', `menu item "${titles(items)}" is disabled with the app in front`, { reason: 'disabled', ...base, item: item.label, front: true }, false)
           : new MenuStop('needs_foreground', `menu item "${titles(items)}" is disabled; an app in the background disables some of its menu items, so choose the path with strategy foreground`, { reason: 'disabled', ...base, item: item.label }, false)
       }
       level = await this.menuLevel(window, item)
@@ -940,6 +1073,36 @@ export class AxBackend implements CapabilityBackend {
   private async menuOpen(window: number, ref: string): Promise<boolean | undefined> {
     const frame = (await this.helper.axTree({ window, menubar: true, ref, maxDepth: 1, fresh: true })).raw.element?.frame
     return frame ? !(frame.width === 0 && frame.height === 0) : undefined
+  }
+
+  /**
+   * Opens the menu under `opener`, an item of the menu bar or of a menu that is open, with one press: an app decides
+   * which items of a menu it enables as the menu opens. Answers whether the menu reads open, what it lists, and
+   * whether it was pressed. A menu that is open already is left as it is: a press would close it. After the press the
+   * menu is read until it is up, three times at most, since one that comes up after the last look would be left
+   * open. A press that went out and was not confirmed (mayHaveRun) counts when its menu reads open, since a press
+   * can be held until the menu it opened closes again. Any other refusal of the press is thrown as it came, and so
+   * is an unconfirmed press whose menu does not read open.
+   */
+  private async openMenu(window: number, opener: AxNode, lease?: string): Promise<{ up: boolean; items: AxNode[]; pressed: boolean }> {
+    const read = async () => {
+      const level = await this.menuLevel(window, opener)
+      // Opening the parent can replace a submenu with a command of the same name.
+      // Only press a confirmed menu, and only use a complete listing for the next lookup.
+      return { up: level.menu !== undefined && await this.menuOpen(window, level.menu.ref) === true,
+        menu: level.menu, items: level.slow || level.truncated ? [] : level.items }
+    }
+    let now = await read()
+    if (now.up || !now.menu) return { ...now, pressed: false }
+    let unconfirmed: unknown
+    try { await this.press(window, opener.ref, lease) }
+    catch (thrown) {
+      if (!mayHaveRun(thrown)) throw thrown
+      unconfirmed = thrown
+    }
+    for (let looks = 0; looks < 3 && !now.up; looks++) { await this.settle(); now = await read() }
+    if (!now.up && unconfirmed) throw unconfirmed
+    return { ...now, pressed: true }
   }
 
   /**

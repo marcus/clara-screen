@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, menuPathOf, intentTargetOf, optionAsValue, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, exitDialogs, menuPathOf, intentTargetOf, optionAsValue, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -84,11 +84,14 @@ Commands
                                         --skeleton lists only the containers; --fresh reads past the helper's cache;
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. A page attached over DevTools
-                                        takes --query, --role, --exact-name and --max-bytes, in waits too
+                                        takes --query, --role, --exact-name and --max-bytes, in waits too. Its lines have no
+                                        ref (refs counts them) and say offscreen outside the viewport; omitted counts what
+                                        --max-bytes left out
                                         --gone waits for no match instead: only a fresh, complete read of what is in view
                                         with none counts, or the window closing. neverSeen in the answer: no look found a
                                         match, in the second the wait gives one to show (less with a shorter --wait-ms).
-                                        omitted: rows scrolled out of view that were not read
+                                        offscreen and omitted beside gone: elements outside the view, and rows scrolled out of
+                                        it, that were not read. What went may only have moved there
                                         A timeout says what is still there
                                         --max-bytes is the budget for the text (512 to 65536)
                                         a line says the state the app reports, after disabled and focused: selected,
@@ -111,7 +114,9 @@ Commands
          each verb reads its own options, and one of another verb is refused, not dropped
          --hint is the instruction for a pointer model, and can stand in for the target of a click or a drag
          menu takes --path as whole item titles from the menu bar down to a command; > or › separates them and
-         a trailing … may be left out. A path that cannot be followed is refused with nothing pressed
+         a trailing … may be left out. A path that cannot be followed is refused with nothing pressed. In front,
+         the menu that holds a disabled item is opened once and cancelled before the item is taken for disabled:
+         error.detail.validated says it still was
          intent choose --target "Deck" --text "Upper deck" brings a dropdown to that option: a pop-up button,
          a page's select, a combo box or a list. set_field does not set one. Give one line of at most
          200 characters and 800 bytes. The text is matched exactly,
@@ -154,10 +159,13 @@ Commands
          whether the window that was in front is in front again, and focusNote beside a false says why not: an
          app the user went to or clicked in, or a window the app opened or the user chose, is left alone on purpose
          act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
-         question before leaving a page) on a page attached over DevTools. The act that raised it returns it as
-         dialog, and that page takes nothing else until it is answered. Only the connection that saw it open can
-         answer: a single command dismisses a dialog it leaves open (dismissedOnExit), so to accept one, act and
-         answer in one batch or over the MCP server
+         question before leaving a page) on a page attached over DevTools. An act that went out whole before it
+         returns it as dialog, with what it wrote (pressesSent, releasesSent, typedChars, combosSent). One that
+         the dialog ended part-way is refused as dialog_open with those counts in detail and reason
+         delivery_unknown, and one that had sent nothing with reason not_sent. That page takes nothing else
+         until it is answered. Only the connection that saw it open can answer: a single command dismisses a
+         dialog it leaves open where it may answer one (dismissedOnExit), and says which it left and why
+         (leftOpenOnExit), so to accept one, act and answer in one batch or over the MCP server
          act action --target ref:e12 --name check|uncheck|expand|collapse|select|clear|scroll_to reaches that state
          and reads it back as checked, expanded, selected or visible. already: true means it was so: nothing needed doing
          (scroll_to always asks the app to scroll, so it never says already)
@@ -172,6 +180,10 @@ Commands
          verifies closed and an ax check with exists false, and nothing else.
          intent set_field --submit with no --expect looks for a sign that the submit was taken: detail.submitted
          with detail.sign, or error inconclusive (submit_not_seen) when nothing shows. --expect replaces that look.
+         the signs: window_closed (its owner no longer lists it), title_changed (since the confirm went out, from a
+         helper that says that title), field_gone (a fresh, whole read has no field of that role and name),
+         value_changed (the field is empty), focus_left (after Return, with the owner not at work in the window).
+         a field that only holds other text, or a ref the helper dropped when the window changed size, is no sign
          already on a press or a write that reported no_effect: the tab was selected, the field had the keyboard
          or held the text. Nothing needed doing.
          A single auto command shortcut reports matchedMenu or needs_foreground for a disabled item.
@@ -189,11 +201,14 @@ Commands
                                         and focusRestored reports handback. A null means the helper did not report it
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         click or press before untargeted keys/type in that window stops on no_effect by default
-                                        unless the step says already: it had nothing to do, and the keys go where they should
+                                        unless the step says already and focused: the field had the keyboard, where those keys go.
+                                        already and selected still stops: a tab that was selected says nothing of where they go
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
                                         or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
+                                        --continue-on-error runs the steps after a failed one, except after input that went out and is not
+                                        known to have done what was asked: delivery_unknown, wrong_field, or error inconclusive
                                         ok covers delivery and checks. unverified lists steps without observed changes
                                         a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
@@ -526,6 +541,8 @@ async function vlaCheck(urls: string[]): Promise<{ report: unknown; available: b
 }
 
 const toStdout = (line: string): void => { process.stdout.write(line + '\n') }
+/** What a command that did not go through prints: the refusal as it is, or the error's own words. */
+const failure = (error: unknown): { error: unknown } => ({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
 
 /** `terminal` says a person is reading the output. Default: this process writes to stdout and stdout is a terminal. */
 export async function main(argv: readonly string[], out: (line: string) => void = toStdout, err: (line: string) => void = line => process.stderr.write(line + '\n'),
@@ -580,15 +597,22 @@ export async function main(argv: readonly string[], out: (line: string) => void 
     const call = toolCall(positional, flags)
     const runtime = await createRuntime(options)
     try {
-      const result = await callTool(runtime, call.name, call.args)
-      print(dismissedOnExit(runtime, result))
+      let result: unknown
+      try { result = await callTool(runtime, call.name, call.args) } catch (error) {
+        if (error instanceof UsageError || error instanceof OptionError) throw error
+        // A command that ends in a refusal leaves its pages as any other does, and says so beside the refusal.
+        print({ ...failure(error), ...await exitDialogs(runtime) })
+        return 1
+      }
+      const left = await exitDialogs(runtime)
+      print(result && typeof result === 'object' && !Array.isArray(result) ? { ...result, ...left } : result)
       return toolFailed(call.name, result) ? 1 : 0
     } finally { await closeRuntime(runtime) }
   } catch (error) {
     if (error instanceof UsageError || error instanceof OptionError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
     // Stdout is the protocol's channel: why the server did not start goes to stderr, as clara-screen-mcp says it.
     if (command === 'mcp') { err(`clara-screen: ${error instanceof Error ? error.message : String(error)}`); err('The MCP server did not start.'); return 1 }
-    print({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
+    print(failure(error))
     return 1
   }
 }

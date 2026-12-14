@@ -8,7 +8,7 @@
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
 import { AX_CHOICE_ROLES, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
@@ -62,7 +62,11 @@ export interface RouterOptions {
   focusSettleMs?: number
 }
 
-type Outcome = { ok: true; detail?: Record<string, unknown> }
+/**
+ * `titleAtConfirm` is the window's title as a submit's confirm went out, where the helper said it. It is beside the
+ * receipt and not in it: the look after a submit goes by it (IntentRouter.submitSeen).
+ */
+type Outcome = { ok: true; detail?: Record<string, unknown>; titleAtConfirm?: string }
   | { ok: false; code: RouteErrorCode; message: string; terminal?: boolean; retryable?: boolean; detail?: Record<string, unknown>
     /** Nothing was sent anywhere: the target was never resolved, or the route refused before its first act. */
     unsent?: true }
@@ -206,7 +210,17 @@ const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'opti
 const VALUE_GOES_ON: ReadonlySet<string> = new Set(['write_ignored', 'selection_unconfirmed'])
 
 /** `verify` is the caller's check after an act. `found.offscreen`: the act's target was found out of view and stayed there, so the check looks there too. */
-export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: (found?: { offscreen?: boolean }) => Promise<Verification>; systemChrome?: boolean }
+export type CheckedRoute = RouteContext & {
+  guarded?: boolean; verify?: (found?: { offscreen?: boolean }) => Promise<Verification>; systemChrome?: boolean
+  /**
+   * Whether the intent's window has gone: the list of its owner's windows, read now, does not have it. The look
+   * after a submit asks this when a read is refused as `no_window`, which the helper also says of a window that is
+   * there and has no tree. Without it a closed window is not claimed.
+   */
+  windowGone?: () => Promise<boolean>
+  /** Whether the owner is at work in the window now, as far as the host knows. What the owner may have done is not put down to a submit. */
+  ownerActive?: () => boolean | undefined
+}
 
 /** A target as a ref. `found` is there when it was not in view: it was found past the visible part of the window, and this says whether it was brought into view before the act. */
 interface AxHit { ref: string; found?: { offscreen: true; scrolledIntoView: boolean } }
@@ -308,6 +322,15 @@ function deliveredWays(detail: Record<string, unknown> | undefined): string[] {
   const tried = detail?.tried
   if (!Array.isArray(tried)) return []
   return tried.flatMap(t => t && typeof t === 'object' && t.delivered === true && typeof t.method === 'string' ? [t.method as string] : [])
+}
+
+/**
+ * What a route over DevTools throws when a dialog on the page, or a stop, ended it after some of its input had gone
+ * out. The call that was refused wrote nothing and says so, which is not true of the route: it is thrown as input
+ * that stopped part-way, with what went out before it (sentPartWay). Any other failure is thrown as it came.
+ */
+function afterInput(thrown: unknown, sent: Parameters<typeof sentPartWay>[1]): unknown {
+  return thrown instanceof ScreenRefusal && (thrown.code === 'dialog_open' || thrown.code === 'stopped') ? sentPartWay(thrown, sent) : thrown
 }
 
 export class IntentRouter {
@@ -417,8 +440,8 @@ export class IntentRouter {
     }
 
     const routes = this.routes(intent, ctx)
-    // A submit the caller gave no expect for is looked at here (see submitSeen), against the title from before it.
-    const submit = intent.verb === 'set_field' && intent.submit === true && !ctx.verify ? { intent, title: await this.titleOf(intent.window) } : undefined
+    // A submit the caller gave no expect for is looked at here (see submitSeen).
+    const submit = intent.verb === 'set_field' && intent.submit === true && !ctx.verify ? intent : undefined
     let unseen: ScreenRefusal | undefined
     let blocker: BlockerInfo | undefined
     let error: RouteError | undefined
@@ -479,7 +502,7 @@ export class IntentRouter {
       if (!outcome.ok && (outcome.detail?.partialDelivery === true || outcome.detail?.reason === 'delivery_unknown')) outcome = { ...outcome, terminal: true, retryable: false }
       try {
         // A replacement on any route has a field ref to check. Plain typing only inserts at the caret.
-        if (outcome.ok && submit) unseen = await this.submitSeen(submit.intent, outcome.detail, submit.title)
+        if (outcome.ok && submit) unseen = await this.submitSeen(submit, outcome, ctx)
         if (outcome.ok && step === 'ax') await this.markAlready(intent, outcome.detail)
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
@@ -588,72 +611,110 @@ export class IntentRouter {
     } catch { /* the act was delivered, and its receipt stands */ }
   }
 
-  /** A window's title as the helper has it now. Undefined when it does not say: an older helper, a window that has gone. */
-  private async titleOf(window: number): Promise<string | undefined> {
-    if (!this.helperWindow(window)) return undefined
-    try {
-      const reply = await this.registry.helper!.request('window_info', { window })
-      const title = reply.window && typeof reply.window === 'object' ? reply.window.title : undefined
-      return typeof title === 'string' ? title : undefined
-    } catch { return undefined }
-  }
-
   /**
    * Whether a submit showed. The helper says how it confirmed a write (`ax_confirm`, or `return`) and leaves the
    * effect `unknown`: a submit may replace the field, or leave it exactly as it was. Some controls take the confirm
-   * action and do nothing with it, and `ok` for those would be a guess. So after a write by the accessibility route
-   * with no `expect` of the caller's, the field and its window are looked at four times over a second for a sign:
-   *   window_closed  the window has gone
-   *   title_changed  its title is not what it was before the write
-   *   field_gone     the field is no longer in the window
-   *   value_changed  the field no longer holds the text (the helper confirms only a field that holds it)
-   *   focus_left     the keyboard left the field (after `return` only: Return is sent to a field that has it)
-   * A sign is put on the receipt (`submitted`, `sign`, and `effect: changed`) and nothing is returned. With no sign
-   * the answer is the refusal to give: `inconclusive`, since a submit can be taken and show none of these. When the
-   * field cannot be read nothing is claimed either way.
+   * action and do nothing with it, and `ok` for those would be a guess. So after a write that replaced the field's
+   * text, with no `expect` of the caller's, the field and its window are looked at four times over a second for a
+   * sign. A sign is something the confirm may have caused and nothing before it did:
+   *   window_closed  the window is no longer in its owner's list of windows (`ctx.windowGone`). A read refused as
+   *                  `no_window` does not say so: the helper refuses a window that has no tree the same way
+   *   title_changed  the title is not the one the window had as the confirm went out, which the helper reads then
+   *                  (`titleAtConfirm`). The write can change a title, and so can the time a person took to approve
+   *                  the route, so a title from before either is not compared with. A helper that does not say the
+   *                  title gets no title sign
+   *   field_gone     a fresh, whole read of the window has no element of the field's role and label
+   *                  (AxBackend.again). A ref the helper refuses does not say so: it drops every ref of a window
+   *                  that changed size. A field that is found again is watched on under its new ref
+   *   value_changed  the field is empty (the helper confirms only a field that holds the text). Other text in it is
+   *                  no sign: an app completes or reformats what a field holds by itself
+   *   focus_left     the keyboard left the field (after `return` only: Return is sent to a field that has it) while
+   *                  the owner was not at work in the window (`ctx.ownerActive`), who may have moved it
+   * A sign is put on the receipt (`submitted`, `sign`, and `effect: changed`) and nothing is returned. With none at
+   * the last look the answer is `unseen`'s. When the field cannot be read, or the helper did not say what it acted
+   * on and so it cannot be found again, nothing is claimed either way.
    */
-  private async submitSeen(intent: SetFieldIntent, detail: Record<string, unknown> | undefined, title: string | undefined): Promise<ScreenRefusal | undefined> {
-    const ax = this.registry.ax, confirmed = detail?.confirmed, ref = detail?.ref
-    if (!ax || !detail || typeof confirmed !== 'string' || typeof ref !== 'string') return undefined
+  private async submitSeen(intent: SetFieldIntent, outcome: Outcome & { ok: true }, ctx: CheckedRoute): Promise<ScreenRefusal | undefined> {
+    const ax = this.registry.ax, detail = outcome.detail, confirmed = detail?.confirmed, title = outcome.titleAtConfirm
+    if (!ax || !detail || typeof confirmed !== 'string' || typeof detail.ref !== 'string') return undefined
     const { window, text } = intent
-    const look = async (): Promise<string | false | undefined> => {
-      try {
-        const reply = await this.registry.helper!.request('window_info', { window })
-        const now = reply.window && typeof reply.window === 'object' ? reply.window.title : undefined
-        if (title !== undefined && typeof now === 'string' && now !== title) return 'title_changed'
-      } catch (error) {
-        if (error instanceof ScreenRefusal && error.code === 'no_window') return 'window_closed'
-        // An older helper has no such op, and any other refusal says nothing about the submit: the field decides.
-      }
-      try {
-        const reply = await ax.tree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
-        const element = reply.raw.element
-        if (reply.raw.cached || reply.raw.timed_out || reply.window !== window || !element || typeof element !== 'object' || element.ref !== ref) return undefined
-        if (confirmed === 'return' && element.focused === false) return 'focus_left'
-        const holds = fieldHolds(element, text)
-        return holds === undefined ? undefined : holds ? false : 'value_changed'
-      } catch (error) {
-        if (error instanceof ScreenRefusal && error.code === 'stale_ref') return 'field_gone'
-        if (error instanceof ScreenRefusal && error.code === 'no_window') return 'window_closed'
-        return undefined
-      }
+    let ref = detail.ref
+    const refused = (error: unknown, code: string): boolean => error instanceof ScreenRefusal && error.code === code
+    // What the helper said it acted on, to find the field again by. It leaves a password field unnamed.
+    const acted = detail.acted && typeof detail.acted === 'object' ? detail.acted as { role?: unknown; label?: unknown; secure?: unknown } : undefined
+    const known = acted && !acted.secure && typeof acted.role === 'string' && acted.role !== '' && typeof acted.label === 'string' ? { role: acted.role, label: acted.label } : undefined
+    // What one look found: a sign, or what the field holds. `later`: this look could not tell and the next one may.
+    // Nothing: no look can tell.
+    type Seen = { sign: string } | { holds: boolean; keyboard: boolean } | 'later' | undefined
+    const closed = async (): Promise<Seen> => (await ctx.windowGone?.().catch(() => false)) === true ? { sign: 'window_closed' } : 'later'
+    const read = async (): Promise<Record<string, unknown> | undefined> => {
+      const reply = await ax.tree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
+      const element = reply.raw.element
+      return reply.raw.cached || reply.raw.timed_out || reply.window !== window || !element || typeof element !== 'object' || element.ref !== ref ? undefined : element
     }
+    const look = async (): Promise<Seen> => {
+      if (title !== undefined) {
+        try {
+          const reply = await this.registry.helper!.request('window_info', { window })
+          const now = reply.window && typeof reply.window === 'object' ? reply.window.title : undefined
+          if (typeof now === 'string' && now !== title) return { sign: 'title_changed' }
+        } catch (error) {
+          if (refused(error, 'no_window')) return closed()
+          // Any other refusal says nothing about the submit: the field decides.
+        }
+      }
+      let element: Record<string, unknown> | undefined
+      try {
+        try { element = await read() } catch (error) {
+          if (!refused(error, 'stale_ref') || !known) throw error
+          const now = await ax.again(window, known.role, known.label)
+          if (!now) return undefined
+          if ('gone' in now) return { sign: 'field_gone' }
+          ref = now.ref
+          element = await read()
+        }
+      } catch (error) {
+        if (refused(error, 'no_window')) return closed()
+        // Found again, and the new ref is refused in turn: the window is still changing.
+        return known && refused(error, 'stale_ref') ? 'later' : undefined
+      }
+      if (!element) return undefined
+      if (confirmed === 'return' && element.focused === false && ctx.ownerActive?.() !== true) return { sign: 'focus_left' }
+      const holds = fieldHolds(element, text)
+      if (holds === undefined) return undefined
+      if (!holds && element.value === '') return { sign: 'value_changed' }
+      return { holds, keyboard: element.focused !== false }
+    }
+    let last: Seen = 'later'
     for (const rest of [0, 150, 300, 450]) {
       await this.sleep(rest)
-      const sign = await look()
-      if (sign === undefined) return undefined
-      if (sign) { Object.assign(detail, { submitted: true, sign, effect: 'changed' }); return undefined }
+      last = await look()
+      if (last === undefined) return undefined
+      if (last !== 'later' && 'sign' in last) { Object.assign(detail, { submitted: true, sign: last.sign, effect: 'changed' }); return undefined }
     }
-    return new ScreenRefusal('inconclusive', `Submit not seen: it was sent (${confirmed === 'return' ? 'Return' : 'the confirm action'}) and nothing shows that the app took it. The field still holds the text${confirmed === 'return' ? ' and the keyboard' : ''}, and its window is open${title !== undefined ? ' under the same title' : ''}. It may have worked: read the window before sending it again, or give the step an expect that tells.`,
-      { retryable: false, detail: { reason: 'submit_not_seen', confirmed } })
+    // What the window and the field hold now is not known when the last look could not read them.
+    if (last === 'later' || 'sign' in last) return undefined
+    const keyed = confirmed === 'return'
+    return IntentRouter.unseen(detail, new ScreenRefusal('inconclusive', `Submit not seen: it was sent (${keyed ? 'Return' : 'the confirm action'}) and nothing shows that the app took it. `
+      + `The field ${last.holds ? 'still holds the text' : 'holds other text than was sent'}${keyed && last.keyboard ? ' and the keyboard' : ''}, and its window is open${title !== undefined ? ' under the same title' : ''}.`
+      + `${last.holds ? '' : ' An app can change what a field holds by itself, so that is no sign.'}${keyed && !last.keyboard ? ' The keyboard left the field while the owner was using the window, so that is no sign.' : ''}`
+      + ' It may have worked: read the window before sending it again, or give the step an expect that tells.',
+      { retryable: false, detail: { reason: 'submit_not_seen', confirmed } }))
   }
+
+  /**
+   * What a submit that was sent and showed no sign answers. This one statement decides it: the refusal is the
+   * answer, and the intent fails as `inconclusive`. The other answer is the receipt alone with the effect left
+   * `unknown`, marked `submitted: false`: `(detail.submitted = false, undefined)`.
+   */
+  private static unseen(detail: Record<string, unknown>, refusal: ScreenRefusal): ScreenRefusal | undefined { return refusal }
 
   /** An act's reply as an outcome: input another window took did not reach its target. */
   private acted(result: ActResult, extra: Record<string, unknown> = {}): Outcome {
     if (result.blockedBy) return fail('blocked', `a window in front took the input${result.blockedBy.title ? `: ${result.blockedBy.title}` : ''}`, { terminal: true, detail: { blockedBy: result.blockedBy, ...(result.clipboardChanged ? { clipboardChanged: true } : {}) } })
     const missed = unchangedHeader(result)
     if (missed) return { ok: false, ...missed.toJSON(), terminal: true }
-    return ok({
+    const outcome = ok({
       methodUsed: result.methodUsed,
       ...(result.restoration ? { restoration: result.restoration } : {}),
       ...(result.clipboardChanged ? { clipboardChanged: true } : {}),
@@ -674,6 +735,8 @@ export class IntentRouter {
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
       ...extra,
     })
+    // The title a submit's confirm went out under goes beside the receipt, for the look that follows (submitSeen).
+    return outcome.ok && result.titleAtConfirm !== undefined ? { ...outcome, titleAtConfirm: result.titleAtConfirm } : outcome
   }
 
   /**
@@ -940,7 +1003,8 @@ export class IntentRouter {
           const [query] = await this.cdpQueries(window, ctx, t)
           const at = await cdp.locate(query!)
           if (!at) return notFound(describeTarget(t) ?? 'the element')
-          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }), { point: { x: at.x, y: at.y } })
+          // A click that a dialog kept from going out is refused by the page, and one that went out in part says so: neither is a click that was sent.
+          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }).then(() => undefined), { point: { x: at.x, y: at.y } })
         },
       },
       vla: {
@@ -1279,8 +1343,14 @@ export class IntentRouter {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
           if (!await cdp.focus({ ...query, ...(t.role ? {} : { role: 'textfield' }) }) && !await cdp.focus(query!)) return notFound(describeTarget(t) ?? 'the field')
-          await cdp.insertText(text)
-          if (intent.submit) await cdp.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
+          // The click that took the keyboard to the field has gone out. A dialog, or a stop, that keeps the text or
+          // its Return from following does not leave the field as it was: the refusal says what went out.
+          let typedChars = 0
+          try {
+            await cdp.insertText(text)
+            typedChars = Array.from(text.replace(/\r\n/g, '\n')).length
+            if (intent.submit) await cdp.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
+          } catch (thrown) { throw afterInput(thrown, { pressesSent: 1, releasesSent: 1, typedChars }) }
           return ok()
         },
       },
@@ -1441,7 +1511,8 @@ export class IntentRouter {
           let focusRestored: boolean | undefined
           try {
             await this.sleep(this.options.focusSettleMs ?? 150)
-            // The same walk as the ax route, told that the app is in front: an item still disabled is then the app's own state.
+            // The same walk as the ax route, told that the app is in front. There an item that reads disabled is asked
+            // for again with its menu open before it is taken for the app's own state (AxBackend.menu).
             try { outcome = this.acted(await r.ax!.menu(window, path, { ...lease, front: true }), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
             catch (thrown) { outcome = unconfirmed(thrown) ?? held(thrown) ?? missing(thrown) }
           } finally {
@@ -1500,21 +1571,27 @@ export class IntentRouter {
 
     const cdpLoop = async (cdp: CdpBackend, wheel: boolean): Promise<Outcome> => {
       const px = sign * (intent.step ?? 4) * 100
-      let still = 0
-      for (let steps = 0; steps <= maxSteps; steps++) {
-        const state = await cdp.textState(targetText, container?.selector)
-        if (state.visible) return ok({ found: true, steps })
-        if (steps === maxSteps || !wheel) break
-        await sent(cdp.wheel(state.x, state.y, 0, px))
-        ctx.scrolled?.()
-        await this.sleep(settle)
-        const after = await cdp.textState(targetText, container?.selector)
-        still = after.scrollTop === state.scrollTop ? still + 1 : 0
-        if (still >= 2) {
-          // The wheel moves nothing more. Text that is in the page but in another scroller can still be brought in.
-          if (after.present && await cdp.locate({ text: targetText }) && (await cdp.textState(targetText)).visible) return ok({ found: true, steps: steps + 1, via: 'scrollIntoView' })
-          return fail('not_found', `"${targetText}" did not appear; the page stopped scrolling after ${steps + 1} steps`, { terminal: true, detail: { steps: steps + 1, reason: 'end_reached' } })
+      let still = 0, wheeled = 0
+      try {
+        for (let steps = 0; steps <= maxSteps; steps++) {
+          const state = await cdp.textState(targetText, container?.selector)
+          if (state.visible) return ok({ found: true, steps })
+          if (steps === maxSteps || !wheel) break
+          await sent(cdp.wheel(state.x, state.y, 0, px))
+          wheeled += 1
+          ctx.scrolled?.()
+          await this.sleep(settle)
+          const after = await cdp.textState(targetText, container?.selector)
+          still = after.scrollTop === state.scrollTop ? still + 1 : 0
+          if (still >= 2) {
+            // The wheel moves nothing more. Text that is in the page but in another scroller can still be brought in.
+            if (after.present && await cdp.locate({ text: targetText }) && (await cdp.textState(targetText)).visible) return ok({ found: true, steps: steps + 1, via: 'scrollIntoView' })
+            return fail('not_found', `"${targetText}" did not appear; the page stopped scrolling after ${steps + 1} steps`, { terminal: true, detail: { steps: steps + 1, reason: 'end_reached' } })
+          }
         }
+      } catch (thrown) {
+        // The steps that went out moved the page. A dialog or a stop that ended the looking after them says how many.
+        throw wheeled ? afterInput(thrown, { steps: wheeled }) : thrown
       }
       return fail('not_found', `"${targetText}" is not visible${wheel ? ` after ${maxSteps} scroll steps` : ''}`, { terminal: wheel, detail: { reason: wheel ? 'max_steps' : 'not_visible' } })
     }

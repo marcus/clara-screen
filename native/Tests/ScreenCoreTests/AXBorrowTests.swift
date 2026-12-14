@@ -572,6 +572,68 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertNil(r["already"])
   }
 
+  func testCheckAndUncheckAnswerFromTheBoxAsItReadsOnceTheSettleTimeHasPassed() throws {
+    // A page that asks a server before it ticks a box: a press shows the box in its new state for a moment, and the
+    // page puts it back. What the verb saw while it waited is not the state the box is in when the answer goes out.
+    mac.ignoredAttrs = ["AXValue"]   // a browser takes the write and does nothing with it
+    for (name, was, shown) in [("check", "0", "1"), ("uncheck", "1", "0")] {
+      mac.values["box"] = was; mac.log = []; mac.onPause = nil
+      mac.onPress = { [unowned self] e in mac.values[e] = shown; mac.onPause = { self.mac.values[e] = was } }
+      let r = try verb("box", name)
+      XCTAssertEqual(mac.log.filter { $0 == "perform box AXPress" }.count, 1, "\(name): pressed once")
+      XCTAssertEqual(r["effect"] as? String, "no_effect", "\(name): the box is as it was")
+      XCTAssertEqual(r["checked"] as? Bool, was == "1", "\(name): the state named is the one the box is in")
+      XCTAssertNil(r["already"], "\(name): it was sent, and the box was not so before")
+    }
+  }
+
+  func testACheckThatShowsOnlyOnceTheSettleTimeHasPassedIsReadAsDone() throws {
+    // The half second of looking ran out with the box unchecked, and it reads checked when the answer goes out.
+    mac.attrResults["AXValue"] = .unsupported("AXError -25205")
+    var pauses = 0
+    mac.onPress = { [unowned self] e in mac.onPause = { pauses += 1; if pauses == 11 { self.mac.values[e] = "1" } } }
+    let r = try verb("box", "check")
+    XCTAssertEqual(mac.log.filter { $0 == "perform box AXPress" }.count, 1, "pressed once")
+    XCTAssertGreaterThanOrEqual(pauses, 11, "the verb's ten looks ran out before the box turned")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["checked"] as? Bool, true)
+    XCTAssertNil(r["already"])
+  }
+
+  func testExpandSelectAndClearAnswerFromTheElementAsItReadsOnceTheSettleTimeHasPassed() throws {
+    // The same for the other verbs: what a press or a write showed for a moment, and the app put back, is not the
+    // state the element is in.
+    let f = mac.nodes["ok"]!.frame
+    mac.nodes["more"] = NodeInfo(role: "AXButton", label: "More sailings", actions: ["AXPress"], frame: f)
+    mac.states["more"] = AXState(expanded: false)
+    mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", subrole: "AXTabButton", label: "Fares", actions: ["AXPress"], frame: f)
+    mac.states["tab"] = AXState(selected: false)
+    mac.attrResults = ["AXDisclosing": .notSettable("AXDisclosing"), "AXExpanded": .notSettable("AXExpanded"),
+                       "AXSelected": .notSettable("AXSelected")]
+    mac.onPress = { [unowned self] e in
+      if e == "more" { mac.states[e]?.expanded = true; mac.onPause = { self.mac.states[e]?.expanded = false } }
+      if e == "tab" { mac.states[e]?.selected = true; mac.onPause = { self.mac.states[e]?.selected = false } }
+    }
+    var r = try verb("more", "expand")
+    XCTAssertEqual(mac.log.filter { $0 == "perform more AXPress" }.count, 1, "pressed once")
+    XCTAssertEqual(r["effect"] as? String, "no_effect", "expand")
+    XCTAssertEqual(r["expanded"] as? Bool, false, "expand")
+    XCTAssertNil(r["already"], "expand")
+    mac.onPause = nil
+    r = try verb("tab", "select")
+    XCTAssertEqual(mac.log.filter { $0 == "perform tab AXPress" }.count, 1, "pressed once")
+    XCTAssertEqual(r["effect"] as? String, "no_effect", "select")
+    XCTAssertEqual(r["selected"] as? Bool, false, "select")
+    XCTAssertNil(r["already"], "select")
+    // A field that the app fills again once it was emptied.
+    mac.attrResults = [:]
+    mac.onPause = { [unowned self] in mac.values["field"] = "abc" }
+    r = try verb("field", "clear")
+    XCTAssertTrue(mac.log.contains("attr field AXValue=string(\"\")"), "the write went")
+    XCTAssertEqual(r["effect"] as? String, "no_effect", "clear")
+    XCTAssertNil(r["already"], "clear")
+  }
+
   func testCheckPressesWhenTheValueWriteIsRefusedOrIgnored() throws {
     mac.onPress = { [unowned self] e in mac.values[e] = mac.values[e] == "1" ? "0" : "1" }
     mac.attrResults["AXValue"] = .unsupported("AXError -25205")
@@ -891,6 +953,74 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["already"] as? Bool, true)
     XCTAssertEqual(r["selected"] as? Bool, true)
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") }, "nothing was sent")
+  }
+
+  func testInAPageAVerbIsRefusedOnWhatHasNoSuchStateAndNothingIsSent() throws {
+    // A browser answers "not expanded" and "not selected" for whatever element of a page is asked: a checkbox reads
+    // as closed, a plain button and a link as unselected. Neither is a state of theirs, and a press there is a click.
+    mac.nodes["link"] = NodeInfo(role: "AXLink", label: "Timetable", actions: ["AXPress"], frame: mac.nodes["ok"]!.frame)
+    mac.webArea = ["box", "ok", "link"]
+    for e in ["box", "ok", "link"] { mac.states[e] = AXState(selected: false, expanded: false) }
+    // Listing AXSelected does not make a button one that can be selected: for a selection the role decides.
+    mac.listed = ["box": ["AXSelected"], "ok": ["AXSelected"], "link": ["AXSelected"]]
+    mac.attrResults = ["AXDisclosing": .notSettable("AXDisclosing"), "AXExpanded": .notSettable("AXExpanded"),
+                       "AXSelected": .notSettable("AXSelected")]
+    var presses = 0
+    mac.onPress = { [unowned self] e in presses += 1; if e == "box" { mac.values[e] = mac.values[e] == "1" ? "0" : "1" } }
+    let said: [(e: String, name: String, detail: String)] = [
+      ("box", "expand", "checkBox has no expanded state; press it instead"),
+      ("box", "collapse", "checkBox has no expanded state; press it instead"),
+      ("ok", "expand", "button has no expanded state; press it instead"),
+      ("ok", "select", "button has no selected state; press it instead"),
+      ("box", "select", "checkBox has no selected state; press it instead"),
+      ("link", "select", "link has no selected state; press it instead"),
+    ]
+    for (e, name, detail) in said {
+      let refused = error { try self.verb(e, name) }
+      XCTAssertEqual(refused?.detail, detail, "\(name) \(e)")
+      XCTAssertEqual(refused?.code, .failed, "\(name) \(e)")
+      XCTAssertEqual(refused?.retryable, false, "\(name) \(e): the same call would be refused again")
+      XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action", "\(name) \(e)")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
+    XCTAssertEqual(presses, 0)
+    XCTAssertEqual(mac.values["box"], "0", "the box is as it was")
+  }
+
+  func testInAPageAVerbStillActsOnWhatHasTheState() throws {
+    // A disclosure of a page lists AXExpanded, and a tab, an option and a row are what a page lets be selected.
+    let f = mac.nodes["ok"]!.frame
+    mac.nodes["more"] = NodeInfo(role: "AXButton", label: "More sailings", actions: ["AXPress"], frame: f)
+    mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", subrole: "AXTabButton", label: "Fares", actions: ["AXPress"], frame: f)
+    mac.nodes["option"] = NodeInfo(role: "AXStaticText", label: "Harbour Island", actions: ["AXPress"], frame: f)
+    mac.webArea = ["more", "tab", "option", "row", "ok"]
+    for e in ["more", "tab", "option", "row"] { mac.states[e] = AXState(selected: false, expanded: false) }
+    mac.listed["more"] = ["AXExpanded"]
+    mac.attrResults = ["AXDisclosing": .notSettable("AXDisclosing"), "AXExpanded": .notSettable("AXExpanded"),
+                       "AXSelected": .notSettable("AXSelected")]
+    mac.onPress = { [unowned self] e in
+      let open = mac.states[e]?.expanded == true
+      if e == "more" { mac.states[e]?.expanded = !open } else { mac.states[e]?.selected = true }
+    }
+    var r = try verb("more", "expand")
+    XCTAssertEqual([r["effect"] as? String, r["expanded"] as? Bool == true ? "open" : "closed"], ["changed", "open"])
+    XCTAssertEqual(try verb("more", "expand")["already"] as? Bool, true)
+    r = try verb("more", "collapse")
+    XCTAssertEqual([r["effect"] as? String, r["expanded"] as? Bool == false ? "closed" : "open"], ["changed", "closed"])
+    XCTAssertEqual(mac.log.filter { $0 == "perform more AXPress" }.count, 2, "one press to open it and one to close it")
+    for e in ["tab", "option"] {
+      r = try verb(e, "select")
+      XCTAssertEqual([r["effect"] as? String, r["selected"] as? Bool == true ? "selected" : "not"], ["changed", "selected"], e)
+      XCTAssertEqual(try verb(e, "select")["already"] as? Bool, true, e)
+    }
+    // A row of a page takes the write, as a row of an app does.
+    mac.attrResults["AXSelected"] = nil
+    r = try verb("row", "select")
+    XCTAssertEqual([r["effect"] as? String, r["selected"] as? Bool == true ? "selected" : "not"], ["changed", "selected"])
+    // Whatever says that it is open or selected has that state, whatever its role and whatever it lists.
+    mac.states["ok"] = AXState(selected: true, expanded: true)
+    XCTAssertEqual(try verb("ok", "expand")["already"] as? Bool, true)
+    XCTAssertEqual(try verb("ok", "select")["already"] as? Bool, true)
   }
 
   func testClear() throws {

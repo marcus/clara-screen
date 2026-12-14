@@ -286,6 +286,12 @@ export interface ActResult {
   sortDirection?: string
   /** How a confirmed type submitted the field: `return` (the key) or `ax_confirm`. */
   confirmed?: string
+  /**
+   * The window's title as that confirm went out: read after the text was written, so a title the write changed is
+   * already in it. A later title that differs from this one changed after the confirm. Absent from a helper that
+   * does not say it.
+   */
+  titleAtConfirm?: string
   /** The way that delivered it when the first did not: `paste`, `event`, `events`, `selected_text` or `insert_text`. */
   fallback?: string
   /** The menu item pressed for it, such as `Edit > Paste`. Several are joined with `; `. */

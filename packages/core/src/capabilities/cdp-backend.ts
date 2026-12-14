@@ -42,7 +42,10 @@ export interface CdpOptions {
 }
 export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
 export interface PageOutlineOptions { query?: string; role?: string; exactName?: string; maxBytes?: number }
-/** `shown` of `total` matching elements are in `text`. When some are not, `truncated` is true and the last line of `text` says how many. */
+/**
+ * `shown` of `total` matching elements are in `text`. When some are not, `truncated` is true and the last line of
+ * `text` says how many. `clipped` of the names shown are cut at 80 characters, and a line of `text` says that too.
+ */
 export interface PageOutline { clipped?: number; text: string; shown: number; total: number; truncated: boolean }
 export interface CdpLocated {
   x: number; y: number; frame: Frame; tag?: string; text?: string
@@ -93,21 +96,33 @@ export function pagePoint(frame: PageFrame | undefined, p: Point, window: number
   return { x: Math.round(x / frame.zoom * 100) / 100, y: Math.round(y / frame.zoom * 100) / 100 }
 }
 
-interface Pending { input?: SentInput; resolve(value: any): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout>; own?: boolean }
+/** A call that waits for its reply. `input`: what it does to the page once it arrives (sentInput). `moves`: it is input of any kind, a pointer's move included. */
+interface Pending { input?: SentInput; moves?: boolean; resolve(value: any): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout>; own?: boolean }
 
 /**
- * What a call gets when the page is waiting on a JavaScript dialog. `raised` marks the call that was under way when
- * the dialog opened: what it sent was delivered, and the dialog is what came of it.
+ * What a call gets when the page is waiting on a JavaScript dialog. The same call is refused again until the dialog
+ * is answered, so it is not retryable, and the sentence names what works. A call that wrote nothing the page can
+ * have acted on says so by its reason, `not_sent`: one that was refused before it was written, and a read that was
+ * waiting when the dialog opened.
+ *
+ * `raised` marks input that was written and still waiting when the dialog opened. Its reply went with the dialog,
+ * so whether the page took it is not known (`delivery_unknown`). It may be what raised the dialog, and it may not:
+ * a timer, or the request an earlier click started, opens one just the same, and nothing says which it was.
  */
-function dialogOpen(dialog: PageDialog, raised: boolean): ScreenRefusal {
+function dialogOpen(dialog: PageDialog, raised = false): ScreenRefusal {
   const said = dialog.message ? `: "${dialog.message.length > 200 ? `${dialog.message.slice(0, 200)}…` : dialog.message}"` : ''
   return new ScreenRefusal('dialog_open', `the page is showing a JavaScript ${dialog.type}${said}. Nothing else reaches the page until it is answered: act dialog with name accept or dismiss${dialog.type === 'prompt' ? ', and text to fill it in' : ''}`, {
-    detail: { dialog, ...(raised ? { raised: true } : {}) },
+    retryable: false, detail: { reason: raised ? 'delivery_unknown' : 'not_sent', dialog, ...(raised ? { raised: true } : {}) },
   })
 }
 
-/** True for the refusal of the call that raised a dialog (see dialogOpen). */
+/** True for the refusal of input that was written and waiting when a dialog opened (see dialogOpen). */
 export const raisedDialog = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'dialog_open' && error.detail?.raised === true
+
+/** Refusals of calls that were written and waiting when a dialog opened, input or not. */
+const overtaken = new WeakSet<ScreenRefusal>()
+/** True for the refusal of a call whose reply a dialog took: the call was written, and the dialog opened before the page answered it. */
+export const replyTaken = (error: unknown): boolean => error instanceof ScreenRefusal && overtaken.has(error)
 
 /** Methods the browser answers itself, so they work while a page's own thread is held: by a dialog, or by a script. */
 const BROWSER_SIDE = /^(Target|Browser|SystemInfo)\.|^Page\.(handleJavaScriptDialog|reload|navigate|close|getNavigationHistory)$/
@@ -139,7 +154,9 @@ const stopped = new WeakSet<ScreenRefusal>()
  * Runs `run` with `stop` asked before each piece of input it writes to a page that starts something: a button or a
  * key going down, text, a wheel, and each step of a pointer model's run. Once `stop` answers with a refusal, that
  * input is not written and the refusal is what the call ends with, with what went out before it (`combosSent`,
- * `typedChars`). Input that only lets go is never asked: a key or a button that went down before the stop comes up.
+ * `typedChars`, `pressesSent` and `releasesSent`). Once any of that has gone out the call is not one to make again
+ * whole, whatever the stop says of itself. Input that only lets go is never asked: a key or a button that went down
+ * before the stop comes up.
  *
  * Input to a page goes past the helper, which is what ends input in flight in a window when its lease ends. This is
  * how a person's stop, or a client's cancel, ends it on a page.
@@ -154,8 +171,10 @@ function refuseAfterStop(): void {
   throw stop
 }
 
-/** Whether a call presses, types or scrolls, as against moving the pointer or letting go of what is held. */
+/** Whether a call presses, types, scrolls or answers a dialog, as against moving the pointer or letting go of what is held. */
 function startsInput(method: string, params: Record<string, unknown>): boolean {
+  // The page goes on from an answer as it does from a click.
+  if (method === 'Page.handleJavaScriptDialog') return true
   if (!method.startsWith('Input.')) return false
   if (method === 'Input.dispatchMouseEvent') return params.type === 'mousePressed' || params.type === 'mouseWheel' || (params.type === 'mouseMoved' && !!params.buttons)
   if (method === 'Input.dispatchKeyEvent') return params.type !== 'keyUp'
@@ -171,22 +190,35 @@ function mayHaveArrived(error: unknown): boolean {
 }
 
 /**
+ * What an act wrote to a page: how many times the mouse button went down and came up, and, under the helper's names
+ * for them, how many characters of typed text (`typedChars`) and key combinations (`combosSent`) went out, and the
+ * Return that confirms text (`confirmed`).
+ */
+export interface PageSent { pressesSent?: number; releasesSent?: number; typedChars?: number; combosSent?: number; confirmed?: 'return' }
+
+/**
  * The refusal of an act on a page that stopped after some of its input was written. The page may have taken what
  * went out, so the same act is not one to send again: the refusal is not retryable, in the words and fields used for
  * any input whose reply was lost (`delivery_unknown`, which also keeps a caller from sending the input another way).
- * `sent` adds what went out, under the helper's names for it: `combosSent`, `typedChars`.
+ * `sent` adds what went out (`steps`: the steps of a scroll that looks for text). An act that a dialog ended keeps
+ * the dialog's code and sentence, and says that the rest of it was not sent.
  */
-export function sentPartWay(error: unknown, sent: { method?: string; combosSent?: number; typedChars?: number } = {}): ScreenRefusal {
+export function sentPartWay(error: unknown, sent: PageSent & { method?: string; steps?: number } = {}): ScreenRefusal {
   const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('unavailable', error instanceof Error ? error.message : String(error))
   // A stop came before the next input was written, so nothing is in doubt: it stays the stop it is, with what went out.
+  // Once a press, a character or a key combination has gone out, the same call is not one to make again whole, and
+  // that holds for a cancelled call too, which says of itself that it can be made again.
   if (stopped.has(refusal)) {
-    const kept = new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, ...sent } })
+    const detail: Record<string, unknown> = { ...refusal.detail, ...sent }
+    const retryable = [detail.pressesSent, detail.typedChars, detail.combosSent].some(n => typeof n === 'number' && n > 0) ? false : refusal.retryable
+    const kept = new ScreenRefusal(refusal.code, refusal.message, { ...(retryable !== undefined ? { retryable } : {}), detail })
     stopped.add(kept)
     return kept
   }
   const said = refusal.detail?.reason === 'delivery_unknown'
-  return new ScreenRefusal(refusal.code, said ? refusal.message : `${refusal.message}. The input may have reached the page: read the page again before sending it again`,
-    { retryable: false, detail: { ...refusal.detail, reason: 'delivery_unknown', ...sent } })
+  const next = refusal.code === 'dialog_open' ? 'It opened part-way through this act, which is not one to send again whole: detail says what went out before it, and the rest was not sent. Answer the dialog, then read the page'
+    : 'The input may have reached the page: read the page again before sending it again'
+  return new ScreenRefusal(refusal.code, said ? refusal.message : `${refusal.message}. ${next}`, { retryable: false, detail: { ...refusal.detail, reason: 'delivery_unknown', ...sent } })
 }
 
 /**
@@ -205,14 +237,17 @@ function keyPair(key: string, options: { code?: string; keyCode?: number; modifi
 }
 /** The Return that confirms typed text. */
 const CONFIRM = keyPair('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
-/** Input that was written to a page. `scroll`: it moves the view and presses nothing. */
-interface SentInput { method: string; scroll: boolean }
+/** Input that was written to a page. `scroll`: it moves the view and presses nothing. `answer`: it answers a dialog. */
+interface SentInput { method: string; scroll: boolean; answer?: true }
 
 /**
  * What a call does to the page once it arrives, for when its reply is lost. Nothing for a call that only reads, and
- * nothing for a pointer move with no button held: it presses nothing, and moving there again is the same move.
+ * nothing for a pointer move with no button held: it presses nothing, and moving there again is the same move. The
+ * answer to a dialog is input like a click: the page goes on from it, and the same answer sent again would go to
+ * whatever dialog the page opens next.
  */
 function sentInput(method: string, params: Record<string, unknown>): SentInput | undefined {
+  if (method === 'Page.handleJavaScriptDialog') return { method, scroll: false, answer: true }
   if (!method.startsWith('Input.')) return undefined
   const mouse = method === 'Input.dispatchMouseEvent' ? params.type : undefined
   if (mouse === 'mouseMoved' && !params.buttons) return undefined
@@ -225,12 +260,14 @@ function sentInput(method: string, params: Record<string, unknown>): SentInput |
  * scroll before the reply was lost (a click that opens an alert holds its reply), so the refusal is not retryable and
  * says what to do first. It also names `delivery_unknown`, which keeps a caller from sending the same input another
  * way. A scroll is the one input that does not name it: whoever scrolls reads the page before the next step, so
- * scrolling on another way is safe. Nothing here applies to a call that was never written.
+ * scrolling on another way is safe. An answer to a dialog says what a read will then show: the page as it went on,
+ * the dialog still open, or the next one. Nothing here applies to a call that was never written.
  */
 function unanswered(input: SentInput | undefined, code: 'timeout' | 'unavailable', message: string): ScreenRefusal {
   if (!input) return new ScreenRefusal(code, message, { retryable: true })
-  return new ScreenRefusal(code, `${message}. The input may have reached the page: read the page again before sending it again`,
-    { retryable: false, detail: { ...(input.scroll ? {} : { reason: 'delivery_unknown' }), method: input.method } })
+  const next = input.answer ? 'The answer may have reached the page, which may have gone on or be showing another dialog by now: read the page again before answering again'
+    : 'The input may have reached the page: read the page again before sending it again'
+  return new ScreenRefusal(code, `${message}. ${next}`, { retryable: false, detail: { ...(input.scroll ? {} : { reason: 'delivery_unknown' }), method: input.method } })
 }
 
 const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
@@ -263,21 +300,28 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
  * can add to it and cannot take from it. A box that was switched before the first read is not known to have been
  * one.
  *
- * A read keeps what it notes, and sets the watcher, only where the next read will find it: under a key the page
- * gives the same twice, in a property that held. On a document where it would not be found again (a page that
- * replaced what gives the key, or what stores it) every read would otherwise leave one more property and one more
- * watcher. There the read goes by what it finds itself and leaves nothing.
+ * A read keeps what it notes, and sets the watcher, only where the next read will find it: under a key that has the
+ * name for its description and that the page gives the same twice, in a property that held. On a document where it
+ * would not be found again (a page that replaced what gives the key, or what stores it) every read would otherwise
+ * leave one more property and one more watcher. There the read goes by what it finds itself and leaves nothing.
+ *
+ * What an earlier read kept is looked for by that name first, among the document's own symbols, and only then under
+ * the key this read is given. A page can give another key each time a read asks, and the same key while one read
+ * runs: what was kept is then under a key this read is not given, and it is found all the same. The document has
+ * one property and one watcher, and a box that was a password box is still known. A property is listed in the order
+ * it was made, so one that a page adds under that name after the first read is not taken for it.
  *
  * Evaluates to the test for one element. Run it once for each read, in the document that is read.
  */
 const SECRET_FIELD = `(() => {
   const name = 'clara-screen.credential-fields', key = Symbol.for(name);
-  let kept = document[key];
+  const left = Object.getOwnPropertySymbols(document).find(s => s.description === name);
+  let kept = left && document[left] || document[key];
   if (!kept) {
     const apply = Reflect.apply, has = WeakSet.prototype.has, add = WeakSet.prototype.add, seen = new WeakSet();
     kept = Object.freeze({ see: e => { apply(add, seen, [e]); }, has: e => apply(has, seen, [e]) });
     try {
-      if (Symbol.for(name) === key) Object.defineProperty(document, key, { value: kept });
+      if (key.description === name && Symbol.for(name) === key) Object.defineProperty(document, key, { value: kept });
       if (document[Symbol.for(name)] === kept) new MutationObserver(changes => { for (const c of changes) if (/^password$/i.test(c.oldValue || '') && /^input$/i.test(c.target.tagName)) kept.see(c.target); })
         .observe(document, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
     } catch (_) { /* a document that takes no new property, or has nothing to watch with, is read by what this read finds */ }
@@ -289,8 +333,32 @@ const SECRET_FIELD = `(() => {
 // A progress bar can have a numeric value, including zero. Never stringify arbitrary control objects.
 const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value === 'number' ? String(value) : ''`
 
-/** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
-const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
+/**
+ * Text as it is typed on a keyboard, which is how the helper compares a query and an exact name with what a window
+ * shows (AXTree.foldPunctuation): curly quotes straight, the typographic hyphens a plain "-", no-break and thin
+ * spaces a plain space, direction marks gone. A page writes "Don’t save" with a curly apostrophe and "Wi-Fi" with a
+ * hyphen that does not break, and no one types either. Case is kept: a query is lowered after, and an exact name
+ * stays exact. Each row: the characters, and what stands for them.
+ */
+const FOLDS: readonly (readonly [from: string, to: string])[] = [
+  ['\u2018\u2019\u201B\u2032', "'"], ['\u201C\u201D\u201F\u2033', '"'], ['\u2010\u2011\u2012\u2013\u2212', '-'], ['\u00A0\u2007\u2009\u202F', ' '], ['\u200E\u200F', ''],
+]
+const foldPunctuation = (text: string): string => FOLDS.reduce((t, [from, to]) => t.replace(new RegExp(`[${from}]`, 'g'), to), text)
+/** The same in a page script. Evaluates to the function. */
+const PAGE_FOLD = `s => s${FOLDS.map(([from, to]) => `.replace(/[${from}]/g, ${JSON.stringify(to)})`).join('')}`
+
+/** Where a line of a page read says its element is: its last words, with `offscreen` before them when it lies outside the viewport. */
+const PLACE_AND_SIZE = /(?: offscreen)? -?\d+,-?\d+ \d+x\d+$/
+
+/** A role as a caller writes it, as the helper reads one: in any case, with or without its AX prefix. */
+const PAGE_ROLE = `role => String(role).toLowerCase().replace(/^ax/, '')`
+
+/**
+ * What a role names in a page, as a selector, by the role in lower case without its AX prefix. A text field is an
+ * input that takes text. A checkbox, a radio button, a slider and a button are inputs of other kinds, each under its
+ * own role, and a file or a colour input is under none: `input`, the tag, names every input.
+ */
+const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit],input[type=reset],input[type=image]', link: 'a,[role=link]', textfield: 'input${['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].map(type => `:not([type=${type}])`).join('')},textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', radiobutton: 'input[type=radio],[role=radio]', radio: 'input[type=radio],[role=radio]', slider: 'input[type=range],[role=slider]', heading: 'h1,h2,h3,h4,h5,h6,[role=heading]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
 
 /** Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. */
 const LOCATE = `(q => {
@@ -298,13 +366,13 @@ const LOCATE = `(q => {
   const valueText = ${PAGE_VALUE};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
-  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : el.value, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
+  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : valueText(el.value), el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
   let el = null;
   if (q.selector) el = document.querySelector(q.selector);
   else {
     const want = norm(q.text || q.name);
     if (!want) return null;
-    const role = q.role ? q.role.replace(/^AX/, '').toLowerCase() : '';
+    const role = q.role ? (${PAGE_ROLE})(q.role) : '';
     const tags = ${ROLE_TAGS};
     const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
     const own = e => secret(e) ? '' : norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
@@ -323,8 +391,15 @@ const LOCATE = `(q => {
 /**
  * Interactive elements of a page, one per line, in the shape of an AX read. A credential field is `secure filled` or
  * `secure empty`, never its value. Its value cannot name it as another field's does, so when nothing else names it,
- * its label does. The filters are applied to every element before the cut: `query` is text a line contains, `role`
- * a role as LOCATE takes it or a tag name, `exactName` the whole name. `lines` are the first that fit in `maxBytes`,
+ * its label does. An element that lies outside the viewport says `offscreen` before its place, as a line of an AX
+ * read does: a target by its name is scrolled into view first. A role attribute is shown to 40 characters: a longer
+ * one would take the bytes of the elements after it.
+ *
+ * The filters are applied to every element before the cut, and they compare as the helper's do (PAGE_FOLD, PAGE_ROLE).
+ * `query` is text in what a line says of its element: the role, the name, whole even where the line cuts it, and
+ * the words for a credential field. Never in the place and size, which are numbers on every line: a wait for `24`
+ * would be answered by any element 24 points high. `role` is a role as LOCATE takes it or a tag name. `exactName`
+ * is the whole name in the same case, and an empty one names nothing. `lines` are the first that fit in `maxBytes`,
  * and `total` counts every element that passed the filters.
  *
  * This reads the top document's own tree: nothing inside a frame or a shadow root is listed, and LOCATE finds
@@ -336,11 +411,14 @@ const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
   const valueText = ${PAGE_VALUE};
   const tags = ${ROLE_TAGS};
+  const fold = ${PAGE_FOLD};
   const bytes = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; } else n += 3; } return n; };
-  const role = o.role ? String(o.role).replace(/^AX/, '').toLowerCase() : '';
+  const role = o.role ? (${PAGE_ROLE})(o.role) : '';
   if (role && !/^[a-z0-9_-]+$/.test(role)) return { lines: [], total: 0 };
   const kind = role ? tags[role] || role + ',[role=' + role + ']' : '';
-  const query = o.query ? String(o.query).toLowerCase() : '';
+  const query = o.query ? fold(String(o.query)).toLowerCase() : '';
+  const exact = typeof o.exactName === 'string' ? fold(o.exactName) : null;
+  const wide = globalThis.innerWidth, high = globalThis.innerHeight;
   const lines = [], cuts = []; let total = 0, used = 0;
   for (const e of document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')) {
     const r = e.getBoundingClientRect();
@@ -348,13 +426,16 @@ const OUTLINE = `(o => {
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
     const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
-    if (typeof o.exactName === 'string' && name !== o.exactName) continue;
+    if (exact !== null && (!exact || fold(name) !== exact)) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;
-    const line = (e.getAttribute('role') || e.tagName.toLowerCase()).replace(/\\s+/g, ' ') + ' "' + label.replace(/"/g, "'") + (cut ? '…' : '') + '" ' + (hidden ? e.value ? 'secure filled ' : 'secure empty ' : '') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
-    if (query && !line.toLowerCase().includes(query) && !name.toLowerCase().includes(query)) continue;
+    const kindOf = (e.getAttribute('role') || e.tagName.toLowerCase()).replace(/\\s+/g, ' ');
+    const said = (kindOf.length > 40 ? Array.from(kindOf.slice(0, 82)).slice(0, 40).join('') : kindOf) + ' "' + label.replace(/"/g, "'") + (cut ? '…' : '') + '"' + (hidden ? e.value ? ' secure filled' : ' secure empty' : '');
+    if (query && !fold(said).toLowerCase().includes(query) && !fold(name).toLowerCase().includes(query)) continue;
+    const away = r.top + r.height < 0 || r.top > high || r.left + r.width < 0 || r.left > wide;
+    const line = said + (away ? ' offscreen ' : ' ') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
     total += 1;
-    const size = bytes(line) + 1;
+    const size = bytes(line) + (lines.length ? 1 : 0);
     if (lines.length === total - 1 && used + size <= o.maxBytes) { if (cut) cuts.push(lines.length); lines.push(line); used += size; }
   }
   return { lines, total, cuts };
@@ -441,6 +522,12 @@ export class CdpBackend implements CapabilityBackend {
   private stallMs: number
   private lastError?: string
   private openDialog?: PageDialog
+  /** Whether the open dialog came of something this connection sent (see dialogRaisedHere). */
+  private raisedHere = false
+  /** True while the page goes on from an answer to a dialog: what it opens next came of that answer. */
+  private goingOn = false
+  /** The dialog that an answer was last written for (see dialogAnswerUnseen). */
+  private answerOut?: PageDialog
   private dialogClosed: (() => void)[] = []
   /** Settles when the page has answered Page.enable: until then nothing says its own thread is running. */
   private answering?: Promise<void>
@@ -504,13 +591,15 @@ export class CdpBackend implements CapabilityBackend {
   }
 
   /**
-   * Closes the connection. A dialog that is still open is dismissed first, as Cancel would: only this connection
-   * could have answered it, and left behind it would hold the page for everyone who came after.
+   * Closes the connection, and sends nothing as it does. A dialog that is still open stays with the page: an answer
+   * to it is input, and whether a caller may send that is not the connection's to say. A session that is leaving
+   * dismisses what its caller may, before it closes anything (DesktopSession.leaveDialogs). Only the connection
+   * that saw a dialog open can answer it over DevTools, so after this a person answers it in the browser window,
+   * or Page.reload clears it.
    */
   close(): void {
     this.lookupStop?.abort()
     const s = this.socket
-    if (s && this.openDialog) { try { s.send(JSON.stringify({ id: ++this.next, method: 'Page.handleJavaScriptDialog', params: { accept: false } })) } catch { /* already gone */ } }
     this.socket = undefined
     this.openDialog = undefined
     try { s?.close() } catch { /* already gone */ }
@@ -534,13 +623,36 @@ export class CdpBackend implements CapabilityBackend {
   /** The JavaScript dialog the page is waiting on, if this connection saw one open. */
   get dialog(): PageDialog | undefined { return this.openDialog }
 
+  /**
+   * Whether the open dialog is taken to have come of something this connection sent: input it had written was
+   * waiting on the page when the dialog opened, or the page was going on from an answer to the dialog before it.
+   * A pointer's move counts here, though it presses nothing: a page can open a dialog as the pointer comes over an
+   * element. False for one that opened with no input in flight, which the page raised by itself or a person raised
+   * in the browser window. A read that was waiting does not make a dialog this connection's.
+   */
+  get dialogRaisedHere(): boolean { return this.openDialog !== undefined && this.raisedHere }
+
+  /**
+   * Whether an answer to the open dialog was written and the dialog was not seen to close: the reply was lost, so
+   * the answer may have landed and may not. A second answer could go against the first, or go to a dialog the page
+   * opened since, so one that only tidies up after a caller is not sent.
+   */
+  get dialogAnswerUnseen(): boolean { return this.openDialog !== undefined && this.answerOut === this.openDialog }
+
   private event(method: string, params: Record<string, any>): void {
     if (method === 'Page.javascriptDialogOpening') {
       const type = ['alert', 'confirm', 'prompt', 'beforeunload'].includes(params.type) ? params.type as PageDialog['type'] : 'alert'
       const dialog: PageDialog = { type, message: String(params.message ?? ''), ...(type === 'prompt' ? { defaultPrompt: String(params.defaultPrompt ?? '') } : {}) }
+      const waiting = [...this.pending.values()].filter(p => !p.own)
       this.openDialog = dialog
-      // The page answers nothing more until the dialog is answered, so what was waiting on it ends here.
-      for (const p of [...this.pending.values()]) if (!p.own) p.reject(dialogOpen(dialog, true))
+      this.raisedHere = this.goingOn || waiting.some(p => p.moves)
+      // The page answers nothing more until the dialog is answered, so what was waiting on it ends here. Input that
+      // was waiting went out and may be what raised the dialog. A read that was waiting is not said to have.
+      for (const p of waiting) {
+        const refusal = dialogOpen(dialog, p.input !== undefined)
+        overtaken.add(refusal)
+        p.reject(refusal)
+      }
     } else if (method === 'Page.javascriptDialogClosed') {
       this.openDialog = undefined
       for (const done of this.dialogClosed.splice(0)) done()
@@ -575,6 +687,8 @@ export class CdpBackend implements CapabilityBackend {
     if (!this.socket) throw new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true })
     // Asked last, with nothing to wait for between the answer and the write.
     if (startsInput(method, params)) refuseAfterStop()
+    // Once written, an answer may land whether or not its reply is seen (dialogAnswerUnseen).
+    if (method === 'Page.handleJavaScriptDialog') this.answerOut = this.openDialog
     const socket = this.socket
     if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); return undefined as T }
     const id = ++this.next
@@ -583,7 +697,7 @@ export class CdpBackend implements CapabilityBackend {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }
       const timer = setTimeout(() => { settle(); reject(unanswered(input, 'timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`)) }, this.timeoutMs)
       // The answer to one dialog is not ended by the next one opening: the browser replies to it whatever the page does.
-      this.pending.set(id, { ...(input ? { input } : {}), resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer, ...(method === 'Page.handleJavaScriptDialog' ? { own: true } : {}) })
+      this.pending.set(id, { ...(input ? { input } : {}), ...(method.startsWith('Input.') ? { moves: true } : {}), resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer, ...(method === 'Page.handleJavaScriptDialog' ? { own: true } : {}) })
       socket.send(JSON.stringify({ id, method, params }))
     })
   }
@@ -757,27 +871,39 @@ export class CdpBackend implements CapabilityBackend {
    * The page's interactive elements as text, one per line, within a byte budget that is the accessibility read's:
    * 8192 by default, 512 to 65536. `query`, `role` and `exactName` narrow it, and they are applied to the whole page
    * before the cut. When elements are left out the text ends with a line that says how many, and `truncated` is true.
+   * When names are cut, a line before that one says how many, in the words of an AX read.
    */
   async outline(options: PageOutlineOptions = {}): Promise<PageOutline> {
-    const budget = Math.min(64 * 1024, Math.max(512, Math.floor(options.maxBytes ?? 8192) || 8192))
+    const budget = Math.min(64 * 1024, Math.max(512, Number.isFinite(options.maxBytes) ? Math.floor(options.maxBytes!) : 8192))
     const filters = { ...(options.query ? { query: options.query } : {}), ...(options.role ? { role: options.role } : {}), ...(options.exactName !== undefined ? { exactName: options.exactName } : {}) }
     const read = await this.evaluate<{ lines: string[]; total: number; cuts?: number[] } | string>(`${OUTLINE}(${JSON.stringify({ ...filters, maxBytes: budget })})`)
-    // A page that answers with the text itself, as an embedder's own may: taken whole, and searched here.
+    // A page that answers with the text itself, as an embedder's own may: taken whole, and searched here as the page
+    // script searches, in what a line says before its place and size.
     if (typeof read === 'string' || !read) {
-      const all = String(read ?? '').split('\n').filter(line => !options.query || line.toLowerCase().includes(options.query.toLowerCase()))
-      return { text: all.join('\n'), shown: all.length, total: all.length, truncated: false }
+      const query = options.query ? foldPunctuation(options.query).toLowerCase() : ''
+      const all = String(read ?? '').split('\n').filter(line => !query || foldPunctuation(line.replace(PLACE_AND_SIZE, '')).toLowerCase().includes(query))
+      const shown = all.filter(line => line.trim()).length
+      return { text: all.join('\n'), shown, total: shown, truncated: false }
     }
-    // Leave out labels on rows removed to fit the truncation notice.
-    const clipping = (shown: number) => {
-      const clipped = read.cuts?.filter(i => i < shown).length
-      return clipped ? { clipped } : {}
+    // How many of the first `shown` lines have a cut name: none of a row that was removed to fit the closing lines.
+    const cutIn = (shown: number): number => read.cuts?.filter(i => i < shown).length ?? 0
+    const notice = (left: number): string => `… ${left} more element${left === 1 ? '' : 's'} not listed; use query, role or exactName, or raise maxBytes`
+    // What a reader of the text alone is told after the lines: how many names are cut, then how many elements are left out.
+    const text = (kept: string[], cutNote = true): string => {
+      const cut = cutNote ? cutIn(kept.length) : 0, left = read.total - kept.length
+      return [...kept, ...(cut ? [`… ${cut} text${cut === 1 ? '' : 's'} cut short`] : []), ...(left ? [notice(left)] : [])].join('\n')
     }
     let lines = read.lines
-    if (read.total <= lines.length) return { text: lines.join('\n'), shown: lines.length, total: read.total, ...clipping(lines.length), truncated: false }
-    const notice = (left: number): string => `… ${left} more element${left === 1 ? '' : 's'} not listed; use query, role or exactName, or raise maxBytes`
-    const size = (kept: string[]): number => Buffer.byteLength([...kept, notice(read.total - kept.length)].join('\n'))
-    while (lines.length && size(lines) > budget) lines = lines.slice(0, -1)
-    return { text: [...lines, notice(read.total - lines.length)].join('\n'), shown: lines.length, total: read.total, ...clipping(lines.length), truncated: true }
+    const whole = read.total <= lines.length
+    while (!whole && lines.length && Buffer.byteLength(text(lines)) > budget) lines = lines.slice(0, -1)
+    const clipped = cutIn(lines.length)
+    // A cut read makes room for both closing lines. A whole one drops no element for a note: it goes without where
+    // the listing fills its bytes, and `clipped` has the count either way.
+    const noted = text(lines)
+    return {
+      text: whole && Buffer.byteLength(noted) > budget ? text(lines, false) : noted,
+      shown: lines.length, total: read.total, ...(clipped ? { clipped } : {}), truncated: !whole,
+    }
   }
 
   textState(text: string, containerSelector?: string): Promise<{ present: boolean; visible: boolean; scrollTop: number; scrollLeft: number; x: number; y: number }> {
@@ -793,9 +919,34 @@ export class CdpBackend implements CapabilityBackend {
   // Actuation
 
   /**
-   * Input ends where a dialog opens. The page took what was sent, a dialog is what came of it, and the rest of the
-   * act would wait on the dialog for good. The caller reads `dialog` to see it.
+   * `run` writes the input of one act. This says how far the act got when something ends it early.
+   *
+   * Input ends where a dialog opens: the page takes nothing more until the dialog is answered, and the rest of the
+   * act would wait on it for good. An act that had written all of its input (`whole`) went out, and returns: its
+   * caller reads `dialog` to see what the page waits on. One that had written part of it is refused with what went
+   * out (`sent`), and is not one to send again. One that had written none did not happen, and is refused as any
+   * call is while a dialog is open. Which input raised the dialog, if any did, is not known and not said.
+   *
+   * A stop ends an act before its next press (untilStopped). It stays the stop it is, with what went out before it.
    */
+  private async untilEnded(run: () => Promise<unknown>, whole: () => boolean, sent: () => PageSent | undefined): Promise<void> {
+    try { await run() } catch (error) {
+      if (!(error instanceof ScreenRefusal)) throw error
+      const out = sent()
+      if (stopped.has(error)) throw out ? sentPartWay(error, out) : error
+      if (error.code !== 'dialog_open') throw error
+      if (whole()) return
+      throw out ? sentPartWay(dialogOpen(error.detail?.dialog as PageDialog), out) : error
+    }
+  }
+
+  /** One piece of input, counted by `note` once it is written: the page answered it, or a dialog opened while it waited. */
+  private async written(call: Promise<unknown>, note: () => void): Promise<void> {
+    try { await call } catch (error) { if (raisedDialog(error)) note(); throw error }
+    note()
+  }
+
+  /** Input that is one call: once written it went out whole, whether the page answered it or a dialog opened first. */
   private async input(run: () => Promise<unknown>): Promise<void> {
     try { await run() } catch (error) { if (!raisedDialog(error)) throw error }
   }
@@ -804,26 +955,40 @@ export class CdpBackend implements CapabilityBackend {
     return this.send('Input.dispatchMouseEvent', { type, x, y, ...extra })
   }
 
-  /** `modifiers` are DevTools flags for keys held through the click (modifierFlags): a shift-click, a command-click. */
-  async click(x: number, y: number, options: { button?: MouseButton; count?: number; modifiers?: number } = {}): Promise<void> {
+  /**
+   * `modifiers` are DevTools flags for keys held through the click (modifierFlags): a shift-click, a command-click.
+   * Resolves with how many times the button went down and came up. The pointer's move there presses nothing: a
+   * dialog that opens before the button goes down leaves the click unsent. A click of several that a dialog or a
+   * stop ends after its first is refused with those counts.
+   */
+  async click(x: number, y: number, options: { button?: MouseButton; count?: number; modifiers?: number } = {}): Promise<PageSent> {
     const button = options.button ?? 'left', buttons = button === 'left' ? 1 : 2, count = options.count ?? 1
     const held = options.modifiers ? { modifiers: options.modifiers } : {}
-    await this.input(async () => {
+    const sent = { pressesSent: 0, releasesSent: 0 }
+    await this.untilEnded(async () => {
       await this.mouse('mouseMoved', x, y, { buttons: 0, ...held })
       for (let n = 1; n <= count; n++) {
-        await this.mouse('mousePressed', x, y, { button, buttons, clickCount: n, ...held })
-        await this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n, ...held })
+        await this.written(this.mouse('mousePressed', x, y, { button, buttons, clickCount: n, ...held }), () => { sent.pressesSent += 1 })
+        await this.written(this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n, ...held }), () => { sent.releasesSent += 1 })
       }
-    })
+    }, () => sent.releasesSent === count, () => sent.pressesSent ? sent : undefined)
+    return sent
   }
 
-  /** Press at `from`, move through `steps` points, release at `to`. Works in the background, sliders included. */
-  async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number; modifiers?: number } = {}): Promise<void> {
+  /**
+   * Press at `from`, move through `steps` points, release at `to`. Works in the background, sliders included.
+   * Resolves with the press and the release. A stop that comes while the button is down lets it go where the
+   * pointer last was, which is a shorter drag than was asked for: the refusal says that the button went down and
+   * came up, and it is the stop also when the page opens a dialog as the button comes up. A dialog that opens while
+   * the button is down leaves it down: the page takes no release until it is answered.
+   */
+  async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number; modifiers?: number } = {}): Promise<PageSent> {
     const steps = Math.max(2, options.steps ?? 12)
     const held = options.modifiers ? { modifiers: options.modifiers } : {}
-    await this.input(async () => {
+    const sent = { pressesSent: 0, releasesSent: 0 }
+    await this.untilEnded(async () => {
       await this.mouse('mouseMoved', from.x, from.y, { buttons: 0, ...held })
-      await this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1, ...held })
+      await this.written(this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1, ...held }), () => { sent.pressesSent = 1 })
       let last = from
       try {
         for (let i = 1; i <= steps; i++) {
@@ -833,13 +998,14 @@ export class CdpBackend implements CapabilityBackend {
         }
       } catch (error) {
         if (error instanceof ScreenRefusal && stopped.has(error)) {
-          await this.mouse('mouseReleased', last.x, last.y, { button: 'left', buttons: 0, clickCount: 1, ...held })
+          await this.input(() => this.written(this.mouse('mouseReleased', last.x, last.y, { button: 'left', buttons: 0, clickCount: 1, ...held }), () => { sent.releasesSent = 1 }))
         }
         throw error
       }
       if (options.holdMs) await new Promise(r => setTimeout(r, options.holdMs))
-      await this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1, ...held })
-    })
+      await this.written(this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1, ...held }), () => { sent.releasesSent = 1 })
+    }, () => sent.releasesSent === 1, () => sent.pressesSent ? sent : undefined)
+    return sent
   }
 
   /** Positive deltaY scrolls the content up, showing what is further down. */
@@ -853,12 +1019,13 @@ export class CdpBackend implements CapabilityBackend {
    * answer them: a page that is busy answers nothing until it is done, and takes the key-ups in their turn when it
    * is. (A page that shows a dialog takes no input at all: the browser drops key-ups written while it shows, as it
    * does when a hand lets go of the keys with the dialog up.) `count` is what the press adds to the tally in `d`
-   * once its key has gone out.
+   * once its key has gone out, and `went` is told then. A dialog that ends the press is thrown as it came, once
+   * the tally is right: whoever sent the press knows how much of its act that was (untilEnded).
    */
-  private async press(events: readonly { type: string; key: string; code?: string }[], d: Delivery, count = 1): Promise<void> {
+  private async press(events: readonly { type: string; key: string; code?: string }[], d: Delivery, count = 1, went?: () => void): Promise<void> {
     const downs = events.filter(e => e.type !== 'keyUp').length
     let written = 0
-    const wrote = (): void => { d.left = true; written += 1; if (written === downs) d.sent += count }
+    const wrote = (): void => { d.left = true; written += 1; if (written === downs) { d.sent += count; went?.() } }
     try {
       for (const event of events) { await this.send('Input.dispatchKeyEvent', { ...event }); wrote() }
     } catch (error) {
@@ -869,41 +1036,57 @@ export class CdpBackend implements CapabilityBackend {
       const down = events.slice(0, written).filter(e => e.type !== 'keyUp')
       const owed = events.slice(written).filter(e => e.type === 'keyUp' && down.some(k => k.key === e.key && k.code === e.code))
       try { for (const up of owed) await this.send('Input.dispatchKeyEvent', { ...up }, false) } catch { /* the page is gone, and its keys with it */ }
-      if (raisedDialog(error)) return
+      if (error instanceof ScreenRefusal && error.code === 'dialog_open') throw error
       throw partWay(error, d, 'Input.dispatchKeyEvent')
     }
   }
 
   /** One key event pair exactly as given. `keys()` and `type()` are the ones that know what a keyboard sends. */
   async key(key: string, options: { code?: string; keyCode?: number; modifiers?: number; text?: string } = {}): Promise<void> {
-    await this.press(keyPair(key, options), { left: false, sent: 0 })
+    const d: Delivery = { left: false, sent: 0 }
+    await this.untilEnded(() => this.press(keyPair(key, options), d), () => d.sent > 0, () => undefined)
   }
 
   /**
    * Key combinations in the native route's grammar ("cmd+a", "shift+right,return"), as the events a keyboard sends.
    * The whole sequence is parsed first: a name it does not know is refused before any key is sent. One that fails
-   * later says how many combinations went out (`combosSent`: those whose key went down) and is not retryable.
+   * later, or that a dialog ends before its last combination, says how many combinations went out (`combosSent`:
+   * those whose key went down) and is not retryable. Resolves with that count.
    */
-  async keys(sequence: string | readonly string[]): Promise<void> {
+  async keys(sequence: string | readonly string[]): Promise<PageSent> {
     const d: Delivery = { left: false, sent: 0, counts: 'combosSent' }
-    for (const combo of parseKeys(sequence)) { await this.press(keyEvents(combo), d); if (this.dialog) return }
+    const combos = parseKeys(sequence)
+    await this.untilEnded(async () => { for (const combo of combos) await this.press(keyEvents(combo), d) },
+      () => d.sent === combos.length, () => d.left ? { combosSent: d.sent } : undefined)
+    return { combosSent: d.sent }
   }
 
   /**
    * Typed text as a keyboard gives it: a key press for each character it has a key for, Return and Tab as their keys,
-   * and anything else inserted whole. `confirm` presses Return after the text. Text that fails part-way says how many
-   * characters went out (`typedChars`, a line break of either kind as one) and is not retryable.
+   * and anything else inserted whole. `confirm` presses Return after the text. Text that fails part-way, or that a
+   * dialog ends before its last character or its Return, says how many characters went out (`typedChars`, a line
+   * break of either kind as one) and is not retryable. Resolves with that count, and with `confirmed` once the
+   * Return has gone out.
    */
-  async type(text: string, options: { confirm?: boolean } = {}): Promise<void> {
+  async type(text: string, options: { confirm?: boolean } = {}): Promise<PageSent> {
     const d: Delivery = { left: false, sent: 0, counts: 'typedChars' }
-    for (const step of typingSteps(text)) {
-      if ('events' in step) { await this.press(step.events, d); if (this.dialog) return; continue }
-      const wrote = (): void => { d.left = true; d.sent += Array.from(step.insert).length }
-      try { await this.insertText(step.insert) } catch (error) { if (mayHaveArrived(error)) wrote(); throw partWay(error, d, 'Input.insertText') }
-      if (this.dialog) return
-      wrote()
-    }
-    if (options.confirm) await this.press(CONFIRM, d, 0)
+    const steps = typingSteps(text)
+    const all = steps.reduce((n, step) => n + ('events' in step ? 1 : Array.from(step.insert).length), 0)
+    let confirmed = false
+    const sent = (): PageSent => ({ typedChars: d.sent, ...(confirmed ? { confirmed: 'return' as const } : {}) })
+    await this.untilEnded(async () => {
+      for (const step of steps) {
+        if ('events' in step) { await this.press(step.events, d); continue }
+        const wrote = (): void => { d.left = true; d.sent += Array.from(step.insert).length }
+        try { await this.send('Input.insertText', { text: step.insert }) } catch (error) {
+          if (mayHaveArrived(error)) wrote()
+          throw error instanceof ScreenRefusal && error.code === 'dialog_open' ? error : partWay(error, d, 'Input.insertText')
+        }
+        wrote()
+      }
+      if (options.confirm) await this.press(CONFIRM, d, 0, () => { confirmed = true })
+    }, () => d.sent === all && (!options.confirm || confirmed), () => d.left ? sent() : undefined)
+    return sent()
   }
 
   /**
@@ -915,24 +1098,33 @@ export class CdpBackend implements CapabilityBackend {
   async answerDialog(accept: boolean, text?: string): Promise<PageDialog> {
     await this.connect()
     const dialog = this.openDialog
-    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened, and one left open when a connection closes is dismissed')
+    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened. A single command ends with its connection, and dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch')
     const closed = new Promise<void>(resolve => { this.dialogClosed.push(resolve) })
     const promptText = dialog.type === 'prompt' && accept ? text ?? dialog.defaultPrompt : undefined
-    await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) })
-    await Promise.race([closed, pause(1_000)])
-    if (this.openDialog === dialog) this.openDialog = undefined
-    // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.
-    if (!this.openDialog) await Promise.race([this.send('Runtime.evaluate', { expression: '0' }).catch(() => undefined), pause(1_000)])
+    this.goingOn = true
+    try {
+      await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) })
+      await Promise.race([closed, pause(1_000)])
+      if (this.openDialog === dialog) this.openDialog = undefined
+      // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.
+      if (!this.openDialog) await Promise.race([this.send('Runtime.evaluate', { expression: '0' }).catch(() => undefined), pause(1_000)])
+    } finally { this.goingOn = false }
     return dialog
   }
 
-  /** Focuses an element and selects what it holds, so inserted text replaces it. False when there is no such element. */
+  /**
+   * Focuses an element by a click and selects what it holds, so inserted text replaces it. False when there is no
+   * such element. True once the click has gone out whole: one press and one release. A page that shows a dialog by
+   * then takes no selection, and whoever asked hears of the dialog with the next thing it sends.
+   */
   async focus(query: CdpQuery): Promise<boolean> {
     const at = await this.locate(query)
     if (!at) return false
     await this.click(at.x, at.y)
     if (this.openDialog) return true
-    await this.evaluate('(() => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true })()')
+    try {
+      await this.evaluate('(() => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true })()')
+    } catch (error) { if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw error }
     return true
   }
 }

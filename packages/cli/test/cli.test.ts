@@ -1806,7 +1806,7 @@ test('initialize negotiates a version and names the server; notifications get no
   const result = init!.result as { protocolVersion: string; capabilities: unknown; serverInfo: unknown; instructions: string }
   assert.equal(result.protocolVersion, '2024-11-05')
   assert.deepEqual(result.capabilities, { tools: { listChanged: false } })
-  assert.deepEqual(result.serverInfo, { name: 'clara-screen', version: '0.2.7' })
+  assert.deepEqual(result.serverInfo, { name: 'clara-screen', version: '0.2.8' })
   assert.match(result.instructions, /desktop_windows/)
   assert.match(result.instructions, /menubar: true.*left-side.*Window Server.*Menubar.*desktop_ax.*query/)
   const newer = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2099-01-01' } })
@@ -3124,38 +3124,110 @@ test('batch guards the next keyboard input in that window through reads, reports
   rt.session.close()
 })
 
-test('batch goes on past a press that had nothing to do, and stops honestly at a check it could not make', async () => {
+test('batch goes on past a press that found the keyboard where the next keys need it, stops at one that only found its tab selected, and stops honestly at a check it could not make', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
-  const call = async (...steps: object[]) => (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps } } }))!.result as { isError: boolean; structuredContent: any }
-  // The tab is the one already showing: pressing it changes nothing, and that is right.
-  let tab: Record<string, unknown> = { role: 'AXRadioButton', value: '1' }
+  const call = async (steps: object[], extra: object = {}) => (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps, ...extra } } }))!.result as { isError: boolean; structuredContent: any }
+  // What a read of the pressed element answers.
+  let element: Record<string, unknown> = { role: 'AXTextField', value: 'Harbour', focused: true }
   let listed: Record<string, unknown> = {}
   helper.tree = f => f.ref && f.max_depth === 1
-    ? { text: '', refs: 1, truncated: false, window: f.window, generation: 1, element: { ref: f.ref, ...tab } }
+    ? { text: '', refs: 1, truncated: false, window: f.window, generation: 1, element: { ref: f.ref, ...element } }
     : { text: 'e3 AXRadioButton "Timetable" press', refs: 1, truncated: false, window: f.window, generation: 1, ...listed }
   helper.act = f => ({ method_used: f.act === 'press' ? 'ax' : 'event', effect: f.act === 'press' ? 'no_effect' : 'unknown' })
   const press = { tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:e3', method: 'ax' } }
+  const click = { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3', strategy: 'ax' } }
   const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['cmd+comma'] } }
-  const selected = await call(press, keys)
-  assert.deepEqual([selected.isError, selected.structuredContent.ok, selected.structuredContent.completed], [false, true, 2])
-  assert.deepEqual([selected.structuredContent.results[0].result.effect, selected.structuredContent.results[0].result.already, selected.structuredContent.results[0].result.selected], ['no_effect', true, true])
+  const keysSent = () => helper.of('act').filter(a => a.act === 'keys').length
+
+  // The field is the one that has the keyboard: pressing it changes nothing, and the keys after it go to it.
+  const focused = await call([press, keys])
+  assert.deepEqual([focused.isError, focused.structuredContent.ok, focused.structuredContent.completed, focused.structuredContent.unverified], [false, true, 2, [1]])
+  assert.deepEqual([focused.structuredContent.results[0].result.effect, focused.structuredContent.results[0].result.already, focused.structuredContent.results[0].result.focused], ['no_effect', true, true])
   // The same through an intent.
-  const routed = await call({ tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3', strategy: 'ax' } }, keys)
-  assert.deepEqual([routed.isError, routed.structuredContent.completed, routed.structuredContent.results[0].result.detail.already], [false, 2, true])
+  const routed = await call([click, keys])
+  assert.deepEqual([routed.isError, routed.structuredContent.completed, routed.structuredContent.results[0].result.detail.already, routed.structuredContent.results[0].result.detail.focused], [false, 2, true, true])
+  assert.equal(keysSent(), 2)
+
+  // The tab is the one already showing. That says which tab is selected and nothing of where the keyboard is, so
+  // keys that name no target are not sent after it. The same batch would stop at the same step again.
+  element = { role: 'AXRadioButton', value: '1' }
+  for (const [first, said] of [[press, (r: any) => [r.already, r.selected]], [click, (r: any) => [r.detail.already, r.detail.selected]]] as const) {
+    for (const required of [{}, { requireEffect: true }, { requireEffect: 'changed' }]) {
+      const selected = await call([{ ...first, ...required }, keys])
+      const step = selected.structuredContent.results[0]
+      assert.deepEqual([selected.isError, selected.structuredContent.failedAt, selected.structuredContent.results.length, step.error?.code, step.error?.retryable, step.error?.detail?.already, step.error?.detail?.effect, said(step.result)],
+        [true, 0, 1, 'no_effect', false, true, 'no_effect', [true, true]], JSON.stringify(required))
+      assert.equal(step.error.message, 'steps[0] changed nothing because its target was already selected, and the keys after it name no target: nothing that was read says where the keyboard is, so they were not sent. Give those keys a target, or set requireEffect false on this step to send them as they are.')
+    }
+  }
+  assert.equal(keysSent(), 2, 'no keys went after the selected tab')
+  // Keys that name their target need nothing of the press, and a step that asks for no effect is taken at its word.
+  const aimed = await call([press, { tool: 'desktop_act', args: { window: 11, act: 'type', text: '2.5', target: 'ref:e5' } }])
+  const waived = await call([{ ...press, requireEffect: false }, keys])
+  assert.deepEqual([aimed.isError, aimed.structuredContent.completed, waived.isError, waived.structuredContent.completed, keysSent()], [false, 2, false, 2, 3])
+  // With nothing after it that needs the keyboard, a press that had nothing to do meets a requirement, as before.
+  const last = await call([{ ...press, requireEffect: true }])
+  assert.deepEqual([last.isError, last.structuredContent.completed, last.structuredContent.unverified], [false, 1, undefined])
   // A tab that is not showing after the press did not take it: the keys would go somewhere else.
-  tab = { role: 'AXRadioButton', value: '0' }
-  const missed = await call(press, keys)
-  assert.deepEqual([missed.isError, missed.structuredContent.failedAt, missed.structuredContent.results.length, missed.structuredContent.results[0].error.code], [true, 0, 1, 'no_effect'])
+  element = { role: 'AXRadioButton', value: '0' }
+  const missed = await call([press, keys])
+  assert.deepEqual([missed.isError, missed.structuredContent.failedAt, missed.structuredContent.results.length, missed.structuredContent.results[0].error.code, missed.structuredContent.results[0].error.retryable, missed.structuredContent.results[0].error.detail.already],
+    [true, 0, 1, 'no_effect', false, undefined])
 
   // A check that could not be made stops the batch, and the step says what is known: delivered, not checked, why.
   listed = { refs: 0, text: '', omitted: 9 }
   helper.act = () => ({ method_used: 'ax', effect: 'changed' })
-  const unchecked = await call({ ...press, expect: { ax: { exactName: 'Draft', exists: false }, waitMs: 0 } }, keys)
-  const step = unchecked.structuredContent.results[0]
-  assert.deepEqual([unchecked.isError, unchecked.structuredContent.failedAt, unchecked.structuredContent.stopped, step.ok, step.result.error.code, step.result.verification.reason, step.result.effect],
-    [true, 0, true, false, 'inconclusive', 'omitted', 'changed'])
-  assert.equal(helper.of('act').filter(a => a.act === 'keys').length, 2, 'the keys after the unchecked step were not sent')
+  const unsure = { ...press, expect: { ax: { exactName: 'Draft', exists: false }, waitMs: 0 } }
+  // A batch that was told to go on ends there too: the press went out, and the keys were planned for what it left.
+  for (const extra of [{}, { continueOnError: true }]) {
+    const unchecked = await call([unsure, keys], extra)
+    const step = unchecked.structuredContent.results[0]
+    assert.deepEqual([unchecked.isError, unchecked.structuredContent.failedAt, unchecked.structuredContent.stopped, unchecked.structuredContent.results.length, step.ok, step.result.error.code, step.result.verification.reason, step.result.effect],
+      [true, 0, true, 1, false, 'inconclusive', 'omitted', 'changed'], JSON.stringify(extra))
+  }
+  assert.equal(keysSent(), 3, 'the keys after the unchecked step were not sent')
+  rt.session.close()
+})
+
+test('a batch told to go on still ends at a step whose input went out and is not known to have done what was asked', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  type Batch = { ok: boolean; completed: number; failedAt: number; stopped?: boolean; results: { ok: boolean; error?: any; result?: any }[] }
+  const batch = (...steps: object[]) => callTool(rt, 'desktop_batch', { steps, continueOnError: true }) as Promise<Batch>
+  const write = (ref: string) => ({ tool: 'desktop_act', args: { act: 'set_value', window: 11, target: { ref }, text: 'Aft cabin' } })
+  const field = (ref: string, extra: object = {}) => ({ tool: 'desktop_intent', args: { verb: 'set_field', window: 11, target: { ref }, text: 'Aft cabin', strategy: 'ax', ...extra } })
+  const sent = () => helper.of('act').map(a => a.target.ref)
+
+  // The value went into another field of the page than the one named, which has lost what it held. The write after
+  // it was planned for a page that is not as it was: it is not sent, though the batch was told to go on.
+  const elsewhere = { error: 'failed', retryable: false, reason: 'wrong_field', landed_in: { role: 'textField', label: 'Search' },
+    detail: 'the value went into textField "Search", which has the page\'s focus, and not into textField "Cabin note": textField "Search" holds it now in place of what it had. Put textField "Search" right, then click textField "Cabin note" and send the value again' }
+  helper.act = f => { if (f.target?.ref === 'e5') throw refusalFromHelper(elsewhere); return { method_used: 'ax', effect: 'changed' } }
+  const astray = await batch(write('e5'), write('e3'))
+  assert.deepEqual([astray.ok, astray.failedAt, astray.stopped, astray.results.length, astray.results[0]!.error.code, astray.results[0]!.error.retryable, astray.results[0]!.error.detail.reason],
+    [false, 0, true, 1, 'unavailable', false, 'wrong_field'])
+  assert.deepEqual(sent(), ['e5'], 'the write after it was not sent')
+  // An intent carries the refusal in its result: the batch ends there as well.
+  helper.calls = []
+  const routed = await batch(field('e5'), field('e3'))
+  assert.deepEqual([routed.ok, routed.failedAt, routed.stopped, routed.results.length, routed.results[0]!.result.error.retryable, routed.results[0]!.result.error.detail.reason], [false, 0, true, 1, false, 'wrong_field'])
+  assert.deepEqual(sent(), ['e5'])
+
+  // A submit that was sent and showed no sign is not known to have been taken, or to have been ignored. The field
+  // lists its confirm action, so a submit pinned to strategy ax is sent.
+  helper.calls = []
+  helper.tree = f => ({ text: '', refs: 1, truncated: false, window: f.window, generation: 1, element: { ref: f.ref, role: 'AXTextField', value: 'Aft cabin', focused: true, actions: ['confirm'] } })
+  helper.act = f => ({ method_used: 'ax', effect: 'unknown', ...(f.confirm ? { confirmed: 'ax_confirm' } : {}) })
+  const unseen = await batch(field('e5', { submit: true }), field('e3'))
+  assert.deepEqual([unseen.ok, unseen.failedAt, unseen.stopped, unseen.results.length, unseen.results[0]!.result.error.code, unseen.results[0]!.result.error.detail.reason], [false, 0, true, 1, 'inconclusive', 'submit_not_seen'])
+  assert.deepEqual(sent(), ['e5'])
+
+  // A step that was refused before anything went out still lets the batch go on.
+  helper.calls = []
+  helper.act = f => { if (f.target?.ref === 'e5') throw refusalFromHelper({ error: 'failed', retryable: false, reason: 'not_settable', detail: 'textField "Cabin note" is read-only; send key events with type or keys' }); return { method_used: 'ax', effect: 'changed' } }
+  const onward = await batch(write('e5'), write('e3'))
+  assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok), sent()], [false, 0, undefined, [false, true], ['e5', 'e3']])
   rt.session.close()
 })
 
@@ -3319,8 +3391,14 @@ test('an AX gone wait holds only on a fresh, complete read with no match, and a 
   const below = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
   assert.deepEqual([below.gone, below.omitted, below.truncated], [true, 40, false])
   assert.equal(((await callTool(rt, 'desktop_ax', { window: 11, query: 'Saving' })) as any).omitted, 40, 'a plain read says so too')
+  // So is what lies outside the visible part of the window, where the helper counts it: an element that a page
+  // scrolled away is gone from the read, and the answer says how much the read did not search.
+  helper.tree = () => ({ text: '… at least 150 elements out of view not searched; scroll, or search with offscreen\n', refs: 0, cached: false, offscreen: 150 })
+  const away = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
+  assert.deepEqual([away.gone, away.offscreen, 'omitted' in away], [true, 150, false])
   helper.tree = () => none
-  assert.equal('omitted' in ((await callTool(rt, wait.name, { ...wait.args, waitMs: 0 })) as object), false, 'nothing left out, nothing said')
+  const bare = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as object
+  assert.deepEqual(['omitted' in bare, 'offscreen' in bare], [false, false], 'nothing left out, nothing said')
   // Time up with the element there: the refusal carries the lines, so no second read is needed to see what stayed.
   helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."\ne9 AXStaticText "Saving a copy"', refs: 2, cached: false })
   await assert.rejects(callTool(rt, wait.name, { ...wait.args, waitMs: 0 }), (e: any) => {
@@ -5411,6 +5489,29 @@ test('a read says that its lines carry the state an element is in, and hands tho
   rt.session.close()
 })
 
+test('a read says how a page attached over DevTools is read, and its answer has the counts it names', async () => {
+  // What an agent on MCP is told of a page read. Each sentence is looked for, so that a merge cannot drop one unseen.
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  for (const words of [
+    'A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too.',
+    'Its lines have no ref (refs counts them) and say offscreen outside the viewport.',
+    'When it leaves elements out, truncated is true, omitted counts them and its last line says how many.',
+  ]) assert.ok(tool.description.includes(words), words)
+  const help = (await run('help')).out
+  for (const words of ['takes --query, --role, --exact-name and --max-bytes, in waits too. Its lines have no', 'ref (refs counts them) and say offscreen outside the viewport; omitted counts what', '--max-bytes left out']) assert.ok(help.includes(words), words)
+
+  // The tool's answer for a page whose script lists two of five elements.
+  const rt = await createRuntime({ helper: new ScriptedHelper(), policyPath: POLICY })
+  const page = rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.browser', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
+    evaluate: async () => ({ lines: ['a "Sailing 1" 10,10 200x24', 'a "Sailing 2" offscreen 10,640 200x24'], total: 5, cuts: [] }),
+    pageInfo: async () => ({ title: 'Timetable', url: 'https://timetable.example/' }), blocker: async () => undefined, viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
+  }))
+  const read = await callTool(rt, 'desktop_ax', { window: page }) as Record<string, any>
+  assert.deepEqual([read.refs, read.omitted, read.truncated], [2, 3, true])
+  assert.deepEqual(read.text.split('\n'), ['a "Sailing 1" 10,10 200x24', 'a "Sailing 2" offscreen 10,640 200x24', '… 3 more elements not listed; use query, role or exactName, or raise maxBytes'])
+  rt.session.close()
+})
+
 test('act on a named target that is not in view finds it past the visible part, scrolls it into view and says so', async () => {
   const line = 'e9 AXButton "Send order" press offscreen\n'
   const press = { act: 'press', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }
@@ -6905,12 +7006,14 @@ test('a dialog act goes from the command line as it is written, and act names it
   assert.deepEqual((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.act as { enum: string[] }).enum.at(-1), 'dialog')
 })
 
-test('a single command says the dialog it raised went with it; a batch that acts and answers accepts', needsChrome, async () => {
+test('a single command says the dialog it raised went with it, beside a refusal too, and the one it may not answer stays; a batch that acts and answers accepts', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
     await chrome.open(`<!doctype html><title>Ferry booking</title>
       <button id="cancel" style="position: absolute; left: 20px; top: 20px; width: 200px; height: 30px">Cancel booking</button>
-      <script>const said = []; window.__said = () => said; document.getElementById('cancel').onclick = () => said.push('confirm ' + confirm('Cancel the booking?'))</script>`)
+      <script>const said = []; window.__said = () => said; document.getElementById('cancel').onclick = () => said.push('confirm ' + confirm('Cancel the booking?'))
+        // Armed, the page raises an alert the next time its button is measured, which a read of the page does.
+        window.__arm = () => { const button = document.getElementById('cancel'), measure = button.getBoundingClientRect.bind(button); button.getBoundingClientRect = () => { button.getBoundingClientRect = measure; alert('Sailing 9:40 is full'); said.push('alert over'); return measure() }; return 'armed' }</script>`)
     const page = [...OFF, '--cdp-url', `http://127.0.0.1:${chrome.port}`, '--compact']
     const said = async () => (await run(...page, 'cdp', '--window', '-1', '--method', 'Runtime.evaluate', '--params', '{"expression":"window.__said().join()"}')).json.result.result.value
     const dialog = { type: 'confirm', message: 'Cancel the booking?' }
@@ -6920,16 +7023,40 @@ test('a single command says the dialog it raised went with it; a batch that acts
     // The page was told Cancel as the command ended, so the next command finds it free and has nothing to answer.
     assert.equal(await said(), 'confirm false')
     const late = await run(...page, 'act', 'dialog', '--window', '-1', '--name', 'accept')
-    assert.deepEqual([late.code, late.json.error.code, /one left open when a connection closes is dismissed$/.test(late.json.error.message)], [1, 'bad_request', true])
+    assert.deepEqual([late.code, late.json.error.code, /dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch$/.test(late.json.error.message)], [1, 'bad_request', true])
+
+    // A double click whose first click raises the dialog went out in part. The command is refused, says how far it
+    // got, and the dialog goes with it as it does with a command that went through.
+    const twice = await run(...page, 'act', 'click', '--window', '-1', '--target', 'point:120,35', '--count', '2')
+    assert.deepEqual([twice.code, twice.json.error.code, twice.json.error.retryable, twice.json.error.detail, twice.json.dismissedOnExit],
+      [1, 'dialog_open', false, { reason: 'delivery_unknown', dialog, pressesSent: 1, releasesSent: 1 }, [{ window: -1, ...dialog }]])
+    assert.equal(await said(), 'confirm false,confirm false')
 
     const steps = JSON.stringify([{ tool: 'desktop_act', args: { act: 'click', window: -1, target: 'point:120,35' } }, { tool: 'desktop_act', args: { act: 'dialog', window: -1, name: 'accept' } }])
     const batch = await run(...page, 'batch', '--steps', steps)
     assert.deepEqual([batch.code, batch.json.ok, batch.json.dismissedOnExit, batch.json.results.map((r: any) => r.result.dialog?.type ?? r.result.answered?.accepted)], [0, true, undefined, ['confirm', true]])
-    assert.equal(await said(), 'confirm false,confirm true')
+    assert.equal(await said(), 'confirm false,confirm false,confirm true')
 
     // A raw call that raises one has no reply to print: it prints the dialog.
     const raw = await run(...page, 'cdp', '--window', '-1', '--method', 'Runtime.evaluate', '--params', '{"expression":"alert(\'Sailing 9:40 is full\')"}')
     assert.deepEqual([raw.code, raw.json], [0, { dialog: { type: 'alert', message: 'Sailing 9:40 is full' }, dismissedOnExit: [{ window: -1, type: 'alert', message: 'Sailing 9:40 is full' }] }])
-    assert.equal(await said(), 'confirm false,confirm true')
+    assert.equal(await said(), 'confirm false,confirm false,confirm true')
+
+    // A command that ends in a refusal leaves the page as any other does, and says so beside the refusal. Here
+    // the page raises an alert as it is read: the read is refused, and the alert goes with the command.
+    const arm = () => run(...page, 'cdp', '--window', '-1', '--method', 'Runtime.evaluate', '--params', '{"expression":"window.__arm()"}')
+    const alert = { type: 'alert', message: 'Sailing 9:40 is full' }
+    await arm()
+    const read = await run(...page, 'ax', '--window', '-1')
+    assert.deepEqual([read.code, read.json.error.code, read.json.dismissedOnExit, read.json.leftOpenOnExit], [1, 'dialog_open', [{ window: -1, ...alert }], undefined])
+    assert.equal(await said(), 'confirm false,confirm false,confirm true,alert over')
+    // A caller that may only look sends no answer as it ends. The alert stays, the command says so and why, and
+    // the next command finds the page held until it is reloaded.
+    await arm()
+    const looked = await run(...page, '--profile', 'readonly', 'ax', '--window', '-1')
+    assert.deepEqual([looked.code, looked.json.error.code, looked.json.dismissedOnExit, looked.json.leftOpenOnExit], [1, 'dialog_open', undefined, [{ window: -1, ...alert, reason: 'policy_denied' }]])
+    const held = await run(...page, 'ax', '--window', '-1')
+    assert.deepEqual([held.code, held.json.error.detail.reason, held.json.dismissedOnExit, held.json.leftOpenOnExit], [1, 'page_not_answering', undefined, undefined])
+    assert.equal((await run(...page, 'cdp', '--window', '-1', '--method', 'Page.reload')).code, 0)
   } finally { await chrome.stop() }
 })
