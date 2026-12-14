@@ -332,6 +332,17 @@ function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined,
   for (const result of taken) Object.assign(result, focus)
 }
 
+/**
+ * Each client (an MCP server, a CLI process) has a lease table of its own, so only the helper sees two of them
+ * after one window. Its refusal of a window another client holds is the `busy` a window held in this process gets:
+ * retryable, with the holder and the time its lease has left unless it is renewed.
+ */
+function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
+  if (!(error instanceof ScreenRefusal) || error.code !== 'not_leased' || typeof error.detail?.holderId !== 'string') return undefined
+  const { holder, holderId, expiresInMs } = error.detail
+  return new ScreenRefusal('busy', error.message, { retryable: true, detail: { holder: holder ?? holderId, holderId, ...(typeof expiresInMs === 'number' ? { expiresInMs } : {}) } })
+}
+
 type LeaveForeground = () => Promise<boolean | undefined>
 interface ForegroundHold { depth: number; owned?: Lease }
 
@@ -801,7 +812,15 @@ export class DesktopSession {
     const expires = now + HELPER_LEASE_MS
     // The foreground is the person's: the helper may ask them first, and shows them why it is wanted.
     const foreground = { foreground: true, ...(reason ? { reason } : {}), ...(this.options.promptForeground !== undefined ? { promptForeground: this.options.promptForeground } : {}) }
-    await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? foreground : { window: lease.key }) })
+    try {
+      await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? foreground : { window: lease.key }) })
+    } catch (error) {
+      const busy = heldByAnotherClient(error)
+      if (!busy) throw error
+      // The helper decides between clients. A window it gave to another one is not held here either.
+      if (this.leases.get(lease.key) === lease) this.leases.end(lease.key, 'revoked')
+      throw busy
+    }
     this.announced.set(lease.id, expires)
     if (this.leases.get(lease.key) !== lease) {
       this.forgetHelperLease(lease)

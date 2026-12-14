@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { createServer as createSocketServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -1607,6 +1608,55 @@ test('window policy refusals do not claim a lease', async () => {
   assert.deepEqual(helper.of('lease_set'), [])
   assert.deepEqual(helper.of('window_frame'), [])
   await rt.session.close()
+})
+
+test('a window another client holds is busy over MCP, in a batch and from the command line, naming the holder and the time left', async () => {
+  // What the helper answers on its socket while another client (a second MCP server, another command line) holds window 11.
+  const taken = { ok: false, error: 'not_leased', detail: 'window 11 is held by Agent Z through another client for up to 42 more seconds', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 }
+  const busy = { code: 'busy', message: taken.detail, retryable: true, detail: { holder: 'Agent Z', holderId: 'agent-z', expiresInMs: 42_000 } }
+  const { helper, rt } = await runtime()
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields = {}) => {
+    if (op === 'lease_set' && fields.window === 11) { helper.calls.push({ op, fields }); throw refusalFromHelper(taken) }
+    return request(op, fields)
+  }
+  const server = new McpServer(rt)
+  const type = { act: 'type', window: 11, text: 'hello' }
+  for (const [name, args] of [['desktop_act', type], ['desktop_lease', { action: 'hold', window: 11 }], ['desktop_window', { window: 11, x: 5 }]] as const) {
+    const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+    assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error: busy }) }], structuredContent: { error: busy }, isError: true }, name)
+  }
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; error: unknown }
+  assert.deepEqual([intent.ok, intent.error, toolFailed('desktop_intent', intent)], [false, busy, true])
+  // A batch stops at the step that met the other client, and says why.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: type }, { tool: 'desktop_act', args: type }] }) as { failedAt: number; results: { ok: boolean; error: unknown }[] }
+  assert.deepEqual([batch.failedAt, batch.results.map(r => [r.ok, r.error]), toolFailed('desktop_batch', batch)], [0, [[false, busy]], true])
+  const call = toolCall(['act', 'type'], { window: '11', text: 'hello' })
+  await assert.rejects(callTool(rt, call.name, call.args), (e: unknown) => e instanceof ScreenRefusal && e.code === 'busy' && e.detail?.holder === 'Agent Z')
+  assert.deepEqual([helper.of('act'), helper.of('window_frame'), await callTool(rt, 'desktop_lease')], [[], [], { leases: [] }], 'nothing was sent and no lease is claimed here')
+  await rt.session.close()
+
+  // The same answer over a real socket to a one-shot command line: it prints the refusal and exits 1.
+  const path = join(tmpdir(), `cs-held-${process.pid}.sock`)
+  const sent: string[] = []
+  const listener = createSocketServer(socket => {
+    let buffer = ''
+    socket.setEncoding('utf8').on('data', chunk => {
+      buffer += chunk
+      for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
+        const { id, op, ...fields } = JSON.parse(buffer.slice(0, nl)) as { id: number; op: string; window?: number }
+        buffer = buffer.slice(nl + 1)
+        sent.push(op)
+        void new MemoryHelper().request(op, fields).then(reply => socket.write(JSON.stringify(op === 'lease_set' && fields.window === 11 ? { id, ...taken } : { id, ok: true, ...reply }) + '\n'))
+      }
+    })
+  })
+  await new Promise<void>(resolve => listener.listen(path, resolve))
+  try {
+    const oneShot = await run('--socket', path, '--policy', POLICY, '--caller', 'agent-b', '--compact', 'act', 'type', '--window', '11', '--text', 'hello')
+    assert.deepEqual([oneShot.code, oneShot.json], [1, { error: busy }])
+    assert.deepEqual([sent.includes('lease_set'), sent.includes('act')], [true, false])
+  } finally { await new Promise(resolve => listener.close(resolve)) }
 })
 
 test('holdForeground focuses before AX, keeps keys and type together and hands back once even on failure', async () => {

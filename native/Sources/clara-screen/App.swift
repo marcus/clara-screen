@@ -24,7 +24,7 @@ final class Helper {
   func start() throws {
     if FileManager.default.fileExists(atPath: stoppedFlag) { _ = leases.stop(); overlay.stopped(true) }
     let fd = try Server.makeSocket(at: socketPath)
-    server = Server { [unowned self] req, _ in try handle(req) }
+    server = Server { [unowned self] req, conn in try handle(req, client: conn.id) }
     AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
     Session.shared.onChange = { [unowned self] locked in
       if locked { streams.stopAll(ScreenError(.locked, "the screen is locked or asleep")) }
@@ -76,7 +76,7 @@ final class Helper {
 
   // MARK: ops
 
-  func handle(_ r: Request) throws -> JSON {
+  func handle(_ r: Request, client: String? = nil) throws -> JSON {
     if let bundles = r.strings("hidden_bundles") { streams.updateHidden(bundles) }
     // ax and look use ax_tree and capture on the wire. Lease renewals use
     // lease_set. A window number alone does not identify the calling agent.
@@ -155,7 +155,7 @@ final class Helper {
       let id = try r.require(r.string("lease"), "lease")
       let held = runner.releasePointer(forLease: id)
       return ["released": held != nil, "left": held?.left ?? false, "right": held?.right ?? false]
-    case "lease_set": return try leaseSet(r)
+    case "lease_set": return try leaseSet(r, client: client)
     case "lease_clear":
       let id = try r.require(r.string("lease"), "lease")
       if let l = leases.clear(id), let restored = dropped([l]) { return ["focus_restored": restored] }
@@ -512,7 +512,7 @@ final class Helper {
     cacheLock.withLock { axCache = axCache.filter { !$0.key.hasPrefix("\(w)/") } }
   }
 
-  func leaseSet(_ r: Request) throws -> JSON {
+  func leaseSet(_ r: Request, client: String? = nil) throws -> JSON {
     let id = try r.require(r.string("lease"), "lease")
     guard let agent = Agent.parse(r.raw["agent"]) else { throw ScreenError(.badRequest, "agent {name, colour} is required") }
     let fg = r.bool("foreground") ?? false
@@ -537,7 +537,8 @@ final class Helper {
       reply["foreground_grant"] = granted.grant.rawValue
       log("foreground lease \(id) for \(agent.name): \(granted.grant.rawValue)")
     } else {
-      dropped(try leases.set(lease))
+      // Each client (a core on its own connection) knows only its own leases: another one's live window is refused here.
+      dropped(try leases.set(lease, client: client, now: Date(), connected: server.isConnected))
     }
     if let info {
       overlay.outline(lease: id, agent: agent, window: info)

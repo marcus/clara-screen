@@ -11,6 +11,8 @@ let socketPath = supportDir + "/screen.sock"
 /// the connection is dropped. Queued JPEG replies also have a 16 MiB budget per connection.
 final class Connection {
   let fd: Int32
+  /// Names this client for as long as the helper runs. A descriptor number is reused by the next connection.
+  let id = UUID().uuidString
   private let lock = NSLock()
   private var open = true
   private var pending = 0
@@ -171,6 +173,8 @@ final class Server {
     for c in lock.withLock({ Array(conns.values) }) { c.send(event) }
   }
   var connectionCount: Int { lock.withLock { conns.count } }
+  /// Whether the client with this connection id is still there.
+  func isConnected(_ id: String) -> Bool { lock.withLock { conns.values.contains { $0.id == id } } }
 }
 
 /// One request to a running helper, for doctor and `clara-screen call`.

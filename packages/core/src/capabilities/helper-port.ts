@@ -94,6 +94,10 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.count === 'number' ? { count: message.count } : {}),
       ...(typeof message.sent === 'number' ? { sent: message.sent } : {}),
       ...(typeof message.grammar === 'string' ? { grammar: message.grammar } : {}),
+      // A window lease another client holds: who, and how long its lease has left unless it is renewed.
+      ...(typeof message.held_by === 'string' ? { holderId: message.held_by } : {}),
+      ...(typeof message.held_by_name === 'string' ? { holder: message.held_by_name } : {}),
+      ...(typeof message.expires_in_ms === 'number' ? { expiresInMs: message.expires_in_ms } : {}),
     },
   })
 }

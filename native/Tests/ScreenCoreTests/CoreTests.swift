@@ -77,6 +77,71 @@ final class LeaseTests: XCTestCase {
     XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: false, now: t0))
   }
 
+  // Two cores on one Mac (two MCP servers, or two CLI processes) are two clients: each knows only its own leases.
+  func testAnotherClientIsRefusedALiveWindowLeaseAndToldWhoHoldsIt() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7), client: "c1", now: t0)
+    let later = t0.addingTimeInterval(18)
+    XCTAssertThrowsError(try t.set(lease("L2", "doc", window: 7, ttl: 78), client: "c2", now: later)) { e in
+      let e = e as? ScreenError
+      XCTAssertEqual(e?.code, .notLeased)
+      XCTAssertEqual(e?.retryable, true, "nothing was sent, and the window frees up")
+      XCTAssertEqual(e?.detail, "window 7 is held by clara through another client for up to 42 more seconds")
+      XCTAssertEqual(e?.extra["held_by"] as? String, "clara")
+      XCTAssertEqual(e?.extra["held_by_name"] as? String, "clara")
+      XCTAssertEqual(e?.extra["expires_in_ms"] as? Int, 42_000)
+    }
+    XCTAssertEqual(t.lease(forWindow: 7)?.id, "L1", "the holder keeps its window")
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: false, now: later))
+    XCTAssertThrowsError(try t.check(lease: "L2", window: 7, foreground: false, now: later))
+    XCTAssertNoThrow(try t.set(lease("L3", "doc", window: 8), client: "c2", now: later), "another window is free")
+  }
+
+  func testOneClientStillMovesAWindowBetweenItsCallers() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7), client: "c1", now: t0)
+    XCTAssertEqual(try t.set(lease("L2", "doc", window: 7), client: "c1", now: t0).map(\.id), ["L1"])
+    XCTAssertEqual(t.lease(forWindow: 7)?.id, "L2")
+  }
+
+  func testALapsedLeaseOrOneWhoseClientLeftKeepsNobodyOut() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7), client: "c1", now: t0)
+    // Lapsed: the holder stopped renewing, because it died or has nothing to do.
+    XCTAssertEqual(try t.set(lease("L2", "doc", window: 7, ttl: 120), client: "c2", now: t0.addingTimeInterval(60)).map(\.id), ["L1"])
+    // Gone: the connection closed with its lease still live (a CLI call that was killed).
+    XCTAssertThrowsError(try t.set(lease("L3", "eve", window: 7, ttl: 120), client: "c3", now: t0.addingTimeInterval(61)))
+    XCTAssertEqual(try t.set(lease("L3", "eve", window: 7, ttl: 120), client: "c3", now: t0.addingTimeInterval(61), connected: { $0 != "c2" }).map(\.id), ["L2"])
+  }
+
+  func testAHolderRenewsItsLeaseFromANewConnection() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7), client: "c1", now: t0)
+    // The lease id is the holder's proof: a core that reconnected goes on with the lease it has, on its new connection.
+    let stillThere: (String) -> Bool = { $0 != "c1" }
+    XCTAssertEqual(try t.set(lease("L1", "clara", window: 7, ttl: 100), client: "c9", now: t0.addingTimeInterval(40), connected: stillThere), [])
+    XCTAssertThrowsError(try t.set(lease("L2", "doc", window: 7, ttl: 100), client: "c2", now: t0.addingTimeInterval(41), connected: stillThere)) {
+      XCTAssertEqual(($0 as? ScreenError)?.extra["expires_in_ms"] as? Int, 59_000)
+    }
+  }
+
+  func testAHoldersExpiryFarPastWhatAnIntHoldsIsStillAnswered() throws {
+    let t = LeaseTable()
+    // The holder chooses its own expiry, and the time left is sent as whole milliseconds.
+    try t.set(lease("L1", "clara", window: 7, ttl: 1e300), client: "c1", now: t0)
+    XCTAssertThrowsError(try t.set(lease("L2", "doc", window: 7), client: "c2", now: t0)) {
+      XCTAssertEqual(($0 as? ScreenError)?.extra["expires_in_ms"] as? Int, 9_000_000_000_000_000)
+    }
+  }
+
+  func testALeaseSetWithoutAClientKeepsNobodyOutButIsKeptOutLikeAnyOther() throws {
+    let t = LeaseTable()
+    // A caller of the table that names no client is displaced as before.
+    try t.set(lease("L1", "clara", window: 7), now: t0)
+    XCTAssertEqual(try t.set(lease("L2", "doc", window: 7), client: "c2", now: t0).map(\.id), ["L1"])
+    XCTAssertThrowsError(try t.set(lease("L3", "eve", window: 7), now: t0), "it does not take a named client's live window")
+  }
+
   func testForegroundInputNeedsTheForegroundLease() throws {
     let t = LeaseTable()
     try t.set(lease("L1", "clara", window: 7))

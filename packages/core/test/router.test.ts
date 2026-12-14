@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
+import { CapabilityRegistry, CdpBackend, VlaBackend, refusalFromHelper } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
 import { pointerModel } from './pointer-model.ts'
 import { Leases } from '../src/leases.ts'
@@ -862,6 +862,44 @@ test('two agents on the same window take turns: the second waits, is told who ho
   session.end(bob)
   assert.equal(session.leases.all().length, 0)
   assert.equal(desktop.of('lease_clear').length, 3)
+})
+
+test('a window another client holds is busy here too: the holder and the time left are named, nothing is sent, and no lease is kept', async () => {
+  const clock = { now: 1_000_000 }
+  const { desktop, session } = sessionFor({ now: () => clock.now })
+  // What the helper answers while another client (a second MCP server, another CLI process) holds the window.
+  const taken = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'not_leased', detail: 'window 11 is held by Agent Z through another client for up to 42 more seconds', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 })
+  const told = (e: unknown): boolean => {
+    const r = e as ScreenRefusal
+    return refusal('busy')(e) && r.retryable === true && /held by Agent Z through another client for up to 42 more seconds/.test(r.message)
+      && r.detail?.holder === 'Agent Z' && r.detail?.holderId === 'agent-z' && r.detail?.expiresInMs === 42_000
+  }
+  desktop.onLease = f => { if (f.window === MAIL) throw taken(); return {} }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), told)
+  await assert.rejects(session.lease(alice, MAIL), told)
+  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.error?.retryable, (viaIntent.error?.detail as Record<string, unknown>).holder, viaIntent.triedBackends], [false, 'busy', true, 'Agent Z', []])
+  assert.deepEqual([desktop.of('act').length, session.leases.all().length], [0, 0], 'nothing was sent, and the window is not held here either')
+
+  // Another window is hers for the taking, and so is this one once the other client lets go.
+  assert.equal((await session.act(alice, { act: 'press', window: NOTES, target: { ref: 'e3' } })).methodUsed, 'auto')
+  desktop.onLease = () => ({})
+  assert.equal((await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })).methodUsed, 'auto')
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+
+  // She goes quiet, her lease lapses in the helper, and another client takes the window: the lease is not hers
+  // here either, and the next caller in this process is told about the same holder.
+  clock.now += 61_000
+  desktop.onLease = f => { if (f.window === MAIL) throw taken(); return {} }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), told)
+  assert.equal(session.leases.get(MAIL), undefined)
+  await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), told)
+  assert.equal(desktop.of('act').length, 2)
+
+  // A refusal that names no holder is passed on as the helper gave it.
+  desktop.onLease = () => { throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by Agent Z' }) }
+  await assert.rejects(session.lease(alice, 'foreground'), refusal('not_leased'))
+  await session.close()
 })
 
 test('the real pointer is one for everybody: foreground acts on different windows run one at a time', async () => {
