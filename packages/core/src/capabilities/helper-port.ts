@@ -3,6 +3,7 @@
  * unasked. `HelperPort` is the seam (tests and other hosts plug in their own), `SocketHelperPort` is the default
  * implementation, and `HelperClient` gives the ops names and types. A call already written to the socket is never
  * sent twice, and one that puts input on the desktop is not called retryable once it is written: see `unanswered()`.
+ * A call whose own write the socket refused never reached the helper whole and stays retryable: see `send()`.
  */
 import { randomUUID } from 'node:crypto'
 import { createConnection } from 'node:net'
@@ -106,23 +107,36 @@ export interface SocketHelperOptions {
   connectTimeoutMs?: number
 }
 
+/** What a caller calls an op that delivers input, and what it reads to see whether the op took effect. */
+type InputOp = readonly [what: string, check: string]
 /** Ops that put input on the desktop or change a window. Asked twice, the text is typed twice. */
-const INPUT_OPS: ReadonlySet<string> = new Set(['act', 'pointer_step', 'window_frame', 'window_manage'])
+const INPUT_OPS: Readonly<Record<string, InputOp>> = {
+  act: ['act', 'read the window again'],
+  pointer_step: ['pointer action', 'read the window again'],
+  window_frame: ['window move or resize', 'list the windows again'],
+  window_manage: ['window action', 'list the windows again'],
+}
 /** A clipboard copy sends Command+C to a window and a write replaces what the person had copied; a read changes nothing. */
-const deliversInput = (op: string, fields: Record<string, unknown>): boolean => INPUT_OPS.has(op) || (op === 'clipboard' && fields.action !== 'read')
+const CLIPBOARD_INPUT: InputOp = ['clipboard request', 'read the clipboard']
+const inputOp = (op: string, fields: Record<string, unknown>): InputOp | undefined =>
+  Object.hasOwn(INPUT_OPS, op) ? INPUT_OPS[op] : op === 'clipboard' && fields.action !== 'read' ? CLIPBOARD_INPUT : undefined
 
-/** What the port keeps of a request in flight: its op, and whether it delivers input. */
-interface Sent { op: string; input: boolean }
+/** What the port keeps of a request in flight: its op, and how a caller names it when it delivers input. */
+interface Sent { op: string; input?: InputOp }
 
 /**
  * A request that was written to the socket and got no reply: it timed out, or the connection went. A read is safe to
  * ask again. An op that delivers input is not: the helper may have acted before the reply was lost, so the refusal
- * is not retryable and says what to do first. Nothing here applies to a request that was never written.
+ * is not retryable and says what to do first. After a timeout the helper is still there and may not have finished:
+ * a long type goes out a key at a time, and an act waits its turn behind another in the same app. It checks the
+ * lease before each event, so giving the lease back stops it. Nothing here applies to a request that was never
+ * written: see `send()`.
  */
 function unanswered(sent: Sent, code: ScreenErrorCode, message: string): ScreenRefusal {
   if (!sent.input) return new ScreenRefusal(code, message, { retryable: true })
-  const [what, check] = sent.op === 'clipboard' ? ['clipboard request', 'read the clipboard'] : [sent.op, 'read the window again']
-  return new ScreenRefusal(code, `${message}. The ${what} may have taken effect: ${check} before sending it again`, { retryable: false, detail: { reason: 'delivery_unknown', op: sent.op } })
+  const [what, check] = sent.input
+  const running = code !== 'timeout' ? '' : sent.op === 'clipboard' ? 'may still be running or ' : 'may still be running (releasing its lease stops it) or '
+  return new ScreenRefusal(code, `${message}. The ${what} ${running}may have taken effect: ${check} before sending it again`, { retryable: false, detail: { reason: 'delivery_unknown', op: sent.op } })
 }
 
 export class SocketHelperPort implements HelperPort {
@@ -224,10 +238,21 @@ export class SocketHelperPort implements HelperPort {
     return new Promise((resolve, reject) => {
       socket.ref()
       const settle = () => { this.pending.delete(id); clearTimeout(timer); if (!this.pending.size) socket.unref() }
-      const sent: Sent = { op, input: deliversInput(op, fields) }
-      const timer = setTimeout(() => { settle(); reject(unanswered(sent, 'timeout', `Clara Screen did not answer ${op} within ${Math.round(timeoutMs / 1000)} s`)) }, timeoutMs)
+      const input = inputOp(op, fields)
+      const sent: Sent = { op, ...(input ? { input } : {}) }
+      // An op that delivers input goes by the words its caller knows, not by its name on the wire.
+      const name = input ? `the ${input[0]}` : op
+      const timer = setTimeout(() => { settle(); reject(unanswered(sent, 'timeout', `Clara Screen did not answer ${name} within ${Math.round(timeoutMs / 1000)} s`)) }, timeoutMs)
       this.pending.set(id, { ...sent, resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
-      socket.write(line)
+      // A line written with nothing ahead of it is one write of its own, and the callback gets an error only when that
+      // write did not finish: the helper had already gone (EPIPE), or the socket was destroyed first. The helper runs
+      // complete lines only, so this request was never taken and is safe to send again, whatever it does. The callback
+      // is called before the socket reports the error. A line queued behind another may go out in one write with its
+      // neighbours, and that write's error does not say which of them arrived whole: it is left to `failAll()`.
+      const alone = socket.writableLength === 0
+      socket.write(line, error => {
+        if (error && alone) this.pending.get(id)?.reject(new ScreenRefusal('unavailable', `Clara Screen went away before ${name} was sent (${(error as NodeJS.ErrnoException).code ?? error.message})`, { retryable: true }))
+      })
     })
   }
 
