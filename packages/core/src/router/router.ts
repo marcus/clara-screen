@@ -273,6 +273,21 @@ function possiblyDelivered(outcome: Outcome): boolean {
   return !TERMINAL.has(outcome.code)
 }
 
+/**
+ * Keys or text that the helper held back for a dialog of the app, as the end of an intent: reason `blocked`, with
+ * the dialog in blockedBy. The dialog has the keyboard with the app in front as well, so no route can do better and
+ * none is tried. The intent ends as it does when a window in front took an input (`blocked`), as a menu command
+ * held back for a dialog does, and the app is not brought forward for keys that would be held back again. A refusal
+ * that names input it sent first (a click for the keyboard, typed characters) is not this one: what that did is the
+ * caller's to read, under the refusal's own code. An older helper names the window and no reason, and says that the
+ * same call may be sent again: that refusal goes on to the next route as it did.
+ */
+function heldForModalWindow(thrown: unknown): Outcome | undefined {
+  if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true || thrown.detail.reason !== 'blocked' || sentInput(thrown.detail)) return undefined
+  // From in front the helper's refusal is a failure, which the port leads with the reason. The code says it here.
+  return { ok: false, code: 'blocked', message: thrown.message.replace(/^blocked: /, ''), terminal: true, retryable: false, detail: thrown.detail }
+}
+
 /** Whether a click that was refused once it was on its way may still have reached the app. */
 function mayHaveLanded(refusal: ScreenRefusal): boolean {
   // Whoever sent it says so: the helper for a press the app did not confirm, its client for a reply that was lost,
@@ -1127,9 +1142,10 @@ export class IntentRouter {
      */
     const unsubmitted = (ref: string): Outcome => ({ ok: false, code: 'unavailable', terminal: true, retryable: true, detail: { reason: 'not_submitted', methodUsed: 'ax', ref },
       message: 'The field holds the text now, later than its write was checked, and nothing was submitted. Send this set_field again: it submits what the field holds.' })
-    // An act that carries the text, and the two refusals of it that end the intent. A repair inside the helper that
+    // An act that carries the text, and the three refusals of it that end the intent. A repair inside the helper that
     // left other text in the field is refused as a mismatch, and typing on top of that text by another route would
-    // make it worse. And text that may have been delivered would be in the field twice if another route typed it.
+    // make it worse. Text that may have been delivered would be in the field twice if another route typed it. And
+    // keys that a dialog of the app holds back are held back on every route, in front too.
     const sent = async (act: Promise<ActResult>, then: (result: ActResult) => Outcome | Promise<Outcome>): Promise<Outcome> => {
       let result: ActResult
       try { result = await act } catch (thrown) {
@@ -1145,6 +1161,8 @@ export class IntentRouter {
           return { ok: false, code: thrown.code, terminal: true, retryable: false, detail: { ...thrown.detail, reason: 'delivery_unknown' },
             message: 'Keys were sent for the text, the helper did not find it in the field afterwards, and nothing was submitted. Not every field shows what is typed into it, so the text may be there: read the window before sending anything more. No other route was tried.' }
         }
+        const held = heldForModalWindow(thrown)
+        if (held) return held
         if (thrown.detail?.reason !== 'value_mismatch') throw thrown
         return { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail }
       }
@@ -1408,6 +1426,10 @@ export class IntentRouter {
         detail: { ...(thrown instanceof ScreenRefusal ? thrown.detail : {}), ref, reason: 'delivery_unknown' },
       }
     }
+    // The keys a combo box needs are held back for a dialog of the app, in front too: no option was sent, and the
+    // window is not brought forward to choose there.
+    const held = heldForModalWindow(thrown)
+    if (held) return held
     const refused = this.fromThrown(thrown)
     if (!refused.ok && refused.detail?.reason === 'delivery_unknown') return { ...refused, detail: { ...refused.detail, ref } }
     // A refusal of the session itself (policy, a lease) came before anything was written to the helper.

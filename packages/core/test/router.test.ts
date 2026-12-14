@@ -2197,6 +2197,95 @@ test('a session carries choose to the helper once, under the window lease, and a
   assert.equal('choice' in await quiet.session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), false)
 })
 
+test('keys that a dialog of the app holds back end set_field and choose as blocked, and the window is not brought forward', async () => {
+  // Mail shows a dialog of its own. It has the keyboard of every window of the app, in front or not, so the helper
+  // sends no key for a window behind it and says so: reason `blocked`, not retryable, the dialog in blockedBy. No
+  // route can do better until the dialog is answered, so none is tried, and nobody is asked for the foreground.
+  const DIALOG = 17, blockedBy = { window: DIALOG, title: 'Save changes?', app: 'Mail' }
+  const behind = `window ${DIALOG} "Save changes?" (Mail) is a dialog and has the keyboard, so keys would not reach window ${MAIL} in front either; act in window ${DIALOG} instead`
+  const inFront = `window ${DIALOG} "Save changes?" (Mail) is a dialog and still has the keyboard instead of window ${MAIL}; nothing was sent. Act in window ${DIALOG} instead`
+  const held = (fields: Record<string, unknown> = {}) => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: behind, retryable: false, reason: 'blocked', blocked_by: blockedBy, ...fields })
+  // With the window brought forward first, the helper's refusal is a failure: the port leads it with the reason.
+  const heldInFront = () => refusalFromHelper({ ok: false, error: 'failed', detail: inFront, retryable: false, reason: 'blocked', blocked_by: blockedBy })
+  const readOnly = () => refusalFromHelper({ ok: false, error: 'failed', retryable: false, reason: 'not_settable',
+    detail: 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys' })
+  const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+  const field = { verb: 'set_field' as const, window: MAIL, target: { ref: 'e5' }, text: 'Hello' }
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+
+  // The value is read-only, so the text goes by keys: typed at the caret, or by a helper that replaces a field's
+  // text by keys as a set_value. Either is held back, and the intent ends there under the code `blocked`.
+  for (const replaces of [false, true]) {
+    const a = sessionFor()
+    if (replaces) a.desktop.hello = { ...a.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+    a.desktop.onAct = f => { if (f.method === 'auto') throw readOnly(); throw f.method === 'foreground' ? heldInFront() : held() }
+    const ended = await a.session.intent(alice, field)
+    await a.session.close()
+    assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.message], [false, ['ax', 'window_event'], 'blocked', false, behind], `replaces by keys: ${replaces}`)
+    assert.deepEqual([ended.error?.detail?.reason, ended.error?.detail?.blockedBy], ['blocked', blockedBy])
+    assert.deepEqual([a.desktop.acts(), foreground(a.desktop)], [['set_value:auto', replaces ? 'set_value:event' : 'type:event'], 0], 'the keys the helper refused, and no foreground lease after them')
+  }
+
+  // The helper's own repair of a write that the field ignored is typing too. It is held back the same way, and the
+  // intent ends on its first route.
+  const b = sessionFor()
+  const unrepaired = `textField "Subject" did not take the accessibility write, and it could not be typed instead: ${behind}`
+  b.desktop.onAct = f => { throw f.method === 'foreground' ? heldInFront() : held({ detail: unrepaired }) }
+  const repair = await b.session.intent(alice, field)
+  await b.session.close()
+  assert.deepEqual([repair.ok, repair.triedBackends, repair.error?.code, repair.error?.retryable, repair.error?.message], [false, ['ax'], 'blocked', false, unrepaired])
+  assert.deepEqual([b.desktop.acts(), foreground(b.desktop)], [['set_value:auto'], 0])
+
+  // Pinned to the foreground, the window comes forward and the dialog keeps the keyboard. An act is told so as the
+  // helper's failure, with the reason in front of the sentence. The intent says it under the same code as above.
+  assert.deepEqual([heldInFront().code, heldInFront().message], ['unavailable', `blocked: ${inFront}`])
+  const c = sessionFor()
+  c.desktop.onAct = () => { throw heldInFront() }
+  const pinned = await c.session.intent(alice, { ...field, strategy: 'foreground' })
+  await c.session.close()
+  assert.deepEqual([pinned.ok, pinned.triedBackends, pinned.error?.code, pinned.error?.retryable, pinned.error?.message], [false, ['foreground'], 'blocked', false, inFront])
+  assert.deepEqual(c.desktop.acts(), ['type:foreground'])
+
+  // Nothing was sent, so a postcondition is not read as if something had been.
+  const d = setup()
+  d.desktop.onAct = f => { if (f.method === 'auto') throw readOnly(); throw f.method === 'foreground' ? heldInFront() : held() }
+  const checked = await d.router.run(field, { verify })
+  assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.code, checked.verification, checks], [false, ['ax', 'window_event'], 'blocked', undefined, 0])
+
+  // A refusal that names a click it sent for the keyboard is not one of these, whatever its reason: the click is
+  // input, so what was asked for is checked first, and the intent ends under the refusal's own code.
+  const e = setup()
+  e.desktop.onAct = f => { if (f.method === 'auto') throw readOnly(); if (f.method === 'event') throw held({ focus_click: true }); return { method_used: f.method, effect: 'changed' } }
+  const clicked = await e.router.run(field, { verify })
+  assert.deepEqual([clicked.ok, clicked.triedBackends, clicked.error?.code, clicked.error?.detail?.focusClick, checks], [false, ['ax', 'window_event'], 'needs_foreground', true, 1])
+  assert.deepEqual(e.desktop.acts(), ['set_value:auto', 'type:event'])
+
+  // An older helper names the dialog and no reason, and says that the same call may be sent again. That refusal
+  // goes on to the foreground as it did, where the helper refuses again.
+  const was = (error: string, detail: string) => refusalFromHelper({ ok: false, error, detail, retryable: true, blocked_by: blockedBy })
+  const g = sessionFor()
+  g.desktop.onAct = f => {
+    if (f.method === 'auto') throw readOnly()
+    throw f.method === 'foreground'
+      ? was('failed', `window ${DIALOG} "Save changes?" (Mail) is in front of window ${MAIL} and has its keyboard; nothing was sent. Act in window ${DIALOG} instead`)
+      : was('needs_foreground', `window ${DIALOG} "Save changes?" (Mail) is in front of window ${MAIL} and has its keyboard; act in window ${DIALOG} instead`)
+  }
+  const older = await g.session.intent(alice, field)
+  await g.session.close()
+  assert.deepEqual([older.ok, older.triedBackends, older.error?.code, g.desktop.acts()], [false, ['ax', 'window_event', 'foreground'], 'unavailable', ['set_value:auto', 'type:event', 'type:foreground']])
+  assert.equal(foreground(g.desktop) > 0, true, 'an older helper is still followed into the foreground')
+
+  // choose types into a combo box to find its option, and those keys are held back the same way.
+  const h = sessionFor()
+  h.desktop.tree = DECK
+  h.desktop.onAct = f => { throw f.method === 'foreground' ? heldInFront() : held({ detail: `${behind}. Nothing was sent.` }) }
+  const chosen = await h.session.intent(alice, { verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })
+  await h.session.close()
+  assert.deepEqual([chosen.ok, chosen.triedBackends, chosen.error?.code, chosen.error?.retryable, chosen.error?.message], [false, ['ax'], 'blocked', false, `${behind}. Nothing was sent.`])
+  assert.deepEqual([chosen.error?.detail?.reason, chosen.error?.detail?.blockedBy, h.desktop.of('act').length, foreground(h.desktop)], ['blocked', blockedBy, 1, 0])
+})
+
 test('menu walks the menu bar by accessibility, hands page menus to the model, and brings the app forward last', async () => {
   const a = setup()
   const viaAx = await a.router.menu(MAIL, ['File', 'Export', 'PNG'])

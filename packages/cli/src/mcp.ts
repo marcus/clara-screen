@@ -698,9 +698,10 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
     : effect === 'no_effect'
     ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with ${typeof r.backendUsed === 'string' ? 'strategy' : 'method'} foreground. Set requireEffect false for an already selected target.`
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
-  // A state verb that read back the other state was sent and seen not to do it: not the same call again. Nor is a
-  // press that found its target selected before keys with no target: the same batch would stop at the same step.
-  return new ScreenRefusal('no_effect', message, { retryable: !other && !blind, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
+  // The step was delivered: nothing was seen to change, nothing shows what changed, or a state verb read back the
+  // other state. The same call again would send its input a second time, so it is never retryable. Nor is a press
+  // that found its target selected before keys with no target: the same batch would stop at the same step.
+  return new ScreenRefusal('no_effect', message, { retryable: false, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
 
 /**
