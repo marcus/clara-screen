@@ -1436,8 +1436,8 @@ export class DesktopSession {
       throw new ScreenRefusal('bad_request', 'an AX wait needs a nonempty query, role or exactName without skeleton')
     }
     const outline = this.registry.cdpFor(query.window) && (query.window < 0 || !this.registry.ax)
-    if (outline && (query.exactName || query.role || query.ref || query.menubar)) {
-      throw new ScreenRefusal('bad_request', 'waiting for a CDP outline supports query only')
+    if (outline && (query.ref || query.menubar)) {
+      throw new ScreenRefusal('bad_request', 'waiting for a CDP outline supports query, role and exactName')
     }
     const authorized = await this.windowInfo(query.window)
     await this.authorize(caller, 'observe.ax', authorized)
@@ -1470,9 +1470,12 @@ export class DesktopSession {
   private async readAx(options: AxTreeOptions): Promise<AxResult> {
     const page = this.registry.cdpFor(options.window)
     if (page && (options.window < 0 || !this.registry.ax)) {
-      const text = await page.outline()
-      const lines = options.query ? text.split('\n').filter(l => l.toLowerCase().includes(options.query!.toLowerCase())) : text.split('\n')
-      return { window: options.window, text: lines.join('\n'), refs: 0, truncated: false }
+      // A page has no refs, no menu bar and no skeleton: saying so beats an answer to another question.
+      const none = options.ref !== undefined ? 'ref: a page read lists elements with their place and gives no refs'
+        : options.menubar ? 'menubar: a page has no menu bar' : options.skeleton ? 'skeleton: a page read has none' : undefined
+      if (none) throw new ScreenRefusal('bad_request', `a page read does not take ${none}. Narrow it with query, role or exactName, and size it with maxBytes`)
+      const read = await page.outline({ query: options.query, role: options.role, exactName: options.exactName, maxBytes: options.maxBytes })
+      return { window: options.window, text: read.text, refs: 0, truncated: read.truncated }
     }
     if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
     const reply = await this.registry.ax.tree(options)

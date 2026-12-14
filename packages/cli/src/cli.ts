@@ -52,7 +52,8 @@ Commands
                                         --exact-name with --role finds the one element with exactly that name;
                                         --skeleton lists only the containers; --fresh reads past the helper's cache;
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
-                                        The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
+                                        The wait budget limits new reads and fails on timeout. A page attached over DevTools
+                                        takes --query, --role, --exact-name and --max-bytes, in waits too
                                         --max-bytes is the budget for the text (512 to 65536)
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]

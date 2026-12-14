@@ -40,6 +40,9 @@ export interface CdpOptions {
   stallMs?: number
 }
 export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
+export interface PageOutlineOptions { query?: string; role?: string; exactName?: string; maxBytes?: number }
+/** `shown` of `total` matching elements are in `text`. When some are not, `truncated` is true and the last line of `text` says how many. */
+export interface PageOutline { text: string; shown: number; total: number; truncated: boolean }
 export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
 export interface PageLayout {
@@ -174,6 +177,9 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
  */
 const SECRET_FIELD = `(e => e.type === 'password' || /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''))`
 
+/** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
+const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
+
 /** Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. */
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
@@ -186,7 +192,7 @@ const LOCATE = `(q => {
     const want = norm(q.text || q.name);
     if (!want) return null;
     const role = q.role ? q.role.replace(/^AX/, '').toLowerCase() : '';
-    const tags = { button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' };
+    const tags = ${ROLE_TAGS};
     const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
     const own = e => norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
     const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
@@ -201,8 +207,36 @@ const LOCATE = `(q => {
   return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : el.value) || '').slice(0, 120) };
 })`
 
-/** Interactive elements of a page, one per line, in the shape of an AX read. A credential field is `secure filled` or `secure empty`, never its value. */
-const OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const secret = ${SECRET_FIELD}(e); const label = (e.getAttribute('aria-label') || e.innerText || (secret ? '' : e.value) || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + (secret ? e.value ? 'secure filled ' : 'secure empty ' : '') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
+/**
+ * Interactive elements of a page, one per line, in the shape of an AX read. A credential field is `secure filled` or
+ * `secure empty`, never its value. The filters are applied to every element before the cut: `query` is text a line
+ * contains, `role` a role as LOCATE takes it or a tag name, `exactName` the whole name. `lines` are the first that
+ * fit in `maxBytes`, and `total` counts every element that passed the filters.
+ */
+const OUTLINE = `(o => {
+  const secret = ${SECRET_FIELD};
+  const tags = ${ROLE_TAGS};
+  const bytes = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; } else n += 3; } return n; };
+  const role = o.role ? String(o.role).replace(/^AX/, '').toLowerCase() : '';
+  if (role && !/^[a-z0-9_-]+$/.test(role)) return { lines: [], total: 0 };
+  const kind = role ? tags[role] || role + ',[role=' + role + ']' : '';
+  const query = o.query ? String(o.query).toLowerCase() : '';
+  const lines = []; let total = 0, used = 0;
+  for (const e of document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')) {
+    const r = e.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) continue;
+    if (kind && !e.matches(kind)) continue;
+    const hidden = secret(e);
+    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : e.value) || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
+    if (typeof o.exactName === 'string' && name !== o.exactName) continue;
+    const line = (e.getAttribute('role') || e.tagName.toLowerCase()).replace(/\\s+/g, ' ') + ' "' + name.slice(0, 80).replace(/"/g, "'") + '" ' + (hidden ? e.value ? 'secure filled ' : 'secure empty ' : '') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
+    if (query && !line.toLowerCase().includes(query)) continue;
+    total += 1;
+    const size = bytes(line) + 1;
+    if (lines.length === total - 1 && used + size <= o.maxBytes) { lines.push(line); used += size; }
+  }
+  return { lines, total };
+})`
 
 /** Whether text is on the page and inside the viewport, and how far the nearest scroller has scrolled. */
 const TEXT_STATE = `((want, selector) => {
@@ -591,8 +625,27 @@ export class CdpBackend implements CapabilityBackend {
     return query.point ? { x: query.point.x, y: query.point.y, frame: { x: query.point.x, y: query.point.y, width: 0, height: 0 } } : undefined
   }
 
-  /** The page's interactive elements, one per line. */
-  async outline(): Promise<string> { return String(await this.evaluate(OUTLINE) ?? '') }
+  /**
+   * The page's interactive elements as text, one per line, within a byte budget that is the accessibility read's:
+   * 8192 by default, 512 to 65536. `query`, `role` and `exactName` narrow it, and they are applied to the whole page
+   * before the cut. When elements are left out the text ends with a line that says how many, and `truncated` is true.
+   */
+  async outline(options: PageOutlineOptions = {}): Promise<PageOutline> {
+    const budget = Math.min(64 * 1024, Math.max(512, Math.floor(options.maxBytes ?? 8192) || 8192))
+    const filters = { ...(options.query ? { query: options.query } : {}), ...(options.role ? { role: options.role } : {}), ...(options.exactName !== undefined ? { exactName: options.exactName } : {}) }
+    const read = await this.evaluate<{ lines: string[]; total: number } | string>(`${OUTLINE}(${JSON.stringify({ ...filters, maxBytes: budget })})`)
+    // A page that answers with the text itself, as an embedder's own may: taken whole, and searched here.
+    if (typeof read === 'string' || !read) {
+      const all = String(read ?? '').split('\n').filter(line => !options.query || line.toLowerCase().includes(options.query.toLowerCase()))
+      return { text: all.join('\n'), shown: all.length, total: all.length, truncated: false }
+    }
+    let lines = read.lines
+    if (read.total <= lines.length) return { text: lines.join('\n'), shown: lines.length, total: read.total, truncated: false }
+    const notice = (left: number): string => `… ${left} more element${left === 1 ? '' : 's'} not listed; use query, role or exactName, or raise maxBytes`
+    const size = (kept: string[]): number => Buffer.byteLength([...kept, notice(read.total - kept.length)].join('\n'))
+    while (lines.length && size(lines) > budget) lines = lines.slice(0, -1)
+    return { text: [...lines, notice(read.total - lines.length)].join('\n'), shown: lines.length, total: read.total, truncated: true }
+  }
 
   textState(text: string, containerSelector?: string): Promise<{ present: boolean; visible: boolean; scrollTop: number; scrollLeft: number; x: number; y: number }> {
     return this.evaluate(`${TEXT_STATE}(${JSON.stringify(text)}, ${JSON.stringify(containerSelector ?? null)})`)
