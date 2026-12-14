@@ -32,7 +32,7 @@ A read takes Latin and Cyrillic text. In renders of labels and sentences in 18 l
 
 No other script is read. Chinese, Japanese, Korean, Thai, Arabic, Greek, Hebrew and Hindi text comes back as a few Latin letters and signs, or not at all.
 
-Pass `languages` for the first five of those: the languages to expect, most likely first, as the recognizer names them, such as `ja-JP`, `zh-Hans`, `zh-Hant`, `ko-KR`, `th-TH` and `ar-SA`. The recognizer then works out the script of each line and reads it in that script. It reads every script it knows, whichever were named: the names settle what it prefers where it cannot tell. Latin and Cyrillic are still read. In the same renders the Japanese, Chinese, Korean and Thai texts then came back as drawn, 4 or 5 of 5 in each language, and 2 to 4 of 5 in Arabic.
+Pass `languages` for the first five of those: the languages to expect, most likely first, as the recognizer names them, such as `ja-JP`, `zh-Hans`, `zh-Hant`, `ko-KR`, `th-TH` and `ar-SA`. The recognizer then works out the script of each line and reads it in that script. It can read scripts you did not name, but short labels can be mistaken for a different script. In a synthetic timetable, Vision read a short Japanese destination as Korean when only Korean was named. Include the languages you expect and check short labels against the image. Latin and Cyrillic are still read. In the same renders the Japanese, Chinese, Korean and Thai texts then came back as drawn, 4 or 5 of 5 in each language, and 2 to 4 of 5 in Arabic.
 
 Leave `languages` out for a window of Latin text. A read with it took from a tenth to two fifths longer, and it can turn a lone Latin letter into a character of another script: 5 of 16 pictures of Latin text came back with one.
 

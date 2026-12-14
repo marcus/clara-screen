@@ -222,10 +222,13 @@ final class TextReaderTests: XCTestCase {
     // returns them (its two words meet in the gap), the first and the last row are cut at the rule that starts
     // or ends there, as the row between them is at the rule that goes through.
     let pixels = try XCTUnwrap(TextReader.picture(image))
-    let found = try TextReader.lines(in: image)
+    // Vision may give each cell its own line. Only multiword lines have individual word boxes.
+    let words = try TextReader.lines(in: image).flatMap { line in
+      line.words.isEmpty ? [TextLines.Word(line.text, line.box)] : line.words
+    }
     for (fare, boat) in [("Fare", "Boat"), ("38.25", "Barge"), ("81.00", "Ferry")] {
-      let left = try XCTUnwrap(found.flatMap(\.words).first { $0.text == fare }, "\(fare) is read as a word").box
-      let right = try XCTUnwrap(found.flatMap(\.words).first { $0.text == boat }, "\(boat) is read as a word").box
+      let left = try XCTUnwrap(words.first { $0.text == fare }, "\(fare) is read as a word").box
+      let right = try XCTUnwrap(words.first { $0.text == boat }, "\(boat) is read as a word").box
       let box = left.union(right), meet = (left.maxX + right.minX) / 2
       let joined = TextLines.Line("\(fare) \(boat)", box, words: [
         TextLines.Word(fare, CGRect(x: box.minX, y: box.minY, width: meet - box.minX, height: box.height)),
@@ -246,7 +249,7 @@ final class TextReaderTests: XCTestCase {
     let font = try XCTUnwrap(CTFontCreateUIFontForLanguage(.system, 26, nil))
     let attributes = [NSAttributedString.Key(kCTFontAttributeName as String): font as Any, NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1) as Any]
     // Busan harbour, departure 09:15. For Tokyo, 12:30.
-    let lines = ["Pier 3 at 07:40", "\u{BD80}\u{C0B0}\u{D56D} \u{CD9C}\u{BC1C} 09:15", "\u{6771}\u{4EAC}\u{884C}\u{304D} 12:30"]
+    let lines = ["Pier 3 at 07:40", "\u{BD80}\u{C0B0}\u{D56D} \u{CD9C}\u{BC1C} 09:15", "東京行きのフェリーは12:30に出発します"]
     for (row, text) in lines.enumerated() {
       ctx.textPosition = CGPoint(x: 40, y: CGFloat(height - 100 * row - 80))
       CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes)), ctx)
