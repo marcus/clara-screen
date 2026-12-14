@@ -56,7 +56,7 @@ export interface WindowInfo {
   window: number
   frame: Frame
   pid?: number
-  /** Missing for apps without a bundle id, which policy treats as look-only. */
+  /** Missing for apps without a bundle id, which policy treats as look-only. For a page with `detail`, see there. */
   bundle?: string
   app?: string
   title?: string
@@ -74,6 +74,16 @@ export interface WindowInfo {
    * the app it is shown for (`TextEdit`).
    */
   panelFor?: string
+  /**
+   * Only on a page attached over DevTools whose browser could not be identified. The page is then held to the rule
+   * of an app without being known to be that app: `bundle` is that app's id (`heldAs` repeats it, so nobody has to
+   * guess which of the two a bundle id is), and `unidentified` says why the browser is not known. `undecided` is
+   * there while the lookup has not told (it failed, or is still running): the answer may yet be an app that is
+   * hidden, so the page is listed unread, with no title and no size, and a call on it is refused until it has told.
+   * `unasked` is there while the browser could not be asked which app it is: the page is held as said, the browser
+   * is asked again, and its own rule takes over once it has told.
+   */
+  detail?: { heldAs: string; unidentified: string; undecided?: true; unasked?: true }
 }
 
 export interface DisplayInfo { display: number; frame: Frame; scale: number; main?: boolean }

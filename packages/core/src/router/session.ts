@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
+import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -307,6 +308,9 @@ const WINDOW_CACHE_MS = 1_500
 const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
 
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
+/** What a policy request says of a page whose browser is not known: why not, and whether the lookup or the browser may yet tell. */
+const unidentified = (info?: WindowInfo): { unidentified?: string; undecided?: true; unasked?: true } =>
+  info?.detail ? { unidentified: info.detail.unidentified, ...(info.detail.undecided ? { undecided: true } : {}), ...(info.detail.unasked ? { unasked: true } : {}) } : {}
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 
 /** How a command went: whether it ended well, what it printed, and whether it was stopped for taking too long. */
@@ -644,6 +648,7 @@ export class DesktopSession {
       caller, actionClass,
       ...(approvedEarlier ? { approvedEarlier } : {}),
       ...(info?.bundle ? { bundle: info.bundle } : {}),
+      ...unidentified(info),
       ...(info?.systemChrome ? { systemChrome: true } : {}),
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
@@ -670,7 +675,7 @@ export class DesktopSession {
   private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
     const classes = new Set<ActionClass>([foreground ? 'act.foreground' : 'act.background', this.actClass(info, foreground, sensitive)])
     for (const actionClass of classes) {
-      const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, systemChrome: info.systemChrome, userActive: false })
+      const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...unidentified(info), systemChrome: info.systemChrome, userActive: false })
       if (decision.effect === 'deny') throw refusalFor(decision)
     }
   }
@@ -689,9 +694,33 @@ export class DesktopSession {
 
   // Windows
 
+  /**
+   * Pages with no native window, each under the bundle id whose rules govern it: the browser that serves it, or
+   * what policy holds an unknown browser to, which the page's `detail` then says. A page policy hides is listed unread.
+   */
+  private pageWindows(): Promise<WindowInfo[]> {
+    return this.registry.virtualWindows(browser => ({ bundle: this.policy.pageBundle(browser), unread: this.unread(browser) }))
+  }
+
+  /**
+   * Whether nothing may be asked of a page: policy hides it, or its browser lookup has not told, so that an app
+   * that is hidden may be the one that serves it.
+   */
+  private unread(browser: BrowserIdentity): boolean {
+    return browser.undecided === true || this.policy.access(this.policy.pageBundle(browser), !browser.bundle) === 'hidden'
+  }
+
+  /** The window to ask about a blocker: none when it is a page nothing may read. */
+  private async unhidden(window?: number): Promise<number | undefined> {
+    const page = window !== undefined && window < 0 ? this.registry.cdpFor(window) : undefined
+    return page && this.unread(await page.browserNow()) ? undefined : window
+  }
+
   private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }): Promise<WindowInfo[]> {
     const helper = this.registry.helper
-    const pages = await this.registry.virtualWindows()
+    // An app's own windows are never pages (see appWindows): that listing asks nothing of a page or about its
+    // browser, and a helper that cannot answer it is not hidden behind a page that could be listed.
+    const pages = options?.ownerBundle ? [] : await this.pageWindows()
     let real: WindowInfo[] = []
     if (helper) {
       // A host with pages still lists them when the helper is away.
@@ -707,12 +736,18 @@ export class DesktopSession {
   private async windowInfo(window: number): Promise<WindowInfo> {
     if (!Number.isInteger(window)) throw new ScreenRefusal('bad_request', 'window must be a window number')
     const cached = this.windowCache.get(window)
-    if (cached && this.now() - cached.at < WINDOW_CACHE_MS) return cached.info
+    // What was listed of a page before its browser lookup had told stands only until it has.
+    if (cached && this.now() - cached.at < WINDOW_CACHE_MS && !(cached.info.detail?.undecided && await this.browserTold(window))) return cached.info
     const one = await this.helperWindow(window)
     if (one) return one
     const info = (await this.listWindows()).find(w => w.window === window)
     if (!info) throw new ScreenRefusal('no_window', `there is no window ${window}`)
     return info
+  }
+
+  private async browserTold(window: number): Promise<boolean> {
+    const page = this.registry.cdpFor(window)
+    return page !== undefined && (await page.browserNow()).undecided !== true
   }
 
   /**
@@ -744,7 +779,7 @@ export class DesktopSession {
     const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase(), byId = app.toLowerCase() === key
     const shown: WindowInfo[] = []
     for (const w of await this.listWindows({ ownerBundle: bundle })) {
-      if (w.minimized) continue
+      if (w.minimized || w.window < 0) continue
       const owner = w.bundle?.toLowerCase(), host = w.panelFor ?? w.app
       if (owner === key) shown.push(w)
       else if (owner === PANEL_SERVICE_BUNDLE && host) {
@@ -805,7 +840,7 @@ export class DesktopSession {
     // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
     const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app))
     const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller })
-    return windows.filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
+    return windows.filter(w => this.policy.access(w.bundle, w.detail !== undefined) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
   }
 
@@ -1300,7 +1335,7 @@ export class DesktopSession {
 
   /** What the OS has put in the way right now, if anything. Never throws. */
   private async blockerNow(window?: number): Promise<BlockerInfo | undefined> {
-    try { return await this.registry.detectBlocker(window) } catch { return undefined }
+    try { return await this.registry.detectBlocker(await this.unhidden(window)) } catch { return undefined }
   }
 
   /** A refusal with the blocker on the desktop named in its detail, so a failed act says what a person must clear. */
@@ -1425,7 +1460,7 @@ export class DesktopSession {
   // Postconditions use fresh observations under the caller's policy. Never infer absence from a cached,
   // incomplete or failed read, or from a helper failure hidden by a still-connected CDP page.
   private async ownerWindows(info: WindowInfo): Promise<WindowInfo[]> {
-    if (info.window < 0) return this.registry.virtualWindows()
+    if (info.window < 0) return this.pageWindows()
     const reply = await this.requireHelper().request('windows', info.bundle ? { owner_bundle: info.bundle } : {})
     if (!Array.isArray(reply.windows)) throw new ScreenRefusal('unavailable', 'Missing window list')
     return reply.windows.map(windowFromHelper).filter((w: WindowInfo) =>
@@ -1850,7 +1885,7 @@ export class DesktopSession {
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
-      const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }))
+      const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }))
       if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
       routed = this.withPoints(intent, info)
       lease = await this.lease(caller, intent.window)
@@ -1958,6 +1993,6 @@ export class DesktopSession {
     }
   }
 
-  /** A blocker on the desktop or on one window's page, if there is one. */
-  blocker(window?: number): Promise<BlockerInfo | undefined> { return this.registry.detectBlocker(window) }
+  /** A blocker on the desktop or on one window's page, if there is one. A page policy hides is not asked. */
+  async blocker(window?: number): Promise<BlockerInfo | undefined> { return this.registry.detectBlocker(await this.unhidden(window)) }
 }

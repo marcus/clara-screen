@@ -357,6 +357,44 @@ test('the tool table drives a desktop: windows, ax, look, intent, act and leases
   rt.session.close()
 })
 
+test('a page attached with --cdp and no window answers to the browser rules in the policy file, through every tool that reaches it', async () => {
+  // Nothing listens on the discard port, so nobody can say which browser this is: the strictest browser rule in the file applies.
+  const under = async (bundles: Record<string, string> | undefined) => {
+    const file = bundles ? join(scratch, `browser-${Object.values(bundles).join('-')}.json`) : POLICY
+    if (bundles) writeFileSync(file, JSON.stringify({ version: 1, bundles }))
+    const rt = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: file, caller: 'tester' })
+    // The lookup of the browser has its answer before the first call, which would wait for it only so long.
+    await rt.registry.cdpFor(-1)!.browser()
+    const code = (call: Promise<unknown>): Promise<string> => call.then(
+      result => { const r = result as { ok?: boolean; error?: { code: string } }; return r?.ok === false ? r.error!.code : 'ok' },
+      error => error instanceof ScreenRefusal ? error.code : `threw ${String(error)}`)
+    const answers: Record<string, string> = {}
+    for (const [tool, args] of [
+      ['desktop_intent', { verb: 'click', target: 'selector:#save' }], ['desktop_act', { act: 'click', target: 'point:5,5' }], ['desktop_ax', {}], ['desktop_look', {}],
+      ['desktop_cdp', { method: 'Runtime.evaluate', params: { expression: 'document.title' } }],
+    ] as const) answers[tool] = await code(callTool(rt, tool, { window: -1, ...args }))
+    const { windows } = await callTool(rt, 'desktop_windows') as { windows: { window: number; bundle?: string; detail?: { heldAs: string; unidentified: string } }[] }
+    const said = await callTool(rt, 'desktop_cdp', { window: -1, method: 'Runtime.evaluate', params: { expression: 'document.title' } }).then(() => undefined, error => error instanceof ScreenRefusal ? error.message : String(error))
+    await rt.session.close()
+    // Nobody could say which browser this is, so each line says whose rule the page is held to, and that this is why.
+    for (const w of windows) assert.deepEqual(w.detail, { heldAs: w.bundle, unidentified: 'no process of this user listens on the port' })
+    return { answers, windows: windows.map(w => [w.window, w.bundle]), said }
+  }
+  const held = (app: string, verdict: string) => `the browser that serves this page could not be identified (no process of this user listens on the port), so the page is held to the rule for ${app}, which ${verdict}`
+  const all = (answer: string) => ({ desktop_intent: answer, desktop_act: answer, desktop_ax: answer, desktop_look: answer, desktop_cdp: answer })
+  const acts = (answer: string) => ({ ...all('unavailable'), desktop_intent: answer, desktop_act: answer, desktop_cdp: answer })
+
+  // The page is not there to be reached, so `unavailable` is what a call that policy let through comes back with.
+  const gone = 'the DevTools target at ws://127.0.0.1:9/devtools/page/x is not reachable'
+  const under2 = async (bundles: Record<string, string> | undefined) => { const { said, ...rest } = await under(bundles); return { ...rest, said: said?.startsWith(gone) ? gone : said } }
+  assert.deepEqual(await under2({ 'com.google.Chrome': 'look' }), { answers: acts('look_only'), windows: [[-1, 'com.google.Chrome']], said: held('com.google.Chrome', 'is look-only') })
+  assert.deepEqual(await under2({ 'com.google.Chrome': 'look', 'com.microsoft.edgemac': 'hidden' }), { answers: all('hidden_app'), windows: [], said: held('com.microsoft.edgemac', 'is hidden from agents') })
+  assert.deepEqual(await under2({ 'com.google.Chrome': 'prompt' }), { answers: acts('approval_unavailable'), windows: [[-1, 'com.google.Chrome']], said: `${held('com.google.Chrome', 'needs approval before it is driven')}, and nothing is set up to ask` })
+  assert.deepEqual(await under2({ 'com.google.Chrome': 'drive' }), { answers: all('unavailable'), windows: [[-1, 'org.chromium.Chromium']], said: gone })
+  // A policy with no browser rule at all behaves exactly as before.
+  assert.deepEqual(await under2(undefined), { answers: all('unavailable'), windows: [[-1, 'org.chromium.Chromium']], said: gone })
+})
+
 test('batch runs tool calls in order on one session and one lease, and stops at the first failure unless told to go on', async () => {
   assert.deepEqual(toolCall(['batch'], { steps: '[{"tool":"desktop_windows"},{"tool":"desktop_act","args":{"act":"type","window":11,"text":"12"}}]', 'continue-on-error': true }), {
     name: 'desktop_batch',

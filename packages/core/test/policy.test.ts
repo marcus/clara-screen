@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  ACTION_CLASSES, BUILTIN_PROFILES, HIDDEN_DEFAULTS, POLICY_CONFIG_VERSION, PolicyEngine,
-  parsePolicyConfig, refusalFor, serializePolicyConfig,
+  ACTION_CLASSES, BUILTIN_PROFILES, CHROMIUM_BUNDLES, HIDDEN_DEFAULTS, POLICY_CONFIG_VERSION, PolicyEngine, UNIDENTIFIED_BROWSER,
+  isChromiumBundle, parsePolicyConfig, refusalFor, serializePolicyConfig,
 } from '../src/policy/index.ts'
 import type { ActionClass, Effect, PolicyConfig, RiskProfile } from '../src/policy/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
@@ -469,4 +469,230 @@ test('concurrent defers idleOnlyForeground to the helper handoff prompt when for
   assert.equal(concurrent.evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true }).code, 'user_active')
   assert.equal(withProfile('readonly').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).code, 'policy_denied')
   assert.equal(withProfile('supervised').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).effect, 'prompt')
+})
+
+// Pages served over DevTools with no native window
+
+test('a page goes by its browser\'s bundle id, and an unknown browser by whichever candidate the policy is strictest about', () => {
+  const engine = (bundles: PolicyConfig['bundles'] = {}) => new PolicyEngine({ bundles })
+  const unknown: { bundle?: string; listeners?: string[]; reason?: string } = { reason: 'the endpoint is on another machine' }
+  // A known browser is itself, whatever else the policy says.
+  assert.equal(engine({ 'com.google.Chrome': 'hidden' }).pageBundle({ bundle: 'com.example.harbor' }), 'com.example.harbor')
+  // Nothing stricter than drive: the generic Chromium id, which has no rule, as before.
+  assert.equal(engine().pageBundle(unknown), UNIDENTIFIED_BROWSER)
+  assert.equal(engine({ 'com.google.Chrome': 'drive', 'com.apple.Mail': 'hidden' }).pageBundle(unknown), 'org.chromium.Chromium')
+  assert.equal(engine().access(engine().pageBundle(unknown)), 'drive')
+  // drive < prompt < look < hidden, among the Chromium family only, in any letter case, channel builds included.
+  assert.equal(engine({ 'com.google.Chrome': 'drive', 'com.microsoft.edgemac': 'prompt' }).pageBundle(unknown), 'com.microsoft.edgemac')
+  assert.equal(engine({ 'com.microsoft.edgemac': 'prompt', 'COM.GOOGLE.CHROME': 'look' }).pageBundle(unknown), 'com.google.Chrome')
+  assert.equal(engine({ 'COM.GOOGLE.CHROME': 'look' }).access('com.google.Chrome'), 'look')
+  assert.equal(engine({ 'com.google.Chrome': 'look', 'com.google.Chrome.canary': 'hidden', 'com.vivaldi.Vivaldi': 'prompt' }).pageBundle(unknown), 'com.google.Chrome.canary')
+  assert.equal(engine({ 'org.chromium.Chromium': 'look', 'com.brave.Browser': 'look' }).pageBundle(unknown), 'org.chromium.Chromium')
+  // An app that listens on the port without being known as the browser is one more candidate: against the page, never for it.
+  assert.equal(engine({ 'com.example.tunnel': 'look' }).pageBundle({ listeners: ['com.example.tunnel'] }), 'com.example.tunnel')
+  assert.equal(engine({ 'com.example.tunnel': 'drive', 'com.google.Chrome': 'look' }).pageBundle({ listeners: ['com.example.tunnel'] }), 'com.google.Chrome')
+  assert.equal(engine().pageBundle({ listeners: ['com.example.tunnel'] }), 'org.chromium.Chromium')
+  assert.equal(engine().pageBundle({ listeners: ['com.1password.1password'] }), 'com.1password.1password', 'hidden by default')
+  // Every app that listens counts, not only the first one listed: the strictest rule among them holds the page.
+  assert.equal(engine().pageBundle({ listeners: ['com.example.tunnel', 'com.1password.1password'] }), 'com.1password.1password')
+  assert.equal(engine({ 'com.example.tunnel': 'look', 'com.example.notes': 'hidden' }).pageBundle({ listeners: ['com.example.tunnel', 'com.example.notes'] }), 'com.example.notes')
+  assert.equal(engine({ 'com.example.notes': 'prompt', 'com.google.Chrome': 'look' }).pageBundle({ listeners: ['com.example.tunnel', 'com.example.notes'] }), 'com.google.Chrome')
+  // For a page nobody can place, an app that is hidden by default stays hidden whatever the policy file says of
+  // it. The app itself, known as itself, is under the rule the user wrote.
+  const opened = engine({ 'com.1password.1password': 'drive' })
+  assert.equal(opened.pageBundle({ listeners: ['com.example.tunnel', 'com.1password.1password'] }), 'com.1password.1password')
+  assert.deepEqual([opened.access('com.1password.1password'), opened.access('com.1password.1password', true), opened.access('com.example.tunnel', true)], ['drive', 'hidden', 'drive'])
+
+  assert.deepEqual(['com.google.Chrome', 'com.google.chrome.for.testing', 'com.microsoft.edgemac.Beta', 'org.chromium.Chromium', 'company.thebrowser.Browser'].map(isChromiumBundle), [true, true, true, true, true])
+  assert.deepEqual(['com.apple.Safari', 'org.mozilla.firefox', 'com.google.Chromecast', 'com.example.harbor', ''].map(isChromiumBundle), [false, false, false, false, false])
+  // Opera names its channels in the id itself, with no dot before them.
+  assert.deepEqual(['com.operasoftware.Opera', 'com.operasoftware.OperaNext', 'com.operasoftware.OperaDeveloper', 'com.operasoftware.OperaGX', 'COM.OPERASOFTWARE.OPERANEXT', 'com.operasoftware.Opera.beta'].map(isChromiumBundle), [true, true, true, true, true, true])
+  assert.deepEqual(['com.operasoftware', 'com.operasoftware.Installer', 'com.example.operasoftware.Opera'].map(isChromiumBundle), [false, false, false])
+  assert.equal(engine({ 'com.google.Chrome': 'prompt', 'com.operasoftware.OperaNext': 'look' }).pageBundle(unknown), 'com.operasoftware.OperaNext')
+  assert.ok(CHROMIUM_BUNDLES.includes(UNIDENTIFIED_BROWSER))
+})
+
+test('a page whose browser could not be identified is refused as itself, with whose rule it is held to and why, and never as that app', async () => {
+  const why = 'the browser is not an app with a bundle id'
+  const page = { caller: agent, bundle: 'com.google.Chrome', unidentified: why, userActive: false }
+  const held = (app: string, verdict: string) => `the browser that serves this page could not be identified (${why}), so the page is held to the rule for ${app}, which ${verdict}`
+
+  const look = new PolicyEngine({ bundles: { 'com.google.Chrome': 'look' } })
+  const refused = look.evaluate({ ...page, actionClass: 'act.background' })
+  assert.deepEqual([refused.effect, refused.code, refused.matchedRule, refused.reason], ['deny', 'look_only', 'bundle:com.google.Chrome:look', held('com.google.Chrome', 'is look-only')])
+  assert.deepEqual([refused.heldAs, refused.unidentified], ['com.google.Chrome', why])
+  const error = refusalFor(refused)
+  assert.deepEqual([error.code, error.message, error.detail], ['look_only', refused.reason, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look', heldAs: 'com.google.Chrome', unidentified: why }])
+  // Looking is allowed, and a decision the app's rule had no part in names nobody.
+  const seen = look.evaluate({ ...page, actionClass: 'observe.ax' })
+  assert.deepEqual([seen.effect, seen.heldAs, seen.unidentified], ['allow', undefined, undefined])
+  const byProfile = withProfile('readonly').evaluate({ ...page, actionClass: 'act.background' })
+  assert.deepEqual([byProfile.reason, byProfile.heldAs], ['the default profile (readonly) denies act.background', undefined])
+
+  // Hidden: by a rule, and by default under the app's name.
+  const hidden = new PolicyEngine({ bundles: { 'com.google.Chrome': 'hidden' } }).evaluate({ ...page, actionClass: 'observe.metadata' })
+  assert.deepEqual([hidden.code, hidden.reason, hidden.heldAs], ['hidden_app', held('com.google.Chrome', 'is hidden from agents'), 'com.google.Chrome'])
+  const vault = new PolicyEngine().evaluate({ ...page, bundle: 'com.1password.1password', actionClass: 'observe.ax' })
+  assert.deepEqual([vault.code, vault.reason, vault.heldAs], ['hidden_app', held('1Password', 'is hidden from agents'), 'com.1password.1password'])
+  // A rule in the file does not open that app for a page that is only held to it, and does for the app itself.
+  const opened = new PolicyEngine({ bundles: { 'com.1password.1password': 'drive' } })
+  const floor = opened.evaluate({ ...page, bundle: 'com.1password.1password', actionClass: 'observe.ax' })
+  assert.deepEqual([floor.code, floor.matchedRule, floor.reason], ['hidden_app', 'default:com.1password.1password:hidden', held('1Password', 'is hidden from agents')])
+  assert.equal(opened.evaluate({ caller: agent, bundle: 'com.1password.1password', actionClass: 'observe.ax', userActive: false }).effect, 'allow')
+  // Two apps listen on the port and the second is hidden: the page is held to the strictest of both.
+  const both = new PolicyEngine()
+  const second = both.evaluate({ ...page, bundle: both.pageBundle({ listeners: ['com.example.tunnel', 'com.1password.1password'] }), actionClass: 'observe.ax' })
+  assert.deepEqual([second.code, second.retryable, second.heldAs], ['hidden_app', undefined, 'com.1password.1password'])
+
+  // Prompt: the person who is asked reads the same, and so does the audit trail.
+  const asked: ApprovalRequest[] = []
+  const trail: AuditEntry[] = []
+  const prompting = new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt' } }, { approvals: { requestApproval: async request => { asked.push(request); return { approved: false } } }, audit: { record: entry => { trail.push(entry) } } })
+  const answer = await prompting.authorize({ ...page, actionClass: 'act.background' })
+  assert.deepEqual([answer.effect, answer.code, answer.heldAs, answer.unidentified], ['deny', 'approval_denied', 'com.google.Chrome', why])
+  assert.deepEqual(asked.map(r => [r.bundle, r.reason]), [['com.google.Chrome', held('com.google.Chrome', 'needs approval before it is driven')]])
+  assert.deepEqual([trail[0]!.bundle, trail[0]!.detail?.heldAs, trail[0]!.detail?.unidentified], ['com.google.Chrome', 'com.google.Chrome', why])
+  const nobody = await new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt' } }).authorize({ ...page, actionClass: 'act.background' })
+  assert.deepEqual([nobody.code, nobody.reason], ['approval_unavailable', `${held('com.google.Chrome', 'needs approval before it is driven')}, and nothing is set up to ask`])
+
+  // The same rules on a browser that is known read as they always did.
+  const known = look.evaluate({ caller: agent, bundle: 'com.google.Chrome', actionClass: 'act.background', userActive: false })
+  assert.deepEqual([known.reason, known.heldAs, refusalFor(known).detail], ['com.google.Chrome is look-only', undefined, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look' }])
+})
+
+test('a page whose browser could not be asked is held as any unidentified page for now: what that rule refuses says the browser has not said which app it is, and can be sent again', async () => {
+  const why = 'the browser could not be asked which process it is: the DevTools endpoint did not answer (TimeoutError)'
+  const forward = { listeners: ['com.example.tunnel'] }
+  const page = (engine: PolicyEngine) => ({ caller: agent, bundle: engine.pageBundle(forward), unidentified: why, unasked: true as const, userActive: false })
+  const until = (app: string, verdict: string) => `the browser that serves this page has not said which app it is (${why}), so until it does the page is held to the rule for ${app}, which ${verdict}`
+  const again = (app: string, verdict: string) => `${until(app, verdict)}. The call was not made: send it again`
+
+  // A forward that holds the question back, under a rule that hides a browser of the family: the browser behind the
+  // forward may be that one, so every call is refused until it says which it is.
+  const hides = new PolicyEngine({ bundles: { 'com.google.Chrome': 'hidden' } })
+  assert.equal(hides.pageBundle(forward), 'com.google.Chrome')
+  for (const actionClass of ACTION_CLASSES) {
+    const refused = hides.evaluate({ ...page(hides), actionClass })
+    assert.deepEqual([refused.effect, refused.code, refused.retryable, refused.matchedRule, refused.reason, refused.heldAs, refused.unasked, refused.undecided],
+      ['deny', 'hidden_app', true, 'bundle:com.google.Chrome:hidden', again('com.google.Chrome', 'is hidden from agents'), 'com.google.Chrome', true, undefined], actionClass)
+  }
+  const error = refusalFor(hides.evaluate({ ...page(hides), actionClass: 'observe.ax' }))
+  assert.deepEqual([error.code, error.retryable, error.detail], ['hidden_app', true, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:hidden', reason: 'browser_unasked', heldAs: 'com.google.Chrome', unidentified: why, unasked: true }])
+  // A look-only browser of the family refuses input the same way, and lets the page be read.
+  const looks = new PolicyEngine({ bundles: { 'com.microsoft.edgemac': 'look' } })
+  const act = looks.evaluate({ ...page(looks), actionClass: 'act.background' })
+  assert.deepEqual([act.code, act.retryable, act.reason, refusalFor(act).detail?.reason], ['look_only', true, again('com.microsoft.edgemac', 'is look-only'), 'browser_unasked'])
+  assert.equal(looks.evaluate({ ...page(looks), actionClass: 'observe.ax' }).effect, 'allow')
+
+  // With no rule on a browser of the family the page is under the rule of the app that listens. That app has none
+  // here, so the page is used, and nothing waits on a browser that may never say. A rule on an app that neither
+  // listens nor is of the family has no part in it.
+  const none = new PolicyEngine({ bundles: { 'com.example.notes': 'hidden' } })
+  assert.equal(none.pageBundle(forward), UNIDENTIFIED_BROWSER)
+  assert.deepEqual((['observe.ax', 'act.background'] as const).map(actionClass => none.evaluate({ ...page(none), actionClass }).effect), ['allow', 'allow'])
+  // With a rule on the app that listens, that rule: look-only refuses input, to be sent again, and the page is read.
+  const tunnel = new PolicyEngine({ bundles: { 'com.example.tunnel': 'look' } })
+  assert.equal(tunnel.pageBundle(forward), 'com.example.tunnel')
+  const held = tunnel.evaluate({ ...page(tunnel), actionClass: 'act.background' })
+  assert.deepEqual([held.code, held.retryable, held.reason], ['look_only', true, again('com.example.tunnel', 'is look-only')])
+  assert.equal(tunnel.evaluate({ ...page(tunnel), actionClass: 'observe.ax' }).effect, 'allow')
+  // An app that is hidden by default and listens hides the page, whatever the file says of that app.
+  const vault = new PolicyEngine({ bundles: { 'com.1password.1password': 'drive' } })
+  const hidden = vault.evaluate({ caller: agent, bundle: vault.pageBundle({ listeners: ['com.1password.1password'] }), unidentified: why, unasked: true, actionClass: 'observe.ax', userActive: false })
+  assert.deepEqual([hidden.code, hidden.retryable, hidden.matchedRule, hidden.reason], ['hidden_app', true, 'default:com.1password.1password:hidden', again('1Password', 'is hidden from agents')])
+
+  // A person who is asked to approve reads the same, without being told to send anything again.
+  const asked: ApprovalRequest[] = []
+  const prompting = new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt' } }, { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+  const answer = await prompting.authorize({ ...page(prompting), actionClass: 'act.background' })
+  assert.deepEqual([answer.effect, asked.map(r => r.reason)], ['allow', [until('com.google.Chrome', 'needs approval before it is driven')]])
+  // With nobody to ask, the call was not put to anyone: it can be sent again, as the browser's own rule may need
+  // no approval. What a person refused is not sent again.
+  const nobody = new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt' } })
+  const unput = refusalFor(await nobody.authorize({ ...page(nobody), actionClass: 'act.background' }))
+  assert.deepEqual([unput.code, unput.retryable, unput.message, unput.detail], ['approval_unavailable', true, `${until('com.google.Chrome', 'needs approval before it is driven')}, and nothing is set up to ask`,
+    { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:prompt', reason: 'browser_unasked', heldAs: 'com.google.Chrome', unidentified: why, unasked: true }])
+  const refusing = new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt' } }, { approvals: { requestApproval: async () => ({ approved: false }) } })
+  const refused = refusalFor(await refusing.authorize({ ...page(refusing), actionClass: 'act.background' }))
+  assert.deepEqual([refused.code, refused.retryable, refused.detail?.reason, refused.detail?.unasked], ['approval_denied', undefined, undefined, true])
+  // The same rule on a browser that has told, with nobody to ask: a plain refusal, as before.
+  const plain = refusalFor(await nobody.authorize({ caller: agent, bundle: 'com.google.Chrome', actionClass: 'act.background', userActive: false }))
+  assert.deepEqual([plain.code, plain.retryable, plain.detail], ['approval_unavailable', undefined, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:prompt' }])
+  // What the profile denies stays a plain no, and once the browser has told, the same rule reads as for any app.
+  const readonly = withProfile('readonly')
+  const denied = readonly.evaluate({ ...page(readonly), actionClass: 'act.background' })
+  assert.deepEqual([denied.code, denied.retryable, denied.unasked], ['policy_denied', undefined, undefined])
+  const told = hides.evaluate({ caller: agent, bundle: 'com.google.Chrome', actionClass: 'observe.ax', userActive: false })
+  assert.deepEqual([told.code, told.retryable, told.reason, refusalFor(told).detail], ['hidden_app', undefined, 'com.google.Chrome is hidden from agents', { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:hidden' }])
+})
+
+test('a page whose browser lookup has not told is refused, to be sent again: an app hidden by default may be the one that serves it, and so may one the user wrote a rule for', async () => {
+  const why = 'the listening process could not be read: /usr/sbin/lsof did not answer in time'
+  const page = { caller: agent, bundle: UNIDENTIFIED_BROWSER, unidentified: why, undecided: true as const, userActive: false }
+  const again = (whose: string) => `the browser that serves this page is not identified yet (${why}), and ${whose}. The call was not made: send it again`
+  const ruled = (app: string) => again(`the rule for ${app} may be the page's own`)
+  const floor = again('an app that is hidden by default may be the one that serves it')
+  const verdict = (engine: PolicyEngine, actionClass: ActionClass, request: object = {}) => { const d = engine.evaluate({ ...page, ...request, actionClass }); return d.effect === 'allow' ? 'allow' : d.code }
+  const rules = (engine: PolicyEngine, request: object = {}) => ACTION_CLASSES.map(c => engine.evaluate({ ...page, ...request, actionClass: c }).matchedRule)
+  const every = (rule: string) => ACTION_CLASSES.map(() => rule)
+
+  // The apps hidden by default are a floor under every policy: no rule in the file, a rule on a browser of the family,
+  // a rule that restricts nothing, a profile that allows everything. One of those apps may serve the page, and a
+  // hidden app is refused every call, so every call waits for the answer.
+  for (const engine of [new PolicyEngine(), new PolicyEngine({ bundles: { 'com.google.Chrome': 'drive', 'com.example.notes': 'drive' } }), withProfile('unattended')]) {
+    assert.deepEqual(ACTION_CLASSES.map(c => verdict(engine, c)), every('unavailable'))
+    assert.deepEqual(rules(engine), every('undecided:default:hidden'))
+  }
+  const refused = new PolicyEngine().evaluate({ ...page, actionClass: 'observe.ax' })
+  assert.deepEqual([refused.effect, refused.code, refused.retryable, refused.matchedRule, refused.reason], ['deny', 'unavailable', true, 'undecided:default:hidden', floor])
+  assert.deepEqual([refused.heldAs, refused.unidentified, refused.undecided], [undefined, why, true])
+  const error = refusalFor(refused)
+  assert.deepEqual([error.code, error.retryable, error.detail], ['unavailable', true, { profile: 'concurrent', matchedRule: 'undecided:default:hidden', reason: 'browser_undecided', unidentified: why, undecided: true }])
+  // No rule in the file opens the floor for a page nobody can place, not even one that opens every app on the list.
+  const opened = new PolicyEngine({ bundles: Object.fromEntries(Object.keys(HIDDEN_DEFAULTS).map(bundle => [bundle, 'drive'])) })
+  assert.deepEqual(rules(opened), every('undecided:default:hidden'))
+
+  // A rule the user wrote for an app outside the family is named where it is the one that decides the call: a rule
+  // that hides the app decides every call, one that makes it look-only or asks first decides an act.
+  const hides = new PolicyEngine({ bundles: { 'com.example.notes': 'hidden' } })
+  const hidden = hides.evaluate({ ...page, actionClass: 'observe.ax' })
+  assert.deepEqual([hidden.code, hidden.retryable, hidden.matchedRule, hidden.reason], ['unavailable', true, 'undecided:com.example.notes:hidden', ruled('com.example.notes')])
+  assert.deepEqual(rules(hides), every('undecided:com.example.notes:hidden'))
+  for (const access of ['look', 'prompt'] as const) {
+    const engine = new PolicyEngine({ bundles: { 'com.example.notes': access } })
+    const own = `undecided:com.example.notes:${access}`
+    assert.deepEqual(rules(engine), ['undecided:default:hidden', 'undecided:default:hidden', 'undecided:default:hidden', own, own, own, own], access)
+    assert.deepEqual(ACTION_CLASSES.map(c => verdict(engine, c)), every('unavailable'), access)
+  }
+  // One of the apps hidden by default that the policy names is the user's rule, and is named.
+  assert.equal(new PolicyEngine({ bundles: { 'com.1password.1password': 'hidden' } }).evaluate({ ...page, actionClass: 'observe.ax' }).reason, ruled('1Password'))
+
+  // The strictest rule of the user's that decides the call is the one named, and a rule no stricter than the one the page is held to is none.
+  const two = new PolicyEngine({ bundles: { 'com.example.notes': 'prompt', 'com.example.ledger': 'look' } })
+  assert.equal(two.evaluate({ ...page, actionClass: 'act.background' }).matchedRule, 'undecided:com.example.ledger:look')
+  const held = new PolicyEngine({ bundles: { 'com.google.Chrome': 'look', 'com.example.notes': 'look', 'com.example.ledger': 'prompt' } })
+  // The rule the page is held to decides what it forbids, as it does for any unidentified page. It says the lookup may yet tell otherwise.
+  const byHold = held.evaluate({ ...page, bundle: 'com.google.Chrome', actionClass: 'act.background' })
+  assert.deepEqual([byHold.code, byHold.matchedRule, byHold.heldAs, byHold.undecided, byHold.retryable], ['look_only', 'bundle:com.google.Chrome:look', 'com.google.Chrome', true, true])
+  assert.deepEqual(refusalFor(byHold).detail, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look', reason: 'browser_undecided', heldAs: 'com.google.Chrome', unidentified: why, undecided: true })
+  // What it would allow, a read, still waits: the floor is stricter than look-only.
+  assert.deepEqual([verdict(held, 'observe.ax', { bundle: 'com.google.Chrome' }), held.evaluate({ ...page, bundle: 'com.google.Chrome', actionClass: 'observe.ax' }).matchedRule], ['unavailable', 'undecided:default:hidden'])
+
+  // What the profile denies whoever serves the page stays a plain no.
+  const readonly = withProfile('readonly', { bundles: { 'com.example.notes': 'hidden' } })
+  assert.deepEqual([verdict(readonly, 'act.background'), verdict(readonly, 'observe.ax')], ['policy_denied', 'unavailable'])
+
+  // Nobody is asked to approve an act that the rule may forbid, and the audit trail says what was waited for.
+  const asked: ApprovalRequest[] = []
+  const trail: AuditEntry[] = []
+  const prompting = new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt', 'com.example.notes': 'look' } }, { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } }, audit: { record: entry => { trail.push(entry) } } })
+  const answer = await prompting.authorize({ ...page, bundle: 'com.google.Chrome', actionClass: 'act.background' })
+  assert.deepEqual([answer.effect, answer.code, asked.length], ['deny', 'unavailable', 0])
+  assert.deepEqual([trail[0]!.effect, trail[0]!.detail?.code, trail[0]!.detail?.matchedRule, trail[0]!.detail?.unidentified, trail[0]!.detail?.undecided], ['deny', 'unavailable', 'undecided:com.example.notes:look', why, true])
+
+  // A lookup that has told is not waited for: with an answer, the same rules decide as they always did, the floor
+  // included, which then hides the apps on its list and no page that is not theirs.
+  const { undecided: _open, ...told } = page
+  assert.deepEqual([hides.evaluate({ ...told, actionClass: 'act.background' }).effect, new PolicyEngine().evaluate({ ...told, actionClass: 'observe.ax' }).effect, byHold.reason, held.evaluate({ ...told, bundle: 'com.google.Chrome', actionClass: 'act.background' }).retryable],
+    ['allow', 'allow', `the browser that serves this page could not be identified (${why}), so the page is held to the rule for com.google.Chrome, which is look-only`, undefined])
 })
