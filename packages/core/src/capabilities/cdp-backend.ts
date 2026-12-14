@@ -286,12 +286,16 @@ const SECRET_FIELD = `(() => {
   return e => kept.has(e) || e.type === 'password' || (e.value !== undefined && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
 })()`
 
+// A progress bar can have a numeric value, including zero. Never stringify arbitrary control objects.
+const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value === 'number' ? String(value) : ''`
+
 /** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
 const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
 
 /** Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. */
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
+  const valueText = ${PAGE_VALUE};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
   const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : el.value, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
@@ -313,7 +317,7 @@ const LOCATE = `(q => {
   if (!el) return null;
   let r = el.getBoundingClientRect();
   if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { el.scrollIntoView({ block: 'center', inline: 'center' }); r = el.getBoundingClientRect(); }
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : el.value) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : valueText(el.value)) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
 })`
 
 /**
@@ -330,6 +334,7 @@ const LOCATE = `(q => {
  */
 const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
+  const valueText = ${PAGE_VALUE};
   const tags = ${ROLE_TAGS};
   const bytes = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; } else n += 3; } return n; };
   const role = o.role ? String(o.role).replace(/^AX/, '').toLowerCase() : '';
@@ -342,7 +347,7 @@ const OUTLINE = `(o => {
     if (!(r.width > 0 && r.height > 0)) continue;
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
-    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : e.value) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
+    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
     if (typeof o.exactName === 'string' && name !== o.exactName) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;

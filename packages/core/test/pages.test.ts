@@ -234,6 +234,15 @@ test('autocomplete marks a field with a value of its own and not editable text, 
   assert.deepEqual([(await page.locate({ name: 'Code' }))?.tag, (await page.locate({ name: 'Code' }))?.text], ['textarea', ''])
 })
 
+test('progress values can be read and located without losing the rest of the page', async () => {
+  for (const value of [50, 0]) {
+    const bar = Object.assign(field({ role: 'progressbar', title: 'Loading' }), { tagName: 'PROGRESS', value })
+    const page = formPage([bar, field({ placeholder: 'Passenger' }, 'Ada Lark')])
+    assert.deepEqual((await page.outline()).text.split('\n'), [`progressbar "${value}" 10,10 200x24`, 'input "Ada Lark" 10,40 200x24'])
+    assert.equal((await page.locate({ name: 'Loading' }))?.text, String(value))
+  }
+})
+
 // A control the page builds can keep a value of any type. With a credential autocomplete it is a credential field
 // whatever the type: withheld, and no reason for the read of the whole page to fail.
 for (const [shape, value, word] of [['a number', 481516, 'filled'], ['an array', ['4', '8', '1'], 'filled'], ['a String object', new String('481516'), 'filled'], ['null', null, 'empty']] as const) {
