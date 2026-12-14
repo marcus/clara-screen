@@ -1066,8 +1066,10 @@ export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream 
 /** A command line that cannot be read. The exit status is 2. */
 export class OptionError extends Error {}
 
-/** The runtime's options, each with a value: all the server takes, and what every command of the CLI does. */
+/** The runtime's options, each with a value: what the server takes, and every command of the CLI. */
 export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'surface', 'audit', 'shots-file']
+/** All the server takes: those and, after them, one that the server alone reads. The mcp command lists such a one as its own. */
+export const SERVER_OPTIONS: readonly string[] = [...RUNTIME_OPTIONS]
 
 /** `--name value` and `--name=value` runtime options, wherever they are on a command line. A value its option does not take is an OptionError. */
 export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
@@ -1118,11 +1120,11 @@ export function serverOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     names.push(name)
     if (eq > 0) continue
-    if (argv[i + 1] === undefined && RUNTIME_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
+    if (argv[i + 1] === undefined && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
     i++
   }
-  const { stray, more } = strayKeys(names, RUNTIME_OPTIONS)
-  if (stray.length) throw new OptionError(`the server does not take ${stray.map(([name, near]) => near ? `--${name} (did you mean --${near}?)` : `--${name}`).join(', ')}${more ? ` and ${more} more` : ''}. It takes ${RUNTIME_OPTIONS.map(name => `--${name}`).join(', ')}`)
+  const { stray, more } = strayKeys(names, SERVER_OPTIONS)
+  if (stray.length) throw new OptionError(`the server does not take ${stray.map(([name, near]) => near ? `--${name} (did you mean --${near}?)` : `--${name}`).join(', ')}${more ? ` and ${more} more` : ''}. It takes ${SERVER_OPTIONS.map(name => `--${name}`).join(', ')}`)
   return runtimeOptionsFromArgv(argv)
 }
 
@@ -1130,7 +1132,7 @@ export function serverOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
 export const SERVER_USAGE = `Usage: clara-screen-mcp [options]
 
 Serves the Clara Screen tools to an MCP client on stdio. Each option takes a value:
-${RUNTIME_OPTIONS.map(name => `--${name}`).join(', ')}
+${SERVER_OPTIONS.map(name => `--${name}`).join(', ')}
 Run clara-screen help for what each one is.`
 
 if (import.meta.main) {

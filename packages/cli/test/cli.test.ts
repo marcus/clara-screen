@@ -17,7 +17,7 @@ import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, 
 import type { HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, RUNTIME_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -2520,7 +2520,7 @@ test('a word a command does not take, a value on a switch and an aim given twice
 })
 
 test('the server refuses a command line it cannot read: a misspelt option would serve under the default profile', async () => {
-  const takes = 'It takes --socket, --vla-url, --cdp-url, --cdp-window, --policy, --profile, --caller, --surface, --audit, --shots-file'
+  const takes = `It takes ${SERVER_OPTIONS.map(name => `--${name}`).join(', ')}`
   const refused = async (...argv: string[]) => { const result = await shell(MCP, argv); assert.deepEqual([result.code, result.stdout], [2, ''], argv.join(' ')); return result.stderr.trim() }
   assert.equal(await refused('--profle', 'readonly'), `clara-screen-mcp: the server does not take --profle (did you mean --profile?). ${takes}`)
   assert.equal(await refused('--profle=readonly', '--colour', 'red'), `clara-screen-mcp: the server does not take --profle (did you mean --profile?), --colour. ${takes}`)
@@ -2534,7 +2534,7 @@ test('the server refuses a command line it cannot read: a misspelt option would 
   // Asked for its help it prints it and stops, as a command does.
   const help = await shell(MCP, ['--help'])
   assert.deepEqual([help.code, help.stdout, help.stderr], [0, SERVER_USAGE + '\n', ''])
-  assert.ok(RUNTIME_OPTIONS.every(name => SERVER_USAGE.includes(`--${name}`)))
+  assert.ok(SERVER_OPTIONS.every(name => SERVER_USAGE.includes(`--${name}`)))
   // A profile there is none of was refused already, with exit 1.
   const unknown = await shell(MCP, ['--profile', 'readonli'])
   assert.deepEqual([unknown.code, unknown.stdout, unknown.stderr.trim()], [1, '', 'clara-screen-mcp: no profile named readonli'])
@@ -2548,14 +2548,17 @@ test('the server refuses a command line it cannot read: a misspelt option would 
   assert.deepEqual([shown.caller, shown.profile.name, shown.source, await exited], ['tester', 'readonly', 'default', 0])
 })
 
-test('every option the runtime reads is one the server and the commands take: a new one goes in RUNTIME_OPTIONS', () => {
-  // The names are read off the source of the one function that reads them: an option added there and not to the
-  // list would be read by nothing, because the server and every command refuse an option the list does not have.
+test('every option the runtime reads is one the server takes, and every command too unless the server alone reads it', () => {
+  // The names are read off the source of the one function that reads them: an option added there and to no list
+  // would be read by nothing, because the server and every command refuse an option they do not list.
   const source = readFileSync(MCP, 'utf8')
   const reads = source.slice(source.indexOf('export function runtimeOptionsFromArgv('), source.indexOf('export function serverOptionsFromArgv('))
   const names = [...reads.matchAll(/case '([a-z-]+)':/g)].map(match => match[1]!).filter(name => name !== 'text')
   assert.ok(names.length >= 10, 'the function is where it was')
-  assert.deepEqual(names.sort(), [...RUNTIME_OPTIONS].sort(), 'an option runtimeOptionsFromArgv reads goes in RUNTIME_OPTIONS, and in the Options of the help')
+  assert.deepEqual(names.sort(), [...SERVER_OPTIONS].sort(), 'an option runtimeOptionsFromArgv reads goes in RUNTIME_OPTIONS and in the Options of the help, or in SERVER_OPTIONS when the server alone reads it')
+  // The server takes all that the commands do. What it alone reads, the mcp command lists as its own and no other command takes.
+  assert.deepEqual(SERVER_OPTIONS.slice(0, RUNTIME_OPTIONS.length), [...RUNTIME_OPTIONS])
+  assert.deepEqual(SERVER_OPTIONS.slice(RUNTIME_OPTIONS.length), [...COMMAND_OPTIONS.mcp!], 'an option of the server alone goes in SERVER_OPTIONS in packages/cli/src/mcp.ts, and beside mcp in COMMAND_OPTIONS in packages/cli/src/cli.ts')
 })
 
 test('a policy file with a key it does not take stops the command and the server, naming the key', async () => {
@@ -2596,7 +2599,7 @@ test('a policy file with a key it does not take stops the command and the server
 test('the help names every option a command takes, and none that no command does', async () => {
   const help = (await run('help')).out
   const named = new Set([...help.matchAll(/--([a-z][a-z-]*)/g)].map(match => match[1]!))
-  const everywhere = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'surface', 'audit', 'shots-file', 'compact', 'help']
+  const everywhere = [...RUNTIME_OPTIONS, 'compact', 'help']
   const installer = ['harness', 'all', 'list', 'dry-run', 'force', 'home', 'json']
   for (const [command, options] of Object.entries(COMMAND_OPTIONS)) for (const option of options) assert.ok(named.has(option), `${command} --${option} is not in the help`)
   for (const option of everywhere) assert.ok(named.has(option), `--${option} is not in the help`)
