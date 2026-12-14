@@ -235,7 +235,7 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.match(JSON.stringify({ error: stuck.toJSON() }), /^\{"error":\{"code":"unavailable","message":"unsupported_action: .*"retryable":false,"detail":\{"reason":"unsupported_action","helper":true/)
   // A sentence that already has the reason's words says them once, and the reason still leads the detail. The words
   // of a reason are its own with spaces: `not_settable` is said by "is not settable".
-  const said = 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys'
+  const said = 'the element refused the value (AXValue is not settable); nothing was written. Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it'
   const readOnly = refusalFromHelper({ error: 'failed', detail: said, retryable: false, reason: 'not_settable' })
   assert.deepEqual([readOnly.code, readOnly.message, readOnly.retryable, Object.keys(readOnly.detail!)[0], readOnly.detail?.reason], ['unavailable', said, false, 'reason', 'not_settable'])
   const greyed = refusalFromHelper({ error: 'failed', detail: 'e3 (button "OK") is disabled; nothing was done', retryable: false, reason: 'disabled' })
