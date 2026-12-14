@@ -14,6 +14,7 @@ import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backen
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
+import { countingSent } from '../capabilities/sent.ts'
 import { fieldHolds } from '../capabilities/ax-backend.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
@@ -437,13 +438,21 @@ export class IntentRouter {
     return pool.filter(s => steps.includes(s))
   }
 
-  async run(intent: Intent, ctx: CheckedRoute = {}): Promise<IntentResult & { verification?: Verification }> {
+  /**
+   * Runs an intent through its routes. The result says `sent`: whether any of them put input into the app, counted
+   * as the input is written (capabilities/sent.ts) and not read off what the last route answered.
+   */
+  run(intent: Intent, ctx: CheckedRoute = {}): Promise<IntentResult & { verification?: Verification }> {
+    return countingSent(said => this.routed(intent, ctx, said))
+  }
+
+  private async routed(intent: Intent, ctx: CheckedRoute, said: () => boolean): Promise<IntentResult & { verification?: Verification }> {
     const started = this.now()
     const attempts: RouteAttempt[] = [], skipped: RouteSkip[] = []
     const strategy = intent.strategy ?? 'auto'
     let verification: Verification | undefined
     const finish = (result: Partial<IntentResult> & { ok: boolean }): IntentResult => ({
-      verb: intent.verb, triedBackends: attempts.map(a => a.backend), attempts, skipped, elapsedMs: this.now() - started, ...result, ...(verification ? { verification } : {}),
+      verb: intent.verb, triedBackends: attempts.map(a => a.backend), attempts, skipped, elapsedMs: this.now() - started, ...result, sent: said(), ...(verification ? { verification } : {}),
     })
 
     const bad = this.invalid(intent)

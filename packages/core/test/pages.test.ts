@@ -1292,6 +1292,7 @@ test('a stop reaches input in flight on a page: text ends at its next character 
     await assert.rejects(session.during(() => session.act(agent, { act: 'type', window, text: 'north pier', target: { point: { x: 60, y: 22 } } }), cancel.signal), (error: unknown) => {
       assert.ok(error instanceof ScreenRefusal, `${how}: ${String(error)}`)
       assert.deepEqual([error.code, error.retryable, error.detail], ['stopped', false, { reason, method: KEY, typedChars: 3, pressesSent: 1, releasesSent: 1 }], how)
+      assert.equal(error.sent, true, how)
       assert.doesNotMatch(error.message, /may have reached the page/, how)
       return true
     })
@@ -1307,8 +1308,11 @@ test('a stop reaches input in flight on a page: text ends at its next character 
     const session = new DesktopSession({ registry, userActive: () => false })
     const input = () => heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))
     // An intent's route over DevTools: the stop comes as the pointer moves to the button, and the press is not sent.
+    // The pointer moved and nothing was pressed, so no input went out, and the intent says so beside a stop that is
+    // not one to send again.
     const routed = await session.intent(agent, { verb: 'click', window, target: { selector: '#book' }, strategy: 'cdp' })
     assert.deepEqual([routed.ok, routed.error?.code, routed.error?.retryable, routed.error?.detail?.reason, routed.triedBackends, input()], [false, 'stopped', retryable, reason, ['cdp'], ['mouseMoved']], how)
+    assert.equal(routed.sent, false, how)
     // And nothing of that caller reaches the page afterwards, by an act, a DevTools method or an intent.
     const code = (run: Promise<unknown>) => run.then(() => 'ok', (error: unknown) => error instanceof ScreenRefusal ? `${error.code} ${error.detail?.reason}` : String(error))
     assert.deepEqual([
@@ -1329,6 +1333,7 @@ test('a stop reaches input in flight on a page: text ends at its next character 
   const set = await session.intent(agent, { verb: 'set_field', window, target: { selector: '#name' }, text: 'Bo Reed', strategy: 'cdp' })
   assert.deepEqual([set.ok, set.error?.code, set.error?.retryable, set.error?.detail, heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))],
     [false, 'stopped', false, { reason: 'agent_stopped', pressesSent: 1, releasesSent: 1, typedChars: 0 }, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+  assert.equal(set.sent, true, 'the click went out')
   await session.close()
   // A scroll that looks for text, stopped as the page takes its first step: the step moved the page, the next is not
   // sent, and the refusal says how many went out.
@@ -1339,6 +1344,7 @@ test('a stop reaches input in flight on a page: text ends at its next character 
   const sought = await looking.intent(agent, { verb: 'scroll_until', window: shelf.attachCdp(list.page), targetText: 'Sailing 21:10', strategy: 'cdp' })
   assert.deepEqual([sought.ok, sought.error?.code, sought.error?.retryable, sought.error?.detail, list.heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))],
     [false, 'stopped', false, { reason: 'agent_stopped', steps: 1 }, ['mouseWheel']])
+  assert.equal(sought.sent, true, 'the first step of the wheel went out')
   await looking.close()
 })
 
@@ -1356,17 +1362,18 @@ test('a stop that ends a drag on a page once its button is down says that the bu
     const error = await session.during(() => session.act(agent, { ...drag, window: registry.attachCdp(page) }), cancel.signal).then(() => undefined, (thrown: unknown) => thrown)
     await session.close()
     assert.ok(error instanceof ScreenRefusal, `${how}: ${String(error)}`)
-    return [error.code, error.retryable, error.detail, sockets[0]!.sent.filter(call => call.method === 'Input.dispatchMouseEvent').map(call => `${call.params.type} ${call.params.x}`)]
+    return [error.code, error.retryable, error.sent, error.detail, sockets[0]!.sent.filter(call => call.method === 'Input.dispatchMouseEvent').map(call => `${call.params.type} ${call.params.x}`)]
   }
   const mouse = (type: string, buttons: number, nth: number) => { let seen = 0; return (call: PageCall) => call.method === 'Input.dispatchMouseEvent' && call.params.type === type && call.params.buttons === buttons && ++seen === nth }
   // The stop comes as the page takes the fourth move with the button down, at 50 of the way from 10 to 130. The
   // button comes up there: a shorter drag than was asked for, which the refusal says went out.
   const short = ['mouseMoved 10', 'mousePressed 10', 'mouseMoved 20', 'mouseMoved 30', 'mouseMoved 40', 'mouseMoved 50', 'mouseReleased 50']
-  assert.deepEqual(await run('Stop on the agent', mouse('mouseMoved', 1, 4)), ['stopped', false, { reason: 'agent_stopped', pressesSent: 1, releasesSent: 1 }, short])
+  assert.deepEqual(await run('Stop on the agent', mouse('mouseMoved', 1, 4)), ['stopped', false, true, { reason: 'agent_stopped', pressesSent: 1, releasesSent: 1 }, short])
   // A cancel says of itself that its call may be made again. Not this one: the page has had a drag of it.
-  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 1, 4)), ['stopped', false, { reason: 'cancelled', pressesSent: 1, releasesSent: 1 }, short])
-  // One that comes as the pointer moves to where the drag starts, before the button goes down, wrote no press: it is the cancel as it is.
-  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 0, 1)), ['stopped', true, { reason: 'cancelled' }, ['mouseMoved 10']])
+  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 1, 4)), ['stopped', false, true, { reason: 'cancelled', pressesSent: 1, releasesSent: 1 }, short])
+  // One that comes as the pointer moves to where the drag starts, before the button goes down, wrote no press: it is
+  // the cancel as it is, and it says that no input went out.
+  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 0, 1)), ['stopped', true, false, { reason: 'cancelled' }, ['mouseMoved 10']])
 })
 
 test('the session reports a dialog on the act that raised it, lists it, refuses the page until it is answered, and counts the answer as input', async () => {
@@ -1378,7 +1385,7 @@ test('the session reports a dialog on the act that raised it, lists it, refuses 
   const dialog = { type: 'confirm', message: 'Cancel the booking?' }
 
   const click = await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } } })
-  assert.deepEqual(click, { methodUsed: 'cdp', raw: {}, dialog, pressesSent: 1, releasesSent: 1 })
+  assert.deepEqual(click, { methodUsed: 'cdp', raw: {}, dialog, pressesSent: 1, releasesSent: 1, sent: true })
   // Listed with the page, which keeps the title and the size it last gave.
   assert.deepEqual(await session.windows(agent), [{ window, frame: { x: 0, y: 0, width: 800, height: 600 }, bundle: 'com.example.harbor', app: 'CDP page', title: 'Ferry booking', dialog, onScreen: true }])
 
@@ -1404,7 +1411,7 @@ test('the session reports a dialog on the act that raised it, lists it, refuses 
   assert.deepEqual(socket.calls(), [])
 
   const answered = await session.act(agent, { act: 'dialog', window, name: 'dismiss' })
-  assert.deepEqual(answered, { methodUsed: 'cdp', raw: {}, answered: { ...dialog, accepted: false } })
+  assert.deepEqual(answered, { methodUsed: 'cdp', raw: {}, answered: { ...dialog, accepted: false }, sent: true })
   assert.deepEqual((await session.windows(agent))[0]?.dialog, undefined)
   assert.equal(await code(session.act(agent, { act: 'dialog', window, name: 'dismiss' })), 'bad_request', 'there is none to answer now')
 
@@ -1477,7 +1484,7 @@ test('an act that a dialog ends says how far it got: whole beside the dialog, in
   await assert.rejects(typing(keyDown('o')).typed, endedPartWay({ ...aim, typedChars: 2 }))
   await assert.rejects(typing(keyDown('d')).typed, endedPartWay({ ...aim, typedChars: 7 }))
   const sent = typing(keyDown('Enter'))
-  assert.deepEqual(await sent.typed, { methodUsed: 'cdp', raw: {}, dialog: SAVED, ...aim, typedChars: 7, confirmed: 'return' })
+  assert.deepEqual(await sent.typed, { methodUsed: 'cdp', raw: {}, dialog: SAVED, ...aim, typedChars: 7, confirmed: 'return', sent: true })
   assert.deepEqual(lines(sent.trail), [['ok', undefined]])
 
   // Three key combinations, the second of which a dialog ends.
@@ -1485,9 +1492,9 @@ test('an act that a dialog ends says how far it got: whole beside the dialog, in
   await assert.rejects(keys.session.act(agent, { act: 'keys', window: keys.window, keys: ['tab', 'cmd+s', 'return'] }), endedPartWay({ combosSent: 2 }))
   // All of them, and a scroll, which is one piece of input.
   const all = watched(dialogAt(keyDown('s')))
-  assert.deepEqual(await all.session.act(agent, { act: 'keys', window: all.window, keys: ['tab', 'cmd+s'] }), { methodUsed: 'cdp', raw: {}, dialog: SAVED, combosSent: 2 })
+  assert.deepEqual(await all.session.act(agent, { act: 'keys', window: all.window, keys: ['tab', 'cmd+s'] }), { methodUsed: 'cdp', raw: {}, dialog: SAVED, combosSent: 2, sent: true })
   const wheel = watched(dialogAt(mouseEvent('mouseWheel')))
-  assert.deepEqual(await wheel.session.act(agent, { act: 'scroll', window: wheel.window, target: at, dy: 3 }), { methodUsed: 'cdp', raw: {}, dialog: SAVED })
+  assert.deepEqual(await wheel.session.act(agent, { act: 'scroll', window: wheel.window, target: at, dy: 3 }), { methodUsed: 'cdp', raw: {}, dialog: SAVED, sent: true })
 
   // An intent's route over DevTools can be several pieces of input too. A field is clicked and then given its text:
   // a dialog that the click raises keeps the text out, and the intent says that the click went out and the text did not.

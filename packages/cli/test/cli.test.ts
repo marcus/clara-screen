@@ -140,6 +140,8 @@ test('help, version and tools need no helper, and a bad command line exits 2', a
   for (const word of ['intent <click|drag|set_field|menu|scroll_until|choose>', 'intent choose --target "Deck" --text "Upper deck"', 'act action --name choose --text "Upper deck"', 'set_field does not set one']) assert.ok(help.out.includes(word), word)
   // What choose promises is in the help: already means that nothing was sent, a list read in part is not a miss, and one approval covers a route.
   for (const word of ['nothing was sent)', 'error.detail.reason is options_unread', 'not_found with candidates', 'One approval per route covers what the route', 'a focus, the keys, the presses, a click and the Escape']) assert.ok(help.out.includes(word), word)
+  // And what an act and an intent say of their input: on the reply, and on a refusal.
+  for (const word of ['sent on the reply, and error.sent on a refusal, say whether any input went into the app', 'true or no sent means read the window first']) assert.ok(help.out.includes(word), word)
   assert.equal((await run('--help')).code, 0)
   assert.match((await run('version')).out, /^\d+\.\d+\.\d+$/)
   const tools = await run('tools', '--compact')
@@ -401,6 +403,9 @@ test('with no helper, health still answers and screen commands fail with a struc
   assert.deepEqual([windows.code, windows.json.error.code], [1, 'unavailable'])
   const intent = await run(...OFF, 'intent', 'click', '--window', '11', '--target', 'Save')
   assert.deepEqual([intent.code, intent.json.ok, intent.json.error.code, intent.json.triedBackends], [1, false, 'unavailable', []])
+  // An act and an intent that were refused say that nothing was sent, where a command prints them.
+  const act = await run(...OFF, 'act', 'press', '--window', '11', '--target', 'e3')
+  assert.deepEqual([act.code, act.json.error.code, act.json.error.sent, intent.json.sent, 'sent' in windows.json.error], [1, 'unavailable', false, false, false])
   const vla = await run(...OFF, 'vla', '--window', '11', '--instruction', 'Click "Save"')
   assert.equal(vla.code, 1)
 })
@@ -741,7 +746,7 @@ async function lossyHelper(lose: (m: { op: string; act?: string }) => boolean = 
 
 test('an act whose reply was lost comes out of the CLI, of MCP and of a batch step as not safe to send again', async () => {
   const helper = await lossyHelper()
-  const lost = { code: 'unavailable', message: 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again', retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } }
+  const lost = { code: 'unavailable', message: 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again', retryable: false, sent: true, detail: { reason: 'delivery_unknown', op: 'act' } }
   const socket = ['--socket', helper.path, '--policy', POLICY]
   try {
     const act = await run(...socket, 'act', 'type', '--window', '11', '--text', 'Harbour Island', '--compact')
@@ -2330,18 +2335,21 @@ test('an agent the person stopped is told so by every tool that changes somethin
   // Stop on the agent's pill: the helper drops its leases and tells every client.
   helper.emit({ event: 'agent_stop', agent: 'tester', leases: helper.of('lease_set').map(l => l.lease) })
   const stopped = { code: 'stopped', message: 'The user stopped tester. It sends no input until the user re-arms screen control or this client is restarted', retryable: false, detail: { reason: 'agent_stopped' } }
+  // An act says of its refusal that no input went out, between retryable and detail.
+  const unsent = { code: stopped.code, message: stopped.message, retryable: false, sent: false, detail: stopped.detail }
   for (const [name, args] of [
     ['desktop_act', type], ['desktop_lease', { action: 'hold', window: 11 }], ['desktop_window', { window: 11, x: 5 }],
     ['desktop_clipboard', { action: 'write', text: 'x' }], ['desktop_clipboard', { action: 'read' }], ['desktop_clipboard', { action: 'copy', window: 11 }],
     ['desktop_open', ledger], ['desktop_open', { ...ledger, activate: true }], ['desktop_quit', ledger],
   ] as const) {
     const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
-    assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error: stopped }) }], structuredContent: { error: stopped }, isError: true }, `${name} ${JSON.stringify(args)}`)
+    const error = name === 'desktop_act' ? unsent : stopped
+    assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error }) }], structuredContent: { error }, isError: true }, `${name} ${JSON.stringify(args)}`)
   }
   const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; error: unknown }
   assert.deepEqual([intent.ok, intent.error, toolFailed('desktop_intent', intent)], [false, stopped, true])
   const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: type }, { tool: 'desktop_act', args: type }] }) as { failedAt: number; results: { ok: boolean; error: unknown }[] }
-  assert.deepEqual([batch.failedAt, batch.results.map(r => [r.ok, r.error]), toolFailed('desktop_batch', batch)], [0, [[false, stopped]], true])
+  assert.deepEqual([batch.failedAt, batch.results.map(r => [r.ok, r.error]), toolFailed('desktop_batch', batch)], [0, [[false, unsent]], true])
   for (const call of [toolCall(['act', 'type'], { window: '11', text: 'hello' }), toolCall(['clipboard', 'write'], { text: 'x' }), toolCall(['open', 'Ledger'], {}), toolCall(['quit', 'Ledger'], {})]) {
     await assert.rejects(callTool(rt, call.name, call.args), refusedAs('stopped'), call.name)
   }
@@ -2366,7 +2374,8 @@ test('an agent the person stopped is told so by every tool that changes somethin
   const act = { tool: 'desktop_act', args: type }
   const steps = [act, act, { tool: 'desktop_ax', args: { window: 11 } }, { tool: 'desktop_open', args: ledger }, { tool: 'desktop_clipboard', args: { action: 'write', text: 'x' } }, { tool: 'desktop_quit', args: ledger }, act]
   const cut = await callTool(unattended, 'desktop_batch', { continueOnError: true, steps }) as { failedAt: number; results: { ok: boolean; error?: unknown }[] }
-  assert.deepEqual([cut.failedAt, cut.results.map(r => r.ok ? 'ok' : r.error)], [1, ['ok', stopped, 'ok', stopped, stopped, stopped, stopped]])
+  // The two acts say that nothing went out: the one in flight by what the helper answered, the last one before it was sent.
+  assert.deepEqual([cut.failedAt, cut.results.map(r => r.ok ? 'ok' : r.error)], [1, ['ok', unsent, 'ok', stopped, stopped, stopped, unsent]])
   assert.deepEqual([midway.of('act').length, midway.of('clipboard'), launched], [2, [], []])
   await unattended.session.close()
 
@@ -4403,7 +4412,7 @@ test('a state verb that found nothing to do says already with the state it read,
   for (const requireEffect of [true, 'changed', undefined]) {
     const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ ...check, requireEffect }, type] }) as any
     assert.deepEqual([batch.ok, batch.completed, batch.unverified], [true, 2, undefined], String(requireEffect))
-    assert.deepEqual(batch.results[0].result, { methodUsed: 'ax', effect: 'no_effect', already: true, checked: true })
+    assert.deepEqual(batch.results[0].result, { methodUsed: 'ax', effect: 'no_effect', already: true, checked: true, sent: false })
   }
   assert.equal(typed(), 3)
 
@@ -4450,7 +4459,7 @@ test('a state verb step that read back the state it names passes requireEffect: 
   for (const requireEffect of [true, 'changed', undefined]) {
     const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ ...verb('scroll_to'), requireEffect }, type] }) as any
     assert.deepEqual([batch.ok, batch.completed, batch.unverified], [true, 2, undefined], String(requireEffect))
-    assert.deepEqual(batch.results[0].result, { methodUsed: 'ax', effect: 'no_effect', visible: true })
+    assert.deepEqual(batch.results[0].result, { methodUsed: 'ax', effect: 'no_effect', visible: true, sent: true })
   }
   // The rule is the same for every state verb: the state it names was read back, whatever the effect says moved.
   const states: [name: string, field: string, want: boolean][] = [['check', 'checked', true], ['uncheck', 'checked', false],
@@ -4886,6 +4895,8 @@ test('a window another client holds is busy over MCP, in a batch and from the co
   // What the helper answers on its socket while another client (a second MCP server, another command line) holds window 11.
   const taken = { ok: false, error: 'not_leased', detail: 'window 11 is held by "Agent Z" through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 }
   const busy = { code: 'busy', message: taken.detail, retryable: true, detail: { reason: 'other_client', holder: 'Agent Z', holderId: 'agent-z', expiresInMs: 42_000 } }
+  // An act says of its refusal that no input went out, between retryable and detail.
+  const unsent = { code: busy.code, message: busy.message, retryable: true, sent: false, detail: busy.detail }
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)
   helper.request = async (op, fields = {}) => {
@@ -4896,13 +4907,14 @@ test('a window another client holds is busy over MCP, in a batch and from the co
   const type = { act: 'type', window: 11, text: 'hello' }
   for (const [name, args] of [['desktop_act', type], ['desktop_lease', { action: 'hold', window: 11 }], ['desktop_window', { window: 11, x: 5 }]] as const) {
     const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
-    assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error: busy }) }], structuredContent: { error: busy }, isError: true }, name)
+    const error = name === 'desktop_act' ? unsent : busy
+    assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error }) }], structuredContent: { error }, isError: true }, name)
   }
   const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; error: unknown }
   assert.deepEqual([intent.ok, intent.error, toolFailed('desktop_intent', intent)], [false, busy, true])
   // A batch stops at the step that met the other client, and says why.
   const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: type }, { tool: 'desktop_act', args: type }] }) as { failedAt: number; results: { ok: boolean; error: unknown }[] }
-  assert.deepEqual([batch.failedAt, batch.results.map(r => [r.ok, r.error]), toolFailed('desktop_batch', batch)], [0, [[false, busy]], true])
+  assert.deepEqual([batch.failedAt, batch.results.map(r => [r.ok, r.error]), toolFailed('desktop_batch', batch)], [0, [[false, unsent]], true])
   const call = toolCall(['act', 'type'], { window: '11', text: 'hello' })
   await assert.rejects(callTool(rt, call.name, call.args), (e: unknown) => e instanceof ScreenRefusal && e.code === 'busy' && e.detail?.holder === 'Agent Z')
   assert.deepEqual([helper.of('act'), helper.of('window_frame'), await callTool(rt, 'desktop_lease')], [[], [], { leases: [] }], 'nothing was sent and no lease is claimed here')
@@ -4926,7 +4938,7 @@ test('a window another client holds is busy over MCP, in a batch and from the co
   await new Promise<void>(resolve => listener.listen(path, resolve))
   try {
     const oneShot = await run('--socket', path, '--policy', POLICY, '--caller', 'agent-b', '--compact', 'act', 'type', '--window', '11', '--text', 'hello')
-    assert.deepEqual([oneShot.code, oneShot.json], [1, { error: busy }])
+    assert.deepEqual([oneShot.code, oneShot.json], [1, { error: unsent }])
     assert.deepEqual([sent.includes('lease_set'), sent.includes('act')], [true, false])
   } finally { await new Promise(resolve => listener.close(resolve)) }
 })
@@ -5998,7 +6010,7 @@ test('an act says each thing once: raw keeps only what no field says, and a comp
   }
   const receipt = {
     restoration: 'restored', clipboardChanged: true, methodUsed: 'ax_menu', generation: 4, tookFocus: false, effect: 'changed',
-    raised: true, confirmed: 'return', fallback: 'paste', focusClick: true, menuItem: 'Edit > Paste', picked: 'textfield "Departs"',
+    raised: true, confirmed: 'return', fallback: 'paste', focusClick: true, menuItem: 'Edit > Paste', picked: 'textfield "Departs"', sent: true,
   }
   assert.deepEqual(await callTool(rt, 'desktop_act', type), receipt)
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: type } })
@@ -6013,14 +6025,14 @@ test('an act says each thing once: raw keeps only what no field says, and a comp
   // A key from a newer helper has no field yet, and a field that says something else does not stand in for its key.
   said = { method_used: 'ax', effect: 'changed', window_title: 'Timetable (edited)', settle_passes: 2, repaired: 'twice' }
   assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'press', target: 'ref:e3' }), {
-    methodUsed: 'ax', effect: 'unknown', windowTitle: 'Timetable (edited)', incidentalChange: true, raw: { effect: 'changed', settle_passes: 2, repaired: 'twice' },
+    methodUsed: 'ax', effect: 'unknown', windowTitle: 'Timetable (edited)', incidentalChange: true, sent: true, raw: { effect: 'changed', settle_passes: 2, repaired: 'twice' },
   })
 
   // Keys through the menu bar: the items pressed, and the one item a single combination matched.
   said = { method_used: 'ax_menu', menu_item: 'Edit > Undo', matched_menu: 'Edit > Undo' }
-  assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', menuItem: 'Edit > Undo', matchedMenu: 'Edit > Undo' })
+  assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', menuItem: 'Edit > Undo', matchedMenu: 'Edit > Undo', sent: true })
   said = { method_used: 'event', menu_item: 'Edit > Copy', menu_items: ['Edit > Copy', null] }
-  assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'keys', keys: ['cmd+c', 'tab'] }), { methodUsed: 'event', menuItem: 'Edit > Copy', menuItems: ['Edit > Copy', null] })
+  assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'keys', keys: ['cmd+c', 'tab'] }), { methodUsed: 'event', menuItem: 'Edit > Copy', menuItems: ['Edit > Copy', null], sent: true })
 
   // A compact step says once what the helper says twice. A click by point that was pressed through accessibility
   // names its element as picked, a line, and as acted: acted stays. A picked that is not that element's line is kept.
@@ -6039,27 +6051,101 @@ test('an act says each thing once: raw keeps only what no field says, and a comp
     [{ role: 'button', label: 'Add tram' }, 'button "Add…"', false],
   ] as const) {
     said = { method_used: 'ax', effect: 'changed', acted, picked }
-    const whole = { methodUsed: 'ax', effect: 'changed', acted, picked }
+    const whole = { methodUsed: 'ax', effect: 'changed', acted, picked, sent: true }
     assert.deepEqual(await callTool(rt, 'desktop_act', click), whole, picked)
     assert.deepEqual((await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: click }] }) as any).results[0].result, whole, picked)
-    assert.deepEqual(await brief(click), { methodUsed: 'ax', effect: 'changed', acted, ...(again ? {} : { picked }) }, picked)
+    assert.deepEqual(await brief(click), { methodUsed: 'ax', effect: 'changed', acted, ...(again ? {} : { picked }), sent: true }, picked)
   }
   // One key combination names its menu item as menuItem and as matchedMenu: matchedMenu stays. Several do not.
   said = { method_used: 'ax_menu', menu_item: 'Edit > Undo', matched_menu: 'Edit > Undo' }
-  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', matchedMenu: 'Edit > Undo' })
+  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', matchedMenu: 'Edit > Undo', sent: true })
   said = { method_used: 'ax_menu', menu_item: 'Edit > Undo; Edit > Redo', matched_menu: 'Edit > Undo' }
-  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', menuItem: 'Edit > Undo; Edit > Redo', matchedMenu: 'Edit > Undo' })
+  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', menuItem: 'Edit > Undo; Edit > Redo', matchedMenu: 'Edit > Undo', sent: true })
   said = { method_used: 'event', menu_item: 'Edit > Undo', menu_items: ['Edit > Undo', null] }
-  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z', 'tab'] }), { methodUsed: 'event', menuItem: 'Edit > Undo', menuItems: ['Edit > Undo', null] })
+  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z', 'tab'] }), { methodUsed: 'event', menuItem: 'Edit > Undo', menuItems: ['Edit > Undo', null], sent: true })
 
   // An element asked to scroll itself into view: whether it is in the window now, also when it is not.
   const scrollTo = { window: 11, act: 'action', name: 'scroll_to', target: 'ref:e3' }
   for (const visible of [true, false]) {
     said = { method_used: 'ax', effect: 'changed', visible }
-    assert.deepEqual(await callTool(rt, 'desktop_act', scrollTo), { methodUsed: 'ax', effect: 'changed', visible })
+    assert.deepEqual(await callTool(rt, 'desktop_act', scrollTo), { methodUsed: 'ax', effect: 'changed', visible, sent: true })
     const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: scrollTo }] }) as any
     assert.equal(batch.results[0].result.visible, visible)
   }
+})
+
+test('an act and an intent say whether input went into the app wherever they answer: the tool, the MCP reply, a batch step, and a refusal beside retryable', async t => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', shotsPath: 'off' })
+  t.after(() => rt.session.close())
+  const press = { act: 'press', window: 11, target: 'ref:e3' }
+  const type = { act: 'type', window: 11, target: 'ref:e3', text: 'Pier 9' }
+  const over = async (name: string, args: object) => (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as { isError: boolean; structuredContent: any; content: { text: string }[] }
+  const covered = () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'the window is covered; nothing was sent', retryable: true, input_sent: false })
+
+  // The helper says it and the act says it once: `raw` does not repeat what `sent` says.
+  helper.act = () => ({ method_used: 'ax', effect: 'changed', input_sent: true })
+  const pressed = await callTool(rt, 'desktop_act', press) as Record<string, unknown>
+  assert.deepEqual([pressed.sent, pressed.raw], [true, undefined])
+  // A state verb that found things as wanted sent nothing.
+  helper.act = () => ({ method_used: 'ax', effect: 'no_effect', already: true, checked: true, input_sent: false })
+  const already = await callTool(rt, 'desktop_act', { act: 'action', name: 'check', window: 11, target: 'ref:e3' }) as Record<string, unknown>
+  assert.deepEqual([already.sent, already.already, already.raw], [false, true, undefined])
+  // A helper that does not say is read by what it answered, and the same field carries it.
+  helper.act = () => ({ method_used: 'ax', effect: 'changed' })
+  assert.equal((await callTool(rt, 'desktop_act', press) as Record<string, unknown>).sent, true)
+  const reply = await over('desktop_act', press)
+  assert.deepEqual([reply.isError, reply.structuredContent.sent, JSON.parse(reply.content[0]!.text).sent], [false, true, true])
+
+  // A refusal says it beside retryable, and the two are not the same: this act had begun and typed three characters,
+  // and the next one had begun and typed none.
+  helper.act = () => { throw refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, typed_chars: 3, input_sent: true }) }
+  const cut = await over('desktop_act', type)
+  assert.deepEqual([cut.isError, cut.structuredContent.error.code, cut.structuredContent.error.retryable, cut.structuredContent.error.sent, cut.structuredContent.error.detail.typedChars], [true, 'user_active', false, true, 3])
+  assert.deepEqual([Object.keys(cut.structuredContent.error).slice(0, 4), JSON.parse(cut.content[0]!.text).error.sent], [['code', 'message', 'retryable', 'sent'], true])
+  helper.act = () => { throw refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, input_sent: false }) }
+  const none = (await over('desktop_act', type)).structuredContent.error
+  assert.deepEqual([none.code, none.retryable, none.sent], ['user_active', false, false])
+
+  // Refused by the tool itself, before the session was asked: nothing was sent, and it says so in the same field.
+  const acts = helper.of('act').length
+  for (const [name, args] of [['desktop_act', { ...press, colour: 'red' }], ['desktop_act', { act: 'smash', window: 11 }], ['desktop_intent', { verb: 'fly', window: 11 }], ['desktop_intent', { verb: 'click', window: 11 }]] as const) {
+    const refused = await refusal(callTool(rt, name, args))
+    assert.deepEqual([refused.code, refused.sent], ['bad_request', false], JSON.stringify(args))
+  }
+  assert.equal(helper.of('act').length, acts)
+  // A read is not an act: its refusal says nothing of input.
+  const read = await refusal(callTool(rt, 'desktop_ax', {}))
+  assert.deepEqual([read.sent, 'sent' in read.toJSON()], [undefined, false])
+
+  // An intent says it at the top of its result, for all of its routes, and not inside its error.
+  helper.act = f => ({ method_used: f.method ?? 'auto', input_sent: true })
+  const clicked = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as Record<string, unknown>
+  assert.deepEqual([clicked.ok, clicked.sent], [true, true])
+  helper.act = () => { throw covered() }
+  const unsent = await over('desktop_intent', { verb: 'click', window: 11, target: 'Save' })
+  assert.deepEqual([unsent.isError, unsent.structuredContent.ok, unsent.structuredContent.sent, 'sent' in unsent.structuredContent.error], [true, false, false, false])
+
+  // Each act or intent of a batch says it for itself, compact or not: on its result, or on its error when it was
+  // refused. A step that the batch refuses before its tool is called (the window it was to act in never opened)
+  // sent nothing, and a read has no such field.
+  helper.act = f => { if (f.act === 'type') throw covered(); return { method_used: 'ax', effect: 'changed', input_sent: true } }
+  const steps = [
+    { tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Pier 9' } },
+    { tool: 'desktop_act', args: { act: 'type', window: '$opened', text: 'Berth 4' } }, { tool: 'desktop_ax', args: { window: 11 } },
+  ]
+  for (const compact of [true, false]) {
+    const batch = await callTool(rt, 'desktop_batch', { compact, continueOnError: true, steps }) as { results: { ok: boolean; result?: Record<string, unknown>; error?: Record<string, unknown> }[] }
+    assert.deepEqual(batch.results.map(r => [r.ok, r.result?.sent, r.error?.code, r.error?.sent]), [
+      [true, true, undefined, undefined], [false, undefined, 'needs_foreground', false], [false, undefined, 'bad_request', false], [true, undefined, undefined, undefined],
+    ], `compact ${compact}`)
+    assert.equal(batch.results[2]!.error!.message, 'The opening step failed')
+  }
+
+  // A minimized window's refusal is made again with the call that restores it, and still says what the first one said.
+  rt.session.act = async () => { throw new ScreenRefusal('minimized', 'window 11 is minimized', { sent: true }) }
+  const minimized = await refusal(callTool(rt, 'desktop_act', press))
+  assert.deepEqual([minimized.code, minimized.sent], ['minimized', true])
 })
 
 test('clipboard copy stops at a refused lease and never replays a lost reply', async t => {
@@ -6138,7 +6224,9 @@ for (const tool of TOOLS) test(`${tool.name} refuses a key its schema does not l
   assert.ok(PLAIN[tool.name], 'a new tool needs an ordinary call above')
   const args = { ...PLAIN[tool.name], colour: 'red' }
   const refused = await refusal(callTool(rt, tool.name, args))
-  assert.deepEqual(refused.toJSON(), { code: 'bad_request', message: `${tool.name} does not take colour. It takes ${accepted.join(', ')}`, detail: { unknown: ['colour'], suggestions: {} } })
+  // An act and an intent say of every refusal whether input went out, and none did here.
+  const unsent = tool.name === 'desktop_act' || tool.name === 'desktop_intent' ? { sent: false } : {}
+  assert.deepEqual(refused.toJSON(), { code: 'bad_request', message: `${tool.name} does not take colour. It takes ${accepted.join(', ')}`, ...unsent, detail: { unknown: ['colour'], suggestions: {} } })
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool.name, arguments: args } })
   assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, refused.toJSON()])
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
@@ -6654,6 +6742,7 @@ test('the reported case is refused on every surface: a name beside a type is not
   assert.deepEqual(refused.toJSON(), {
     code: 'bad_request',
     message: 'act type does not take name (action, dialog take it, to aim by name give target "name:Port"). It takes expect, window, target, method, text, confirm, sensitive, generation, settleMs',
+    sent: false,
     detail: { unknown: ['name'], suggestions: {} },
   })
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: args } })
@@ -6794,7 +6883,7 @@ test('what a kind needs is asked before the desktop is: no lease is taken for a 
   assert.equal((await refusal(callTool(rt, 'desktop_clipboard', { action: 'copy', includeTypes: true }))).message, 'action copy needs window')
   // The same over MCP and in a batch, where it is known before the first step.
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_intent', arguments: { verb: 'click', window: 11 } } })
-  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, { code: 'bad_request', message: click }])
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, { code: 'bad_request', message: click, sent: false }])
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
   // A page has rules of its own, and they are still the page's to give.
   for (const call of [{ act: 'type', window: -1, text: 'Harbour', confirm: true }, { act: 'click', window: 11, method: 'cdp' }, { act: 'focus', window: 11, method: 'cdp' }]) {

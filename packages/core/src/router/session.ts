@@ -21,6 +21,7 @@ import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenU
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
+import { countingSent } from '../capabilities/sent.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockedBy, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -324,6 +325,16 @@ export interface ExitDialog extends PageDialog { window: number }
  */
 export interface ExitDialogs { dismissed: ExitDialog[]; left: (ExitDialog & { reason: string })[] }
 export interface SessionActResult extends ActResult {
+  /**
+   * Whether the act put input into the app: a key, a pointer event that presses or scrolls, an accessibility action,
+   * a menu command, a write of a value, of text or of a selection, the answer to a page's dialog. `false` says that
+   * nothing was sent, so the same act can be sent again as it is. `true` says that input went out, or that it is not
+   * known whether it did (a reply was lost): read the window before sending anything again. It counts everything
+   * the act sent, so an element that was scrolled into view first is input as well. Bringing the window forward is
+   * not, nor is moving the keyboard to a field on the way to keys that then did not go. `DesktopSession.act` always
+   * says it, and says it on the refusal when it throws one (`ScreenRefusal.sent`).
+   */
+  sent?: boolean
   /** Advice, not a refusal: the act was sent as asked. Set when a bare point may have been read off a picture whose pixels are not window points. */
   hint?: string
   /** The JavaScript dialog a page is waiting on after this act. Answer it with a `dialog` act before anything else on that page. */
@@ -1113,6 +1124,19 @@ function leftNothing(error: unknown): boolean {
   if (typedChars || combosSent || partialDelivery === true || focusClick === true || focusPress === true) return false
   if (Array.isArray(tried) && tried.some(way => way?.delivered === true)) return false
   return REFUSED_AGAIN.has(reason) || (error.retryable === true && MAY_BE_SENT_AGAIN.has(reason))
+}
+
+/**
+ * Whether a refusal says of itself that input went out, or may have: a count of what did, a click or a press that
+ * went for the keyboard, a way of clicking that was delivered, part of a drag, or `delivery_unknown`. No answer says
+ * `sent: false` beside one of these.
+ */
+function namesInput(refusal: ScreenRefusal): boolean {
+  const d = refusal.detail
+  if (!d) return false
+  return d.reason === 'delivery_unknown' || d.partialDelivery === true || d.focusClick === true || d.focusPress === true
+    || [d.typedChars, d.combosSent, d.pressesSent].some(n => typeof n === 'number' && n > 0)
+    || (Array.isArray(d.tried) && d.tried.some(way => way?.delivered === true))
 }
 
 type LeaveForeground = () => Promise<boolean | undefined>
@@ -3305,8 +3329,23 @@ export class DesktopSession {
    * caller never has to hold it first. Once the act has its window, its permission and its lease, a refusal names
    * the blocker on the desktop, when there is one, in its detail, and so does the error of a result that answers
    * `ok: false`. A refusal before that (`no_window`, `policy_denied`) names none.
+   *
+   * The result says `sent`, whether the act put input into the app, and a refusal says it too (`ScreenRefusal.sent`).
+   * It is counted as the input is written (capabilities/sent.ts), over everything the act did: what an earlier step
+   * of it sent is not lost when a later one is refused, and a refusal that was rebuilt on the way out still says it.
    */
-  async act(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
+  act(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult & { sent: boolean }> {
+    return countingSent(async said => {
+      try {
+        return Object.assign(await this.acted(caller, request, batchShot), { sent: said() })
+      } catch (thrown) {
+        if (thrown instanceof ScreenRefusal) thrown.sent = said() || thrown.sent === true || namesInput(thrown)
+        throw thrown
+      }
+    })
+  }
+
+  private async acted(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
     this.refuseStopped(caller)
     if (request.settleMs !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
@@ -3459,7 +3498,9 @@ export class DesktopSession {
         // Input of this act went out, and a dialog ended it or opened behind it.
         if (lost && page?.dialog && page.dialog !== openBefore) this.raisedByAct.add(page.dialog)
         if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error
-        result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
+        // The result says `sent` itself, once, for the whole act: its error does not say it again.
+        const { sent: _, ...refusal } = error.toJSON()
+        result = { methodUsed: 'unknown', raw: {}, error: { ...refusal, retryable: false } }
       }
       if (scrolls && !result.error && !result.blockedBy) this.shots.noteScroll(request.window, caller.id)
       // An act that went to the window, by events or by accessibility, can raise a dialog on the page that shows in
@@ -3721,7 +3762,7 @@ export class DesktopSession {
     const started = this.now()
     const refused = (error: unknown): IntentResult => {
       const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('bad_request', error instanceof Error ? error.message : String(error))
-      return { ok: false, verb: intent.verb, triedBackends: [], attempts: [], skipped: [], elapsedMs: this.now() - started, error: refusal.toJSON() }
+      return { ok: false, verb: intent.verb, triedBackends: [], attempts: [], skipped: [], elapsedMs: this.now() - started, sent: false, error: refusal.toJSON() }
     }
     let info: WindowInfo
     let lease: Lease

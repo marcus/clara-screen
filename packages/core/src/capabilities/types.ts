@@ -194,6 +194,13 @@ export interface Choice {
 }
 
 export interface ActResult {
+  /**
+   * Whether the act put input into the app, where the backend says: a key, a pointer event, a scroll, an
+   * accessibility action, a menu command, a write of a value, of text or of a selection. The helper says it on every
+   * reply (`input_sent`). False after a state verb that found things as wanted, and after a focus that names no
+   * element, which only brings the window forward. A session's act always says it: see `SessionActResult`.
+   */
+  sent?: boolean
   clipboardChanged?: boolean
   restoration?: string
   methodUsed: string

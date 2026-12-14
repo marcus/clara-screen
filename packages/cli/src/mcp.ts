@@ -14,7 +14,7 @@ import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
-  SocketHelperPort, VlaBackend, callerColour, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
+  SocketHelperPort, VlaBackend, callerColour, countingSent, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
 import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
@@ -358,7 +358,7 @@ export function toolFailed(name: string, result: unknown): boolean {
 }
 
 export const MAX_BATCH_STEPS = 200
-export interface BatchStepResult { tool: string; window?: number; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> } }
+export interface BatchStepResult { tool: string; window?: number; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> } }
 export interface BatchResult {
   ok: boolean
   /** Steps that ran and succeeded. */
@@ -540,6 +540,9 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       if (cancelled?.aborted) break
       const t0 = Date.now()
       let entry: BatchStepResult
+      // Whether the step's tool was called. An act or an intent says what it sent itself. One that is refused here
+      // before that (the window it was to act in never opened, the hold on the foreground was lost) sent nothing.
+      let called = false
       try {
         await beforeStep()
         const input = { ...call.args }
@@ -567,6 +570,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           // given back.
           if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
+        called = true
         // Only the session knows whether a step got far enough for a picture.
         const result = await callTool(runtime, call.tool, input, cancelled, batchShot)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
@@ -596,6 +600,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         // is listed: that the thing came and went is not something this wait saw.
         if (entry.ok && isObject(result) && result.neverSeen === true) unverified.push(i)
       } catch (error) {
+        if (!called && isMutation(call.tool) && error instanceof ScreenRefusal) error.sent ??= false
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
       if (!entry.ok) entry = await blockerOnFailedStep(runtime, entry, call.args.window)
@@ -1312,8 +1317,25 @@ function windowLines(windows: readonly Listed[]): string[] {
   ].join(' '))
 }
 
-/** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
+/**
+ * Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result.
+ *
+ * An act and an intent say `sent`, whether input went out, on the result and on a refusal alike. The session says it
+ * for what it ran. A refusal made here, before the session was asked (an argument the tool does not take), sent
+ * nothing, and it says that: a caller reads one field whatever refused the call.
+ */
 export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
+  if (name !== 'desktop_act' && name !== 'desktop_intent') return answerOf(runtime, name, args, cancelled, batchShot)
+  return countingSent(async said => {
+    try { return await answerOf(runtime, name, args, cancelled, batchShot) } catch (error) {
+      if (error instanceof ScreenRefusal && error.sent === undefined) error.sent = said()
+      throw error
+    }
+  })
+}
+
+/** One tool's answer, with the call that restores a minimized window named on its refusal. */
+async function answerOf(runtime: Runtime, name: string, args: Args, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
   try {
     const result = await runTool(runtime, name, args, cancelled, batchShot)
     if (name === 'desktop_intent' && isObject(result) && isObject(result.error) && result.error.code === 'minimized' && typeof result.error.message === 'string') {
@@ -1322,7 +1344,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
     return result
   } catch (error) {
     if (!(error instanceof ScreenRefusal) || error.code !== 'minimized') throw error
-    throw new ScreenRefusal('minimized', await restoreFirst(runtime, error.message, args.window), { retryable: error.retryable, detail: error.detail })
+    throw new ScreenRefusal('minimized', await restoreFirst(runtime, error.message, args.window), { retryable: error.retryable, ...(error.sent !== undefined ? { sent: error.sent } : {}), detail: error.detail })
   }
 }
 
@@ -1495,7 +1517,9 @@ const camel = (key: string): string => key.replace(/_([a-z0-9])/g, (_, letter: s
 function actReceipt<T extends { raw: Record<string, unknown> }>(result: T): Omit<T, 'raw'> & { raw?: Record<string, unknown> } {
   const { raw, ...named } = result
   const said: Record<string, unknown> = named
-  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[camel(key)], value))
+  // `sent` is `input_sent` on the wire, where a refused key sequence has a count called `sent` already.
+  const field = (key: string): string => key === 'input_sent' ? 'sent' : camel(key)
+  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[field(key)], value))
   return left.length ? { ...named, raw: Object.fromEntries(left) } : named
 }
 

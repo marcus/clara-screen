@@ -10,6 +10,7 @@ import type { AxSurface } from './ax-backend.ts'
 import { identifyBrowser, localProbe, machineProbe } from './cdp-browser.ts'
 import { keyEvents, parseKeys, typingSteps } from './cdp-keys.ts'
 import type { BrowserIdentity } from './cdp-browser.ts'
+import { noteSent } from './sent.ts'
 import { blockerFromPageText, clamp } from './types.ts'
 import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
 
@@ -690,15 +691,18 @@ export class CdpBackend implements CapabilityBackend {
     // Once written, an answer may land whether or not its reply is seen (dialogAnswerUnseen).
     if (method === 'Page.handleJavaScriptDialog') this.answerOut = this.openDialog
     const socket = this.socket
-    if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); return undefined as T }
-    const id = ++this.next
     const input = sentInput(method, params)
+    // Input that is written is what the act or intent it is part of answers as `sent`, whatever comes of it: counted
+    // here, as it goes, and not where its reply comes off the socket, which is not the caller's turn.
+    if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); if (input) noteSent(); return undefined as T }
+    const id = ++this.next
     return new Promise<T>((resolve, reject) => {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }
       const timer = setTimeout(() => { settle(); reject(unanswered(input, 'timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`)) }, this.timeoutMs)
       // The answer to one dialog is not ended by the next one opening: the browser replies to it whatever the page does.
       this.pending.set(id, { ...(input ? { input } : {}), ...(method.startsWith('Input.') ? { moves: true } : {}), resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer, ...(method === 'Page.handleJavaScriptDialog' ? { own: true } : {}) })
       socket.send(JSON.stringify({ id, method, params }))
+      if (input) noteSent()
     })
   }
 
