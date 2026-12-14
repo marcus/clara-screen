@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { FOREGROUND_MAX_MS, LEASE_IDLE_MS, LEASE_MAX_MS, Leases } from '../src/leases.ts'
 import type { EndReason, Lease } from '../src/leases.ts'
@@ -245,6 +248,23 @@ test('a display shot maps through global points and must land inside the window'
   const display = shot({ kind: 'display', window: undefined, display: 1, frame: { x: 0, y: 0, width: 1000, height: 800 }, size: { width: 2000, height: 1600 } })
   assert.deepEqual(windowPoint(display, { shot: 's1', x: 300, y: 200 }, win), { x: 50, y: 50 })
   assert.throws(() => windowPoint(display, { shot: 's1', x: 10, y: 10 }, win), refused('bad_point'))
+})
+
+test('a shot of a page says so, through the file too, and its pixels are never read as a real window\'s', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cs-page-shot-'))
+  try {
+    const file = join(dir, 'shots.json')
+    // A page 400 by 300 as window -1, looked at over DevTools: the image is the page and nothing else.
+    const view = { window: -1, frame: { x: 0, y: 0, width: 400, height: 300 } }
+    const taken = new Shots({ path: file, now: () => 1_000 })
+    taken.add(shot({ id: 'p1', window: -1, frame: view.frame, page: true }))
+    taken.add(shot({ id: 'w1' }))
+    const later = new Shots({ path: file, now: () => 1_000 })
+    assert.deepEqual([later.get('p1').page, later.get('w1').page], [true, undefined])
+    assert.deepEqual(windowPoint(later.get('p1'), { shot: 'p1', x: 200, y: 100 }, view), { x: 100, y: 50 }, 'in a virtual window a page point is a window point')
+    // Bound to a real window the page starts below the toolbar, so the same pixels would land too low.
+    assert.throws(() => windowPoint(shot({ page: true }), { shot: 's1', x: 200, y: 100 }, win), (error: unknown) => refused('bad_point')(error) && /of the page in window 7/.test((error as Error).message))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('globalRegion converts a pixel rectangle to global points', () => {

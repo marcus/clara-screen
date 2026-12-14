@@ -12,7 +12,8 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
+import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -903,7 +904,7 @@ export class DesktopSession {
       await writeFile(path, jpeg)
       const size = { width: Math.round(view.width * view.scale), height: Math.round(view.height * view.scale) }
       const frame = { x: 0, y: 0, width: view.width, height: view.height }
-      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at: this.now(), path }
+      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at: this.now(), path, page: true }
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
@@ -1255,7 +1256,7 @@ export class DesktopSession {
       const page = this.registry.cdpFor(request.window)
       try {
         result = method === 'cdp' || (page && request.window < 0)
-          ? await this.actOnPage(request.window, { ...rest, ...points })
+          ? await this.actOnPage(caller, info, { ...rest, ...points })
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
         if (!verify || !(error instanceof ScreenRefusal) || !['timeout', 'unavailable'].includes(error.code)) throw error
@@ -1299,19 +1300,32 @@ export class DesktopSession {
     }
   }
 
-  private async actOnPage(window: number, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
+  /**
+   * Where a window's page shows inside it (CapabilityRegistry.pageFrame). In a real window that comes from the
+   * window's accessibility tree, so the caller must be allowed to read that, as for any other read of it.
+   */
+  private async pageFrame(caller: Caller, info: WindowInfo): Promise<PageFrame | undefined> {
+    if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info)
+    return this.registry.pageFrame(info.window)
+  }
+
+  private async actOnPage(caller: Caller, info: WindowInfo, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
+    const window = info.window
     const page = this.registry.cdpFor(window)
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${window}`)
-    const point = (t: ActTarget | undefined, what: string): Point => {
-      if (t && 'point' in t) return t.point
-      throw new ScreenRefusal('bad_request', `a page ${request.act} needs ${what} as a point; refs belong to the accessibility tree`)
+    // A point is the window's, as on every other route. The page takes its own, so where the page shows in the window
+    // is found first, once for an act, and every point is placed before any of them is sent.
+    let frame: Promise<PageFrame | undefined> | undefined
+    const point = async (t: ActTarget | undefined, what: string): Promise<Point> => {
+      if (!t || !('point' in t)) throw new ScreenRefusal('bad_request', `a page ${request.act} needs ${what} as a point; refs belong to the accessibility tree`)
+      return pagePoint(await (frame ??= this.pageFrame(caller, info)), t.point, window)
     }
     switch (request.act) {
-      case 'click': case 'press': { const p = point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}) }); break }
-      case 'drag': await page.drag(point(request.target, 'target'), point(request.path?.at(-1) ?? request.to, 'to')); break
-      case 'scroll': { const p = point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k); break }
+      case 'click': case 'press': { const p = await point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}) }); break }
+      case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); await page.drag(from, to); break }
+      case 'scroll': { const p = await point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k); break }
       case 'type': {
-        if (request.target) { const p = point(request.target, 'target'); await page.click(p.x, p.y) }
+        if (request.target) { const p = await point(request.target, 'target'); await page.click(p.x, p.y) }
         await page.insertText(request.text ?? '')
         if (request.confirm) await page.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
         break
@@ -1421,6 +1435,7 @@ export class DesktopSession {
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
+      pageFrame: () => this.pageFrame(caller, info),
       gate: async step => {
         const foreground = isForegroundStep(step)
         routeForeground = foreground

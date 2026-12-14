@@ -7,8 +7,8 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
-import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
-import type { CdpBackend, CdpQuery } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
+import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
@@ -110,6 +110,8 @@ export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Pr
 function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.ok) return true
   if (outcome.code === 'not_found') return !!outcome.detail
+  // A point that could not be placed was never sent.
+  if (outcome.code === 'bad_point') return false
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
   if (outcome.detail?.helper && outcome.retryable === true) return false
   return !TERMINAL.has(outcome.code)
@@ -300,8 +302,25 @@ export class IntentRouter {
     return ref ? { ref } : undefined
   }
 
-  private cdpQuery(t: TargetSpec): CdpQuery {
-    return { ...(t.selector ? { selector: t.selector } : {}), ...(t.name ? { name: t.name } : {}), ...(t.text ? { text: t.text } : {}), ...(t.role ? { role: t.role } : {}), ...(t.point ? { point: t.point } : {}) }
+  /**
+   * What the page is asked to find, one query for each target. A point is the window's, as on every route, and the
+   * page takes its own, so it is placed in the page first (CapabilityRegistry.pageFrame, read once for them all). One
+   * that cannot be placed, or is over the toolbar and not the page, is `bad_point`: nothing is sent, and the intent
+   * goes on to window events. A target that has words as well keeps those and loses only the point to fall back on.
+   */
+  private async cdpQueries(window: number, ctx: RouteContext, ...targets: TargetSpec[]): Promise<CdpQuery[]> {
+    let frame: Promise<PageFrame | undefined> | undefined
+    const queries: CdpQuery[] = []
+    for (const t of targets) {
+      const query: CdpQuery = { ...(t.selector ? { selector: t.selector } : {}), ...(t.name ? { name: t.name } : {}), ...(t.text ? { text: t.text } : {}), ...(t.role ? { role: t.role } : {}) }
+      if (t.point) {
+        try { query.point = pagePoint(await (frame ??= ctx.pageFrame?.() ?? this.registry.pageFrame(window)), t.point, window) } catch (error) {
+          if (!(error instanceof ScreenRefusal) || !(t.selector || words(t))) throw error
+        }
+      }
+      queries.push(query)
+    }
+    return queries
   }
 
   private vlaSkip(): Promise<{ reason: string; code: RouteErrorCode } | undefined> {
@@ -416,7 +435,8 @@ export class IntentRouter {
         skip: () => this.noCdp(window) ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
-          const at = await cdp.locate(this.cdpQuery(t))
+          const [query] = await this.cdpQueries(window, ctx, t)
+          const at = await cdp.locate(query!)
           if (!at) return notFound(describeTarget(t) ?? 'the element')
           await cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) })
           return ok({ point: { x: at.x, y: at.y } })
@@ -448,7 +468,8 @@ export class IntentRouter {
         skip: () => this.noCdp(window) ?? (aim(from) && aim(to) ? undefined : { reason: 'cdp needs a selector, text or a point for both ends', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
-          const p = await cdp.locate(this.cdpQuery(from)), q = await cdp.locate(this.cdpQuery(to))
+          const [start, end] = await this.cdpQueries(window, ctx, from, to)
+          const p = await cdp.locate(start!), q = await cdp.locate(end!)
           if (!p || !q) return notFound(!p ? a ?? 'the start' : b ?? 'the end')
           await cdp.drag(p, q)
           return ok({ from: { x: p.x, y: p.y }, to: { x: q.x, y: q.y } })
@@ -510,7 +531,8 @@ export class IntentRouter {
         skip: () => this.noCdp(window) ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
-          if (!await cdp.focus({ ...this.cdpQuery(t), ...(t.role ? {} : { role: 'textfield' }) }) && !await cdp.focus(this.cdpQuery(t))) return notFound(describeTarget(t) ?? 'the field')
+          const [query] = await this.cdpQueries(window, ctx, t)
+          if (!await cdp.focus({ ...query, ...(t.role ? {} : { role: 'textfield' }) }) && !await cdp.focus(query!)) return notFound(describeTarget(t) ?? 'the field')
           await cdp.insertText(text)
           if (intent.submit) await cdp.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
           return ok()

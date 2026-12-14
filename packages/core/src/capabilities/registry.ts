@@ -5,9 +5,9 @@
  * pointer model is optional and may be absent altogether.
  */
 import { ScreenRefusal } from '../types.ts'
-import type { WindowInfo } from '../types.ts'
-import { AxBackend } from './ax-backend.ts'
-import type { CdpBackend } from './cdp-backend.ts'
+import type { Frame, WindowInfo } from '../types.ts'
+import { AxBackend, axBounds, normaliseRole, parseAxText } from './ax-backend.ts'
+import type { CdpBackend, PageFrame } from './cdp-backend.ts'
 import { EventBackend } from './event-backend.ts'
 import { HelperClient } from './helper-port.ts'
 import type { HelperPort } from './helper-port.ts'
@@ -76,6 +76,45 @@ export class CapabilityRegistry {
       out.push({ window, frame: { x: 0, y: 0, width, height }, bundle: cdp.bundle, app: 'CDP page', title: cdp.title, onScreen: true })
     }
     return out
+  }
+
+  /**
+   * Where the page attached to a real window shows inside it, in window points, and its zoom: what turns a point
+   * of the window into the page's own (see pagePoint). Undefined for a virtual window, whose points are the page's
+   * already, and for a window with no page.
+   *
+   * The place is measured each time, not assumed: it is the web area in the window's accessibility tree that has
+   * the size the page gives for its own viewport at its own zoom. So it stays right when the page is scrolled or
+   * zoomed, and when a bookmarks bar, an infobar, a side panel or docked DevTools moves the page. A page that
+   * cannot be placed (a background tab, a pinch zoom, a tree with no such web area) is refused as `bad_point`
+   * before anything is sent, so the point can go by window events instead.
+   */
+  async pageFrame(window: number): Promise<PageFrame | undefined> {
+    const page = this.pages.get(window)
+    if (!page || window < 0) return undefined
+    const lost = (reason: string, why: string): never => {
+      throw new ScreenRefusal('bad_point', `a point of window ${window} cannot be placed in its page: ${why}; use method event for a point, or name the element`, { detail: { reason, window } })
+    }
+    if (!this.ax) return lost('no_accessibility', 'there is no accessibility backend to say where the page is')
+    const [view, tree] = await Promise.all([page.layout(), this.ax.tree({ window, role: 'AXWebArea', fresh: true, maxBytes: 64 * 1024 })])
+    if (!view.visible) return lost('page_hidden', 'the page is not the one showing there (a background tab, or a window that is minimized or not displayed)')
+    if (Math.abs(view.scale - 1) > 0.01) return lost('pinch_zoom', 'the page is pinch-zoomed')
+    // Whole points on one side, whole CSS pixels on the other: they differ by less than one zoomed pixel.
+    const width = view.width * view.zoom, height = view.height * view.zoom, slack = view.zoom + 1
+    const areas = parseAxText(tree.text).flatMap(node => {
+      const frame = normaliseRole(node.role) === 'webarea' ? axBounds(node) : undefined
+      return frame && Math.abs(frame.width - width) <= slack && Math.abs(frame.height - height) <= slack ? [{ frame, label: node.label }] : []
+    })
+    // Two pages side by side in one window can be the same size. The title says which one this is.
+    const title = view.title.replace(/"/g, "'")
+    const named = areas.filter(a => title && (a.label === title || (a.label.endsWith('…') && title.startsWith(a.label.slice(0, -1)))))
+    const found = named.length ? named : areas
+    const first = found[0]
+    if (!first) return lost('page_not_found', `no web area of the window is ${Math.round(width)}x${Math.round(height)}, the size of the page`)
+    // A frame that fills its page comes after it and lies inside it. One that does not is another page.
+    const inside = (a: Frame, b: Frame): boolean => a.x >= b.x - slack && a.y >= b.y - slack && a.x + a.width <= b.x + b.width + slack && a.y + a.height <= b.y + b.height + slack
+    if (found.some(a => !inside(a.frame, first.frame))) return lost('ambiguous', 'the window shows more than one page of that size and title')
+    return { ...first.frame, zoom: view.zoom }
   }
 
   backends(): BackendId[] {

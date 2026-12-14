@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   AxBackend, CapabilityRegistry, CdpBackend, CdpVlaSurface, EventBackend, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, VlaBackend,
-  blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, listCdpTargets, matchAxNodes, parseAxText, refusalFromHelper,
+  axBounds, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, listCdpTargets, matchAxNodes, pagePoint, parseAxText, refusalFromHelper,
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
@@ -966,6 +966,90 @@ test('CdpVlaSurface crops real Chrome Retina frames with non-zero y without send
   }
 })
 
+test('a window point placed in a real Chrome page lands on the element under it, and a point on the toolbar never reaches the page', { skip: installedChrome() ? false : 'no Chrome on this machine' }, async () => {
+  const profile = mkdtempSync(join(tmpdir(), 'clara-cdp-point-'))
+  const proc = spawn(installedChrome()!, [
+    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] })
+  let cdp: CdpBackend | undefined
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      let stderr = ''
+      const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${stderr}`)), 10_000)
+      proc.stderr.on('data', chunk => {
+        stderr += String(chunk)
+        const match = stderr.match(/DevTools listening on ws:\/\/[^:]+:(\d+)\//)
+        if (match) { clearTimeout(timer); resolve(Number(match[1])) }
+      })
+      proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)) })
+    })
+    const page = cdp = await CdpBackend.discover(`http://127.0.0.1:${port}`)
+    // One button, 40 pixels in and 60 down, 120 by 40, and a note of every pointer event the page gets.
+    const form = `<!doctype html><title>Bakery order form</title><body style="margin:0;height:3000px">
+      <button id="rye" style="position:fixed;left:40px;top:60px;width:120px;height:40px">Order rye</button>
+      <script>window.__seen = []; for (const type of ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'wheel']) addEventListener(type, e => window.__seen.push([type, e.clientX, e.clientY, e.target.id || 'page']), true)</script></body>`
+    await page.send('Page.navigate', { url: `data:text/html;base64,${Buffer.from(form).toString('base64')}` })
+    for (let tries = 0; tries < 100 && !await page.evaluate('Array.isArray(window.__seen)').catch(() => false); tries++) await new Promise(r => setTimeout(r, 50))
+    const seen = async (type: string): Promise<unknown[]> => (await page.evaluate<unknown[][]>('window.__seen')).filter(e => e[0] === type).map(e => e.slice(1))
+    const view = await page.layout()
+    assert.deepEqual([view.zoom, view.scale, view.visible, view.title], [1, 1, true, 'Bakery order form'])
+
+    // The window a person would see the page in: below 121 points of tabs and toolbar, right of a 60-point side strip.
+    const origin = { x: 60, y: 121 }
+    const helper = new MemoryHelper(op => op === 'windows'
+      ? { windows: [{ window: 42, pid: 7, bundle: 'org.chromium.Chromium', app: 'Chromium', title: 'Bakery order form', frame: { x: 0, y: 0, width: view.width + origin.x, height: view.height + origin.y }, onscreen: true }] }
+      : op === 'ax_tree' ? { text: `e1 AXWebArea "Bakery order form" menu @${origin.x},${origin.y} ${view.width}×${view.height} in Group "Bakery order form"`, refs: 1, truncated: false, window: 42 } : {})
+    const registry = new CapabilityRegistry({ helper })
+    registry.attachCdp(page, { window: 42 })
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const caller = { id: 'a', name: 'A' }
+
+    // The button's centre is 100,80 in the page, so 160,201 in the window. Sent as it was, that point is below the button.
+    const centre = { point: { x: 160, y: 201 } }
+    await session.act(caller, { act: 'click', window: 42, target: centre, method: 'cdp' })
+    assert.deepEqual(await seen('click'), [[100, 80, 'rye']])
+    await session.act(caller, { act: 'click', window: 42, target: centre, method: 'cdp', count: 2 })
+    assert.deepEqual(await seen('dblclick'), [[100, 80, 'rye']])
+    await session.act(caller, { act: 'click', window: 42, target: centre, method: 'cdp', button: 'right' })
+    assert.deepEqual(await seen('contextmenu'), [[100, 80, 'rye']])
+    await session.act(caller, { act: 'drag', window: 42, target: centre, to: { point: { x: 360, y: 321 } }, method: 'cdp' })
+    assert.deepEqual([(await seen('mousedown')).at(-1), (await seen('mouseup')).at(-1)], [[100, 80, 'rye'], [300, 200, 'page']])
+    await session.act(caller, { act: 'scroll', window: 42, target: centre, dy: 2, method: 'cdp' })
+    // A wheel event reaches the page a moment after DevTools has answered.
+    for (let tries = 0; tries < 60 && !(await seen('wheel')).length; tries++) await new Promise(r => setTimeout(r, 50))
+    assert.deepEqual(await seen('wheel'), [[100, 80, 'rye']])
+    const routed = await session.intent(caller, { verb: 'click', window: 42, target: { point: { x: 199, y: 200 } } })
+    assert.deepEqual([routed.ok, routed.backendUsed, (await seen('click')).at(-1)], [true, 'cdp', [139, 79, 'rye']])
+
+    // A point on the toolbar goes by window events, and the page hears nothing of it.
+    const heard = (await page.evaluate<unknown[]>('window.__seen')).length
+    const toolbar = await session.intent(caller, { verb: 'click', window: 42, target: { point: { x: 160, y: 40 } } })
+    assert.deepEqual([toolbar.ok, toolbar.backendUsed], [true, 'window_event'])
+    assert.deepEqual(helper.of('act').map(a => [a.act, a.method, a.target]), [['click', 'event', { point: { x: 160, y: 40 } }]])
+    await assert.rejects(session.act(caller, { act: 'click', window: 42, target: { point: { x: 160, y: 40 } }, method: 'cdp' }), refusal('bad_point'))
+    assert.equal((await page.evaluate<unknown[]>('window.__seen')).length, heard)
+    await session.close()
+
+    // The same page with no window of its own: its points are the page's, and so are the pixels of a look at it.
+    const alone = new CapabilityRegistry()
+    const virtual = alone.attachCdp(page)
+    const direct = new DesktopSession({ registry: alone, shotDir: profile })
+    await direct.act(caller, { act: 'click', window: virtual, target: { point: { x: 100, y: 80 } } })
+    const look = await direct.look(caller, { window: virtual })
+    assert.equal(direct.shots.get(look.shot).page, true)
+    await direct.act(caller, { act: 'click', window: virtual, target: { shot: look.shot, x: 50 * look.scale, y: 70 * look.scale } })
+    assert.deepEqual((await seen('click')).slice(-2), [[100, 80, 'rye'], [50, 70, 'rye']])
+    await direct.close()
+  } finally {
+    cdp?.close()
+    const gone = new Promise<void>(r => proc.once('exit', () => r()))
+    proc.kill('SIGTERM')
+    await Promise.race([gone, new Promise<void>(r => setTimeout(() => { proc.kill('SIGKILL'); r() }, 3000))])
+    rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
+  }
+})
+
 test('page targets are discovered from a browser\'s DevTools endpoint', async () => {
   const server = createHttpServer((req, res) => {
     if (req.url !== '/json/list') { res.statusCode = 404; res.end(); return }
@@ -986,6 +1070,103 @@ test('page targets are discovered from a browser\'s DevTools endpoint', async ()
     await assert.rejects(CdpBackend.discover(base, { match: 'nothing' }), refusal('no_window'))
   } finally { await new Promise(r => server.close(r)) }
   await assert.rejects(listCdpTargets('http://127.0.0.1:9'), refusal('unavailable'))
+})
+
+// A page in a real window: window points and the page's own
+
+test('an element\'s line gives its bounds in window points, and never from the app\'s own words', () => {
+  const [area, button, text, liar] = parseAxText([
+    'e1 AXWebArea "Ferry timetable" menu @0,121 1240×469 in Group "Ferry timetable - Browser"',
+    '  e2 AXButton "Book" press focused @40,161 120×40',
+    '  e3 AXStaticText "Departures"',
+    'e4 AXWebArea "@5,6 7×8" value="@1,2 3×4" menu in Group "@9,9 9×9"',
+  ].join('\n'))
+  assert.deepEqual(axBounds(area!), { x: 0, y: 121, width: 1240, height: 469 })
+  assert.deepEqual(axBounds(button!), { x: 40, y: 161, width: 120, height: 40 })
+  assert.equal(axBounds(text!), undefined)
+  assert.equal(axBounds(liar!), undefined, 'a title, a value and a breadcrumb are quoted, and quoted text is not bounds')
+  assert.deepEqual(axBounds({ rest: 'menu @-8,-30 600×400' }), { x: -8, y: -30, width: 600, height: 400 })
+})
+
+test('a window point becomes the page\'s own point: less the page\'s origin, over its zoom, and only inside the page', () => {
+  const frame = { x: 0, y: 121, width: 1240, height: 469, zoom: 1 }
+  assert.deepEqual(pagePoint(frame, { x: 328, y: 300 }, 42), { x: 328, y: 179 })
+  assert.deepEqual(pagePoint({ ...frame, zoom: 1.25 }, { x: 100, y: 181 }, 42), { x: 80, y: 48 })
+  assert.deepEqual(pagePoint({ x: 300, y: 149, width: 940, height: 441, zoom: 0.8 }, { x: 304, y: 153 }, 42), { x: 5, y: 5 })
+  // The edges: the first point of the page is in, the first point past it is out.
+  assert.deepEqual(pagePoint(frame, { x: 0, y: 121 }, 42), { x: 0, y: 0 })
+  assert.deepEqual(pagePoint(frame, { x: 1239.5, y: 589.5 }, 42), { x: 1239.5, y: 468.5 })
+  for (const p of [{ x: 600, y: 40 }, { x: 600, y: 120.5 }, { x: -1, y: 300 }, { x: 1240, y: 300 }, { x: 600, y: 590 }, { x: Number.NaN, y: 300 }]) {
+    assert.throws(() => pagePoint(frame, p, 42), (error: unknown) => refusal('bad_point')(error) && (error as ScreenRefusal).detail?.reason === 'outside_page', JSON.stringify(p))
+  }
+  assert.deepEqual((() => { try { pagePoint(frame, { x: 600, y: 40 }, 42) } catch (error) { return (error as ScreenRefusal).detail } })(), { reason: 'outside_page', window: 42, page: { x: 0, y: 121, width: 1240, height: 469 } })
+  // A virtual window is the page itself: its points are the page's already.
+  assert.deepEqual(pagePoint(undefined, { x: 600, y: 40 }, -1), { x: 600, y: 40 })
+})
+
+test('a page says how its viewport is shown: size with scroll bars, zoom, pinch scale, whether it is showing, and its title', async () => {
+  const socket = new FakeSocket()
+  let visual: Record<string, unknown> | undefined = { clientWidth: 977, clientHeight: 375.2, scale: 1, zoom: 1.25 }
+  socket.respond = m => m.method === 'Page.getLayoutMetrics' ? { ...(visual ? { cssVisualViewport: visual } : {}) } : m.method === 'Runtime.evaluate' ? { result: { value: [992, 375, 'visible', 'Ferry timetable'] } } : {}
+  const cdp = page(socket)
+  assert.deepEqual(await cdp.layout(), { width: 992, height: 375, zoom: 1.25, scale: 1, visible: true, title: 'Ferry timetable' })
+  assert.deepEqual(socket.sent.map(m => m.method).sort(), ['Page.getLayoutMetrics', 'Runtime.evaluate'])
+  assert.match(socket.sent.find(m => m.method === 'Runtime.evaluate')!.params.expression, /innerWidth, innerHeight, document\.visibilityState, document\.title/)
+  // A browser too old to say its zoom is taken at 100 %, where a zoomed page then fits no web area and is refused.
+  visual = undefined
+  assert.deepEqual([(await cdp.layout()).zoom, (await cdp.layout()).scale], [1, 1])
+})
+
+/** A window whose tree lists these web areas, with a page attached that says this of its own viewport. */
+function windowWithPage(areas: string[], view: { inner?: [number, number]; zoom?: number; scale?: number; visibility?: string; title?: string } = {}) {
+  const socket = new FakeSocket()
+  socket.respond = m => m.method === 'Page.getLayoutMetrics' ? { cssVisualViewport: { scale: view.scale ?? 1, zoom: view.zoom ?? 1 } }
+    : m.method === 'Runtime.evaluate' ? { result: { value: [...(view.inner ?? [1240, 469]), view.visibility ?? 'visible', view.title ?? 'Ferry timetable'] } } : {}
+  const helper = new MemoryHelper(op => op === 'ax_tree' ? { text: areas.join('\n'), refs: areas.length, truncated: false, window: 42 } : {})
+  const registry = new CapabilityRegistry({ helper })
+  registry.attachCdp(page(socket), { window: 42 })
+  return { registry, helper, socket }
+}
+const lostAs = (reason: string) => (error: unknown) => refusal('bad_point')(error) && (error as ScreenRefusal).detail?.reason === reason
+
+test('the registry finds a page inside its window from the tree\'s web area that is the page\'s size at its zoom', async () => {
+  const toolbar = 'e1 AXWebArea "Ferry timetable" menu @0,121 1240×469 in Group "Ferry timetable - Browser"'
+  const plain = windowWithPage([toolbar])
+  assert.deepEqual(await plain.registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
+  assert.deepEqual(plain.helper.of('ax_tree'), [{ window: 42, role: 'AXWebArea', fresh: true, max_bytes: 65536 }])
+  // Measured every time: a bookmarks bar that appears moves the next answer.
+  assert.deepEqual(await windowWithPage(['e1 AXWebArea "Ferry timetable" menu @0,149 1240×441'], { inner: [1240, 441] }).registry.pageFrame(42), { x: 0, y: 149, width: 1240, height: 441, zoom: 1 })
+  // At 125 % the page counts 992 by 375 of its own pixels in the same 1240 by 469 points.
+  assert.deepEqual(await windowWithPage([toolbar], { inner: [992, 375], zoom: 1.25 }).registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1.25 })
+  assert.deepEqual(await windowWithPage(['e1 AXWebArea "Ferry timetable" menu @0,121 1240×469'], { inner: [1860, 704], zoom: 2 / 3 }).registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 2 / 3 })
+  // Docked DevTools and a side panel are web areas too, of other sizes; the page's frames come after it.
+  const busy = ['e1 AXWebArea "DevTools" menu @0,400 1240×190', 'e2 AXWebArea "Ferry timetable" menu @0,121 900×279', '  e3 AXWebArea "Map" menu @0,121 900×279', '  e4 AXWebArea "Advert" menu @20,200 300×100', 'e5 AXWebArea "Reading list" menu @900,121 340×279']
+  assert.deepEqual(await windowWithPage(busy, { inner: [900, 279] }).registry.pageFrame(42), { x: 0, y: 121, width: 900, height: 279, zoom: 1 })
+  // Two pages side by side and the same size: the title picks this one, even cut short at 80 characters.
+  const long = 'Bakery order form for the harbour kiosk, the ferry terminal cafe and the market stall on Sundays'
+  const split = (right: string) => ['e1 AXWebArea "Ferry timetable" menu @0,121 620×469', `e2 AXWebArea "${right}" menu @620,121 620×469`]
+  assert.equal((await windowWithPage(split('Bakery order form'), { inner: [620, 469], title: 'Bakery order form' }).registry.pageFrame(42))?.x, 620)
+  assert.equal((await windowWithPage(split(`${long.slice(0, 80)}…`), { inner: [620, 469], title: long }).registry.pageFrame(42))?.x, 620)
+  assert.equal((await windowWithPage(split('Say \'rye\''), { inner: [620, 469], title: 'Say "rye"' }).registry.pageFrame(42))?.x, 620, 'the tree writes a double quote as a single one')
+  await assert.rejects(windowWithPage(split('Ferry timetable'), { inner: [620, 469] }).registry.pageFrame(42), lostAs('ambiguous'))
+  await assert.rejects(windowWithPage(split('Bakery order form'), { inner: [620, 469], title: '' }).registry.pageFrame(42), lostAs('ambiguous'))
+
+  // Nothing is placed on a guess: a background tab, a pinch zoom, no web area of that size, a title that only looks like bounds.
+  await assert.rejects(windowWithPage([toolbar], { visibility: 'hidden' }).registry.pageFrame(42), lostAs('page_hidden'))
+  await assert.rejects(windowWithPage([toolbar], { scale: 2 }).registry.pageFrame(42), lostAs('pinch_zoom'))
+  await assert.rejects(windowWithPage([toolbar], { inner: [390, 844] }).registry.pageFrame(42), lostAs('page_not_found'))
+  await assert.rejects(windowWithPage(['e1 AXWebArea "@0,0 1240×469" menu in Group "@0,0 1240×469"']).registry.pageFrame(42), lostAs('page_not_found'))
+  await assert.rejects(windowWithPage([]).registry.pageFrame(42), (error: unknown) => lostAs('page_not_found')(error) && /1240x469/.test((error as Error).message) && /method event/.test((error as Error).message))
+
+  // A virtual window is the page itself, and a window with no page has nothing to place: neither asks anything.
+  const headless = new CapabilityRegistry()
+  const quiet = new FakeSocket()
+  assert.equal(await headless.pageFrame(headless.attachCdp(page(quiet))), undefined)
+  assert.equal(await plain.registry.pageFrame(7), undefined)
+  assert.equal(quiet.sent.length, 0)
+  // With no accessibility backend there is no saying where the page is.
+  headless.attachCdp(page(new FakeSocket()), { window: 42 })
+  await assert.rejects(headless.pageFrame(42), lostAs('no_accessibility'))
 })
 
 // Registry

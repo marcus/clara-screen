@@ -3,6 +3,7 @@
  * pointer (AXPress, AXSetValue, named actions, the menu bar). Everything here runs in the background.
  */
 import { ScreenRefusal } from '../types.ts'
+import type { Frame } from '../types.ts'
 import type { AxTreeOptions, AxTreeReply, HelperClient } from './helper-port.ts'
 import type { ActResult, BackendHealth, CapabilityBackend, SurfaceTarget } from './types.ts'
 
@@ -44,6 +45,13 @@ export const AX_CONTAINER_ROLES: ReadonlySet<string> = new Set([
 
 /** `AXButton`, `button` and `Button` are the same role. */
 export const normaliseRole = (role: string): string => role.replace(/^AX/, '').toLowerCase()
+const BOUNDS = /(?:^|\s)@(-?\d+),(-?\d+) (\d+)×(\d+)(?:\s|$)/
+/** Where an element is, from the `@x,y w×h` on its line: window points from the window's top left. Not every line has it. */
+export function axBounds(node: Pick<AxNode, 'rest'>): Frame | undefined {
+  // Quoted parts are the app's own words (a value, the label of what the element is in), never the bounds.
+  const m = BOUNDS.exec(node.rest.replace(QUOTED, '""'))
+  return m ? { x: Number(m[1]), y: Number(m[2]), width: Number(m[3]), height: Number(m[4]) } : undefined
+}
 const fold = (s: string): string => s.trim().replace(/\s+/g, ' ').replace(/…$|\.\.\.$/, '').toLowerCase()
 /** 0 a control, 2 a container, 1 anything else (an image, a cell, a heading). */
 const tier = (node: AxNode): number => { const r = normaliseRole(node.role); return AX_INTERACTIVE_ROLES.has(r) ? 0 : AX_CONTAINER_ROLES.has(r) ? 2 : 1 }

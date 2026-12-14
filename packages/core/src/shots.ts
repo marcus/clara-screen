@@ -22,6 +22,11 @@ export interface Shot {
   frame: Frame
   /** A window shot that covers only the window's on-screen part keeps the whole window's frame here. */
   windowFrame?: Frame
+  /**
+   * The image is a page's own viewport, taken over DevTools, so its pixels are the page's and not a window's. That
+   * is the same thing only where the page is the whole window: a virtual window.
+   */
+  page?: true
   /** Image pixels per point. */
   scale: number
   /** The image, in pixels. */
@@ -50,7 +55,7 @@ const isFrame = (v: unknown): v is Frame => !!v && typeof v === 'object' && (['x
 function stored(shot: Shot): Record<string, unknown> {
   return {
     id: shot.id, caller: shot.caller, kind: shot.kind, window: shot.window, display: shot.display, frame: shot.frame, windowFrame: shot.windowFrame,
-    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at,
+    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, page: shot.page,
   }
 }
 function revived(raw: unknown): Shot | undefined {
@@ -63,6 +68,7 @@ function revived(raw: unknown): Shot | undefined {
     id: r.id, caller: typeof r.caller === 'string' ? r.caller : '', kind, frame: r.frame, scale: r.scale as number, size: { width: r.width as number, height: r.height as number }, at: r.at as number,
     ...(typeof r.window === 'number' ? { window: r.window } : {}), ...(typeof r.display === 'number' ? { display: r.display } : {}),
     ...(typeof r.generation === 'number' ? { generation: r.generation } : {}), ...(isFrame(r.windowFrame) ? { windowFrame: r.windowFrame } : {}),
+    ...(r.page === true ? { page: true as const } : {}),
   }
 }
 
@@ -152,6 +158,8 @@ export function windowPoint(shot: Shot, p: ShotPoint, window: { window: number; 
   if (touched > shot.at) throw new ScreenRefusal('stale_shot', `the user used window ${window.window} after shot ${shot.id}; look again`, { retryable: true, detail: { window: window.window } })
   if (shot.kind === 'window') {
     if (shot.window !== window.window) throw new ScreenRefusal('bad_point', `shot ${shot.id} is of window ${shot.window}, not ${window.window}`)
+    // Page pixels are not the pixels of a real window: the page starts below its toolbar. Never read one as the other.
+    if (shot.page && window.window >= 0) throw new ScreenRefusal('bad_point', `shot ${shot.id} is of the page in window ${window.window}, not of the window itself; look at the window again`)
     // A shot of only part of the window starts that far into it.
     const wf = shot.windowFrame ?? shot.frame
     if ((generation !== undefined && shot.generation !== undefined && generation !== shot.generation) || Math.abs(wf.width - window.frame.width) > 0.5 || Math.abs(wf.height - window.frame.height) > 0.5) {
