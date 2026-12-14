@@ -59,6 +59,16 @@ Interacting with a held window can pause or cancel input. Re-read state after `u
 
 Pass `--audit` or `CLARA_SCREEN_AUDIT` to append JSON lines to a private file. Create its parent directory and restrict access first. Audit entries may include caller names, bundles, target descriptions and decisions. Logging is best effort. A failed write does not stop an action.
 
+An act line (`screen.act`) says what was acted on. Its `detail` holds the target as given (a ref, a point, a shot pixel or an exact name), the element the helper reports under `acted`, the length of text and the names of keys.
+
+```json
+{ "window": 12, "act": "type", "methodUsed": "ax", "target": { "ref": "e5" }, "acted": { "role": "textField", "label": "Subject" }, "textLength": 21 }
+```
+
+- The line never holds what was typed. Text is a length. A key that types a character is written `char`, so `cmd+a, 4, 2, return` is recorded as `cmd+a`, `char`, `char`, `return`. A refusal that quotes keys it could not read is recorded as `bad_request`, without its message.
+- A label is on-screen text and can be private: a button’s name, a file name or the first words of a message. It is cut to 64 characters. It is left out when it reads like a URL or a path, for a password field, and when the act typed into anything but a text control.
+- A session with a [target classifier](target-policy.md) keeps labels, roles and names out of the line. An exact name is recorded as `true`.
+
 Embedders can pass `{ approvals, audit }` to [PolicyEngine](../packages/core/src/policy/engine.ts) and the same audit sink to [DesktopSession](../packages/core/src/router/session.ts). Implement `requestApproval(request)` to obtain a decision from a trusted person and `record(entry)` to store events. A refusal, missing handler or exception cannot grant a prompted request.
 
 Keep screenshots, tool transcripts and logs private. `--shots-file off` disables the cross-process shot index at `~/Library/Caches/clara-screen/shots.json`. It does not delete image files. Review [VLA data flow](vla-dexter.md) before setting a model endpoint.

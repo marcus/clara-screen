@@ -60,6 +60,9 @@ An HTTP or HTTPS window document contributes only its host when available.
 URL-like titles and labels are suppressed. Other visible labels or titles
 can still be private. Keep the facts ephemeral. Core omits them, custom
 target descriptions and approval comments from the guarded action audit.
+A guarded act line holds the window, the act, the method used, the target's
+ref or point, the length of text and the names of keys. It holds no label,
+role or name.
 
 ## Failure and freshness
 

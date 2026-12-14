@@ -11,7 +11,7 @@ const press = { window: 1, act: 'press', target: { ref: 'e1' } } as const
 function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyConfig = {}, active = false) {
   const state = {
     ref: 'e1', label: 'Send', generation: 1, missing: false, secure: false, host: 'example.test', approvals: [] as ApprovalRequest[],
-    classified: [] as TargetFacts[], audit: [] as AuditEntry[], change: () => {},
+    classified: [] as TargetFacts[], audit: [] as AuditEntry[], trail: [] as AuditEntry[], change: () => {},
     reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[],
   }
   const helper: HelperPort = {
@@ -36,7 +36,10 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
         state.acts.push(fields)
         return { text: 'selection', restoration: 'restored', clipboard_changed: true }
       }
-      if (op === 'act') state.acts.push(fields)
+      if (op === 'act') {
+        state.acts.push(fields)
+        return { acted: { role: 'menuItem', label: state.label } }
+      }
       return {}
     },
   }
@@ -49,7 +52,9 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     } },
     audit: { record(entry) { state.audit.push(entry) } },
   })
-  return Object.assign(state, { session: new DesktopSession({ registry: new CapabilityRegistry({ helper }), policy, userActive: () => active }) })
+  // `audit` is the engine's trail of decisions, `trail` the session's trail of what was done.
+  const audit = { record(entry: AuditEntry) { state.trail.push(entry) } }
+  return Object.assign(state, { session: new DesktopSession({ registry: new CapabilityRegistry({ helper }), policy, audit, userActive: () => active }) })
 }
 
 test('Send by exact name in a batch exposes only facts to approval and pins delivery', async () => {
@@ -66,6 +71,31 @@ test('Send by exact name in a batch exposes only facts to approval and pins deli
   assert.doesNotMatch(JSON.stringify([f.reads, f.approvals, f.classified]), /sample|omitted/)
   assert.doesNotMatch(JSON.stringify(f.audit), /Send|Compose|sample/)
   assert.equal(f.acts[0]?.generation, 1)
+  await f.session.close()
+})
+
+test('an act line names its target in an ordinary session and holds no screen text in a guarded one', async () => {
+  const byName = { window: 1, act: 'press', target: { exactName: 'Send', role: 'AXMenuItem' }, targetDescription: 'sample' } as const
+  const lines = (f: ReturnType<typeof fixture>) => f.trail.filter(e => e.event === 'screen.act').map(e => e.detail)
+  const open = fixture(undefined)
+  await open.session.act(caller, byName)
+  assert.deepEqual(lines(open), [{ window: 1, act: 'press', methodUsed: 'auto', target: { exactName: 'Send', role: 'AXMenuItem' }, acted: { role: 'menuItem', label: 'Send' } }])
+  await open.session.close()
+
+  // With a classifier the facts stay out of the trail, and so does everything else that names what is on screen.
+  const f = fixture('allow')
+  await f.session.act(caller, byName)
+  await f.session.act(caller, { window: 1, act: 'set_value', target: { ref: 'e1' }, text: 'sample\n' })
+  await f.session.act(caller, { window: 1, act: 'click', target: { point: { x: 5, y: 6 } } })
+  await f.session.act(caller, { window: 1, act: 'keys', keys: ['command+s', 's'] })
+  assert.equal(f.classified.length, 4)
+  assert.deepEqual(lines(f), [
+    { window: 1, act: 'press', methodUsed: 'auto', target: { exactName: true } },
+    { window: 1, act: 'set_value', methodUsed: 'auto', target: { ref: 'e1' }, textLength: 7 },
+    { window: 1, act: 'click', methodUsed: 'auto', target: { point: { x: 5, y: 6 } } },
+    { window: 1, act: 'keys', methodUsed: 'auto', keys: ['cmd+s', 'char'] },
+  ])
+  assert.doesNotMatch(JSON.stringify(f.trail), /Send|Compose|sample|MenuItem|Envelope/i)
   await f.session.close()
 })
 

@@ -962,6 +962,74 @@ test('every call leaves an audit entry: the decision, and what came of it', asyn
   assert.equal((await broken.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
 })
 
+test('an act line says what was acted on, and never what was typed', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const lines = () => audit.filter(e => e.event === 'screen.act').map(e => e.detail)
+  const last = () => lines().at(-1)
+  // The element is the one the helper names in its reply. The target is the one the caller gave.
+  const named: Record<string, HelperReply> = { press: { role: 'button', label: 'Save' }, type: { role: 'textField', label: 'Subject' }, click: { role: 'staticText', label: 'Message 1' } }
+  desktop.onAct = f => ({ method_used: 'ax', ...(named[f.act] ? { acted: named[f.act] } : {}) })
+  const look = await session.look(alice, { window: MAIL })
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: 'hunter2 for the vault' })
+  await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 40, y: 110 } } })
+  await session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 400, y: 300 } })
+  await session.act(alice, { act: 'drag', window: MAIL, target: { ref: 'e8' }, path: [{ point: { x: 100, y: 200 } }, { point: { x: 300, y: 400 } }] })
+  assert.deepEqual(lines(), [
+    { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, acted: { role: 'button', label: 'Save' } },
+    { window: MAIL, act: 'type', methodUsed: 'ax', target: { ref: 'e5' }, acted: { role: 'textField', label: 'Subject' }, textLength: 21 },
+    { window: MAIL, act: 'click', methodUsed: 'ax', target: { point: { x: 40, y: 110 } }, acted: { role: 'staticText', label: 'Message 1' } },
+    { window: MAIL, act: 'click', methodUsed: 'ax', target: { shot: look.shot, x: 400, y: 300 }, acted: { role: 'staticText', label: 'Message 1' } },
+    { window: MAIL, act: 'drag', methodUsed: 'ax', target: { ref: 'e8' }, to: { point: { x: 300, y: 400 } } },
+  ])
+
+  // Keys are named. One that types a character is not: it is typed text, however it was sent.
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+a', 'h', 'shift+i', '2', 'period', 'space', 'return', 'Command+Shift+Z', 'opt+left', 'ctrl+comma'] })
+  assert.deepEqual(last()?.keys, ['cmd+a', 'char', 'char', 'char', 'char', 'char', 'return', 'cmd+shift+z', 'opt+left', 'ctrl+comma'])
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+a delete', 'p,i,n,tab', 'cmd+,,esc'] })
+  assert.deepEqual(last()?.keys, ['cmd+a', 'delete', 'char', 'char', 'char', 'tab', 'cmd+,', 'esc'], 'a written sequence is read as the helper reads it')
+  await session.act(alice, { act: 'keys', window: MAIL, text: 's', mods: ['cmd'] })
+  assert.deepEqual(last(), { window: MAIL, act: 'keys', methodUsed: 'ax', keys: ['cmd+s'] }, 'one key in text with mods is a key, not typed text')
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['hunter2', 'hyper+k', 'cmd+hunter2', '+'] })
+  assert.deepEqual(last()?.keys, ['?', '?', '?', '?'], 'a word that is not a key is not repeated')
+
+  // A label is on-screen text. It is cut short, and a URL, a path or a password field's label is left out.
+  const acted = async (reply: HelperReply, act: 'click' | 'type' | 'set_value' = 'click') => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: reply })
+    await session.act(alice, { act, window: MAIL, target: { ref: 'e8' }, ...(act === 'click' ? {} : { text: 'hunter2' }) })
+    return last()?.acted
+  }
+  assert.deepEqual(await acted({ role: 'staticText', label: 'Dear Sam,\n  the figures you asked for are in the attached sheet, with last year beside them' }),
+    { role: 'staticText', label: 'Dear Sam, the figures you asked for are in the attached sheet, w…' }, '64 characters on one line, and a mark that it was cut')
+  assert.deepEqual(await acted({ role: 'link', label: 'https://example.test/reset?token=abc123' }), { role: 'link' })
+  assert.deepEqual(await acted({ role: 'staticText', label: 'open /Volumes/Vault/keys.txt' }), { role: 'staticText' })
+  assert.deepEqual(await acted({ role: 'secureTextField', label: 'Password' }), { role: 'secureTextField' })
+  assert.deepEqual(await acted({ role: 'button', label: '' }), { role: 'button' })
+  assert.deepEqual(await acted({ label: 'Save' }), { label: 'Save' })
+  assert.deepEqual(await acted({ role: 7, label: ['Save'] }), undefined, 'a reply that names nothing readable adds nothing')
+  // Typing into something that is not a text control: its label may be its own content, so only the role is kept.
+  assert.deepEqual(await acted({ role: 'group', label: 'hunter2 so far' }, 'type'), { role: 'group' })
+  assert.deepEqual(await acted({ role: 'searchField', label: 'Search' }, 'set_value'), { role: 'searchField', label: 'Search' })
+
+  // A refused act is on the trail with its target too.
+  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', 'e9 is not in the last read') }
+  await assert.rejects(session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e9' }, text: 'hunter2' }), refusal('stale_ref'))
+  assert.equal(audit.at(-1)?.effect, 'refused')
+  assert.deepEqual(last(), { window: MAIL, act: 'type', target: { ref: 'e9' }, textLength: 7 })
+  // The helper quotes keys it cannot read. The caller is told which. The trail keeps the code in place of the words.
+  desktop.onAct = () => { throw new ScreenRefusal('bad_request', 'unknown key "hunter2" in "cmd+hunter2"') }
+  await assert.rejects(session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+hunter2'] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message.includes('"hunter2"'))
+  assert.deepEqual([audit.at(-1)?.reason, last()], ['bad_request', { window: MAIL, act: 'keys', keys: ['?'] }])
+  // Every other refusal keeps its own words, for keys as for any act.
+  desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true') }
+  await assert.rejects(session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+s'] }), refusal('needs_foreground'))
+  assert.equal(audit.at(-1)?.reason, 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true')
+  desktop.onAct = () => { throw new ScreenRefusal('bad_request', 'count is 1 to 3') }
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, count: 4 }), refusal('bad_request'))
+  assert.equal(audit.at(-1)?.reason, 'count is 1 to 3')
+  assert.doesNotMatch(JSON.stringify(audit), /hunter2|vault|token=|keys\.txt/i)
+})
+
 test('health names what works, what is in the way and who holds what', async () => {
   const { vla } = pointerModel({ down: true })
   const { desktop, session } = sessionFor({ vla })
