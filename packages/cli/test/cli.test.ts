@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { createServer as createSocketServer } from 'node:net'
+import { connect, createServer as createSocketServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import type { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -1823,11 +1823,13 @@ test('an act leaves the same audit line through the CLI, a batch and MCP', async
 
 /** Just enough of a vla_protocol server to say hello. */
 async function pointerServer(): Promise<{ url: string; close(): Promise<void> }> {
+  const open = new Set<{ destroy(): void }>()
   const server = createServer((_req, res) => { res.statusCode = 404; res.end() })
   server.on('upgrade', (req, socket) => {
     const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
     socket.on('error', () => {})
+    open.add(socket)
     socket.on('data', chunk => {
       const opcode = chunk[0]! & 0x0f
       if (opcode === 8) { socket.end(Buffer.from([0x88, 0])); return }
@@ -1841,7 +1843,9 @@ async function pointerServer(): Promise<{ url: string; close(): Promise<void> }>
     })
   })
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
-  return { url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/ws`, close: () => new Promise(r => { server.closeAllConnections(); server.close(() => r()) }) }
+  // A connection that was upgraded is no longer one of the server's own: it is ended here, or a client that went
+  // without a closing frame would keep close() waiting for good.
+  return { url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/ws`, close: () => new Promise(r => { for (const socket of open) socket.destroy(); server.closeAllConnections(); server.close(() => r()) }) }
 }
 
 test('vla-check reports an unconfigured, an offline and a live pointer model, and exits 0 only for the live one', async () => {
@@ -1871,9 +1875,26 @@ test('vla-check reports an unconfigured, an offline and a live pointer model, an
   } finally { if (saved !== undefined) process.env.CLARA_SCREEN_VLA_URLS = saved }
 })
 
+test('the stand-in pointer server closes though a client ended with no closing frame, as a child ended by its time limit does', async () => {
+  const server = await pointerServer()
+  const client = connect(Number(new URL(server.url).port), '127.0.0.1').on('error', () => {})
+  const upgraded = await new Promise<boolean>(resolve => {
+    client.once('data', () => resolve(true)).once('close', () => resolve(false))
+    client.write('GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n')
+  })
+  // The client's side ends and nothing more is sent: the server reads the end of the connection and no goodbye.
+  client.end()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const closed = await Promise.race([server.close().then(() => 'closed'), new Promise(resolve => { timer = setTimeout(() => resolve('still waiting'), 10_000) })])
+  clearTimeout(timer)
+  client.destroy()
+  assert.deepEqual([upgraded, closed], [true, 'closed'])
+})
+
 test('CLI health exits naturally after probing VLA and CDP sockets', async t => {
   const server = await pointerServer()
-  t.after(() => server.close())
+  // The runner waits for a hook outside the test's own time limit, and for as long as it takes: this one has its own.
+  t.after(() => server.close(), { timeout: 10_000 })
   // CDP health only needs a WebSocket handshake. Both probes must actually connect.
   // beforeExit also guards against hiding a leaked handle by calling process.exit().
   const hook = "process.once('beforeExit', () => process.stderr.write('natural exit'))"
@@ -2161,7 +2182,7 @@ test('--structured-content off sends each result as its text block alone: the sa
   // Each entry point is started with the option and asked one thing over real stdio. A server whose own list of
   // options left this one out would refuse to start, and that fails here instead of at a client.
   const serve = (file: string, args: readonly string[], env: object = {}) => new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [file, ...args], { env: { ...ENV, ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(process.execPath, [file, ...args], { env: { ...ENV, ...env }, stdio: ['pipe', 'pipe', 'pipe'], timeout: 20_000 })
     let out = '', err = ''
     child.stdout.setEncoding('utf8').on('data', chunk => { out += chunk })
     child.stderr.setEncoding('utf8').on('data', chunk => { err += chunk })
@@ -2523,7 +2544,8 @@ test('both MCP entry points drain large replies after immediate stdin EOF', asyn
 })
 
 test('the server speaks MCP over real stdio and exits when stdin closes', async () => {
-  const child = spawn(process.execPath, [MCP], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] })
+  // Each request below waits fifteen seconds at most. The child has a limit too, so that one that stays when stdin closes fails the test.
+  const child = spawn(process.execPath, [MCP], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'], timeout: 60_000 })
   const replies = new Map<number, any>()
   const waiters = new Map<number, (value: any) => void>()
   const stray: string[] = []
@@ -7006,9 +7028,9 @@ test('the server refuses a command line it cannot read: a misspelt option would 
   const unknown = await shell(MCP, ['--profile', 'readonli'])
   assert.deepEqual([unknown.code, unknown.stdout, unknown.stderr.trim()], [1, '', 'clara-screen-mcp: no profile named readonli'])
   // Read, it serves under what it was given.
-  const child = spawn(process.execPath, [MCP, '--profile', 'readonly', '--caller=tester', '--surface', 'local-macos', '--cdp-window', '11'], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, [MCP, '--profile', 'readonly', '--caller=tester', '--surface', 'local-macos', '--cdp-window', '11'], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'], timeout: 20_000 })
   const exited = new Promise<number | null>(resolve => child.on('exit', resolve))
-  const line = new Promise<string>(resolve => createInterface({ input: child.stdout }).once('line', resolve))
+  const line = new Promise<string>((resolve, reject) => createInterface({ input: child.stdout }).once('line', resolve).once('close', () => reject(new Error('the server ended before it answered'))))
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_policy', arguments: {} } }) + '\n')
   const shown = JSON.parse(await line).result.structuredContent
   child.stdin.end()
@@ -7069,9 +7091,9 @@ test('a policy file with a key it does not take stops the command and the server
   assert.deepEqual([kept.code, kept.json.profile.name, kept.json.warnings], [0, 'readonly', undefined])
   assert.deepEqual([(await run('--socket', 'off', '--policy', noted, 'health', '--compact')).json.error, (await run('--socket', 'off', '--policy', misspelt, 'health', '--compact')).json.error?.code], [undefined, 'bad_config'])
   for (const entry of [[MCP], [CLI, 'mcp']]) {
-    const child = spawn(process.execPath, [...entry, '--policy', noted], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(process.execPath, [...entry, '--policy', noted], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'], timeout: 20_000 })
     const exited = new Promise<number | null>(resolve => child.on('exit', resolve))
-    const line = new Promise<string>(resolve => createInterface({ input: child.stdout }).once('line', resolve))
+    const line = new Promise<string>((resolve, reject) => createInterface({ input: child.stdout }).once('line', resolve).once('close', () => reject(new Error('the server ended before it answered'))))
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_policy', arguments: {} } }) + '\n')
     const served = JSON.parse(await line).result.structuredContent
     child.stdin.end()
