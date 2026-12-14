@@ -1,16 +1,18 @@
 /**
  * What a `screen.act` audit line says about an act, so a person can tell afterwards what an agent acted on: the
  * target as the caller gave it, the element the helper names in its reply, the length of text and the names of
- * keys. Three rules keep the line from saying too much.
+ * keys. Four rules keep the line from saying too much.
  *
  * - What an act typed is never on its line. Text is a length. A key that types a character is written `char`,
- *   because a list of keys can spell text as well as `type` can. For the same reason a refusal that quotes keys it
- *   could not read is kept as its code (actRefusal), and a label that shows the act's own text is left out
+ *   because a list of keys can spell text as well as `type` can. A label that shows the act's own text is left out
  *   (showsOwnText). That is the whole of the claim: a label is whatever the screen shows, so a later act on text
  *   that shows what was typed records it as a label.
  * - A label is on-screen text. It is read as far as AUDIT_LABEL_READ characters and cut to AUDIT_LABEL_LIMIT. It
  *   is left out when it reads like an address or a path (ADDRESS_OR_PATH), when the element is a password field,
  *   and when the act typed into something that its own content may name.
+ * - A refused act is kept as its refusal's code, not as its sentence, which can name a field by its label, quote
+ *   keys it could not read or repeat what a page or its dialog said. The sentence is kept where it is core's own
+ *   (OWN_WORDS).
  * - A guarded session (one with a target classifier, docs/target-policy.md) keeps screen metadata out of its
  *   audit. There the line holds no label, role or name: only refs, points, lengths and key names.
  */
@@ -27,8 +29,8 @@ const AUDIT_LABEL_LIMIT = 64
  * characters is not judged, not compared and not kept, so no label can hold the process up.
  */
 const AUDIT_LABEL_READ = 256
-/** A run with no white space in it, as far as it can count towards what is read. */
-const WORD = new RegExp(`\\S{1,${AUDIT_LABEL_READ}}`, 'g')
+/** The most of a refusal's own sentence that one line keeps. */
+const AUDIT_REASON_LIMIT = 256
 /** A typed text shorter than this many characters counts as shown by a label only when it is the whole label. */
 const OWN_TEXT_WITHIN = 4
 /** The helper takes at most this many key combinations in one act. */
@@ -36,16 +38,16 @@ const MOST_KEYS = 32
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 /**
- * The part of a text that is read, as a label is judged, compared and kept: its first AUDIT_LABEL_READ characters
- * on one line. It stops reading once it has them.
+ * The part of a text that is read: its first `most` characters on one line, which for a label is what is judged,
+ * compared and kept. It stops reading once it has them, and takes no more of an unbroken run than could count.
  */
-function lead(text: string): string {
+function lead(text: string, most = AUDIT_LABEL_READ): string {
   let line = ''
-  for (const [word] of text.matchAll(WORD)) {
-    line += (line ? ' ' : '') + word
-    if (line.length >= AUDIT_LABEL_READ) break
+  for (const [run] of text.matchAll(new RegExp(`\\S{1,${most}}`, 'g'))) {
+    line += (line ? ' ' : '') + run
+    if (line.length >= most) break
   }
-  return line.slice(0, AUDIT_LABEL_READ)
+  return line.slice(0, most)
 }
 /**
  * Text with its case taken out, for comparing. Each character is folded by itself, so a text that is within another
@@ -53,9 +55,10 @@ function lead(text: string): string {
  * another way inside one. Upper-casing first also brings together what has no single capital (`ß` and `SS`).
  */
 const caseless = (text: string): string => text.toUpperCase().toLowerCase().replace(/ς/g, 'σ')
-const clip = (text: string): string => {
+/** Text cut to `most` characters, with a mark where it was cut. */
+const clip = (text: string, most = AUDIT_LABEL_LIMIT): string => {
   const chars = [...text]
-  return chars.length > AUDIT_LABEL_LIMIT ? `${chars.slice(0, AUDIT_LABEL_LIMIT).join('')}…` : text
+  return chars.length > most ? `${chars.slice(0, most).join('')}…` : text
 }
 
 /**
@@ -227,8 +230,27 @@ function elementOf(acted: unknown, typing: boolean, text?: string): { role?: str
   return role || label || secure ? { ...(role ? { role } : {}), ...(label ? { label } : {}), ...(secure ? { secure: true } : {}) } : undefined
 }
 
-/** The `detail` of a `screen.act` audit line. `result` is absent for an act that was refused. Never throws. */
-export function actAudit(request: SessionActRequest, guarded: boolean, result?: ActResult): Record<string, unknown> {
+/**
+ * The field a refusal says a written value went into instead of the one it was sent to (`landedIn`), as a line may
+ * hold it: by the rules for the element of an act that typed (elementOf). The helper names a text field there, and
+ * stops before the write when the page's focus is on a password field (Runner.swift), so what arrives is a title or
+ * a caption. Any other role, and a secure mark, are held to the same rules all the same.
+ *
+ * Nothing else of a refusal's detail reaches a line. A detail can hold what a window or a page said: the message of
+ * a dialog, the text a prompt came filled with, the lines of other elements with the same name. A refusal that
+ * names another element adds its field here.
+ */
+function namedInRefusal(refused: unknown, typed: string | undefined): { landedIn?: object } {
+  if (!(refused instanceof ScreenRefusal) || !isObject(refused.detail)) return {}
+  const landedIn = elementOf(refused.detail.landedIn, true, typed)
+  return landedIn ? { landedIn } : {}
+}
+
+/**
+ * The `detail` of a `screen.act` audit line. `result` is the reply of an act that went through. `refused` is what
+ * an act that did not go through threw. Never throws.
+ */
+export function actAudit(request: SessionActRequest, guarded: boolean, result?: ActResult, refused?: unknown): Record<string, unknown> {
   const base = { window: request.window, act: request.act, ...(result ? { methodUsed: result.methodUsed } : {}) }
   try {
     const { act, target, to, path, text } = request
@@ -236,13 +258,15 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
     const end = targetOf(Array.isArray(path) && path.length ? path.at(-1) : to, guarded)
     const typed = act !== 'keys' && typeof text === 'string' ? text : undefined
     // Keys aimed at an element go into it as typed text does.
-    const element = guarded ? undefined : elementOf(result?.acted, act === 'type' || act === 'set_value' || act === 'keys', typed)
+    const typing = act === 'type' || act === 'set_value' || act === 'keys'
+    const element = guarded ? undefined : elementOf(result?.acted, typing, typed)
     const keys = act === 'keys' ? keyNames(request) : undefined
     return {
       ...base,
       ...(at ? { target: at } : {}),
       ...(end ? { to: end } : {}),
       ...(element ? { acted: element } : {}),
+      ...(guarded ? {} : namedInRefusal(refused, typed)),
       ...(typed !== undefined ? { textLength: typed.length } : {}),
       ...(keys ? { keys } : {}),
     }
@@ -257,21 +281,69 @@ function quotable(request: SessionActRequest): string[] {
 }
 
 /**
- * Why an act was refused, as an ordinary session's trail keeps it: the refusal's own message, with two changes.
+ * The refusals whose own sentence an ordinary session's trail keeps. Core raises each of these from what the
+ * caller sent, what the policy says and who holds a lease, so none of its words is read from a window or a page:
+ * an argument that cannot be read, a point from a shot that cannot be placed, the policy's answer, a lease that is
+ * held.
  *
- * - A refusal names the ref, the shot id or the action it was given (`e9 is no longer in the window`), and a caller
- *   can write any length there. The line keeps as much of each as its detail keeps of a ref.
- * - A `keys` act refused as a bad request could not have its keys read, the message quotes them as they were
- *   written (`unknown key "…" in "…"`), and keys can spell text. That line keeps the code.
+ * Every other refusal is kept as its code. Its sentence can say what is on screen: the helper names a field by its
+ * label and an app by its window, quotes keys it could not read and lists an element's actions, and a page is
+ * quoted by its own text and by the message of a dialog it has open (`dialog_open`). No rule here can know every
+ * sentence a helper, a browser or a later change will write, so the words of a refusal stay off the trail until it
+ * is on this list.
+ *
+ * A code does not tell the two apart by itself. The helper and a page refuse with `bad_request` and `bad_point` as
+ * well, and a page names what is open over it, so those two are told by the sentence core writes (session.ts,
+ * shots.ts). A code listed whole is one that only core's policy, leases and shot store write a sentence for. The
+ * helper has its own `hidden_app`, `user_active` and `stopped`, and nothing the helper says is kept, whatever its
+ * code (`detail.helper`).
+ */
+const OWN_WORDS: ReadonlyMap<string, true | readonly RegExp[]> = new Map<string, true | readonly RegExp[]>([
+  ['bad_request', [
+    /^an AX target needs an exactName and optional role$/,
+    /^a target is \{ref\}, \{point: \{x, y\}\} or \{shot, x, y\}$/,
+    /^waitMs must be an integer from 0 to 30000$/,
+    /^expect(?: |\.ax needs )/,
+    /^scroll (?:takes its point as target, not (?:to|path)|needs dx or dy)$/,
+    /^a page [a-z_]{1,24} needs (?:target|to) as a point; /,
+    /^[a-z_]{1,24} has no page form; /,
+  ]],
+  ['bad_point', [
+    /^point \S{1,48} is outside (?:shot|window) /,
+    /^shot \S{1,80} is of (?:window|the page in window) \d+, not /,
+    /^that point in shot \S{1,80} is not inside window \d+$/,
+  ]],
+  ['no_shot', true], ['stale_shot', true],
+  ['hidden_app', true], ['look_only', true], ['policy_denied', true], ['approval_denied', true], ['approval_unavailable', true], ['user_active', true],
+  ['busy', true], ['others_waiting', true], ['not_held', true], ['stopped', true],
+])
+
+/** A code or a reason as a refusal writes one: a short word, never a sentence. */
+const codeWord = (value: unknown): string | undefined => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(value) ? value : undefined
+
+/**
+ * Why an act was refused, as an ordinary session's trail keeps it.
+ *
+ * - A refusal on OWN_WORDS keeps its sentence, on one line and as far as AUDIT_REASON_LIMIT characters. A ref, a
+ *   shot id or an action name the caller wrote is cut in it to what a line's detail keeps of a ref, so a line does
+ *   not grow with what a caller sends.
+ * - Any other refusal is its code, followed by its `detail.reason` when that is a word (`unavailable: disabled`).
+ * - What is not a refusal is the name of its kind of error (`TypeError`).
  *
  * The caller still gets the message whole.
  */
 export function actRefusal(request: SessionActRequest, error: unknown): string {
-  if (request.act === 'keys' && error instanceof ScreenRefusal && error.code === 'bad_request') return error.code
-  let reason = error instanceof Error ? error.message : String(error)
   try {
-    // Longest first, so one that starts with another is cut as itself.
-    for (const given of quotable(request).sort((a, b) => b.length - a.length)) reason = reason.split(given).join(clip(given))
-  } catch { /* the message as it is */ }
-  return reason
+    if (!(error instanceof ScreenRefusal)) return (error instanceof Error ? codeWord(error.name) : undefined) ?? 'error'
+    const detail = isObject(error.detail) ? error.detail : {}
+    const own = detail.helper === true ? undefined : OWN_WORDS.get(error.code)
+    if (own === true || own?.some(sentence => sentence.test(error.message))) {
+      let words = error.message
+      // Longest first, so one that starts with another is cut as itself.
+      for (const given of quotable(request).sort((a, b) => b.length - a.length)) words = words.split(given).join(clip(given))
+      return clip(lead(words, 2 * AUDIT_REASON_LIMIT + 2), AUDIT_REASON_LIMIT)
+    }
+    const code = codeWord(error.code) ?? 'refused', reason = codeWord(detail.reason)
+    return reason ? `${code}: ${reason}` : code
+  } catch { return 'refused' }
 }

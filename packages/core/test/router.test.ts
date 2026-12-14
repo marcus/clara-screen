@@ -15,12 +15,12 @@ import { PolicyEngine } from '../src/policy/index.ts'
 import { SENSITIVE_BUNDLES } from '../src/router/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
 import { refusalFromHelper } from '../src/capabilities/index.ts'
-import { readsLikeAddressOrPath } from '../src/router/act-audit.ts'
+import { actRefusal, readsLikeAddressOrPath } from '../src/router/act-audit.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
 import type { CheckedRoute } from '../src/router/router.ts'
 import { ScreenRefusal, nearestKey, refuseUnknownKeys } from '../src/types.ts'
-import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
+import type { ApprovalRequest, AuditEntry, Caller, ScreenErrorCode } from '../src/types.ts'
 import type { BrowserIdentity } from '../src/capabilities/cdp-browser.ts'
 
 const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
@@ -4348,22 +4348,15 @@ test('an act line says what was acted on, and never what was typed', async () =>
   assert.deepEqual(await keyed({ role: 'group', label: 'hunter2 so far' }), { window: MAIL, act: 'keys', methodUsed: 'ax', target: { ref: 'e8' }, acted: { role: 'group' }, keys: ['char', 'char', 'return'] })
   assert.deepEqual((await keyed({ role: 'textField', label: 'Subject' }))?.acted, { role: 'textField', label: 'Subject' })
 
-  // A refused act is on the trail with its target too.
-  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', 'e9 is not in the last read') }
+  // A refused act is on the trail with its target too. Where the refusal's words would be, it holds the code.
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'stale_ref', detail: 'e9 is not in the last read' }) }
   await assert.rejects(session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e9' }, text: 'hunter2' }), refusal('stale_ref'))
-  assert.equal(audit.at(-1)?.effect, 'refused')
+  assert.deepEqual([audit.at(-1)?.effect, audit.at(-1)?.reason], ['refused', 'stale_ref'])
   assert.deepEqual(last(), { window: MAIL, act: 'type', target: { ref: 'e9' }, textLength: 7 })
-  // The helper quotes keys it cannot read. The caller is told which. The trail keeps the code in place of the words.
-  desktop.onAct = () => { throw new ScreenRefusal('bad_request', 'unknown key "hunter2" in "cmd+hunter2"') }
+  // The helper quotes keys it cannot read, and keys can spell text. The caller is told which. The trail is not.
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'bad_request', reason: 'unknown_key', detail: 'unknown key "hunter2" in "cmd+hunter2"' }) }
   await assert.rejects(session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+hunter2'] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message.includes('"hunter2"'))
-  assert.deepEqual([audit.at(-1)?.reason, last()], ['bad_request', { window: MAIL, act: 'keys', keys: ['?'] }])
-  // Every other refusal keeps its own words, for keys as for any act.
-  desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true') }
-  await assert.rejects(session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+s'] }), refusal('needs_foreground'))
-  assert.equal(audit.at(-1)?.reason, 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true')
-  desktop.onAct = () => { throw new ScreenRefusal('bad_request', 'count is 1 to 3') }
-  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, count: 4 }), refusal('bad_request'))
-  assert.equal(audit.at(-1)?.reason, 'count is 1 to 3')
+  assert.deepEqual([audit.at(-1)?.reason, last()], ['bad_request: unknown_key', { window: MAIL, act: 'keys', keys: ['?'] }])
   assert.doesNotMatch(JSON.stringify(audit), /hunter2|vault|token=|keys\.txt/i)
 })
 
@@ -4412,31 +4405,254 @@ test('what an act typed stays out of its own line, and a later act on text that 
   assert.deepEqual(named(), { role: 'staticText', label: 'You typed: sesame42' })
 })
 
-test('a refused act keeps as much of the caller\'s ref, shot id or action name in its reason as a line keeps of a label', async () => {
+test('a refused act is on the trail as its code, and in the refusal\'s own words only where core wrote them', async () => {
+  const main = sessionFor({ leaseTimeoutMs: 30 })
+  const { desktop, session, audit } = main
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' } } as const
+  type Act = Parameters<DesktopSession['act']>[1]
+  const lines = (of: AuditEntry[]) => of.filter(e => e.event === 'screen.act')
+  /** What the trail keeps of a refused act, beside what the caller was told. */
+  const refused = async (request: Act = press, by: { session: DesktopSession; audit: AuditEntry[] } = main): Promise<[kept: string | undefined, told: string]> => {
+    const before = lines(by.audit).length
+    const error = await by.session.act(alice, request).then(() => undefined, (e: unknown) => e)
+    assert.ok(error instanceof Error, 'the act is refused')
+    const [line, ...more] = lines(by.audit).slice(before)
+    assert.deepEqual([line?.effect, more.length], ['refused', 0], 'and has one line of its own')
+    return [line!.reason, error.message]
+  }
+
+  // What the helper says of a refusal can name what is on screen: a button by its label, a field by what it holds,
+  // an element by its actions. The caller is told all of it. The trail keeps the code, and after it the reason the
+  // helper gives in one word.
+  const helperSays: [reply: HelperReply & { detail: string }, kept: string][] = [
+    [{ error: 'stale_ref', detail: 'e3 was button "Pay Harbour Books 420.00" and is now button "Paid"; read the window again' }, 'stale_ref'],
+    [{ error: 'failed', reason: 'disabled', retryable: false, detail: 'e3 (button "Send to alex@bakery.example") is disabled; nothing was done' }, 'unavailable: disabled'],
+    [{ error: 'needs_foreground', reason: 'focus_elsewhere', retryable: false, detail: 'Mail kept its keyboard focus on textField "bakery.example/reset?token=abc123"; nothing was typed' }, 'needs_foreground: focus_elsewhere'],
+    [{ error: 'bad_request', detail: 'no action "open"; it has: press, showMenu, Delete "Quarterly figures"' }, 'bad_request'],
+    // A reason is a word. One that is a sentence is not kept.
+    [{ error: 'timeout', reason: 'the field "Subject" kept the focus', detail: 'nothing was typed' }, 'timeout'],
+    // The helper has refusals of its own under codes that the policy and the leases use too.
+    [{ error: 'hidden_app', detail: 'window 11 ("Inbox, 3 unread") belongs to an app that is hidden from agents' }, 'hidden_app'],
+    [{ error: 'user_active', retryable: true, detail: 'the user is typing in "Draft to Sam"' }, 'user_active'],
+    // And its `bad_request` may happen to begin as one of core's does.
+    [{ error: 'bad_request', detail: 'expect a number in "Amount due 420.00"' }, 'bad_request'],
+  ]
+  for (const [reply, kept] of helperSays) {
+    desktop.onAct = () => { throw refusalFromHelper(reply) }
+    const [reason, told] = await refused()
+    assert.equal(reason, kept, reply.detail)
+    assert.ok(told.includes(reply.detail), 'the caller is told in full')
+  }
+  // An error that is no refusal is named by its kind.
+  desktop.onAct = () => { throw new TypeError('Cannot read properties of undefined (reading \'Quarterly figures\')') }
+  assert.equal((await refused())[0], 'TypeError')
+
+  // A page refuses under the codes core uses for an argument it cannot read and a point it cannot place. One quotes
+  // the page's own text, the other names what the window has open over the page.
+  const page = fakePage()
+  const browser = sessionFor({ page: page.cdp })
+  browser.desktop.tree = `${TREE}\n${WEB_AREA}`
+  const onPage = { act: 'click', window: MAIL, target: { point: { x: 300, y: 200 } }, method: 'cdp' } as const
+  const click = page.cdp.click
+  Object.assign(page.cdp, { click: async () => { throw new ScreenRefusal('bad_request', 'the page threw: Error: no session for token=abc123') } })
+  assert.equal((await refused(onPage, browser))[0], 'bad_request')
+  Object.assign(page.cdp, { click })
+  browser.desktop.surfaces = [{ ref: 'e30', role: 'AXMenu', label: 'Send to alex@bakery.example', localFrame: { x: 250, y: 150, width: 200, height: 200 } }]
+  const [under, told] = await refused(onPage, browser)
+  assert.deepEqual([under, told.includes('open menu "Send to alex@bakery.example"')], ['bad_point: under_surface', true])
+  browser.desktop.surfaces = []
+  // What core says of an act that has no page form is its own.
+  for (const [request, sentence] of [
+    [{ ...onPage, target: { ref: 'e3' } }, 'a page click needs target as a point; refs belong to the accessibility tree'],
+    [{ ...onPage, act: 'set_value', text: 'Ada' }, 'set_value has no page form; use cdp for anything else'],
+  ] as const) assert.deepEqual(await refused(request, browser), [sentence, sentence])
+  assert.deepEqual(page.log, [], 'the page was sent nothing')
+  assert.doesNotMatch(JSON.stringify([audit, browser.audit]), /Harbour|bakery|token=|Quarterly|Subject|Inbox|Draft|Amount/)
+
+  // Core's own refusals keep their sentence. They are raised from what the caller sent, what the policy says and
+  // who holds a lease, so nothing in them was read from a window or a page.
+  desktop.onAct = () => ({ method_used: 'ax' })
+  const sent = desktop.of('act').length
+  const look = await session.look(alice, { window: MAIL })
+  const point = { point: { x: 5, y: 5 } }, pixel = { shot: look.shot, x: 1, y: 2 }
+  const own: [request: Act, sentence: string | RegExp][] = [
+    [{ act: 'press', window: MAIL, target: { exactName: ' ' } }, 'an AX target needs an exactName and optional role'],
+    [{ act: 'press', window: MAIL, target: { name: 'Save' } as never }, 'a target is {ref}, {point: {x, y}} or {shot, x, y}'],
+    [{ ...press, expect: { waitMs: 5 } as never }, 'expect needs ax or window and optional waitMs'],
+    [{ ...press, expect: { ax: { colour: true } } as never }, 'expect does not support ax.colour'],
+    [{ ...press, expect: { ax: { exactName: 'Save' }, waitMs: -1 } }, 'waitMs must be an integer from 0 to 30000'],
+    [{ act: 'click', window: MAIL, target: point, expect: { ax: { exists: true } } }, 'expect.ax needs an exactName or role when the action has no named or ref target.'],
+    [{ act: 'scroll', window: MAIL, to: point, dy: 1 }, 'scroll takes its point as target, not to'],
+    [{ act: 'scroll', window: MAIL, path: [point], dy: 1 }, 'scroll takes its point as target, not path'],
+    [{ act: 'scroll', window: MAIL }, 'scroll needs dx or dy'],
+    // A picture that is not there, and a point that cannot be placed by one.
+    [{ act: 'click', window: MAIL, target: { shot: 'shot_nope', x: 1, y: 2 } }, /^no shot shot_nope; points come from a look taken in the last \d+ minutes/],
+    [{ act: 'click', window: MAIL, target: { ...pixel, x: 9999 } }, `point 9999,2 is outside shot ${look.shot} (1600x1200)`],
+    [{ act: 'click', window: NOTES, target: pixel }, `shot ${look.shot} is of window ${MAIL}, not ${NOTES}`],
+    [{ act: 'click', window: MAIL, target: { point: { x: 1500, y: 1100 } } }, new RegExp(`^point 1500,1100 is outside window ${MAIL}, which is 800x600 points\\. .* write shot:${look.shot}:1500,1100$`)],
+  ]
+  for (const [request, sentence] of own) {
+    const [reason, told] = await refused(request)
+    assert.equal(reason, told, 'the trail holds what the caller was told')
+    if (typeof sentence === 'string') assert.equal(reason, sentence)
+    else assert.match(reason ?? '', sentence)
+  }
+  assert.equal(desktop.of('act').length, sent, 'none of those was sent')
+  // A picture that went stale. The scroll is this caller's own, and the sentence says whose.
+  await session.act(alice, { act: 'scroll', window: MAIL, dy: 3 })
+  const stale = `your own scroll moved the content of window ${MAIL} after shot ${look.shot}; look again`
+  assert.deepEqual(await refused({ act: 'click', window: MAIL, target: pixel }), [stale, stale])
+  // What the policy answered. This profile lets an act through and denies the read its postcondition needs.
+  const effects = { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'prompt' } as const
+  const blind = sessionFor({ config: { defaultProfile: 'blind', profiles: { blind: { name: 'blind', description: 'Acts and does not read.', effects } } } })
+  const denied = 'the default profile (blind) denies observe.ax'
+  assert.deepEqual(await refused({ ...press, expect: { ax: { exactName: 'Save' } } }, blind), [denied, denied])
+  // A lease that is held.
+  await session.lease(bob, 'foreground')
+  const held = 'the foreground is held by Agent B; still queued at position 1 after 0 s'
+  assert.deepEqual(await refused({ ...press, method: 'foreground' }), [held, held])
+})
+
+test('the refusals a trail quotes are the ones core writes from the call, the policy and the leases', () => {
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' } } as const
+  const kept = (code: ScreenErrorCode, message: string, detail?: Record<string, unknown>): string => actRefusal(press, new ScreenRefusal(code, message, detail ? { detail } : {}))
+  // A sentence of each kind beside the ones a session was seen to raise in the test before: what the shot store,
+  // the policy and the leases write (shots.ts, policy/engine.ts, leases.ts, session.ts).
+  const own: [code: ScreenErrorCode, sentence: string][] = [
+    ['bad_request', 'a page drag needs to as a point; refs belong to the accessibility tree'],
+    ['bad_point', 'shot shot_4f2a is of the page in window 11, not of the window itself; look at the window again'],
+    ['bad_point', 'that point in shot shot_4f2a is not inside window 11'],
+    ['stale_shot', 'the user used window 11 after shot shot_4f2a; look again'],
+    ['stale_shot', 'window 11 changed after shot shot_4f2a; look again'],
+    ['hidden_app', 'Vault is hidden from agents'],
+    ['look_only', 'an app without a bundle id is look-only'],
+    ['policy_denied', 'the profile bound to this caller (readonly) denies act.background'],
+    ['approval_denied', 'approval was refused by reviewer: not while the meeting runs'],
+    ['approval_unavailable', 'the default profile (supervised) needs approval for act.foreground, and nothing is set up to ask'],
+    ['user_active', 'the user is active; the foreground is only available while they are idle'],
+    ['busy', 'window 11 is held by Agent B; still queued at position 1 after 30 s'],
+    ['others_waiting', '2 waiting for window 11; release it when done instead'],
+    ['not_held', 'The foreground was held for its limit of 120 s and has been given back, which ended the input under it. Look at what that input left, then do the rest in another, shorter hold'],
+    ['stopped', 'The user stopped Agent A. It sends no input until the user re-arms screen control or this client is restarted'],
+  ]
+  for (const [code, sentence] of own) {
+    assert.equal(kept(code, sentence), sentence)
+    // The helper refuses under most of these codes as well. What it says is its own, whatever the code.
+    assert.equal(kept(code, sentence, { helper: true, helperCode: code }), code, `${code} from the helper`)
+  }
+  // A window another client holds: the helper's refusal, which the session passes on as a lease that is held.
+  const elsewhere = 'window 11 is held by Agent B through another client. The hold lapses in 20 s unless it is renewed'
+  assert.equal(kept('busy', elsewhere, { reason: 'other_client', holder: 'Agent B', holderId: 'agent-b', expiresInMs: 19_500 }), elsewhere)
+  // Input the helper ended because its lease did, which the session explains: the helper's mark stays on it.
+  assert.equal(kept('stopped', own.at(-1)![1], { helper: true, helperCode: 'not_leased', typedChars: 3, reason: 'agent_stopped' }), 'stopped: agent_stopped')
+
+  // The same codes over a sentence that core did not write, and codes that are on no list.
+  const others: [code: ScreenErrorCode, sentence: string, detail: Record<string, unknown> | undefined, kept: string][] = [
+    ['bad_request', 'the page threw: Error: no session for token=abc123', undefined, 'bad_request'],
+    ['bad_request', 'unknown key "hunter2" in "cmd+hunter2"', { reason: 'unknown_key' }, 'bad_request: unknown_key'],
+    ['bad_request', 'a page "Quarterly figures" needs target as a point; ', undefined, 'bad_request'],
+    ['bad_point', 'point 300,200 of window 11 is under the window\'s open menu "Send to alex@bakery.example"; DevTools input would go to the page beneath, so use method event for this point', { reason: 'under_surface', window: 11, surface: { surface: 'menu', label: 'Send to alex@bakery.example' } }, 'bad_point: under_surface'],
+    ['bad_point', 'point "Quarterly figures" is outside shot ', undefined, 'bad_point'],
+    ['stale_ref', '2 elements are named "Save": e3 AXButton "Save", e9 AXButton "Save as alex@bakery.example"', { window: 11, candidates: ['e3 AXButton "Save"', 'e9 AXButton "Save as alex@bakery.example"'] }, 'stale_ref'],
+    ['dialog_open', 'the page is showing a JavaScript confirm: "Send the reset link to alex@bakery.example?". Nothing else reaches the page until it is answered: act dialog with name accept or dismiss', { dialog: { type: 'confirm', message: 'Send the reset link to alex@bakery.example?' } }, 'dialog_open'],
+    ['inconclusive', 'Postcondition not checked: the read was refused (read_failed). The press was delivered by ax and may have worked: read the window again before sending more input.', { reason: 'read_failed' }, 'inconclusive: read_failed'],
+    // A reason that is not one word of a code's kind is left out.
+    ['unavailable', 'nothing was typed', { reason: 'the field "Subject" kept the focus' }, 'unavailable'],
+    ['unavailable', 'nothing was typed', { reason: 'Quarterly-figures' }, 'unavailable'],
+    ['unavailable', 'nothing was typed', { reason: `a${'b'.repeat(48)}` }, 'unavailable'],
+    ['unavailable', 'nothing was typed', { reason: { label: 'Subject' } }, 'unavailable'],
+  ]
+  for (const [code, sentence, detail, reason] of others) assert.equal(kept(code, sentence, detail), reason, sentence)
+
+  // What is thrown may be anything. The line says what kind it was, and never throws itself.
+  const named = Object.assign(new Error('the field "Subject" kept the focus'), { name: 'the field "Subject"' })
+  const detail = new Proxy({}, { get: () => { throw new Error('no') } })
+  assert.deepEqual([new RangeError('Subject'), named, 'Subject', undefined, { message: 'Subject' }, new ScreenRefusal('unavailable', 'Subject', { detail }), new ScreenRefusal('Quarterly figures' as never, 'Subject')].map(error => actRefusal(press, error)),
+    ['RangeError', 'error', 'error', 'error', 'error', 'refused', 'refused'])
+})
+
+test('a refused act\'s reason does not grow with what the caller wrote', async () => {
   const { desktop, session, audit } = sessionFor()
-  const long = (start: string) => start + '9'.repeat(300), cut = (text: string) => `${text.slice(0, 64)}…`
+  const long = (start: string, length = 300) => start + '9'.repeat(length - start.length), cut = (text: string) => `${text.slice(0, 64)}…`
   const ref = long('e'), shot = long('shot-'), name = long('press')
-  // The helper quotes the ref it was sent, and the caller is told in full.
-  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', `${ref} is not in window ${MAIL}'s current tree; read it again`) }
+  // The helper quotes the ref and the action it was sent, and the caller is told in full. The trail has the code,
+  // and of the ref what its detail keeps.
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'stale_ref', detail: `${ref} is not in window ${MAIL}'s current tree; read it again` }) }
   await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref } }), (e: unknown) => e instanceof ScreenRefusal && e.message.startsWith(`${ref} is not`))
-  assert.deepEqual([audit.at(-1)?.reason, audit.at(-1)?.detail], [`${cut(ref)} is not in window ${MAIL}'s current tree; read it again`, { window: MAIL, act: 'press', target: { ref: cut(ref) } }])
-  // The same for the end of a drag.
-  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', `${ref} is no longer in the window; read it again`) }
-  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { point: { x: 1, y: 2 } }, to: { ref } }), refusal('stale_ref'))
-  assert.equal(audit.at(-1)?.reason, `${cut(ref)} is no longer in the window; read it again`)
-  // A shot id no look gave out is quoted by the session itself.
+  assert.deepEqual([audit.at(-1)?.reason, audit.at(-1)?.detail], ['stale_ref', { window: MAIL, act: 'press', target: { ref: cut(ref) } }])
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'bad_request', detail: `no action "${name}"; it has: press, showMenu` }) }
+  await assert.rejects(session.act(alice, { act: 'action', window: MAIL, target: { ref: 'e3' }, name }), refusal('bad_request'))
+  assert.equal(audit.at(-1)?.reason, 'bad_request')
+  // A shot id no look gave out is quoted by the session itself, in a sentence the trail keeps: cut as in the detail.
   await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot, x: 1, y: 2 } }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'no_shot' && e.message.includes(shot))
   assert.match(audit.at(-1)?.reason ?? '', new RegExp(`^no shot ${cut(shot)}; `))
   assert.deepEqual(audit.at(-1)?.detail, { window: MAIL, act: 'click', target: { shot: cut(shot), x: 1, y: 2 } })
-  // An action is named by the caller too.
-  desktop.onAct = () => { throw new ScreenRefusal('bad_request', `no action "${name}"; it has: press, showMenu`) }
-  await assert.rejects(session.act(alice, { act: 'action', window: MAIL, target: { ref: 'e3' }, name }), refusal('bad_request'))
-  assert.equal(audit.at(-1)?.reason, `no action "${cut(name)}"; it has: press, showMenu`)
-  // A ref of ordinary length is quoted as it is.
-  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', 'e9 is no longer in the window; read it again') }
-  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e9' } }), refusal('stale_ref'))
-  assert.equal(audit.at(-1)?.reason, 'e9 is no longer in the window; read it again')
-  assert.ok(audit.every(e => JSON.stringify(e).length < 600), 'no line grows with what the caller sent')
+  // A sentence of core's own that quotes something else of the caller's is kept as far as 256 characters.
+  const expecting = async (key: string) => {
+    await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect: { ax: { [key]: true } } as never }), (e: unknown) => e instanceof ScreenRefusal && e.message === `expect does not support ax.${key}`)
+    return audit.at(-1)?.reason ?? ''
+  }
+  const start = 'expect does not support ax.'
+  assert.equal(await expecting(long('k', 256 - start.length)), start + long('k', 256 - start.length), '256 characters are kept whole, with no mark')
+  assert.equal(await expecting(long('k', 257 - start.length)), `${start}${long('k', 256 - start.length)}…`, 'one more is cut, and marked')
+  assert.equal(await expecting(`one\n two\t${long('k', 5000)}`), `${start}one two ${long('k', 256 - start.length - 8)}…`, 'on one line')
+  assert.ok(audit.every(e => JSON.stringify(e).length < 700), 'no line grows with what the caller sent')
+})
+
+test('the field a written value went into instead of its own is on the refused line by the rules for a label, and nothing else the refusal holds', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const line = (of = audit) => of.filter(e => e.event === 'screen.act').at(-1)
+  const text = 'Ada Harbour'
+  // The helper's refusal for a value that went into another field of a page than the one it was written to.
+  const wrongField = (landed: { role: string; label: string }): HelperReply => ({
+    error: 'failed', reason: 'wrong_field', retryable: false, landed_in: landed,
+    detail: `the value went into ${landed.role} "${landed.label}", which has the page's focus, and not into textField "Subject"`,
+  })
+  const told = (landed: { role: string; label: string }) => (e: unknown): boolean =>
+    refusal('unavailable')(e) && JSON.stringify((e as ScreenRefusal).detail?.landedIn) === JSON.stringify(landed) && (e as Error).message.includes(`"${landed.label}"`)
+  const landedIn = async (landed: { role: string; label: string }) => {
+    desktop.onAct = () => { throw refusalFromHelper(wrongField(landed)) }
+    await assert.rejects(session.act(alice, { act: 'set_value', window: MAIL, target: { ref: 'e5' }, text }), told(landed), 'the caller is told which field, whole')
+    return line()?.detail?.landedIn
+  }
+  // It is on the line as the element of an act that typed is. A text field keeps its name, as far as a line keeps one.
+  assert.deepEqual(await landedIn({ role: 'textField', label: 'Name' }), { role: 'textField', label: 'Name' })
+  assert.deepEqual([line()?.reason, line()?.detail], ['unavailable: wrong_field', { window: MAIL, act: 'set_value', target: { ref: 'e5' }, landedIn: { role: 'textField', label: 'Name' }, textLength: 11 }])
+  assert.deepEqual(await landedIn({ role: 'searchField', label: 'Search the whole of the archive, by sender, by date or by any word in the message' }),
+    { role: 'searchField', label: 'Search the whole of the archive, by sender, by date or by any wo…' })
+  // A name that reads like an address is left out. So is one that shows the text that was written: the value is in
+  // that field now, and an app can name a field by what it holds.
+  assert.deepEqual(await landedIn({ role: 'textField', label: 'bakery.example/reset?token=abc123' }), { role: 'textField' })
+  assert.deepEqual(await landedIn({ role: 'textField', label: 'ADA HARBOUR, Lund' }), { role: 'textField' })
+  // The helper names a text field there, and never a password field. Anything else is held to the same rules.
+  assert.deepEqual(await landedIn({ role: 'popUpButton', label: 'Quarterly' }), { role: 'popUpButton' })
+  assert.deepEqual(await landedIn({ role: 'secureTextField', label: 'Password for alex@bakery.example' }), { role: 'secureTextField', secure: true })
+
+  // A refusal's detail can hold what a window or a page said: the message of a dialog and the text its prompt came
+  // filled with, the lines of other elements, a window's title. None of that reaches the line.
+  const page = fakePage()
+  const browser = sessionFor({ page: page.cdp })
+  browser.desktop.tree = `${TREE}\n${WEB_AREA}`
+  const dialog = { type: 'prompt', message: 'Send the reset link to alex@bakery.example?', defaultPrompt: 'hunter2' }
+  Object.assign(page.cdp, { click: async () => {
+    throw new ScreenRefusal('dialog_open', `the page is showing a JavaScript prompt: "${dialog.message}". Nothing else reaches the page until it is answered: act dialog with name accept or dismiss, and text to fill it in`, {
+      detail: { dialog, raised: true, candidates: ['e7 AXButton "Reset for sam@bakery.example"'], options: ['Quarterly'], title: 'Inbox, 3 unread' },
+    })
+  } })
+  const click = { act: 'click', window: MAIL, target: { point: { x: 300, y: 200 } }, method: 'cdp' } as const
+  await assert.rejects(browser.session.act(alice, click), (e: unknown) => refusal('dialog_open')(e) && (e as ScreenRefusal).detail?.dialog === dialog)
+  assert.deepEqual([line(browser.audit)?.reason, line(browser.audit)?.detail], ['dialog_open', { window: MAIL, act: 'click', target: click.target }])
+  assert.doesNotMatch(JSON.stringify([audit, browser.audit]), /hunter2|reset link|bakery|Quarterly|Inbox|Subject|Harbour/i)
+
+  // A guarded session keeps screen metadata out of its trail: no element, and no code either.
+  const guarded = sessionFor({ policy: new PolicyEngine({}, { classify: () => 'allow' }) })
+  const answer = guarded.desktop.request.bind(guarded.desktop)
+  guarded.desktop.request = async (op, fields) => op === 'describe'
+    ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXTextField', label: 'Subject', secure: false, ref: 'e5' }
+    : answer(op, fields)
+  guarded.desktop.onAct = () => { throw refusalFromHelper(wrongField({ role: 'textField', label: 'Name' })) }
+  await assert.rejects(guarded.session.act(alice, { act: 'set_value', window: MAIL, target: { ref: 'e5' }, text }), told({ role: 'textField', label: 'Name' }))
+  assert.deepEqual([guarded.desktop.of('act').length, line(guarded.audit)?.reason, line(guarded.audit)?.detail], [1, 'Action refused', { window: MAIL, act: 'set_value', target: { ref: 'e5' }, textLength: 11 }])
 })
 
 test('an act line leaves out a label that reads like an address or a path, and keeps ordinary ones', async () => {
