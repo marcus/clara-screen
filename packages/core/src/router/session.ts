@@ -1130,12 +1130,13 @@ export class DesktopSession {
     /** The window to bind: the one bound before while it is listed, else the one new window that stays. `shownMs` is how long it took to show. */
     const find = async (budget: number): Promise<{ child: WindowInfo; shownMs: number }> => {
       if (bound) {
-        const window = bound.window
-        const { result, waitedMs } = await poll(budget, candidates, list => list.some(w => w.window === window))
-        const still = result.find(w => w.window === window)
-        if (!still) throw new ScreenRefusal('no_window', `The new window bound before (${window}) is gone.${result.length ? ` New since: ${namedWindows(result)}.` : ''}`,
-          { detail: { window, waitedMs, ...(result.length ? { candidates: candidatesOf(result) } : {}) } })
-        return { child: still, shownMs: waitedMs }
+        // One look: a window that was bound and is not listed has closed, and waiting does not bring it back.
+        const window = bound.window, from = performance.now()
+        const listed = await candidates()
+        const still = listed.find(w => w.window === window)
+        if (!still) throw new ScreenRefusal('no_window', `The new window bound before (${window}) is gone.${listed.length ? ` New since: ${namedWindows(listed)}.` : ''}`,
+          { detail: { window, waitedMs: Math.round(performance.now() - from), ...(listed.length ? { candidates: candidatesOf(listed) } : {}) } })
+        return { child: still, shownMs: 0 }
       }
       const { windows, steady, gone, waitedMs, shownMs } = await windowsThatStay(candidates, budget, settleMs, 100)
       const detail = { matches: windows.length, windows: windows.map(w => w.window), waitedMs }

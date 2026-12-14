@@ -2071,6 +2071,22 @@ test('two new windows that stay are refused with their numbers, titles and sizes
   await session.close()
 })
 
+test('a bound new window that has closed is said at once, not when the wait for a new window is over', async () => {
+  const { session, desktop } = sessionFor({ openSettleMs: 40 })
+  const resolve = await session.watchOpened(alice, MAIL)
+  desktop.windows.push(opened(73, 'Routes'))
+  assert.equal((await resolve(0)).window, 73)
+  without(desktop, 73)
+  const lists = desktop.of('windows').length
+  await assert.rejects(resolve(3_000), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message, error.detail?.window], ['no_window', 'The new window bound before (73) is gone.', 73])
+    assert.ok(Number(error.detail?.waitedMs) < 1_500, `said after ${error.detail?.waitedMs} ms of the 3,000 a new window may take to show`)
+    return true
+  })
+  assert.equal(desktop.of('windows').length, lists + 1, 'one look: a window that was bound and is not listed has closed')
+  await session.close()
+})
+
 test('a refusal that lists new windows says the layer of one that is not an ordinary window, and so do the two that follow a choice', async () => {
   // An untitled menu and an untitled sheet differ by more than their size: the menu is at the pop-up level.
   const two = sessionFor({ openSettleMs: 40 })
