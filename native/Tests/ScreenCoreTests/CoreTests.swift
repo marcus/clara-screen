@@ -125,6 +125,20 @@ final class LeaseTests: XCTestCase {
     }
   }
 
+  func testAHolderRenewsItsLeaseWhileItsOldConnectionIsStillThere() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7), client: "c1", now: t0)
+    // A core that connected again before the helper saw its old connection close: its own lease is not another's.
+    XCTAssertEqual(try t.set(lease("L1", "clara", window: 7, ttl: 100), client: "c9", now: t0.addingTimeInterval(40)), [])
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(70)), "renewed")
+    // The lease goes with the connection that renewed it: the old one closing frees nothing, the new one closing does.
+    let later = t0.addingTimeInterval(41)
+    XCTAssertThrowsError(try t.set(lease("L2", "doc", window: 7, ttl: 100), client: "c2", now: later, connected: { $0 != "c1" })) {
+      XCTAssertEqual(($0 as? ScreenError)?.extra["held_by"] as? String, "clara")
+    }
+    XCTAssertEqual(try t.set(lease("L2", "doc", window: 7, ttl: 100), client: "c2", now: later, connected: { $0 != "c9" }).map(\.id), ["L1"])
+  }
+
   func testAHoldersExpiryFarPastWhatAnIntHoldsIsStillAnswered() throws {
     let t = LeaseTable()
     // The holder chooses its own expiry, and the time left is sent as whole milliseconds.
