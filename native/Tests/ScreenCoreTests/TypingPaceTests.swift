@@ -93,7 +93,8 @@ final class TypingPaceTests: XCTestCase {
   }
 
   /// One act takes ten thousand characters of text and no more, whether it types them or writes them. The docs say
-  /// so, and it is why the keys of one act take about a minute at most.
+  /// so, and it is why the keys of one act take about a minute at most. The refusal says that the limit is
+  /// set_value's as it is type's, and names the way on that there is: the text in parts, each typed.
   func testAnActTakesTenThousandCharactersOfTextAndNoMore() {
     func parse(_ act: String, _ text: String) throws -> ActRequest {
       try ActRequest.parse(Request(["act": act, "window": 7, "target": ["ref": "e1"], "text": text]))
@@ -102,7 +103,11 @@ final class TypingPaceTests: XCTestCase {
     let most = String(repeating: "x", count: 10_000)
     for act in ["type", "set_value"] {
       XCTAssertNoThrow(try parse(act, most))
-      XCTAssertThrowsError(try parse(act, most + "x")) { XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest) }
+      XCTAssertThrowsError(try parse(act, most + "x")) {
+        XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest, act)
+        XCTAssertEqual(($0 as? ScreenError)?.detail,
+                       "text is at most 10000 characters in one act, for set_value as for type; send a longer text in parts, each a type of its own", act)
+      }
     }
   }
 }

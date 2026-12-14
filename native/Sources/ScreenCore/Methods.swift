@@ -40,6 +40,7 @@ public struct ActRequest {
   public var paste = true
 
   public static let maxText = 10_000
+  static let textTooLong = "text is at most \(maxText) characters in one act, for set_value as for type; send a longer text in parts, each a type of its own"
   static let focusNeedsTarget = "focus needs target, or method foreground to bring the window forward"
   public init(op: ActOp, window: UInt32) { self.op = op; self.window = window }
 
@@ -83,7 +84,8 @@ public struct ActRequest {
     a.action = r.string("name")
     a.dx = r.double("dx") ?? 0; a.dy = r.double("dy") ?? 0
     guard a.dx.isFinite, a.dy.isFinite, abs(a.dx) <= 10_000, abs(a.dy) <= 10_000 else { throw ScreenError(.badRequest, "dx and dy are at most 10000") }
-    if let t = a.text, t.count > Self.maxText { throw ScreenError(.badRequest, "text is at most \(Self.maxText) characters; use set_value for more") }
+    // The limit is on the text of any act, set_value's too, so the way on for a longer text is parts, each typed.
+    if let t = a.text, t.count > Self.maxText { throw ScreenError(.badRequest, Self.textTooLong) }
     if let u = r.string("unit") { guard let v = ScrollUnit(rawValue: u) else { throw ScreenError(.badRequest, "unit is line or pixel") }; a.unit = v }
     if let m = r.string("method") { guard let v = InputMethod(rawValue: m) else { throw ScreenError(.badRequest, "method is auto, ax, event or foreground") }; a.method = v }
     a.generation = r.int("generation")
