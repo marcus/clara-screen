@@ -445,6 +445,46 @@ test("a Close button in a window is what a click on Close means, though every ti
   assert.deepEqual(far.desktop.of('act').map(f => [f.act, f.name, f.target.ref]), [['action', 'scroll_to', 'e9'], ['press', undefined, 'e9']])
 })
 
+test("a press on a name goes to the title bar's own button of that very name, and not to what only holds the word", async () => {
+  const titleBar = ['e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14']
+  // A browser window: a tab with a button that closes it, a toolbar, and a page with a sentence and a checkbox
+  // that hold a word.
+  const browser = ['e1 AXButton "Close Tab" press @328,6 16×16 in TabGroup "Tab bar"', 'e6 AXButton "Zoom in" press @700,6 24×16 in Toolbar', 'e7 AXButton "Zoom out" press @730,6 24×16 in Toolbar',
+    'e2 AXStaticText "We minimize delays on the harbour line" @40,200 400×18 in WebArea "Notices"', 'e8 AXCheckBox "Minimize windows into the Dock" value="0" press @40,240 260×18 in WebArea "Notices"']
+  const { desktop, router } = setup()
+  desktop.tree = [...browser, ...titleBar].join('\n')
+  for (const [name, ref] of [['Close', 'e3'], ['Minimize', 'e4'], ['zoom', 'e5']] as const) {
+    const press = await router.click(MAIL, name)
+    assert.deepEqual([press.ok, press.backendUsed, press.detail?.ref, press.error], [true, 'ax', ref, undefined], name)
+  }
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.target.ref, f.method]), [['press', 'e3', 'ax'], ['press', 'e4', 'ax'], ['press', 'e5', 'ax']])
+  // What holds the word is still reached by its own name, and the two buttons that hold `Zoom` by theirs.
+  desktop.calls = []
+  assert.deepEqual([(await router.click(MAIL, 'Close Tab')).detail?.ref, (await router.click(MAIL, 'Zoom in')).detail?.ref], ['e1', 'e6'])
+
+  // A link at the foot of a long page that holds the word is not brought into view and pressed in place of the
+  // window's own minimize button, which is in view and has that very name.
+  const long = setup()
+  long.desktop.tree = (_window, f) => (f.offscreen ? ['e8 AXLink "Minimize fares" press offscreen @20,3100 120×18 in WebArea "Fares"', ...titleBar] : titleBar).join('\n')
+  long.desktop.outside = 5
+  long.desktop.hello = { ...long.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  const own = await long.router.click(MAIL, 'minimize')
+  assert.deepEqual([own.ok, own.detail?.ref, own.detail?.offscreen], [true, 'e4', undefined])
+  assert.deepEqual(long.desktop.of('act').map(f => [f.act, f.name, f.target.ref]), [['press', undefined, 'e4']])
+
+  // A helper from before the mark writes no `titlebar` on those lines, and nothing else is taken for one. A Close
+  // button of the window's own and the title bar's are then two of a name, and neither is pressed.
+  const older = setup()
+  const about = ['e1 AXStaticText "Version 4"', 'e2 AXButton "Close" press @780,650 80×24', ...titleBar.map(line => line.replace(' titlebar', ''))]
+  older.desktop.tree = about.join('\n')
+  const two = await older.router.click(MAIL, 'Close')
+  assert.deepEqual([two.ok, two.error?.code, two.error?.message, two.error?.detail], [false, 'not_found', '2 AXButton elements match "Close". Aim at one by its ref.', { matches: 2, candidates: [about[1], about[2]] }])
+  assert.equal(older.desktop.of('act').length, 0)
+  // Beside a label that only holds the word, its button of that very name is the one, as with a helper that marks it.
+  older.desktop.tree = [browser[0], ...about.slice(2)].join('\n')
+  assert.equal((await older.router.click(MAIL, 'Close')).detail?.ref, 'e3')
+})
+
 test('a scroll aimed at the scroll area goes to the biggest pane, and two panes of one size are refused', async () => {
   const { desktop, router } = setup()
   // A sidebar and the content beside it, sidebar first: the order is not what decides.

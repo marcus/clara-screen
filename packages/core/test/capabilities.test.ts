@@ -3602,7 +3602,7 @@ const TABS = [
 
 test('the best match stands alone, or comes back with the others like it', () => {
   // Nothing in the order tells the two tabs' buttons apart, so taking the first of them would be a guess. The
-  // title bar's own is not a third: it is a match only when nothing else is.
+  // title bar's own is not a third: it gives way to a match as good as it is.
   assert.deepEqual(best(TABS, { name: 'Close' }), ['e10', 'e11'])
   assert.deepEqual(best(TABS, { name: 'close', role: 'button' }), ['e10', 'e11'], 'the role they share tells nothing more')
   // An exact label is alone beside labels that only hold the words, and so are words that one label holds.
@@ -3663,7 +3663,7 @@ test('an anonymous group can contain a lowercase close button', () => {
   assert.deepEqual(best(controls.join('\n'), { name: 'close' }), ['e1'])
 })
 
-test("the title bar's own buttons are a match only when nothing else in the window is", () => {
+test("the title bar's own buttons give way to a match as good as they are, and to nothing less", () => {
   // A small window with one Close button of its own, as the helper lists it: what is in it, then the title bar.
   const about = ['e1 AXStaticText "Version 4"', 'e2 AXButton "Close" press @780,650 80×24', 'e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14'].join('\n')
   assert.deepEqual(best(about, { name: 'Close' }), ['e2'], 'the one in the window, which is what a press meant before')
@@ -3675,32 +3675,59 @@ test("the title bar's own buttons are a match only when nothing else in the wind
   const bare = about.split('\n').filter(line => !line.includes('"Close"')).join('\n')
   assert.deepEqual(best(bare, { name: 'Close' }), ['e3'])
   assert.deepEqual(best(bare, { role: 'button' }), ['e3', 'e4', 'e5'])
-  // Its exact name does not hide a button that only holds the word: `Close` for `Close Tab` is the tab's.
+  // Nothing less than a match as good sets one aside. A button that only holds the word is less than the button of
+  // that very name: `Close` beside `Close Tab` is the window's own, with one tab or with two, as it always was.
   const tab = 'e1 AXButton "Close Tab" press in TabGroup "Tab bar"', own = 'e9 AXButton "close" press titlebar @8,8 14×14'
-  assert.deepEqual(best([tab, own].join('\n'), { name: 'Close' }), ['e1'])
-  assert.deepEqual(best([tab, tab.replace('e1', 'e2'), own].join('\n'), { name: 'Close' }), ['e1', 'e2'])
+  assert.deepEqual(best([tab, own].join('\n'), { name: 'Close' }), ['e9'])
+  assert.deepEqual(best([tab, tab.replace('e1', 'e2'), own].join('\n'), { name: 'Close' }), ['e9'])
+  assert.deepEqual(matchAxNodes(parseAxText([tab, own].join('\n')), { name: 'Close' }).map(n => n.ref), ['e9'], 'the label that only holds the word is left out, as beside any exact one')
+  // So is a sentence that holds the word, a text of that very name, which is no control, and two buttons that hold it.
+  const minimize = 'e9 AXButton "minimize" press titlebar @28,8 14×14', zoom = 'e9 AXButton "zoom" press titlebar @48,8 14×14', full = 'e9 AXButton "full screen" press titlebar @68,8 14×14'
+  assert.deepEqual(best(['e1 AXStaticText "We minimize delays on the harbour line" in WebArea "Notices"', minimize].join('\n'), { name: 'minimize' }), ['e9'])
+  assert.deepEqual(best(['e1 AXHeading "Zoom"', 'e2 AXStaticText "Zoom"', zoom].join('\n'), { name: 'Zoom' }), ['e9'])
+  assert.deepEqual(best(['e1 AXButton "Zoom in" press in Toolbar', 'e2 AXButton "Zoom out" press in Toolbar', zoom].join('\n'), { name: 'zoom' }), ['e9'])
+  assert.deepEqual(best(['e1 AXButton "Leave full screen view" press in Toolbar', full].join('\n'), { name: 'full screen' }), ['e9'])
+  // Nor do letters inside another word, a row, a value that holds the word, a link or a checkbox.
+  assert.deepEqual(best(`e1 AXStaticText "Enclosed deck"\n${own}`, { name: 'Close' }), ['e9'])
+  assert.deepEqual(best(`e1 AXStaticText "Closed on Sundays"\n${own}`, { name: 'Close' }), ['e9'])
+  assert.deepEqual(best(`e1 AXRow "Close of sale" press\n${own}`, { name: 'Close' }), ['e9'])
+  assert.deepEqual(best(`e1 AXTextArea "" value="Sailings close at nine"\n${own}`, { name: 'close' }), ['e9'])
+  assert.deepEqual(best(`e1 AXLink "Close account" press\n${own}`, { name: 'Close' }), ['e9'])
+  assert.deepEqual(best(`e1 AXCheckBox "Minimize windows into the Dock" value="0" press\n${minimize}`, { name: 'Minimize' }), ['e9'])
+  // A match as good is a control of that very name, of any kind, and one that holds the words where the title bar's
+  // own only holds them too.
+  assert.deepEqual(best(['e1 AXLink "Minimize" press in WebArea "Notices"', minimize].join('\n'), { name: 'minimize' }), ['e1'])
+  assert.deepEqual(best(['e1 AXButton "Full report" press', full].join('\n'), { name: 'full' }), ['e1'])
+  // What is open on top comes before the window behind it, as it does for any button there: a sheet's button that
+  // holds the word before the title bar's own, and a dialog's own title bar before a Close button behind the dialog.
+  assert.deepEqual(best(['e1 AXButton "Close without saving" press in Sheet', own].join('\n'), { name: 'Close' }), ['e1'])
+  assert.deepEqual(best(['e1 AXButton "Close" press', `${own} in Dialog "About"`].join('\n'), { name: 'Close' }), ['e9'])
+  // A helper from before the mark writes no `titlebar`, and nothing else is taken for one. Its `close` is then a
+  // button like any other: beside a Close button of the window's own the two are two, and beside a label that only
+  // holds the word the one of that very name is taken.
+  const older = (lines: string): string => lines.replaceAll(' titlebar', '')
+  assert.deepEqual(best(older(about), { name: 'Close' }), ['e2', 'e3'])
+  assert.deepEqual(best(older([tab, own].join('\n')), { name: 'Close' }), ['e9'])
   // A dialog is a window too, and the lines of what is in it say so.
   assert.deepEqual(best('e1 AXButton "Close" press in Dialog "About"\ne2 AXButton "close" press titlebar @8,8 14×14 in Dialog "About"', { name: 'Close' }), ['e1'])
   // In an indented read they are the window's own children.
   assert.deepEqual(best(['e1 AXWindow "About"', '  e2 AXGroup "Notes"', '    e3 AXButton "Close" press', '  e4 AXButton "close" press titlebar @8,8 14×14'].join('\n'), { name: 'Close' }), ['e3'])
-  // What only looks like one is the window's content: a page's button of that very name, a group's, a toolbar's.
-  const page = 'e1 AXButton "Close" press in WebArea "Timetable"\ne2 AXButton "close" press in WebArea "Timetable"'
-  assert.deepEqual(best(page, { name: 'Close' }), ['e1', 'e2'])
-  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXButton "close" press in Group "Fares"', { name: 'close' }), ['e1', 'e2'])
-  assert.deepEqual(best('e1 AXButton "Zoom" press\ne2 AXButton "zoom" press in Toolbar', { name: 'zoom' }), ['e1', 'e2'])
-  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXLink "close" press', { name: 'Close' }), ['e1'], 'a link is not a button of the title bar, or a button at all')
-  assert.deepEqual(best('e1 AXLink "Zoom" press\ne2 AXLink "zoom" press', { name: 'zoom' }), ['e1', 'e2'], 'and two links of that name are two')
-  // Words that say `in Dialog` are the app's own, and no container: a quoted part is not read for one.
-  assert.deepEqual(best('e1 AXButton "Close" press\ne2 AXButton "close" value="kept in Dialog" press in Group "Fares in Dialog"', { name: 'close' }), ['e1', 'e2'])
-  assert.deepEqual(parseAxText(about).filter(n => n.titleBar).map(n => n.ref), ['e3', 'e4', 'e5'])
-  assert.deepEqual(parseAxText(`${page}\n      e9 AXButton "close" press\ne10 AXButton "Close window" press`).filter(n => n.titleBar), [])
+  // Only the helper's mark makes a title bar button. The mark is the bare word on a button's line: in a label, a
+  // value or the name of what the element is in, the same word is the app's own, and on a link it marks nothing.
+  const marked = (text: string): string[] => parseAxText(text).filter(n => n.titleBar).map(n => n.ref)
+  assert.deepEqual(marked(about), ['e3', 'e4', 'e5'])
+  assert.deepEqual(marked('e1 AXButton "titlebar" press\ne2 AXButton "close" value="titlebar" press in Group "titlebar"\ne3 AXLink "close" press titlebar'), [])
+  // With it a button is the title bar's whatever the app calls it, however deep a read lists it, and whatever else
+  // its line says.
+  assert.deepEqual(marked('e1 AXButton "Close Window" press titlebar\n      e2 AXButton "close" press disabled titlebar offscreen @8,8 14×14 in Dialog "About"'), ['e1', 'e2'])
+  assert.deepEqual(best('e1 AXButton "Close Window" press\ne2 AXButton "Close Window" press titlebar', { name: 'Close Window' }), ['e1'])
 })
 
 test("a name that only the title bar's button has in view is looked for past it, where the window's own button of that name is the one meant", async () => {
   const own = 'e3 AXButton "close" press titlebar @8,8 14×14', below = 'e9 AXButton "Close" press offscreen @780,1650 80×24'
-  const rig = (past: string[], outside = 5, whole = true) => {
+  const rig = (past: string[], outside = 5, whole = true, mine = own) => {
     // `whole`: the read past the view gets as far as the title bar, which a tree lists last.
-    const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...(whole ? [own] : [])] : [own]
+    const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...(whole ? [mine] : [])] : [mine]
     const port = new MemoryHelper((op, f) => op !== 'ax_tree' ? { method_used: 'ax' }
       : { text: lines(f).join('\n'), refs: lines(f).length, truncated: Boolean(f.offscreen) && !whole, window: 11, ...(f.offscreen ? {} : { offscreen: outside }) })
     port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
@@ -3711,9 +3738,30 @@ test("a name that only the title bar's button has in view is looked for past it,
   const a = rig([below])
   assert.deepEqual(await a.ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e9', line: below, offscreen: true })
   assert.deepEqual(reads(a.port), [false, true])
-  // One that only holds the word counts there too, as it does in view beside the title bar's.
+  // One there that only holds the word is less than the button of that very name in view, and does not stand in for
+  // it: not where the read past the view got as far as the title bar, and not where it was cut before it.
   const tab = 'e7 AXButton "Close Tab" press offscreen @20,900 80×24'
-  assert.deepEqual(await rig([tab]).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e7', line: tab, offscreen: true })
+  for (const whole of [true, false]) {
+    assert.deepEqual(await rig([tab], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, whole ? 'a whole read' : 'a read that was cut')
+  }
+  // The same for a link there that holds the word, for a text of that very name, which is no control, and for the
+  // window's minimize button and a link at the foot of a page.
+  const account = 'e7 AXLink "Close account" press offscreen @20,1650 120×20', caption = 'e7 AXStaticText "Close" offscreen @20,900 80×18'
+  const minimize = 'e4 AXButton "minimize" press titlebar @28,8 14×14', fares = 'e8 AXLink "Minimize fares" press offscreen @20,3100 120×18 in WebArea "Fares"'
+  for (const whole of [true, false]) {
+    const said = whole ? 'a whole read' : 'a read that was cut'
+    assert.deepEqual(await rig([account], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, said)
+    assert.deepEqual(await rig([caption], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, said)
+    assert.deepEqual(await rig([fares], 5, whole, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e4', line: minimize }, said)
+  }
+  // A control of that very name down there is as good a match, and is the one meant, in a read that was cut too.
+  assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e9', line: below, offscreen: true })
+  assert.deepEqual(await rig([fares.replace('Minimize fares', 'Minimize')], 5, true, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e8', line: fares.replace('Minimize fares', 'Minimize'), offscreen: true })
+  // Where the name only partly fits the title bar's own label, what holds the words out of view does not take the
+  // place of what holds them in view, as for any other element. One of that very name there does.
+  const full = 'e5 AXButton "full screen" press titlebar @68,8 14×14', report = 'e7 AXButton "Full report" press offscreen @20,900 80×24'
+  assert.deepEqual(await rig([report], 5, true, full).ax.only(11, { name: 'full' }, { offscreen: true }), { ref: 'e5', line: full })
+  assert.deepEqual(await rig([report.replace('Full report', 'Full')], 5, true, full).ax.only(11, { name: 'full' }, { offscreen: true }), { ref: 'e7', line: report.replace('Full report', 'Full'), offscreen: true })
   // Two of them out of view are two, and the title bar's is not pressed in their place.
   const twin = below.replace('e9', 'e10')
   assert.deepEqual(await rig([below, twin]).ax.only(11, { name: 'Close' }, { offscreen: true }), {

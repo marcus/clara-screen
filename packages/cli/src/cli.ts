@@ -213,7 +213,7 @@ Commands
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
 A name fits a label that holds the words. exactName:Go Back, or '{"exactName":"Go Back","role":"button"}', is the whole
 label of one element. A name that fits several elements of one kind acts on none, by any route: the error lists them,
-each with its ref. The title bar's own close, minimize and zoom buttons are taken only when nothing else fits.
+each with its ref. The title bar's own close, minimize and zoom buttons give way only to a control of that very name.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
 For a unique fresh AX match use --target "name:Go Back" or --target '{"exactName":"Go Back","role":"button"}'.
 point:x,y is in window points and shot:<id>:x,y in the pixels of that look: they differ on a retina display and in a
