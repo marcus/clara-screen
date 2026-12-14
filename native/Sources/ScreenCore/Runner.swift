@@ -1047,7 +1047,13 @@ public final class Runner<P: Platform> {
        let now = platform.window(w.id), !platform.overlapping(now, behind: true).isDisjoint(with: coveredBefore) {
       reply["raised"] = true
     }
-    if let acted { reply["acted"] = ["role": AXTree.shortRole(acted.role), "label": AXTree.displayLabel(acted)] }
+    if let acted {
+      // A password field is told apart by a mark and never named: its label can say whose password it is, and a
+      // caller that keeps the reply (an audit line) would keep that. describe leaves the label out the same way.
+      var named: JSON = ["role": AXTree.shortRole(acted.role), "label": acted.secure ? "" : AXTree.displayLabel(acted)]
+      if acted.secure { named["secure"] = true }
+      reply["acted"] = named
+    }
     if let after = platform.window(w.id), after.title != w.title { reply["window_title"] = after.title }
 
     var effect: Effect

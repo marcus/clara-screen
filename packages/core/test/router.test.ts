@@ -1003,7 +1003,14 @@ test('an act line says what was acted on, and never what was typed', async () =>
     { role: 'staticText', label: 'Dear Sam, the figures you asked for are in the attached sheet, w…' }, '64 characters on one line, and a mark that it was cut')
   assert.deepEqual(await acted({ role: 'link', label: 'https://example.test/reset?token=abc123' }), { role: 'link' })
   assert.deepEqual(await acted({ role: 'staticText', label: 'open /Volumes/Vault/keys.txt' }), { role: 'staticText' })
-  assert.deepEqual(await acted({ role: 'secureTextField', label: 'Password' }), { role: 'secureTextField' })
+  // A password field as macOS reports one: a text field by role, secure by subrole. The helper marks it and sends no name.
+  assert.deepEqual(await acted({ role: 'textField', label: '', secure: true }), { role: 'textField', secure: true })
+  assert.deepEqual(await acted({ role: 'textField', label: '', secure: true }, 'type'), { role: 'textField', secure: true })
+  // The mark drops a name by itself, should a reply carry both, and so does a role that says secure.
+  assert.deepEqual(await acted({ role: 'textField', label: 'Password for alex@bakery.example', secure: true }), { role: 'textField', secure: true })
+  assert.deepEqual(await acted({ role: 'secureTextField', label: 'Password' }), { role: 'secureTextField', secure: true })
+  // A helper from before the mark names such a field like any text field, and nothing here can tell them apart.
+  assert.deepEqual(await acted({ role: 'textField', label: 'Password for alex@bakery.example' }), { role: 'textField', label: 'Password for alex@bakery.example' })
   assert.deepEqual(await acted({ role: 'button', label: '' }), { role: 'button' })
   assert.deepEqual(await acted({ label: 'Save' }), { label: 'Save' })
   assert.deepEqual(await acted({ role: 7, label: ['Save'] }), undefined, 'a reply that names nothing readable adds nothing')

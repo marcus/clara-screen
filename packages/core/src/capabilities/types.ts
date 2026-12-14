@@ -171,7 +171,8 @@ export interface ActResult {
   chromeClosed?: number[]
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
-  acted?: { role?: string; label?: string }
+  /** The element the act was aimed at. `secure` marks a password field, which the helper leaves unnamed. */
+  acted?: { role?: string; label?: string; secure?: boolean }
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }

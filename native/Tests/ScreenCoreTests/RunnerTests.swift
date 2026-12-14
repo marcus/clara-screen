@@ -1338,6 +1338,21 @@ final class SafetyTests: XCTestCase {
     XCTAssertNil(same["window_title"], "unchanged titles are not repeated")
   }
 
+  func testTheReplyMarksAPasswordFieldAndLeavesItUnnamed() throws {
+    // What macOS reports for a password field: a text field by role, secure by subrole. Its label can say whose
+    // password it is, so the reply carries the role and a mark, as describe does, and no name.
+    mac.nodes["pw"] = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Password for alex@bakery.example",
+                               frame: CGRect(x: 150, y: 240, width: 200, height: 24))
+    XCTAssertEqual(try act(.focus, ref("pw"))["acted"] as? NSDictionary, ["role": "textField", "label": "", "secure": true] as NSDictionary)
+    XCTAssertEqual(try act(.setValue, ref("pw")) { $0.text = "pear-tart-recipe" }["acted"] as? NSDictionary,
+                   ["role": "textField", "label": "", "secure": true] as NSDictionary)
+    mac.nodes["byRole"] = NodeInfo(role: "AXSecureTextField", label: "Passphrase", frame: CGRect(x: 150, y: 280, width: 200, height: 24))
+    XCTAssertEqual(try act(.focus, ref("byRole"))["acted"] as? NSDictionary, ["role": "secureTextField", "label": "", "secure": true] as NSDictionary)
+    // Any other field keeps its name and carries no mark.
+    mac.nodes["field"]!.label = "Subject"
+    XCTAssertEqual(try act(.focus, ref("field"))["acted"] as? NSDictionary, ["role": "textField", "label": "Subject"] as NSDictionary)
+  }
+
   func testAPickedElementIsNamed() throws {
     mac.candidates = [("ok", mac.nodes["ok"]!, false, false, 7)]
     let r = try act(.click, .point(CGPoint(x: 70, y: 65)))

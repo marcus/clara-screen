@@ -123,13 +123,20 @@ const NAMED_APART_FROM_VALUE = new Set([
   'progressIndicator', 'incrementor', 'disclosureTriangle', 'tabGroup', 'valueIndicator', 'levelIndicator',
 ])
 
-/** The element the helper says it acted on. The helper never reads a password field's value. Its label is dropped as well. */
-function elementOf(acted: unknown, typing: boolean): { role?: string; label?: string } | undefined {
+/**
+ * The element the helper says it acted on. A password field is one the helper marks `secure`: macOS reports it as a
+ * text field by role and secure by subrole, so the role alone does not say. The helper never reads such a field's
+ * value and sends no name for it; a name that arrives with the mark, or with a role that says secure, is dropped
+ * here too. A helper from before the mark sends the field's name and no mark, and then nothing tells it from any
+ * other text field.
+ */
+function elementOf(acted: unknown, typing: boolean): { role?: string; label?: string; secure?: true } | undefined {
   if (!isObject(acted)) return undefined
   const role = shortLabel(acted.role)
-  const named = !/secure/i.test(role ?? '') && (!typing || (role !== undefined && NAMED_APART_FROM_VALUE.has(role)))
+  const secure = acted.secure === true || /secure/i.test(role ?? '')
+  const named = !secure && (!typing || (role !== undefined && NAMED_APART_FROM_VALUE.has(role)))
   const label = named ? shortLabel(acted.label) : undefined
-  return role || label ? { ...(role ? { role } : {}), ...(label ? { label } : {}) } : undefined
+  return role || label || secure ? { ...(role ? { role } : {}), ...(label ? { label } : {}), ...(secure ? { secure: true } : {}) } : undefined
 }
 
 /** The `detail` of a `screen.act` audit line. `result` is absent for an act that was refused. Never throws. */

@@ -66,7 +66,8 @@ An act line (`screen.act`) says what was acted on. Its `detail` holds the target
 ```
 
 - The line never holds what was typed. Text is a length. A key that types a character is written `char`, so `cmd+a, 4, 2, return` is recorded as `cmd+a`, `char`, `char`, `return`. A refusal that quotes keys it could not read is recorded as `bad_request`, without its message.
-- A label is on-screen text and can be private: a button’s name, a file name or the first words of a message. It is cut to 64 characters. It is left out when it reads like a URL or a path, for a password field, and when the act typed into anything but a text control.
+- A label is on-screen text and can be private: a button’s name, a file name or the first words of a message. It is cut to 64 characters. It is left out when it reads like a URL or a path, and when the act typed into anything but a text control.
+- A password field is never named. The helper marks it and sends no label, and the line holds `"secure": true` where the label would be. A helper from before this mark sends the label and no mark, so with it the line holds a password field’s label like any text field’s.
 - A session with a [target classifier](target-policy.md) keeps labels, roles and names out of the line. An exact name is recorded as `true`.
 
 Embedders can pass `{ approvals, audit }` to [PolicyEngine](../packages/core/src/policy/engine.ts) and the same audit sink to [DesktopSession](../packages/core/src/router/session.ts). Implement `requestApproval(request)` to obtain a decision from a trusted person and `record(entry)` to store events. A refusal, missing handler or exception cannot grant a prompted request.
