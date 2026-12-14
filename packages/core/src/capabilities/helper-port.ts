@@ -476,6 +476,8 @@ export interface AxTreeReply {
   clipped?: number
   /** Elements and rows outside the visible part of the window that the read did not go into, when there are any and the helper counts them. A floor: each may hold more. */
   offscreen?: number
+  /** On a read of the menu bar: the dialog of the app that a press on one of its commands would be held back for, as things stand. A helper up to 0.2.2 names none. */
+  blockedBy?: BlockedBy
   raw: HelperReply
 }
 export interface LeaseSetOptions {
@@ -668,12 +670,14 @@ export class HelperClient {
     }))
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
+    const blockedBy = options.menubar ? blockedByOf(reply.blocked_by) : undefined
     return {
       text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated, window: Number(reply.window ?? options.window),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.unique_ref === 'string' && !truncated ? { uniqueRef: reply.unique_ref } : {}),
       ...(typeof reply.clipped === 'number' ? { clipped: reply.clipped } : {}),
       ...(typeof reply.offscreen === 'number' && reply.offscreen > 0 ? { offscreen: reply.offscreen } : {}),
+      ...(blockedBy ? { blockedBy } : {}),
       raw: reply,
     }
   }

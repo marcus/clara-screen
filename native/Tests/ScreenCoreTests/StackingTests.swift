@@ -249,6 +249,15 @@ final class StackingTests: XCTestCase {
     XCTAssertNil(Blocker.holdingKeys([sibling], keyWindow: 1))
   }
 
+  func testTheDialogOfTheAppThatStandsInFrontOfAWindow() {
+    let sibling = blocker(57700, "Preferences", modal: false), alert = blocker(57729, "Alert", modal: true), earlier = blocker(57730, "Save?", modal: true)
+    let dock = Blocker(window: WindowInfo(id: 2, pid: 91, bundle: "com.apple.dock", app: "Dock", title: "Dock", frame: display, systemChrome: true), modal: true)
+    XCTAssertEqual(Blocker.dialog([dock, sibling, alert, earlier]), alert, "the frontmost modal window of the app, past one that only has the keyboard")
+    XCTAssertNil(Blocker.dialog([sibling]), "another document in front is no dialog: the command goes through once this window is brought forward")
+    XCTAssertNil(Blocker.dialog([dock]), "system chrome is nobody's dialog")
+    XCTAssertNil(Blocker.dialog([]))
+  }
+
   // MARK: 5: the Apple menu in a menu-bar read
 
   func menuBar(recent: Int = 40) -> FakeAX {

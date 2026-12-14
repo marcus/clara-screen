@@ -1458,6 +1458,44 @@ test('a disabled item on a menu path is not pressed, and the refusal names that 
   assert.deepEqual(acts(leaf), [])
 })
 
+test('a menu path that stops at a disabled item under a dialog of the app names the dialog as the way on, in front or not', async () => {
+  // The helper says on its read of the menu bar that a dialog of the app stands in front of the window. The menus
+  // are the dialog's until it is answered, so a disabled item is not the background's doing: the window in front
+  // would find it disabled as well, behind the same dialog.
+  const path = ['Format', 'Column', 'Width…']
+  const dialog = { window: 17, title: 'Save "Sailings"?', app: 'Timetable' }
+  const bar = BAR.replace('"Width…" cancel,press,pick', '"Width…" cancel,press,pick disabled')
+  const under = (said: Record<string, unknown> | null = dialog, text = bar) =>
+    new MemoryHelper((op, fields) => op !== 'ax_tree' ? { method_used: 'ax' } : { ...readMenuBar(text, fields), ...(said && fields.ref === undefined ? { blocked_by: said } : {}) })
+  const detail = { reason: 'blocked', path, index: 2, found: ['Format', 'Column'], item: 'Width…', blockedBy: dialog, pressed: false }
+  const words = /^menu item "Format > Column > Width…" is disabled while a dialog of the app is open: window 17 "Save 'Sailings'\?" \(Timetable\) is in front of window 11; act in window 17 instead\. Nothing was pressed\.$/
+  for (const front of [false, true]) {
+    const port = under()
+    await assert.rejects(walker(port).menu(11, path, { lease: 'L1', front }), (error: unknown) => stopped('needs_foreground', detail, words)(error)
+      && (error as ScreenRefusal).retryable === false, `front ${front}: the same path gets the same answer until the dialog is answered`)
+    assert.deepEqual(acts(port), [], 'nothing is pressed')
+  }
+  // A caller about to bring the window forward for the path is told before it does.
+  await assert.rejects(walker(under()).checkMenuPath(11, path), stopped('needs_foreground', detail, words))
+
+  // A disabled submenu on the way stops the path the same way.
+  const middle = under(dialog, BAR.replace('m33 AXMenuItem "Column" cancel,press,pick', 'm33 AXMenuItem "Column" cancel,press,pick disabled'))
+  await assert.rejects(walker(middle).menu(11, path), stopped('needs_foreground', { ...detail, index: 1, found: ['Format'], item: 'Column' }, /^menu item "Format > Column" is disabled while a dialog of the app is open: window 17 /))
+
+  // A command the dialog left enabled is pressed as ever: whether it may run is the helper's to say, at the press.
+  const enabled = under(dialog, BAR)
+  assert.equal((await walker(enabled).menu(11, path)).methodUsed, 'ax')
+  assert.deepEqual(acts(enabled), ['press:m35'])
+
+  // With no dialog named (none is there, or the helper is one up to 0.2.2), a disabled item is what it was.
+  await assert.rejects(walker(under(null)).menu(11, path), stopped('needs_foreground', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', pressed: false }))
+  await walker(under(null)).checkMenuPath(11, path)
+
+  // Only a read of the menu bar carries it: the same field on another read is not taken for a dialog.
+  const client = new HelperClient(new MemoryHelper(() => ({ text: '', refs: 0, truncated: false, window: 11, blocked_by: dialog })))
+  assert.deepEqual([(await client.axTree({ window: 11, menubar: true })).blockedBy, (await client.axTree({ window: 11 })).blockedBy], [dialog, undefined])
+})
+
 test('a menu that lists nothing until it opens is opened to be read, and closed again when the path fails', async () => {
   // File > Open Recent is filled only when it opens. An open menu has a size, a closed one has none.
   const scene = (opens = true, fails?: ScreenRefusal, command?: { ran: boolean; fails: ScreenRefusal }) => {

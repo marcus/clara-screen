@@ -57,6 +57,8 @@ class Desktop implements HelperPort {
   cutShort = false
   /** The app's whole menu bar, as the helper prints it. A function is asked at every read. */
   menubar: string | (() => string) = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Export"\n      m6 AXMenu "Export"\n        m8 AXMenuItem "PNG"'
+  /** The dialog of the app that holds the menu bar's commands back, as the helper names it on a read of the bar. */
+  dialog: Record<string, unknown> | undefined
   /** Decides each act: return a reply, or throw a refusal. */
   onAct: (fields: Record<string, any>) => HelperReply = fields => ({ method_used: fields.method ?? 'auto' })
   /** Decides each lease the helper is told about: return a reply, or throw a refusal (a person saying no to the foreground). */
@@ -79,7 +81,7 @@ class Desktop implements HelperPort {
       case 'ax_tree': {
         const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar) : typeof this.tree === 'function' ? this.tree(f.window, f) : this.tree
         // A menu path reads the bar a level at a time: its own items, then what is under one of them.
-        if (f.menubar && (f.ref !== undefined || f.max_depth !== undefined)) return { ...readMenuBar(text, f), generation: 1 }
+        if (f.menubar && (f.ref !== undefined || f.max_depth !== undefined)) return { ...readMenuBar(text, f), generation: 1, ...(this.dialog && f.ref === undefined ? { blocked_by: this.dialog } : {}) }
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
         // What a read of the visible part left outside it, as the helper counts it.
@@ -1999,6 +2001,96 @@ test('a menu command the helper holds back for a dialog of its app ends the inte
   const late = await f.session.intent(alice, { verb: 'menu', window: MAIL, path })
   assert.deepEqual([late.ok, late.triedBackends, late.error?.code, late.error?.detail?.pressed], [false, ['ax', 'foreground'], 'blocked', false])
   assert.deepEqual(frontActs(), ['press:ax:m5', `focus:foreground:${MAIL}`, 'press:ax:m5', `focus:foreground:${NOTES}`])
+})
+
+test('a menu path that stops at an item a dialog of the app has disabled ends the intent at the dialog, and the window is not brought forward', async () => {
+  // A dialog disables most of its app's menu commands, so the walk stops at a disabled item and the helper is never
+  // asked to press. A disabled item is otherwise a reason to bring the window forward, where macOS enables what it
+  // disables in the background. Under a dialog that takes the person's place for nothing: the dialog stays in front
+  // of the window. The helper names it on the read of the menu bar, and the walk ends the path there.
+  const DIALOG = 17, path = ['File', 'Close']
+  const blockedBy = { window: DIALOG, title: 'Save changes?', app: 'Mail' }
+  const sentence = `menu item "File > Close" is disabled while a dialog of the app is open: window ${DIALOG} "Save changes?" (Mail) is in front of window ${MAIL}; act in window ${DIALOG} instead. Nothing was pressed.`
+  const script = (desktop: Desktop, dialog: Record<string, unknown> | null = blockedBy) => {
+    desktop.windows.find(w => w.window === NOTES)!.front = true
+    desktop.menubar = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Close" [cmd+w] press disabled'
+    desktop.dialog = dialog ?? undefined
+    desktop.onAct = f => ({ method_used: f.method, took_focus: true })
+    return () => desktop.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
+  }
+  const a = sessionFor({ vla: pointerModel().vla })
+  const acts = script(a.desktop)
+  const ended = await a.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.message], [false, ['ax'], 'blocked', false, sentence])
+  assert.deepEqual([ended.error?.detail?.reason, ended.error?.detail?.blockedBy, ended.error?.detail?.pressed, ended.error?.detail?.item], ['blocked', blockedBy, false, 'Close'])
+  assert.deepEqual(acts(), [], 'nothing is pressed, and no focus act brings the window forward')
+
+  // Asked for the foreground by name, the path is read before the window comes forward, and it stays where it is.
+  const p = sessionFor()
+  const pinnedActs = script(p.desktop)
+  const pinned = await p.session.intent(alice, { verb: 'menu', window: MAIL, path, strategy: 'foreground' })
+  assert.deepEqual([pinned.ok, pinned.triedBackends, pinned.error?.code, pinned.error?.retryable, pinned.error?.message], [false, ['foreground'], 'blocked', false, sentence])
+  assert.deepEqual(pinnedActs(), [])
+
+  // Nothing was pressed, so a postcondition is not read.
+  const c = setup()
+  script(c.desktop)
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  const checked = await c.router.run({ verb: 'menu', window: MAIL, path }, { verify })
+  assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.code, checked.verification, checks], [false, ['ax'], 'blocked', undefined, 0])
+
+  // With no dialog about, or a helper that names none (up to 0.2.2), a disabled item is what it was: a reason to
+  // walk the path again with the window in front.
+  const n = sessionFor()
+  const plainActs = script(n.desktop, null)
+  const plain = await n.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([plain.ok, plain.triedBackends, plain.error?.detail?.reason], [false, ['ax', 'foreground'], 'disabled'])
+  assert.ok(plainActs().includes(`focus:foreground:${MAIL}`), 'the window came forward for the walk in front')
+})
+
+test('a refusal that names a window after input went out is not taken for a dialog that holds a menu command back', async () => {
+  // What a helper up to 0.2.0 says of a dialog is told from its other refusals that name a window by the flag:
+  // nothing had left the helper. One that is not retryable and names no reason says that input went out first (a
+  // click that went for the keyboard). Ending the intent on it with "nothing was pressed" would say what is not known.
+  const s = sessionFor()
+  s.desktop.windows.find(w => w.window === NOTES)!.front = true
+  s.desktop.menubar = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Close" [cmd+w] press'
+  s.desktop.onAct = f => {
+    if (f.act !== 'press') return { method_used: f.method, took_focus: true }
+    throw refusalFromHelper({ ok: false, error: 'needs_foreground', retryable: false, focus_click: true, blocked_by: { window: 17, title: 'Fares', app: 'Mail' },
+      detail: 'window 17 "Fares" (Mail) kept the keyboard after one click; read the window before sending anything again' })
+  }
+  const ended = await s.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Close'] })
+  assert.deepEqual([ended.ok, ended.error?.code, ended.error?.retryable, ended.error?.detail?.reason, ended.error?.detail?.pressed], [false, 'needs_foreground', false, undefined, undefined])
+  assert.equal(ended.error?.detail?.focusClick, true, 'the refusal is passed on as the helper gave it')
+})
+
+test('a click on the ref of a menu command that a dialog holds back reads no postcondition for the press that was not sent', async () => {
+  // The helper refuses the press before anything is sent, and says so with its reason. A check read at that point
+  // would be read as the result of input that never went out, and would end the intent on it.
+  const sentence = `window 17 "Save changes?" (Mail) is in front of window ${MAIL} and has its keyboard; act in window 17 instead`
+  const c = setup()
+  const log: string[] = []
+  c.desktop.onAct = f => {
+    log.push(`${f.act}:${f.method}`)
+    if (f.method === 'ax') throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: sentence, retryable: false, reason: 'blocked', blocked_by: { window: 17, title: 'Save changes?', app: 'Mail' } })
+    return { method_used: f.method }
+  }
+  const verify = async () => { log.push('check'); return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  const clicked = await c.router.run({ verb: 'click', window: MAIL, target: { ref: 'm5' } }, { verify })
+  assert.deepEqual(log, ['press:ax', 'click:event', 'check'], 'the one check follows the click that was sent')
+  assert.deepEqual([clicked.ok, clicked.backendUsed, clicked.triedBackends], [true, 'window_event', ['ax', 'window_event']])
+
+  // A refusal with the same reason that names input it sent first is not one of these: what it did is to be read.
+  const d = setup()
+  const order: string[] = []
+  d.desktop.onAct = f => {
+    order.push(`${f.act}:${f.method}`)
+    throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: sentence, retryable: false, reason: 'blocked', focus_click: true, blocked_by: { window: 17, title: 'Save changes?', app: 'Mail' } })
+  }
+  const after = await d.router.run({ verb: 'click', window: MAIL, target: { ref: 'm5' } }, { verify: async () => { order.push('check'); return { outcome: 'failed' as const, reads: 1, waitedMs: 0, checks: {} } } })
+  assert.deepEqual([order, after.ok, after.triedBackends], [['press:ax', 'check'], false, ['ax']])
 })
 
 test('scroll_until scrolls a step, checks for the text itself, and stops at the end of the content', async () => {

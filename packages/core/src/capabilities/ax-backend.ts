@@ -6,7 +6,7 @@ import { ScreenRefusal } from '../types.ts'
 import type { Frame } from '../types.ts'
 import type { ScreenErrorCode } from '../types.ts'
 import type { AxTreeOptions, AxTreeReply, HelperClient } from './helper-port.ts'
-import type { ActResult, BackendHealth, CapabilityBackend, SurfaceTarget } from './types.ts'
+import type { ActResult, BackendHealth, BlockedBy, CapabilityBackend, SurfaceTarget } from './types.ts'
 
 /** What is open over a window. A menu is on top of a popover, which is on top of a sheet or a dialog. */
 export type AxSurface = 'dialog' | 'sheet' | 'popover' | 'menu'
@@ -413,6 +413,21 @@ class MenuStop {
   }
 }
 
+/**
+ * Where a menu path stops at an item that is disabled while a dialog of the app holds the menu bar's commands back
+ * from the window. The helper names that dialog on its read of the menu bar: the one it would refuse a press for.
+ * The menus are the dialog's until it is answered, with the app in front or not, so this is no `disabled` to get
+ * around by bringing the window forward. The refusal has the shape of the helper's own for a command it holds back
+ * for a dialog: `needs_foreground`, not retryable, detail.reason `blocked` and the dialog in detail.blockedBy. Its
+ * words name the way that works.
+ */
+function underDialog(window: number, dialog: BlockedBy, item: string, base: Record<string, unknown>): MenuStop {
+  const title = dialog.title?.replaceAll('"', "'") ?? ''
+  const named = `${dialog.window !== undefined ? `window ${dialog.window}` : 'a window'}${title ? ` "${title.length > 60 ? `${title.slice(0, 59)}…` : title}"` : ''}${dialog.app ? ` (${dialog.app})` : ''}`
+  return new MenuStop('needs_foreground', `menu item "${item}" is disabled while a dialog of the app is open: ${named} is in front of window ${window}; act in ${dialog.window !== undefined ? `window ${dialog.window}` : 'that window'} instead`,
+    { reason: 'blocked', ...base, blockedBy: dialog }, false)
+}
+
 /** A path has names, and each name a title to look up: refused before anything is read. */
 function checkNames(path: readonly string[]): void {
   const refused = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message, { retryable: false, detail: { reason: 'nameless', path: [...path], pressed: false } })
@@ -683,6 +698,8 @@ export class AxBackend implements CapabilityBackend {
    *   - an item is disabled: `needs_foreground` (`disabled`), because macOS disables some items while their app is
    *     in the background, and the refusal names the way on, strategy foreground; `unavailable` when it already is
    *     in front
+   *   - an item is disabled and a dialog of the app holds the commands back from the window: `needs_foreground`
+   *     (`blocked`), in front or not, with the dialog in detail.blockedBy. The way on is in the dialog (see underDialog)
    *   - a menu was not read whole: `timeout` (`slow`) when the app took too long, to be tried again, and
    *     `bad_request` (`truncated`) when it holds more than one read lists
    *   - the Apple menu and the Services menu: `bad_request`. Their items are the Mac's (Restart, Shut Down, Log Out)
@@ -756,27 +773,29 @@ export class AxBackend implements CapabilityBackend {
   }
 
   /**
-   * Refuses a path that no app in front would change: one with a nameless item, one into the Apple menu, and one
-   * that ends at a menu. It is for a caller about to bring the app forward to walk the path there, so that it need
-   * not. The path is read as the walk reads it, in the background, and nothing is pressed or opened. Whatever else
-   * the walk can meet (a disabled item, a name that is missing, a read that failed) is left to the walk in front,
-   * where it can come out otherwise.
+   * Refuses a path that no app in front would change: one with a nameless item, one into the Apple menu, one that
+   * ends at a menu, and one that stops at an item disabled under a dialog of the app, which holds the commands
+   * back wherever the app stands. It is for a caller about to bring the app forward to walk the path there, so
+   * that it need not. The path is read as the walk reads it, in the background, and nothing is pressed or opened.
+   * Whatever else the walk can meet (an item disabled with no dialog about, a name that is missing, a read that
+   * failed) is left to the walk in front, where it can come out otherwise.
    */
   async checkMenuPath(window: number, path: readonly string[]): Promise<void> {
     checkNames(path)
     try { await this.menuPath(window, path, false) }
-    catch (thrown) { if (thrown instanceof MenuStop && (thrown.detail.reason === 'apple_menu' || thrown.detail.reason === 'submenu')) throw thrown.refusal() }
+    catch (thrown) { if (thrown instanceof MenuStop && ['apple_menu', 'submenu', 'blocked'].includes(String(thrown.detail.reason))) throw thrown.refusal() }
   }
 
   /**
    * Follows a menu path by reading, one level a read. Ends at the path's last item, a command, or sooner with
    * `unlisted` at an item whose menu lists nothing. Throws where the path stops: a name that is missing or the title
-   * of two items, a disabled item, a last name that is a menu, the Apple or the Services menu, or a level that was
-   * not read whole.
+   * of two items, a disabled item (with the dialog of the app that holds the commands back, when the read of the
+   * bar named one), a last name that is a menu, the Apple or the Services menu, or a level that was not read whole.
    */
   private async menuPath(window: number, path: readonly string[], front: boolean): Promise<{ items: AxNode[]; unlisted?: true }> {
     const items: AxNode[] = []
     let level = await this.menuLevel(window)
+    const dialog = level.dialog
     // The application menu stands right after the Apple menu. The one menu in it that fills only when it opens is
     // Services, in any language: other apps' commands, which a path neither opens nor walks.
     const application = level.items[0] && isAppleMenu(level.items[0]) ? level.items[1] : undefined
@@ -812,6 +831,7 @@ export class AxBackend implements CapabilityBackend {
       const inApplication = index === 1 && application !== undefined && items[0]!.ref === application.ref
       if (inApplication && menuTitle(item.label) === 'services') throw services(base)
       if (item.disabled) {
+        if (dialog) throw underDialog(window, dialog, titles(items), { ...base, item: item.label })
         throw front
           ? new MenuStop('unavailable', `menu item "${titles(items)}" is disabled with the app in front, so that is the app's own state (nothing selected, nothing to undo)`, { reason: 'disabled', ...base, item: item.label, front: true }, false)
           : new MenuStop('needs_foreground', `menu item "${titles(items)}" is disabled; an app in the background disables some of its menu items, so choose the path with strategy foreground`, { reason: 'disabled', ...base, item: item.label }, false)
@@ -847,11 +867,12 @@ export class AxBackend implements CapabilityBackend {
    * The menu bar's own items, or with `parent` the items of the menu under it. Read fresh: menus follow their app's
    * state. `slow` says the helper's time for one read ran out, so what is here is only what it got to.
    */
-  private async menuLevel(window: number, parent?: AxNode): Promise<{ items: AxNode[]; menu?: AxNode; truncated: boolean; slow: boolean }> {
+  private async menuLevel(window: number, parent?: AxNode): Promise<{ items: AxNode[]; menu?: AxNode; truncated: boolean; slow: boolean; dialog?: BlockedBy }> {
     const reply = await this.helper.axTree({ window, menubar: true, ...(parent ? { ref: parent.ref, maxDepth: 2 } : { maxDepth: 1 }), fresh: true, maxBytes: MENU_BYTES })
     const nodes = parseAxText(reply.text)
     const read = { truncated: reply.truncated, slow: reply.raw.timed_out === true }
-    return parent ? { ...menuChildren(nodes), ...read } : { items: nodes.filter(n => n.depth === 0), ...read }
+    // The read of the bar itself names the dialog of the app that holds its commands back (see underDialog).
+    return parent ? { ...menuChildren(nodes), ...read } : { items: nodes.filter(n => n.depth === 0), ...read, ...(reply.blockedBy ? { dialog: reply.blockedBy } : {}) }
   }
 
   /**
