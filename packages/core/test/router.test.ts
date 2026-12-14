@@ -577,11 +577,12 @@ test('a hidden app is refused everywhere and never reaches the helper', async ()
   assert.equal(denials.length, 5)
   assert.ok(denials.every(e => e.detail?.matchedRule === 'default:com.1password.*:hidden'))
 
-  // The user can open it up, and then it behaves like any app.
-  const opened = sessionFor({ config: { bundles: { 'com.1password.1password': 'drive' } } })
-  assert.equal((await opened.session.windows(alice)).length, 5)
-  assert.deepEqual(opened.desktop.of('windows')[0]!.visible_bundles, ['com.1password.1password'], 'the helper hides it by default too, so it is told')
-  assert.equal((await opened.session.intent(alice, { verb: 'click', window: VAULT, target: { point: { x: 1, y: 1 } }, strategy: 'event' })).ok, true)
+  // No rule opens it: the helper would hide it all the same, so the session does not answer otherwise.
+  const named = sessionFor({ config: { bundles: { 'com.1password.1password': 'drive', 'com.apple.Notes': 'look' } } })
+  assert.deepEqual((await named.session.windows(alice)).map(w => w.window), [MAIL, NOTES, SETTINGS, NAMELESS])
+  assert.deepEqual(named.desktop.of('windows')[0]!.visible_bundles, ['com.apple.Notes'], 'and the helper is not asked to open it')
+  const refused = await named.session.intent(alice, { verb: 'click', window: VAULT, target: { point: { x: 1, y: 1 } }, strategy: 'event' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends], [false, 'hidden_app', []])
 })
 
 test('the readonly profile observes but denies every act', async () => {

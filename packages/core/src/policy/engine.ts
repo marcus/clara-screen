@@ -1,8 +1,10 @@
 /**
  * Decides every request before a capability runs it. Order, first match wins:
- *   1. the app's access: the most specific rule that matches its bundle id, else drive; no bundle id means look-only
- *      an exact id comes before a family (an id prefix ending in `*`), then the longest family; of two rules as
- *      specific, the user's comes before the built-in hidden default. hidden denies everything, look denies every act class
+ *   1. the app's access. An app on the built-in hidden list is hidden, and no rule opens it: the helper hides it
+ *      whatever a client states, so a rule that seemed to open it would only make this answer differ from the
+ *      helper's. For any other app the most specific of the user's rules that matches its bundle id decides, else
+ *      drive; no bundle id means look-only. An exact id comes before a family (an id prefix ending in `*`), then
+ *      the longest family. hidden denies everything, look denies every act class
  *   2. the caller's profile (caller binding, else trust-tier binding, else the default) and its effect for the class
  *   3. the profile's idle-only foreground rule
  *   4. an app's `prompt` rule, which turns an allowed act into one that needs approval
@@ -10,7 +12,7 @@
  */
 import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, ApprovalResponse, AuditSink, Caller, ScreenErrorCode } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, bundlePattern, isActClass } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, bundlePattern, insideHiddenDefaults, isActClass } from './profiles.ts'
 import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
 
 export interface PolicyPorts {
@@ -45,7 +47,7 @@ const HIDDEN: readonly Rule[] = Object.entries(HIDDEN_DEFAULTS).map(([bundle, la
 
 export class PolicyEngine {
   private profileMap = new Map<string, RiskProfile>(Object.entries(BUILTIN_PROFILES))
-  /** The user's rules, then the defaults none of them replaces: of two as specific, the user's is met first. */
+  /** The user's rules. The built-in hidden list is asked before them, so one that names only apps on it decides nothing. */
   private rules: Rule[]
   private callers: Record<string, string>
   private trustTiers: Record<string, string>
@@ -74,12 +76,10 @@ export class PolicyEngine {
       if (!BUNDLE_ACCESS.includes(access)) throw bad(`app ${bundle} has unknown access ${String(access)}`)
       const pattern = bundlePattern(bundle)
       if (!pattern) throw bad(`app rule ${bundle} cannot be read: a * goes once, at the end of a bundle id`)
-      // Named after the default it sits inside, so a refusal says `1Password is look-only` and not a bundle id.
-      const label = decisive(HIDDEN, pattern.text)?.label
       const key = pattern.family ? `${pattern.text}*` : pattern.text
-      set.set(key, { bundle, access, source: 'set', ...(label ? { label } : {}), key, ...pattern })
+      set.set(key, { bundle, access, source: 'set', key, ...pattern })
     }
-    this.rules = [...set.values(), ...HIDDEN.filter(rule => !set.has(rule.key))]
+    this.rules = [...set.values()]
     this.callers = { ...config.callers }
     this.trustTiers = { ...config.trustTiers }
     for (const name of [...Object.values(this.callers), ...Object.values(this.trustTiers)]) this.profile(name)
@@ -102,18 +102,28 @@ export class PolicyEngine {
   /** An app without a bundle id can be seen but never driven: there is no identity to allow or check it by. */
   access(bundle: string | undefined): BundleAccess { return this.rule(bundle).access }
 
-  /** Apps and families the capability layer must exclude from capture, including shots of a whole display. */
-  hiddenBundles(): string[] { return this.bundleRules().filter(r => r.access === 'hidden').map(r => r.bundle) }
+  /**
+   * Apps and families the capability layer must exclude from capture, including shots of a whole display: the
+   * built-in list and the user's hidden rules. The helper keeps the built-in list itself, and is sent it all the
+   * same: a helper from before the list grew hides the apps it is told by id.
+   */
+  hiddenBundles(): string[] {
+    const hidden = new Map([...this.rules.filter(r => r.access === 'hidden'), ...HIDDEN].map(r => [r.key, r.bundle]))
+    return [...hidden.values()].sort((a, b) => a.localeCompare(b))
+  }
 
   /**
-   * The user's rules that keep an app visible (drive, look, prompt). The helper hides the built-in list on its own
-   * account, so it is told these as well: there, as here, one of them wins over a less specific hidden rule.
+   * The user's rules that keep an app visible (drive, look, prompt). The helper is told these with the hidden ones,
+   * because there, as here, one of them wins over a less specific hidden rule of the user's. A rule that names only
+   * apps on the built-in list is left out: the helper would not honour it.
    */
-  visibleBundles(): string[] { return this.bundleRules().filter(r => r.source === 'set' && r.access !== 'hidden').map(r => r.bundle) }
+  visibleBundles(): string[] {
+    return this.rules.filter(r => r.access !== 'hidden' && !insideHiddenDefaults(r)).map(r => r.bundle).sort((a, b) => a.localeCompare(b))
+  }
 
-  /** Every rule: the defaults, with the user's in place of any they replace. An app no rule matches is `drive`. */
+  /** Every rule: the user's, as written, and the built-in hidden list. An app no rule matches is `drive`. */
   bundleRules(): BundleRule[] {
-    return this.rules.map(({ bundle, access, source, label }) => ({ bundle, access, source, ...(label ? { label } : {}) })).sort((a, b) => a.bundle.localeCompare(b.bundle))
+    return [...this.rules, ...HIDDEN].map(({ bundle, access, source, label }) => ({ bundle, access, source, ...(label ? { label } : {}) })).sort((a, b) => a.bundle.localeCompare(b.bundle))
   }
 
   /** Pure and synchronous: what policy says, before anyone is asked. */
@@ -194,7 +204,9 @@ export class PolicyEngine {
 
   private rule(bundle: string | undefined): BundleRule {
     if (!bundle) return { bundle: '', access: 'look', source: 'default' }
-    const rule = decisive(this.rules, bundle.toLowerCase())
+    const id = bundle.toLowerCase()
+    // The built-in list first: it holds against every rule, however exactly that rule names the app.
+    const rule = decisive(HIDDEN, id) ?? decisive(this.rules, id)
     if (!rule) return { bundle, access: 'drive', source: 'default' }
     return { bundle: rule.bundle, access: rule.access, source: rule.source, ...(rule.label ? { label: rule.label } : {}) }
   }

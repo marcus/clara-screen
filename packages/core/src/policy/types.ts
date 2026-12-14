@@ -17,8 +17,8 @@ export type Effect = 'allow' | 'prompt' | 'deny'
 
 /**
  * A user's rule for one app by bundle id, or for a family of apps by an id prefix ending in `*` (`com.example.*`).
- * The most specific rule that matches an app decides for it:
- * - drive: the caller's profile applies unchanged (also opens an app hidden by default)
+ * The most specific rule that matches an app decides for it, unless the app is on the built-in hidden list:
+ * - drive: the caller's profile applies unchanged
  * - look: observation follows the profile; every act class is denied
  * - hidden: everything is denied, and the capability layer excludes the app from capture
  * - prompt: observation follows the profile; every act class the profile allows needs approval
@@ -37,8 +37,8 @@ export interface RiskProfile {
 export interface PolicyConfig {
   defaultProfile?: string
   /**
-   * Bundle id, or an id prefix ending in `*`, to access. A rule overrides a built-in hidden default that is no more
-   * specific than it: name an app to open it, since a wider family rule leaves it hidden.
+   * Bundle id, or an id prefix ending in `*`, to access. No rule opens an app on the built-in hidden list
+   * (HIDDEN_DEFAULTS): one that names such an app is read and decides nothing.
    */
   bundles?: Record<string, BundleAccess>
   /** Caller id to profile name. Wins over a trust-tier binding. */

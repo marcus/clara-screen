@@ -7,7 +7,7 @@
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
 import { ScreenRefusal } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundlePattern } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundlePattern, insideHiddenDefaults } from './profiles.ts'
 import type { ActionClass, BundleAccess, Effect, PolicyConfig, RiskProfile } from './types.ts'
 
 export const POLICY_CONFIG_VERSION = 1
@@ -66,10 +66,13 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   const bundles: Record<string, BundleAccess> = {}
   // Legacy `apps` first, so a current `bundles` entry for the same app wins.
   for (const [bundle, access] of [...entries(file.apps), ...entries(file.bundles)]) {
-    if (!bundlePattern(bundle)) { warnings.push(`app ${bundle} dropped: a * is read only at the end of a bundle id, for every app whose id starts with it`); continue }
+    const pattern = bundlePattern(bundle)
+    if (!pattern) { warnings.push(`app ${bundle} dropped: a * is read only at the end of a bundle id, for every app whose id starts with it`); continue }
     if (!BUNDLE.test(bundle)) { warnings.push(`app ${bundle} dropped: not a bundle id`); continue }
     if (BUNDLE_ACCESS.includes(access as BundleAccess)) bundles[bundle] = access as BundleAccess
     else { bundles[bundle] = 'hidden'; warnings.push(`app ${bundle} has unknown access ${String(access)}; hiding it`) }
+    // Kept as written, and said: the engine and the helper both ask the built-in list first.
+    if (bundles[bundle] !== 'hidden' && insideHiddenDefaults(pattern)) warnings.push(`app ${bundle} stays hidden: it is on the built-in hidden list, which no rule opens`)
   }
 
   const bindings = (what: string, value: unknown): Record<string, string> => {

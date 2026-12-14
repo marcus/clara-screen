@@ -43,6 +43,8 @@ final class Helper {
     tap.onActivity = { [unowned self] at in leases.noteUserActivity(now: at) }
     tap.onOwnControls = { [unowned self] p in overlay.promptContains(p) }
     runner.trace = { log($0) }
+    // The watch an act leaves behind names the app that took focus. It is judged by that act's rules.
+    runner.spawn = { work in DispatchQueue.global(qos: .userInitiated).async(execute: hiddenApps.carrying(work)) }
     runner.onLateFocus = { [unowned self] e in
       log("late focus: \(e["app"] ?? "?") came forward \(e["after_ms"] ?? "?") ms after an action by \(e["name"] ?? "?"); restored=\(e["restored"] ?? false)")
       server.broadcast(e)
@@ -76,10 +78,10 @@ final class Helper {
 
   // MARK: ops
 
-  func handle(_ r: Request) throws -> JSON {
-    // One statement of the client's app rules in two lists: a request that carries either replaces both.
-    let hidden = r.strings("hidden_bundles"), visible = r.strings("visible_bundles")
-    if hidden != nil || visible != nil { streams.updateHidden(hidden ?? [], visible: visible ?? []) }
+  /// A request is judged by the app rules it states and by the built-in list, never by what another request said.
+  func handle(_ r: Request) throws -> JSON { try hiddenApps.judging(r) { try answer(r) } }
+
+  private func answer(_ r: Request) throws -> JSON {
     // ax and look use ax_tree and capture on the wire. Lease renewals use
     // lease_set. A window number alone does not identify the calling agent.
     switch r.op {

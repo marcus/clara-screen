@@ -1,4 +1,4 @@
-/** The built-in risk profiles and the apps hidden unless the user opens them. */
+/** The built-in risk profiles, the apps hidden from every agent, and how the key of an app rule is read. */
 import type { ActionClass, BundleAccess, Effect, RiskProfile } from './types.ts'
 
 export const ACTION_CLASSES: readonly ActionClass[] = ['observe.metadata', 'observe.ax', 'observe.pixels', 'act.background', 'act.foreground', 'act.sensitive', 'clipboard']
@@ -24,9 +24,10 @@ export const BUILTIN_PROFILES: Readonly<Record<BuiltinProfileName, RiskProfile>>
 })
 
 /**
- * Hidden unless the user says otherwise: a screenshot of one puts secrets into a model provider's logs. A key is a
- * bundle id, or a vendor's whole family as an id prefix ending in `*`. The helper holds the same list
- * (native/Sources/ScreenCore/AppRules.swift) for clients that say nothing; a test keeps the two equal.
+ * Hidden from every agent: a screenshot of one puts secrets into a model provider's logs. A key is a bundle id, or
+ * a vendor's whole family as an id prefix ending in `*`. No rule opens an app on this list. The helper holds the
+ * same list (native/Sources/ScreenCore/AppRules.swift) and hides these apps whatever a client states, so core
+ * answers as the helper will; a test keeps the two lists equal.
  */
 export const HIDDEN_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
   'com.1password.*': '1Password',
@@ -54,4 +55,14 @@ export function bundlePattern(rule: string): { text: string; family: boolean } |
   const star = rule.indexOf('*')
   if (star < 0) return { text: rule.toLowerCase(), family: false }
   return star > 0 && star === rule.length - 1 ? { text: rule.slice(0, -1).toLowerCase(), family: true } : undefined
+}
+
+const BUILTIN = Object.keys(HIDDEN_DEFAULTS).map(rule => bundlePattern(rule)!)
+
+/**
+ * Whether every app a rule names is on the built-in hidden list. Such a rule decides nothing, whatever access it
+ * gives. `com.apple.Passwords*` is not one: it also names apps the list does not.
+ */
+export function insideHiddenDefaults(rule: { text: string; family: boolean }): boolean {
+  return BUILTIN.some(builtin => builtin.family ? rule.text.startsWith(builtin.text) : !rule.family && rule.text === builtin.text)
 }

@@ -87,13 +87,13 @@ test('hidden windows never reach describe', async () => {
 })
 
 test('a guarded delivery states the same app rules as every other request', async () => {
-  const f = fixture('allow', { bundles: { 'com.apple.Passwords': 'look' } })
+  const f = fixture('allow', { bundles: { 'com.example.*': 'hidden', 'com.example.Notes': 'look' } })
   await f.session.act(caller, press)
   assert.equal(f.reads.length, 2)
   assert.equal(f.acts.length, 1)
   for (const sent of [...f.reads, ...f.acts]) {
-    assert.deepEqual(sent.visible_bundles, ['com.apple.Passwords'])
-    assert.ok((sent.hidden_bundles as string[]).includes('com.1password.*'))
+    assert.deepEqual(sent.visible_bundles, ['com.example.Notes'])
+    assert.ok((sent.hidden_bundles as string[]).includes('com.example.*') && (sent.hidden_bundles as string[]).includes('com.1password.*'))
   }
   await f.session.close()
 })

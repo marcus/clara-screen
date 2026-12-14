@@ -156,6 +156,8 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     stream?.stopCapture { _ in }
   }
 
+  /// Under the rules of the request that asks. A stream is read by the client that started it (only that client
+  /// has its id), so a client that hides the app after starting a stream ends it with its next read.
   var isHidden: Bool {
     hiddenApps.contains(window.bundle) || hiddenApps.contains(state.withLock { sharingBundle })
   }
@@ -302,17 +304,6 @@ final class WindowStreams {
   private func remember(_ id: String, _ error: ScreenError) {
     if failures.count == 16 { failures.removeFirst() }
     failures.append((id, error))
-  }
-
-  func updateHidden(_ hidden: [String], visible: [String]) {
-    lock.withLock {
-      hiddenApps.update(hidden: hidden, visible: visible)
-      for id in registry.matching({ $0.isHidden }) {
-        let error = ScreenError(.hiddenApp, "window is hidden from agents")
-        registry.stop(id)?.stop(error)
-        remember(id, error)
-      }
-    }
   }
 
   private func checkAccess(_ leases: LeaseTable) throws {

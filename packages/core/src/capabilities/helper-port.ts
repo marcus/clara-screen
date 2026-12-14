@@ -345,8 +345,9 @@ export interface HelperClientOptions {
 
 /**
  * Names and types for the helper's ops. `hiddenBundles` rides on every request so capture can exclude those apps,
- * and `visibleBundles` with it: the app rules that keep an app visible. The helper hides its own built-in list
- * unless one of these names the app at least as exactly, and reads the two lists as one statement of the rules.
+ * and `visibleBundles` with it: the app rules that keep an app visible inside a hidden family. The helper judges a
+ * request by the two lists it carries and keeps neither for the next one. Its built-in list is a floor: an app on
+ * it is hidden whatever these say.
  * `systemChrome` is on unless someone switches it off, and only then does a request say so (`system_chrome: false`).
  */
 export class HelperClient {

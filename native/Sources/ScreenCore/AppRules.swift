@@ -1,16 +1,19 @@
 // App rules as the helper applies them: which apps are hidden from agents. Policy lives in core
-// (packages/core/src/policy); the helper holds its last line, so a hidden app stays out of window lists and
-// captures for every client, including one that sends no rules at all. A rule reads the same on both sides:
+// (packages/core/src/policy); the helper holds its last line. A rule reads the same on both sides:
 //   - bundle ids compare without regard to case, as macOS does
 //   - a rule is one bundle id, or the start of one followed by `*` for every app whose id starts with it
-//   - the most specific rule that matches decides: an exact id before any family, then the longest family
-//   - of two rules as specific, the client's wins over the built-in list, which is how an owner opens a default
+//   - of a client's own rules the most specific that matches decides: an exact id before any family, then the
+//     longest family
+// Two things are the helper's own:
+//   - the built-in list is a floor: an app on it is hidden from every client, and no rule a client sends opens it
+//   - a request is judged by the rules it states. One that states none is judged by the built-in list alone, and
+//     nothing a request states is kept for the next one or reaches another client (HiddenApps, MacWindows.swift)
 import Foundation
 
 public struct HiddenRules: Sendable {
-  /// Password managers, sign-in sheets and payment sheets. Hidden for every client unless its rules name the app
-  /// at least as exactly. The same list as HIDDEN_DEFAULTS in packages/core/src/policy/profiles.ts: a core test
-  /// reads this array and compares the two, so keep it one literal.
+  /// Password managers, sign-in sheets and payment sheets: hidden for every client, whatever its rules say. The
+  /// same list as HIDDEN_DEFAULTS in packages/core/src/policy/profiles.ts: a core test reads this array and
+  /// compares the two, so keep it one literal.
   public static let builtin: [String] = [
     "com.1password.*", "com.agilebits.*", "com.bitwarden.*", "com.dashlane.*", "com.lastpass.*", "com.yubico.*",
     "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.Passwords.MenuBarExtra", "com.apple.AuthenticationServices*",
@@ -38,24 +41,34 @@ public struct HiddenRules: Sendable {
     }
   }
 
+  /// The built-in list, read once: every request makes its own rules.
+  private static let floor: [Pattern] = builtin.compactMap(Pattern.init)
   private let builtin: [Pattern], hidden: [Pattern], visible: [Pattern]
 
-  /// `hidden` and `visible` are the client's rules: the ones that hide an app, and the ones that keep it visible
-  /// (drive, look, prompt). Together they are one statement, so both are replaced at once.
-  public init(builtin: [String] = HiddenRules.builtin, hidden: [String] = [], visible: [String] = []) {
+  /// `hidden` and `visible` are one client's rules as one request states them: the ones that hide an app, and the
+  /// ones that keep it visible (drive, look, prompt).
+  public init(hidden: [String] = [], visible: [String] = []) {
+    self.builtin = Self.floor
+    self.hidden = hidden.compactMap(Pattern.init)
+    self.visible = visible.compactMap(Pattern.init)
+  }
+
+  /// The same over another built-in list, for a test of the client's rules alone.
+  init(builtin: [String], hidden: [String] = [], visible: [String] = []) {
     self.builtin = builtin.compactMap(Pattern.init)
     self.hidden = hidden.compactMap(Pattern.init)
     self.visible = visible.compactMap(Pattern.init)
   }
 
-  /// Whether the most specific rule for this bundle id hides it. An app with no bundle id is never hidden by a rule.
+  /// Whether this bundle id is hidden. An app with no bundle id is never hidden by a rule.
   public func isHidden(_ bundle: String) -> Bool {
     guard !bundle.isEmpty else { return false }
     let id = Array(bundle.lowercased().utf8)
     func best(_ rules: [Pattern]) -> Int { rules.compactMap { $0.specificity(id) }.max() ?? -1 }
-    let shown = best(visible), sent = best(hidden)
-    // The client's hidden rule holds against its own visible rule unless that one is more specific. The built-in
-    // list holds only against a less specific visible rule: the same id, or the same family, opens it.
-    return (sent >= 0 && sent >= shown) || best(builtin) > shown
+    // The built-in list first: it holds against every rule a client sends, however exactly that rule names the app.
+    if best(builtin) >= 0 { return true }
+    // Then the client's own two lists: a hidden rule holds unless a visible rule names the app more exactly.
+    let sent = best(hidden)
+    return sent >= 0 && sent >= best(visible)
   }
 }

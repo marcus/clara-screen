@@ -26,22 +26,27 @@ final class AppRulesTests: XCTestCase {
     }
   }
 
-  func testAClientRuleOpensABuiltInOnlyWhenItNamesTheAppAtLeastAsExactly() {
-    // The id itself opens an exact default, however it is capitalised.
-    XCTAssertFalse(HiddenRules(visible: ["com.apple.passwords"]).isHidden("com.apple.Passwords"))
-    // A named app opens inside a family, and the rest of the family stays hidden.
-    let named = HiddenRules(visible: ["com.1password.1password"])
-    XCTAssertFalse(named.isHidden("com.1password.1password"))
-    XCTAssertTrue(named.isHidden("com.1password.safari"))
-    // The same family rule opens the family.
-    XCTAssertFalse(HiddenRules(visible: ["COM.Bitwarden.*"]).isHidden("com.bitwarden.desktop"))
-    // A wider family opens nothing that a more specific default hides.
-    let wide = HiddenRules(visible: ["com.apple.*", "com.*"])
-    for bundle in ["com.apple.Passwords", "com.apple.keychainaccess", "com.apple.Passwords.MenuBarExtra",
-                   "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent", "com.1password.1password", "com.bitwarden.desktop"] {
-      XCTAssertTrue(wide.isHidden(bundle), bundle)
+  func testNoRuleAClientSendsOpensTheBuiltInList() {
+    let builtIn = ["com.1password.1password", "com.1password.safari", "com.agilebits.onepassword7", "com.apple.Passwords", "com.apple.keychainaccess",
+                   "com.apple.Passwords.MenuBarExtra", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent", "com.bitwarden.desktop"]
+    // The id itself, however it is capitalised. The same family. A wider one. All of them at once.
+    let attempts: [[String]] = [
+      ["com.apple.passwords", "COM.APPLE.KEYCHAINACCESS", "com.1password.1password", "com.agilebits.onepassword7"],
+      ["com.1password.*", "com.agilebits.*", "COM.Bitwarden.*", "com.apple.AuthenticationServices*", "com.apple.Passwords*"],
+      ["com.apple.*", "com.*"],
+      ["com.1password.*", "com.agilebits.*", "com.apple.Passwords", "com.apple.keychainaccess"],
+    ]
+    for visible in attempts {
+      let rules = HiddenRules(hidden: [], visible: visible)
+      for bundle in builtIn { XCTAssertTrue(rules.isHidden(bundle), "\(bundle) with \(visible)") }
+      XCTAssertFalse(rules.isHidden("com.apple.TextEdit"))
     }
-    XCTAssertFalse(wide.isHidden("com.apple.TextEdit"))
+    // A client's visible rule still decides among its own rules, beside the built-in list.
+    let own = HiddenRules(hidden: ["com.example.*", "com.apple.*"], visible: ["com.example.editor", "com.apple.Passwords", "com.apple.TextEdit"])
+    XCTAssertFalse(own.isHidden("com.example.editor"))
+    XCTAssertFalse(own.isHidden("com.apple.TextEdit"))
+    XCTAssertTrue(own.isHidden("com.example.mail"))
+    XCTAssertTrue(own.isHidden("com.apple.Passwords"))
   }
 
   func testTheMostSpecificClientRuleDecides() {
