@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
-import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
+import { CdpBackend, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
@@ -668,6 +668,45 @@ class ScriptedHelper extends MemoryHelper {
     return reply
   }
 }
+
+test('each step of a batch places its own point in a bound page, and a step whose point cannot be placed stops the batch', async () => {
+  // A page over DevTools that answers what the registry asks of it and notes each press it is sent.
+  const presses: string[] = []
+  const listeners: Record<string, ((event: any) => void)[]> = {}
+  const emit = (type: string, event: unknown) => { for (const l of listeners[type] ?? []) l(event) }
+  const socket = {
+    addEventListener(type: string, listener: (event: any) => void) { (listeners[type] ??= []).push(listener); if (type === 'open') queueMicrotask(() => emit('open', {})) },
+    send(data: string) {
+      const m = JSON.parse(data) as { id: number; method: string; params: Record<string, any> }
+      if (m.method === 'Input.dispatchMouseEvent' && m.params.type === 'mousePressed') presses.push(`${m.params.x},${m.params.y}`)
+      const result = m.method === 'Page.getLayoutMetrics' ? { cssVisualViewport: { scale: 1, zoom: 1 } }
+        : m.method === 'Runtime.evaluate' ? { result: { value: [800, bar ? 451 : 479, 'visible', 'Tide table'] } } : {}
+      queueMicrotask(() => emit('message', { data: JSON.stringify({ id: m.id, result }) }))
+    },
+    close() { queueMicrotask(() => emit('close', {})) },
+  }
+  // The browser's window, 800 by 600: tabs and toolbar take 121 points, and a bookmarks bar 28 more once it shows.
+  let bar = false
+  const helper = new ScriptedHelper()
+  helper.extraWindows = [{ window: 40, bundle: 'org.chromium.Chromium', app: 'Chromium', title: 'Tide table', frame: { x: 50, y: 60, width: 800, height: 600 }, onscreen: true, generation: 1 }]
+  helper.tree = fields => ({ text: `e1 AXWebArea "Tide table" menu @0,${bar ? 149 : 121} 800×${bar ? 451 : 479} in Group "Tide table - Chromium"`, refs: 1, truncated: false, window: fields.window, generation: 1 })
+  helper.act = fields => { bar = true; return { method_used: fields.method ?? 'auto' } }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', shotsPath: 'off' })
+  rt.registry.attachCdp(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'org.chromium.Chromium', webSocket: () => socket }), { window: 40 })
+  const click = (target: string, method: string) => ({ tool: 'desktop_act', args: { act: 'click', window: 40, target, method } })
+
+  // Three steps: a point in the page, a press on the toolbar that shows the bookmarks bar, the same point again.
+  const moved = await callTool(rt, 'desktop_batch', { steps: [click('point:300,300', 'cdp'), click('point:300,40', 'event'), click('point:300,300', 'cdp')] }) as { ok: boolean; completed: number }
+  assert.deepEqual([moved.ok, moved.completed], [true, 3])
+  assert.deepEqual(presses, ['300,179', '300,151'], 'the page moved down between the steps, and the second point was placed where the page then was')
+  assert.deepEqual(helper.of('ax_tree').map(read => [read.role, read.fresh, read.max_depth]), [['AXWebArea', true, 2], ['AXWebArea', true, 2]], 'one read of the tree for each pointed step')
+
+  // A step whose point is over the toolbar is refused before anything is sent, and the steps after it do not run.
+  const stopped = await callTool(rt, 'desktop_batch', { steps: [click('point:300,300', 'cdp'), click('point:300,40', 'cdp'), click('point:300,400', 'cdp')] }) as { ok: boolean; completed: number; failedAt: number; results: { ok: boolean; error?: { code: string; detail?: { reason?: string } } }[] }
+  assert.deepEqual([stopped.ok, stopped.completed, stopped.failedAt, stopped.results[1]!.error?.code, stopped.results[1]!.error?.detail?.reason], [false, 1, 1, 'bad_point', 'outside_page'])
+  assert.deepEqual(presses.slice(2), ['300,151'])
+  rt.session.close()
+})
 
 test('a shot taken by one invocation resolves in the next through the shots file, and expired or stale ones are refused', async () => {
   const dir = mkdtempSync(join(scratch, 'shots-'))

@@ -1,4 +1,5 @@
 /** Layer 3 vocabulary: intents (porcelain), the routes they take through the backends, and what comes back. */
+import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { BlockerInfo, MouseButton } from '../capabilities/types.ts'
 import type { VlaRunOptions, VlaRunResult } from '../capabilities/vla-backend.ts'
 import type { Frame, Point, ScreenErrorCode, ShotPoint } from '../types.ts'
@@ -116,4 +117,10 @@ export interface RouteContext {
   foregroundLease?: string
   /** Throw to forbid the attempt, or return a cleanup that can finish its receipt before fallback. */
   gate?(step: RouteStep, intent: Intent): Promise<void | ((receipt: { detail?: RouteDetail }) => void | Promise<void>)>
+  /**
+   * Where the window's page shows inside it, for a page route with a window point to place in the page. Without it
+   * the registry is asked (CapabilityRegistry.pageFrame). The place comes from the window's accessibility tree, so
+   * a host that guards reads of the tree checks the caller here.
+   */
+  pageFrame?(): Promise<PageFrame | undefined>
 }

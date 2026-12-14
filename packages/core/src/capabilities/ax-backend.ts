@@ -3,6 +3,7 @@
  * pointer (AXPress, AXSetValue, named actions, the menu bar). Everything here runs in the background.
  */
 import { ScreenRefusal } from '../types.ts'
+import type { Frame } from '../types.ts'
 import type { AxTreeOptions, AxTreeReply, HelperClient } from './helper-port.ts'
 import type { ActResult, BackendHealth, CapabilityBackend, SurfaceTarget } from './types.ts'
 
@@ -21,10 +22,17 @@ export interface AxMatchOptions {
   surfaces?: boolean
 }
 
-const LINE = /^(\s*)(\S+) (\S+) "((?:[^"\\]|\\.)*)"(.*)$/
-const VALUE = / value="((?:[^"\\]|\\.)*)"/
+/**
+ * How the helper writes a line (AXTree.line): `<ref> <role> "<label>"`, then ` value="<value>"` when there is one,
+ * then the element's own fields. It writes a label and a value with every double quote turned into a single one and
+ * every line break into a space, and escapes nothing (AXTree.clean). So a quoted part ends at the next double quote,
+ * whatever comes before it: a backslash is a backslash. An app chooses its labels and a page its title, so reading
+ * an escape the helper never writes would let that text move the end of its own label.
+ */
+const LINE = /^(\s*)(\S+) (\S+) "([^"]*)"(.*)$/
+const VALUE = /^ value="([^"]*)"/
 const DISABLED = /(^|\s)disabled(\s|$)/
-const QUOTED = /"(?:[^"\\]|\\.)*"/g
+const QUOTED = /"[^"]*"/g
 /** The breadcrumb a flat query result ends with: `in Dialog "Save"`, `in Sheet`, `in Popover`, `in Menu "File"`. */
 const CRUMB = / in (Dialog|Sheet|Popover|Menu)(?: "")?$/
 const SURFACE_ROLES: Readonly<Record<string, AxSurface>> = { sheet: 'sheet', popover: 'popover', menu: 'menu', dialog: 'dialog' }
@@ -44,6 +52,19 @@ export const AX_CONTAINER_ROLES: ReadonlySet<string> = new Set([
 
 /** `AXButton`, `button` and `Button` are the same role. */
 export const normaliseRole = (role: string): string => role.replace(/^AX/, '').toLowerCase()
+/** What may follow the bounds on a line: a skeleton's counts, then the breadcrumb of a flat result. */
+const AFTER_BOUNDS = /(?: \(\d+ elements, \d+ actionable\))?(?: in [A-Za-z]+(?: "")?)?$/
+const BOUNDS = /(?:^|\s)@(-?\d+),(-?\d+) (\d+)×(\d+)$/
+/**
+ * Where an element is, from the `@x,y w×h` on its line: window points from the window's top left. Not every line
+ * has it. The bounds are read where the helper writes them, after the element's actions and state and before the
+ * counts and the breadcrumb, and never from a quoted part: a label, a value and the label of what the element is in
+ * are the app's own words, and words can look like bounds.
+ */
+export function axBounds(node: Pick<AxNode, 'rest'>): Frame | undefined {
+  const m = BOUNDS.exec(node.rest.replace(QUOTED, '""').replace(AFTER_BOUNDS, ''))
+  return m ? { x: Number(m[1]), y: Number(m[2]), width: Number(m[3]), height: Number(m[4]) } : undefined
+}
 const fold = (s: string): string => s.trim().replace(/\s+/g, ' ').replace(/…$|\.\.\.$/, '').toLowerCase()
 /** 0 a control, 2 a container, 1 anything else (an image, a cell, a heading). */
 const tier = (node: AxNode): number => { const r = normaliseRole(node.role); return AX_INTERACTIVE_ROLES.has(r) ? 0 : AX_CONTAINER_ROLES.has(r) ? 2 : 1 }

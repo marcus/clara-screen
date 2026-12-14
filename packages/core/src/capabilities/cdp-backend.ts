@@ -5,6 +5,7 @@
  */
 import { ScreenRefusal } from '../types.ts'
 import type { Frame, Point } from '../types.ts'
+import type { AxSurface } from './ax-backend.ts'
 import { blockerFromPageText, clamp } from './types.ts'
 import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
 
@@ -30,6 +31,46 @@ export interface CdpOptions {
 }
 export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
 export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
+/** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
+export interface PageLayout {
+  width: number; height: number
+  /** Window points per CSS pixel: 1.25 at a page zoom of 125 %. */
+  zoom: number
+  /** The pinch zoom on top of that; 1 when there is none. */
+  scale: number
+  /** Whether the page is the one showing in its window: false for a background tab and for a minimized window. */
+  visible: boolean
+  title: string
+}
+/** Something of the window that is open over its page: a menu, a popover, a sheet or a dialog, with its place in window points when it has one. */
+export interface PageCover { surface: AxSurface; label: string; frame?: Frame }
+/** Where a page shows inside a real window, in window points from the window's top left, its zoom, and what is open over the window. */
+export interface PageFrame extends Frame { zoom: number; over?: PageCover[] }
+
+/**
+ * A window point as the page's own point, in the CSS pixels of its viewport, which is what DevTools input takes.
+ * `frame` is where the page shows in the window (CapabilityRegistry.pageFrame). With none the window is the page
+ * itself and the point is the page's already. A point that is not over the page (the toolbar, the tab strip, a side
+ * panel) is refused as `bad_point`: DevTools cannot reach it, and window events can.
+ */
+export function pagePoint(frame: PageFrame | undefined, p: Point, window: number): Point {
+  if (!frame) return p
+  const x = p.x - frame.x, y = p.y - frame.y
+  if (!(x >= 0 && y >= 0 && x < frame.width && y < frame.height)) {
+    throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} of window ${window} is outside its page, which shows at ${frame.x},${frame.y} ${frame.width}x${frame.height}; DevTools input reaches only the page, so use method event for this point`, {
+      detail: { reason: 'outside_page', window, page: { x: frame.x, y: frame.y, width: frame.width, height: frame.height } },
+    })
+  }
+  // What is open over the window is in front of the page there. One that does not say where it is may be anywhere.
+  const cover = frame.over?.find(c => !c.frame || (p.x >= c.frame.x && p.y >= c.frame.y && p.x < c.frame.x + c.frame.width && p.y < c.frame.y + c.frame.height))
+  if (cover) {
+    const what = `the window's open ${cover.surface}${cover.label ? ` "${cover.label}"` : ''}`
+    throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} of window ${window} is ${cover.frame ? `under ${what}` : `not known to be clear of ${what}, which does not say where it is`}; DevTools input would go to the page beneath, so use method event for this point`, {
+      detail: { reason: 'under_surface', window, surface: cover },
+    })
+  }
+  return { x: Math.round(x / frame.zoom * 100) / 100, y: Math.round(y / frame.zoom * 100) / 100 }
+}
 
 interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 
@@ -252,6 +293,19 @@ export class CdpBackend implements CapabilityBackend {
   async pageInfo(): Promise<{ title: string; url: string }> {
     const v = await this.evaluate<[string, string]>('[document.title, location.href]')
     return { title: String(v?.[0] ?? ''), url: String(v?.[1] ?? '') }
+  }
+
+  /** The viewport and how it is shown: what it takes to find the page inside a real window (CapabilityRegistry.pageFrame). */
+  async layout(): Promise<PageLayout> {
+    const [metrics, page] = await Promise.all([
+      this.send('Page.getLayoutMetrics'),
+      this.evaluate<[number, number, string, string]>('[innerWidth, innerHeight, document.visibilityState, document.title]'),
+    ])
+    const view = metrics?.cssVisualViewport ?? {}
+    return {
+      width: Number(page?.[0] ?? 0), height: Number(page?.[1] ?? 0), zoom: Number(view.zoom ?? 1) || 1, scale: Number(view.scale ?? 1) || 1,
+      visible: page?.[2] === 'visible', title: String(page?.[3] ?? ''),
+    }
   }
 
   /** The element a query names, or a bare point. Undefined when the page has no such element. */
