@@ -107,6 +107,7 @@ final class TextReplacementTests: XCTestCase {
     mac.selectionResult = .unsupported("needs focus first")
     simulateTextReplacement(in: "field", trigger: "abc@", expansion: synthetic) { [unowned self] in
       // Once focused and edited, selection replacement becomes available for repair.
+      self.mac.focused = "field"
       self.mac.selectionResult = .ok
     }
 
