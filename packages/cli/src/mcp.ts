@@ -835,6 +835,14 @@ export function actTargetOf(value: unknown, what = 'target'): Record<string, unk
   }
   if (typeof value === 'string') {
     const text = value.trim()
+    // An intent's spelling. Any other string here is a ref, and this one would be sent to the helper as one.
+    if (text.startsWith('exactName:')) {
+      const name = text.slice(10).trim()
+      if (what !== 'target' || !name) throw wrong()
+      // The name is said back in the spelling that works, unless that takes the refusal past 200 bytes.
+      const say = (shown: string): string => `${what}: "exactName:" is how desktop_intent spells an exact name. Here it is ${JSON.stringify(`name:${shown}`)} or ${JSON.stringify({ exactName: shown })}`
+      throw bad(Buffer.byteLength(say(name)) > 200 ? say('...') : say(name))
+    }
     if (text.startsWith('point:')) return { point: pointOf(text.slice(6), what) }
     if (text.startsWith('shot:')) { const s = shotXy(text.slice(5)); if (!s) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); return s }
     const bare = xy(text)

@@ -3709,6 +3709,20 @@ test('a named act says which element it found, and tells none from several with 
   helper.tree = () => ({ ...read, text: `${lines[0]}\n… truncated at 8192 bytes; use query, role, ref, or raise maxBytes`, refs: 1, truncated: true })
   const cut = await refusal(callTool(rt, 'desktop_act', press))
   assert.deepEqual([cut.code, cut.message, cut.detail], ['stale_ref', 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.', { window: 11, matches: 1, truncated: true, candidates: [lines[0]] }])
+  // The way an intent spells an exact name is not a ref. It is refused with the two spellings an act takes.
+  const reads = helper.of('ax_tree').length
+  const spelled = await refusal(callTool(rt, 'desktop_act', { ...press, target: 'exactName: Book ' }))
+  assert.deepEqual([spelled.code, spelled.message], ['bad_request', 'target: "exactName:" is how desktop_intent spells an exact name. Here it is "name:Book" or {"exactName":"Book"}'])
+  // A long name is not said back twice: the refusal stays short, and the spelling is still shown.
+  const long = await refusal(callTool(rt, 'desktop_act', { ...press, target: `exactName:${'Book the 07:40 sailing '.repeat(4)}` }))
+  assert.equal(long.message, 'target: "exactName:" is how desktop_intent spells an exact name. Here it is "name:..." or {"exactName":"..."}')
+  for (const [key, args] of [['to', { act: 'drag', window: 11, target: 'e40', to: 'exactName:Book' }], ['target', { ...press, target: 'exactName: ' }]] as const) {
+    assert.match((await refusal(callTool(rt, 'desktop_act', args))).message, new RegExp(`^${key} is \\{ref\\}, `), key)
+  }
+  // Before anything is asked of the desktop, and before the first step of a batch.
+  const late = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_act', args: { ...press, target: 'exactName:Book' } }] }))
+  assert.match(late.message, /^steps\[1\]: target: "exactName:" is how desktop_intent spells an exact name\./)
+  assert.equal(helper.of('ax_tree').length, reads)
   assert.equal(helper.of('act').length, 2, 'nothing was pressed for a name that is not one element')
   rt.session.close()
 })
@@ -3767,6 +3781,7 @@ test('an intent target takes exactName in every spelling, and a name that fits s
   // The help and the tool table say so.
   assert.match((await run('help')).out, /exactName:Go Back/)
   assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /\{exactName, role\?\}.*error\.detail\.candidates|error\.detail\.candidates.*\{exactName, role\?\}/)
+  assert.match((TOOLS.find(t => t.name === 'desktop_intent')!.inputSchema.properties.target as { description: string }).description, / name, exactName, text/)
   // A hint beside an exact name is read by nothing where no pointer model takes the verb: a field is set by its name.
   const before2 = helper.of('act').length
   const field = await callTool(rt, 'desktop_intent', { verb: 'set_field', window: 11, target: { exactName: 'close' }, text: 'Quay 4', hint: 'the last field' }) as any
