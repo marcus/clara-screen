@@ -6035,12 +6035,13 @@ test('partial typing, a secure field and takeover refusals never fall through to
 
 test('a read-only value refused before anything was written lets set_field go on to typing under a postcondition', async () => {
   const verified = { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} }
-  // The helper's own line for a value macOS says is read-only, as it is now and as it was before it said `retryable`
-  // and gave a reason. The router sees what `refusalFromHelper` makes of each.
-  const now = { error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written', retryable: true, reason: 'not_settable' }
+  // The helper's own line for a value macOS says is read-only, as it is now and as it was before it gave a reason.
+  // The same call would be refused again, so neither is retryable: the reason is what says that nothing was written.
+  // The router sees what `refusalFromHelper` makes of each.
+  const now = { error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys', retryable: false, reason: 'not_settable' }
   const was = { error: 'failed', detail: 'the element refused the value (AXValue is not settable)', retryable: false }
   for (const [line, ok, acts, said] of [
-    [now, true, ['set_value', 'type'], 'not_settable: the element refused the value (AXValue is not settable); nothing was written'],
+    [now, true, ['set_value', 'type'], 'not_settable: the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys'],
     [was, false, ['set_value'], 'the element refused the value (AXValue is not settable)'],
   ] as const) {
     const { router, desktop } = setup()
@@ -6052,6 +6053,36 @@ test('a read-only value refused before anything was written lets set_field go on
     // The trace says why the accessibility route was refused: `unavailable` alone would read as an outage there too.
     const first = result.attempts[0]!
     assert.deepEqual([first.backend, first.ok, first.code, first.message], ['ax', false, 'unavailable', said])
+  }
+})
+
+test('a helper refusal that says why nothing was written lets the next route try, and never after a click for focus or sent keys', async () => {
+  const verified = { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} }
+  // None is retryable: the same call would get the same answer. What the next route may do is in the reason.
+  const helper = (fields: Record<string, unknown>) => refusalFromHelper({ error: 'failed', detail: 'refused', retryable: false, ...fields })
+  for (const [name, refusal, acts] of [
+    // Nothing was sent, and the reason says so: a read-only value, an element without the action.
+    ['a read-only value', helper({ reason: 'not_settable' }), ['set_value', 'type']],
+    ['an element without the action', helper({ reason: 'unsupported_action' }), ['set_value', 'type']],
+    // A press that moved a page's focus to the field is how its value is written, not input to check.
+    ['a read-only value in a page, pressed for focus', helper({ reason: 'not_settable', focus_press: true }), ['set_value', 'type']],
+    // A click for focus is input that went out, and so are typed characters and pressed keys, whatever the reason
+    // beside them: what was asked for is checked, and nothing else is sent.
+    ['a click for focus', helper({ reason: 'not_settable', focus_click: true }), ['set_value']],
+    ['a click for focus before an action that is not there', helper({ reason: 'unsupported_action', focus_click: true }), ['set_value']],
+    ['text that was typed', helper({ reason: 'not_settable', typed_chars: 2 }), ['set_value']],
+    ['keys that were pressed', helper({ reason: 'unsupported_action', combos_sent: 1 }), ['set_value']],
+    // No reason: the write may have happened. Any other reason keeps the reading it had.
+    ['no reason', helper({}), ['set_value']],
+    ['a disabled control', helper({ reason: 'disabled' }), ['set_value']],
+    // A refusal that is not the helper's is read as it was, whatever reason it carries.
+    ['another backend', new ScreenRefusal('unavailable', 'refused', { retryable: false, detail: { reason: 'not_settable' } }), ['set_value']],
+  ] as const) {
+    const { router, desktop } = setup()
+    desktop.onAct = f => { if (f.act !== 'set_value') return { method_used: f.method }; throw refusal }
+    let checks = 0
+    const result = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello' }, { verify: async () => { checks++; return verified } })
+    assert.deepEqual([result.ok, desktop.of('act').map(a => a.act), checks], [acts.length > 1, acts, 1], name)
   }
 })
 

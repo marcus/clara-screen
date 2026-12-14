@@ -177,13 +177,20 @@ export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: (found?:
 /** A target as a ref. `found` is there when it was not in view: it was found past the visible part of the window, and this says whether it was brought into view before the act. */
 interface AxHit { ref: string; found?: { offscreen: true; scrolledIntoView: boolean } }
 
+/** What a helper refusal carries once input has left it: a click that went for focus, typed characters, pressed keys. */
+function sentInput(detail: Record<string, unknown>): boolean {
+  return detail.focusClick === true || Number(detail.typedChars) > 0 || Number(detail.combosSent) > 0
+}
+
 /**
- * A helper refusal that is certain: the element has no such accessibility action, so nothing was done and another
- * route may do it. A helper up to 0.1.6 said so in words only.
+ * A helper refusal that is certain: the element has no such accessibility action, or its value is read-only, so
+ * nothing was done and another route may do it. The reason says so, not `retryable`, which is false wherever the
+ * same call would be refused again. A refusal that names input it sent first is never one, whatever its reason. A
+ * helper up to 0.1.6 said so in words only.
  */
 function certainRefusal(detail: Record<string, unknown> | undefined, message: string): boolean {
-  if (detail?.helper !== true) return false
-  return detail.reason === 'unsupported_action' || (detail.reason === undefined && / is not supported here \(/.test(message))
+  if (detail?.helper !== true || sentInput(detail)) return false
+  return detail.reason === 'unsupported_action' || detail.reason === 'not_settable' || (detail.reason === undefined && / is not supported here \(/.test(message))
 }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit

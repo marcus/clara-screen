@@ -2156,10 +2156,12 @@ public final class Runner<P: Platform> {
     try refuseDenied(r)
     switch r {
     case .ok, .stillRunning: return
-    // A read-only attribute: the write was never sent, so the same call is safe to send again. `left` was set before
-    // asking, and at most a focus for a confirm came first, which the same call repeats.
+    // A read-only attribute: the write was never sent (`left` was set before asking, and at most a focus for a confirm
+    // came first), and the same call would be refused again, so it is not retryable. The reason says that nothing was
+    // written, which leaves keys as a way in that sends nothing twice.
     case .unsupported(let why) where r.isNotSettable("AXValue"):
-      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written", retryable: true, extra: ["reason": "not_settable"])
+      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. Send key events instead: type or keys",
+                        retryable: false, extra: ["reason": "not_settable"])
     case .unsupported(let why): throw ScreenError(.failed, "the element refused \(what) (\(why))")
     case .failed(let why):
       throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying", extra: ["reason": "delivery_unknown"])

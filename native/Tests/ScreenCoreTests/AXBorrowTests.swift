@@ -320,16 +320,17 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("set pw") })
   }
 
-  /// A read-only field: macOS says its value is not settable, so the write is never sent.
-  func testAValueThatIsNotSettableSaysSoAndIsSafeToSendAgain() {
+  /// A read-only field: macOS says its value is not settable, so the write is never sent. The same call would be
+  /// refused again, so it is not retryable, and the sentence names the way that can work.
+  func testAValueThatIsNotSettableSaysSoAndNamesKeys() {
     mac.setResult = .notSettable("AXValue")
     mac.attrResults["AXValue"] = .notSettable("AXValue")
     mac.insertResult = .unsupported("AXError -25205")
     func refused(_ what: String, _ e: ScreenError?) {
       XCTAssertEqual(e?.code, .failed, what)
       XCTAssertEqual(e?.extra["reason"] as? String, "not_settable", what)
-      XCTAssertEqual(e?.retryable, true, "\(what): nothing was written, so the same call is safe to send again")
-      XCTAssertTrue(e?.detail.hasSuffix("(AXValue is not settable); nothing was written") == true, e?.detail ?? what)
+      XCTAssertEqual(e?.retryable, false, "\(what): the same call would be refused again")
+      XCTAssertTrue(e?.detail.hasSuffix("(AXValue is not settable); nothing was written. Send key events instead: type or keys") == true, e?.detail ?? what)
       XCTAssertFalse(e?.detail.contains("private") == true, "\(what): what was to be typed never goes in an error")
     }
     refused("set_value", error { try self.act(.setValue, "field") { $0.text = "private words" } })

@@ -194,10 +194,11 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.equal(off.state().connected, false)
   assert.equal(refusalFromHelper({ error: 'locked', detail: 'the screen is locked or asleep' }).code, 'locked')
   // `unavailable` alone reads as an outage, so the reason of a helper `failed` leads its sentence and its detail.
-  const readOnly = refusalFromHelper({ error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written', retryable: true, reason: 'not_settable' })
+  const said = 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys'
+  const readOnly = refusalFromHelper({ error: 'failed', detail: said, retryable: false, reason: 'not_settable' })
   assert.deepEqual([readOnly.code, readOnly.message, readOnly.retryable, Object.keys(readOnly.detail!)[0], readOnly.detail?.helperCode],
-    ['unavailable', 'not_settable: the element refused the value (AXValue is not settable); nothing was written', true, 'reason', 'failed'])
-  assert.match(JSON.stringify({ error: readOnly.toJSON() }), /^\{"error":\{"code":"unavailable","message":"not_settable: .*"retryable":true,"detail":\{"reason":"not_settable","helper":true/)
+    ['unavailable', `not_settable: ${said}`, false, 'reason', 'failed'])
+  assert.match(JSON.stringify({ error: readOnly.toJSON() }), /^\{"error":\{"code":"unavailable","message":"not_settable: .*"retryable":false,"detail":\{"reason":"not_settable","helper":true/)
   // A sentence that already has the reason's word says it once, and the reason still leads the detail.
   const greyed = refusalFromHelper({ error: 'failed', detail: 'e3 (button "OK") is disabled; nothing was done', retryable: false, reason: 'disabled' })
   assert.deepEqual([greyed.code, greyed.message, Object.keys(greyed.detail!)[0], greyed.detail?.reason], ['unavailable', 'e3 (button "OK") is disabled; nothing was done', 'reason', 'disabled'])
