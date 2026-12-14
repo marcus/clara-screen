@@ -234,6 +234,18 @@ test('autocomplete marks a field with a value of its own and not editable text, 
   assert.deepEqual([(await page.locate({ name: 'Code' }))?.tag, (await page.locate({ name: 'Code' }))?.text], ['textarea', ''])
 })
 
+// A control the page builds can keep a value of any type. With a credential autocomplete it is a credential field
+// whatever the type: withheld, and no reason for the read of the whole page to fail.
+for (const [shape, value, word] of [['a number', 481516, 'filled'], ['an array', ['4', '8', '1'], 'filled'], ['a String object', new String('481516'), 'filled'], ['null', null, 'empty']] as const) {
+  test(`a control with a credential autocomplete and ${shape} for its value is withheld, and the page still reads`, async () => {
+    const built = Object.assign(field({ autocomplete: 'one-time-code', role: 'textbox', placeholder: 'Code' }), { tagName: 'FERRY-CODE', value })
+    const page = formPage([built, field({ placeholder: 'Passenger' }, 'Ada Lark')])
+    assert.deepEqual((await page.outline()).text.split('\n'), [`textbox "Code" secure ${word} 10,10 200x24`, 'input "Ada Lark" 10,40 200x24'])
+    const found = await page.locate({ name: 'Code' })
+    assert.deepEqual([found?.tag, found?.text, found?.secure], ['ferry-code', '', true])
+  })
+}
+
 test('a real page keeps a typed passphrase, one-time code and card number out of the outline and out of a search by name', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
@@ -323,13 +335,16 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
       <label for="pw">Passphrase</label><input id="pw" type="password">
       <label for="who">Passenger</label><input id="who">
       <div id="note" contenteditable="true" autocomplete="current-password" style="width:200px;height:24px">quiet words</div>
-      <textarea id="code" autocomplete="one-time-code" placeholder="Code">481516</textarea></form>`)
-    await odd.evaluate('document.getElementById("pw").value = "harbour-9-gull"')
+      <textarea id="code" autocomplete="one-time-code" placeholder="Code">481516</textarea>
+      <ferry-code id="built" role="textbox" autocomplete="one-time-code" placeholder="Desk code" style="display:block;width:200px;height:24px"></ferry-code></form>`)
+    await odd.evaluate('document.getElementById("pw").value = "harbour-9-gull"; document.getElementById("built").value = 162342; 0')
     const named = (await odd.outline()).text.split('\n').map(line => line.replace(/ \d+,\d+ \d+x\d+$/, ''))
     assert.deepEqual(named.slice(0, 4), ['label "Passphrase"', 'input "Passphrase" secure filled', 'label "Passenger"', 'input ""'])
     // Editable text that carries autocomplete is text on the page, not a field: it reads and is found as such.
-    // A text area that carries it is a credential field, and the text it began with does not find it.
-    assert.deepEqual(named.slice(4), ['div "quiet words"', 'textarea "Code" secure filled'])
+    // A text area that carries it is a credential field, and the text it began with does not find it. So is a
+    // control the page builds, whose value here is a number: it is withheld, and the page still reads.
+    assert.deepEqual(named.slice(4), ['div "quiet words"', 'textarea "Code" secure filled', 'textbox "Desk code" secure filled'])
+    assert.deepEqual([(await odd.locate({ name: 'Desk code' }))?.text, (await odd.locate({ name: 'Desk code' }))?.secure], ['', true])
     assert.deepEqual([(await odd.locate({ text: 'quiet words' }))?.tag, (await odd.locate({ text: 'quiet words' }))?.text], ['div', 'quiet words'])
     assert.equal(await odd.locate({ text: '481516' }), undefined)
     assert.deepEqual([(await odd.locate({ name: 'Code' }))?.tag, (await odd.locate({ name: 'Code' }))?.text], ['textarea', ''])

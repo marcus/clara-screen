@@ -249,8 +249,8 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
  * password, a one-time code, a card number or a card security code. A page script says that such a field holds a
  * value and never copies the value out, however the field is shown on screen, and does not find the field by the
  * text it began with, which a text area's markup carries. The attribute marks a field, which has a value of its
- * own: an input, a text area, a control the page builds. Editable text that carries it has none, and what it holds
- * is text on the page.
+ * own: an input, a text area, a control the page builds, whose value may be of any type. Editable text that carries
+ * it has none, and what it holds is text on the page.
  *
  * A switch that shows the password makes a password box a text box, and nothing in the markup then says what it
  * holds. So a box that was a password box stays a credential field for the life of its document: each read notes the
@@ -280,7 +280,7 @@ const SECRET_FIELD = `(() => {
     } catch (_) { /* a document that takes no new property, or has nothing to watch with, is read by what this read finds */ }
   }
   for (const e of document.querySelectorAll('input')) if (e.type === 'password') kept.see(e);
-  return e => kept.has(e) || e.type === 'password' || (typeof e.value === 'string' && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
+  return e => kept.has(e) || e.type === 'password' || (e.value !== undefined && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
 })()`
 
 /** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
