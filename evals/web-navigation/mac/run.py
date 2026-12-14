@@ -1,4 +1,5 @@
 """One local control, no retries. Without the opt-in flag run only offline checks."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,10 +29,14 @@ def run(*args, timeout=5):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=timeout).strip()
 
 
+# Pin the full codesign team line without embedding the publisher ID in source.
+TEAM_DIGEST = "8c19812566a8b8e5efcbb5a1c4ad1fba743a2db780058855cc6afa741c42473f"
+
+
 def signed():
     run("codesign", "--verify", "--deep", "--strict", APP)
     info = run("codesign", "-dv", "--verbose=4", APP).splitlines()
-    require("TeamIdentifier=H5G3VW27DZ" in info and "Identifier=com.opentangle.clara-screen" in info,
+    require(any(hashlib.sha256(row.encode()).hexdigest() == TEAM_DIGEST for row in info) and "Identifier=com.opentangle.clara-screen" in info,
             "signature")
     return next(line.split("=")[1] for line in info if line.startswith("CDHash="))
 
