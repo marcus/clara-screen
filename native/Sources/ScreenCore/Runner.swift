@@ -144,6 +144,10 @@ public protocol Platform: AnyObject {
   /// Puts the caret after the last character of a field's text through accessibility and reads it back: true only
   /// when the app then says the caret is there. Never asked of a secure field.
   func caretToEnd(_ e: Element) -> Bool
+  /// Writes the whole of a field's text as its selected range through accessibility: true when the app took the
+  /// write. What the field reports afterwards is read apart (selectionCovers), since an app can show it a moment
+  /// later. Never asked of a secure field.
+  func selectWholeText(_ e: Element) -> Bool
   /// Value (never a secure field's), selected, expanded and focused, for the before-and-after check; nil when gone.
   func state(_ e: Element) -> AXState?
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>?
@@ -348,6 +352,7 @@ public extension Platform {
   func ownedElements(_ e: Element) -> [Element] { [] }
   func selectedText(_ e: Element) -> String? { nil }
   func caretToEnd(_ e: Element) -> Bool { false }
+  func selectWholeText(_ e: Element) -> Bool { false }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
   func appWindows(pid: Int32) -> Set<UInt32> { [] }
@@ -2823,6 +2828,7 @@ public final class Runner<P: Platform> {
       case .keys:
         let repair = ways.first != .keys
         let held = compares ? platform.value(e) : nil
+        var selected: FieldSelection?
         // It holds the value by now (a write that showed late), or before anything went: no key is sent.
         if let held, ValueMatch.same(held, text, role: info.role, subrole: info.subrole) { last = .holds; break ladder }
         do {
@@ -2844,7 +2850,7 @@ public final class Runner<P: Platform> {
           try focusForKeys(typed, w, e, info, start: start, foreground: foreground, d, &extra)
           platform.pause(0.05)   // let WebKit re-validate Edit > Select All and Paste after taking focus
           // What the field holds is selected, so that the paste, the keys or Delete replace it and nothing else.
-          if held?.isEmpty != true { try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
+          if held?.isEmpty != true { selected = try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
           else if !AXTree.textRoles.contains(info.role) {
             // An empty stepper's field has nothing to select. The focus ladder above is for text fields, so what
             // the app names as its focus is looked at here.
@@ -2856,7 +2862,7 @@ public final class Runner<P: Platform> {
           keysRefused = refused
           break ladder
         }
-        let r = try replaceByKeys(a, w, e, info, held: held, at: point, start: start, d, &extra, repair: repair)
+        let r = try replaceByKeys(a, w, e, info, held: held, selected: selected, at: point, start: start, d, &extra, repair: repair)
         method = r.method
         last = r.verdict
       }
@@ -2923,7 +2929,11 @@ public final class Runner<P: Platform> {
   /// field always goes this way, since the app naming it does not show that it edits text.
   ///
   /// Where it is not shown, nothing follows the Select All, which has changed a selection at most.
-  private func selectField(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, at point: CGPoint?, start: Date, clicked: Bool, _ d: Delivery) throws {
+  ///
+  /// An app can have no Select All to press: a browser that is not in front disables it. A text field the app
+  /// names as its keyboard focus is then selected through its own selection (selectOwnText), which reaches that
+  /// field and nothing else. Returns which of the two selected it.
+  private func selectField(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, at point: CGPoint?, start: Date, clicked: Bool, _ d: Delivery) throws -> FieldSelection {
     let focus = try replacementFocus(e, in: w, info, clicked: clicked, foreground: a.method == .foreground)
     let named = AXTree.textRoles.contains(info.role) && focus == .onField
     if !named {
@@ -2936,8 +2946,8 @@ public final class Runner<P: Platform> {
       }
     }
     guard try selectAll(a, w, e, at: point, start: start, d) else {
-      throw ScreenError(.needsForeground, "\(w.app) has no Select All to press in the background, so the text in \(Self.called(info)) could not be replaced; nothing was typed; retry with method foreground",
-                        retryable: true)
+      if named, try selectOwnText(e, in: w, info, d) { return .ownRange }
+      throw Self.noSelectAll(w, info, ownSelectionTried: named)
     }
     var watch = FieldWatch<P.Element>()
     var after = fieldFocus(e, pid: w.pid, &watch)
@@ -2947,23 +2957,60 @@ public final class Runner<P: Platform> {
       throw Self.selectionUnconfirmed(w, info, .wentElsewhere(watch.other.flatMap { platform.info($0) }.map(Self.called) ?? "another element"))
     }
     if named {
-      if after == .onField { return }
+      if after == .onField { return .selectAll }
       throw Self.selectionUnconfirmed(w, info, .unnamed)
     }
     for look in 0..<4 {
-      if platform.selectionCovers(e) == true { return }
+      if platform.selectionCovers(e) == true { return .selectAll }
       if look < 3 { platform.pause(0.03) }
     }
     throw Self.selectionUnconfirmed(w, info, .unshown)
+  }
+
+  /// Selects what a text field holds through the field's own selection, for an app with no Select All to press.
+  /// Only for a field the app names as its keyboard focus. The whole range is written to this field and to nothing
+  /// else, so keys that go somewhere else after it replace nothing there. Two things have to show before any key
+  /// follows. The field shows the write: it reports the whole of its text selected afterwards, and did not before.
+  /// One that reported the whole selected beforehand has its caret put at the end first, so that the report is
+  /// the write's and not an old one. And the app still names the field as its keyboard focus after the write.
+  ///
+  /// False where the field reports no selection, keeps the one it had, does not take the range, or does not show
+  /// the whole selected within a third of a second: the write has changed a selection at most, and the caller
+  /// refuses as it did before there was this way. A focus that moved is the refusal a Select All gets for it.
+  private func selectOwnText(_ e: P.Element, in w: WindowInfo, _ info: NodeInfo, _ d: Delivery) throws -> Bool {
+    switch platform.selectionCovers(e) {
+    case nil: return false
+    case true?:
+      d.left = true
+      guard platform.caretToEnd(e), platform.selectionCovers(e) == false else { return false }
+    case false?: break
+    }
+    d.left = true
+    guard platform.selectWholeText(e) else { return false }
+    // An app can report a selection a moment after it took the write.
+    var shown = false
+    for look in 0..<6 {
+      if platform.selectionCovers(e) == true { shown = true; break }
+      if look < 5 { platform.pause(0.05) }
+    }
+    guard shown else { return false }
+    var watch = FieldWatch<P.Element>()
+    var after = fieldFocus(e, pid: w.pid, &watch)
+    for _ in 0..<3 where after != .onField { platform.pause(0.03); after = fieldFocus(e, pid: w.pid, &watch) }
+    if after == .elsewhere {
+      throw Self.selectionUnconfirmed(w, info, .wentElsewhere(watch.other.flatMap { platform.info($0) }.map(Self.called) ?? "another element"), by: .ownRange)
+    }
+    guard after == .onField else { throw Self.selectionUnconfirmed(w, info, .unnamed, by: .ownRange) }
+    return true
   }
 
   /// The keyboard way of a set_value, once the keyboard is on the field and what the field held is selected
   /// (selectField): Edit > Paste where the method uses the pasteboard, else the keys, and the field read
   /// back. A paste that was pressed is the last thing sent, whatever the field reads then: keys after it would go
   /// where the paste went, and on top of a paste that shows late. Text that is not in the field afterwards is a
-  /// refusal, since nothing may send it again. `held` is what the field read just before; `repair` is whether
-  /// accessibility writes went first.
-  private func replaceByKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, held: String?, at point: CGPoint?,
+  /// refusal, since nothing may send it again. `held` is what the field read just before, and `selected` how that
+  /// was selected (nil where it read empty and nothing was); `repair` is whether accessibility writes went first.
+  private func replaceByKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, held: String?, selected: FieldSelection?, at point: CGPoint?,
                              start: Date, _ d: Delivery, _ extra: inout JSON, repair: Bool) throws -> (method: String, verdict: ValueVerdict) {
     let text = a.text ?? "", foreground = a.method == .foreground
     let plain = foreground ? "foreground" : "event"
@@ -2987,9 +3034,8 @@ public final class Runner<P: Platform> {
     /// miss; a text view or a stepper's field need not, so there it is only not known. The refusal names all that
     /// was sent: what the field held was selected first, unless it read empty (setValue).
     func unseen(pasted: Bool = false) -> ScreenError {
-      let selectedFirst = held?.isEmpty != true
-      return mirrorsTyping(e, info) ? Self.typedNowhere(pasted: pasted, selectedFirst: selectedFirst)
-                                    : Self.keysUnseen(info, pasted: pasted, selectedFirst: selectedFirst)
+      mirrorsTyping(e, info) ? Self.typedNowhere(pasted: pasted, selectedFirst: selected)
+                             : Self.keysUnseen(info, pasted: pasted, selectedFirst: selected)
     }
 
     if text.isEmpty {

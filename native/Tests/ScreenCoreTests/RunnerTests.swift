@@ -85,10 +85,22 @@ final class FakeMac: Platform {
   }
   /// Whether a field reports its whole text selected; nil is a field that does not say. A test can answer for it.
   /// Without that, every field reports what the last Select All left: the whole of its text from a Select All (the
-  /// menu item, or the key) until a key goes into the text or the caret is put at its end.
+  /// menu item, or the key) until a key goes into the text or the caret is put at its end. A field whose own
+  /// selection was written whole (selectWholeText) reports it too, and no other field does.
   var selectionCovered: ((String) -> Bool?)?
   var allSelected = false
-  func selectionCovers(_ e: String) -> Bool? { log.append("selection? \(e)"); return selectionCovered.map { $0(e) } ?? allSelected }
+  func selectionCovers(_ e: String) -> Bool? { log.append("selection? \(e)"); return selectionCovered.map { $0(e) } ?? (allSelected || wholeSelected.contains(e)) }
+  /// Writing the whole of a field's text as its selection: what the app answers (refused unless a test allows it),
+  /// and anything the test does with it. A field that takes the write holds that selection until a key goes into a
+  /// text, a paste is pressed or its caret is put at the end.
+  var onSelectWhole: ((String) -> Bool)?
+  var wholeSelected: Set<String> = []
+  func selectWholeText(_ e: String) -> Bool {
+    log.append("select-whole \(e)")
+    let took = onSelectWhole?(e) ?? false
+    if took { wholeSelected.insert(e) }
+    return took
+  }
   func insertText(_ e: String, _ s: String) -> AXOutcome {
     log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return insertResult
   }
@@ -169,7 +181,7 @@ final class FakeMac: Platform {
   func caretToEnd(_ e: String) -> Bool {
     log.append("caret-to-end \(e)")
     let took = onCaretToEnd?(e) ?? false
-    if took { allSelected = false }
+    if took { allSelected = false; wholeSelected.remove(e) }
     return took
   }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
@@ -177,6 +189,8 @@ final class FakeMac: Platform {
     posted.append(e); log.append(foreground ? "fg-event" : "event")
     if case .key(let k) = e, k.down { allSelected = k.flags.contains(.maskCommand) ? (k.keyCode == 0 || allSelected) : false }
     onPost?(e)
+    // After the test's own look at the key: a key that goes into a text ends a selection written to a field.
+    if case .key(let k) = e, k.down, !k.flags.contains(.maskCommand) { wholeSelected = [] }
     if raiseOnPost { behindIt.formUnion(inFront); inFront = [] }
   }
   var owners: [String: Int32] = [:]
@@ -257,7 +271,7 @@ final class FakeMac: Platform {
   func pasteText(_ text: String, pid: Int32) -> String? {
     log.append("paste \(text)")
     let pressed = onPaste?(text)
-    if pressed != nil { allSelected = false }
+    if pressed != nil { allSelected = false; wholeSelected = [] }
     return pressed
   }
   /// Whole-text replacement through AXSelectedTextRange and AXSelectedText; refused unless a test allows it.
