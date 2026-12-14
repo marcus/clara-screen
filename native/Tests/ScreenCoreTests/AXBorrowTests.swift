@@ -681,6 +681,27 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertNil(taken?.extra["reason"])
   }
 
+  func testSelectOnWhatSitsInARowNamesTheRow() {
+    // A label or a link in a cell has no selected state of its own. A label has no press, and a press on the link
+    // would follow it: the row is what takes the selection, and the refusal says so.
+    mac.nodes["cell"] = NodeInfo(role: "AXCell", frame: mac.nodes["ok"]!.frame)
+    mac.nodes["label"] = NodeInfo(role: "AXStaticText", label: "Vessel", value: "Harbour Island", frame: mac.nodes["ok"]!.frame)
+    mac.nodes["link"] = NodeInfo(role: "AXLink", label: "Timetable", actions: ["AXPress"], frame: mac.nodes["ok"]!.frame)
+    mac.parents = ["row": "table", "cell": "row", "label": "cell", "link": "cell"]
+    mac.states["row"] = AXState(selected: false)
+    for e in ["label", "link"] {
+      let refused = error { try self.verb(e, "select") }
+      XCTAssertEqual(refused?.detail, "\(e == "label" ? "staticText" : "link") has no selected state; select the row it is in instead", e)
+      XCTAssertEqual(refused?.retryable, false, e)
+      XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action", e)
+    }
+    // A row that has no selected state either is not named: the link has its press, the label has nothing.
+    mac.states["row"] = AXState()
+    XCTAssertEqual(error { try self.verb("link", "select") }?.detail, "link has no selected state; press it instead")
+    XCTAssertEqual(error { try self.verb("label", "select") }?.detail, "staticText has no selected state and no press; aim at the row or the control it belongs to instead")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
+  }
+
   func testSelectReadsATabThatCarriesItsSelectionAsItsValue() throws {
     // A tab or a radio button with no AXSelected says which one is chosen by its value, as a checked box does.
     mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", subrole: "AXTabButton", label: "Fares", value: "0", actions: ["AXPress"], frame: mac.nodes["ok"]!.frame)

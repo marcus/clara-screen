@@ -1954,7 +1954,16 @@ public final class Runner<P: Platform> {
       // Nothing says whether it is selected: a press would be a click, not a selection, and nothing could be read back.
       guard own(before) != nil || rowBefore?.selected != nil else {
         if before == nil || (row != nil && rowBefore == nil) { throw unread() }
-        throw unsupported("\(role) has no selected state" + (hasPress ? "; press it instead" : " and no press; aim at the row or the control it belongs to instead"))
+        // What takes the selection instead: the row the element sits in where that row has a selected state (a label
+        // has no press, and a press on a link would follow it), else its own press.
+        var up = parentEl, inRow = false
+        for _ in 0..<4 where !inRow {
+          guard let p = up else { break }
+          inRow = platform.box(p)?.role == "AXRow" && platform.state(p)?.selected != nil
+          up = platform.parent(p)
+        }
+        throw unsupported("\(role) has no selected state" + (inRow ? "; select the row it is in instead" : hasPress ? "; press it instead"
+          : " and no press; aim at the row or the control it belongs to instead"))
       }
       let reached = { own(self.platform.state(e)) == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
       if own(before) == true || rowBefore?.selected == true { return (.noEffect, ["already": true, "selected": true]) }
