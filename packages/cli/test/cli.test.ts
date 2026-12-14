@@ -35,6 +35,22 @@ const ENV = { ...process.env, HOME: scratch, CLARA_SCREEN_SOCKET: 'off', CLARA_S
 const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
 const OFF = ['--socket', 'off', '--policy', POLICY]
 
+/**
+ * Runs a call on a clock the test moves, after `t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })`. What is
+ * pending settles, the clock goes on 50 ms, and so on until the call answers: a second of waiting takes no time, and
+ * each look of a wait lands on the millisecond it is due.
+ */
+async function onClock<T>(t: { mock: { timers: { tick(ms: number): void } } }, call: Promise<T>): Promise<T> {
+  let done = false
+  const settled = call.finally(() => { done = true })
+  settled.catch(() => {})
+  for (let ms = 0; !done && ms < 120_000; ms += 50) {
+    for (let turn = 0; turn < 3; turn++) await new Promise<void>(resolve => setImmediate(resolve))
+    if (!done) t.mock.timers.tick(50)
+  }
+  return settled
+}
+
 /** Runs the CLI in this process and collects what it printed. */
 async function run(...argv: string[]): Promise<{ code: number; out: string; err: string; json: any }> {
   const out: string[] = [], err: string[] = []
@@ -1197,8 +1213,8 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
   assert.deepEqual([numbers(await list({ app: 'Notes', waitMs: 0 })), (await list({ app: 'Timetable', gone: true, waitMs: 0 })).gone], [[12], true])
   // No listing of the wait had such a window: it says so, since a title that never matched reads the same as one that went.
   helper.calls = []
-  assert.deepEqual(await list({ app: 'Timetable', gone: true, waitMs: 500 }).then(r => [r.windows, r.gone, r.neverSeen]), [[], true, true])
-  assert.equal(helper.of('windows').length, 1, 'the window server lists a window as soon as there is one: one listing answers')
+  assert.deepEqual(await list({ app: 'Timetable', gone: true, waitMs: 0 }).then(r => [r.windows, r.gone, r.neverSeen]), [[], true, true])
+  assert.equal(helper.of('windows').length, 1, 'no time to look again: the one listing answers')
 
   // Time up: the list as it stands, marked, and a failed call, so a script or a batch stops there.
   const none = await list({ app: 'Mail', titleContains: 'order form', waitMs: 0 })
@@ -1403,15 +1419,11 @@ test('an AX gone wait holds only on a fresh, complete read with no match, and a 
   assert.ok(helper.of('ax_tree').every(f => f.fresh === true && f.query === 'Saving' && f.max_bytes === 1024 && !('gone' in f) && !('waitMs' in f)))
   await callTool(rt, wait.name, { ...wait.args, maxBytes: 4096 })
   assert.equal(helper.of('ax_tree').at(-1)!.max_bytes, 4096, 'a byte budget the caller gave is kept')
-  // A first look with no match may be early: a tree can trail what the app has just drawn. Never having seen the
-  // element, the wait looks once more before it answers, and says that it never saw it.
+  // A wait that has seen no match says so. With no time to look again, the one look answers.
   helper.calls = []
   helper.tree = () => none
-  const unseen = await callTool(rt, wait.name, wait.args) as any
-  assert.deepEqual([unseen.gone, unseen.neverSeen, unseen.reads, helper.of('ax_tree').length], [true, true, 2, 2])
-  assert.ok(unseen.waitedMs >= 140 && unseen.waitedMs < 4000, String(unseen.waitedMs))
   const once = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
-  assert.deepEqual([once.gone, once.neverSeen, once.reads], [true, true, 1], 'no time for a second look: the one look answers')
+  assert.deepEqual([once.gone, once.neverSeen, once.reads, helper.of('ax_tree').length], [true, true, 1, 1])
   // The element shows in the tree a moment after the wait began: the second look finds it, and the wait is on.
   helper.calls = []
   helper.tree = () => helper.of('ax_tree').length === 2 ? still : none
@@ -1451,6 +1463,7 @@ test('an AX gone wait holds only on a fresh, complete read with no match, and a 
   helper.tree = () => none
   const passed = await callTool(rt, 'desktop_batch', { steps }) as any
   assert.deepEqual([passed.ok, passed.results[0].result.gone, passed.results[0].result.neverSeen, helper.of('act').length], [true, true, true, 1])
+  assert.deepEqual(passed.unverified, [0, 1], 'the wait never saw a sheet: its step is listed, beside the keys whose effect is not known')
   helper.tree = () => ({ text: 'open surfaces:\ne2 AXSheet "" @0,22 480×300\ne2 AXSheet "" @0,22 480×300', refs: 1, cached: false })
   const held = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps } } })
   const { isError, structuredContent } = held!.result as any
@@ -1469,6 +1482,84 @@ test('an AX gone wait holds only on a fresh, complete read with no match, and a 
   headless.session.close()
   assert.equal((TOOLS.find(t => t.name === 'desktop_ax')!.inputSchema.properties.gone as { type: string }).type, 'boolean')
   assert.match((await run('help')).out, /\[--wait-ms n\] \[--gone\]/)
+  rt.session.close()
+})
+
+test('a gone wait that has not seen its match goes on looking for a second before it says so, and a batch lists that step', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const still = { text: 'e7 AXStaticText "Saving..."', refs: 1, cached: false }
+  const none = { text: '', refs: 0, cached: false }
+  const gone = { window: 11, query: 'Saving', gone: true, waitMs: 8000 }
+  const ax = (args: Record<string, unknown>) => onClock(t, callTool(rt, 'desktop_ax', args)) as Promise<any>
+  const at = () => Date.now()
+  // How long a wait that has seen no match goes on looking: the session's own figure.
+  const { NEVER_SEEN_MS } = await import('../../core/src/router/session.ts')
+  assert.equal(NEVER_SEEN_MS, 1000)
+
+  // Nothing ever matches. The wait looks every 150 ms for that second and once more when it is up, then says so.
+  helper.tree = () => none
+  const unseen = await ax(gone)
+  assert.deepEqual([unseen.gone, unseen.neverSeen, unseen.waitedMs, unseen.reads], [true, true, NEVER_SEEN_MS, 8])
+  // A budget below the second ends the looking when it ends.
+  const short = await ax({ ...gone, waitMs: 400 })
+  assert.deepEqual([short.gone, short.neverSeen, short.waitedMs, short.reads], [true, true, 400, 4])
+  // The status shows 400 ms after the wait began, as after the press that starts the work, and stays 2 s: the wait
+  // sees it, and answers when it has gone.
+  let began = at()
+  helper.tree = () => { const ms = at() - began; return ms >= 400 && ms < 2400 ? still : none }
+  const late = await ax(gone)
+  assert.deepEqual([late.gone, late.neverSeen, late.waitedMs], [true, undefined, 2400])
+  // One that shows after the second is not waited for, and the answer says that the wait never saw it.
+  began = at()
+  helper.tree = () => at() - began >= 1200 ? still : none
+  const missed = await ax(gone)
+  assert.deepEqual([missed.gone, missed.neverSeen, missed.waitedMs], [true, true, NEVER_SEEN_MS])
+  // A look that could not have found the element is no answer when the second is up: the next whole one is.
+  began = at()
+  helper.tree = () => at() - began < 1300 ? { ...none, truncated: true } : none
+  const cut = await ax(gone)
+  assert.deepEqual([cut.gone, cut.neverSeen, cut.waitedMs], [true, true, 1300])
+
+  // A window, the same: none ever listed, one that opens late and closes, one that opens too late.
+  const form = { window: 31, bundle: 'com.apple.Mail', app: 'Mail', title: 'Order Form', frame: { x: 0, y: 0, width: 520, height: 420 }, onscreen: true }
+  const windows = (args: Record<string, unknown>) => onClock(t, callTool(rt, 'desktop_windows', args)) as Promise<any>
+  const closes = { app: 'Mail', titleContains: 'order form', gone: true, waitMs: 8000 }
+  helper.calls = []
+  const never = await windows(closes)
+  assert.deepEqual([never.windows, never.gone, never.neverSeen, never.waitedMs, helper.of('windows').length], [[], true, true, NEVER_SEEN_MS, 8])
+  assert.deepEqual(await windows({ ...closes, waitMs: 400 }).then(r => [r.gone, r.neverSeen, r.waitedMs]), [true, true, 400])
+  setTimeout(() => { helper.extraWindows = [form] }, 400)
+  setTimeout(() => { helper.extraWindows = [] }, 2400)
+  const closed = await windows(closes)
+  assert.deepEqual([closed.windows, closed.gone, closed.neverSeen, closed.waitedMs], [[], true, undefined, 2400])
+  setTimeout(() => { helper.extraWindows = [form] }, 1200)
+  const tooLate = await windows(closes)
+  assert.deepEqual([tooLate.gone, tooLate.neverSeen, tooLate.waitedMs], [true, true, NEVER_SEEN_MS])
+  await onClock(t, new Promise(resolve => setTimeout(resolve, 300)))
+  helper.extraWindows = []
+
+  // In a batch: a key, the wait, a key. The status shows 400 ms after the first key and stays 2 s. The second key
+  // goes out when the status has gone, not before it showed.
+  const sent: number[] = []
+  let pressed: number | undefined
+  helper.act = f => { pressed ??= at(); sent.push(at() - pressed); return { method_used: f.method ?? 'auto', effect: 'changed' } }
+  helper.tree = () => { const ms = pressed === undefined ? -1 : at() - pressed; return ms >= 400 && ms < 2400 ? still : none }
+  const key = { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['return'] } }
+  const steps = [key, { tool: 'desktop_ax', args: gone }, key]
+  const batch = await onClock(t, callTool(rt, 'desktop_batch', { steps })) as any
+  assert.deepEqual([batch.ok, batch.completed, batch.unverified, batch.results[1].result.gone, batch.results[1].result.neverSeen], [true, 3, undefined, true, undefined])
+  assert.ok(sent[1]! >= 2400 && sent[1]! < 2700, `the second key went out ${sent[1]} ms after the first`)
+  // The status never shows: the wait gives up looking after the second, the batch goes on, and the step is listed.
+  sent.length = 0
+  pressed = undefined
+  helper.tree = () => none
+  const blind = await onClock(t, callTool(rt, 'desktop_batch', { steps })) as any
+  assert.deepEqual([blind.ok, blind.completed, blind.unverified, blind.results[1].result.neverSeen], [true, 3, [1], true])
+  assert.ok(sent[1]! >= NEVER_SEEN_MS && sent[1]! < NEVER_SEEN_MS + 300, `the second key went out ${sent[1]} ms after the first`)
+  const unlisted = await onClock(t, callTool(rt, 'desktop_batch', { steps: [key, { tool: 'desktop_windows', args: closes }, key] })) as any
+  assert.deepEqual([unlisted.ok, unlisted.unverified, unlisted.results[1].result.neverSeen], [true, [1], true])
   rt.session.close()
 })
 

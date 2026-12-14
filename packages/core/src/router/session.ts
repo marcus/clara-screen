@@ -221,7 +221,10 @@ export interface AxResult {
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
   /** A `gone` wait held. `windowClosed`: the window itself went, and took the element with it. */
   gone?: true; windowClosed?: true
-  /** No look of a `gone` wait found a match: it had gone before the wait began, or the filter never matched. */
+  /**
+   * No look of a `gone` wait found a match: it had gone before the wait began, it had not shown yet when the wait gave
+   * up looking for it (NEVER_SEEN_MS, or `waitMs` if that is less), or the filter never matched.
+   */
   neverSeen?: true
 }
 export interface WindowsFilter {
@@ -245,7 +248,7 @@ export interface WindowsWaitResult {
   timedOut?: true
   /** A `gone` wait held: a listing the helper gave in full has no matching window. */
   gone?: true
-  /** No listing of a `gone` wait had a matching window: it had gone before the wait began, or the filter never matched. */
+  /** No listing of a `gone` wait had a matching window: as for an element, see `AxResult.neverSeen`. */
   neverSeen?: true
 }
 export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
@@ -366,6 +369,12 @@ const titleHas = (title: string | undefined, words: string): boolean | undefined
  * slow read or listing never keeps the helper busy more than half the time.
  */
 const restAfter = (tookMs: number): number => Math.min(1_000, Math.max(150, tookMs))
+/**
+ * How long a gone wait that has found no match yet goes on looking before it answers that it never saw one. What it
+ * waits for may not have shown yet: a "Saving" line comes a moment after the press that starts the work. The wait's
+ * own budget ends it sooner.
+ */
+export const NEVER_SEEN_MS = 1_000
 /** What a gone wait asks for while the element is still there: room for a line or two of it, not a page of matches on every look. */
 const GONE_READ_BYTES = 1024
 /** The element lines a filtered read ends with: its matches, after any open surfaces, which a read lists first. */
@@ -649,18 +658,23 @@ export class DesktopSession {
       throw new ScreenRefusal('bad_request', 'a window wait needs app or titleContains: say which window to wait for')
     }
     await this.authorize(caller, 'observe.metadata')
-    const start = performance.now()
-    const elapsed = () => Math.round(performance.now() - start)
+    const start = this.now()
+    const elapsed = () => Math.round(this.now() - start)
     let seen = false
     for (;;) {
-      const began = performance.now()
+      const began = this.now()
       // A host of pages alone has no helper to ask. Anywhere else its windows are part of the answer.
       const windows = await this.matchingWindows(caller, filter, this.registry.surface !== 'headless-cdp')
-      if ((windows.length > 0) !== (gone === true)) return { windows, waitedMs: elapsed(), ...(gone ? { gone: true as const, ...(seen ? {} : { neverSeen: true as const }) } : {}) }
       seen ||= windows.length > 0
       const left = waitMs - elapsed()
+      if (!gone && windows.length) return { windows, waitedMs: elapsed() }
+      // A window that was listed and is no longer has gone. One that never was may not have opened yet, as right
+      // after the act that opens it: the wait goes on looking for NEVER_SEEN_MS, or to the end of its budget if that
+      // is sooner, before it says that it never saw one.
+      const unseenFor = seen ? 0 : Math.min(left, NEVER_SEEN_MS - elapsed())
+      if (gone && !windows.length && unseenFor <= 0) return { windows, waitedMs: elapsed(), gone: true, ...(seen ? {} : { neverSeen: true as const }) }
       if (left <= 0) return { windows, waitedMs: elapsed(), timedOut: true }
-      await sleep(Math.min(left, restAfter(performance.now() - began)))
+      await sleep(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : [])))
     }
   }
 
@@ -1069,15 +1083,14 @@ export class DesktopSession {
     if (outline && gone) throw new ScreenRefusal('bad_request', 'a gone wait needs the accessibility tree: the outline of a CDP page cannot show that text has gone')
     const authorized = await this.windowInfo(query.window)
     await this.authorize(caller, 'observe.ax', authorized)
-    const start = performance.now()
-    const elapsed = () => Math.round(performance.now() - start)
+    const start = this.now()
+    const elapsed = () => Math.round(this.now() - start)
     // While the element is still there, a gone wait needs a line of it, not a page of matches on every look.
     const read: AxTreeOptions = { ...readQuery, fresh: true, ...(gone && query.maxBytes === undefined ? { maxBytes: GONE_READ_BYTES } : {}) }
     let reads = 0
     let seen = false   // a look of this wait found a match
-    let empty = 0      // looks in a row that could have found one and did not
     for (;;) {
-      const began = performance.now()
+      const began = this.now()
       let result: AxResult | undefined
       let unread: ScreenRefusal | undefined
       let changed = false
@@ -1107,15 +1120,15 @@ export class DesktopSession {
       if (!gone && result && matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
       seen ||= matched
       // Gone is said only by a read that could have found the element: fresh, and not cut by bytes, nodes or time.
-      empty = result && !matched && !result.cached && !result.truncated && !result.timedOut ? empty + 1 : 0
+      const whole = result !== undefined && !matched && !result.cached && !result.truncated && !result.timedOut
       const left = waitMs - elapsed()
-      // A first look with no match may be early: an app's tree can trail what it has just drawn, as right after the
-      // act that started the work. Unless the element was seen, a second look has to agree, if there is time for one.
-      if (gone && result && empty && (seen || empty > 1 || left <= 0)) {
-        return { ...result, gone: true, ...(seen ? {} : { neverSeen: true as const }), reads, waitedMs: elapsed() }
-      }
+      // An element that was seen and is no longer listed has gone. One that never was may not have shown yet, as
+      // right after the act that starts the work: the wait goes on looking for NEVER_SEEN_MS, or to the end of its
+      // budget if that is sooner, before it says that it never saw one.
+      const unseenFor = seen ? 0 : Math.min(left, NEVER_SEEN_MS - elapsed())
+      if (gone && result && whole && unseenFor <= 0) return { ...result, gone: true, ...(seen ? {} : { neverSeen: true as const }), reads, waitedMs: elapsed() }
       // The last look is taken when the time is up, so a slow read's long rest costs none of the budget.
-      if (left > 0) { await sleep(Math.min(left, restAfter(performance.now() - began))); continue }
+      if (left > 0) { await sleep(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : []))); continue }
       const detail = { window: query.window, reads, waitedMs: elapsed(), ...(result ? { truncated: result.truncated } : {}) }
       if (!gone) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.', { retryable: true, detail })
       if (!result) throw new ScreenRefusal('timeout', `Window ${query.window} is still listed but could not be read when the AX wait budget ended, so the wait cannot tell: ${unread?.message}`, {

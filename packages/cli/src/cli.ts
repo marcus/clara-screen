@@ -55,7 +55,8 @@ Commands
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
                                         --gone waits for no match instead: only a fresh, complete read with none counts,
-                                        or the window closing. neverSeen in the answer: no look found a match.
+                                        or the window closing. neverSeen in the answer: no look found a match, in the
+                                        second the wait gives one to show (less with a shorter --wait-ms).
                                         A timeout says what is still there
                                         --max-bytes is the budget for the text (512 to 65536)
   intent <click|drag|set_field|menu|scroll_until> --window N
@@ -90,6 +91,7 @@ Commands
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         ok covers delivery and checks. unverified lists steps without observed changes
+                                        a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent
                                         window "$new" or "$opened" waits for one new same-owner window after an act or intent

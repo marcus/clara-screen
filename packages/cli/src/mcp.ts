@@ -470,6 +470,9 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
             entry.result = receipt
           }
         }
+        // A gone wait that never saw what it waited for answers all the same, and the steps after it run. The step
+        // is listed: that the thing came and went is not something this wait saw.
+        if (entry.ok && isObject(result) && result.neverSeen === true) unverified.push(i)
       } catch (error) {
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
