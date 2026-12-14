@@ -96,7 +96,7 @@ make install
 - **Helper unavailable.** Confirm the app is open in the logged-in GUI session. Check for a custom `CLARA_SCREEN_SOCKET` or a competing helper.
 - **No windows or no controls.** Check grants, unminimize the window and run `policy show`. Inspect a different app to distinguish missing AX support from a connection problem.
 - **Input refused.** Check for a hidden or look-only app, a lease held by another client, recent user input or a stopped helper. Respect a refusal. Let a person resolve any system prompt.
-- **`unavailable` with a reason.** A message that starts with `disabled:`, `secure_field:`, `not_settable:` or another reason comes from a running helper that refused one act: the control is disabled, a password field or read-only. Read the window again and choose another target or act. The helper needs no attention.
+- **`unavailable` with a reason.** An error that carries `detail.reason`, such as `disabled`, `secure_field` or `not_settable`, comes from a running helper that refused one act: the control is disabled, a password field or read-only. The message says so, with the reason in front unless its sentence already has the word. Read the window again and choose another target or act. The helper needs no attention.
 - **Stop input.** Press **Control + Option + Command + Period** with the helper’s event tap active. Disconnect the client before re-arming the helper. See [Security](../SECURITY.md) for revoking access.
 
 For a source build, substitute the executable TypeScript entry point for the bundled launcher. With Node.js 26 on your PATH, run

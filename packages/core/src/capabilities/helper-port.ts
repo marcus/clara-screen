@@ -74,9 +74,11 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const blockedBy = blockedByOf(message.blocked_by)
   const text = typeof message.detail === 'string' ? message.detail : message.detail !== undefined ? JSON.stringify(message.detail) : `Clara Screen refused (${helperCode})`
   // `unavailable` alone reads as an outage when the helper is there and a control is disabled, a password field or
-  // read-only. So the helper's `reason` leads the sentence and the detail.
+  // read-only. So the helper's `reason` leads the detail, and the sentence too unless the sentence already has that
+  // word: "disabled: e3 is disabled" would say it twice.
   const reason = typeof message.reason === 'string' ? message.reason : undefined
-  return new ScreenRefusal(code, reason && code === 'unavailable' ? `${reason}: ${text}` : text, {
+  const lead = reason && code === 'unavailable' && !text.toLowerCase().includes(reason.toLowerCase()) ? `${reason}: ` : ''
+  return new ScreenRefusal(code, lead + text, {
     ...(typeof message.retryable === 'boolean' ? { retryable: message.retryable } : {}),
     detail: {
       ...(reason !== undefined ? { reason } : {}),

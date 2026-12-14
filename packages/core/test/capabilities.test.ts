@@ -180,6 +180,9 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.deepEqual([readOnly.code, readOnly.message, readOnly.retryable, Object.keys(readOnly.detail!)[0], readOnly.detail?.helperCode],
     ['unavailable', 'not_settable: the element refused the value (AXValue is not settable); nothing was written', true, 'reason', 'failed'])
   assert.match(JSON.stringify({ error: readOnly.toJSON() }), /^\{"error":\{"code":"unavailable","message":"not_settable: .*"retryable":true,"detail":\{"reason":"not_settable","helper":true/)
+  // A sentence that already has the reason's word says it once, and the reason still leads the detail.
+  const greyed = refusalFromHelper({ error: 'failed', detail: 'e3 (button "OK") is disabled; nothing was done', retryable: false, reason: 'disabled' })
+  assert.deepEqual([greyed.code, greyed.message, Object.keys(greyed.detail!)[0], greyed.detail?.reason], ['unavailable', 'e3 (button "OK") is disabled; nothing was done', 'reason', 'disabled'])
   // A code that says what happened keeps the helper's sentence, and so does a failure that gave no reason.
   const dimmed = refusalFromHelper({ error: 'needs_foreground', detail: 'Menu item File > Print is disabled.', reason: 'disabled' })
   assert.deepEqual([dimmed.code, dimmed.message, Object.keys(dimmed.detail!)[0]], ['needs_foreground', 'Menu item File > Print is disabled.', 'reason'])
