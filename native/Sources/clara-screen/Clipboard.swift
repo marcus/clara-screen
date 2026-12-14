@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 
 /// All operations are synchronous. Only Content.text can carry clipboard text.
 /// The caller owns action policy and delivery, including any Runner error details.
@@ -190,12 +191,23 @@ struct Clipboard {
   }
 
   private func restore(_ saved: [NSPasteboardItem], replacing count: Int) -> Restoration {
-    // NSPasteboard has no atomic compare-and-clear. Check immediately before
-    // clearing and again before writing, using the generation returned by AppKit.
+    // AppKit adds plain-text flavors to rich-only items on writeObjects.
+    // Restore the exact bytes through Pasteboard Manager. There is no atomic
+    // compare-and-clear, so check immediately before claiming the board.
+    var handle: Pasteboard?
+    guard PasteboardCreate(board.name.rawValue as CFString, &handle) == noErr,
+          let handle else { return .failed }
     guard board.changeCount == count else { return .skippedChanged }
-    let cleared = board.clearContents()
-    guard board.changeCount == cleared else { return .skippedChanged }
-    if saved.isEmpty { return .restored }
-    return board.writeObjects(saved) ? .restored : .failed
+    guard PasteboardClear(handle) == noErr else { return .failed }
+    for (index, item) in saved.enumerated() {
+      guard let id = PasteboardItemID(bitPattern: index + 1) else { return .failed }
+      for type in item.types {
+        guard let data = item.data(forType: type) else { return .failed }
+        guard PasteboardSynchronize(handle).contains(.clientIsOwner) else { return .skippedChanged }
+        guard PasteboardPutItemFlavor(handle, id, type.rawValue as CFString, data as CFData, []) == noErr
+        else { return .failed }
+      }
+    }
+    return PasteboardSynchronize(handle).contains(.clientIsOwner) ? .restored : .skippedChanged
   }
 }

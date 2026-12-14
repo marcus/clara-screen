@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import XCTest
 @testable import clara_screen
 
@@ -11,12 +12,19 @@ final class ClipboardTests: XCTestCase {
   }
 
   private func seed(_ board: NSPasteboard) {
-    let first = NSPasteboardItem()
-    XCTAssertTrue(first.setData(Data([1, 2]), forType: .rtf))
-    XCTAssertTrue(first.setData(Data([3, 4]), forType: .html))
-    let second = NSPasteboardItem()
-    XCTAssertTrue(second.setData(Data([5, 6]), forType: .png))
-    XCTAssertTrue(board.writeObjects([first, second]))
+    // AppKit synthesizes plain-text flavors when writing RTF. Seed the
+    // exact representations a rich-only source can put on the pasteboard.
+    var ref: Pasteboard?
+    XCTAssertEqual(PasteboardCreate(board.name.rawValue as CFString, &ref), noErr)
+    guard let ref else { return XCTFail() }
+    XCTAssertEqual(PasteboardClear(ref), noErr)
+    func put(_ id: Int, _ type: NSPasteboard.PasteboardType, _ data: [UInt8]) {
+      XCTAssertEqual(PasteboardPutItemFlavor(ref, PasteboardItemID(bitPattern: id)!,
+                                             type.rawValue as CFString, Data(data) as CFData, []), noErr)
+    }
+    put(1, .rtf, [1, 2])
+    put(1, .html, [3, 4])
+    put(2, .png, [5, 6])
   }
 
   private func checkSeed(_ board: NSPasteboard) throws {
@@ -47,6 +55,7 @@ final class ClipboardTests: XCTestCase {
   func testCopyCanAdvanceSeveralCountsAndRestoresEveryRepresentation() throws {
     try withBoard { board in
       seed(board)
+      try checkSeed(board)
       var calls = 0
       let result = Clipboard(on: board).copy(includeTypes: true) {
         calls += 1
