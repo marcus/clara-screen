@@ -24,7 +24,14 @@ import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait }
 import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.3.3'
-export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
+/**
+ * The revisions of the protocol the server speaks, the latest first. A client that asks for one of them is answered
+ * with it, and one that asks for any other with the first. Beyond 2025-06-18, 2025-11-25 asks this of a server that
+ * offers tools over stdio and no tasks: tool names of letters, digits, `_`, `-` and `.`; input schemas that read as
+ * JSON Schema 2020-12, the default where a schema names no dialect; a bad argument answered as a failed tool result
+ * and not as a protocol error; and a call that asks to run as a task run as any other call.
+ */
+export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 
 // Runtime: what both the CLI and the server are built on
 
