@@ -204,6 +204,12 @@ public protocol Platform: AnyObject {
   /// stopped giving them to accessibility, and the page is waited for within a bound (WebContentGate.look). Any
   /// other app is left alone. True when a page was waited for, so that the act looks at its window again.
   func askForWebContent(in w: WindowInfo) -> Bool
+  /// Why the page of `w` is not in its accessibility tree now, as far as that can be known (WebContent.missing):
+  /// the window is a Chromium browser's or an Electron app's and its tree holds no page, right after the app was
+  /// asked (`settling`: what askForWebContent answered for this act) or while the window is not showing. Nil for a
+  /// window that has its page, for one that shows and may never have had one, and for any other app. Asked before
+  /// text is sent to wherever the keyboard is: with the page out of the tree, what has the keyboard cannot be read.
+  func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing?
   /// True when the element names `attribute` among its own. Asked for AXExpanded outright, WebKit answers "not
   /// expanded" for any element, so only one that lists it says whether it is open.
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool
@@ -343,6 +349,7 @@ public extension Platform {
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
   func askForWebContent(in w: WindowInfo) -> Bool { false }
+  func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing? { nil }
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool { false }
   func setValue(_ e: Element, _ s: String, otherKind: Bool) -> AXOutcome {
     otherKind ? .unsupported("the element takes one kind of value") : setValue(e, s)
@@ -659,8 +666,18 @@ public final class Runner<P: Platform> {
     // Its page is then out of the tree, where a ref is looked up, a point is hit-tested and the field that has the
     // keyboard is checked for a password. So the app is asked again first, and the page waited for within a bound.
     // That is a wait like the one for the lock, and the window is looked at again after it.
-    if platform.askForWebContent(in: w) { w = try afterWait(a, w, start, foreground) }
+    let pageAwaited = platform.askForWebContent(in: w)
+    if pageAwaited { w = try afterWait(a, w, start, foreground) }
     let (element, elementInfo, targetWindows) = try resolveTarget(a.target, window: w, generation: a.generation)
+    // Text that names no element goes to whatever has the keyboard, and a password field stops it: that is told by
+    // reading the element the app names as its keyboard focus. With the page out of the tree the field that has the
+    // keyboard is out of it too. The look then finds the frame around the page, or nothing, and a look that cannot
+    // see is not a look that saw no password field. So nothing is sent: no text, no key, and no click that a point
+    // would have put before them. A field of the app's own that has the keyboard (a browser's address bar) is read
+    // as ever, and so is text sent to an element by its ref.
+    if element == nil, Self.sendsTextToTheKeyboard(a), let missing = platform.missingPage(in: w, settling: pageAwaited), !keyboardIsInAField(w) {
+      throw Self.keyboardUnseen(w, missing, a)
+    }
     // A disabled control takes nothing: say so plainly rather than an uncertain failure. Scrolling over one still
     // scrolls what contains it. Follows vercel-labs/agent-desktop (Apache-2.0), core/actionability/gates.rs.
     if let info = elementInfo, !info.enabled, a.op != .scroll, case let .ref(r)? = a.target {
@@ -2925,6 +2942,33 @@ public final class Runner<P: Platform> {
       level = next
     }
     return false
+  }
+
+  /// Whether an act sends text to wherever the keyboard is: a `type` with a text, or keys of which one makes text
+  /// (a letter, a digit, a sign or a space, alone or with Shift). The same acts a password field stops.
+  static func sendsTextToTheKeyboard(_ a: ActRequest) -> Bool {
+    switch a.op {
+    case .type: return !(a.text ?? "").isEmpty
+    case .keys: return a.keys.contains(where: Keys.isTextKey)
+    default: return false
+    }
+  }
+
+  /// Whether the app names a field as its keyboard focus: a text control, or a password field. What has the
+  /// keyboard is then read off that element, whether or not the window's page is in the tree.
+  private func keyboardIsInAField(_ w: WindowInfo) -> Bool {
+    if platform.isFocusedSecure(pid: w.pid) { return true }
+    guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused) else { return false }
+    return info.secure || AXTree.textRoles.contains(info.role)
+  }
+
+  /// The refusal for text, or keys that make text, sent with no element named into a browser's window whose page is
+  /// out of the accessibility tree. Nothing was sent. `reason` and `no_page` are the ones a read of the window gives
+  /// (`page_asked`, `page_hidden`), and `retryable` says whether the same call may go through.
+  static func keyboardUnseen(_ w: WindowInfo, _ missing: WebContent.Missing, _ a: ActRequest) -> ScreenError {
+    let held = a.op == .keys ? "no key was sent" : a.target == nil ? "nothing was typed" : "nothing was clicked or typed"
+    return ScreenError(.failed, missing.unseenKeyboard(app: w.app, window: w.id, held: held), retryable: missing.retryable,
+                       extra: ["reason": missing.reason, "no_page": missing.json])
   }
 
   /// The refusal for text, or keys that make text, sent with no target while the keyboard is on the frame around a

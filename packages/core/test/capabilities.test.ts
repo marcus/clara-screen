@@ -19,6 +19,7 @@ import { CONNECTION_LOST, neverWritten } from '../src/capabilities/helper-port.t
 import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { AX_CANDIDATES, AX_CHOICE_ROLES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
+import type { AxUnresolved } from '../src/capabilities/ax-backend.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
 import { matchMenuItems } from '../src/capabilities/ax-backend.ts'
@@ -4686,6 +4687,64 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
   assert.deepEqual(exactAxTarget({ ...read, ...two, window: 12 }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 2, truncated: false, candidates: sailings.slice(0, 2) } })
   // A read that counted no element has no candidates, whatever text it holds.
   assert.deepEqual(exactAxTarget({ window: 11, truncated: false, refs: 0, text: 'e1 AXButton "Search"\ne2 AXLink "Fares"' }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 0, truncated: false } })
+})
+
+test("an exact name in a read of a browser's window without its page is neither none nor one, and the refusal says why the page is not there", async () => {
+  const read = { window: 11, generation: 4, truncated: false, cached: false }
+  const asked = { reason: 'page_asked', retryable: true }, hidden = { reason: 'page_hidden', retryable: false, occludedBy: [12, 14] }
+  const whyAsked = 'the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended'
+  const whyHidden = 'the window is not showing (covered by windows 12, 14), and the app builds no accessibility tree for a page then: show part of the window, or read the page over DevTools'
+  // Nothing in what was read has the name: it may be an element of the page.
+  assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, noPage: asked }, { window: 11, exactName: 'Send order' }), {
+    message: `No element is named "Send order" in what was read, and the window's page was not in it: ${whyAsked}. The same call may find it.`,
+    detail: { matches: 0, truncated: false, reason: 'page_asked', noPage: asked },
+    retryable: true,
+  })
+  assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, noPage: hidden }, { window: 11, exactName: 'Send order', role: 'button' }), {
+    message: `No element is named "Send order" with role button in what was read, and the window's page was not in it: ${whyHidden}.`,
+    detail: { matches: 0, truncated: false, reason: 'page_hidden', noPage: hidden },
+    retryable: false,
+  })
+  // One has it, in the toolbar. A link of the page may have it too, and the act would go to the wrong one of the two.
+  const back = 'e31 AXButton "Back" press @6,46 34×34'
+  assert.deepEqual(exactAxTarget({ ...read, text: back, refs: 1, uniqueRef: 'e31', noPage: hidden }, { window: 11, exactName: 'Back' }), {
+    message: `One element is named "Back" in what was read, and the window's page was not in it, where another may have the name: ${whyHidden}. If this one is meant, aim at it by its ref.`,
+    detail: { matches: 1, truncated: false, candidates: [back], reason: 'page_hidden', noPage: hidden },
+    retryable: false,
+  })
+  // A reason a newer helper gives is named as it came, and a page with nothing over it names no window.
+  assert.match((exactAxTarget({ ...read, text: '', refs: 0, noPage: { reason: 'page_asleep', retryable: false } }, { window: 11, exactName: 'Back' }) as { message: string }).message, /was not in it: the helper gives page_asleep as the reason\.$/)
+  assert.match((exactAxTarget({ ...read, text: '', refs: 0, noPage: { reason: 'page_hidden', retryable: false } }, { window: 11, exactName: 'Back' }) as { message: string }).message, /was not in it: the window is not showing, and the app builds/)
+  // Several are several with the page or without it, and a read that fell short for another reason says that
+  // reason, in the words there always were: neither is refused for the page.
+  const twins = 'e31 AXButton "Back" press @6,46 34×34\ne40 AXButton "Back" press @6,86 34×34'
+  assert.deepEqual(exactAxTarget({ ...read, text: twins, refs: 2, noPage: asked }, { window: 11, exactName: 'Back' }), {
+    message: '2 elements are named "Back". Aim at one by its ref, or narrow by role.',
+    detail: { matches: 2, truncated: false, candidates: twins.split('\n') },
+  })
+  assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, truncated: true, noPage: asked }, { window: 11, exactName: 'Back' }), {
+    message: 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.',
+    detail: { matches: 0, truncated: true },
+  })
+
+  // The backend's lookup passes on what the helper said of the page.
+  const port = new MemoryHelper((op, fields) => op !== 'ax_tree' ? { method_used: 'ax' }
+    : { text: fields.exact_name === 'Back' ? back : '', refs: fields.exact_name === 'Back' ? 1 : 0, ...(fields.exact_name === 'Back' ? { unique_ref: 'e31' } : {}), generation: 4, truncated: false, window: 11, cached: false, no_page: { reason: 'page_asked', retryable: true } })
+  const ax = new AxBackend(new HelperClient(port))
+  const none = await ax.named(11, 'Send order') as AxUnresolved
+  assert.deepEqual([none.detail.matches, none.detail.reason, none.detail.noPage, none.retryable], [0, 'page_asked', asked, true])
+  const one = await ax.named(11, 'Back') as AxUnresolved
+  assert.deepEqual(['ref' in one, one.detail.matches, one.detail.candidates, one.retryable], [false, 1, [back], true])
+
+  // Text that named no element, which the helper did not send for the same reason: its refusal carries the same words.
+  const unseen = refusalFromHelper({
+    error: 'failed', retryable: false, input_sent: false, reason: 'page_hidden', no_page: { reason: 'page_hidden', retryable: false },
+    detail: "other windows cover window 7, and Ferry Desk does not build a page's accessibility tree while its window is not showing, so the field that has the keyboard cannot be read, and it may be a password field; nothing was typed. Show part of the window, or act on the page over DevTools",
+  })
+  assert.deepEqual([unseen.code, unseen.retryable, unseen.sent, unseen.detail?.reason, unseen.detail?.noPage], ['unavailable', false, false, 'page_hidden', { reason: 'page_hidden', retryable: false }])
+  assert.match(unseen.message, /^page_hidden: other windows cover window 7, /)
+  // A refusal that says nothing of a page has no such field.
+  assert.equal('noPage' in refusalFromHelper({ error: 'failed', detail: 'e3 (button "OK") is disabled; nothing was done', retryable: false, reason: 'disabled' }).detail!, false)
 })
 
 test('the backend reads an exact name fresh, and takes words or a role to an element only when one is best', async () => {

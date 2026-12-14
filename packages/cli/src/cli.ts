@@ -207,8 +207,9 @@ Commands
          verification.outcome is verified, failed or inconclusive. Inspect before repeating a mutation.
          failed is error no_effect and names the checks that did not hold. inconclusive is error inconclusive:
          the check could not be made, verification.reason says why (omitted, truncated, ambiguous, window_closed,
-         a refused read), and the act may have worked. expect reads the act's own window: one that closed
-         verifies closed and an ax check with exists false, and nothing else.
+         page_asked or page_hidden for a browser window read without its page, a refused read), and the act may
+         have worked. expect reads the act's own window: one that closed verifies closed and an ax check with
+         exists false, and nothing else.
          intent set_field --submit with no --expect looks for a sign that the submit was taken: detail.submitted
          with detail.sign, or error inconclusive (submit_not_seen) when nothing shows. --expect replaces that look.
          the signs: window_closed (its owner no longer lists it), title_changed (since the confirm went out, from a
