@@ -2235,7 +2235,10 @@ test('a key of another kind at a value that asks for nothing is let through: a c
   ]
   for (const call of filled) await callTool(rt, 'desktop_act', call)
   const arrives = ({ keys, path, ...call }: Record<string, unknown>) => ({ ...call, ...(call.act === 'keys' ? { keys } : {}), ...(call.target ? { target: { ref: 'e3' } } : {}) })
-  assert.deepEqual(helper.of('act').map(({ lease, hidden_bundles, ...sent }) => sent), filled.map(arrives))
+  // What the tool takes, as the helper got it. What the session adds for itself, a lease or the app rules, is not the tool's.
+  const takes = TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties
+  const arrived = (sent: Record<string, unknown>) => Object.fromEntries(Object.entries(sent).filter(([key]) => key in takes))
+  assert.deepEqual(helper.of('act').map(arrived), filled.map(arrives))
   // Beside every kind of act, and in a drag of its own that has a to: neither key reaches the helper, and nothing else is lost.
   for (const [kind, [call]] of Object.entries(KINDS.desktop_act!.calls)) {
     for (const hollow of [{ path: [] }, ...(kind === 'keys' ? [] : [{ keys: [] }, { keys: '' }, { keys: [], path: [] }])]) {
@@ -2243,7 +2246,7 @@ test('a key of another kind at a value that asks for nothing is let through: a c
       const whole: Record<string, unknown> = { act: kind, window: 11, ...call, ...hollow }
       await callTool(rt, 'desktop_act', whole)
       const [sent] = helper.of('act')
-      assert.deepEqual(Object.keys(sent!).filter(key => key !== 'lease' && key !== 'hidden_bundles').sort(), Object.keys(whole).filter(key => !(key in hollow)).sort(), `${kind} ${JSON.stringify(hollow)}`)
+      assert.deepEqual(Object.keys(arrived(sent!)).sort(), Object.keys(whole).filter(key => !(key in hollow)).sort(), `${kind} ${JSON.stringify(hollow)}`)
     }
     try { await rt.session.release(rt.caller, 11) } catch { /* this kind took no lease */ }
   }
@@ -2617,7 +2620,7 @@ test('the server refuses a command line it cannot read: a misspelt option would 
   const takes = `It takes ${SERVER_OPTIONS.map(name => `--${name}`).join(', ')}`
   const refused = async (...argv: string[]) => { const result = await shell(MCP, argv); assert.deepEqual([result.code, result.stdout], [2, ''], argv.join(' ')); return result.stderr.trim() }
   assert.equal(await refused('--profle', 'readonly'), `clara-screen-mcp: the server does not take --profle (did you mean --profile?). ${takes}`)
-  assert.equal(await refused('--profle=readonly', '--colour', 'red'), `clara-screen-mcp: the server does not take --profle (did you mean --profile?), --colour. ${takes}`)
+  assert.equal(await refused('--profle=readonly', '--flavour', 'mint'), `clara-screen-mcp: the server does not take --profle (did you mean --profile?), --flavour. ${takes}`)
   assert.equal(await refused('--profile', 'readonly', '--polcy'), `clara-screen-mcp: the server does not take --polcy (did you mean --policy?). ${takes}`)
   // An option it has no near name for, with its value: the server started all the same and ignored both.
   assert.equal(await refused('--no-such-option', '1'), `clara-screen-mcp: the server does not take --no-such-option. ${takes}`)
