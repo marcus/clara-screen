@@ -559,7 +559,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       XCTAssertEqual(e?.code, .failed, name)
       XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action", "\(name): the reason scroll_to gives for an element that does not take it")
       XCTAssertEqual(e?.retryable, false, "\(name): the same call would be refused again")
-      XCTAssertEqual(e?.detail, "the checkBox refused the value (AXValue is not settable) and has no press; nothing was done")
+      XCTAssertEqual(e?.detail, "the checkBox refused the value (AXValue is not settable) and has no press; nothing was done. Click it instead")
     }
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
     // A read-only box that has a press is pressed, as before.

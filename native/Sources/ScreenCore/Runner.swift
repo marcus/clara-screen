@@ -2644,8 +2644,7 @@ public final class Runner<P: Platform> {
       // A box whose value is read-only and that has no press does not take the verb, as an element without
       // AXScrollToVisible does not take scroll_to: nothing was sent, and the same call would be refused again.
       if r?.isNotSettable("AXValue") == true, !info.actions.contains("AXPress"), !reached() {
-        throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) refused the value (AXValue is not settable) and has no press; nothing was done",
-                          retryable: false, extra: ["reason": "unsupported_action"])
+        throw unsupported("the \(role) refused the value (AXValue is not settable) and has no press; nothing was done. Click it instead")
       }
       // One request, one activation: a press follows a write only where the value read back says the write did
       // nothing. Where no value reads, nothing says so, and what was sent is all that is sent: a press after a write
