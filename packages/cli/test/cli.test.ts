@@ -724,7 +724,7 @@ async function lossyHelper(): Promise<{ path: string; took: string[]; close(): P
         const m = JSON.parse(buffer.slice(0, nl)); buffer = buffer.slice(nl + 1)
         if (m.op === 'act' || m.op === 'clipboard') { took.push(`${m.op} ${m.text ?? m.act}`); socket.destroy(); return }
         const reply = m.op === 'hello' ? { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
-          : m.op === 'windows' ? { windows: [window] } : m.op === 'window_info' ? { window }
+          : m.op === 'windows' ? { windows: [window] } : m.op === 'window_info' ? (m.window === 999 ? { ok: false, error: 'no_window', detail: 'gone' } : { window })
           : m.op === 'ax_tree' ? { text: 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24', refs: 2, truncated: false, window: 11, generation: 1 } : {}
         socket.write(JSON.stringify({ id: m.id, ok: true, ...reply }) + '\n')
       }
@@ -784,8 +784,9 @@ test('a batch ends at a step whose delivery is unknown, even when told to go on'
       assert.deepEqual(helper.took, ['act Gull Rock', 'act press'])
 
       // A step that certainly did nothing still lets the batch go on.
-      const onward = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: {} }, { tool: 'desktop_windows' }], continueOnError: true }) as Batch
-      assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok), onward.results[0]!.error.code], [false, 0, undefined, [false, true], 'bad_request'])
+      await assert.rejects(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: {} }], continueOnError: true }), /steps\[0\]: window must be a window number/)
+      const onward = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: { window: 999 } }, { tool: 'desktop_windows' }], continueOnError: true }) as Batch
+      assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok), onward.results[0]!.error.code], [false, 0, undefined, [false, true], 'no_window'])
     } finally { await rt.session.close() }
   } finally { await helper.close() }
 })
@@ -2037,7 +2038,7 @@ test('--structured-content off sends each result as its text block alone: the sa
   await both.rt.session.close(); await text.rt.session.close()
 })
 
-test('with --structured-content off a batch\'s pictures have the room a second copy of its result would have taken', async t => {
+test('with --structured-content off a batch\'s pictures have the room a second copy of its result would have taken', async () => {
   // A server may attach to a batch's reply the pictures of its look steps, as many as fit a reply of a megabyte.
   // What the result itself takes of that is counted once when it is sent once. Each look here writes a picture
   // of 300 KB, 400 KB in base64, to a file of its own, as the real helper does.
@@ -2067,7 +2068,6 @@ test('with --structured-content off a batch\'s pictures have the room a second c
   const sample = await reading(false, 100), long = Math.round(100 * 125_000 / sample.text)
   const once = await reading(false, long)
   assert.deepEqual([once.failed, once.text > 110_000 && once.text < 140_000], [false, true], `${once.text}`)
-  if (once.attached === 0) { t.skip('this server attaches no pictures to a batch'); return }
   assert.deepEqual([once.attached, once.bytes <= 1_000_000], [2, true], `${once.bytes}`)
   const twice = await reading(true, long)
   assert.deepEqual([twice.attached, twice.bytes <= 1_000_000], [1, true], `${twice.bytes}`)
@@ -2745,7 +2745,7 @@ test('a failed result says all of a blocker that is up, whatever was said before
   type Result = { ok?: boolean; blocker?: unknown; error?: Failure }
   type Batch = { ok: boolean; error?: Failure; results: { ok: boolean; result?: Result; error?: Failure }[] }
   const click = { verb: 'click', window: 11, target: 'Save' }
-  const unmet = { ax: { exactName: 'Archive', exists: true }, waitMs: 0 }
+  const unmet = { window: { titleContains: 'Archive' }, waitMs: 0 }
   const call = (name: string, args: Record<string, unknown>) => callTool(rt, name, args) as Promise<Result>
   const batch = (steps: object[], extra: object = {}) => callTool(rt, 'desktop_batch', { steps, ...extra }) as Promise<Batch>
   // Each step: whether it passed, its error code, the blocker its result holds, and the one its error names.
@@ -2760,6 +2760,8 @@ test('a failed result says all of a blocker that is up, whatever was said before
   assert.deepEqual((await call('desktop_intent', click)).blocker, kind)
 
   // Alone: what was expected did not follow an intent or an act, and a window did not go where it was asked.
+  const uncertain = await call('desktop_intent', { ...click, expect: { ax: { exactName: 'Archive', exists: true }, waitMs: 0 } })
+  assert.deepEqual([uncertain.ok, uncertain.error?.code, uncertain.blocker], [false, 'inconclusive', whole])
   const intent = await call('desktop_intent', { ...click, expect: unmet })
   assert.deepEqual([intent.ok, intent.error?.code, intent.blocker], [false, 'no_effect', whole])
   const act = await call('desktop_act', { act: 'press', window: 11, target: 'ref:e3', expect: unmet })
@@ -3186,8 +3188,8 @@ test('batch accepts the CLI menu path and refuses ambiguous intent names before 
     assert.deepEqual(cli.path, names, typed)
     if (!names.includes('')) continue
     for (const args of [cli, { ...menu.args, path: typed }]) {
-      const empty = await callTool(rt, 'desktop_intent', args) as Refused
-      assert.deepEqual([empty.ok, empty.error.code, empty.error.message], [false, 'bad_request', 'menu needs a path of item names'], typed)
+      const empty = await refusal(callTool(rt, 'desktop_intent', args))
+      assert.deepEqual([empty.code, empty.message], ['bad_request', 'menu needs a path of item names'], typed)
     }
   }
   assert.equal(helper.of('act').length, 2, 'a name that is not there, or is empty, presses nothing')
@@ -3205,7 +3207,7 @@ test('a menu path copied as a menu shows it is read: › separates like >, in --
   const walked = async (path: unknown) => {
     const helper = new ScriptedHelper()
     const rt = await createRuntime({ helper, policyPath: POLICY })
-    helper.tree = () => ({ text: 'e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Delete"', refs: 2 })
+    helper.tree = fields => readMenuBar('e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Delete"', fields)
     const result = await callTool(rt, 'desktop_intent', { window: 11, verb: 'menu', path, strategy: 'ax' }) as { ok: boolean }
     await rt.session.close()
     return [result.ok, helper.of('act').map(f => f.target)]
@@ -3507,10 +3509,6 @@ test('a wait its caller cancels ends there: it reads no more, and a batch does n
 test('a cancelled tools/call ends a wait that is in flight', async t => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
-  // The server learns to cancel a call in another change (notifications/cancelled), which gives the session a way
-  // to end one. This test runs once it has.
-  const ends = rt.session as { during?: unknown; halt?: unknown }
-  if (typeof ends.during !== 'function' && typeof ends.halt !== 'function') { rt.session.close(); t.skip('the server does not cancel calls yet'); return }
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
   helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."', refs: 1, cached: false })
   for (const [name, args, op] of [['desktop_ax', { window: 11, query: 'Saving', gone: true, waitMs: 8000 }, 'ax_tree'], ['desktop_windows', { app: 'Mail', titleContains: 'order form', waitMs: 8000 }, 'windows']] as const) {
@@ -3934,8 +3932,8 @@ test('choose reaches the helper from an intent and from an act, a compact receip
   assert.deepEqual([miss.ok, miss.error.code, miss.error.detail.options, miss.triedBackends], [false, 'not_found', ['Main deck', 'Upper deck'], ['ax']])
   const act = await callTool(rt, 'desktop_act', { window: 11, act: 'action', name: 'choose', target: 'ref:e2', text: 'Lower' }).catch(e => e) as ScreenRefusal
   assert.deepEqual([act.code, act.detail?.reason, act.detail?.options], ['unavailable', 'option_not_found', ['Main deck', 'Upper deck']])
-  const blank = await callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck' }) as any
-  assert.deepEqual([blank.ok, blank.error.code, blank.error.message], [false, 'bad_request', 'choose needs a target and text: the option to choose'])
+  const blank = await refusal(callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck' }))
+  assert.deepEqual([blank.code, blank.message], ['bad_request', 'choose needs a target and text: the option to choose'])
 
   // A text that fits several options comes back as not_found with the candidates, and their places where they read the same.
   helper.act = () => { throw refusalFromHelper({ error: 'failed', retryable: false, detail: '2 options read "Main deck" and cannot be told apart by their text: they are number 1 and 3 of the 3 that were read. choose takes no position. Read the control and press the one that is meant by its ref. Nothing was sent.',
@@ -5794,6 +5792,7 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
       press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }],
       click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }],
       action: [{ target: 'ref:e3', name: 'AXShowMenu' }],
+      dialog: [{ name: 'accept', text: 'Island', window: -1 }],
       drag: [{ target: 'point:4,5', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'left', mods: ['opt'] }],
       scroll: [{ target: 'point:4,5', dx: 0, dy: 3, unit: 'line' }],
       type: [{ target: 'ref:e3', text: 'Harbour', confirm: true }, { text: 'Harbour' }],
@@ -5810,6 +5809,7 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
       click: [{ target: 'Save', button: 'right', count: 1 }, {}],
       drag: [{ from: 'point:4,5', to: 'point:40,50' }],
       set_field: [{ target: 'Save', text: 'Hello', submit: true }],
+      choose: [{ target: 'Deck', text: 'Upper' }],
       menu: [{ path: ['File', 'Export'] }, { path: 'File > Export' }],
       scroll_until: [{ container: 'ref:e3', targetText: 'Sailing 9', direction: 'up', maxSteps: 1, step: 3 }, { targetText: 'Sailing 9' }],
     },
@@ -5831,13 +5831,15 @@ for (const [tool, { by, always, base, value, idle, calls }] of Object.entries(KI
   // Every kind the schema offers has its calls here, so a new one is held to the table like the rest.
   assert.deepEqual(Object.keys(calls).sort(), [...(TOOLS.find(t => t.name === tool)!.inputSchema.properties[by] as { enum: string[] }).enum].sort(), `a new ${by} of ${tool} goes in this table with calls that work, and in KINDS in packages/cli/src/mcp.ts with the keys it reads`)
   for (const [kind, list] of Object.entries(calls)) {
+    const answers = kind === 'dialog' ? recordingDialogs(rt) : []
     for (const call of list) {
       const heard = helper.calls.length
       const code = await callTool(rt, tool, { ...base, [by]: kind, ...call }).then(result => (result as { error?: { code?: string } }).error?.code, (e: unknown) => (e as ScreenRefusal).code)
       assert.notEqual(code, 'bad_request', `${by} ${kind} ${JSON.stringify(call)}`)
-      assert.ok(helper.calls.length > heard, `${by} ${kind} ${JSON.stringify(call)} reached the helper`)
+      if (kind === 'dialog') assert.deepEqual(answers.pop(), [call.name === 'accept', call.text])
+      else assert.ok(helper.calls.length > heard, `${by} ${kind} ${JSON.stringify(call)} reached the helper`)
     }
-    try { await rt.session.release(rt.caller, 11) } catch { /* this kind took no lease */ }
+    try { await rt.session.release(rt.caller, kind === 'dialog' ? -1 : 11) } catch { /* this kind took no lease */ }
     const reads = new Set(list.flatMap(call => Object.keys(call)))
     const heard = helper.calls.length
     for (const key of accepted.filter(key => !always.includes(key) && !reads.has(key))) {
@@ -5879,14 +5881,23 @@ const recordingPage = (rt: Awaited<ReturnType<typeof createRuntime>>, sent: unkn
   pageInfo: async () => ({ title: 'Timetable', url: 'https://timetable.example/' }), blocker: async () => undefined, viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
 }))
 
+function recordingDialogs(rt: Awaited<ReturnType<typeof createRuntime>>) {
+  const page = recordingPage(rt, [])
+  assert.equal(page, -1)
+  const answers: unknown[] = []
+  rt.registry.cdpFor(page)!.answerDialog = async (accept, text) => {
+    answers.push([accept, text])
+    return { type: 'prompt', message: 'Destination?' }
+  }
+  return answers
+}
+
 test('the table of kinds can give a key to a kind on one route: read on a page alone, it passes there and is refused for a window', async () => {
   const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
   const sent: unknown[] = [], page = recordingPage(rt, sent)
-  // A row is put in the table for the length of this test, and what was there is put back: keys held through a
-  // scroll, which a page can be sent and the helper does not read.
+  // Page scroll reads mods. The synthetic focus row below is restored after the test.
   const paged = (await import('../src/mcp.ts')).KINDS.desktop_act!.page as Record<string, readonly string[]>
   const before = { ...paged }
-  paged.scroll = ['mods']
   try {
     const scroll = { act: 'scroll', target: 'point:4,5', dy: 3, mods: ['shift'] }
     await callTool(rt, 'desktop_act', { ...scroll, window: page })
@@ -5948,7 +5959,7 @@ test('the reported case is refused on every surface: a name beside a type is not
   const refused = await refusal(callTool(rt, 'desktop_act', args))
   assert.deepEqual(refused.toJSON(), {
     code: 'bad_request',
-    message: 'act type does not take name (action takes it, as its action; to aim by name give target "name:Port"). It takes expect, window, target, method, text, confirm, sensitive, generation, settleMs',
+    message: 'act type does not take name (action, dialog take it, to aim by name give target "name:Port"). It takes expect, window, target, method, text, confirm, sensitive, generation, settleMs',
     detail: { unknown: ['name'], suggestions: {} },
   })
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: args } })
@@ -5962,8 +5973,8 @@ test('the reported case is refused on every surface: a name beside a type is not
   const said = async (tool: string, call: Record<string, unknown>) => { const e = await refusal(callTool(rt, tool, { window: 11, ...call })); assert.equal(e.code, 'bad_request'); return e }
   assert.match((await said('desktop_act', { act: 'click', target: 'point:4,5', to: 'point:40,50', dy: 3 })).message, /^act click does not take to \(drag takes it\), dy \(scroll takes it\)\. It takes expect, window, target, method, button, count, mods, sensitive, generation, settleMs$/)
   assert.match((await said('desktop_act', { act: 'scroll', target: 'point:4,5', dy: 3, mods: ['shift'] })).message, /^act scroll does not take mods \(press, click, drag, keys take it\)\./)
-  assert.match((await said('desktop_act', { act: 'press', target: 'ref:e3', name: 'Save' })).message, /^act press does not take name \(action takes it, as its action; to aim by name give target "name:Save"\)\./)
-  assert.match((await said('desktop_intent', { verb: 'click', target: 'Search', text: 'ferry' })).message, /^verb click does not take text \(set_field takes it\)\. It takes roi, trace, noProgress, expect, window, target, strategy, hint, button, count, timeoutMs$/)
+  assert.match((await said('desktop_act', { act: 'press', target: 'ref:e3', name: 'Save' })).message, /^act press does not take name \(action, dialog take it, to aim by name give target "name:Save"\)\./)
+  assert.match((await said('desktop_intent', { verb: 'click', target: 'Search', text: 'ferry' })).message, /^verb click does not take text \(set_field, choose take it\)\. It takes roi, trace, noProgress, expect, window, target, strategy, hint, button, count, timeoutMs$/)
   const drag = await said('desktop_intent', { verb: 'drag', target: 'Card', to: 'Done' })
   assert.match(drag.message, /^verb drag does not take target \(did you mean from\?\)\. It takes /)
   assert.deepEqual(drag.detail, { unknown: ['target'], suggestions: { target: 'from' } })
@@ -5972,7 +5983,7 @@ test('the reported case is refused on every surface: a name beside a type is not
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
   // A refusal stays short. A long name is not said back, and the key that names the kind is not listed: the call has it.
   const long = await said('desktop_act', { act: 'drag', target: 'point:4,5', to: 'point:40,50', name: 'The crossing that leaves the island at seven' })
-  assert.equal(long.message, 'act drag does not take name (action takes it, as its action; to aim by name give target "name:..."). It takes expect, window, target, to, path, method, button, mods, sensitive, generation, settleMs')
+  assert.equal(long.message, 'act drag does not take name (action, dialog take it, to aim by name give target "name:..."). It takes expect, window, target, to, path, method, button, mods, sensitive, generation, settleMs')
   for (const call of [{ act: 'drag', target: 'point:4,5', to: 'point:40,50', name: 'AXShowMenu' }, { act: 'type', text: 'Harbour', name: 'The crossing that leaves the island at seven' }]) assert.ok(Buffer.byteLength((await said('desktop_act', call)).message) <= 200)
   assert.ok(Buffer.byteLength((await said('desktop_intent', { verb: 'scroll_until', targetText: 'Sailing 9', target: 'Timetable' })).message) <= 200)
   // A key given as null or left undefined is not given, as everywhere else.
@@ -6000,15 +6011,21 @@ test('a key of another kind at a value that asks for nothing is let through: a c
   const arrived = (sent: Record<string, unknown>) => Object.fromEntries(Object.entries(sent).filter(([key]) => key in takes))
   assert.deepEqual(helper.of('act').map(arrived), filled.map(arrives))
   // Beside every kind of act, and in a drag of its own that has a to: neither key reaches the helper, and nothing else is lost.
+  const answers = recordingDialogs(rt)
   for (const [kind, [call]] of Object.entries(KINDS.desktop_act!.calls)) {
     for (const hollow of [{ path: [] }, ...(kind === 'keys' ? [] : [{ keys: [] }, { keys: '' }, { keys: [], path: [] }])]) {
       helper.calls = []
       const whole: Record<string, unknown> = { act: kind, window: 11, ...call, ...hollow }
       await callTool(rt, 'desktop_act', whole)
+      if (kind === 'dialog') {
+        assert.deepEqual(answers.pop(), [whole.name === 'accept', whole.text])
+        assert.deepEqual(helper.of('act'), [])
+        continue
+      }
       const [sent] = helper.of('act')
       assert.deepEqual(Object.keys(arrived(sent!)).sort(), Object.keys(whole).filter(key => !(key in hollow)).sort(), `${kind} ${JSON.stringify(hollow)}`)
     }
-    try { await rt.session.release(rt.caller, 11) } catch { /* this kind took no lease */ }
+    try { await rt.session.release(rt.caller, kind === 'dialog' ? -1 : 11) } catch { /* this kind took no lease */ }
   }
   const click = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', submit: false, text: '', path: [], targetText: '', direction: 'down' }) as { ok: boolean; backendUsed?: string }
   assert.deepEqual([click.ok, click.backendUsed], [true, 'ax'])
@@ -6067,6 +6084,8 @@ test('what a kind needs is asked before the desktop is: no lease is taken for a 
     ['desktop_intent', { verb: 'drag', from: 'Card' }, 'drag needs from and to, or a hint for a pointer model'],
     ['desktop_intent', { verb: 'set_field', target: 'Subject' }, 'set_field needs a target and text'],
     ['desktop_intent', { verb: 'set_field', text: 'Hello', hint: 'the subject line' }, 'set_field needs a target and text'],
+    ['desktop_intent', { verb: 'choose', target: 'Deck' }, 'choose needs a target and text: the option to choose'],
+    ['desktop_intent', { verb: 'choose', text: 'Upper' }, 'choose needs a target and text: the option to choose'],
     ['desktop_intent', { verb: 'menu' }, 'menu needs a path of item names'],
     ['desktop_intent', { verb: 'menu', path: [] }, 'menu needs a path of item names'],
     ['desktop_intent', { verb: 'menu', path: 'File > ' }, 'menu needs a path of item names'],
@@ -6108,7 +6127,7 @@ test('a value of the wrong type is refused by name, never coerced, dropped or le
   assert.equal(await said('desktop_health', { force: 'false' }), 'force is true or false, not "false"')
   assert.equal(await said('desktop_act', { act: 'click', window: 11, target: 'ref:e3', count: 2.5 }), 'count is a whole number, not 2.5')
   assert.equal(await said('desktop_act', { act: 'click', window: 11, target: 'ref:e3', count: '2' }), 'count is a whole number, not "2"')
-  assert.equal(await said('desktop_act', { act: 'tap', window: 11, target: 'ref:e3' }), 'act is one of press, action, click, drag, scroll, type, keys, set_value, focus, not "tap"')
+  assert.equal(await said('desktop_act', { act: 'tap', window: 11, target: 'ref:e3' }), 'act is one of press, action, click, drag, scroll, type, keys, set_value, focus, dialog, not "tap"')
   assert.equal(await said('desktop_act', { act: 'keys', window: 11, keys: 13 }), 'keys is a list of strings or a string, not 13')
   assert.equal(await said('desktop_act', { act: 'keys', window: 11, keys: ['cmd+s', 13] }), 'keys is a list of strings or a string, not ["cmd+s",13]')
   assert.equal(await said('desktop_act', { act: 'type', window: 11, text: 2026 }), 'text is a string, not 2026')
@@ -6187,16 +6206,16 @@ test('keys given as one string is a list of one on both routes: never pressed le
   assert.equal((await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: page, keys: 'Enter' } }, { tool: 'desktop_act', args: { act: 'keys', window: page } }] }))).message, 'steps[1]: keys needs keys')
   // A batch knows before its first step, so the keys before the empty one are not pressed either.
   assert.equal((await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: page, keys: 'Enter' } }, { tool: 'desktop_act', args: { act: 'keys', window: page, keys: ['Tab', ''] } }] }))).message, `steps[1]: ${empty(1)}`)
-  // Blank is nothing to the helper, which divides what is written at its spaces. To a page it names the space bar,
-  // for as long as a page is sent each item as the name of one key (the last two lines).
+  // Spaces separate combinations on both routes. The space bar is written as space.
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: '  ' }))).message, 'keys needs keys')
   for (const blank of [{ keys: [' '] }, { keys: [' ', '  '] }, { text: ' ' }, { text: ' ', mods: ['cmd'] }]) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, ...blank }))).message, 'keys needs keys', JSON.stringify(blank))
   // What goes beside keys is the same for a string.
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: 's', mods: ['cmd'] }))).message, 'mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, target: 'ref:e3', keys: 'cmd+s' }))).message.split('.')[0], 'act click does not take keys (keys takes it)')
   assert.deepEqual([helper.of('act'), pressed], [[], []])
-  await callTool(rt, 'desktop_act', { act: 'keys', window: page, keys: ' ' })
-  assert.deepEqual(pressed, [' '])
+  await assert.rejects(callTool(rt, 'desktop_act', { act: 'keys', window: page, keys: ' ' }), /between 1 and 32 key combinations/)
+  await callTool(rt, 'desktop_act', { act: 'keys', window: page, keys: 'space' })
+  assert.deepEqual(pressed, ['space'])
   await rt.session.close()
 })
 
@@ -6219,7 +6238,7 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
   const intent = (args: object) => ({ tool: 'desktop_intent', args: { window: 11, ...args } })
   const later: [step: object, message: RegExp][] = [
     [act({ act: 'tap', target: 'ref:e3' }), /^steps\[1\]: act is one of press, action, click, /],
-    [intent({ verb: 'press', target: 'Save' }), /^steps\[1\]: verb is one of click, drag, set_field, menu, scroll_until, not "press"$/],
+    [intent({ verb: 'press', target: 'Save' }), /^steps\[1\]: verb is one of click, drag, set_field, menu, scroll_until, choose, not "press"$/],
     [intent({ verb: 'click', target: 'Save', strategy: 'mouse' }), /^steps\[1\]: strategy is one of auto, ax, cdp, vla, event, foreground, not "mouse"$/],
     [act({ act: 'click', target: 'point:oops' }), /^steps\[1\]: target: a point is \{x, y\} or "x,y"$/],
     [act({ act: 'click', target: 'two words' }), /^steps\[1\]: target is \{ref\}, /],
@@ -6236,7 +6255,15 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
     [act({ act: 'click', target: 'ref:e3', mods: 'cmd' }), /^steps\[1\]: mods is a list of strings, not "cmd"$/],
     [act({ act: 'click', target: 'ref:e3', count: 2.5 }), /^steps\[1\]: count is a whole number, not 2\.5$/],
     [act({ act: 'type', text: 'Mainland', name: 'Port' }), /^steps\[1\]: act type does not take name \(/],
-    [intent({ verb: 'click', target: 'Search', text: 'ferry' }), /^steps\[1\]: verb click does not take text \(set_field takes it\)/],
+    [intent({ verb: 'click', target: 'Search', text: 'ferry' }), /^steps\[1\]: verb click does not take text \(set_field, choose take it\)/],
+    [act({ act: 'dialog', window: -1, name: 'yes' }), /^steps\[1\]: a dialog act needs name accept or dismiss/],
+    [act({ act: 'dialog', window: -1, name: 'accept', method: 'ax' }), /^steps\[1\]: a dialog act goes to the page over DevTools/],
+    [act({ act: 'action', name: 'choose', target: 'ref:e3' }), /^steps\[1\]: choose needs text/],
+    [intent({ verb: 'choose', target: 'Deck', text: ' ' }), /^steps\[1\]: choose needs a target and text/],
+    [intent({ verb: 'choose', target: 'Deck', text: 'Main\nUpper' }), /^steps\[1\]: choose takes one option/],
+    [act({ act: 'action', name: 'Choose', target: 'ref:e3', text: 'x'.repeat(201) }), /^steps\[1\]: choose takes one option/],
+    [act({ act: 'keys', window: -1, keys: ['Enter', 'bogus'] }), /^steps\[1\]: unknown key "bogus"/],
+    [act({ act: 'keys', method: 'cdp', text: 's', mods: ['bogus'] }), /^steps\[1\]: unknown modifier "bogus"/],
     [act({ act: 'type' }), /^steps\[1\]: type needs text$/],
     [act({ act: 'drag', target: 'ref:e3' }), /^steps\[1\]: drag needs target and to$/],
     [intent({ verb: 'set_field', target: 'Subject' }), /^steps\[1\]: set_field needs a target and text$/],
