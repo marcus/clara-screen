@@ -2525,6 +2525,20 @@ test('a policy file with a key it does not take stops the command and the server
   const viaCli = await shell(CLI, ['mcp', '--policy', misspelt])
   assert.deepEqual([viaCli.code, viaCli.stdout, viaCli.stderr.trim().split('\n')], [1, '', [`clara-screen: the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`, 'The MCP server did not start.']])
   assert.deepEqual(await run('mcp', '--policy', misspelt).then(r => [r.code, r.out, r.err.split('\n').length]), [1, '', 2])
+  // A key of the writer's own stops nothing: a note and an editor's schema are passed over, and the rules are read.
+  const noted = file('noted-policy.json', { $schema: 'https://policy.example/schema.json', _comment: 'agents may not open the ledger', version: 1, defaultProfile: 'readonly', bundles: { 'com.example.ledger': 'hidden' } })
+  const kept = await run('--socket', 'off', '--policy', noted, 'policy', 'show', '--compact')
+  assert.deepEqual([kept.code, kept.json.profile.name, kept.json.warnings], [0, 'readonly', undefined])
+  assert.deepEqual([(await run('--socket', 'off', '--policy', noted, 'health', '--compact')).json.error, (await run('--socket', 'off', '--policy', misspelt, 'health', '--compact')).json.error?.code], [undefined, 'bad_config'])
+  for (const entry of [[MCP], [CLI, 'mcp']]) {
+    const child = spawn(process.execPath, [...entry, '--policy', noted], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] })
+    const exited = new Promise<number | null>(resolve => child.on('exit', resolve))
+    const line = new Promise<string>(resolve => createInterface({ input: child.stdout }).once('line', resolve))
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_policy', arguments: {} } }) + '\n')
+    const served = JSON.parse(await line).result.structuredContent
+    child.stdin.end()
+    assert.deepEqual([served.profile.name, await exited], ['readonly', 0], entry.join(' '))
+  }
   // Spelt right, the same file decides.
   const right = await run('--socket', 'off', '--policy', file('right-policy.json', { version: 1, defaultProfile: 'readonly', bundles: { 'com.example.ledger': 'hidden' } }), 'policy', 'show', '--compact')
   assert.deepEqual([right.code, right.json.profile.name, right.json.warnings], [0, 'readonly', undefined])

@@ -5,7 +5,8 @@
  *
  * What has no stricter reading is the exception, and stops the file as `bad_config`: a key it does not take, a
  * section that is not an object, a file that is not one. Read loosely, each is the default instead of the rule that
- * was meant: `defaultProfle` is the default profile, and `bundels`, or a list of bundles, hides nothing.
+ * was meant: `defaultProfle` is the default profile, and `bundels`, or a list of bundles, hides nothing. `$schema`
+ * and a key that begins with `_` are the writer's own, and are passed over.
  *
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
@@ -29,9 +30,11 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 const entries = (v: unknown): [string, unknown][] => isObject(v) ? Object.entries(v) : []
 const FILE_KEYS = ['version', 'defaultProfile', 'systemChrome', 'bundles', 'callers', 'trustTiers', 'profiles', 'apps']
 const PROFILE_KEYS = ['name', 'description', 'effects', 'idleOnlyForeground']
-/** Stops the file at a key it does not take, with the one plainly meant. */
+/** A key of the writer's own, never a rule: a note such as `_comment`, or the `$schema` an editor reads. */
+const ownKey = (key: string): boolean => key === '$schema' || key.startsWith('_')
+/** Stops the file at a key it does not take, with the one plainly meant. A key of the writer's own is passed over. */
 function fileKeys(what: string, value: Record<string, unknown>, accepted: readonly string[]): void {
-  try { refuseUnknownKeys(what, value, accepted) } catch (error) {
+  try { refuseUnknownKeys(what, Object.fromEntries(Object.entries(value).filter(([key]) => !ownKey(key))), accepted) } catch (error) {
     if (!(error instanceof ScreenRefusal)) throw error
     throw new ScreenRefusal('bad_config', error.message, error.detail ? { detail: error.detail } : {})
   }

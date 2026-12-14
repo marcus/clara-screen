@@ -371,6 +371,15 @@ test('a key the file does not take stops it: a misspelt rule has no stricter rea
   const effects = BUILTIN_PROFILES.concurrent.effects
   assert.equal(refused({ profiles: { careful: { effects, idleOnlyForground: true } } }).message, 'profile careful does not take idleOnlyForground (did you mean idleOnlyForeground?). It takes name, description, effects, idleOnlyForeground')
   assert.equal(refused({ profiles: { careful: { effects, idle_only_foreground: true, Description: 'slow' } } }).message, 'profile careful does not take idle_only_foreground (did you mean idleOnlyForeground?), Description (did you mean description?). It takes name, description, effects, idleOnlyForeground')
+  // A key of the writer's own is no rule that was meant. A note and an editor's schema are passed over, in the file
+  // and in a profile, and the rules beside them are read.
+  const noted = parsePolicyConfig({ $schema: 'https://policy.example/schema.json', _comment: 'agents may not open the ledger', version: 1, defaultProfile: 'careful', bundles: { 'com.example.ledger': 'hidden' }, profiles: { careful: { _why: 'slow on purpose', $schema: 'x', effects, idleOnlyForeground: true } } })
+  assert.deepEqual(noted, { config: { defaultProfile: 'careful', systemChrome: true, bundles: { 'com.example.ledger': 'hidden' }, callers: {}, trustTiers: {}, profiles: { careful: { name: 'careful', effects, idleOnlyForeground: true } } }, warnings: [], migrated: false })
+  // Beside one, a key that is neither is still what stops the file, and only it is named.
+  assert.deepEqual(refused({ _comment: 'the default', $schema: 'x', defaultProfle: 'readonly' }).detail, { unknown: ['defaultProfle'], suggestions: { defaultProfle: 'defaultProfile' } })
+  assert.equal(refused({ profiles: { careful: { _why: 'slow', effects, idleOnlyForground: true } } }).detail?.unknown?.toString(), 'idleOnlyForground')
+  // Only those two shapes are the writer's: a name that merely holds one is a key like any other.
+  for (const key of ['comment_', '$comment', 'schema', '$Schema', '-comment']) assert.equal(refused({ [key]: 'the default' }).message, `the policy file does not take ${key}. ${takes}`)
   // Every key the file does take is still read, in the current format and the legacy one.
   const whole = { version: 1, defaultProfile: 'careful', systemChrome: false, bundles: { [MAIL]: 'look' }, callers: { 'agent-7': 'readonly' }, trustTiers: { local: 'careful' }, profiles: { careful: { name: 'careful', description: 'slow', effects, idleOnlyForeground: true } }, apps: { 'com.example.ledger': 'hidden' } }
   assert.deepEqual(parsePolicyConfig(whole), {
