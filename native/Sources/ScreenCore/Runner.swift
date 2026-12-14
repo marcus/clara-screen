@@ -1115,8 +1115,9 @@ public final class Runner<P: Platform> {
       try checkCancelled(start, a, foreground)
       // Keys that a text area does not show may be in it or not. Nothing is submitted on that, and the refusal
       // says what is known: the keys went.
-      if unshown == element {
-        let unseen = Self.keysUnseen(info)
+      // Pasting skips key readback. Without a visible change, neither AXConfirm nor Return is safe.
+      if unshown == element || (pastedType && axEffect == nil) {
+        let unseen = Self.keysUnseen(info, pasted: pastedType)
         throw ScreenError(unseen.code, "nothing was submitted: \(unseen.detail)", retryable: unseen.retryable, extra: unseen.extra)
       }
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {

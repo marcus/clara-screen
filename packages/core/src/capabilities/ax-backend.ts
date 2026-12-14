@@ -51,15 +51,6 @@ const SURFACE_ROLES: Readonly<Record<string, AxSurface>> = { sheet: 'sheet', pop
 /** How a surface listed under `open surfaces:` counts when it comes up again in the tree. A window there is a dialog. */
 const HEAD_ROLES: Readonly<Record<string, AxSurface>> = { ...SURFACE_ROLES, window: 'dialog', drawer: 'sheet' }
 const SURFACE_RANK: Readonly<Record<AxSurface, number>> = { dialog: 1, sheet: 1, popover: 2, menu: 3 }
-/**
- * The names the helper gives the title bar's buttons, which have no title of their own (AXTree.subroleLabels). They
- * are the window's own children, so in a flat result their line names no container, or the dialog the window is.
- */
-const TITLE_BAR: ReadonlySet<string> = new Set(['close', 'minimize', 'zoom', 'full screen'])
-/** What a flat result's line ends with when its element is inside something: `in Toolbar`, `in WebArea "Timetable"`. */
-const WITHIN = / in ([A-Z][A-Za-z]*)(?: "")?$/
-const WINDOWS: ReadonlySet<string> = new Set(['Dialog', 'SystemDialog'])
-
 /** Controls that take a press or a value themselves. */
 export const AX_INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
   'button', 'popupbutton', 'menubutton', 'checkbox', 'radiobutton', 'menuitem', 'menubaritem', 'dockitem', 'link', 'textfield', 'securetextfield', 'textarea', 'searchfield',
@@ -133,9 +124,8 @@ export function parseAxText(text: string): AxNode[] {
     const value = VALUE.exec(m[5]!)
     // A flag is a bare word after the quoted parts, so a value that says "disabled" or "offscreen" is not one.
     const disabled = DISABLED.test(bare), offscreen = OFFSCREEN.test(bare)
-    // A button of that very name inside a page or a group is the content's: `<button aria-label="close">`.
-    const within = WITHIN.exec(bare)?.[1]
-    const titleBar = role === 'button' && TITLE_BAR.has(m[4]!) && indent <= 2 && (!within || WINDOWS.has(within))
+    // An anonymous group can contain a lowercase close button. Only the native subrole identifies window chrome.
+    const titleBar = role === 'button' && /(?:^|\s)titlebar(?:\s|$)/.test(bare)
     nodes.push({
       ref: m[2]!, role: m[3]!, label: m[4]!, depth: Math.floor(indent / 2), rest: m[5]!.trim(),
       ...(value ? { value: value[1]! } : {}), ...(disabled ? { disabled: true } : {}), ...(offscreen ? { offscreen: true } : {}),

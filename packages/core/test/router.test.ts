@@ -290,7 +290,7 @@ const TIMETABLE = [
   'e1 AXWindow "Timetable"',
   '  e10 AXButton "Close" press @328,6 16×16',
   '  e11 AXButton "Close" press @566,6 16×16',
-  '  e12 AXButton "close" press @12,13 14×14',
+  '  e12 AXButton "close" press titlebar @12,13 14×14',
   '  e20 AXButton "Close all tabs" press @700,6 90×16',
   '  e30 AXRow "Harbour line"',
   '    e31 AXStaticText "Harbour line"',
@@ -299,12 +299,12 @@ const TIMETABLE = [
   '  e50 AXButton "Search" press @460,60 70×24',
   '  e51 AXButton "Search again" press @540,60 110×24',
 ].join('\n')
-const CLOSERS = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press @12,13 14×14']
+const CLOSERS = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press titlebar @12,13 14×14']
 
 test("a Close button in a window is what a click on Close means, though every title bar has a close button of its own", async () => {
   const { desktop, router } = setup()
   // What the helper lists for a small window: what is in it, then the title bar's own three.
-  const about = ['e1 AXStaticText "Version 4"', 'e2 AXButton "Close" press @780,650 80×24', 'e3 AXButton "close" press @8,8 14×14', 'e4 AXButton "minimize" press @28,8 14×14', 'e5 AXButton "zoom" press @48,8 14×14']
+  const about = ['e1 AXStaticText "Version 4"', 'e2 AXButton "Close" press @780,650 80×24', 'e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14']
   desktop.tree = about.join('\n')
   for (const target of ['Close', 'close', { name: 'Close', role: 'AXButton' }, { role: 'AXButton' }]) {
     const click = await router.click(MAIL, target)

@@ -49,7 +49,7 @@ final class AXTreeOutputTests: XCTestCase {
     ])
     let l = lines(render(src))
     // Window buttons order last, after the menu and its items.
-    XCTAssertEqual(Array(l.suffix(3)), ["e3 AXButton \"close\" press", "e4 AXButton \"minimize\" press", "e5 AXButton \"full screen\" press"],
+    XCTAssertEqual(Array(l.suffix(3)), ["e3 AXButton \"close\" press titlebar", "e4 AXButton \"minimize\" press titlebar", "e5 AXButton \"full screen\" press titlebar"],
                    l.joined(separator: "\n"))
     XCTAssertEqual(l.filter { $0.contains("AXMenuItem") }.count, 2, "the separator is gone, a disabled titled item stays")
     XCTAssertTrue(l.contains("e2 AXMenuItem \"Paste\" press disabled"), "an untitled menu lists its items unindented")
@@ -126,7 +126,7 @@ final class AXTreeOutputTests: XCTestCase {
     XCTAssertEqual(q.count, 1); XCTAssertTrue(q[0].hasSuffix("AXRow \"Message number 350 from someone\" press"), q[0])
     let buttons = lines(render(bigWindow(), max: 600, AXTree.Options(role: "button")))
     XCTAssertEqual(buttons.map { $0.split(separator: " ").dropFirst().joined(separator: " ") },
-                   ["AXButton \"Reply\" press", "AXButton \"close\" press"])
+                   ["AXButton \"Reply\" press", "AXButton \"close\" press titlebar"])
     XCTAssertEqual(lines(render(bigWindow(), AXTree.Options(role: "AXSearchField"))).count, 1, "subroles match too")
     XCTAssertEqual(lines(render(bigWindow(), AXTree.Options(query: "reply", role: "AXRow"))).count, 0, "both must match")
     XCTAssertEqual(lines(render(bigWindow(), AXTree.Options(query: "press", role: "button"))).count, 2, "actions match")

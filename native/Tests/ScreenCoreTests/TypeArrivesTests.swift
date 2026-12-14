@@ -1271,6 +1271,21 @@ final class TypeArrivesTests: XCTestCase {
     }
   }
 
+  func testUnseenPasteNeverConfirmsATextArea() throws {
+    mac.values["area"] = "$ "
+    mac.focused = "area"
+    mac.onPaste = { _ in "Edit > Paste" }
+    for actions in [[], ["AXConfirm"]] {
+      mac.nodes["area"]!.actions = actions
+      let failure = error { try self.act(.type, self.ref("area")) { $0.text = "abc@example.test"; $0.confirm = true } }
+      XCTAssertEqual(failure?.extra["reason"] as? String, "delivery_unknown")
+      XCTAssertEqual(failure?.extra["fallback"] as? String, "paste")
+      XCTAssertEqual(failure?.retryable, false)
+      XCTAssertFalse(mac.log.contains("perform area AXConfirm"))
+      XCTAssertTrue(mac.posted.isEmpty)
+    }
+  }
+
   func testAPasteThatWasPressedAndDoesNotShowIsNeverFollowedByKeys() throws {
     mac.values["field"] = "old"
     mac.focused = "field"

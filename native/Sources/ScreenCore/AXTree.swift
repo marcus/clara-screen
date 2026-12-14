@@ -439,6 +439,7 @@ public enum AXTree {
     if !acts.isEmpty { tail += " " + acts.map(shortAction).joined(separator: ",") }
     if !info.enabled { tail += " disabled" }
     if info.focused { tail += " focused" }
+    if windowButtons.contains(info.subrole) { tail += " titlebar" }
     for mark in stateMarks(info) { tail += " " + mark }
     if offscreen { tail += " offscreen" }
     if let window, let f = info.frame, !f.isEmpty, hasBounds(info) { tail += " " + localBounds(f, in: window) }

@@ -3479,7 +3479,7 @@ const TABS = [
   'e1 AXWindow "Timetable"',
   'e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"',
   'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"',
-  'e12 AXButton "close" press @12,13 14×14',
+  'e12 AXButton "close" press titlebar @12,13 14×14',
   'e20 AXButton "Close all tabs" press @700,6 90×16',
 ].join('\n')
 
@@ -3539,9 +3539,16 @@ test('the best match stands alone, or comes back with the others like it', () =>
   }
 })
 
+test('an anonymous group can contain a lowercase close button', () => {
+  const controls = ['e1 AXButton "close" press @300,300 60×24', 'e2 AXButton "Close Sidebar" press', 'e3 AXButton "close" press @8,8 14×14']
+  assert.deepEqual(best(controls.join('\n'), { name: 'close' }), ['e1', 'e3'])
+  controls[2] = 'e3 AXButton "close" press titlebar @8,8 14×14'
+  assert.deepEqual(best(controls.join('\n'), { name: 'close' }), ['e1'])
+})
+
 test("the title bar's own buttons are a match only when nothing else in the window is", () => {
   // A small window with one Close button of its own, as the helper lists it: what is in it, then the title bar.
-  const about = ['e1 AXStaticText "Version 4"', 'e2 AXButton "Close" press @780,650 80×24', 'e3 AXButton "close" press @8,8 14×14', 'e4 AXButton "minimize" press @28,8 14×14', 'e5 AXButton "zoom" press @48,8 14×14'].join('\n')
+  const about = ['e1 AXStaticText "Version 4"', 'e2 AXButton "Close" press @780,650 80×24', 'e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14'].join('\n')
   assert.deepEqual(best(about, { name: 'Close' }), ['e2'], 'the one in the window, which is what a press meant before')
   assert.deepEqual(best(about, { name: 'close', role: 'AXButton' }), ['e2'])
   assert.deepEqual(matchAxNodes(parseAxText(about), { name: 'Close' }).map(n => n.ref), ['e2'])
@@ -3552,13 +3559,13 @@ test("the title bar's own buttons are a match only when nothing else in the wind
   assert.deepEqual(best(bare, { name: 'Close' }), ['e3'])
   assert.deepEqual(best(bare, { role: 'button' }), ['e3', 'e4', 'e5'])
   // Its exact name does not hide a button that only holds the word: `Close` for `Close Tab` is the tab's.
-  const tab = 'e1 AXButton "Close Tab" press in TabGroup "Tab bar"', own = 'e9 AXButton "close" press @8,8 14×14'
+  const tab = 'e1 AXButton "Close Tab" press in TabGroup "Tab bar"', own = 'e9 AXButton "close" press titlebar @8,8 14×14'
   assert.deepEqual(best([tab, own].join('\n'), { name: 'Close' }), ['e1'])
   assert.deepEqual(best([tab, tab.replace('e1', 'e2'), own].join('\n'), { name: 'Close' }), ['e1', 'e2'])
   // A dialog is a window too, and the lines of what is in it say so.
-  assert.deepEqual(best('e1 AXButton "Close" press in Dialog "About"\ne2 AXButton "close" press @8,8 14×14 in Dialog "About"', { name: 'Close' }), ['e1'])
+  assert.deepEqual(best('e1 AXButton "Close" press in Dialog "About"\ne2 AXButton "close" press titlebar @8,8 14×14 in Dialog "About"', { name: 'Close' }), ['e1'])
   // In an indented read they are the window's own children.
-  assert.deepEqual(best(['e1 AXWindow "About"', '  e2 AXGroup "Notes"', '    e3 AXButton "Close" press', '  e4 AXButton "close" press @8,8 14×14'].join('\n'), { name: 'Close' }), ['e3'])
+  assert.deepEqual(best(['e1 AXWindow "About"', '  e2 AXGroup "Notes"', '    e3 AXButton "Close" press', '  e4 AXButton "close" press titlebar @8,8 14×14'].join('\n'), { name: 'Close' }), ['e3'])
   // What only looks like one is the window's content: a page's button of that very name, a group's, a toolbar's.
   const page = 'e1 AXButton "Close" press in WebArea "Timetable"\ne2 AXButton "close" press in WebArea "Timetable"'
   assert.deepEqual(best(page, { name: 'Close' }), ['e1', 'e2'])
@@ -3573,7 +3580,7 @@ test("the title bar's own buttons are a match only when nothing else in the wind
 })
 
 test("a name that only the title bar's button has in view is looked for past it, where the window's own button of that name is the one meant", async () => {
-  const own = 'e3 AXButton "close" press @8,8 14×14', below = 'e9 AXButton "Close" press offscreen @780,1650 80×24'
+  const own = 'e3 AXButton "close" press titlebar @8,8 14×14', below = 'e9 AXButton "Close" press offscreen @780,1650 80×24'
   const rig = (past: string[], outside = 5, whole = true) => {
     // `whole`: the read past the view gets as far as the title bar, which a tree lists last.
     const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...(whole ? [own] : [])] : [own]
@@ -3679,12 +3686,12 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
 test('the backend reads an exact name fresh, and takes words or a role to an element only when one is best', async () => {
   const port = new MemoryHelper((op, fields) => {
     if (op !== 'ax_tree') return { method_used: 'ax' }
-    if (fields.exact_name === 'close') return { text: 'e12 AXButton "close" press @12,13 14×14', refs: 1, unique_ref: 'e12', generation: 4, truncated: false, window: 11, cached: false }
+    if (fields.exact_name === 'close') return { text: 'e12 AXButton "close" press titlebar @12,13 14×14', refs: 1, unique_ref: 'e12', generation: 4, truncated: false, window: 11, cached: false }
     if (fields.exact_name) return { text: '', refs: 0, generation: 4, truncated: false, window: 11, cached: fields.exact_name === 'stale' }
     return { text: TABS, refs: 5, truncated: false, window: 11 }
   })
   const ax = new AxBackend(new HelperClient(port))
-  assert.deepEqual(await ax.named(11, 'close', 'button'), { ref: 'e12', line: 'e12 AXButton "close" press @12,13 14×14' })
+  assert.deepEqual(await ax.named(11, 'close', 'button'), { ref: 'e12', line: 'e12 AXButton "close" press titlebar @12,13 14×14' })
   assert.deepEqual(port.of('ax_tree').map(f => [f.window, f.exact_name, f.role, f.fresh, f.query]), [[11, 'close', 'button', true, undefined]])
   assert.match((await ax.named(11, 'Clos') as { message: string }).message, /^No element is named "Clos"\. /)
   assert.match((await ax.named(11, 'stale') as { message: string }).message, /^No unique AX target/)
