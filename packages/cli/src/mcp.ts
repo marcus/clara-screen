@@ -21,9 +21,9 @@ import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.t
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
-import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
-export const VERSION = '0.2.9'
+export const VERSION = '0.3.0'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
 
 // Runtime: what both the CLI and the server are built on
@@ -60,8 +60,14 @@ export interface RuntimeOptions {
   shotsPath?: string
   /** How long a window that has just opened is watched before desktop_open or "$new" answers with it (see SessionOptions.openSettleMs). */
   openSettleMs?: number
+  /** How many browser windows of its own a caller may have open at once (CLARA_SCREEN_OWN_WINDOWS, 1 to 64; see SessionOptions.ownWindows). Default 3. */
+  ownWindows?: number
+  /** For tests: what the address check of desktop_open with a url asks of this machine, instead of its interfaces and its resolver. */
+  addressProbe?: AddressProbe
   /** `false` sends each tools/call result as its text block alone (CLARA_SCREEN_STRUCTURED_CONTENT=off). */
   structuredContent?: boolean
+  /** `true` takes a picture after every act and every intent, whatever a call says (CLARA_SCREEN_AFTER_SHOT=on). See SessionOptions.afterShot. */
+  afterShot?: boolean
 }
 
 /** Where shots are kept between CLI invocations unless told otherwise. */
@@ -112,9 +118,17 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   if (asked !== undefined && !colour) warnings.push(`colour: ${String(asked).slice(0, 40)} is not a hex colour such as #2f6fd0; using the one for this caller id`)
   const shotsGiven = options.shotsPath ?? env('CLARA_SCREEN_SHOTS_FILE') ?? (options.helper ? 'off' : defaultShotsPath())
   const shotsPath = shotsGiven === 'off' ? undefined : shotsGiven
+  const pictures = options.afterShot === undefined ? env('CLARA_SCREEN_AFTER_SHOT') : undefined
+  if (pictures !== undefined && pictures !== 'on' && pictures !== 'off') warnings.push(`after shot: CLARA_SCREEN_AFTER_SHOT is ${JSON.stringify(pictures)}, not on or off, and was not used`)
+  const afterShot = options.afterShot ?? pictures === 'on'
+  const ownGiven = options.ownWindows ?? (env('CLARA_SCREEN_OWN_WINDOWS') !== undefined ? Number(env('CLARA_SCREEN_OWN_WINDOWS')) : undefined)
+  const ownWindows = ownGiven !== undefined && Number.isInteger(ownGiven) && ownGiven >= 1 && ownGiven <= 64 ? ownGiven : undefined
+  if (ownGiven !== undefined && ownWindows === undefined) warnings.push('own windows: CLARA_SCREEN_OWN_WINDOWS is a whole number from 1 to 64; using 3')
   const session = new DesktopSession({
     registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
     ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
+    ...(ownWindows !== undefined ? { ownWindows } : {}), ...(options.addressProbe ? { addressProbe: options.addressProbe } : {}),
+    ...(afterShot ? { afterShot } : {}),
   })
   const copies = options.structuredContent === undefined ? env('CLARA_SCREEN_STRUCTURED_CONTENT') : undefined
   if (copies !== undefined && copies !== 'on' && copies !== 'off') warnings.push(`structured content: CLARA_SCREEN_STRUCTURED_CONTENT is ${JSON.stringify(copies)}, not on or off, and was not used`)
@@ -180,6 +194,7 @@ const EXPECT = {
   },
 }
 const REQUIRE_EFFECT = [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }]
+const AFTER_SHOT = { type: 'boolean', description: 'Take a picture of the window once this is done. afterShot in the result has its shot and path, or error when none could be taken; a refused act has it in error.detail. No image is attached and nobody is asked for it. None after a call that was refused before it was let through to the window.' }
 const STEP = {
   type: 'object', additionalProperties: false, required: ['tool'],
   properties: {
@@ -196,7 +211,7 @@ const STEP = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates before any route is tried. A named target is looked for once past the visible part of the window unless its match in view is exact. choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates before any route is tried. A named target is looked for once past the visible part of the window unless a control of that very name is in view (an exactName: unless an element in view has it); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref (reason out_of_view). choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
@@ -210,6 +225,7 @@ export const TOOLS: readonly ToolDef[] = [
         hint: { type: 'string', description: 'The instruction for a pointer model, instead of one built from the target.' },
         button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' }, submit: { type: 'boolean' },
         direction: { type: 'string', enum: ['down', 'up'] }, maxSteps: { type: 'integer' }, step: { type: 'number' }, timeoutMs: { type: 'integer' },
+        afterShot: AFTER_SHOT,
       },
     },
   },
@@ -277,6 +293,7 @@ export const TOOLS: readonly ToolDef[] = [
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since. Refused over DevTools (method cdp, or a headless page), where no act is held to one.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect. Refused over DevTools (method cdp, or a headless page), where no effect is read.' },
+        afterShot: AFTER_SHOT,
       },
     },
   },
@@ -287,8 +304,8 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts. With url it opens a web page in a browser window of your own instead: app is then the browser (Safari when left out; Safari Technology Preview, Chrome, Chromium, Edge and Brave also work, and another is refused with reason browser_unsupported). Nothing comes forward without activate: the browser\'s front window is put back in front of yours (frontRestored: false when it could not be), and while the person is using that browser the call is refused user_active. The reply has window (desktop_windows marks it own), url as the browser was given it, and reused when the page went into a window you opened there before (reuse: false asks for a new one; 3 of your own at most unless the host set another number, then reason window_cap until one is closed). occluded: the window is wholly covered, and note says what that means for reading it. Only http and https addresses with no user name in them are opened (reason url_scheme_refused); this Mac, link-local addresses and the policy file\'s protectedHosts are refused (reason url_host_refused). The first page in a browser makes macOS ask a person whether Clara Screen may control it; until they allow it the call is no_grant with reason no_automation. inconclusive with reason open_url_unconfirmed: a window may have opened and is not yours. Do not open the page again: list the windows.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle. With url: the browser, Safari when left out.' }, url: { type: 'string', description: 'An http or https address to open in a browser window of your own, such as https://example.com/page.' }, reuse: { type: 'boolean', description: 'With url: false always opens a new window. Default: the page goes into the newest window you opened in that browser, when you have one.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
     name: 'desktop_quit',
@@ -304,6 +321,7 @@ export const TOOLS: readonly ToolDef[] = [
         steps: { type: 'array', minItems: 1, items: STEP },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
         expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), or a check that could not be made (code inconclusive). Read the window first.' },
+        afterShot: { type: 'boolean', description: 'One picture when the batch ends or stops, of the window its last act or intent step went to: afterShot on the result, as on desktop_act. Where the last step that ran took one for itself, it is that one. A step asks for its own in args.' },
       },
     },
   },
@@ -324,7 +342,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_policy',
-    description: 'Policy: show (the caller\'s profile, app rules and the systemChrome preference), profiles (every profile and its effects), check (what would be decided for an action class and app).',
+    description: 'Policy: show (the caller\'s profile, app rules, the hosts no page is opened on and the systemChrome preference), profiles (every profile and its effects), check (what would be decided for an action class and app).',
     inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
   },
 ]
@@ -362,6 +380,8 @@ export interface BatchResult {
   verification?: Verification
   /** Over MCP: the look steps whose image is not attached, for the cap or because a later step wrote the same file. Each still has its path. */
   imagesOmitted?: number[]
+  /** The picture asked of the batch (`afterShot: true`): taken once when it ended or stopped, of the window its last act or intent step went to. */
+  afterShot?: AfterShot
   results: BatchStepResult[]
 }
 
@@ -418,6 +438,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   // Validate the envelope before running. Targets and refs are resolved on the desktop left by the previous step.
   const lastAct = steps.findLastIndex(s => isMutation(s?.tool))
   if (args.expect !== undefined && lastAct < 0) throw bad('A batch expect needs an act or intent')
+  if (args.afterShot === true && lastAct < 0) throw bad('A batch afterShot needs an act or intent')
   const anchors = new Set<number>()
   let anchor = -1
   const calls = steps.map((step, i): { tool: string; args: Args; requireEffect: boolean | 'changed' | undefined } => {
@@ -502,6 +523,13 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   let focusRestored: boolean | undefined
   let focusNote: string | undefined
   let verification: Verification | undefined
+  // For the picture asked of the batch: the window its last act or intent step went to, and the picture the last
+  // step that ran took for itself, when that step was an act or intent that has one. A batch that asks for none
+  // keeps neither.
+  const pictured = args.afterShot === true
+  const batchShot: { window?: number } | undefined = pictured ? {} : undefined
+  let own: AfterShot | undefined
+  let afterShot: AfterShot | undefined
   let resolveOpened: Awaited<ReturnType<DesktopSession['watchOpened']>> | undefined
   // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
   // focus does not go back to the previous app (and close a context menu) between steps. Given back once at the end.
@@ -539,7 +567,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           // given back.
           if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
-        const result = await callTool(runtime, call.tool, input, cancelled)
+        // Only the session knows whether a step got far enough for a picture.
+        const result = await callTool(runtime, call.tool, input, cancelled, batchShot)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
             result.backendUsed === 'foreground' || result.backendUsed === 'vla+foreground' ||
             (call.tool === 'desktop_vla' && input.foreground === true))) {
@@ -575,11 +604,16 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         entry.error = { ...failure, message: `This batch held the foreground for its limit of ${Math.round(Number(failure.detail.heldMs) / 1000)} s, which ended it at steps[${i}], and the foreground has been given back. Split the batch: look at what steps[${i}] left, then run it and the steps after it in another`, detail: { ...failure.detail, step: i } }
       }
       results.push(entry)
+      if (pictured) own = isMutation(call.tool) ? ownAfterShot(entry) : undefined
       // continueOnError is for a step that did nothing. One whose reply was lost may have run, and one whose check
       // could not be made, or whose value went into another field, did run: the steps after it were planned for a
       // window it may have changed, so the batch ends there. The step's error says what to read.
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry)) break }
     }
+    // The one picture asked of the batch, of the window its last act or intent went to, taken before a foreground
+    // the batch holds is given back. Where the last step that ran took one for itself, that is this picture already
+    // and none is added: so a session that takes one after every act adds none for a batch that ends with an act.
+    if (batchShot?.window !== undefined && !cancelled?.aborted) afterShot = own ?? await runtime.session.lookAfter(runtime.caller, batchShot.window)
   }, restored => { ({ focusRestored, focusNote } = runtime.session.handback(runtime.caller, restored)) }, focusWindow).catch(error => {
     if (!(error instanceof InitialFocusRefusal)) throw error
     tookFocus = error.tookFocus
@@ -592,12 +626,18 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     ...(focusNote !== undefined ? { focusNote } : {}),
     ...(focusError ? { error: focusError } : {}),
     ...(verification ? { verification } : {}),
+    ...(afterShot ? { afterShot } : {}),
     ok: !focusError && failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
     ...(unverified.length ? { unverified } : {}),
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
   }
 }
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message)
+/** The picture a step took for itself (`afterShot`): on its result, or in the detail of the refusal an act threw. */
+function ownAfterShot(entry: BatchStepResult): AfterShot | undefined {
+  const from = isObject(entry.result) ? entry.result.afterShot : entry.error?.detail?.afterShot
+  return isObject(from) ? from as AfterShot : undefined
+}
 
 /**
  * The image blocks for a batch's look steps, as a desktop_look on its own attaches its image: a model that cannot
@@ -1089,7 +1129,10 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   for (const key of stray) { const near = meant?.[kind]?.[key]; if (near) suggestions[key] = near }
   // What this kind takes, beside the key that names the kind: the call has that one, or it would not be here.
   // settleMs and generation are every kind's for a window and none's for a page, where a dialog always is.
-  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
+  // afterShot is every kind's too and says nothing of what the act does. This sentence is held to 200 bytes, and
+  // the longest would pass them with it, so it is not listed here. The refusal of a key that the tool does not
+  // take at all names every key of the tool, this one among them.
+  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && key !== 'afterShot' && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
     && !(tool === 'desktop_act' && (key === 'settleMs' || key === 'generation') && (toPage(args) || kind === 'dialog')))
   // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
   const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
@@ -1247,15 +1290,16 @@ function windowLines(windows: readonly Listed[]): string[] {
   return windows.map(w => [
     w.window, w.app || w.bundle || '?', JSON.stringify(w.title ?? ''), `@${w.frame.x},${w.frame.y}`, `${w.frame.width}×${w.frame.height}`,
     ...(w.front ? ['front'] : []), ...(w.minimized ? ['minimized'] : []), ...(w.onScreen === false ? ['offscreen'] : []), ...(w.systemChrome ? ['system'] : []),
+    ...(w.own ? ['own'] : []),
     ...(displays.size > 1 && w.display ? [`display ${w.display}`] : []),
     ...(w.panelFor ? [`panel for ${JSON.stringify(w.panelFor)}`] : []), ...(w.heldBy ? [`held by ${JSON.stringify(w.heldBy)}`] : []),
   ].join(' '))
 }
 
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
-export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal): Promise<unknown> {
+export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
   try {
-    const result = await runTool(runtime, name, args, cancelled)
+    const result = await runTool(runtime, name, args, cancelled, batchShot)
     if (name === 'desktop_intent' && isObject(result) && isObject(result.error) && result.error.code === 'minimized' && typeof result.error.message === 'string') {
       result.error = { ...result.error, message: await restoreFirst(runtime, result.error.message, args.window) }
     }
@@ -1266,7 +1310,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
   }
 }
 
-async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: AbortSignal): Promise<unknown> {
+async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
   strictArgs(name, args)
@@ -1277,12 +1321,12 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       args = intentArgs(args)
       if (!INTENT_VERBS.includes(args.verb as Intent['verb'])) throw bad(`verb is one of ${INTENT_VERBS.join(', ')}`)
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
-      const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
+      const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs', 'afterShot'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = menuPathOf(picked.path)
       intentNeeds(picked)
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
-      return blockerOnce(runtime, await session.intent(caller, intent))
+      return blockerOnce(runtime, await session.intent(caller, intent, batchShot))
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': {
@@ -1320,7 +1364,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
-      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
+      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive', 'afterShot'])
       // One string is a list of one, for the helper and a page alike. The helper reads a string itself and a page
       // pressed it letter by letter. It is not split here: how a written sequence divides is the helper's to say.
       if (args.act === 'keys' && typeof picked.keys === 'string') picked.keys = [picked.keys]
@@ -1343,7 +1387,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       // The session refuses it for a page. Said here in the same words, so that a batch knows before its first step.
       if (picked.generation !== undefined && (toPage(args) || args.act === 'dialog')) throw bad(PAGE_GENERATION_ERROR)
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
-      return actReceipt(await session.act(caller, request))
+      return actReceipt(await session.act(caller, request, batchShot))
     }
     case 'desktop_vla': {
       const results = await session.vla(caller, { window: windowOf(args), ...vlaControls(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
@@ -1352,8 +1396,19 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       return { results, ...vlaFocus(results), ...(blocker ? { blocker } : {}) }
     }
     case 'desktop_open': {
-      if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')
-      return session.open(caller, { app: args.app, ...(args.activate === true ? { activate: true } : {}), ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
+      // Null is not given, as everywhere else.
+      const page = given(args, 'url')
+      if (page && typeof args.url !== 'string') throw bad('url is the address of a page, such as https://example.com/page')
+      // A page opens in Safari when no browser is named; an app has to be named.
+      if (page ? given(args, 'app') && (typeof args.app !== 'string' || !args.app.trim()) : typeof args.app !== 'string' || !args.app.trim()) {
+        throw bad(page ? 'app is the browser to open the page in, such as "Safari"' : 'app is an app name such as "Numbers"')
+      }
+      if (given(args, 'reuse') && typeof args.reuse !== 'boolean') throw bad('reuse is true or false')
+      return session.open(caller, {
+        ...(typeof args.app === 'string' ? { app: args.app } : {}), ...(typeof args.url === 'string' ? { url: args.url } : {}),
+        ...(typeof args.reuse === 'boolean' ? { reuse: args.reuse } : {}),
+        ...(args.activate === true ? { activate: true } : {}), ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+      })
     }
     case 'desktop_quit': {
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "TextEdit"')
@@ -1401,7 +1456,9 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       // The user's rules in full, and the built-in hidden list by its keys alone: no rule replaces an entry on it.
       const rules = session.policy.bundleRules()
       const bundles = rules.filter(r => r.source === 'set'), builtinHidden = rules.filter(r => r.source === 'default').map(r => r.bundle)
-      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles, builtinHidden, ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
+      // The hosts no page is opened on for an agent, as the file has them. This Mac and link-local addresses are refused whatever it says.
+      const protectedHosts = session.policy.protectedHostEntries()
+      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles, builtinHidden, ...(protectedHosts.length ? { protectedHosts } : {}), ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     default: throw bad(`unknown tool ${name}`)
   }
@@ -1628,7 +1685,7 @@ export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream 
 export class OptionError extends Error {}
 
 /** The runtime's options, each with a value: what the server takes, and every command of the CLI. */
-export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file']
+export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file', 'after-shot']
 /** All the server takes: those and, after them, one that the server alone reads. The mcp command lists such a one as its own. */
 export const SERVER_OPTIONS: readonly string[] = [...RUNTIME_OPTIONS, 'structured-content']
 
@@ -1649,8 +1706,8 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     const eq = arg.indexOf('=')
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1]
-    // An option with no value after it is left out, except the one whose absence would go unsaid.
-    if (value === undefined) { if (name === 'structured-content') throw new OptionError('--structured-content needs a value'); continue }
+    // An option with no value after it is left out, except the two whose absence would go unsaid.
+    if (value === undefined) { if (name === 'structured-content' || name === 'after-shot') throw new OptionError(`--${name} needs a value`); continue }
     // Nothing where a value goes, as a shell variable that is not set leaves it, is no value: read as one it was
     // the default profile or helper, and for --policy no policy file at all.
     if (value === '' && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
@@ -1676,6 +1733,10 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
         options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
       case 'shots-file': options.shotsPath = value; used(); break
+      case 'after-shot':
+        // Any other word would be read as off, and a host that keeps a picture of every act would have none, unsaid.
+        if (value !== 'on' && value !== 'off') throw new OptionError('--after-shot expects on or off')
+        options.afterShot = value === 'on'; used(); break
       case 'structured-content':
         // Any other word would be read as on, and a mistyped off would go on sending both copies unsaid.
         if (value !== 'on' && value !== 'off') throw new OptionError('--structured-content expects on or off')

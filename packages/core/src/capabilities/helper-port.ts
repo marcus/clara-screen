@@ -5,7 +5,7 @@
  * sent twice, and one that puts input on the desktop is not called retryable once it is written: see `unanswered()`.
  * A call whose own write the socket refused never reached the helper whole and stays retryable: see `send()`.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createConnection } from 'node:net'
 import type { Socket } from 'node:net'
 import { homedir } from 'node:os'
@@ -125,6 +125,23 @@ export function neverWritten(refusal: { code: string; message: string; retryable
   return refusal.message === NOT_CONNECTED || refusal.message.startsWith(`${NOT_RUNNING} (`) || refusal.message.startsWith(`${WENT_AWAY} before `)
 }
 
+/**
+ * A helper's refusal of an act that went by another method than `auto`, to keep the pasteboard out of it
+ * (HelperClient.prepareAct). Its sentence is about the method that went and can name `auto` as the way on, which
+ * would go the same way again. So it says what was sent and why, and it is marked as an act that was kept from
+ * pasting. `typesOver`: the helper replaces a field's text by keys (`set_value_keys`), so for a value that went as
+ * the plain write `event` is a way on, and the sentence names it; an older one answers that with the plain write
+ * again. Only what the helper answered: a request that was never written keeps its words, which `neverWritten`
+ * reads, and so does a reply that was lost.
+ */
+function sentInPlaceOfAuto(error: unknown, method: string, typesOver: boolean): unknown {
+  if (!(error instanceof ScreenRefusal) || error.detail?.helper !== true) return error
+  const way = method === 'ax' && typesOver ? '. Method event types the value over what the field holds' : ''
+  return new ScreenRefusal(error.code, `${error.message}. It was sent with method ${method} in place of auto: under auto the running helper can paste, and this caller's policy does not allow the clipboard${way}`, {
+    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, pasteWithheld: true },
+  })
+}
+
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
 export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const helperCode = String(message.error ?? 'failed')
@@ -162,6 +179,8 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.app === 'string' ? { app: message.app } : {}),
       ...(typeof message.title === 'string' ? { title: message.title } : {}),
       ...(typeof message.fallback === 'string' ? { fallback: message.fallback } : {}),
+      // The act came to where it pastes its text and typed instead: its request kept the pasteboard out (`paste: false`).
+      ...(message.paste_withheld === true ? { pasteWithheld: true } : {}),
       ...(triedOf(message.tried) ? { tried: triedOf(message.tried) } : {}),
       ...(coverOf(message.cover) ? { cover: coverOf(message.cover) } : {}),
       ...(typeof message.system_chrome === 'boolean' ? { systemChrome: message.system_chrome } : {}),
@@ -173,6 +192,9 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.count === 'number' ? { count: message.count } : {}),
       ...(typeof message.sent === 'number' ? { sent: message.sent } : {}),
       ...(typeof message.grammar === 'string' ? { grammar: message.grammar } : {}),
+      // A page that was not opened: the permission macOS has not given, or the caller's own windows that fill its cap.
+      ...(typeof message.grant === 'string' ? { grant: message.grant } : {}),
+      ...(Array.isArray(message.windows) ? { windows: message.windows.filter((n: unknown) => typeof n === 'number') } : {}),
       // A choose that chose nothing: what the control offers or which options the text fits (and where they are, when
       // they read the same), how many entries could be read, what was opened for it, and whether the keyboard is back.
       ...(Array.isArray(message.options) ? { options: message.options.filter((o: unknown) => typeof o === 'string') } : {}),
@@ -219,6 +241,8 @@ const INPUT_OPS: Readonly<Record<string, InputOp>> = {
   pointer_step: ['pointer action', 'read the window again'],
   window_frame: ['window move or resize', 'list the windows again'],
   window_manage: ['window action', 'list the windows again'],
+  // A page may be open in a browser window nobody has recorded. Asked twice, two windows open.
+  open_url: ['request for a page', 'list the windows again'],
 }
 /** A clipboard copy sends Command+C to a window and a write replaces what the person had copied; a read changes nothing. */
 const CLIPBOARD_INPUT: InputOp = ['clipboard request', 'read the clipboard']
@@ -253,7 +277,7 @@ interface Sent { op: string; input?: InputOp; scroll?: boolean }
 function unanswered(sent: Sent, code: ScreenErrorCode, message: string): ScreenRefusal {
   if (!sent.input) return new ScreenRefusal(code, message, { retryable: true })
   const [what, check] = sent.input
-  const running = code !== 'timeout' ? '' : sent.op === 'clipboard' ? 'may still be running or ' : 'may still be running (releasing its lease stops it) or '
+  const running = code !== 'timeout' ? '' : sent.op === 'clipboard' || sent.op === 'open_url' ? 'may still be running or ' : 'may still be running (releasing its lease stops it) or '
   return new ScreenRefusal(code, `${message}. The ${what} ${running}may have taken effect: ${check} before sending it again`, { retryable: false, detail: { ...(sent.scroll ? {} : { reason: 'delivery_unknown' }), op: sent.op } })
 }
 
@@ -563,6 +587,47 @@ export function windowFromHelper(raw: HelperReply): WindowInfo & { heldBy?: stri
   }
 }
 
+/** How long the helper is given to open a page: it may wait for a person to answer macOS's question, and for a busy browser. */
+const OPEN_URL_MS = 60_000
+/**
+ * The mark the helper lists on a window an agent opened itself (`opened_by`): the SHA-256 of the agent's id, in
+ * hexadecimal (`WindowLedger.mark` in the helper). An id is free text from the agent's own client and a list of
+ * windows is read by every client, so the list carries the mark and never the id: a client tells its own caller's
+ * windows by it, exactly, and reads nothing of another's. A shortened id, as `held_by` lists one, would make two
+ * long ids one.
+ */
+export const openerMark = (callerId: string): string => createHash('sha256').update(callerId, 'utf8').digest('hex')
+export interface BrowserInfo {
+  /** `safari` or `chromium`: which scripting dictionary the browser has. */
+  family: string
+  running: boolean
+  pid?: number
+  /** False while a browser that was just started has not finished starting. */
+  launched?: boolean
+}
+export interface OpenUrlOptions {
+  bundle: string
+  /** The address as the browser is given it. */
+  url: string
+  agent: { id: string; name: string; colour?: string }
+  /** How many windows of its own the caller may have open. */
+  cap?: number
+  /** Whether the page may go into a window the caller has already in that browser. Default true. */
+  reuse?: boolean
+  /** The browser is about to be brought forward: its front window is not put back, and a person who is using it does not hold the call back. */
+  activate?: boolean
+}
+export interface OpenUrlReply {
+  window: WindowInfo & { heldBy?: string }
+  reused: boolean
+  family?: string
+  /** Whether the window that was the browser's front one is its front one again. Missing when there was none to put back. */
+  frontRestored?: boolean
+  /** The window is wholly covered by the windows in `occludedBy`. */
+  occluded?: true
+  occludedBy?: number[]
+}
+
 export interface HelperClientOptions {
   /** Whether macOS's own windows (menu bar extras, the Dock, Control Center) are listed and driven. Default true. */
   systemChrome?: boolean
@@ -582,6 +647,12 @@ export class HelperClient {
   systemChrome: boolean
   /** What `lease_clear` said beside its answer, by lease, until `handbackNote` reads it. */
   private handbackNotes = new Map<string, string>()
+  /**
+   * The mark of the caller that opened a window itself (`open_url`), by window, as the helper last said
+   * (`openerMark`). Kept beside the windows and never on them: a listing is kept for the next caller too, and whose
+   * a window is depends on who asks.
+   */
+  private openers = new Map<number, string>()
   constructor(port: HelperPort, options: HelperClientOptions = {}) { this.port = port; this.systemChrome = options.systemChrome !== false }
 
   request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
@@ -600,7 +671,66 @@ export class HelperClient {
   async windows(options: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: { id: string; name: string; colour?: string } } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
     const reply = await this.request('windows', defined({ app: options.app, owner_bundle: options.ownerBundle, on_screen_only: options.onScreenOnly, agent }))
-    return (Array.isArray(reply.windows) ? reply.windows : []).map(windowFromHelper)
+    // A list of every window says of each whose it is: what was kept of a window that is no longer listed goes.
+    if (!options.app && !options.ownerBundle && !options.onScreenOnly) this.openers.clear()
+    return (Array.isArray(reply.windows) ? reply.windows : []).map(raw => this.windowTold(raw))
+  }
+
+  /** One window as the helper told of it (`windows`, `window_info`, `open_url`), with who opened it kept for `opened`. */
+  windowTold(raw: HelperReply): WindowInfo & { heldBy?: string } {
+    const info = windowFromHelper(raw)
+    if (typeof raw.opened_by === 'string' && raw.opened_by) this.openers.set(info.window, raw.opened_by)
+    else this.openers.delete(info.window)
+    return info
+  }
+
+  /** Whether this caller opened the window itself (`open_url`), as the helper last said of it. */
+  opened(window: number, caller: string): boolean { const mark = this.openers.get(window); return mark !== undefined && mark === openerMark(caller) }
+
+  /**
+   * Refuses when the helper cannot open a page: one from before `open_url`, which would answer `unknown op`, is
+   * `unavailable` with `detail.reason: "open_url_unsupported"`, and one that is not there refuses as it does any call.
+   */
+  async requireOpenUrl(): Promise<void> {
+    const hello = await this.hello()
+    if (hello.capabilities?.open_url === true) return
+    throw new ScreenRefusal('unavailable', `the running Clara Screen helper${hello.helper_version ? ` (${hello.helper_version})` : ''} is older than open with a url: update the app`, {
+      retryable: false, detail: { reason: 'open_url_unsupported', ...(hello.helper_version ? { helperVersion: hello.helper_version } : {}) },
+    })
+  }
+
+  /**
+   * Whether an app is a browser a page can be opened in, and whether it runs. Nothing is sent to the browser. One
+   * that is not is refused `unavailable` with `detail.reason: "browser_unsupported"`, and the refusal names the
+   * browsers that work.
+   */
+  async browserInfo(bundle: string): Promise<BrowserInfo> {
+    await this.requireOpenUrl()
+    const reply = await this.request('browser_info', { bundle })
+    return {
+      family: String(reply.family ?? ''), running: reply.running === true,
+      ...(typeof reply.pid === 'number' ? { pid: reply.pid } : {}),
+      ...(typeof reply.launched === 'boolean' ? { launched: reply.launched } : {}),
+    }
+  }
+
+  /**
+   * Opens a web address in a browser window of the caller's own, or sends a window it has there to the address.
+   * The helper settles macOS's permission to control the browser before it sends the browser anything, tells the
+   * new window from the browser's others for certain or refuses (`open_url_unconfirmed`), and records the window as
+   * the caller's. The address is judged by whoever calls this: the helper takes any http or https address.
+   */
+  async openUrl(options: OpenUrlOptions): Promise<OpenUrlReply> {
+    await this.requireOpenUrl()
+    const agent = { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' }
+    const reply = await this.request('open_url', defined({ bundle: options.bundle, url: options.url, agent, cap: options.cap, reuse: options.reuse, activate: options.activate || undefined }), OPEN_URL_MS)
+    if (!reply.window || typeof reply.window !== 'object') throw new ScreenRefusal('unavailable', 'the helper answered an open without the window', { retryable: false, detail: { reason: 'delivery_unknown', op: 'open_url' } })
+    return {
+      window: this.windowTold(reply.window), reused: reply.reused === true,
+      ...(typeof reply.family === 'string' ? { family: reply.family } : {}),
+      ...(typeof reply.front_restored === 'boolean' ? { frontRestored: reply.front_restored } : {}),
+      ...(reply.occluded === true ? { occluded: true as const, occludedBy: Array.isArray(reply.occludedBy) ? reply.occludedBy.filter((n: unknown) => typeof n === 'number') : [] } : {}),
+    }
   }
 
   /** A menu-only app may activate without ever appearing in the window list. */
@@ -710,9 +840,38 @@ export class HelperClient {
     }
   }
 
+  /**
+   * How an act that may not paste (`paste: false`) goes to the helper that is running. One whose hello says
+   * `act_no_paste` reads the field: it gets the act as asked and types where it would have pasted. A helper from
+   * before the field would paste all the same, so it gets the act by a method under which no released helper
+   * pastes: a `type` under `auto` goes as `event`, a `set_value` under `auto` as `ax` (the plain write, with no
+   * repair). `ax` and `event` never paste and go as asked. `foreground` has no such stand-in: there such a helper
+   * pastes a text of more than one character that holds an `@` or a letter outside ASCII and no Tab or Return (a
+   * `set_value` only since `set_value_keys`). For that text nothing is sent, and the refusal says why and names
+   * the ways that work (`reason: needs_clipboard`, not retryable); any other text goes as asked.
+   */
+  protected async prepareAct(request: ActRequest): Promise<ActRequest> {
+    if (request.paste !== false || (request.act !== 'type' && request.act !== 'set_value')) return request
+    const hello = await this.hello()
+    if (hello.capabilities?.act_no_paste === true) return request
+    const method = request.method ?? 'auto'
+    if (method === 'auto') return { ...request, method: request.act === 'type' ? 'event' : 'ax' }
+    const text = request.text ?? ''
+    const pasted = method === 'foreground' && (request.act === 'type' || hello.capabilities?.set_value_keys === true)
+      && text.length > 1 && /@|[^\x00-\x7f]/.test(text) && !/[\t\r\n]/.test(text)
+    if (!pasted) return request
+    const version = typeof hello.helper_version === 'string' ? ` (${hello.helper_version})` : ''
+    throw new ScreenRefusal('unavailable', `the running Clara Screen helper${version} pastes this text when it is sent in front (it holds an @ or a letter outside ASCII) and is older than paste: false, which would have it typed. This caller's policy does not allow the clipboard, so nothing was sent. Send it with method event (strategy event for an intent), which types it in the background, or allow the clipboard class for this caller, or update the app`, {
+      retryable: false, detail: { reason: 'needs_clipboard', ...(typeof hello.helper_version === 'string' ? { helperVersion: hello.helper_version } : {}) },
+    })
+  }
+
   async act(request: ActRequest, timeoutMs?: number): Promise<ActResult> {
-    const { settleMs, ...rest } = request
+    const { settleMs, ...rest } = await this.prepareAct(request)
+    const standsIn = rest.method !== request.method
+    const typesOver = standsIn && (await this.hello()).capabilities?.set_value_keys === true
     const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs)
+      .catch(error => { throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error })
     const blockedBy = blockedByOf(reply.blocked_by)
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
     const chromeOpened = nums(reply.chrome_opened)
@@ -735,7 +894,7 @@ export class HelperClient {
       ...(typeof reply.selected === 'boolean' ? { selected: reply.selected } : {}),
       ...(typeof reply.visible === 'boolean' ? { visible: reply.visible } : {}),
       ...(typeof reply.reason === 'string' ? { reason: reply.reason } : {}),
-      methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
+      methodUsed: String(reply.method_used ?? rest.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
       ...(reply.target_already_front === true ? { targetAlreadyFront: true } : {}),
@@ -765,6 +924,9 @@ export class HelperClient {
       ...(typeof reply.matched_menu === 'string' ? { matchedMenu: reply.matched_menu } : {}),
       ...(typeof reply.picked === 'string' ? { picked: reply.picked } : {}),
       ...(reply.repaired === true ? { repaired: true } : {}),
+      // The helper says it of text it typed where it would have pasted. A helper from before `paste: false` cannot:
+      // there it is the method that was changed to keep the pasteboard out.
+      ...(reply.paste_withheld === true || standsIn ? { pasteWithheld: true } : {}),
       raw: reply,
     }
   }

@@ -246,4 +246,27 @@ extension Runner {
     ScreenError(.failed, "\(w.app) has its keyboard focus in a password field, where a value written to \(called(info)) in a web page would go; nothing was written. Click \(called(info)) first, then send the value again",
                 retryable: false, extra: ["reason": "secure_field"])
   }
+
+  /// The refusal for a write that would go into another field of the page: the app names that field as its focus,
+  /// the field that was aimed at does not say that it has the page's focus, and the page's engine sends a written
+  /// value to the field with that focus. Nothing was written, so the other field keeps what it holds. The same
+  /// call would be stopped again, with the window in front too, so it names the click that moves the focus. Both
+  /// fields are named by role and label, never by what they hold.
+  static func focusOnAnotherField(_ w: WindowInfo, field: NodeInfo, other: NodeInfo) -> ScreenError {
+    ScreenError(.failed, "\(w.app) has its keyboard focus on \(called(other)), where a value written to \(called(field)) in a web page would go; nothing was written. Click \(called(field)) first, then send the value again",
+                retryable: false, extra: ["reason": "focus_elsewhere"])
+  }
+
+  /// The refusal for a field that turned into a password field when the keyboard, or the page's focus, was put on
+  /// it. It was named as a text field. What goes into a password field is never pasted, read back or named in a
+  /// reply, so nothing is typed or written on the strength of the earlier read, and nothing is read from it. The
+  /// focus write, the click or the press is all that went. It is called a password field and nothing else, since
+  /// its label can say whose password it is. A second look at the window shows it for what it is now.
+  static func becamePassword(written: Bool, clicked: Bool) -> ScreenError {
+    var extra: JSON = ["reason": "secure_field"]
+    if clicked { extra["focus_click"] = true }
+    let what = written ? "the field became a password field when it was pressed for the page's focus, so nothing was written to it"
+                       : "the field became a password field when it took the keyboard, so nothing was typed into it"
+    return ScreenError(.failed, "\(what). Read the window again, and send this again only if it is meant for a password field", retryable: false, extra: extra)
+  }
 }

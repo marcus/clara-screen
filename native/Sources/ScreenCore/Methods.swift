@@ -33,6 +33,11 @@ public struct ActRequest {
   public var settle: Double = 0.2
   /// Whether the target may be system chrome (the Dock, the menu bar). False keeps the act to app windows.
   public var systemChrome = true
+  /// Whether the act may put its text on the pasteboard to paste it. A `type` or a `set_value` does that on its own
+  /// for some text and some fields, and the pasteboard is the person's. False (`paste: false`) is a caller whose
+  /// policy does not allow the clipboard: the text then goes by keys wherever it would have been pasted, and the
+  /// reply says that a paste was held back (`paste_withheld`). hello says `act_no_paste` for a helper that reads it.
+  public var paste = true
 
   public static let maxText = 10_000
   static let focusNeedsTarget = "focus needs target, or method foreground to bring the window forward"
@@ -86,6 +91,8 @@ public struct ActRequest {
       a.expectedFacts = try r.require(r.object("expected_facts"), "target facts")
     }
     a.systemChrome = try r.systemChrome()
+    // Anything but a boolean is refused: a value that cannot be read must not pass for "may paste".
+    a.paste = try r.flag("paste", default: true)
     if let s = r.double("settle_ms") {
       guard s >= 0 else { throw ScreenError(.badRequest, "settle_ms is 0 or more") }
       a.settle = min(2, s / 1000)

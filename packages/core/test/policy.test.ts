@@ -472,6 +472,8 @@ test('a full config round-trips through serialize and parse', () => {
     trustTiers: { trusted: 'concurrent' },
     profiles: { careful: { ...careful, description: 'slow and steady', idleOnlyForeground: true } },
     systemChrome: true,
+    // In the order the file keeps them, which is sorted.
+    protectedHosts: ['10.0.0.0/8', 'intranet.example'],
   }
   const text = serializePolicyConfig(config)
   assert.ok(text.endsWith('\n'))
@@ -711,7 +713,7 @@ test('text that is not JSON is refused rather than read as an empty policy', () 
 test('a key the file does not take stops it: a misspelt rule has no stricter reading, only the default', () => {
   /** The refusal the file is stopped with. */
   const refused = (input: unknown): ScreenRefusal => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); return error as ScreenRefusal } return assert.fail(`read: ${JSON.stringify(input)}`) }
-  const takes = 'It takes version, defaultProfile, systemChrome, bundles, callers, trustTiers, profiles, apps'
+  const takes = 'It takes version, defaultProfile, systemChrome, bundles, callers, trustTiers, profiles, protectedHosts, apps'
   // Read loosely, each of these was the concurrent profile with nothing hidden and no warning.
   assert.deepEqual(refused({ defaultProfle: 'readonly' }).toJSON(), {
     code: 'bad_config', message: `the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`,

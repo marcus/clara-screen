@@ -407,6 +407,10 @@ public enum AXTree {
     /// The query of a read that asked for excerpts, folded and on one line. A text the line cut is then followed by
     /// the part around the match, when that lies past the cut.
     var query: String?
+    /// Measure a text against the line's room by the bytes the line shows, the text on one line. A line is first
+    /// printed by the text's own bytes, as the released helper measures it. One printed again from the bytes a
+    /// listing left over is given those bytes as the listing counts them, which is as shown (`widen`).
+    var asShown = false
   }
 
   /// A text a line shows only in part. `now` and `whole` are bytes on the line: the part shown with its ellipsis, and
@@ -462,9 +466,10 @@ public enum AXTree {
         guard flat.count > width else { return (flat, nil) }
         part = String(flat.prefix(width))
       case .bytes(let bytes):
-        if s.utf8.count > room, room <= bytes {
+        if (text.asShown ? flat : s).utf8.count > room, room <= bytes {
           // Where the line's room ends, measured as the released helper measures the value of the element a ref
-          // read asked for: in the text's own bytes.
+          // read asked for: in the text's own bytes. A text with line breaks takes fewer bytes on its line than
+          // that, so a line printed again is measured as shown, or it would cut what it has the bytes for.
           part = flattened(bounded(s, bytes: room - ellipsis))
           byRoom = true
         } else if flat.utf8.count > bytes {
@@ -514,6 +519,9 @@ public enum AXTree {
     var freeValue = false
     /// Static text in a sheet, dialog or alert: such text has a limit of its own.
     var dialog = false
+    /// The query of a read that asked for excerpts (`LineText.query`): the line was printed without the part around
+    /// its match, and gets it when the listing leaves the bytes.
+    var query: String?
     /// Prints the line again.
     var write: (LineText) -> Line
     var cuts: Int { (label == nil ? 0 : 1) + (value == nil ? 0 : 1) }
@@ -526,6 +534,10 @@ public enum AXTree {
   /// element a ref read asked for, the label an exact-name read was given, and static text in a sheet, dialog or
   /// alert while such text stays within `dialogBytes`.
   ///
+  /// Then, on a read that asked for excerpts, each line whose cut hid the query's match gets the part around it
+  /// (`match="…"`), in listing order, each only when it fits. So a search lists the same elements with excerpts as
+  /// without, and a text shown whole is never given up for one.
+  ///
   /// With `full` every other cut text then shares what is left. The shortest come first and are whole, so that as
   /// many as possible are; one too long for an equal share of what is then left is cut at that share and followed
   /// by its size.
@@ -535,6 +547,9 @@ public enum AXTree {
       if let c = l.label, !c.byRoom { texts.append((i, false, c)) }
       if let c = l.value, !c.byRoom { texts.append((i, true, c)) }
     }
+    // A line printed again is measured as shown. One the listing cut where its room ended is not: that cut stands,
+    // and the read has said so (`truncated`).
+    for i in lines.indices where lines[i].label?.byRoom != true && lines[i].value?.byRoom != true { lines[i].text.asShown = true }
     var left = max(0, spare)
     var changed: [Int] = []   // the lines to print again, the first to be given bytes first
     func show(_ t: (line: Int, value: Bool, cut: Cut), _ how: Shown) {
@@ -550,6 +565,18 @@ public enum AXTree {
       show(t, .bytes(.max))
       left -= t.cut.more
       if message { dialog += t.cut.whole }
+    }
+    for i in lines.indices {
+      guard let query = lines[i].query else { continue }
+      // What the part costs is the line with it less the line without, both as the free texts above left it.
+      var text = lines[i].text
+      let without = lines[i].write(text).text.utf8.count
+      text.query = query
+      let more = lines[i].write(text).text.utf8.count - without
+      guard more > 0, more <= left else { continue }
+      lines[i].text.query = query
+      left -= more
+      if !changed.contains(i) { changed.append(i) }
     }
     if full {
       var count = rest.count
@@ -693,11 +720,77 @@ public enum AXTree {
     dialogRoles.contains(i.role) || dialogRoles.contains(i.subrole) || webDialogSubroles.contains(i.subrole)
   }
 
-  /// Whether an element lies wholly outside the viewport a walk is clipped to. One with no frame, or an empty one,
-  /// is not placed anywhere, so it is not outside.
-  static func isOutside(_ info: NodeInfo, _ clip: CGRect?) -> Bool {
-    guard let f = info.frame, let clip else { return false }
-    return f.width > 0 && f.height > 0 && !f.intersects(clip)
+  /// A parent as the test for "in view" sees it: its role and its frame. `role` is nil for one that could not be read.
+  public struct Above {
+    public var role: String?
+    public var frame: CGRect?
+    public init(role: String?, frame: CGRect?) { self.role = role; self.frame = frame }
+    /// An element a walk has read: a popover known by its subrole is one all the same.
+    init(_ info: NodeInfo) { self.init(role: info.subrole == "AXPopover" ? "AXPopover" : info.role, frame: info.frame) }
+  }
+
+  /// Whether an element is in view: the one test a read and an act share. A read leaves out, or marks `offscreen`,
+  /// what this calls out of view, and `scroll_to` says `visible` by it.
+  ///
+  /// `above` is the element's parents, nearest first, as far as they are known. The walk up them ends at a window,
+  /// an application, or what else an element is shown in (a sheet, a dialog, a popover, a menu), and at most 64 are
+  /// looked at. `viewport` is the frame of the window. A popover the walk ends at takes its place where it has a
+  /// frame that meets it: a popover hangs over the edge of its window, and what is in it shows there. A sheet lies
+  /// on its window and can be wider than it, so what is in a sheet shows in the sheet's frame as well as in the
+  /// window's.
+  ///
+  ///   false  out of view: the frame misses the viewport, or a scroll area above it (a row its list hides, a page
+  ///          scrolled under a toolbar), or that scroll area has no extent. Or the frame is empty and the element
+  ///          is in a web page: nothing of it shows, and a browser that cuts an element's frame to what shows of
+  ///          it (Chromium) leaves one below the fold with just that
+  ///   true   in view: it meets the viewport and every parent up to the window
+  ///   nil    the frames cannot say. The element has no frame, or an empty one outside a page, where it is one its
+  ///          app does not show at all and no scroll brings up. Or one of the parents could not be read, or they
+  ///          end before a window. Or the frame misses a parent that is not a scroll area (a box on a page that
+  ///          clips its rows and one that lets them show past its edge read the same). Or it is a point thick or
+  ///          thinner, which is what a browser that clips its own frames reports for an element its list hides,
+  ///          and what a rule across a page is.
+  ///
+  /// Only `false` is out of view. A read lists what is `nil` as it lists what is `true`, but for an empty frame,
+  /// which it never lists.
+  public static func inView<S: Sequence>(_ frame: CGRect?, viewport: CGRect, above: S) -> Bool? where S.Element == Above {
+    guard let f = frame else { return nil }
+    guard f.width > 0, f.height > 0 else {
+      var looked = 0
+      for parent in above {
+        looked += 1
+        if looked > 64 { break }
+        guard let role = parent.role else { continue }
+        if role == "AXWebArea" { return false }
+        if role == "AXWindow" || role == "AXApplication" || surfaceRoles.contains(role) { break }
+      }
+      return nil
+    }
+    var shownIn = viewport
+    var sheet: CGRect?   // the frame of the sheet the element is in, where that says more than the window's
+    var sure = min(f.width, f.height) > 1
+    var top = false   // the walk reached the window, or what else the element is shown in
+    var looked = 0
+    for parent in above {
+      looked += 1
+      if looked > 64 { break }
+      guard let role = parent.role else { sure = false; continue }
+      if role == "AXWindow" || role == "AXApplication" || surfaceRoles.contains(role) {
+        top = true
+        if let pf = parent.frame, !pf.isEmpty, pf.intersects(viewport) {
+          if role == "AXPopover" { shownIn = pf } else if role == "AXSheet" { sheet = pf }
+        }
+        break
+      }
+      guard let pf = parent.frame else { sure = false; continue }
+      if role == "AXScrollArea" {
+        if pf.isEmpty || !f.intersects(pf) { return false }
+      } else if !pf.isEmpty, !f.intersects(pf) {
+        sure = false
+      }
+    }
+    guard f.intersects(shownIn) || (sheet.map { f.intersects($0) } ?? false) else { return false }
+    return sure && top ? true : nil
   }
 
   /// A popover attached to this tree may extend beyond its host. Only that branch
@@ -789,6 +882,12 @@ public enum AXTree {
       && i.actions.allSatisfy { structuralActions.contains($0) }
   }
 
+  /// An element an act goes to: one with an action of its own beyond scrolling to it and its context menu, or a
+  /// text field.
+  static func takesInput(_ i: NodeInfo) -> Bool {
+    textRoles.contains(i.role) || i.actions.contains { !structuralActions.contains($0) }
+  }
+
   /// A static text or heading child whose label simply repeats its listed parent's label (WebKit puts an AXHeading
   /// and AXStaticText inside nearly every AXLink and AXTextField), carrying no distinct value or action of its own.
   public static func isRedundantChild(_ i: NodeInfo, parentLabel: String?) -> Bool {
@@ -800,22 +899,24 @@ public enum AXTree {
   }
 
   /// Walks from `root`, giving each listed element a ref through `ref`. `clip` is the window's frame in global points;
-  /// elements entirely outside it are skipped with their subtree and counted (`Result.offscreen`), or with
-  /// `Options.offscreen` listed with the mark `offscreen` on their line. `surface` is an open menu the app shows outside the
+  /// elements out of view (`inView`: outside it, or outside a scroll area above them) are skipped with their subtree
+  /// and counted (`Result.offscreen`), or with `Options.offscreen` listed with the mark `offscreen` on their line.
+  /// `above` is the parents of `root`, nearest first, for a read that starts below the window: what hides the root
+  /// hides it in a read by its ref too. `surface` is an open menu the app shows outside the
   /// window's tree (a context menu hangs off the application): it is read first, unclipped, with up to half the bytes,
   /// and listed after the window under an `open menu:` line. `surfaces` are what is open over the window (sheets,
   /// dialogs, popovers, menus): they lead the text under an `open surfaces:` line, so a modal overlay is never missed.
   public static func render<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, maxDepth: Int,
                                          options: Options = Options(), surface: S.Element? = nil, surfaces: [S.Element] = [],
-                                         ref: (S.Element) -> String) -> Result {
+                                         above: [Above] = [], ref: (S.Element) -> String) -> Result {
     render(root: root, source: source, clip: clip, maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface,
-           surfaces: surfaces) { e, _ in ref(e) }
+           surfaces: surfaces, above: above) { e, _ in ref(e) }
   }
 
   /// As above, with each listed element's info passed to `ref`, so a ref table can record its role and label.
   public static func render<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, maxDepth: Int,
                                          options: Options = Options(), surface: S.Element? = nil, surfaces: [S.Element] = [],
-                                         ref: (S.Element, NodeInfo) -> String) -> Result {
+                                         above: [Above] = [], ref: (S.Element, NodeInfo) -> String) -> Result {
     let scoped = options.includeRoot
     // Open surfaces first: a few short lines, at most a quarter of the bytes.
     var head = "", surfaceList: [(ref: String, info: NodeInfo)] = []
@@ -853,7 +954,7 @@ public enum AXTree {
     // A skeleton with nothing but its root line falls through to the ordinary read below.
     var skeletonCuts: [CutLine] = []
     if options.skeleton, var res = renderSkeleton(root: root, source: source, clip: clip, maxBytes: max(0, maxBytes - head.utf8.count),
-                                                  options: options, cuts: &skeletonCuts, ref: ref) {
+                                                  options: options, above: above, cuts: &skeletonCuts, ref: ref) {
       // Its own notes are part of its text already, after its lines.
       let all = headCuts + skeletonCuts.map { var l = $0; l.start += head.utf8.count; return l }
       (res.text, res.clipped, _) = finish(head + res.text, all, tail: "")
@@ -896,15 +997,31 @@ public enum AXTree {
       if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count, cuts.count)) }
       out += line
     }
+    // The elements the walk is under, the root's first: with `above`, the parents of the one it is looking at.
+    var under: [Above] = []
+    /// Out of view, by the one test for it. A walk with no clip (a menu bar, an open menu) has no view to be out of.
+    func isAway(_ info: NodeInfo) -> Bool {
+      guard let clip else { return false }
+      let parents = sequence(state: 0) { (i: inout Int) -> Above? in
+        defer { i += 1 }
+        if i < under.count { return under[under.count - 1 - i] }
+        return i - under.count < above.count ? above[i - under.count] : nil
+      }
+      return inView(info.frame, viewport: clip, above: parents) == false
+    }
     func walk(_ e: S.Element, _ info: NodeInfo, depth: Int, raw: Int, indent: Int, limit: Int, parentLabel: String?, context: String?) {
       if stopped || capHit { return }
       visited += 1
       if visited > nodeLimit { truncated = true; stopped = true; nodeHit = true; return }
       if options.expired() { truncated = true; stopped = true; timedOut = true; return }
       if depth > maxDepth || raw > maxRawDepth { return }
-      // Outside the viewport: a clipped walk counts it and goes no further, an offscreen one marks its line.
-      let away = isOutside(info, clip)
-      if away, !options.offscreen {
+      // Out of view: a clipped walk counts it and goes no further, an offscreen one marks its line.
+      let away = isAway(info)
+      // An empty frame: nothing of the element shows, so it is not listed, and what is under it is read all the
+      // same (a box with no height holds what shows past it). In a page it is out of view by the one test: a read
+      // counts it there when it would have listed it, and an offscreen read lists it.
+      let empty = info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false
+      if away, !empty, !options.offscreen {
         // A page that is out of view is a page all the same: counted, and the window is not said to have none.
         let page = info.role == "AXWebArea"
         if page { webAreas += 1 }
@@ -912,16 +1029,23 @@ public enum AXTree {
         return
       }
       if isSeparator(info) { return }
+      under.append(Above(info))
+      defer { under.removeLast() }
       let inheritedClip = clip
       clip = childClip(info, in: inheritedClip)
       defer { clip = inheritedClip }
-      let zero = !options.allowZeroFrame && (info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
-      let show: Bool
-      if zero { show = false }
-      else if options.webOnly && !inWeb { show = false }
-      else if depth == 0 && raw == 0 { show = options.includeRoot && (!filtering || options.matches(info)) }
-      else if filtering { show = options.matches(info) }
-      else { show = listedInTree(info, parentLabel: parentLabel) }
+      let zero = !options.allowZeroFrame && empty
+      let cut = zero && away
+      let listable: Bool
+      if zero && !cut { listable = false }
+      else if options.webOnly && !inWeb { listable = false }
+      else if depth == 0 && raw == 0 { listable = options.includeRoot && (!filtering || options.matches(info)) }
+      // A search leaves out the text that only repeats the name of the listed element it is in, when that element
+      // is the one to act on: the text inside a link that matched takes no press, so the link alone is the match.
+      else if filtering { listable = options.matches(info) && !isRedundantChild(info, parentLabel: parentLabel) }
+      else { listable = listedInTree(info, parentLabel: parentLabel) }
+      if cut, listable, !options.offscreen { outside += 1 }
+      let show = listable && (!cut || options.offscreen)
       var nextIndent = indent
       var listed: String?
       if show && counting {
@@ -936,7 +1060,8 @@ public enum AXTree {
         }
         // Every line is the released helper's: a label and a value from their start, cut at the listing width. The
         // element a ref read asked for shows its value whole within the bytes, as it always did.
-        var text = LineText(room: requested ? limit - out.utf8.count : .max, requested: requested, query: needle)
+        // Printed without the part around a query's match: that comes from the bytes the listing leaves (`widen`).
+        var text = LineText(room: requested ? limit - out.utf8.count : .max, requested: requested)
         if requested { text.value = .bytes(.max) }
         var l = write(text)
         if requested, out.utf8.count + l.text.utf8.count > limit {
@@ -958,10 +1083,10 @@ public enum AXTree {
             let message = inDialog && info.role == "AXStaticText"
             cuts.append(CutLine(start: start, length: l.text.utf8.count, text: text, label: l.label, value: l.value,
                                 freeLabel: requested || options.exactName != nil || message, freeValue: message, dialog: message,
-                                write: write))
+                                query: needle, write: write))
           }
           if options.exactName != nil { matchRef = r }
-          if let f = info.frame { marks.append((r, f)) }
+          if let f = info.frame, !cut { marks.append((r, f)) }
         }
       }
       // Nothing inside a password field is read: some put its characters in child text.
@@ -995,7 +1120,9 @@ public enum AXTree {
         }
         return
       }
-      let childParentLabel = nextParentLabel(info, shown: show, parentLabel: parentLabel)
+      // In a search the name goes down only from a match that can be acted on (a link, a button, a field): a
+      // heading that repeats its page's title is a match of its own, as it was.
+      let childParentLabel = nextParentLabel(info, shown: show && (!filtering || takesInput(info)), parentLabel: parentLabel)
       let childContext = contextName(info) ?? context
       let cap = !filtering && options.capCollections && collectionRoles.contains(info.role)
       let childLimit = cap ? min(limit, out.utf8.count + Int(Double(maxBytes) * options.collectionShare)) : limit
@@ -1234,17 +1361,30 @@ public enum AXTree {
   /// where a count alone gives nothing to act on and the ordinary read fits. No ref is given out then.
   /// `cuts` gets the lines that cut a text; the caller counts them and says so after this text (`render`).
   static func renderSkeleton<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, options: Options,
-                                          cuts: inout [CutLine], ref: (S.Element, NodeInfo) -> String) -> Result? {
+                                          above: [Above] = [], cuts: inout [CutLine], ref: (S.Element, NodeInfo) -> String) -> Result? {
     typealias Entry = SkeletonEntry<S.Element>
     let unansweredBefore = source.unanswered
     var entries: [Entry] = []
     var visited = 1
     let flags = SkeletonFlags()
     var seen: Set<S.Element> = [root]
+    // As in `render`: the elements the walk is under, and the one test for what is out of view.
+    var under: [Above] = []
+    func isAway(_ info: NodeInfo, _ clip: CGRect?) -> Bool {
+      guard let clip else { return false }
+      let parents = sequence(state: 0) { (i: inout Int) -> Above? in
+        defer { i += 1 }
+        if i < under.count { return under[under.count - 1 - i] }
+        return i - under.count < above.count ? above[i - under.count] : nil
+      }
+      return inView(info.frame, viewport: clip, above: parents) == false
+    }
     func walk(_ e: S.Element, _ info: NodeInfo, raw: Int, level: Int, parentLabel: String?, inheritedClip: CGRect?) -> (Int, Int) {
       let clip = childClip(info, in: inheritedClip)
       var total = 0, actionable = 0
       if raw + 1 > maxRawDepth || info.secure || flags.stopped { return (0, 0) }
+      under.append(Above(info))
+      defer { under.removeLast() }
       // Large collections (e.g. a 5,000-row table) are sampled lazily through visibleRows or one page instead of
       // reading every row's AXInfo up front; unread rows still count toward the container's total.
       let children: [S.Element]
@@ -1282,15 +1422,21 @@ public enum AXTree {
         visited += 1
         if visited > maxNodes { flags.stopped = true; break }
         if options.expired() { flags.stopped = true; flags.timedOut = true; break }
-        let away = isOutside(ci, clip)
-        if away, !options.offscreen { flags.outside += 1; continue }
+        let away = isAway(ci, clip)
+        // As in `render`: an empty frame is not listed and what is under it is read; in a page it is out of view.
+        let empty = ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false
+        if away, !empty, !options.offscreen { flags.outside += 1; continue }
         if isSeparator(ci) { continue }
-        let zero = !options.allowZeroFrame && (ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
-        let shown = !zero && listedInTree(ci, parentLabel: parentLabel)
+        let zero = !options.allowZeroFrame && empty
+        let cut = zero && away
+        let hidden = zero && !(cut && options.offscreen)
+        let listable = (!zero || cut) && listedInTree(ci, parentLabel: parentLabel)
+        if cut, listable, !options.offscreen { flags.outside += 1 }
+        let shown = !hidden && listable
         if shown { total += 1; if isActionable(ci) { actionable += 1 } }
         // A count goes no further into the Apple menu than a listing does (see `collapseAppleMenu`).
         if options.collapseAppleMenu, isAppleMenu(ci) { continue }
-        let container = !zero && isSkeletonContainer(ci)
+        let container = !hidden && isSkeletonContainer(ci)
         var index: Int?
         if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1, away: away)) }
         let (t, a) = walk(c, ci, raw: raw + 1, level: container ? level + 1 : level,
@@ -1334,7 +1480,7 @@ public enum AXTree {
                             freeLabel: requested, write: write))
       }
       out += l.text; refs += 1
-      if let f = info.frame { marks.append((r, f)) }
+      if let f = info.frame, !(away && f.isEmpty) { marks.append((r, f)) }
     }
     let body = out
     if left > 0 { out += "… \(left) more container\(left == 1 ? "" : "s"); read one by ref or raise maxBytes\n" }

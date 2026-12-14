@@ -299,6 +299,28 @@ test('the newest picture a caller took of a window is found by time, among live 
   assert.deepEqual([shots.newest('a', 7), shots.newest('b', 7)?.id], [undefined, 'theirs'])
 })
 
+test('a picture taken after an act is the first to go from a full index, in memory and in the file, and is nobody\'s newest', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shots-'))
+  const store = () => new Shots({ max: 3, path: join(dir, 'shots.json'), now: () => 1_000 })
+  try {
+    const shots = store()
+    shots.add(shot({ id: 'look', at: 900 }))
+    for (const [i, id] of ['after1', 'after2', 'after3'].entries()) shots.add(shot({ id, at: 910 + i, after: true }))
+    // The look a caller still aims by outlives the pictures taken since, and it is the one its points are read off.
+    assert.deepEqual([shots.size, shots.get('look').id, shots.newest('a', 7)?.id], [3, 'look', 'look'])
+    assert.throws(() => shots.get('after1'), refused('no_shot'))
+    // The next process reads the same from the file, and knows which pictures were taken after an act.
+    const next = store()
+    assert.deepEqual([next.get('look').id, next.get('after3').after, next.newest('a', 7)?.id], ['look', true, 'look'])
+    assert.throws(() => next.get('after1'), refused('no_shot'))
+    // With none of those left, looks go oldest first, as they did.
+    for (const id of ['look2', 'look3', 'look4']) shots.add(shot({ id, at: 950 }))
+    assert.deepEqual([shots.size, shots.get('look4').id, shots.newest('a', 7)?.id === 'look'], [3, 'look4', false])
+    assert.throws(() => shots.get('look'), refused('no_shot'))
+    assert.throws(() => shots.get('after3'), refused('no_shot'))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('a scroll marks the window shots of its window as showing content that has moved, and no other picture', () => {
   const shots = new Shots({ now: () => 1_000 })
   for (const s of [shot({ id: 'mine' }), shot({ id: 'theirs', caller: 'b' }), shot({ id: 'elsewhere', window: 8 }), shot({ id: 'screen', kind: 'display', display: 1, window: undefined })]) shots.add(s)

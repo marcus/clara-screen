@@ -43,7 +43,8 @@ const TREE = [
 /** A desktop that is not there: windows, trees and acts are scripted, and everything asked of it is remembered. */
 class Desktop implements HelperPort {
   calls: { op: string; fields: Record<string, any> }[] = []
-  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true } }
+  /** A helper that reads `paste: false` on an act, as every one since the field does. A test of one from before it takes `act_no_paste` away. */
+  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true, act_no_paste: true } }
   windows: Record<string, unknown>[] = [
     { window: MAIL, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true },
     { window: NOTES, pid: 2, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 100, y: 100, width: 600, height: 400 }, onscreen: true },
@@ -1169,7 +1170,8 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   for (const reply of [{ method_used: 'ax', fallback: 'selected_text' }, { method_used: 'event', fallback: 'events' }, { method_used: 'ax_menu', fallback: 'paste' }]) {
     const mended = wire(setup(), '', (f, field) => { field.value = f.text; return { ...reply, effect: 'no_effect' } })
     const set = await mended.router.setField(MAIL, 'Subject', 'Ada Harbour')
-    assert.deepEqual([set.ok, set.detail, mended.desktop.acts(), mended.reads()], [true, { methodUsed: reply.method_used, effect: 'changed', ref: 'e5' }, ['set_value:auto'], 1], reply.fallback)
+    // A text that went in by a paste says so, beside the method: the pasteboard is the person's.
+    assert.deepEqual([set.ok, set.detail, mended.desktop.acts(), mended.reads()], [true, { methodUsed: reply.method_used, ...(reply.fallback === 'paste' ? { pasted: true } : {}), effect: 'changed', ref: 'e5' }, ['set_value:auto'], 1], reply.fallback)
   }
 
   // Pinned to accessibility there is no other route, so the answer is the miss: in words, with lengths, never the text.
@@ -1306,7 +1308,7 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   // router builds from that act keeps what the act said about the pasteboard, as the act's own result would.
   const pastes = wire(setup(), '5.00', () => ({ method_used: 'ax_menu', fallback: 'paste', effect: 'no_effect', clipboard_changed: true, restoration: 'restored' }))
   const lost = await pastes.router.setField(MAIL, 'Subject', '5')
-  assert.deepEqual([lost.ok, lost.error?.code, lost.error?.detail], [false, 'unavailable', { reason: 'delivery_unknown', methodUsed: 'ax_menu', ref: 'e5', restoration: 'restored', clipboardChanged: true }])
+  assert.deepEqual([lost.ok, lost.error?.code, lost.error?.detail], [false, 'unavailable', { reason: 'delivery_unknown', methodUsed: 'ax_menu', ref: 'e5', restoration: 'restored', clipboardChanged: true, pasted: true }])
   assert.match(lost.error!.message, /^The text was pasted, and the field reads as it did before\. /)
   // The foreground route pastes a text that keys would not type as it is. That is told as a paste too.
   const front = wire(setup(), '', f => {
@@ -1316,7 +1318,7 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   })
   const mailed = await front.router.setField(MAIL, 'Subject', 'ada@harbour.example')
   assert.deepEqual([mailed.ok, mailed.error?.detail, mailed.triedBackends],
-    [false, { reason: 'delivery_unknown', methodUsed: 'foreground', ref: 'e5', restoration: 'restored', clipboardChanged: true }, ['ax', 'window_event', 'foreground']])
+    [false, { reason: 'delivery_unknown', methodUsed: 'foreground', ref: 'e5', restoration: 'restored', clipboardChanged: true, pasted: true }, ['ax', 'window_event', 'foreground']])
   assert.match(mailed.error!.message, /^The text was pasted, and the field reads as it did before\. /)
   // An attempt that touched the pasteboard says so in its own entry, since another route can end the intent.
   const staged = wire(setup(), '', (f, field) => {
@@ -1423,7 +1425,7 @@ test('set_field replaces by keys where the helper can, and stops when a value we
   // ignored again, so the helper does not call it retryable; one up to 0.2.2 did, and is read the same way.
   const ignoring = (refusal: () => ScreenRefusal) => {
     const made = sessionFor()
-    made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+    made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true, act_no_paste: true } }
     let held = ''
     const request = made.desktop.request.bind(made.desktop)
     made.desktop.request = async (op, fields) => {
@@ -2282,7 +2284,7 @@ test('keys that a dialog of the app holds back end set_field and choose as block
   // text by keys as a set_value. Either is held back, and the intent ends there under the code `blocked`.
   for (const replaces of [false, true]) {
     const a = sessionFor()
-    if (replaces) a.desktop.hello = { ...a.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+    if (replaces) a.desktop.hello = { ...a.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true, act_no_paste: true } }
     a.desktop.onAct = f => { if (f.method === 'auto') throw readOnly(); throw f.method === 'foreground' ? heldInFront() : held() }
     const ended = await a.session.intent(alice, field)
     await a.session.close()
@@ -3187,6 +3189,251 @@ test('a weak match in view does not hide the element of that very name below the
   assert.deepEqual(reads(old), [false])
 })
 
+test('a text of the very name in view does not hide the control of that name below the fold: only a control of the name settles it in view', async () => {
+  const far = (view: string[], below: string[]) => {
+    const rig = setup()
+    const top = ['e1 AXWindow "Orders"', ...view].join('\n')
+    rig.desktop.tree = (_window, f) => f.offscreen ? [top, ...below].join('\n') : top
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return rig
+  }
+  const reads = (rig: ReturnType<typeof far>) => rig.desktop.of('ax_tree').map(t => t.offscreen ?? false)
+  const acts = (rig: ReturnType<typeof far>) => rig.desktop.of('act').map(x => [x.act, x.name, x.target.ref])
+  const button = '  e40 AXButton "Send order" press offscreen @20,860 120×24'
+
+  // In view a text that says the name, below the fold the button of that name. In one view the button is what the
+  // name means, and the fold between them changes nothing about that.
+  for (const said of ['  e3 AXStaticText "Send order" @20,60 160×24', '  e3 AXHeading "Send order" @20,60 160×24', '  e3 AXImage "Send order" @20,60 160×24', '  e3 AXGroup "Send order" @20,60 160×24', '  e3 AXRow "Send order" @20,60 160×24']) {
+    const a = far([said], [button])
+    const hit = await a.router.click(MAIL, 'Send order')
+    assert.deepEqual([hit.ok, hit.backendUsed, hit.detail?.ref, hit.detail?.offscreen, hit.detail?.scrolledIntoView], [true, 'ax', 'e40', true, true], said)
+    assert.deepEqual(reads(a), [false, true], said)
+    assert.deepEqual(acts(a), [['action', 'scroll_to', 'e40'], ['press', undefined, 'e40']], said)
+  }
+  // A window of that title does not hide it either.
+  const titled = setup()
+  titled.desktop.tree = (_window, f) => f.offscreen ? ['e1 AXWindow "Send order"', button].join('\n') : 'e1 AXWindow "Send order"'
+  titled.desktop.outside = 5
+  titled.desktop.hello = { ...titled.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  titled.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+  assert.equal((await titled.router.click(MAIL, 'Send order')).detail?.ref, 'e40')
+
+  // A field of the name below the fold is what the name means when a value is set, whatever labels say it in view.
+  const b = far(['  e3 AXStaticText "Berth" @20,60 60×24'], ['  e31 AXTextField "Berth" value="" offscreen @90,900 300×24'])
+  const set = await b.router.setField(MAIL, { name: 'Berth' }, '12')
+  assert.deepEqual([set.ok, set.detail?.ref, set.detail?.offscreen, set.detail?.scrolledIntoView], [true, 'e31', true, true])
+  assert.deepEqual(acts(b), [['action', 'scroll_to', 'e31'], ['set_value', undefined, 'e31']])
+
+  // What is no control does not take the place of the text in view: another text of that name, a row of it, or a
+  // control that only holds the words. The answer in view stands, after the one look.
+  const text = '  e3 AXStaticText "Send order" @20,60 160×24'
+  for (const there of ['  e41 AXStaticText "Send order" offscreen @20,860 120×24', '  e41 AXRow "Send order" offscreen @20,860 120×24', '  e41 AXButton "Send order now" press offscreen @20,860 160×24']) {
+    const c = far([text], [there])
+    const near = await c.router.click(MAIL, 'Send order')
+    assert.deepEqual([near.ok, near.detail?.ref, 'offscreen' in near.detail!], [true, 'e3', false], there)
+    assert.deepEqual(reads(c), [false, true], there)
+    assert.deepEqual(acts(c), [['press', undefined, 'e3']], there)
+  }
+
+  // Two buttons of the name below the fold are not one element. They are the candidates, and the text is not pressed in their place.
+  const twin = '  e44 AXButton "Send order" press offscreen @20,1460 120×24'
+  const d = far([text], [button, twin])
+  const two = await d.router.click(MAIL, 'Send order')
+  assert.deepEqual([two.ok, two.error?.code, two.error?.message], [false, 'not_found', '2 AXButton elements match "Send order". Aim at one by its ref.'])
+  assert.deepEqual(two.error?.detail, { matches: 2, candidates: [button.trim(), twin.trim()], offscreen: true })
+  assert.equal(d.desktop.of('act').length, 0)
+
+  // A control of the name in view settles it, as before: nothing is read past it.
+  for (const control of ['  e3 AXButton "Send order" press @20,60 160×24', '  e3 AXLink "Send order" press @20,60 160×24', '  e3 AXMenuButton "Send order" press @20,60 160×24']) {
+    const e = far([control, text.replace('e3', 'e4')], [button])
+    const near = await e.router.click(MAIL, 'Send order')
+    assert.deepEqual([near.ok, near.detail?.ref, 'offscreen' in near.detail!], [true, 'e3', false], control)
+    assert.deepEqual(reads(e), [false], control)
+  }
+  // And a window with nothing outside its visible part is read once, text or not.
+  const whole = far([text], [])
+  whole.desktop.outside = 0
+  assert.equal((await whole.router.click(MAIL, 'Send order')).detail?.ref, 'e3')
+  assert.deepEqual(reads(whole), [false])
+})
+
+test('one match in a read past the view that was cut short is not one element: it is a candidate, and nothing is acted on', async () => {
+  const far = (view: string[], below: string[], cut: Record<string, unknown> = { truncated: true }) => {
+    const rig = setup()
+    const top = ['e1 AXWindow "Orders"', ...view].join('\n')
+    const page = (f: Record<string, any>) => f.offscreen ? [top, ...below].join('\n') : top
+    // The read past the view stopped at a limit: the bytes, the element count, or the time.
+    const request = rig.desktop.request.bind(rig.desktop)
+    rig.desktop.request = async (op, fields = {}) => {
+      const reply = await request(op, fields)
+      return op === 'ax_tree' && (fields as Record<string, any>).offscreen ? { ...reply, ...cut } : reply
+    }
+    rig.desktop.tree = (_window, f) => page(f)
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return rig
+  }
+  const button = '  e40 AXButton "Send order" press offscreen @20,860 120×24'
+
+  // Nothing in view, one button of the name in what the cut read listed. A second one may lie in what it left out.
+  for (const cut of [{ truncated: true }, { truncated: true, timed_out: true }, { timed_out: true }]) {
+    const a = far([], [button], cut)
+    const one = await a.router.click(MAIL, 'Send order')
+    assert.deepEqual([one.ok, one.error?.code, one.triedBackends], [false, 'not_found', []], JSON.stringify(cut))
+    assert.equal(one.error?.message, '1 or more AXButton elements match "Send order". Aim at one by its ref.')
+    assert.deepEqual(one.error?.detail, { matches: 1, truncated: true, candidates: [button.trim()], offscreen: true })
+    assert.equal(a.desktop.of('act').length, 0, 'nothing is scrolled and nothing is pressed')
+    // Its ref is the way on.
+    assert.equal((await a.router.click(MAIL, { ref: 'e40' })).ok, true)
+    assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.target.ref]), [['press', 'e40']])
+  }
+
+  // The same over a weak match in view, and over a text of the name in view: neither is pressed in its place.
+  for (const view of ['  e3 AXButton "Send order later" press @20,60 160×24', '  e3 AXStaticText "Send order" @20,60 160×24']) {
+    const b = far([view], [button])
+    const over = await b.router.click(MAIL, 'Send order')
+    assert.deepEqual([over.ok, over.error?.code, over.error?.detail?.matches, over.error?.detail?.truncated, over.error?.detail?.offscreen], [false, 'not_found', 1, true, true], view)
+    assert.equal(b.desktop.of('act').length, 0, view)
+  }
+  // Several are counted as what was seen of them, and a role alone is answered the same way.
+  const twin = '  e44 AXButton "Send order" press offscreen @20,1460 120×24'
+  const c = far([], [button, twin])
+  assert.equal((await c.router.click(MAIL, 'Send order')).error?.message, '2 or more AXButton elements match "Send order". Aim at one by its ref.')
+  assert.equal((await c.router.click(MAIL, { role: 'AXButton' })).error?.message, '2 or more elements have role AXButton. Aim at one by its ref, or add a name.')
+
+  // A cut read that offers nothing better leaves the answer in view as it was: it is not what the name was taken from.
+  const d = far(['  e3 AXButton "Send order later" press @20,60 160×24'], ['  e41 AXButton "Send order form" press offscreen @20,900 160×24'])
+  const weak = await d.router.click(MAIL, 'Send order')
+  assert.deepEqual([weak.ok, weak.detail?.ref, 'offscreen' in weak.detail!], [true, 'e3', false])
+  // And a whole read past the view is believed, as before.
+  const e = far([], [button], {})
+  const hit = await e.router.click(MAIL, 'Send order')
+  assert.deepEqual([hit.ok, hit.detail?.ref, hit.detail?.offscreen, hit.detail?.scrolledIntoView], [true, 'e40', true, true])
+})
+
+test('an element that stays out of view when asked to scroll there is not acted on by its name: the refusal has its line and its ref, and the ref still reaches it', async () => {
+  // A page parks what a person is not meant to see where no scroll reaches it (`left: -9999px`): a skip link, a
+  // field that traps scripts. The app takes the scroll, and the helper says the element is still outside the window.
+  const far = (below: string[], view: string[] = [], visible: boolean | 'unsaid' = false, effect = 'no_effect') => {
+    const rig = sessionFor()
+    const top = ['e1 AXWindow "Orders"', ...view].join('\n')
+    rig.desktop.tree = (_window, f) => f.offscreen ? [top, ...below].join('\n') : top
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { effect, ...(visible === 'unsaid' ? {} : { visible }) } : {}) })
+    const router = new IntentRouter(rig.registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+    return { ...rig, router }
+  }
+  const acts = (rig: ReturnType<typeof far>) => rig.desktop.of('act').map(x => [x.act, x.name, x.target.ref])
+  const said = (name: string, ref: string) => `${JSON.stringify(name)} is ${ref}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. If it is the one meant, act on it by its ref.`
+  const link = '  e40 AXLink "Skip to fares" press offscreen @-9999,120 160×24'
+  const away = (line: string) => ({ reason: 'out_of_view', matches: 1, candidates: [line.trim()], ref: line.trim().split(' ')[0], offscreen: true, scrolledIntoView: false })
+
+  // By name, on every route that reads the tree: asked to scroll, and nothing after that.
+  for (const strategy of ['auto', 'ax', 'event', 'foreground'] as const) {
+    const a = far([link])
+    const refused = await a.router.click(MAIL, 'Skip to fares', { strategy })
+    assert.deepEqual([refused.ok, refused.error?.code, refused.error?.retryable, refused.triedBackends.length, refused.backendUsed], [false, 'not_found', false, 1, undefined], strategy)
+    assert.equal(refused.error?.message, said('Skip to fares', 'e40'), strategy)
+    assert.deepEqual(refused.error?.detail, away(link), strategy)
+    assert.deepEqual(acts(a), [['action', 'scroll_to', 'e40']], strategy)
+    // The ref in the refusal is the way on: no lookup, no scroll, and the press goes to the element where it is.
+    a.desktop.calls = []
+    const pressed = await a.router.click(MAIL, { ref: 'e40' })
+    assert.deepEqual([pressed.ok, pressed.backendUsed, 'offscreen' in pressed.detail!], [true, 'ax', false], strategy)
+    assert.deepEqual([a.desktop.of('ax_tree').length, acts(a)], [0, [['press', undefined, 'e40']]], strategy)
+    await a.session.close()
+  }
+
+  // A field parked the same way is not written into.
+  const trap = '  e41 AXTextField "Website" value="" offscreen @-9999,300 240×24'
+  const b = far([trap])
+  const unset = await b.router.setField(MAIL, { name: 'Website' }, 'https://ferry.example')
+  assert.deepEqual([unset.ok, unset.error?.code, unset.error?.retryable, unset.error?.message], [false, 'not_found', false, said('Website', 'e41')])
+  assert.deepEqual(unset.error?.detail, away(trap))
+  assert.deepEqual(acts(b), [['action', 'scroll_to', 'e41']])
+  await b.session.close()
+
+  // The very name parked, and in view a button that only holds the words: neither is pressed for the name.
+  const c = far(['  e42 AXButton "Subscribe" press offscreen @-9999,300 160×24'], ['  e3 AXButton "Subscribe to updates" press @20,60 200×24'])
+  const neither = await c.router.click(MAIL, 'Subscribe')
+  assert.deepEqual([neither.ok, neither.error?.detail?.reason, neither.error?.detail?.ref], [false, 'out_of_view', 'e42'])
+  assert.deepEqual(acts(c), [['action', 'scroll_to', 'e42']])
+  await c.session.close()
+
+  // An exact name, on an intent and on an act, is answered the same way.
+  const d = far([link])
+  const exact = await d.router.click(MAIL, { exactName: 'Skip to fares', role: 'AXLink' })
+  assert.deepEqual([exact.ok, exact.error?.code, exact.error?.retryable, exact.error?.message], [false, 'not_found', false, said('Skip to fares', 'e40')])
+  assert.deepEqual(exact.error?.detail, away(link))
+  d.desktop.calls = []
+  await assert.rejects(d.session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'Skip to fares', role: 'AXLink' } }), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.deepEqual([error.code, error.retryable, error.message], ['stale_ref', false, said('Skip to fares', 'e40')])
+    assert.deepEqual(error.detail, { window: MAIL, ...away(link) })
+    return true
+  })
+  assert.deepEqual(acts(d), [['action', 'scroll_to', 'e40']])
+  // Its ref reaches it there too.
+  const byRef = await d.session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e40' } })
+  assert.deepEqual([byRef.error, 'offscreen' in byRef, acts(d).at(-1)], [undefined, false, ['press', undefined, 'e40']])
+  // A role alone that one element out of view has is named by its role.
+  d.desktop.calls = []
+  const role = await d.router.click(MAIL, { role: 'AXLink' })
+  assert.equal(role.error?.message, said('x', 'e40').replace('"x" is e40', 'The one AXLink element is e40'))
+  await d.session.close()
+
+  // Where the frames cannot say whether it is in view, the helper says nothing about it and the act goes on as it
+  // did, with the word that it is not known to be in view. So does one that cannot scroll itself (see above).
+  const e = far([link], [], 'unsaid')
+  const unsure = await e.router.click(MAIL, 'Skip to fares')
+  assert.deepEqual([unsure.ok, unsure.detail?.ref, unsure.detail?.offscreen, unsure.detail?.scrolledIntoView], [true, 'e40', true, false])
+  assert.deepEqual(acts(e), [['action', 'scroll_to', 'e40'], ['press', undefined, 'e40']])
+  await e.session.close()
+
+  // One that moved when asked and is not in view yet is on its way: a page that scrolls slowly takes longer than the
+  // helper waits for it. A scroll does reach it, so it is not taken for parked, and the act goes to it where it is.
+  const m = far(['  e43 AXButton "Send order" press offscreen @20,1800 160×24'], [], false, 'changed')
+  const late = await m.router.click(MAIL, 'Send order')
+  assert.deepEqual([late.ok, late.detail?.ref, late.detail?.offscreen, late.detail?.scrolledIntoView], [true, 'e43', true, false])
+  assert.deepEqual(acts(m), [['action', 'scroll_to', 'e43'], ['press', undefined, 'e43']])
+  await m.session.close()
+
+  // Under a target policy nothing is scrolled, so nothing is known about where it would end up: the act is put to
+  // the person who approves it, as before.
+  const g = far([link])
+  const guarded = await g.router.run({ verb: 'click', window: MAIL, target: { name: 'Skip to fares' } }, { guarded: true })
+  assert.deepEqual([guarded.ok, guarded.detail?.offscreen, guarded.detail?.scrolledIntoView], [true, true, false])
+  assert.deepEqual(g.desktop.acts(), ['press:ax'])
+  await g.session.close()
+})
+
+test('a scroll into view that the app took makes earlier pictures of the window stale, whether or not the element is in view now', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  for (const [visible, stale] of [[true, true], [false, true], [undefined, true], ['cannot', false]] as const) {
+    const rig = sessionFor()
+    rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n${below}` : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => {
+      if (f.name !== 'scroll_to') return { method_used: f.method ?? 'ax' }
+      if (visible === 'cannot') throw new ScreenRefusal('unavailable', 'button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'unsupported_action' } })
+      return { method_used: 'ax', ...(visible === undefined ? {} : { visible }) }
+    }
+    const picture = await rig.session.look(alice, { window: MAIL })
+    const press = rig.session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'Send order', role: 'AXButton' } })
+    if (visible === false) await assert.rejects(press, (error: unknown) => error instanceof ScreenRefusal && error.detail?.reason === 'out_of_view')
+    else await press
+    const aimed = rig.session.act(alice, { window: MAIL, act: 'click', target: { shot: picture.shot, x: 100, y: 100 } })
+    if (stale) await assert.rejects(aimed, (error: unknown) => error instanceof ScreenRefusal && error.code === 'stale_shot', String(visible))
+    else assert.equal((await aimed).error, undefined, String(visible))
+    await rig.session.close()
+  }
+})
+
 test('scroll_until asks text that is in the tree but out of view to show itself, and believes only what is then in view', async () => {
   const rig = setup()
   rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n    e40 AXStaticText "Message 40" offscreen` : TREE
@@ -3240,13 +3487,118 @@ test('a check after an act on a target that stayed out of view looks where the a
   assert.equal('offscreen' in b.desktop.of('ax_tree').at(-1)!, false)
   await b.session.close()
 
-  // A check that names something else is not widened by this: what is out of view is still not looked at.
+  // A check that names something else finds nothing of it in view and looks past it too: the button exists, out of
+  // view, and the check says both.
   const c = far()
   c.desktop.onAct = f => ({ method_used: f.method })
   const other = await c.session.intent(alice, { window: MAIL, verb: 'click', target: { ref: 'e3' }, expect })
-  assert.deepEqual([other.ok, other.verification?.outcome === 'verified', c.desktop.acts()], [false, false, ['press:ax']])
-  assert.equal(c.desktop.of('ax_tree').some(t => t.offscreen), false)
+  assert.deepEqual([other.ok, other.verification?.outcome, other.verification?.ref, other.verification?.offscreen, c.desktop.acts()], [true, 'verified', 'e9', true, ['press:ax']])
+  assert.deepEqual(c.desktop.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
   await c.session.close()
+})
+
+test('a check that finds nothing of its element in view looks once past it: what only scrolled out of view is not gone', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  const gone = { ax: { exactName: 'Send order', role: 'button', exists: false }, waitMs: 0 }
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  /** A page with elements below the fold. `there` says whether the button is among them when the check looks. */
+  const far = (there: boolean, past: Record<string, unknown> = {}, first: Record<string, unknown> = {}) => {
+    const rig = sessionFor()
+    rig.desktop.tree = (_window, f) => f.offscreen && there ? `${TREE}\n${below}` : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    const request = rig.desktop.request.bind(rig.desktop)
+    rig.desktop.request = async (op, fields = {}) => {
+      const reply = await request(op, fields)
+      return op === 'ax_tree' ? { ...reply, ...((fields as Record<string, any>).offscreen ? past : first) } : reply
+    }
+    return rig
+  }
+  const reads = (rig: ReturnType<typeof far>) => rig.desktop.of('ax_tree').map(t => t.offscreen ?? false)
+
+  // The press scrolled the page. The button is out of view now, and still there: the check fails, and says where it is.
+  const a = far(true)
+  const still = await a.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([still.ok, still.error?.code, still.verification?.outcome, still.verification?.checks], [false, 'no_effect', 'failed', { exists: 'failed' }])
+  assert.deepEqual([still.verification?.matches, still.verification?.ref, still.verification?.offscreen], [1, 'e9', true])
+  assert.deepEqual(reads(a), [false, true])
+  // The other way round holds for the same reason: it exists, though not in view.
+  const exists = await a.session.act(alice, { ...press, expect: { ax: { exactName: 'Send order', role: 'button' }, waitMs: 0 } })
+  assert.deepEqual([exists.ok, exists.verification?.outcome, exists.verification?.ref, exists.verification?.offscreen], [true, 'verified', 'e9', true])
+  await a.session.close()
+
+  // The press removed it: the look past the view is what shows that.
+  const b = far(false)
+  const removed = await b.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([removed.ok, removed.verification?.outcome, removed.verification?.matches, 'offscreen' in removed.verification!], [true, 'verified', 0, false])
+  assert.deepEqual(reads(b), [false, true])
+  await b.session.close()
+
+  // A look past the view that stopped at a limit cannot show that the element is gone, and one that ran out of time settles nothing.
+  for (const [past, reason] of [[{ truncated: true }, 'truncated'], [{ timed_out: true }, 'timed_out'], [{ cached: true }, 'cached']] as const) {
+    const c = far(false, past)
+    const open = await c.session.act(alice, { ...press, expect: gone })
+    assert.deepEqual([open.ok, open.error?.code, open.verification?.outcome, open.verification?.reason], [false, 'inconclusive', 'inconclusive', reason], reason)
+    await c.session.close()
+  }
+  // What a cut look did find is there all the same.
+  const d = far(true, { truncated: true })
+  const found = await d.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([found.verification?.outcome, found.verification?.matches, found.verification?.offscreen], ['failed', 1, true])
+  await d.session.close()
+
+  // One read, as before: where the element is in view, where the read left nothing outside the window (or the
+  // helper does not count that), and where the first read was itself cut short.
+  const e = far(true)
+  e.desktop.tree = () => `${TREE}\n  e9 AXButton "Send order" press @20,300 120×24`
+  const near = await e.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([near.verification?.outcome, near.verification?.ref, 'offscreen' in near.verification!, reads(e)], ['failed', 'e9', false, [false]])
+  await e.session.close()
+  const g = far(true)
+  g.desktop.outside = 0
+  const whole = await g.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([whole.ok, whole.verification?.outcome, reads(g)], [true, 'verified', [false]])
+  await g.session.close()
+  const h = far(true, {}, { truncated: true })
+  const cut = await h.session.act(alice, { ...press, expect: gone })
+  assert.deepEqual([cut.verification?.outcome, cut.verification?.reason, reads(h)], ['inconclusive', 'truncated', [false]])
+  await h.session.close()
+
+  // A wait goes on looking both ways until the check holds.
+  const k = far(true)
+  let looks = 0
+  k.desktop.tree = (_window, f) => f.offscreen && ++looks < 3 ? `${TREE}\n${below}` : TREE
+  const waited = await k.session.act(alice, { ...press, expect: { ...gone, waitMs: 2000 } })
+  assert.deepEqual([waited.ok, waited.verification?.outcome, waited.verification?.reads], [true, 'verified', 3])
+  assert.deepEqual(reads(k), [false, true, false, true, false, true])
+  await k.session.close()
+})
+
+test('a check by ref on an element out of view reads its state there', async () => {
+  // A row a list has scrolled away: read by its ref, nothing of it is in view, and the read says so.
+  const row = (selected: boolean) => `e9 AXRow "Pier 4" press${selected ? ' selected' : ''} offscreen @20,860 300×24`
+  const rig = sessionFor()
+  rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  let selected = false
+  const request = rig.desktop.request.bind(rig.desktop)
+  rig.desktop.request = async (op, fields = {}) => {
+    const f = fields as Record<string, any>
+    if (op !== 'ax_tree' || f.ref !== 'e9') return request(op, fields)
+    rig.desktop.calls.push({ op, fields })
+    return f.offscreen
+      ? { text: row(selected), refs: 1, truncated: false, window: MAIL, generation: 1, element: { ref: 'e9', role: 'AXRow', label: 'Pier 4', selected } }
+      : { text: '… at least 1 more element out of view; scroll, or read with offscreen\n', refs: 0, truncated: false, window: MAIL, generation: 1, offscreen: 1 }
+  }
+  rig.desktop.onAct = f => { if (f.name === 'select') selected = true; return { method_used: 'ax', effect: 'changed' } }
+  const chosen = await rig.session.act(alice, { window: MAIL, act: 'action', name: 'select', target: { ref: 'e9' }, expect: { ax: { selected: true }, waitMs: 0 } })
+  assert.deepEqual([chosen.ok, chosen.verification?.outcome, chosen.verification?.checks, chosen.verification?.ref, chosen.verification?.offscreen], [true, 'verified', { exists: 'verified', selected: 'verified' }, 'e9', true])
+  assert.deepEqual(rig.desktop.of('ax_tree').filter(t => t.ref === 'e9').map(t => t.offscreen ?? false), [false, true])
+  // And one that is not in that state fails the check: it is not left open.
+  selected = false
+  rig.desktop.onAct = () => ({ method_used: 'ax', effect: 'no_effect' })
+  const not = await rig.session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e9' }, expect: { ax: { selected: true }, waitMs: 0 } })
+  assert.deepEqual([not.ok, not.verification?.outcome, not.verification?.checks.selected], [false, 'failed', 'failed'])
+  await rig.session.close()
 })
 
 test('a pointer model saying it is done scrolling is not believed without the check', async () => {
@@ -3578,6 +3930,199 @@ test('sensitive apps, look-only apps and profile bindings are honoured per call'
   const small: Caller = { id: 'agent-c', name: 'Agent C', trustTier: 'small-model' }
   await assert.rejects(session.act(small, { act: 'click', window: SETTINGS, target: { ref: 'e3' }, sensitive: true }), refusal('approval_denied'))
   assert.equal(desktop.of('act').length, 3)
+})
+
+// The clipboard class and the pastes the helper makes on its own inside an act
+
+/** A profile under which a caller may act, with the clipboard as given. With none it is a profile from before the class: it has no `clipboard` key. */
+const typist = (clipboard?: 'allow' | 'prompt' | 'deny'): PolicyConfig => ({ defaultProfile: 'typist', profiles: { typist: { name: 'typist', effects: {
+  'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', ...(clipboard ? { clipboard } : {}),
+} } } })
+/** What a caller's profile can say of the class, and whether the helper may paste under it. */
+const CLIPBOARD_EFFECTS = [['allow', true], ['prompt', false], ['deny', false], [undefined, false]] as const
+/** A helper that reads `paste`: the text it would paste goes by keys when the request keeps the pasteboard out, and its reply says which it did. */
+const pastesUnlessTold = (f: Record<string, any>): HelperReply => f.paste === false
+  ? { method_used: f.method === 'foreground' ? 'foreground' : 'event', effect: 'changed', paste_withheld: true }
+  : { method_used: f.method === 'foreground' ? 'foreground' : 'ax_menu', effect: 'changed', fallback: 'paste', menu_item: 'Edit > Paste', restoration: 'restored', clipboard_changed: true }
+/** An act as the helper got it, in the three fields that say how its text may go. `unsaid` is a request with no `paste` in it. */
+const asSent = (f: Record<string, any>) => [f.act, f.method ?? 'auto', 'paste' in f ? f.paste : 'unsaid']
+const ADDRESS = 'ada@harbour.example'
+
+test('the clipboard class decides the pastes inside an act: a caller it does not allow has every type and set_value sent with paste false, and nobody is asked', async () => {
+  for (const [effect, pastes] of CLIPBOARD_EFFECTS) {
+    const said = `clipboard ${effect ?? 'not in the profile'}`
+    const asked: ApprovalRequest[] = []
+    const { desktop, session, audit } = sessionFor({ config: typist(effect), approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    desktop.onAct = pastesUnlessTold
+    for (const method of [undefined, 'foreground'] as const) {
+      for (const act of ['type', 'set_value'] as const) {
+        const result = await session.act(alice, { act, window: MAIL, target: { ref: 'e5' }, text: ADDRESS, ...(method ? { method } : {}) })
+        // The request as the helper got it: the caller's method, and `paste: false` or no word of it.
+        assert.deepEqual(asSent(desktop.of('act').at(-1)!), [act, method ?? 'auto', pastes ? 'unsaid' : false], `${said}: ${act} ${method ?? ''}`)
+        // What the caller gets, and what the audit keeps: a paste, or an act that was kept from one.
+        assert.deepEqual([result.fallback, result.restoration, result.pasteWithheld], pastes ? ['paste', 'restored', undefined] : [undefined, undefined, true], said)
+        const line = audit.filter(e => e.event === 'screen.act').at(-1)!
+        assert.deepEqual([line.effect, line.detail?.pasted, line.detail?.restoration, line.detail?.clipboardChanged, line.detail?.pasteWithheld], pastes ? ['ok', true, 'restored', true, undefined] : ['ok', undefined, undefined, undefined, true], said)
+      }
+    }
+    // An act that had no need of the pasteboard reads like neither.
+    desktop.onAct = f => ({ method_used: f.method ?? 'event', effect: 'changed' })
+    const typed = await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: 'Ada Harbour' })
+    const plain = audit.filter(e => e.event === 'screen.act').at(-1)!.detail!
+    assert.deepEqual([typed.pasteWithheld, 'pasted' in plain, 'pasteWithheld' in plain, 'restoration' in plain], [undefined, false, false, false], said)
+    // Only the acts that carry text to paste say it. A press, a click and keys go as they always did.
+    await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+    await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+a'] })
+    assert.deepEqual(desktop.of('act').slice(-2).map(asSent), [['press', 'auto', 'unsaid'], ['keys', 'auto', 'unsaid']], said)
+    // A paste inside an act is never worth a question: under prompt nobody was asked about the clipboard.
+    assert.deepEqual(asked.map(r => r.actionClass), [], said)
+    // A clipboard call of the caller's own is decided by the same effect, as it always was: there a person is asked.
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields) => op === 'clipboard' ? { restoration: 'notRequested' } : request(op, fields)
+    const own = await session.clipboard(alice, { action: 'write', text: 'x' }).then(() => 'ok', (e: ScreenRefusal) => e.code)
+    assert.deepEqual([own, asked.map(r => r.actionClass)], effect === 'allow' ? ['ok', []] : effect === 'prompt' ? ['ok', ['clipboard']] : ['policy_denied', []], said)
+    await session.close()
+  }
+
+  // With nobody to ask, as the CLI and the MCP server run, a prompt is no refusal of the act either: it is typed.
+  const { desktop, session } = sessionFor({ config: typist('prompt') })
+  desktop.onAct = pastesUnlessTold
+  const typed = await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: ADDRESS })
+  assert.deepEqual([typed.methodUsed, typed.pasteWithheld, asSent(desktop.of('act').at(-1)!)], ['event', true, ['type', 'auto', false]])
+  await assert.rejects(session.clipboard(alice, { action: 'write', text: 'x' }), refusal('approval_unavailable'))
+  // What a caller states of the pasteboard itself is not read: the policy says it.
+  await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: ADDRESS, paste: true } as Parameters<DesktopSession['act']>[1])
+  assert.deepEqual(asSent(desktop.of('act').at(-1)!), ['type', 'auto', false])
+  await session.close()
+  const free = sessionFor({ config: typist('allow') })
+  await free.session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: ADDRESS, paste: false } as Parameters<DesktopSession['act']>[1])
+  assert.deepEqual(asSent(free.desktop.of('act').at(-1)!), ['type', 'auto', 'unsaid'])
+  await free.session.close()
+  // The built-in profiles: only unattended allows the class, so only there does an act go without the word.
+  for (const [profile, pastes] of [['unattended', true], ['concurrent', false], ['supervised', false]] as const) {
+    const built = sessionFor({ config: { defaultProfile: profile } })
+    await built.session.act(alice, { act: 'set_value', window: MAIL, target: { ref: 'e5' }, text: ADDRESS })
+    assert.deepEqual(asSent(built.desktop.of('act').at(-1)!), ['set_value', 'auto', pastes ? 'unsaid' : false], profile)
+    await built.session.close()
+  }
+})
+
+test('a set_field says the same on every route it sends the text by: the write and its repair, the keys in the background, the keys in front', async () => {
+  for (const [effect, pastes] of CLIPBOARD_EFFECTS) {
+    // A helper that replaces a field by keys is sent set_value on the typing routes; one that cannot is sent type.
+    for (const replaces of [true, false]) {
+      const said = `clipboard ${effect ?? 'not in the profile'}, ${replaces ? 'set_value' : 'type'} on the typing routes`
+      const { desktop, session, audit } = sessionFor({ config: typist(effect) })
+      desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, act_no_paste: true, ...(replaces ? { set_value_keys: true } : {}) } }
+      // The field ignores the write, the window is not the key one, and in front the helper pastes or types as it is told.
+      desktop.onAct = f => {
+        if (f.method === 'auto') throw new ScreenRefusal('unavailable', 'textField "Subject" did not take the value: it reads as it did before, and nothing else was sent', { retryable: true, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+        if (f.method === 'event') throw new ScreenRefusal('needs_foreground', 'the window is not the key window of its app', { retryable: true, detail: { helper: true, helperCode: 'needs_foreground' } })
+        return pastesUnlessTold(f)
+      }
+      const result = await session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: ADDRESS })
+      const word = pastes ? 'unsaid' : false, typing = replaces ? 'set_value' : 'type'
+      assert.deepEqual(desktop.of('act').map(asSent), [['set_value', 'auto', word], [typing, 'event', word], [typing, 'foreground', word]], said)
+      assert.deepEqual([result.ok, result.backendUsed, result.detail?.pasted, result.detail?.restoration, result.detail?.pasteWithheld], pastes ? [true, 'foreground', true, 'restored', undefined] : [true, 'foreground', undefined, undefined, true], said)
+      const line = audit.filter(e => e.event === 'intent.result').at(-1)!.detail!
+      assert.deepEqual([line.pasted, line.restoration, line.clipboardChanged, line.pasteWithheld], pastes ? [true, 'restored', true, undefined] : [undefined, undefined, undefined, true], said)
+      await session.close()
+    }
+  }
+
+  // A route that was kept from pasting and then failed says so in its own entry, and the intent's audit line keeps
+  // it, whichever route ends the intent. The refusal's reason is what happened to the keys, as it was.
+  const { desktop, session, audit } = sessionFor({ config: typist('deny') })
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, act_no_paste: true, set_value_keys: true } }
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'failed', detail: 'the field changed and does not hold the typed text (22 chars now, 19 typed)', retryable: false, reason: 'value_mismatch', paste_withheld: true, typed_chars: 19, expected_length: 19, actual_length: 22 }) }
+  const failed = await session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: ADDRESS })
+  assert.deepEqual([failed.ok, failed.error?.detail?.reason, failed.error?.detail?.pasteWithheld, failed.error?.retryable, failed.attempts.map(a => a.detail), desktop.acts()],
+    [false, 'value_mismatch', true, false, [{ pasteWithheld: true }], ['set_value:auto']])
+  assert.equal(audit.filter(e => e.event === 'intent.result').at(-1)!.detail!.pasteWithheld, true)
+  // The same refusal of an act: the caller is told, and so is the audit.
+  const refused = await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: ADDRESS }).then(() => undefined, (e: ScreenRefusal) => e)
+  assert.deepEqual([refused?.detail?.reason, refused?.detail?.pasteWithheld, refused?.retryable], ['value_mismatch', true, false])
+  const line = audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([line.effect, line.detail?.pasteWithheld, line.detail?.pasted], ['refused', true, undefined])
+  await session.close()
+})
+
+test('a helper from before paste false is never sent an act it would paste: a method that cannot paste goes in its place, or the act is refused with the ways that work', async () => {
+  // Such a helper reads no `paste`. It answers by the method it was sent, as a helper does.
+  const older = (config: PolicyConfig, capabilities: Record<string, unknown> = {}) => {
+    const made = sessionFor({ config })
+    made.desktop.hello = { ...made.desktop.hello, helper_version: '0.2.0', capabilities: { skylight_post: true, ...capabilities } }
+    made.desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'changed' })
+    return made
+  }
+  const field = { window: MAIL, target: { ref: 'e5' } }
+  for (const [effect, pastes] of CLIPBOARD_EFFECTS) {
+    const said = `clipboard ${effect ?? 'not in the profile'}`
+    const { desktop, session, audit } = older(typist(effect), { set_value_keys: true })
+    const sent = () => desktop.of('act').map(f => `${f.act}:${f.method ?? 'auto'}`)
+    // Under auto such a helper pastes. A caller the class does not allow has the type sent as event and the
+    // set_value as the plain write, and is told that the pasteboard was kept out and how the act went.
+    const typed = await session.act(alice, { ...field, act: 'type', text: ADDRESS })
+    const written = await session.act(alice, { ...field, act: 'set_value', text: ADDRESS })
+    assert.deepEqual([sent(), typed.methodUsed, typed.pasteWithheld, written.methodUsed, written.pasteWithheld],
+      pastes ? [['type:auto', 'set_value:auto'], 'auto', undefined, 'auto', undefined] : [['type:event', 'set_value:ax'], 'event', true, 'ax', true], said)
+    assert.deepEqual(audit.filter(e => e.event === 'screen.act').map(e => e.detail?.pasteWithheld), pastes ? [undefined, undefined] : [true, true], said)
+    // In front it pastes an address, and nothing stands in for the method the caller named: nothing is sent.
+    for (const act of ['type', 'set_value'] as const) {
+      const before = desktop.of('act').length
+      const front = await session.act(alice, { ...field, act, text: ADDRESS, method: 'foreground' }).then(() => ({ refused: undefined }), (refused: ScreenRefusal) => ({ refused }))
+      if (pastes) {
+        assert.deepEqual([desktop.of('act').length - before, asSent(desktop.of('act').at(-1)!)], [1, [act, 'foreground', 'unsaid']], said)
+        continue
+      }
+      assert.deepEqual([desktop.of('act').length - before, front.refused?.code, front.refused?.retryable, front.refused?.detail?.reason, front.refused?.detail?.helperVersion], [0, 'unavailable', false, 'needs_clipboard', '0.2.0'], `${said}: ${act}`)
+      assert.match(front.refused!.message, /nothing was sent\. Send it with method event .*, or allow the clipboard class for this caller, or update the app$/)
+      const line = audit.filter(e => e.event === 'screen.act').at(-1)!
+      assert.deepEqual([line.effect, line.detail?.act], ['refused', act], said)
+    }
+    // Text it types in front goes there as asked.
+    const before = desktop.of('act').length
+    await session.act(alice, { ...field, act: 'type', text: 'Ada Harbour', method: 'foreground' })
+    assert.deepEqual([desktop.of('act').length - before, desktop.of('act').at(-1)!.method], [1, 'foreground'], said)
+    await session.close()
+  }
+
+  // Nothing of that act was sent. So it leaves no lease behind, as any call that is refused before its input went
+  // out: the caller holds what it held before, which here is nothing.
+  const unheld = older(typist('deny'), { set_value_keys: true })
+  await assert.rejects(unheld.session.act(alice, { ...field, act: 'type', text: ADDRESS, method: 'foreground' }), refusal('unavailable'))
+  assert.deepEqual([unheld.desktop.of('act').length, unheld.session.leases.all().map(l => `${l.key}:${l.caller.id}`)], [0, []])
+  await unheld.session.close()
+
+  // A set_field on such a helper: the write goes plain, with no repair that could paste, and the routes after it
+  // type. In front an address is not sent, and the intent ends with the refusal that says why. No check that was
+  // asked for is read then: nothing was sent that it could show.
+  const wire = (text: string, expect = false) => {
+    const made = older(typist('prompt'))
+    // The field ignores the write and the window is not the key one. Each refusal is a known miss: nothing was sent.
+    made.desktop.onAct = f => {
+      if (f.act === 'set_value') throw new ScreenRefusal('unavailable', 'textField "Subject" did not take the value: it reads as it did before, and nothing else was sent', { retryable: true, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+      if (f.method === 'event') throw new ScreenRefusal('needs_foreground', 'the window is not the key window of its app', { retryable: true, detail: { helper: true, helperCode: 'needs_foreground' } })
+      return { method_used: 'foreground', effect: 'changed' }
+    }
+    const intent = made.session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text, ...(expect ? { expect: { ax: { exactName: 'Subject', exists: true }, waitMs: 0 } } : {}) })
+    return { ...made, intent }
+  }
+  const mailed = wire(ADDRESS)
+  const stopped = await mailed.intent
+  assert.deepEqual([stopped.ok, stopped.error?.code, stopped.error?.retryable, stopped.error?.detail?.reason, stopped.triedBackends, mailed.desktop.of('act').map(asSent)],
+    [false, 'unavailable', false, 'needs_clipboard', ['ax', 'window_event', 'foreground'], [['set_value', 'ax', false], ['type', 'event', false]]])
+  assert.match(stopped.error!.message, /nothing was sent\. Send it with method event \(strategy event for an intent\)/)
+  await mailed.session.close()
+  const watched = wire(ADDRESS, true)
+  const unchecked = await watched.intent
+  assert.deepEqual([unchecked.ok, unchecked.error?.detail?.reason, unchecked.verification], [false, 'needs_clipboard', undefined])
+  await watched.session.close()
+  // Text such a helper types in front is sent there, and the intent is done.
+  const named = wire('Ada Harbour')
+  const done = await named.intent
+  assert.deepEqual([done.ok, done.backendUsed, named.desktop.of('act').map(asSent)], [true, 'foreground', [['set_value', 'ax', false], ['type', 'event', false], ['type', 'foreground', false]]])
+  await named.session.close()
 })
 
 // A page with no native window answers to the rules of the browser that serves it
@@ -4708,7 +5253,7 @@ test('a call that is refused before any of its input went out leaves no lease be
     ['a reason that would be refused again, after one of the keys went', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'a password field has the keyboard now; the other keys were not sent', retryable: false, reason: 'secure_field', combos_sent: 1 })],
     ['a shortcut whose menu item is disabled, which the foreground is asked for next', () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'Save is disabled in the menu bar', retryable: false, reason: 'disabled' })],
     // May be sent again is not the same as sent nothing: these went out, and say so by their reason or their code.
-    // (A helper up to 0.2.1 says `retryable: true` for the first two.)
+    // (A helper up to 0.2.2 says `retryable: true` for the first two.)
     ['a value the control ignored', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'e3 kept its value; the write was ignored', retryable: true, reason: 'write_ignored' })],
     ['a Select All that could not be shown to have selected', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'the text in e3 could not be shown to be selected', retryable: true, reason: 'selection_unconfirmed' })],
     ['a value that is written and not submitted', () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'nothing was submitted: the window is not the key window', retryable: true })],
@@ -10422,4 +10967,279 @@ test('a key a request does not take is refused by name, with the one plainly mea
   // A key that is also a name every object has is still only a key.
   const inherited = refused(() => refuseUnknownKeys('lookup', JSON.parse('{"constructor":1,"__proto__":2,"toString":3}'), ['app'], {}))
   assert.deepEqual([inherited.detail!.unknown, inherited.detail!.suggestions], [['constructor', '__proto__', 'toString'], {}])
+})
+
+// A picture after an act
+
+/** What the helper was asked that these tests are about, in order: acts and pictures. */
+const actsAndPictures = (desktop: Desktop): string[] => desktop.calls.map(c => c.op).filter(op => op === 'act' || op === 'capture')
+/** What the scripted helper answers a capture of Mail's window with. */
+const PICTURE = { path: `/tmp/shot-${MAIL}.jpg`, size: { width: 1600, height: 1200 }, scale: 2 }
+const shotOf = (after: unknown): string => {
+  assert.ok(after !== null && typeof after === 'object' && 'shot' in after, `a picture was taken: ${JSON.stringify(after)}`)
+  return (after as { shot: string }).shot
+}
+
+test('afterShot takes a picture of the window once an act is done: it is on the result and, with its file, on the act\'s line of the trail', async () => {
+  const { desktop, session, audit } = sessionFor({ config: { bundles: { 'com.apple.Notes': 'look' } } })
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'button', label: 'Save' } })
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  const done = await session.act(alice, { ...press, afterShot: true })
+  assert.deepEqual(actsAndPictures(desktop), ['act', 'capture'], 'the helper is asked for one picture, after the act')
+  assert.equal('afterShot' in desktop.of('act')[0]!, false, 'the key is the session\'s: the helper is sent the act as it always was')
+  const asked = desktop.of('capture')[0]!
+  assert.deepEqual([asked.target, ['out', 'edge', 'rect', 'quality', 'annotate'].filter(key => key in asked)], [{ window: MAIL }, []], 'a look at the whole window, at the default size, where the helper puts it')
+  const shot = shotOf(done.afterShot)
+  assert.match(shot, /^shot_[0-9a-f-]{12}$/)
+  assert.deepEqual(done.afterShot, { shot, ...PICTURE })
+  // To the trail the picture is a look, marked as the one taken after an act, and the act's line has it with its file.
+  assert.deepEqual(audit.filter(e => e.event === 'screen.look' || e.event === 'screen.act').map(e => [e.event, e.effect, e.detail]), [
+    ['screen.look', 'ok', { window: MAIL, shot, after: true }],
+    ['screen.act', 'ok', { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, acted: { role: 'button', label: 'Save' }, shot, path: PICTURE.path }],
+  ])
+  // The act answers what it answers without one.
+  const plain = await session.act(alice, press)
+  const { afterShot: _, ...answer } = done
+  assert.deepEqual(answer, plain)
+  assert.deepEqual(actsAndPictures(desktop), ['act', 'capture', 'act'])
+
+  // An act that is refused before it is sent has changed nothing, and no picture is taken: a name that fits
+  // nothing, an app the caller may only look at.
+  await assert.rejects(session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'No such button' }, afterShot: true }), refusal('stale_ref'))
+  await assert.rejects(session.act(alice, { window: NOTES, act: 'press', target: { ref: 'e3' }, afterShot: true }), refusal('look_only'))
+  assert.deepEqual(actsAndPictures(desktop), ['act', 'capture', 'act'])
+
+  // An act the helper refuses was sent, and may have changed the window: its picture is in the refusal's detail and on the line.
+  desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true, detail: { helper: true } }) }
+  const refused = await session.act(alice, { ...press, afterShot: true }).then(() => undefined, (e: unknown) => e)
+  assert.ok(refused instanceof ScreenRefusal)
+  const taken = shotOf(refused.detail?.afterShot)
+  assert.deepEqual([refused.code, refused.message, refused.retryable, refused.detail], ['needs_foreground', 'the window is covered', true, { helper: true, afterShot: { shot: taken, ...PICTURE } }])
+  const line = audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([line.effect, line.reason, line.detail], ['refused', 'needs_foreground', { window: MAIL, act: 'press', target: { ref: 'e3' }, shot: taken, path: PICTURE.path }])
+  // Without the key the same refusal has no picture.
+  const bare = await session.act(alice, press).then(() => undefined, (e: unknown) => e)
+  assert.ok(bare instanceof ScreenRefusal)
+  assert.deepEqual(bare.detail, { helper: true })
+
+  // A name found out of view is scrolled into view first, and that is input of the act already: an act that is
+  // then refused before it is sent has moved the window, and has its picture.
+  const below = sessionFor()
+  below.desktop.hello.capabilities = { skylight_post: true, ax_offscreen: true }
+  below.desktop.outside = 2
+  below.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n  e9 AXButton "Send order" press offscreen @20,860 120×24` : TREE
+  below.desktop.onAct = f => ({ method_used: 'ax', ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+  const moved = await below.session.act(alice, { window: MAIL, act: 'drag', target: { exactName: 'Send order' }, to: {} as never, afterShot: true }).then(() => undefined, (e: unknown) => e)
+  assert.ok(moved instanceof ScreenRefusal)
+  assert.deepEqual([moved.code, below.desktop.of('act').map(a => a.name), actsAndPictures(below.desktop)], ['bad_request', ['scroll_to'], ['act', 'capture']])
+  shotOf(moved.detail?.afterShot)
+
+  // The picture cannot be taken, as when the act closed its window: the act's answer stands, and says why there is none.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed' })
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { if (op === 'capture') throw new ScreenRefusal('no_window', `window ${MAIL} is gone`); return request(op, fields) }
+  const closed = await session.act(alice, { ...press, afterShot: true })
+  assert.deepEqual([closed.methodUsed, closed.afterShot], ['ax', { error: { code: 'no_window', message: `window ${MAIL} is gone` } }])
+  const said = audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([said.effect, said.detail], ['ok', { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, noShot: 'no_window' }])
+  // What fails for another reason is told the same way, and never thrown.
+  desktop.request = async (op, fields) => { if (op === 'capture') throw new TypeError('the socket closed'); return request(op, fields) }
+  assert.deepEqual((await session.act(alice, { ...press, afterShot: true })).afterShot, { error: { code: 'failed', message: 'the socket closed' } })
+  assert.equal(audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.noShot, 'failed')
+
+  // Under a target classifier an act is sent once its target is approved. One the helper then refuses has its
+  // picture, on a line that still names no element. One the classifier refuses was never sent.
+  const classified = (verdict: 'allow' | 'deny') => {
+    const guarded = sessionFor({ policy: new PolicyEngine({}, { classify: () => verdict }) })
+    const reply = guarded.desktop.request.bind(guarded.desktop)
+    guarded.desktop.request = async (op, fields) => op === 'describe'
+      ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXTextField', label: 'Subject', secure: false, ref: 'e5' }
+      : reply(op, fields)
+    guarded.desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { detail: { helper: true } }) }
+    return guarded
+  }
+  const write = { act: 'set_value', window: MAIL, target: { ref: 'e5' }, text: 'Harbour', afterShot: true } as const
+  const allowed = classified('allow')
+  const covered = await allowed.session.act(alice, write).then(() => undefined, (e: unknown) => e)
+  assert.ok(covered instanceof ScreenRefusal)
+  const seen = shotOf(covered.detail?.afterShot)
+  const guardedLine = allowed.audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([covered.code, actsAndPictures(allowed.desktop), guardedLine.reason, guardedLine.detail], ['needs_foreground', ['act', 'capture'], 'Action refused', { window: MAIL, act: 'set_value', target: { ref: 'e5' }, textLength: 7, shot: seen, path: PICTURE.path }])
+  const denied = classified('deny')
+  await assert.rejects(denied.session.act(alice, write), refusal('policy_denied'))
+  assert.deepEqual(actsAndPictures(denied.desktop), [])
+})
+
+test('the picture after an act that took the foreground is taken before the foreground is given back, and no picture waits for a lease', async () => {
+  const { desktop, session } = sessionFor({ leaseTimeoutMs: 50 })
+  desktop.onAct = f => ({ method_used: f.method ?? 'ax', effect: 'changed' })
+  // What the act left may close when the front goes back: a menu, a popover.
+  shotOf((await session.act(alice, { window: MAIL, act: 'click', target: { ref: 'e3' }, method: 'foreground', afterShot: true })).afterShot)
+  const ops = desktop.calls.map(c => c.op)
+  const act = ops.indexOf('act'), picture = ops.indexOf('capture'), back = ops.indexOf('lease_clear')
+  assert.ok(act >= 0 && act < picture && picture < back, `the act, its picture, the handback: ${ops.join(' ')}`)
+  assert.equal(session.leases.holds('foreground', alice.id), false)
+
+  // Another caller has the real pointer. An act in the background does not need it, and neither does its picture.
+  await session.hold(bob, 'foreground')
+  shotOf((await session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' }, afterShot: true })).afterShot)
+  assert.equal(session.leases.holds('foreground', bob.id), true)
+  // Nor is a picture held up by who holds the window: a look takes no lease.
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+  shotOf(await session.lookAfter(bob, MAIL))
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+})
+
+test('the picture after an act is a look to policy and nobody is asked for it: where a look is denied or needs approval there is none, and the act stands', async () => {
+  const effects = (pixels: 'deny' | 'prompt') => ({ 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': pixels, 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt' } as const)
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' }, afterShot: true } as const
+  const blind = sessionFor({ config: { defaultProfile: 'blind', profiles: { blind: { name: 'blind', effects: effects('deny') } } } })
+  blind.desktop.onAct = () => ({ method_used: 'ax', effect: 'changed' })
+  const unseen = await blind.session.act(alice, press)
+  assert.deepEqual([unseen.methodUsed, actsAndPictures(blind.desktop)], ['ax', ['act']], 'the helper is not asked for a picture that policy denies')
+  const denied = (unseen.afterShot as { error?: { code: string; message: string } }).error
+  assert.equal(denied?.code, 'policy_denied')
+  assert.match(denied?.message ?? '', /denies observe\.pixels$/)
+  assert.equal(blind.audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.noShot, 'policy_denied')
+
+  // A look that a person must approve: an act that is done does not wait for an answer about its picture.
+  const asked: ApprovalRequest[] = []
+  const config = { defaultProfile: 'careful', profiles: { careful: { name: 'careful', effects: effects('prompt') } } }
+  const approvals = { requestApproval: async (request: ApprovalRequest) => { asked.push(request); return { approved: true, by: 'reviewer' } } }
+  const careful = sessionFor({ config, approvals })
+  careful.desktop.onAct = () => ({ method_used: 'ax', effect: 'changed' })
+  const unasked = await careful.session.act(alice, press)
+  assert.deepEqual([asked.length, actsAndPictures(careful.desktop)], [0, ['act']])
+  assert.deepEqual(unasked.afterShot, { error: { code: 'approval_unavailable', message: 'a look at this window needs approval, and nobody is asked for the picture after an act. A look of your own asks' } })
+  assert.equal(careful.audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.noShot, 'approval_unavailable')
+  // A look of the caller's own asks, as it did.
+  await careful.session.look(alice, { window: MAIL })
+  assert.deepEqual(asked.map(r => r.actionClass), ['observe.pixels'])
+
+  // An intent whose route a person allowed to look has that answer for its picture: one intent, the same kind of thing, asked once.
+  asked.length = 0
+  const pointed = sessionFor({ vla: pointerModel().vla, config, approvals })
+  const dot = await pointed.session.intent(alice, { verb: 'click', window: MAIL, target: 'the red dot', strategy: 'vla', afterShot: true })
+  assert.deepEqual([dot.ok, dot.backendUsed, asked.map(r => r.actionClass)], [true, 'vla', ['observe.pixels']])
+  shotOf(dot.afterShot)
+  assert.equal(pointed.audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.pixels').at(-1)?.reason, 'approved earlier in the same intent')
+})
+
+test('afterShot on an intent takes the picture once the intent has ended, and it is on the intent\'s line: an intent writes no act line', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const click = { verb: 'click', window: MAIL, target: 'Save', afterShot: true } as const
+  const done = await session.intent(alice, click)
+  assert.deepEqual([done.ok, done.backendUsed, actsAndPictures(desktop)], [true, 'ax', ['act', 'capture']])
+  const shot = shotOf(done.afterShot)
+  assert.deepEqual(done.afterShot, { shot, ...PICTURE })
+  const line = audit.filter(e => e.event === 'intent.result').at(-1)!
+  assert.deepEqual([line.effect, line.detail?.shot, line.detail?.path, audit.some(e => e.event === 'screen.act')], ['ok', shot, PICTURE.path, false])
+
+  // An intent whose routes were tried and refused by the helper has still sent input: the picture shows what that left.
+  desktop.only()
+  const failed = await session.intent(alice, click)
+  const after = shotOf(failed.afterShot)
+  const said = audit.filter(e => e.event === 'intent.result').at(-1)!
+  assert.deepEqual([failed.ok, said.effect, said.detail?.shot, after === shot], [false, 'failed', after, false])
+
+  // An intent that ends before a route is let through sent nothing, and takes no picture: an app that may only be
+  // looked at, a person who says no.
+  const looking = sessionFor({ config: { bundles: { 'com.apple.Mail': 'look' } } })
+  const only = await looking.session.intent(alice, click)
+  assert.deepEqual([only.ok, only.error?.code, 'afterShot' in only, actsAndPictures(looking.desktop)], [false, 'look_only', false, []])
+  const asking = sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async () => ({ approved: false }) } })
+  const no = await asking.session.intent(alice, click)
+  assert.deepEqual([no.ok, no.error?.code, 'afterShot' in no, actsAndPictures(asking.desktop)], [false, 'approval_denied', false, []])
+  assert.equal(asking.audit.filter(e => e.event === 'intent.result').some(e => 'shot' in (e.detail ?? {}) || 'noShot' in (e.detail ?? {})), false)
+
+  // Under a target classifier a route is let through act by act. One whose act a person refused sent nothing, and
+  // the intent has no picture. Once an act is approved it has.
+  let approve = false
+  const pinned = sessionFor({ policy: new PolicyEngine({}, { classify: () => 'prompt', approvals: { requestApproval: async () => ({ approved: approve }) } }) })
+  const answer = pinned.desktop.request.bind(pinned.desktop)
+  pinned.desktop.request = async (op, fields) => op === 'describe'
+    ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXButton', label: 'Save', secure: false, ref: 'e3' }
+    : answer(op, fields)
+  const ended = await pinned.session.intent(alice, click)
+  assert.deepEqual([ended.ok, ended.error?.code, 'afterShot' in ended, actsAndPictures(pinned.desktop)], [false, 'approval_denied', false, []])
+  approve = true
+  const pressed = await pinned.session.intent(alice, click)
+  assert.deepEqual([pressed.ok, actsAndPictures(pinned.desktop)], [true, ['act', 'capture']])
+  shotOf(pressed.afterShot)
+})
+
+test('a session that takes a picture after every act takes it whatever a call says, and every act and intent line has its shot and file', async () => {
+  const { desktop, session, audit } = sessionFor({ afterShot: true })
+  assert.deepEqual([session.afterShots, sessionFor().session.afterShots], [true, false])
+  desktop.onAct = f => ({ method_used: f.method ?? 'ax', effect: 'changed' })
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  const unsaid = await session.act(alice, press)
+  const no = await session.act(alice, { ...press, afterShot: false })
+  const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', afterShot: false })
+  assert.deepEqual(actsAndPictures(desktop), ['act', 'capture', 'act', 'capture', 'act', 'capture'], 'a caller cannot turn the host\'s option off')
+  const shots = [unsaid.afterShot, no.afterShot, intent.afterShot].map(shotOf)
+  assert.equal(new Set(shots).size, 3)
+  assert.deepEqual(audit.filter(e => e.event === 'screen.act' || e.event === 'intent.result').map(e => [e.event, e.detail?.shot, e.detail?.path]),
+    [['screen.act', shots[0], PICTURE.path], ['screen.act', shots[1], PICTURE.path], ['intent.result', shots[2], PICTURE.path]])
+  // A line with no picture says why, so no line of such a trail is silent about it.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { if (op === 'capture') throw new ScreenRefusal('no_window', `window ${MAIL} is gone`); return request(op, fields) }
+  await session.act(alice, press)
+  const last = audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([last.detail?.shot, last.detail?.path, last.detail?.noShot], [undefined, undefined, 'no_window'])
+})
+
+test('with no afterShot and no session option an act and an intent cost what they did: no picture, no question to policy, no new key', async () => {
+  const run = async (extra: { afterShot?: boolean }) => {
+    const { desktop, session, audit } = sessionFor()
+    desktop.onAct = f => ({ method_used: f.method ?? 'ax', effect: 'changed' })
+    const act = await session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' }, ...extra })
+    const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', ...extra })
+    return {
+      sent: actsAndPictures(desktop),
+      keys: [Object.keys(act).sort(), Object.keys(intent).sort()],
+      trail: audit.map(e => [e.event, e.actionClass ?? '', e.effect ?? '', Object.keys(e.detail ?? {}).sort().join(' ')]),
+    }
+  }
+  const plain = await run({}), off = await run({ afterShot: false }), on = await run({ afterShot: true })
+  assert.deepEqual(off, plain, 'afterShot: false is the call it is without the key')
+  assert.deepEqual(plain.sent, ['act', 'act'])
+  assert.equal(plain.keys.flat().includes('afterShot'), false)
+  assert.equal(plain.trail.some(([event, actionClass]) => event === 'screen.look' || actionClass === 'observe.pixels'), false, 'policy is asked nothing about pixels')
+  assert.doesNotMatch(plain.trail.map(line => line[3]).join(' '), /\b(?:shot|path|noShot)\b/)
+  // Asked for, each has one picture more, one key more, and a look on the trail.
+  assert.deepEqual(on.sent, ['act', 'capture', 'act', 'capture'])
+  assert.deepEqual(on.keys, plain.keys.map(keys => [...keys, 'afterShot'].sort()))
+  assert.equal(on.trail.filter(([event]) => event === 'screen.look').length, 2)
+})
+
+test('a bare point is never read as a pixel of a picture taken after an act: only of a look the caller asked for', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-after-'))
+  try {
+    const shotsPath = join(dir, 'shots.json')
+    const { desktop, session } = sessionFor({ shotsPath })
+    desktop.onAct = f => ({ method_used: f.method ?? 'event', effect: 'changed' })
+    const click = (x: number, y: number) => session.act(alice, { window: MAIL, act: 'click', target: { point: { x, y } }, afterShot: true })
+    // The window is 800 by 600 points, and nobody has looked at it: a point outside it is the helper's to judge, as it was.
+    shotOf((await click(1000, 700)).afterShot)
+    // That left a picture of 1600 by 1200 pixels which the caller was not shown. The same point is still the
+    // helper's to judge, and a point inside both draws no hint.
+    const again = await click(1000, 700), inside = await click(300, 200)
+    assert.deepEqual([again.hint, inside.hint, desktop.of('act').at(-1)!.target], [undefined, undefined, { point: { x: 300, y: 200 } }])
+
+    // A look of the caller's own is the picture its points may have been read off, whatever was taken since.
+    const look = await session.look(alice, { window: MAIL })
+    await session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' }, afterShot: true })
+    await assert.rejects(click(1000, 700), (e: unknown) => refusal('bad_point')(e) && (e as ScreenRefusal).message.includes(`shot:${look.shot}:1000,700`))
+    const hinted = await click(300, 200)
+    assert.ok(hinted.hint?.includes(`shot:${look.shot}:300,200`), hinted.hint)
+    // Named by its id, the picture taken after an act is a target like any other.
+    await session.act(alice, { window: MAIL, act: 'click', target: { shot: shotOf(hinted.afterShot), x: 400, y: 300 } })
+    assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 200, y: 150 } })
+
+    // A later process reads the same from the shots file: the look, and not the pictures taken after it.
+    const later = sessionFor({ shotsPath })
+    await assert.rejects(later.session.act(alice, { window: MAIL, act: 'click', target: { point: { x: 1000, y: 700 } } }),
+      (e: unknown) => refusal('bad_point')(e) && (e as ScreenRefusal).message.includes(`shot:${look.shot}:1000,700`))
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

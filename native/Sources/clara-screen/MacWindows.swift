@@ -402,9 +402,9 @@ enum Windows {
 
   /// Apps and their windows for screen_windows, and with `systemChrome` the system's own (the Dock, the menu bar,
   /// status items), each marked `system_chrome`. Hidden apps are left out entirely. System chrome never counts toward
-  /// which window is in front.
+  /// which window is in front. `opened` gives the mark of the agent that opened a window of a process itself, when one did.
   static func list(displays: DisplayMap, systemChrome: Bool = true, app: String? = nil, ownerBundle: String? = nil,
-                   onScreenOnly: Bool = false, leased: (UInt32) -> String?) -> [JSON] {
+                   onScreenOnly: Bool = false, opened: (UInt32, pid_t) -> String? = { _, _ in nil }, leased: (UInt32) -> String?) -> [JSON] {
     let frames = displayFrames(), reads = Reads()
     let filter = WindowFilter.normalize(app)
     let onscreen = raw([.optionOnScreenOnly, .excludeDesktopElements])
@@ -435,7 +435,7 @@ enum Windows {
       let w = WindowInfo(id: r.id, pid: r.pid, bundle: b, app: r.app, title: r.title, frame: r.frame,
                          onscreen: r.onscreen, minimized: minimized, systemChrome: chrome, layer: r.layer)
       out.append((order[r.id] ?? Int.max, w.listing(display: displays.display(for: r.frame)?.id, front: r.id == front, heldBy: leased(r.id),
-                                                                panelFor: reads.panelHost(r.pid))))
+                                                                panelFor: reads.panelHost(r.pid), openedBy: chrome ? nil : opened(r.id, r.pid))))
     }
     return out.sorted { $0.0 < $1.0 }.map(\.1)
   }

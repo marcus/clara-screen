@@ -477,6 +477,64 @@ final class AXTextTests: XCTestCase {
     XCTAssertGreaterThan(sized, 60)
   }
 
+  func testFullOnARefReadKeepsAValueWithLineBreaksWhole() {
+    // A pasted note with a CR LF after every eighth word takes fewer bytes on its line than it holds. The bytes a
+    // listing leaves are counted as the line shows them, so the name gets them and the value stays whole.
+    let name = words(3000, "caption")
+    var note = "", n = 0
+    for word in words(6000, "entry").split(separator: " ") { n += 1; note += word + (n % 8 == 0 ? "\r\n" : " ") }
+    XCTAssertGreaterThan(note.utf8.count, AXTree.flattened(note).utf8.count + 50)
+    let src = FakeAX(nodes: [
+      "w": (NodeInfo(role: "AXWindow", label: "Log", frame: win), ["e2"]),
+      "e2": (NodeInfo(role: "AXTextArea", label: name, value: note, actions: ["AXShowMenu"], frame: at(1)), []),
+    ])
+    let value = " value=\"\(AXTree.flattened(note))\""
+    for limit in [8192, 8300, 9000, 9100, 9200, 9300, 65536] {
+      let plain = read(src, root: "e2", max: limit, AXTree.Options(includeRoot: true))
+      let full = read(src, root: "e2", max: limit, AXTree.Options(includeRoot: true, full: true))
+      XCTAssertTrue(plain.text.contains(value), "\(limit)")
+      XCTAssertTrue(full.text.contains(value), "\(limit): full shows the value a plain read shows")
+      XCTAssertFalse(full.truncated, "\(limit)")
+      XCTAssertLessThanOrEqual(full.clipped, plain.clipped, "\(limit)")
+      XCTAssertLessThanOrEqual(full.text.utf8.count, limit, "\(limit)")
+      XCTAssertGreaterThanOrEqual(full.text.utf8.count, plain.text.utf8.count, "\(limit)")
+      // The name takes what is left: whole where it fits, else all of it but the size that follows.
+      if full.clipped == 1 { XCTAssertEqual(full.text.utf8.count, limit, "\(limit)") }
+      else { XCTAssertTrue(full.text.contains(name), "\(limit)") }
+    }
+    XCTAssertEqual(read(src, root: "e2", AXTree.Options(includeRoot: true, full: true)).clipped, 1)
+    XCTAssertEqual(read(src, root: "e2", max: 65536, AXTree.Options(includeRoot: true, full: true)).clipped, 0)
+  }
+
+  func testARefReadSaysTruncatedExactlyWhenItCutsTheValueItWasAskedFor() {
+    // The same kind of note, at every size around the one it just fits in. Its name is a little over the listing
+    // width, and the line is printed again with the name whole from the bytes left over, which a value cut where
+    // its room ended leaves too (its line breaks take fewer bytes as shown). Printed again, the value is whole if
+    // it was and cut if it was: the read never shows a cut value without saying `truncated`, and never says it of
+    // a whole one.
+    let name = words(100, "caption")
+    var note = "", n = 0
+    for word in words(1200, "entry").split(separator: " ") { n += 1; note += word + (n % 4 == 0 ? "\r\n" : " ") }
+    let src = FakeAX(nodes: [
+      "w": (NodeInfo(role: "AXWindow", label: "Log", frame: win), ["e2"]),
+      "e2": (NodeInfo(role: "AXTextArea", label: name, value: note, actions: ["AXShowMenu"], frame: at(1)), []),
+    ])
+    let value = " value=\"\(AXTree.flattened(note))\""
+    let all = read(src, root: "e2", max: 65536, AXTree.Options(includeRoot: true)).text.utf8.count
+    var whole = 0, cut = 0
+    for limit in (all - 150)...(all + 80) {
+      for full in [false, true] {
+        let res = read(src, root: "e2", max: limit, AXTree.Options(includeRoot: true, full: full))
+        let shown = res.text.contains(value)
+        XCTAssertEqual(res.truncated, !shown, "\(limit) bytes, full \(full): \(res.text.suffix(60))")
+        XCTAssertLessThanOrEqual(res.text.utf8.count, limit, "\(limit)")
+        if shown { whole += 1 } else { cut += 1 }
+      }
+    }
+    XCTAssertGreaterThan(whole, 100)
+    XCTAssertGreaterThan(cut, 100)
+  }
+
   func testFullWithAnExcerptShowsThePartOnlyWhereTheTextIsStillCut() {
     // The words are on line 200 of 250. In 2,048 bytes the log is cut before them: its size, then the part. In
     // 32,768 it is whole and the words are in it.
@@ -895,6 +953,63 @@ final class AXTextTests: XCTestCase {
     let quoted = read(src, AXTree.Options(query: "\"when\"", excerpt: true))
     XCTAssertTrue(quoted.text.contains("say 'when' twice"), quoted.text)
     XCTAssertEqual(quoted.text.components(separatedBy: "\"").count - 1, 6, "the label, the value and the excerpt, each in its own quotes")
+  }
+
+  // MARK: an excerpt costs no element
+
+  /// Forty captions of 300 characters with the word at 150: a search lists each cut at the width.
+  func captions(_ n: Int = 40) -> (src: FakeAX, label: String) {
+    let label = words(150, "berth") + "gangway" + words(143, "quay")
+    var nodes: [String: (NodeInfo, [String])] = ["w": (NodeInfo(role: "AXWindow", label: "Timetable", frame: win), (1...n).map { "c\($0)" })]
+    for i in 1...n { nodes["c\(i)"] = (NodeInfo(role: "AXStaticText", label: label, frame: at(i % 20)), []) }
+    return (FakeAX(nodes: nodes), label)
+  }
+
+  func testAnExcerptCostsNoElement() {
+    // With excerpts a search lists the same elements as without, at every size: the part around a match comes from
+    // the bytes the listing left, in listing order, and never takes the place of a line.
+    let (src, label) = captions()
+    let part = " match=\"\(around("gangway", in: label))\""
+    var counts = Set<Int>()
+    for limit in stride(from: 300, through: 9000, by: 97) {
+      let plain = read(src, max: limit, AXTree.Options(query: "gangway"))
+      let asked = read(src, max: limit, AXTree.Options(query: "gangway", excerpt: true))
+      assertSameListing(plain, asked, "\(limit) bytes")
+      XCTAssertEqual(plain.clipped, asked.clipped, "\(limit)")
+      let was = lines(plain).filter { !$0.hasPrefix("…") }, now = lines(asked).filter { !$0.hasPrefix("…") }
+      var parts = 0, ended = false
+      for (a, b) in zip(was, now) {
+        if b == a + part { parts += 1; XCTAssertFalse(ended, "\(limit): the parts go to the first lines listed") }
+        else { ended = true; XCTAssertEqual(b, a, "\(limit)") }
+      }
+      XCTAssertLessThanOrEqual(listed(asked), max(limit, listed(plain)), "\(limit)")
+      // As many as the bytes left over hold, and no fewer.
+      XCTAssertEqual(parts, min(was.count, max(0, limit - listed(plain)) / part.utf8.count), "\(limit)")
+      counts.insert(parts)
+    }
+    XCTAssertTrue(counts.contains(0) && counts.contains(40), "\(counts.sorted())")
+    XCTAssertGreaterThan(counts.count, 20, "and every count between, as the bytes grow")
+  }
+
+  func testAnExcerptNeverTakesTheBytesOfAMessage() {
+    // A sheet whose message a search shows whole, over ten captions that match too. The bytes left over go to the
+    // message first, as in a search without excerpts, and then to the parts.
+    let message = words(190, "sailing") + " gangway"
+    var src = dialog(message: message)
+    let label = words(150, "berth") + "gangway" + words(143, "quay")
+    let behind = (0..<10).map { "behind\($0)" }
+    for (i, name) in behind.enumerated() { src.nodes[name] = (NodeInfo(role: "AXStaticText", label: label, frame: at(9 + i)), []) }
+    src.nodes["w"]!.1 = ["sheet"] + behind
+    let whole = "message AXStaticText \"\(message)\""
+    let all = listed(read(src, max: 65536, AXTree.Options(query: "gangway")))
+    for spare in [0, 30, 62, 200, 400, 2000] {
+      let plain = read(src, max: all + spare, AXTree.Options(query: "gangway"))
+      let asked = read(src, max: all + spare, AXTree.Options(query: "gangway", excerpt: true))
+      XCTAssertTrue(lines(plain).contains(whole), "\(spare)")
+      XCTAssertTrue(lines(asked).contains(whole), "\(spare): \(asked.text.prefix(300))")
+      assertSameListing(plain, asked, "\(spare)")
+      XCTAssertEqual(asked.text.components(separatedBy: " match=").count - 1, min(10, spare / 63), "\(spare)")
+    }
   }
 
   // MARK: the only match

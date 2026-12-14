@@ -7,7 +7,8 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
-import { AX_CHOICE_ROLES, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
+import { AX_CHOICE_ROLES, awayFromView, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
+import type { AxReveal } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
@@ -31,13 +32,16 @@ export function deliveryUnknown(error: unknown): boolean {
   return (error instanceof ScreenRefusal && error.detail?.reason === 'delivery_unknown') || replyLost(error)
 }
 
-/** A reveal that moved the view or lost its reply invalidates earlier pictures, just like a wheel step. */
-export async function revealAndTrack(reveal: () => Promise<boolean>, scrolled?: () => void): Promise<boolean> {
-  let visible: boolean
-  try { visible = await reveal() }
+/**
+ * A reveal that the app took, or that lost its reply, invalidates earlier pictures, just like a wheel step: the view
+ * may have moved, whether or not the element is in it now. One the element could not take moved nothing.
+ */
+export async function revealAndTrack(reveal: () => Promise<AxReveal>, scrolled?: () => void): Promise<AxReveal> {
+  let shown: AxReveal
+  try { shown = await reveal() }
   catch (error) { if (deliveryUnknown(error)) scrolled?.(); throw error }
-  if (visible) scrolled?.()
-  return visible
+  if (shown !== 'stayed') scrolled?.()
+  return shown
 }
 
 export const CDP_ROI_ERROR = 'ROI is unsupported on CDP pages. Use a native helper window or omit roi.'
@@ -110,8 +114,8 @@ const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
 const aimsAt = (intent: Intent, step: RouteStep): boolean => intent.verb === 'scroll_until' ? step === 'window_event' || step === 'foreground' : intent.verb !== 'menu'
 /** How a name is looked up: in the menu bar, among some roles first, as the dropdown a choice is made in. */
 type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean }
-/** An element a name stands for, by reading alone. `offscreen`: it lies outside the visible part of the window. */
-type Looked = { ref: string; offscreen?: true }
+/** An element a name stands for, by reading alone, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
+type Looked = { ref: string; line?: string; offscreen?: true }
 /** One lookup of a name: the same window, words, role and way of looking are the same question. */
 const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true])
 /** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
@@ -122,15 +126,17 @@ const EXACT_NAME_OR_HINT = 'exactName does not go with hint. A pointer model aim
 export const HINTED_VERBS: ReadonlySet<Intent['verb']> = new Set(['click', 'drag', 'scroll_until'])
 
 /**
- * A name that is not one element: several elements fit it, or no element has an exact name. Thrown where a route
- * resolves its target, and it ends the intent there. The routes after it would read the same tree and take the
- * first of several, or ask a page or a pointer model to pick one.
+ * A name that is not one element to act on: several elements fit it, no element has an exact name, or the one it
+ * means stayed out of view when asked to scroll there. Thrown where a route resolves its target, and it ends the
+ * intent there. The routes after it would read the same tree and take the first of several, or ask a page or a
+ * pointer model to pick one.
  */
 class Unresolved extends Error {
   readonly outcome: Extract<Outcome, { ok: false }>
-  constructor(message: string, detail: Record<string, unknown>) {
+  /** `final`: the same call would end the same way, and the message names the way on. */
+  constructor(message: string, detail: Record<string, unknown>, final = false) {
     super(message)
-    this.outcome = { ok: false, code: 'not_found', message, terminal: true, detail, unsent: true }
+    this.outcome = { ok: false, code: 'not_found', message, terminal: true, detail, unsent: true, ...(final ? { retryable: false } : {}) }
   }
 }
 
@@ -186,11 +192,20 @@ function mayHaveArrived(refusal: ScreenRefusal): boolean {
 }
 
 /**
- * What an act said it did to the pasteboard, from its result or from a refusal's detail. The helper can paste a
- * text: it stages it on the pasteboard and puts back what was there.
+ * What an act said of the pasteboard, from its result or from a refusal's detail. The helper can paste a text: it
+ * stages it on the pasteboard and puts back what was there (`restoration`, `clipboardChanged`). `pasted` is a text
+ * that went in by that paste. `pasteWithheld` is an act that was kept from pasting, because the caller's policy
+ * does not allow the clipboard: the text was typed. An act that had no need of the pasteboard says none of these,
+ * so the three can be told apart on an attempt and on an audit line.
  */
-function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown } | undefined): { restoration?: string; clipboardChanged?: true } {
-  return { ...(typeof from?.restoration === 'string' ? { restoration: from.restoration } : {}), ...(from?.clipboardChanged === true ? { clipboardChanged: true } : {}) }
+export function pasteboardOf(from: object | undefined): { restoration?: string; clipboardChanged?: true; pasted?: true; pasteWithheld?: true } {
+  const said: { restoration?: unknown; clipboardChanged?: unknown; fallback?: unknown; pasted?: unknown; pasteWithheld?: unknown } = from ?? {}
+  return {
+    ...(typeof said.restoration === 'string' ? { restoration: said.restoration } : {}),
+    ...(said.clipboardChanged === true ? { clipboardChanged: true } : {}),
+    ...(said.pasted === true || said.fallback === 'paste' ? { pasted: true } : {}),
+    ...(said.pasteWithheld === true ? { pasteWithheld: true } : {}),
+  }
 }
 
 /**
@@ -256,6 +271,8 @@ function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
   // A request the helper's port never wrote did nothing: the helper is not running, or went away before the line went out.
   if (neverWritten(outcome)) return false
+  // The act was not sent: the helper that is running would have pasted it, and the caller's policy keeps the clipboard out.
+  if (outcome.detail?.reason === 'needs_clipboard') return false
   // The helper names the refusals after which none of a value's text was sent, and another route may put the value
   // there. Never one that names input it sent on the way (a click for the keyboard, typed characters, pressed keys):
   // what that did is the caller's to read first.
@@ -717,8 +734,7 @@ export class IntentRouter {
     if (missed) return { ok: false, ...missed.toJSON(), terminal: true }
     const outcome = ok({
       methodUsed: result.methodUsed,
-      ...(result.restoration ? { restoration: result.restoration } : {}),
-      ...(result.clipboardChanged ? { clipboardChanged: true } : {}),
+      ...pasteboardOf(result),
       ...(result.acted ? { acted: result.acted } : {}),
       ...(result.tried ? { tried: result.tried } : {}),
       ...(result.stillClosed ? { stillClosed: true } : {}),
@@ -747,11 +763,14 @@ export class IntentRouter {
    * that nothing matched, which the next route may still find its own way. A name that fits several elements, or
    * an exact name that is not one element, ends the intent with their lines (Unresolved).
    *
-   * A named target is looked for once past the visible part of the window unless its match in view is exact
-   * (AxBackend.named, AxBackend.only), by the same rule: one element there is the target, several alike are the
-   * candidates. One found there is brought into view before the act where it can scroll itself there. Under a
-   * target policy it is not: every helper act is approved on its own there, so none is slipped in ahead of the one
-   * asked for, and the act goes to the element where it is.
+   * A named target is looked for once past the visible part of the window unless what is in view settles it: an
+   * element with the exact name, or for words a control of that very name (AxBackend.named, AxBackend.only). The
+   * rule there is the same: one element is the target, several alike are the candidates. One found there is
+   * brought into view before the act where it can scroll itself there. One that was asked to and is still outside
+   * the window is not acted on by its name: no scroll reaches it, so a person cannot see it (a page parks a skip
+   * link or a trap field at `left: -9999px`). The intent ends with its line, and its ref is the way on. Under a
+   * target policy nothing is scrolled: every helper act is approved on its own there, so none is slipped in ahead
+   * of the one asked for, and the act goes to the element where it is.
    *
    * What was looked up ahead of the routes (settle) is taken by the first route that is asked for, when it starts
    * within SETTLED_MS of the read, so the tree is read once for a name. A route after that one reads again. Only
@@ -766,8 +785,13 @@ export class IntentRouter {
     const found = ahead && this.now() - ahead.at <= SETTLED_MS ? ahead.found : await this.lookUp(window, t, options)
     if (!found) return undefined
     if (!found.offscreen) return { ref: found.ref }
-    const scrolledIntoView = !ctx.guarded && await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
-    return { ref: found.ref, found: { offscreen: true, scrolledIntoView } }
+    const shown = ctx.guarded ? undefined : await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
+    // Asked to come into view and still outside it: no scroll reaches it, so the name is not enough to act on it.
+    if (shown === 'away') {
+      const refused = awayFromView(found, { name: t.exactName ?? words(t), role: t.role })
+      throw new Unresolved(refused.message, refused.detail, true)
+    }
+    return { ref: found.ref, found: { offscreen: true, scrolledIntoView: shown === 'shown' } }
   }
 
   /** The reading half of axRef: the one element a named target stands for, and whether it is out of view. Nothing is sent. */
@@ -784,7 +808,7 @@ export class IntentRouter {
       if (!chosen) return undefined
       if (!('ref' in chosen)) throw new Unresolved(chosen.message, chosen.detail)
     }
-    return { ref: found.ref, ...(found.offscreen ? { offscreen: true as const } : {}) }
+    return { ref: found.ref, ...(found.line ? { line: found.line } : {}), ...(found.offscreen ? { offscreen: true as const } : {}) }
   }
 
   /**
@@ -1075,6 +1099,9 @@ export class IntentRouter {
     // holds the value and only the submit is missing. A route that types at the caret after either does not type
     // into a field that holds the text by then.
     let afterWrite = false, inField = false
+    // The helper pastes some text on its own (the repair of the write, an address typed in front). For a caller
+    // whose policy does not allow the clipboard every act that carries the text says so, and the helper types it.
+    const unpasted = ctx.paste === false ? { paste: false as const } : {}
     // The same text whatever its line ends and however its accented letters are composed.
     const plain = (s: string) => s.normalize('NFC').replace(/\r\n?/g, '\n')
     /** How far what the field holds is from the text. Lengths only, never the text, in characters as the helper counts them. */
@@ -1194,7 +1221,7 @@ export class IntentRouter {
           if (click.blockedBy) return this.acted(click)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
         }
-        const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }
+        const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}), ...unpasted }
         // Typing adds to what a field holds. A helper that can replace it by keys is asked for that. It reads the
         // field itself, before and after: one that holds the text by now gets no key (and, with submit, is
         // submitted), one that holds other text has it selected and typed over, and ok means the field holds the
@@ -1292,7 +1319,7 @@ export class IntentRouter {
               message: 'The field has no confirm action, so it can only be submitted by a Return key, and strategy ax sends none. Nothing was written. Send this set_field without strategy ax, or without submit to write the value alone.' }
           }
           afterWrite = true
-          const write = sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}) }), async wrote => {
+          const write = sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}), ...unpasted }), async wrote => {
             const outcome = this.acted(wrote, { ref, ...found })
             // No change is what a field that already held the text reports, and what one that ignored the write
             // reports. Its value tells the two apart.

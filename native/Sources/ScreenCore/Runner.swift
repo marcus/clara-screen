@@ -29,12 +29,14 @@ public struct WindowInfo: Equatable {
   /// The window as `windows` lists it and `window_info` returns it, so the two never differ in shape. `display` is
   /// the display holding most of it, `front` whether it is the window in front, `heldBy` the agent leasing it,
   /// `panelFor` the app an Open or Save panel is shown for (Stacking.panelHost).
-  public func listing(display: UInt32?, front: Bool, heldBy: String?, panelFor: String? = nil) -> JSON {
+  /// `openedBy` is the mark of the agent that opened the window itself (WindowLedger.mark), when one did.
+  public func listing(display: UInt32?, front: Bool, heldBy: String?, panelFor: String? = nil, openedBy: String? = nil) -> JSON {
     var j: JSON = ["window": Int(id), "pid": Int(pid), "bundle": bundle, "app": app, "title": title, "frame": rectJSON(frame),
                    "display": Int(display ?? 0), "front": front, "minimized": minimized, "onscreen": onscreen]
     if systemChrome { j["system_chrome"] = true }
     if layer != 0 { j["layer"] = layer }
     if let heldBy { j["held_by"] = heldBy }
+    if let openedBy { j["opened_by"] = openedBy }
     if let panelFor, bundle == Stacking.openSavePanelBundle { j["panel_for"] = panelFor }
     return j
   }
@@ -360,6 +362,8 @@ public extension Platform {
 final class Delivery {
   var left = false
   var restoration: String?
+  /// The act came to a place where it pastes its text, and the request kept the pasteboard out of it (`paste: false`).
+  var pasteWithheld = false
   var combosSent = 0
   var typed = 0   // characters whose key went down
   /// One look at the app's keyboard focus while text goes into a text field named by ref: what the app names, by
@@ -512,6 +516,8 @@ public final class Runner<P: Platform> {
     do {
       var reply = try run(a, d)
       if let status = d.restoration { reply["restoration"] = status }
+      // An act that was kept from pasting says so, and so does not read like one that had no need to.
+      if d.pasteWithheld { reply["paste_withheld"] = true }
       return reply
     } catch var e as ScreenError {
       if let status = d.restoration { e.extra["restoration"] = status }
@@ -525,8 +531,31 @@ public final class Runner<P: Platform> {
       if d.combosSent > 0 { e.extra["combos_sent"] = d.combosSent }
       if e.retryable == nil { e.retryable = !d.left }
       if d.typed > 0, e.extra["typed_chars"] == nil { e.extra["typed_chars"] = d.typed }
+      if d.pasteWithheld { e = Self.keptFromPasting(e) }
       throw e
     }
+  }
+
+  /// The one way an act reaches the pasteboard: Edit > Paste pressed with the text staged there, and what was on it
+  /// put back. An act whose request keeps the pasteboard out (`paste: false`, a caller whose policy does not allow
+  /// the clipboard) stages nothing: this answers nil, as it does for an app with no Paste to press, so the keys
+  /// carry the text, and the act is marked as kept from pasting.
+  private func paste(_ text: String, _ a: ActRequest, _ w: WindowInfo, _ d: Delivery) -> String? {
+    guard a.paste else { d.pasteWithheld = true; return nil }
+    return platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 })
+  }
+
+  /// The failure of an act that was kept from pasting says so (`paste_withheld`), whatever went wrong. Where the
+  /// keys changed the field and it does not hold the text, a paste would have carried it whole, so the sentence
+  /// names that way too. Keys that do not show get the mark and no more: a paste that does not show is refused for
+  /// the same reason by the same two refusals (typedNowhere, keysUnseen), so the clipboard is no way on from there.
+  /// The reason stays what it was: keys were sent, and what may be sent next follows from that.
+  static func keptFromPasting(_ e: ScreenError) -> ScreenError {
+    var extra = e.extra
+    extra["paste_withheld"] = true
+    let way = (extra["reason"] as? String) == "value_mismatch"
+      ? "; the text was typed and not pasted, because this caller's policy does not allow the clipboard: with the clipboard class allowed it is pasted whole" : ""
+    return ScreenError(e.code, e.detail + way, retryable: e.retryable, extra: extra)
   }
 
   private func run(_ a: ActRequest, _ d: Delivery) throws -> JSON {
@@ -750,7 +779,7 @@ public final class Runner<P: Platform> {
     // A queued action and the cursor glide can both outlast the original observation.
     if let expected = a.expectedFacts {
       let current = try describe(a, expectedPid: Int(w.pid), expectedBundle: w.bundle)
-      guard NSDictionary(dictionary: current).isEqual(to: expected) else {
+      guard Self.unchanged(current, since: expected) else {
         throw ScreenError(.staleRef, "target changed after classification")
       }
       try checkCancelled(start, a, foreground)
@@ -985,7 +1014,7 @@ public final class Runner<P: Platform> {
       probeBefore()
       if a.op == .type {
         try checkKeyWindow(w)
-        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        typeTarget = try resolveTypeTarget(a, element: element, info: elementInfo, window: w, d, went: &acted)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: false, start: start, foreground: false, d)
         if paste.pasted {
           pastedType = true
@@ -1018,7 +1047,7 @@ public final class Runner<P: Platform> {
       d.left = true
       if let element { try focusForKeys(a, w, element, elementInfo, start: start, foreground: false, d, &extra) }
       if a.op == .type {
-        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        typeTarget = try resolveTypeTarget(a, element: element, info: elementInfo, window: w, d, went: &acted)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: false, d)
         if paste.pasted {
           pastedType = true
@@ -1059,7 +1088,7 @@ public final class Runner<P: Platform> {
       }
       probeBefore()
       if a.op == .type {
-        typeTarget = try resolveTypeTarget(element: element, info: elementInfo, window: w, d)
+        typeTarget = try resolveTypeTarget(a, element: element, info: elementInfo, window: w, d, went: &acted)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: true, d)
         if paste.pasted {
           pastedType = true
@@ -2349,6 +2378,10 @@ public final class Runner<P: Platform> {
           // An app that names nothing was not waited for: give the write a moment to land.
           if focus == .nothing, wrote == true, !clicked { platform.pause(0.05) }
         }
+        // A page can turn a field into a password field as it takes the focus. It was named as a text field, and
+        // text for a password field is never pasted, read back or named in a reply: no key goes on the strength of
+        // the earlier read, and its value is not read for the caret below.
+        if wrote != nil || clicked, platform.state(e)?.secure == true { throw Self.becamePassword(written: false, clicked: clicked) }
         // A click for focus leaves the caret where it landed, in the middle of what the field holds, and the text
         // would go in there. It is meant to follow what is there: the caret is put at the end, and the reply says
         // whether it could be. An empty field has no middle. A field whose value cannot be read has no end that can
@@ -2527,7 +2560,13 @@ public final class Runner<P: Platform> {
 
   /// Only text controls support paste and readback. Browsers can enable Paste even when a page or canvas
   /// has keyboard focus and expects individual keystrokes.
-  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> TypeTarget? {
+  ///
+  /// A `type` with no target goes to whatever the app names as its keyboard focus, read here before anything is
+  /// sent. A password field stops it. Anything else is typed at, a text control or not, since keys act on rows,
+  /// pages and canvases too, and `went` is what it was, for the reply to name. One focus is refused: the frame a
+  /// browser draws around a page (keyboardIsOnBrowserFrame), where text reaches no field.
+  private func resolveTypeTarget(_ a: ActRequest, element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery,
+                                 went: inout NodeInfo?) throws -> TypeTarget? {
     func textControl(_ e: P.Element, _ info: NodeInfo) -> TypeTarget? {
       guard info.enabled, !info.secure, AXTree.textRoles.contains(info.role) else { return nil }
       return (e, platform.value(e), platform.selectedText(e))
@@ -2536,7 +2575,73 @@ public final class Runner<P: Platform> {
     if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
     guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused) else { return nil }
     if info.secure { throw secureFocus(d) }
-    return textControl(focused, info)
+    let target = textControl(focused, info)
+    if target == nil, Self.carriesText(a.text), keyboardIsOnBrowserFrame(focused, info, in: w) { throw Self.noTextFocus(w, info, keys: false) }
+    went = info
+    return target
+  }
+
+  /// The same refusal for keys sent with no target, where one of them makes text: a letter, a digit, a sign or a
+  /// space, alone or with Shift. A page that listens for such keys hears none of them from the frame. Keys an app
+  /// takes anywhere still go: a shortcut, Tab, Return, Escape, an arrow.
+  private func refuseTextKeysOnBrowserFrame(_ w: WindowInfo) throws {
+    guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused),
+          keyboardIsOnBrowserFrame(focused, info, in: w) else { return }
+    throw Self.noTextFocus(w, info, keys: true)
+  }
+
+  /// Whether a typed text has a character in it. A text of Tabs and Returns alone is how one moves through a
+  /// window, as bare keys are.
+  static func carriesText(_ text: String?) -> Bool { (text ?? "").contains { !movesFocus($0) } }
+
+  /// Whether the keyboard is on the frame a browser draws around a page, and not in the page: the app names a
+  /// group that fills the window, lies outside web content and has a web area under the window's middle.
+  /// Characters sent then reach no field, and a Tab among them enters the page at its first field, so what follows
+  /// it is typed there. Chrome is in that state right after a page load in a window that is not in front: it names
+  /// its root group while the page says that one of its fields is active. Only this shape, which was seen: any
+  /// other element that is not a text control is typed at as before. The role and the size are looked at first,
+  /// from what is already read, so that a table, a canvas or a pane with the keyboard is not searched for a page.
+  func keyboardIsOnBrowserFrame(_ focused: P.Element, _ info: NodeInfo, in w: WindowInfo) -> Bool {
+    guard info.role == "AXGroup", let frame = info.frame, Self.fills(frame, w.frame), !platform.isInsideWebArea(focused) else { return false }
+    return holdsWebArea(focused, at: CGPoint(x: w.frame.midX, y: w.frame.midY))
+  }
+
+  /// Whether an element's frame is the window's, within two points.
+  static func fills(_ frame: CGRect, _ window: CGRect) -> Bool {
+    abs(frame.minX - window.minX) <= 2 && abs(frame.minY - window.minY) <= 2
+      && abs(frame.width - window.width) <= 2 && abs(frame.height - window.height) <= 2
+  }
+
+  /// Whether a web area lies inside the element and covers the point. The way down goes level by level and
+  /// follows only what covers the point, so a row of tabs or of bookmarks beside the page is never read through.
+  /// It ends at the first web area, and gives up after twelve levels or two hundred elements: a browser's page
+  /// sits a few levels below its frame. An element that reports no frame is followed, since nothing rules it out.
+  func holdsWebArea(_ e: P.Element, at point: CGPoint) -> Bool {
+    var level = [e], seen = 0
+    for _ in 0..<12 {
+      var next: [P.Element] = []
+      for above in level {
+        for child in platform.children(above) {
+          seen += 1
+          guard seen <= 200 else { return false }
+          guard let box = platform.box(child), box.frame?.contains(point) != false else { continue }
+          if box.role == "AXWebArea" { return true }
+          next.append(child)
+        }
+      }
+      if next.isEmpty { return false }
+      level = next
+    }
+    return false
+  }
+
+  /// The refusal for text, or keys that make text, sent with no target while the keyboard is on the frame around a
+  /// page. Nothing was sent, and the same call would be refused again. The element is named by role and label, and
+  /// so is the way on.
+  static func noTextFocus(_ w: WindowInfo, _ focus: NodeInfo, keys: Bool) -> ScreenError {
+    let what = keys ? "which holds the page, so keys that make text would reach nothing in it; no key was sent. Click in the page first, or name the element by its ref"
+                    : "which holds the page and takes no text, so nothing was typed. Name the field by its ref, or click it first"
+    return ScreenError(.failed, "\(w.app) has its keyboard focus on \(called(focus)), \(what)", retryable: false, extra: ["reason": "no_text_focus"])
   }
 
   /// Reserve proactive paste for likely replacement triggers and non-ASCII input. Ordinary typing should
@@ -2544,7 +2649,8 @@ public final class Runner<P: Platform> {
   /// Returns `pasted: true` when paste was pressed (confirmed changed, replaced an identical selection, unreadable,
   /// or not shown by a text area: events must not double-send), or `pasted: false` when events should run instead:
   /// no paste was pressed. One that was pressed and does not show in a one-line field throws, and keys never follow
-  /// a pressed paste. `changed` is nil where the field's value does not say what the paste did.
+  /// a pressed paste. `changed` is nil where the field's value does not say what the paste did. A request that keeps
+  /// the pasteboard out of the act (`paste: false`) is `pasted: false` too.
   private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: TypeTarget?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
     guard a.op == .type, a.method != .event, !w.systemChrome, let target,
@@ -2554,8 +2660,8 @@ public final class Runner<P: Platform> {
     }
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
-    if focusedNow { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
-    guard let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) else { return (true, false, nil, nil) }
+    if focusedNow, a.paste { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
+    guard let path = paste(text, a, w, d) else { return (true, false, nil, nil) }
     d.left = true
     if let before = target.before {
       if waitForChange(target.element, from: before) != nil {
@@ -2617,27 +2723,60 @@ public final class Runner<P: Platform> {
 
     // In a web page a value written to an input goes to whichever field has the page's focus (WebKit), or nowhere.
     // So the field is pressed first, which moves that focus without bringing the app forward. What the app then
-    // names as its focus in this window is kept: a password field stops the write, since the value could go there
-    // unseen, and another text field is read again after the write.
+    // names as its focus in this window is looked at. A password field stops the write, since the value could go
+    // there unseen. So does another text field of the page while the field does not say that it has the page's
+    // focus, where the page's engine sends a written value to the field with that focus: the value would replace
+    // what the other field holds, and that is known before anything is written. A field that says it has the
+    // page's focus is written to, since that is where such a value goes, and any other text field the app names
+    // is kept and read again after the write.
     var onPage = !inWeb
     var rival: (element: P.Element, info: NodeInfo, before: String?)?
     if inWeb, !info.secure, AXTree.textRoles.contains(info.role), ways.first != .keys {
       let focused = platform.state(e)?.focused
       onPage = focused == true
+      var pressed = false
       if ValueLadder.pressesFirst(role: info.role, secure: info.secure, inWeb: inWeb, focused: focused, actions: info.actions) {
         d.left = true
-        let pressed = platform.perform(e, action: "AXPress", timeout: 2)
-        try refuseDenied(pressed)
-        if pressed == .ok {
+        let press = platform.perform(e, action: "AXPress", timeout: 2)
+        try refuseDenied(press)
+        if press == .ok {
+          pressed = true
           onPage = true
           extra["focus_press"] = true
           platform.pause(0.03)
+          // A page can turn a field into a password field as it takes the focus. Nothing is written to one on the
+          // strength of what was read before, and nothing more is read from it.
+          if platform.state(e)?.secure == true { throw Self.becamePassword(written: true, clicked: false) }
         }
       }
-      if let other = platform.focusedElement(pid: w.pid), other != e, platform.elementWindowIDs(other).contains(w.id),
-         let otherInfo = platform.info(other) {
-        if otherInfo.secure { throw Self.focusOnPassword(w, info) }
-        if AXTree.textRoles.contains(otherInfo.role) { rival = (other, otherInfo, platform.value(other)) }
+      func besideTheField() -> (element: P.Element, info: NodeInfo)? {
+        guard let other = platform.focusedElement(pid: w.pid), other != e, platform.elementWindowIDs(other).contains(w.id),
+              let otherInfo = platform.info(other) else { return nil }
+        return (other, otherInfo)
+      }
+      // Chromium writes a value to the element it was written to, and its elements list this attribute. Any other
+      // engine is taken to send it to the field with the page's focus, as WebKit does.
+      let followsFocus = !platform.listsAttribute(e, "ChromeAXNodeId")
+      // Both have to say it: the app names another text field of the page, and the field itself does not say that
+      // it has the page's focus. Either can be a moment behind, and one of them alone refuses nothing.
+      func wouldTakeTheWrite(_ other: (element: P.Element, info: NodeInfo)) -> Bool {
+        followsFocus && !other.info.secure && AXTree.textRoles.contains(other.info.role) && platform.isInsideWebArea(other.element)
+          && platform.state(e)?.focused != true
+      }
+      var beside = besideTheField()
+      // A press that was taken can take a moment to show, in what the field says or in what the app names.
+      if pressed {
+        var looks = 6
+        while let other = beside, wouldTakeTheWrite(other), looks > 0 {
+          platform.pause(0.05)
+          beside = besideTheField()
+          looks -= 1
+        }
+      }
+      if let other = beside {
+        if other.info.secure { throw Self.focusOnPassword(w, info) }
+        if wouldTakeTheWrite(other) { throw Self.focusOnAnotherField(w, field: info, other: other.info) }
+        if AXTree.textRoles.contains(other.info.role) { rival = (other.element, other.info, platform.value(other.element)) }
       }
     }
     /// A write that left this field without the value and put it in the field the app named instead.
@@ -2711,7 +2850,9 @@ public final class Runner<P: Platform> {
             // the app names as its focus is looked at here.
             _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
           }
-        } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0 {
+        } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0
+                  && refused.extra["reason"] as? String != "secure_field" {
+          // A field that became a password field is not read again, so that refusal goes out as it is.
           keysRefused = refused
           break ladder
         }
@@ -2864,11 +3005,12 @@ public final class Runner<P: Platform> {
 
     let movesFocus = text.contains(where: Self.movesFocus)
     // The pasteboard is used where it was before: as the repair of method auto, and in front for the text a `type`
-    // there would paste (an address, a letter outside ASCII). Never under event.
+    // there would paste (an address, a letter outside ASCII). Never under event, and never for a request that keeps
+    // the pasteboard out of the act (`paste`): the keys below carry the text then.
     let pastes = a.method == .auto || (foreground && text.count > 1 && text.contains(where: { $0 == "@" || !$0.isASCII }))
     if pastes, !movesFocus, foreground || (try? checkKeyWindow(w)) != nil {
       try checkCancelled(start, a, foreground)
-      if let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
+      if let path = paste(text, a, w, d) {
         d.left = true
         extra["fallback"] = "paste"; extra["menu_item"] = path
         // No key follows a paste that was pressed, as for a `type`. One that does not show went to whatever has
@@ -3158,32 +3300,12 @@ public final class Runner<P: Platform> {
         throw unsupported("\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead")
       }
       let frame = info.frame
-      /// The element's frame now, and whether it is in view: the frame meets the window's and that of every parent
-      /// up to the window, so a row its list hides is not in view. Out of view where it misses the window or a scroll
-      /// area above it. nil where the frames cannot say: one of them could not be read, the parents end before a
-      /// window, the frame misses a parent that is not a scroll area (a box on a page that clips its rows and one
-      /// that lets them show past its edge read the same), or it is a point thick or thinner, which is what a
-      /// browser that clips its own frames reports for an element its list hides, and what a rule across a page is.
+      /// The element's frame now, and whether it is in view, by the test a read lists it with (`AXTree.inView`): out
+      /// of view where it misses the window or a scroll area above it, so a row its list hides is not in view, and
+      /// nil where the frames cannot say.
       func look() -> (frame: CGRect?, visible: Bool?) {
         guard let f = platform.box(e)?.frame else { return (nil, nil) }
-        guard f.width > 0, f.height > 0 else { return (f, nil) }
-        guard f.intersects(platform.window(w.id)?.frame ?? w.frame) else { return (f, false) }
-        var sure = min(f.width, f.height) > 1
-        var top = false   // the walk reached the window, or what else the element is shown in
-        var x = e
-        for _ in 0..<64 {
-          guard let p = platform.parent(x) else { break }
-          x = p
-          guard let b = platform.box(p) else { sure = false; continue }
-          if b.role == "AXWindow" || b.role == "AXApplication" || AXTree.surfaceRoles.contains(b.role) { top = true; break }
-          guard let pf = b.frame else { sure = false; continue }
-          if b.role == "AXScrollArea" {
-            if pf.isEmpty || !f.intersects(pf) { return (f, false) }
-          } else if !pf.isEmpty, !f.intersects(pf) {
-            sure = false
-          }
-        }
-        return (f, sure && top ? true : nil)
+        return (f, AXTree.inView(f, viewport: platform.window(w.id)?.frame ?? w.frame, above: parents(of: e)))
       }
       // Always sent, also to an element that reads in view: a frame read before the action may be an old one (a page
       // in a browser moves a moment after it answers), and asking again costs an element in view nothing.
@@ -3198,6 +3320,20 @@ public final class Runner<P: Platform> {
       let seen: JSON = now.visible.map { ["visible": $0] } ?? [:]
       return { (moved, seen) }
     }
+  }
+
+  /// An element's parents, nearest first, each read as it is asked for: the walk up them for `AXTree.inView` stops
+  /// at the window, so nothing above it costs a round trip. Past `until` no more are read, and the test then says
+  /// what it can of the ones it has.
+  func parents(of e: P.Element, until: Date? = nil, now: @escaping () -> Date = Date.init) -> AnySequence<AXTree.Above> {
+    var x = e
+    return AnySequence(AnyIterator { [platform] in
+      if let until, now() >= until { return nil }
+      guard let p = platform.parent(x) else { return nil }
+      x = p
+      guard let b = platform.box(p) else { return AXTree.Above(role: nil, frame: nil) }
+      return AXTree.Above(role: b.role, frame: b.frame)
+    })
   }
 
   /// choose is for a dropdown: one of OptionControl's roles, or a text field that names a list of its own or says
@@ -3399,6 +3535,8 @@ public final class Runner<P: Platform> {
       if !foreground { try checkKeyWindow(w) }
       // Untargeted printable keys never go into a password field either.
       if element == nil, a.keys.contains(where: Keys.isTextKey), platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+      // Nor at the frame a browser draws around its page, where they reach nothing in the page.
+      if element == nil, a.keys.contains(where: Keys.isTextKey) { try refuseTextKeysOnBrowserFrame(w) }
       for (i, combo) in a.keys.enumerated() {
         if i > 0 {
           platform.pause(0.03)

@@ -36,7 +36,8 @@ Commands
                                         --lines prints a line per window in about a third of the bytes: number, app,
                                         "title", @x,y width×height, then what applies of front, minimized, offscreen,
                                         system, display N (only when the list spans several displays), panel for
-                                        "App" and held by "caller". No bundle id or pid
+                                        "App", held by "caller" and own (a browser window this caller opened with
+                                        open --url). No bundle id or pid
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area
@@ -48,12 +49,24 @@ Commands
                                         changes: windows is what its app opened instead. Read that with ax and answer it
                                         a minimized window refuses reads and input until --action restore
   open --app "Numbers" [--activate] [--timeout-ms n]
+  open --url https://example.com/page [--app "Safari"] [--no-reuse] [--activate]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
                                         settling: true means its windows were still changing when the wait for them to
                                         hold still ended: list them again before choosing one
                                         unexpectedActivation flags a background launch that came forward. Check focusRestored
                                         --app is a name, a bundle id (com.apple.TextEdit) or the full path of the .app, for quit too
+                                        --url opens a web page in a browser window of this caller's own, in Safari unless
+                                        --app names another browser (Chrome, Chromium, Edge, Brave). window is that window,
+                                        which windows marks own; reused: the page went into the one opened there before
+                                        (--no-reuse asks for a new one; three of its own at most, CLARA_SCREEN_OWN_WINDOWS)
+                                        nothing comes forward without --activate, and the browser's front window is put back
+                                        occluded: the window is wholly covered, and a Chromium-family browser then has no page
+                                        to read. only http and https; this Mac, link-local addresses and the policy file's
+                                        protectedHosts are refused. the first open in a browser makes macOS ask a person
+                                        whether Clara Screen may control it: without that it is no_grant, reason no_automation
+                                        inconclusive, reason open_url_unconfirmed: a window may be open and is not this
+                                        caller's. do not open the page again: list the windows
                                         an app that is not installed is refused at once, with the closest installed names
   quit --app "TextEdit" [--timeout-ms n]
                                         ask an app to quit and wait for it to go. quit: false with timedOut means it
@@ -257,13 +270,17 @@ Options
   --audit <file>          append the audit trail as JSON lines (CLARA_SCREEN_AUDIT)
   --shots-file <file|off> where shot ids are kept between commands (CLARA_SCREEN_SHOTS_FILE,
                           else ~/Library/Caches/clara-screen/shots.json); off keeps them in memory only
+  --after-shot <on|off>   on takes a picture of the window after every act and intent of this command, or of the
+                          server (CLARA_SCREEN_AFTER_SHOT): afterShot in the result has its shot and path, and
+                          with --audit so does the act's line. A call to the server cannot turn it off. The
+                          picture's file is removed after about an hour: copy what is to be kept
   --compact               one-line JSON, which is the default unless stdout is a terminal
   --pretty                indented JSON, which is the default when stdout is a terminal
 A value follows its option or is joined to it with =. The name of an option the command takes is a value only when
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -284,7 +301,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
   windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
-  open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
+  open: ['app', 'url', 'no-reuse', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
@@ -509,7 +526,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       }
     }
     case 'vla': return { name: 'desktop_vla', args: defined({ ...vlaFlags(flags), window, instruction: text(flags, 'instruction'), endRule: text(flags, 'end-rule'), timeoutMs: number(flags, 'timeout-ms'), foreground: flags.foreground, warmup: flags.warmup }) }
-    case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, activate: flags.activate, timeoutMs: number(flags, 'timeout-ms') }) }
+    case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, url: text(flags, 'url'), reuse: flags['no-reuse'] ? false : undefined, activate: flags.activate, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'quit': return { name: 'desktop_quit', args: defined({ app: text(flags, 'app') ?? sub, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'batch': {
       const given = text(flags, 'steps')

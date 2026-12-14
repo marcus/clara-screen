@@ -2,7 +2,7 @@
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { BlockerInfo, MouseButton } from '../capabilities/types.ts'
 import type { VlaRunOptions, VlaRunResult } from '../capabilities/vla-backend.ts'
-import type { Frame, PageDialog, Point, ScreenErrorCode, ShotPoint } from '../types.ts'
+import type { Frame, PageDialog, Point, ScreenErrorCode, ShotPoint, Size } from '../types.ts'
 
 /** `auto` picks the route; the others pin it to one family, for recovery and for benchmarking. */
 export type Strategy = 'auto' | 'ax' | 'cdp' | 'vla' | 'event' | 'foreground'
@@ -97,6 +97,15 @@ export interface RouteAttempt {
 }
 export interface RouteSkip { backend: RouteStep; reason: string }
 
+/**
+ * The picture taken after an act, an intent or a batch that asked for one (`afterShot`), or that a session takes
+ * after every one (`SessionOptions.afterShot`): what a look of the window answers, or why there is none. Whatever
+ * came of the picture, the answer of the act it follows is the same.
+ */
+export type AfterShot =
+  | { shot: string; path: string; size: Size; scale: number }
+  | { error: { code: ScreenErrorCode | 'failed'; message: string } }
+
 export interface IntentResult {
   ok: boolean
   verb: IntentVerb
@@ -120,6 +129,8 @@ export interface IntentResult {
   detail?: RouteDetail
   /** Advice on an intent that was carried out as asked: a bare point may have been read off a picture whose pixels are not window points. */
   hint?: string
+  /** The picture taken once the intent ended, when one was asked for and a route was let through. */
+  afterShot?: AfterShot
 }
 
 /** What a host wraps around each attempt. DesktopSession supplies policy and leases here. */
@@ -146,4 +157,9 @@ export interface RouteContext {
   pageFrame?(): Promise<PageFrame | undefined>
   /** Told each time a scroll_until route has scrolled the window, so a host can retire what it knew about where things were. */
   scrolled?(): void
+  /**
+   * False keeps the pasteboard out of every act a route sends with text (ActRequest.paste): a host sets it for a
+   * caller whose policy does not allow the clipboard. The helper then types where it would have pasted.
+   */
+  paste?: false
 }

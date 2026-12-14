@@ -83,6 +83,45 @@ final class AXBorrowTreeTests: XCTestCase {
     XCTAssertTrue(res.text.contains("part2 AXStaticText \"Account\""), res.text)
   }
 
+  func testASearchListsTheLinkAndNotTheTextThatRepeatsIt() {
+    // A browser puts a heading and a text inside a link, each with the link's name. A full read lists the link
+    // alone. A search that matches all three lists the one that takes a press, and an exact name is that one.
+    let src = FakeAX(nodes: [
+      "w": (NodeInfo(role: "AXWindow", frame: window), ["link", "compound", "note", "panel"]),
+      "link": (NodeInfo(role: "AXLink", label: "Skip to fares", actions: ["AXPress", "AXShowMenu"], frame: frame()), ["dupHeading"]),
+      "dupHeading": (NodeInfo(role: "AXHeading", label: "Skip to fares", actions: ["AXShowMenu"], frame: frame()), ["dup"]),
+      "dup": (NodeInfo(role: "AXStaticText", label: "Skip to fares", actions: ["AXShowMenu"], frame: frame()), []),
+      "compound": (NodeInfo(role: "AXLink", label: "Fares and berths", actions: ["AXPress"], frame: frame(40)), ["part1", "part2"]),
+      "part1": (NodeInfo(role: "AXStaticText", label: "Fares", frame: frame(40)), []),
+      "part2": (NodeInfo(role: "AXStaticText", label: "and berths", frame: frame(60)), []),
+      "note": (NodeInfo(role: "AXStaticText", label: "Skip to fares", frame: frame(80)), []),
+      "panel": (NodeInfo(role: "AXGroup", label: "Timetable", actions: ["AXShowMenu", "AXScrollToVisible"], frame: frame(100)), ["title"]),
+      "title": (NodeInfo(role: "AXHeading", label: "Timetable", frame: frame(100)), []),
+    ])
+    func read(_ o: AXTree.Options) -> AXTree.Result { AXTree.render(root: "w", source: src, clip: window, maxBytes: 4096, maxDepth: 10, options: o) { $0 } }
+    func refs(_ o: AXTree.Options) -> [String] { read(o).text.split(separator: "\n").map { String($0.prefix { $0 != " " }) } }
+    XCTAssertEqual(refs(AXTree.Options(query: "skip to fares")), ["link", "note"])
+    // A text of that name elsewhere in the window is another element, and is listed.
+    XCTAssertEqual(read(AXTree.Options(query: "skip to fares")).refs, 2)
+    // A text inside a link that says something of its own is listed, as in a full read.
+    XCTAssertEqual(refs(AXTree.Options(query: "fares")), ["link", "compound", "part1", "note"])
+    // Under a match that takes no press (a page titled as its heading is), the heading is a match of its own.
+    XCTAssertEqual(refs(AXTree.Options(query: "timetable")), ["panel", "title"])
+    // Asked for by a role the link does not have, the link is not listed, so the text repeats nothing that is.
+    XCTAssertEqual(refs(AXTree.Options(query: "skip to fares", role: "heading")), ["dupHeading"])
+    XCTAssertEqual(refs(AXTree.Options(role: "staticText")), ["dup", "part1", "part2", "note"])
+    XCTAssertTrue(AXTree.takesInput(NodeInfo(role: "AXTextField")) && AXTree.takesInput(NodeInfo(role: "AXLink", actions: ["AXPress"])))
+    XCTAssertFalse(AXTree.takesInput(NodeInfo(role: "AXWebArea", actions: ["AXShowMenu", "AXScrollToVisible"])))
+    // An exact name: the link, once the text elsewhere is gone, and never the text inside it.
+    XCTAssertNil(read(AXTree.Options(exactName: "Skip to fares")).uniqueRef, "the link and the note")
+    XCTAssertEqual(read(AXTree.Options(role: "link", exactName: "Skip to fares")).uniqueRef, "link")
+    var alone = src
+    alone.nodes["w"]!.1 = ["link", "compound"]
+    let one = AXTree.render(root: "w", source: alone, clip: window, maxBytes: 4096, maxDepth: 10, options: AXTree.Options(exactName: "Skip to fares")) { $0 }
+    XCTAssertEqual(one.uniqueRef, "link")
+    XCTAssertEqual(one.refs, 1)
+  }
+
   func testContainerAtTheDepthLimitSaysHowManyChildrenAreBelow() {
     let src = FakeAX(nodes: [
       "w": (NodeInfo(role: "AXWindow", frame: window), ["list"]),
@@ -1206,6 +1245,67 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertEqual(r["visible"] as? Bool, true)
     XCTAssertLessThan(pauses, 10)
+  }
+
+  func testScrollToCallsWhatAPageGivesNoExtentOutOfViewUntilItShows() throws {
+    // A browser that cuts an element's frame to what shows of it gives a paragraph below the fold of a page no
+    // height, at the page's lower edge. Nothing of it shows: out of view, as a read counts it.
+    let page = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 150, width: 600, height: 350))
+    let cut = CGRect(x: 150, y: 500, width: 60, height: 0)
+    var pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
+    listed(cut, list: page)
+    var r = try verb("item", "scroll_to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform item AXScrollToVisible" }.count, 1)
+    XCTAssertEqual(r["visible"] as? Bool, false, "nothing of it shows")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to come into view")
+    // The page moves a moment after it answers, and the paragraph then has its frame.
+    pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1; if pauses == 2 { self.mac.nodes["item"]!.frame = self.shown } } }
+    r = try verb("item", "scroll_to")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertLessThan(pauses, 10, "read once it showed")
+    // A wheel on its ref has nowhere to land, as on any element of which nothing shows: refused, and nothing is
+    // posted. scroll_to is the act that brings it up.
+    mac.onPerform = nil; mac.onPause = nil
+    listed(cut, list: page)
+    let wheel = error { try self.act(.scroll, "item") { $0.dy = 1 } }
+    XCTAssertEqual(wheel?.code, .badRequest)
+    XCTAssertEqual(wheel?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty)
+    // Outside a page an element with no extent is one its app does not show at all: not said, as before.
+    listed(cut)
+    XCTAssertNil(try verb("item", "scroll_to")["visible"])
+  }
+
+  func testScrollToTakesAPopoverAsTheViewOfWhatIsInIt() throws {
+    // A popover hangs over the edge of its window (x 100 to 700): a row in it past that edge is on screen, and a
+    // read lists it as in view. One test for both.
+    let over = CGRect(x: 720, y: 200, width: 60, height: 30)
+    listed(over, list: NodeInfo(role: "AXPopover", frame: CGRect(x: 600, y: 150, width: 300, height: 200)))
+    var r = try verb("item", "scroll_to")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    // A list inside the popover hides what it hides.
+    mac.nodes["inner"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 600, y: 150, width: 100, height: 200))
+    mac.parents["item"] = "inner"; mac.parents["inner"] = "list"
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, false)
+    // A popover that does not meet the window is not one of its own, and outside the window is out of view.
+    listed(over, list: NodeInfo(role: "AXPopover", frame: CGRect(x: 710, y: 150, width: 300, height: 200)))
+    r = try verb("item", "scroll_to")
+    XCTAssertEqual(r["visible"] as? Bool, false)
+  }
+
+  func testScrollToTakesASheetAsTheViewOfWhatIsInItToo() throws {
+    // A sheet wider than its window (x 100 to 700): a row in it past that edge is where the sheet shows it.
+    let over = CGRect(x: 720, y: 200, width: 60, height: 30)
+    listed(over, list: NodeInfo(role: "AXSheet", frame: CGRect(x: 50, y: 150, width: 800, height: 200)))
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, true)
+    // A menu is held to the window, as it was.
+    listed(over, list: NodeInfo(role: "AXMenu", frame: CGRect(x: 50, y: 150, width: 800, height: 200)))
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, false)
   }
 
   // MARK: 5. choose: a dropdown brought to an option by its text

@@ -14,12 +14,14 @@
  *   keys it could not read or repeat what a page or its dialog said. The sentence is kept where it is core's own
  *   (OWN_WORDS).
  * - A guarded session (one with a target classifier, docs/target-policy.md) keeps screen metadata out of its
- *   audit. There the line holds no label, role or name: only refs, points, lengths and key names.
+ *   audit. There the line holds no label, role or name: only refs, points, lengths and key names, and whether
+ *   the element was out of view (awayAudit).
  */
 import type { ActResult } from '../capabilities/types.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { SessionActRequest } from './session.ts'
 import { URL_LIKE } from './target-facts.ts'
+import type { AfterShot } from './types.ts'
 
 /** The most of a label, a name or an id that one line keeps. */
 const AUDIT_LABEL_LIMIT = 64
@@ -274,6 +276,29 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
       ...(keys ? { keys } : {}),
     }
   } catch { return base }
+}
+
+/**
+ * Where the element of an act was, for its line: `offscreen` for one outside the visible part of the window
+ * (`destinationOffscreen` for where a drag ends), and for a target a name found there, `scrolledIntoView`, whether
+ * it came into view before the act. Each is a yes or a no that names nothing on the screen, so the line of a
+ * guarded session has them too, and so has the line of an act that was refused.
+ */
+export function awayAudit(away: { offscreen?: boolean; scrolledIntoView?: boolean; destinationOffscreen?: boolean }): Record<string, unknown> {
+  return {
+    ...(away.offscreen === true ? { offscreen: true, ...(typeof away.scrolledIntoView === 'boolean' ? { scrolledIntoView: away.scrolledIntoView } : {}) } : {}),
+    ...(away.destinationOffscreen === true ? { destinationOffscreen: true } : {}),
+  }
+}
+
+/**
+ * What a `screen.act` or an `intent.result` line says of the picture taken after it (`afterShot`): the shot's id
+ * and the file it is in, both this tool's own, or under `noShot` the code of why there is none. Never the sentence,
+ * which the helper may have written. Nothing when no picture was asked for.
+ */
+export function shotAudit(after: AfterShot | undefined): { shot?: string; path?: string; noShot?: string } {
+  if (!after) return {}
+  return 'error' in after ? { noShot: after.error.code } : { shot: after.shot, path: after.path }
 }
 
 /** What the caller wrote that a refusal may quote back: the refs and shot ids of its targets, and an action's name. */

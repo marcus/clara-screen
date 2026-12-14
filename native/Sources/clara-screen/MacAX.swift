@@ -488,14 +488,48 @@ enum AX {
     return out
   }
 
-  static func scopedClip(_ root: AXUIElement, window: WindowInfo, deadline: Date?) -> CGRect {
-    AXTree.scopedClip(root: El(e: root), window: window, parent: { current in
-      if let deadline, Date() >= deadline { return nil }
-      return element(attr(current.e, kAXParentAttribute)).map(El.init)
-    }, role: { p in
-      guard let values = copyAttributes(p.e, roleAttrs, roleNames) else { return nil }
-      return (values[0] as? String ?? "", values[1] as? String ?? "")
-    }, frame: { frame($0.e) }, belongs: { windowID($0.e) == window.id || owningWindowID($0.e) == window.id })
+  private static let placeAttrList = [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute]
+  private static let placeAttrs = placeAttrList as CFArray
+
+  /// Where a read that starts at `root` is shown: the viewport its elements are clipped to (the window's frame, or
+  /// that of the popover the root is in: `AXTree.scopedClip`) and the root's parents, nearest first, for the test of
+  /// what is in view (`AXTree.inView`). One walk up serves both, at two round trips a level: a parent, then its
+  /// role, subrole and frame together. It ends at the window, or at what else the root is shown in. A popover that
+  /// is not this window's gives no frame, so it is no viewport for either.
+  static func placed(_ root: AXUIElement, window: WindowInfo, deadline: Date?) -> (viewport: CGRect, above: [AXTree.Above]) {
+    typealias Read = (role: String, subrole: String, frame: CGRect?)
+    var up: [(e: El, read: Read?)] = []   // read is nil for a parent that did not answer
+    var current = root
+    var seen: Set<El> = [El(e: root)]
+    for _ in 0..<64 {
+      if let deadline, Date() >= deadline { break }
+      guard let p = element(attr(current, kAXParentAttribute)), seen.insert(El(e: p)).inserted else { break }
+      current = p
+      guard let v = copyAttributes(p, placeAttrList, placeAttrs), v.count == placeAttrList.count else { up.append((El(e: p), nil)); continue }
+      let role = v[0] as? String ?? "", subrole = v[1] as? String ?? ""
+      up.append((El(e: p), (role, subrole, frame(v[2], v[3]))))
+      if role == "AXWindow" || role == "AXApplication" || AXTree.isSurface(NodeInfo(role: role, subrole: subrole)) { break }
+    }
+    let at = Dictionary(up.enumerated().map { ($1.e, $0) }, uniquingKeysWith: { first, _ in first })
+    var owned: [El: Bool] = [:]
+    func belongs(_ p: El) -> Bool {
+      if let known = owned[p] { return known }
+      let mine = windowID(p.e) == window.id || owningWindowID(p.e) == window.id
+      owned[p] = mine
+      return mine
+    }
+    let start = El(e: root)
+    let viewport = AXTree.scopedClip(root: start, window: window, parent: { p in
+      let next = p == start ? 0 : (at[p].map { $0 + 1 } ?? up.count)
+      return next < up.count ? up[next].e : nil
+    }, role: { p in at[p].flatMap { up[$0].read }.map { ($0.role, $0.subrole) } },
+       frame: { p in at[p].flatMap { up[$0].read }?.frame }, belongs: belongs)
+    let above = up.map { parent -> AXTree.Above in
+      guard let read = parent.read else { return AXTree.Above(role: nil, frame: nil) }
+      guard read.role == "AXPopover" || read.subrole == "AXPopover" else { return AXTree.Above(role: read.role, frame: read.frame) }
+      return AXTree.Above(role: "AXPopover", frame: belongs(parent.e) ? read.frame : nil)
+    }
+    return (viewport, above)
   }
 
   private static let sheetLookup = SheetParentLookup()

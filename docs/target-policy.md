@@ -52,7 +52,13 @@ generation and reads live metadata. Exact names resolve to a unique ref first.
 The host and approval handler receive the same facts. These include the act,
 method, window, generation, bundle and title. A resolved control contributes
 its role, label, secure flag and ref when addressed by ref. A drag includes
-the destination. Point targets include `pointLabels` from the hit up to the
+the destination. A control outside the visible part of its window says
+`offscreen: true`, and so do a drag's destination and the element that typed
+text or keys go to: whoever approves cannot look at what the act goes to. It
+is the test a read marks a line `offscreen` by (see
+[architecture.md](architecture.md)). In view says nothing, and neither does a
+menu, a point, a control whose frames do not place it, or a helper that does
+not report it. Point targets include `pointLabels` from the hit up to the
 selected control when labels are available. Menu items contribute their live ancestor path. Command
 shortcuts include a path when the app advertises an equivalent. Key names
 use canonical spellings. Text contributes its UTF-16 length and whether it
@@ -77,13 +83,20 @@ can still be private. Keep the facts ephemeral. Core omits them, custom
 target descriptions and approval comments from the guarded action audit.
 A guarded act line holds the window, the act, the method used, the target's
 ref or point, the length of text and the names of keys. It holds no label,
-role or name.
+role or name. It says `offscreen: true` for a target that was out of view
+(`destinationOffscreen: true` for a drag's destination), and so does the
+line of the decision: that names nothing on the screen. An ordinary act line
+says it of a named target found out of view, with `scrolledIntoView`.
 
 ## Failure and freshness
 
 Core reads the facts again after authorization and any foreground handoff.
 The helper checks them under its app lock after cursor movement. An old
 helper, unresolved required target, timeout or mismatch stops dispatch.
+`offscreen` is held one way. An act approved on a target in view is not sent
+once the target has left the view (`stale_ref`), because nobody was told. An
+act approved on a target out of view goes wherever the target is by then, so
+a person who scrolls to look at it before answering does not undo the answer.
 The client allows 2.5 seconds per read. Between operations, the helper enforces a two-second
 budget. An in-flight accessibility call can outlast it.
 Metadata fields are limited to 512 UTF-16 units. Menu paths and key lists

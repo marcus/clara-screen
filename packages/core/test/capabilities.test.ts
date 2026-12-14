@@ -353,6 +353,12 @@ test('a lost reply to an op that puts input on the desktop is not retryable and 
       assert.equal(lost!.message, 'Clara Screen did not answer the clipboard request within 0 s. The clipboard request may still be running or may have taken effect: read the clipboard before sending it again')
     }
     assert.deepEqual(shape(await port.request('clipboard', { action: 'read' }, 40).catch(e => e)), ['timeout', true, undefined, undefined])
+    // A page may be open in a browser window nobody has recorded: asked twice, two windows open. No lease stops it.
+    // Asking what a browser is sends the browser nothing.
+    const page = await port.request('open_url', { bundle: 'com.example.browser', url: 'https://example.com/' }, 40).then(() => undefined, e => e as ScreenRefusal)
+    assert.deepEqual(shape(page), ['timeout', false, 'delivery_unknown', 'open_url'])
+    assert.equal(page!.message, 'Clara Screen did not answer the request for a page within 0 s. The request for a page may still be running or may have taken effect: list the windows again before sending it again')
+    assert.deepEqual(shape(await port.request('browser_info', { bundle: 'com.example.browser' }, 40).catch(e => e)), ['timeout', true, undefined, undefined])
 
     // The connection dropped with both in flight: each is told its own truth.
     const [act, tree, dropped] = await Promise.all([port.request('act', { act: 'type', text: 'Harbour' }), port.request('ax_tree', { window: 7 }), port.request('window_frame', { drop: true })].map(p => p.catch(e => e)))
@@ -774,18 +780,18 @@ test('what the helper says of how an act went has a field of its own, and a valu
   const said = {
     method_used: 'ax_menu', raised: true, window_title: 'Timetable (edited)', column_header: true, sort_direction: 'ascending', confirmed: 'return',
     title_at_confirm: 'Timetable', fallback: 'paste', focus_click: true, menu_item: 'Edit > Copy; Edit > Paste', menu_items: ['Edit > Copy', null, 'Edit > Paste'],
-    matched_menu: 'Edit > Paste', picked: 'button "Save"', repaired: true, visible: false,
+    matched_menu: 'Edit > Paste', picked: 'button "Save"', repaired: true, visible: false, paste_withheld: true,
   }
   const act = (reply: HelperReply) => new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {})).act({ act: 'type', window: 11, lease: 'L1', text: 'Harbour 07:40' })
   const { raw, ...fields } = await act(said)
   assert.deepEqual(fields, {
     methodUsed: 'ax_menu', raised: true, windowTitle: 'Timetable (edited)', columnHeader: true, sortDirection: 'ascending', confirmed: 'return',
     titleAtConfirm: 'Timetable', fallback: 'paste', focusClick: true, menuItem: 'Edit > Copy; Edit > Paste', menuItems: ['Edit > Copy', null, 'Edit > Paste'],
-    matchedMenu: 'Edit > Paste', picked: 'button "Save"', repaired: true, visible: false,
+    matchedMenu: 'Edit > Paste', picked: 'button "Save"', repaired: true, visible: false, pasteWithheld: true,
   })
   assert.deepEqual(raw, said, 'raw is still the whole reply')
   // Only raw carries these: a field never holds a value its type does not allow.
-  const odd = await act({ method_used: 'ax', raised: 'yes', window_title: 7, title_at_confirm: 7, fallback: null, menu_items: ['Edit > Copy', 3], repaired: false, visible: 'no' })
+  const odd = await act({ method_used: 'ax', raised: 'yes', window_title: 7, title_at_confirm: 7, fallback: null, menu_items: ['Edit > Copy', 3], repaired: false, visible: 'no', paste_withheld: 'yes' })
   assert.deepEqual(Object.keys(odd), ['methodUsed', 'raw'])
   assert.equal(odd.raw.raised, 'yes')
 })
@@ -805,6 +811,100 @@ test('lease_clear says whether the front is as it was, and the helper\'s reason 
     left: [false, note], failed: [false, undefined], back: [true, undefined], untouched: [undefined, undefined], odd: [false, undefined], empty: [false, undefined],
   })
   assert.equal(client.handbackNote('left'), undefined, 'read once')
+})
+
+test('an act that may not paste goes as asked to a helper that reads paste false, and to one from before it by a method that cannot paste, or not at all', async () => {
+  // What the helper was sent for a request, and what the caller got: the result, or the refusal.
+  const send = async (capabilities: Record<string, unknown>, request: Parameters<HelperClient['act']>[0]) => {
+    const port = new MemoryHelper(op => op === 'act' ? {} : {})
+    port.hello = { ...port.hello, helper_version: '0.2.0', capabilities: { skylight_post: true, ...capabilities } }
+    const outcome = await new HelperClient(port).act(request).then(result => ({ result, refused: undefined }), (refused: ScreenRefusal) => ({ refused, result: undefined }))
+    return { sent: port.of('act'), ...outcome }
+  }
+  const field = { window: 11, target: { ref: 'e5' }, lease: 'L1' }
+  const address = 'ada@harbour.example', plain = 'Ada Harbour'
+
+  // A helper that reads the field gets every act as it was asked, whatever the method: it types where it would paste.
+  for (const method of [undefined, 'auto', 'ax', 'event', 'foreground'] as const) {
+    for (const act of ['type', 'set_value'] as const) {
+      const request = { ...field, act, text: address, paste: false as const, ...(method ? { method } : {}) }
+      const reads = await send({ act_no_paste: true, set_value_keys: true }, request)
+      assert.deepEqual([reads.sent, reads.result?.pasteWithheld], [[request], undefined], `${act} ${method}`)
+    }
+  }
+  // It says so itself where it typed text it would have pasted.
+  const told = new MemoryHelper(op => op === 'act' ? { method_used: 'event', paste_withheld: true } : {})
+  told.hello = { ...told.hello, capabilities: { act_no_paste: true } }
+  assert.equal((await new HelperClient(told).act({ ...field, act: 'type', text: address, paste: false })).pasteWithheld, true)
+
+  // A helper from before the field would paste under auto. A type goes as event and a set_value as the plain write,
+  // under which no released helper pastes, and the result says that the pasteboard was kept out and how it went.
+  for (const method of [undefined, 'auto'] as const) {
+    const typed = await send({}, { ...field, act: 'type', text: plain, paste: false, ...(method ? { method } : {}) })
+    assert.deepEqual([typed.sent, typed.result?.methodUsed, typed.result?.pasteWithheld], [[{ ...field, act: 'type', text: plain, paste: false, method: 'event' }], 'event', true])
+    const written = await send({ set_value_keys: true }, { ...field, act: 'set_value', text: plain, paste: false, ...(method ? { method } : {}) })
+    assert.deepEqual([written.sent, written.result?.methodUsed, written.result?.pasteWithheld], [[{ ...field, act: 'set_value', text: plain, paste: false, method: 'ax' }], 'ax', true])
+  }
+  // What such a helper refuses is about the method that went, and can name auto as the way on. The refusal says
+  // which method went and why, and is marked. Its code, reason and flag are the helper's.
+  const refusing = (thrown: () => ScreenRefusal, capabilities: Record<string, unknown> = { set_value_keys: true }) => {
+    const port = new MemoryHelper(op => { if (op === 'act') throw thrown(); return {} })
+    port.hello = { ...port.hello, helper_version: '0.2.0', capabilities: { skylight_post: true, ...capabilities } }
+    return (request: Parameters<HelperClient['act']>[0]) => new HelperClient(port).act(request).then(() => undefined, (refused: ScreenRefusal) => refused)
+  }
+  const ignores = refusing(() => refusalFromHelper({ error: 'failed', detail: 'textField "Subject" did not take the value: it reads as it did before, and nothing else was sent; send it with method auto or event, which can type it', retryable: true, reason: 'write_ignored' }))
+  const unrepaired = await ignores({ ...field, act: 'set_value', text: address, paste: false })
+  assert.deepEqual([unrepaired?.code, unrepaired?.retryable, unrepaired?.detail?.reason, unrepaired?.detail?.helper, unrepaired?.detail?.pasteWithheld], ['unavailable', true, 'write_ignored', true, true])
+  assert.match(unrepaired!.message, /which can type it\. It was sent with method ax in place of auto: under auto the running helper can paste, and this caller's policy does not allow the clipboard\. Method event types the value over what the field holds$/)
+  const untyped = await ignores({ ...field, act: 'type', text: address, paste: false })
+  assert.match(untyped!.message, /\. It was sent with method event in place of auto: .* does not allow the clipboard$/)
+  // A helper from before set_value_keys answers a set_value under event with the plain write again, so that is not
+  // named as a way on.
+  const readOnly = refusing(() => refusalFromHelper({ error: 'failed', detail: 'the value of textField "Subject" cannot be set', retryable: false, reason: 'not_settable' }), {})
+  const plainAgain = await readOnly({ ...field, act: 'set_value', text: address, paste: false })
+  assert.deepEqual([plainAgain?.detail?.reason, plainAgain?.detail?.pasteWithheld], ['not_settable', true])
+  assert.match(plainAgain!.message, /cannot be set\. It was sent with method ax in place of auto: .* does not allow the clipboard$/)
+  // The same refusal of an act that went as it was asked is as the helper said it.
+  for (const request of [{ ...field, act: 'set_value', text: address } as const, { ...field, act: 'set_value', text: address, paste: false, method: 'ax' } as const]) {
+    const asSaid = await ignores(request)
+    assert.deepEqual([asSaid?.detail?.pasteWithheld, asSaid?.message.includes('in place of auto')], [undefined, false])
+  }
+  // A request that was never written keeps the words it is known by.
+  const unwritten = await refusing(() => new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }))({ ...field, act: 'type', text: address, paste: false })
+  assert.deepEqual([unwritten?.message, neverWritten(unwritten!), unwritten?.detail], ['Clara Screen is not connected', true, undefined])
+
+  // ax and event never paste, so they go as asked and nothing is marked.
+  for (const method of ['ax', 'event'] as const) {
+    for (const act of ['type', 'set_value'] as const) {
+      const request = { ...field, act, text: address, paste: false as const, method }
+      const asIs = await send({ set_value_keys: true }, request)
+      assert.deepEqual([asIs.sent, asIs.result?.pasteWithheld], [[request], undefined], `${act} ${method}`)
+    }
+  }
+  // In front such a helper pastes an address or a letter outside ASCII, and there is no method to send in place of
+  // the one the caller named. Nothing is sent: the refusal says why, is not retryable, and names the ways that work.
+  for (const text of [address, 'Zo\u00eb Harbour', 'caf\u00e9', '\u{1F6F3} 07:40']) {
+    const front = await send({ set_value_keys: true }, { ...field, act: 'type', text, paste: false, method: 'foreground' })
+    assert.deepEqual([front.sent, front.refused?.code, front.refused?.retryable, front.refused?.detail], [[], 'unavailable', false, { reason: 'needs_clipboard', helperVersion: '0.2.0' }], text)
+    assert.match(front.refused!.message, /^the running Clara Screen helper \(0\.2\.0\) pastes this text when it is sent in front .* nothing was sent\. Send it with method event .*, or allow the clipboard class for this caller, or update the app$/)
+    assert.ok(!front.refused!.message.includes(text), 'the text is never in a refusal')
+    const value = await send({ set_value_keys: true }, { ...field, act: 'set_value', text, paste: false, method: 'foreground' })
+    assert.deepEqual([value.sent, value.refused?.detail?.reason], [[], 'needs_clipboard'], text)
+  }
+  // Text it types there goes as asked: plain ASCII, one character, and text with a Tab or a Return in it.
+  for (const text of [plain, '@', '\u00e9', `${address}\n`, `${address}\tAda`, '']) {
+    const front = await send({ set_value_keys: true }, { ...field, act: 'type', text, paste: false, method: 'foreground' })
+    assert.deepEqual([front.sent.length, front.refused, front.result?.pasteWithheld], [1, undefined, undefined], JSON.stringify(text))
+  }
+  // A helper from before set_value_keys answers a set_value in front with the plain write: it goes as asked.
+  const plainWrite = await send({}, { ...field, act: 'set_value', text: address, paste: false, method: 'foreground' })
+  assert.deepEqual([plainWrite.sent.length, plainWrite.refused], [1, undefined])
+
+  // None of this is for a request that does not keep the pasteboard out, or for an act that carries no text to paste.
+  const allowed = await send({}, { ...field, act: 'type', text: address, method: 'foreground' })
+  assert.deepEqual(allowed.sent, [{ ...field, act: 'type', text: address, method: 'foreground' }])
+  const auto = await send({}, { ...field, act: 'set_value', text: address })
+  assert.deepEqual([auto.sent, auto.result?.pasteWithheld], [[{ ...field, act: 'set_value', text: address }], undefined])
 })
 
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
@@ -1243,9 +1343,9 @@ test('offscreen and in go only to a helper whose hello says it reads them, and t
 test('a search that finds nothing in view looks once past it, for a caller that can act on what is there', async () => {
   const below = 'e9 AXButton "Send order" press offscreen @20,860 120×24\n'
   const note = '… at least 5 elements out of view not searched; scroll, or search with offscreen\n'
-  let visible: boolean | ScreenRefusal = true
+  let visible: boolean | 'unsaid' | ScreenRefusal = true, effect: string | undefined
   const port = new MemoryHelper((op, f) => {
-    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', visible } }
+    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', ...(effect ? { effect } : {}), ...(visible === 'unsaid' ? {} : { visible }) } }
     if (f.offscreen) return { text: f.query === 'Send order' ? below : '', refs: f.query === 'Send order' ? 1 : 0, truncated: false, window: 11 }
     if (f.query === 'Sailings') return { text: 'e2 AXHeading "Sailings"\n', refs: 1, truncated: false, window: 11, offscreen: 5 }
     // An older helper, and a window with nothing outside it, send no count.
@@ -1272,15 +1372,24 @@ test('a search that finds nothing in view looks once past it, for a caller that 
   assert.deepEqual(await ax.findAll(11, { name: 'Nowhere' }, { offscreen: true }), [])
   assert.equal(port.of('ax_tree').length, 1)
 
-  // Bringing a hit into view: true only when the helper says it is in the window afterwards.
+  // Bringing a hit into view: shown only when the helper says it is in the window afterwards.
   port.calls = []
-  assert.equal(await ax.reveal(11, 'e9', 'L1'), true)
+  assert.equal(await ax.reveal(11, 'e9', 'L1'), 'shown')
   assert.deepEqual(port.of('act'), [{ act: 'action', window: 11, target: { ref: 'e9' }, name: 'scroll_to', method: 'ax', lease: 'L1' }])
+  // The app took the scroll and the element is still outside: that is not the same as one that could not be asked.
   visible = false
-  assert.equal(await ax.reveal(11, 'e9'), false, 'it scrolled and is still outside')
+  assert.equal(await ax.reveal(11, 'e9'), 'away', 'no scroll reaches it')
+  effect = 'no_effect'
+  assert.equal(await ax.reveal(11, 'e9'), 'away', 'it did not move')
+  // It moved and is not in view yet: a scroll does reach it, and a page that scrolls slowly is still bringing it.
+  effect = 'changed'
+  assert.equal(await ax.reveal(11, 'e9'), 'unsure', 'on its way')
+  effect = undefined
+  visible = 'unsaid'
+  assert.equal(await ax.reveal(11, 'e9'), 'unsure', 'the frames could not say')
   // What the helper's `failed` comes through as.
   visible = refusalFromHelper({ error: 'failed', detail: 'link cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', retryable: false, reason: 'unsupported_action' })
-  assert.equal(await ax.reveal(11, 'e9'), false, 'an element that cannot scroll itself stays where it is')
+  assert.equal(await ax.reveal(11, 'e9'), 'stayed', 'an element that cannot scroll itself stays where it is')
   visible = new ScreenRefusal('not_leased', 'window 11 is not held')
   await assert.rejects(ax.reveal(11, 'e9'), refusal('not_leased'), 'anything else is the act\'s own failure')
 })
@@ -3960,8 +4069,11 @@ test("a name that only the title bar's button has in view is looked for past it,
     assert.deepEqual(await rig([caption], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, said)
     assert.deepEqual(await rig([fares], 5, whole, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e4', line: minimize }, said)
   }
-  // A control of that very name down there is as good a match, and is the one meant, in a read that was cut too.
-  assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e9', line: below, offscreen: true })
+  // A control of that very name down there is as good a match, and is the one meant. Where the read that found it
+  // was cut it is a candidate, as any one match of a cut look is: another of the name may be in what it left out.
+  assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), {
+    message: '1 or more AXButton elements match "Close". Aim at one by its ref.', detail: { matches: 1, truncated: true, candidates: [below], offscreen: true },
+  })
   assert.deepEqual(await rig([fares.replace('Minimize fares', 'Minimize')], 5, true, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e8', line: fares.replace('Minimize fares', 'Minimize'), offscreen: true })
   // Where the name only partly fits the title bar's own label, what holds the words out of view does not take the
   // place of what holds them in view, as for any other element. One of that very name there does.

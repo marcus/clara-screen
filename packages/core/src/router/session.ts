@@ -17,9 +17,9 @@ import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from 
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
-import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, AxTreeReply, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
-import { exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
+import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
@@ -33,10 +33,11 @@ import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
-import { actAudit, actRefusal, refusalAudit } from './act-audit.ts'
-import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, revealAndTrack, unchangedHeader } from './router.ts'
+import { actAudit, actRefusal, awayAudit, refusalAudit, shotAudit } from './act-audit.ts'
+import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
+import { refuseHost, webAddress, type AddressProbe } from './web-address.ts'
 import type { CheckedRoute } from './router.ts'
-import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
+import type { AfterShot, Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
 export interface SessionOptions {
   registry: CapabilityRegistry
@@ -81,8 +82,23 @@ export interface SessionOptions {
   openSettleLimitMs?: number
   /** Where page screenshots go. Helper shots go where the helper puts them. */
   shotDir?: string
+  /**
+   * A picture after every act and every intent, as if each had asked for one (`afterShot: true`), for a host that
+   * keeps a trail with a picture after each action: every `screen.act` and `intent.result` line then has the `shot`
+   * and its `path`, or under `noShot` why there is none. A caller cannot turn it off. The picture's file is not kept
+   * for as long as the line is (docs/security-and-policy.md): a host that keeps pictures copies each when its line
+   * is written.
+   */
+  afterShot?: boolean
   /** How `open` and `quit` find, start and stop apps. Default: `macLauncher`, Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
   launcher?: AppLauncher
+  /**
+   * How many browser windows of its own a caller may have open at once: the ones `open` with a `url` made for it
+   * and that are still there. From 1 to 64; default 3. One more is refused with what frees a place.
+   */
+  ownWindows?: number
+  /** What the check of a page's address asks of this machine: its addresses, its names, and where a name leads. Default: this machine. */
+  addressProbe?: AddressProbe
   now?(): number
 }
 
@@ -114,15 +130,21 @@ export interface Verification {
   reason?: string
   /** Rows of a long table or outline the read did not list. A check that found its element holds all the same. */
   omitted?: number
+  /**
+   * The element the check read lies outside the visible part of the window. Nothing of it was in view, so the check
+   * looked past it: an element that has scrolled out of view is still there, and `exists: false` fails on it.
+   */
+  offscreen?: true
   /** The window was gone when the check was made. That verifies `ax.exists: false` and `window.closed: true`. */
   closed?: true
   sheetInParentWindow?: number
 }
 
-type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean }
+type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean; offscreen?: true }
 /**
- * What one read shows of the element an `expect.ax` names. `unread`: nothing, and why. Otherwise what it found, and
+ * What one look shows of the element an `expect.ax` names. `unread`: nothing, and why. Otherwise what it found, and
  * `cut` when the read left part of the window out: it then shows what is there, and cannot show what is not.
+ * `offscreen`: what it found lies outside the visible part of the window.
  */
 type AxLook = { unread: string; sheet?: number } | (AxObservation & { cut?: 'truncated' | 'omitted'; omitted?: number })
 type OwnerSnapshot = { owner: WindowInfo; windows: WindowInfo[] }
@@ -276,7 +298,7 @@ export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or
 /** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
 export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
-export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
+export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method' | 'paste'> {
   /** A named target must resolve to one live AX ref in a fresh, complete read. */
   target?: PointInput | { exactName: string; role?: string }
   to?: PointInput
@@ -287,6 +309,12 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   sensitive?: boolean
   targetDescription?: string
   expect?: Expectation
+  /**
+   * Take a picture of the window once the act is done, and put it on the result and on the act's audit line
+   * (`afterShot`, `lookAfter`). None is taken for an act that was refused before it was let through to the helper
+   * or the page.
+   */
+  afterShot?: boolean
 }
 /** A JavaScript dialog a page was showing as its caller left, with the page's window. */
 export interface ExitDialog extends PageDialog { window: number }
@@ -334,6 +362,8 @@ export interface SessionActResult extends ActResult {
   error?: ReturnType<ScreenRefusal['toJSON']>
   /** For a target given by exactName: the ref it stood for, and its line in the read where there is one. */
   found?: { ref: string; line?: string }
+  /** The picture taken after the act, when one was asked for. */
+  afterShot?: AfterShot
 }
 export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
@@ -509,8 +539,19 @@ export interface WindowsWaitResult {
 }
 export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
 export interface OpenRequest {
-  /** The app's name as Launch Services knows it (`Numbers`), its bundle id (`com.apple.iWork.Numbers`), or the full path of its bundle, starting with `/`. */
-  app: string
+  /**
+   * The app's name as Launch Services knows it (`Numbers`), its bundle id (`com.apple.iWork.Numbers`), or the full
+   * path of its bundle, starting with `/`. With `url` it is the browser to open the page in, and may be left out:
+   * the page then opens in Safari.
+   */
+  app?: string
+  /**
+   * A web address to open in a browser window of the caller's own (see `DesktopSession.open`). Only `http` and
+   * `https`, with a host and no user name or password in it.
+   */
+  url?: string
+  /** With `url`: whether the page may go into the newest window the caller opened in that browser before. Default true; false always asks for a new window. */
+  reuse?: boolean
   /** Bring it forward. Default: it opens behind whatever is in front. */
   activate?: boolean
   /** How long to wait for a window of it to be listed. */
@@ -532,6 +573,21 @@ export interface OpenResult {
   settled?: boolean
   /** Set when the window list was still changing at the last look (windows coming, going or changing size) and `open` stopped looking: `windows` is that look, and a later listing may differ. Never with `settled`. */
   settling?: true
+  /** With `url`: the window the page is in, one of the caller's own. `windows` holds it alone, marked `own`. */
+  window?: number
+  /** With `url`: the address as the browser was given it, which is how the address parser browsers share reads what was asked for. */
+  url?: string
+  /** With `url`: whether the page went into a window the caller had opened before. */
+  reused?: boolean
+  /** With `url`: the browser was not running and was started for the page. The windows it showed by itself are not the caller's. */
+  started?: true
+  /** With `url`: false when the window that was the browser's front one, a person's, could not be put back in front of the new one. */
+  frontRestored?: false
+  /** With `url`: the window is wholly covered by the windows in `occludedBy`, as a capture of it would say. */
+  occluded?: true
+  occludedBy?: number[]
+  /** With `url`: what a caller needs to know before it reads a window that is covered, when the browser's kind makes that matter. */
+  note?: string
 }
 export interface QuitRequest {
   /** The app's name as Launch Services knows it (`TextEdit`), its bundle id (`com.apple.TextEdit`), or the full path of its bundle, starting with `/`. */
@@ -585,6 +641,14 @@ const OPEN_SETTLE_MS = 350
 /** How long `open` goes on looking at a window list that is different at every look. */
 const OPEN_SETTLE_LIMIT_MS = 1_500
 const OPEN_TIMEOUT_MS = 8_000
+/** The browser a page opens in when a caller names none: the one every Mac has. The person's default browser is not looked up. */
+const DEFAULT_BROWSER = 'Safari'
+/** How many browser windows of its own a caller may have open unless the session says another number. */
+const OWN_WINDOWS = 3
+/** The helper's refusals of an open that say the browser is not ready yet, with nothing sent to it. */
+const NOT_READY: readonly unknown[] = ['browser_settling', 'browser_not_running']
+/** Beside `occluded` on a page opened in a Chromium-family browser: why a read of it comes back without the page. */
+const COVERED_CHROMIUM = 'This window is wholly covered by other windows, and a Chromium-family browser gives accessibility no page for a window nobody can see: ax would list its toolbar and no web area. Move or resize this window so that part of it shows, or open the page with activate, and read it then'
 const QUIT_TIMEOUT_MS = 3_000
 const APP_POLL_MS = 150
 /** AppKit's out-of-process Open and Save panels: windows of this service, shown under the name of the app that asked. */
@@ -955,6 +1019,12 @@ function focusAudit(from: { focusClick?: unknown; focusConfirmed?: unknown } | u
   return { ...(from?.focusClick === true ? { focusClick: true as const } : {}), ...(from?.focusConfirmed === false ? { focusConfirmed: false as const } : {}) }
 }
 
+/** A refusal with the picture taken after the act it refused in its detail (`afterShot`). Any other error, or no picture, is as it came. */
+function pictured(error: unknown, after: AfterShot | undefined): unknown {
+  if (!after || !(error instanceof ScreenRefusal)) return error
+  return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, afterShot: after } })
+}
+
 function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | undefined, detail?: Record<string, unknown>): void {
   // Either boolean from lease_clear confirms a take, even if the pointer reply was lost.
   // A held lease or no take leaves the surface's explicit null or earlier evidence intact.
@@ -964,6 +1034,15 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
   const taken = results.filter(result => result.tookFocus)
   if (!taken.length && results.length) taken.push(results.at(-1)!)
   for (const result of taken) Object.assign(result, focus)
+}
+
+/**
+ * The helper's refusal of an open whose window could not be told from the browser's others, as a caller hears it:
+ * `inconclusive`, like any call that went out and cannot say what came of it. Anything else is passed on as it is.
+ */
+function unconfirmedOpen(error: unknown): unknown {
+  if (!(error instanceof ScreenRefusal) || error.detail?.reason !== 'open_url_unconfirmed') return error
+  return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
 }
 
 /**
@@ -988,14 +1067,18 @@ const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable',
 /**
  * Whether a refusal of the helper says that nothing of the call was sent to the window, as docs/architecture.md
  * reads one ("Read a refusal"): a reason of kind 3, or `retryable: true` with no reason or one of kind 1, and in
- * both cases no count or mark of input that went out. `retryable: true` alone does not say it: a helper up to 0.2.1
+ * both cases no count or mark of input that went out. `retryable: true` alone does not say it: a helper up to 0.2.2
  * says it after a value write the control ignored and after a Select All, and `needs_foreground` comes to a
  * `set_value` whose value is written by then. Only the helper's flag is read this way: a page says `retryable: true`
  * for a call it may ask again after input of the same act went out. Whatever this does not know to have sent
  * nothing is read as input that may have gone out.
  */
 function leftNothing(error: unknown): boolean {
-  if (!(error instanceof ScreenRefusal) || error.detail?.helper !== true || error.code === 'needs_foreground') return false
+  if (!(error instanceof ScreenRefusal)) return false
+  // The one refusal of the host's own that is read here: the act was not sent, because the helper that is running
+  // would have pasted its text and the caller's policy keeps the clipboard out (HelperClient.act).
+  if (error.detail?.helper !== true) return error.detail?.reason === 'needs_clipboard'
+  if (error.code === 'needs_foreground') return false
   const { reason, typedChars, combosSent, partialDelivery, focusClick, focusPress } = error.detail
   if (typedChars || combosSent || partialDelivery === true || focusClick === true || focusPress === true) return false
   return REFUSED_AGAIN.has(reason) || (error.retryable === true && MAY_BE_SENT_AGAIN.has(reason))
@@ -1274,6 +1357,17 @@ export class DesktopSession {
     return sensitive ? 'act.sensitive' : this.actionClassFor(foreground ? 'act.foreground' : 'act.background', info.bundle)
   }
 
+  /**
+   * Whether the helper may paste for this caller's acts. On its own the helper pastes some text of a `type` or a
+   * `set_value`: it stages the text on the general pasteboard, which is the person's. That is the `clipboard` class
+   * as much as a clipboard call is, so the caller's effect for the class decides it, as it decides such a call.
+   * Anything but `allow` keeps the pasteboard out: the act says `paste: false` and the helper types. Nobody is
+   * asked under `prompt`: a paste inside an act is not worth a prompt per typed word, and the text goes by keys.
+   */
+  private pasteRule(caller: Caller): { paste?: false } {
+    return this.policy.evaluate({ caller, actionClass: 'clipboard' }).effect === 'allow' ? {} : { paste: false }
+  }
+
   /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */
   private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
     const classes = new Set<ActionClass>([foreground ? 'act.foreground' : 'act.background', this.actClass(info, foreground, sensitive)])
@@ -1376,7 +1470,7 @@ export class DesktopSession {
     let reply
     try { reply = await helper.request('window_info', { window }) } catch (error) { if (isUnknownOp(error)) return undefined; throw error }
     if (!isObject(reply.window)) return undefined
-    const info = windowFromHelper(reply.window)
+    const info = helper.windowTold(reply.window)
     this.windowCache.set(info.window, { info, at: this.now() })
     return info
   }
@@ -1483,6 +1577,9 @@ export class DesktopSession {
   /** Whether macOS's own windows are listed and driven: the helper's setting when there is one, else the option or the policy. */
   get systemChrome(): boolean { return this.registry.helper?.systemChrome ?? this.options.systemChrome ?? this.policy.systemChrome }
 
+  /** Whether this session takes a picture after every act and every intent, asked for or not (`SessionOptions.afterShot`). */
+  get afterShots(): boolean { return this.options.afterShot === true }
+
   /** Every window the caller may know about. Apps policy hides are left out, and macOS's own windows when `systemChrome` is off. */
   async windows(caller: Caller, options: WindowsFilter = {}): Promise<WindowInfo[]> {
     titleFilter(options)
@@ -1510,6 +1607,9 @@ export class DesktopSession {
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
       // A page attached to a real window says here, as a page of its own does, that it waits on a dialog.
       .map(w => { const dialog = w.window >= 0 ? this.registry.cdpFor(w.window)?.dialog : undefined; return dialog ? { ...w, dialog } : w })
+      // A window this caller opened itself is marked for it, and for nobody else: the list is kept for the next
+      // caller too, so the mark is put on a copy.
+      .map(w => w.window >= 0 && this.registry.helper?.opened(w.window, caller.id) ? { ...w, own: true as const } : w)
   }
 
   /**
@@ -1790,6 +1890,8 @@ export class DesktopSession {
    * asked; `front` is what the window list shows afterwards.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
+    if (request.url !== undefined) return this.openPage(caller, request)
+    if (request.reuse !== undefined) throw new ScreenRefusal('bad_request', 'reuse goes with url: it says whether a page may go into a window the caller has already')
     const app = this.appNamed(request.app, 'open', 'Numbers')
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be opened on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
@@ -1841,6 +1943,131 @@ export class DesktopSession {
       app, bundle, activated: activate, ...activation, windows, waitedMs: this.now() - started,
       ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}),
       ...(changed ? { settled: true } : {}), ...(settling ? { settling: true as const } : {}),
+    }
+  }
+
+  /**
+   * `open` with a `url`: a web page in a browser window of the caller's own. The browser is `app`, Safari when none
+   * is named, and it has to be one the helper can ask for a window (the Safari family and the Chromium family);
+   * any other is refused, with the ones that work, before anybody is asked anything.
+   *
+   * The address is read by the parser browsers share and judged before anything is looked up about the browser:
+   * another scheme, credentials in it, this Mac in any spelling, a link-local address and a host the policy file
+   * protects are refused (`web-address.ts`). Policy then decides as it does for any act on that browser, and a
+   * person who is asked is told the host, as is the audit trail: never the rest of the address.
+   *
+   * The helper opens the page: in a new window, or with `reuse` (the default) in the newest window this caller
+   * opened in that browser before. A new window is the caller's only when the browser itself points at it. If it
+   * cannot be told for certain the call is refused `inconclusive` with `detail.reason: "open_url_unconfirmed"`:
+   * a window may be open, it is nobody's, and the call is not to be sent again. The caller's windows are counted
+   * (`SessionOptions.ownWindows`), listed with `own: true` for it alone, and kept by the helper in memory.
+   *
+   * Without `activate` nothing comes forward: the browser's own front window is put back in front of the new one,
+   * and while a person is using that browser a new window is refused `user_active` instead. With `activate` the
+   * browser comes forward with the page, under the foreground lease. A browser that is not running is started
+   * first, as `open` starts any app; the windows it shows by itself are a person's.
+   */
+  private async openPage(caller: Caller, request: OpenRequest): Promise<OpenResult> {
+    // Read first, with nothing looked up: what is no address a browser opens asks nothing of anyone.
+    const address = webAddress(request.url)
+    if (request.reuse !== undefined && typeof request.reuse !== 'boolean') throw new ScreenRefusal('bad_request', 'reuse must be a boolean')
+    const app = this.appNamed(request.app ?? DEFAULT_BROWSER, 'open', DEFAULT_BROWSER)
+    if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `a page cannot be opened in a browser on the ${this.registry.surface} surface from here`)
+    const helper = this.registry.helper
+    if (!helper) throw new ScreenRefusal('unavailable', 'a page is opened through the Clara Screen helper, and this session has none', { retryable: false, detail: { reason: 'open_url_unsupported' } })
+    const launcher = this.options.launcher ?? macLauncher
+    const activate = request.activate === true
+    const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
+    // What a person who is asked and the audit trail are told of the address: its host.
+    const what = `open ${address.host} in ${app}`
+    await this.launchStop(caller)
+    // A helper that cannot open a page says so before anything is looked up for one.
+    await helper.requireOpenUrl()
+    await this.authorize(caller, 'observe.metadata')
+    this.refuseWhateverApp(caller, actionClass, what)
+    try {
+      await refuseHost(address, (host, addresses) => this.policy.protectedHost(host, addresses), this.options.addressProbe)
+    } catch (error) {
+      this.record('screen.open', caller, { actionClass, effect: 'refused', reason: refusalAudit(error), detail: { app, host: address.host, activate } })
+      throw error
+    }
+    const bundle = await launcher.bundleOf(app)
+    if (!bundle) throw await this.noSuchApp(launcher, app)
+    const decided = this.actionClassFor(actionClass, bundle)
+    const target: WindowInfo = { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }
+    // An app policy keeps this caller out of is refused as any act on it is, before the helper is asked what it is.
+    // Authorizing what is denied asks nobody.
+    if (this.policy.evaluate({ caller, actionClass: decided, bundle, userActive: false }).effect === 'deny') await this.authorize(caller, decided, target, what)
+    // Whether it is a browser a page can be opened in comes before anybody is asked to approve it.
+    const browser = await helper.browserInfo(bundle)
+    await this.authorize(caller, decided, target, what)
+    const started = this.now()
+    const asked = this.options.ownWindows
+    const cap = typeof asked === 'number' && Number.isFinite(asked) ? Math.min(64, Math.max(1, Math.floor(asked))) : OWN_WINDOWS
+    const limit = Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS)
+    using watch = activate ? undefined : await helper.watchLaunch(bundle, caller)
+    /** The helper is asked for the page. One that was just started may not be ready to be asked: nothing was sent, and it is asked again. */
+    const ask = async (): Promise<OpenUrlReply> => {
+      const deadline = this.now() + limit
+      for (;;) {
+        await this.launchStop(caller)
+        try {
+          return await helper.openUrl({ bundle, url: address.href, agent: caller, cap, reuse: request.reuse !== false, activate })
+        } catch (error) {
+          const early = !browser.running && error instanceof ScreenRefusal && NOT_READY.includes(error.detail?.reason) && this.now() < deadline
+          if (!early) throw error
+          await sleep(2 * APP_POLL_MS)
+        }
+      }
+    }
+    let leave: LeaveForeground | undefined
+    let opened: OpenUrlReply
+    try {
+      if (activate) leave = await this.enterForeground(caller, what)
+      // A person who was asked took their time: a stop or a locked screen that came meanwhile is said as what it is,
+      // before a browser is started or sent anything.
+      await this.launchStop(caller)
+      if (!browser.running) {
+        // Started as any app is. What it shows by itself (a start page, the windows it had last time) is given the
+        // time `open` gives a first window, so that the page's window is not taken for one of them.
+        await launcher.launch(app, { activate })
+        const hosts = new Map<string, boolean>()
+        await windowsThatStay(() => this.appWindows(bundle, app, launcher, hosts, true), limit, Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS), APP_POLL_MS,
+          Math.max(0, this.options.openSettleLimitMs ?? OPEN_SETTLE_LIMIT_MS))
+      }
+      opened = await ask()
+      // A browser that was running comes forward now, with the page in its front window.
+      if (activate && browser.running) await launcher.launch(app, { activate: true })
+    } catch (error) {
+      await watch?.cancel()
+      const refusal = unconfirmedOpen(error)
+      const unknown = refusal instanceof ScreenRefusal && (refusal.code === 'inconclusive' || refusal.detail?.reason === 'delivery_unknown')
+      this.record('screen.open', caller, { actionClass, bundle, effect: unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal), detail: { app, host: address.host, activate } })
+      throw refusal
+    } finally { await leave?.() }
+    const restored = await watch?.check()
+    // After the browser came forward the window is read again: what the helper said of it was said before.
+    const now = activate ? await this.helperWindow(opened.window.window).catch(() => undefined) : undefined
+    const window: WindowInfo = { ...(now ?? opened.window), own: true }
+    const activation = {
+      ...(typeof window.front === 'boolean' ? { front: window.front } : {}),
+      ...(!activate && restored !== undefined ? { unexpectedActivation: true as const } : {}),
+      ...(restored !== undefined ? { tookFocus: true, focusRestored: restored } : {}),
+    }
+    const covered = opened.occluded && !activate ? {
+      occluded: true as const, occludedBy: opened.occludedBy ?? [],
+      ...((opened.family ?? browser.family) === 'chromium' ? { note: COVERED_CHROMIUM } : {}),
+    } : {}
+    this.record('screen.open', caller, {
+      actionClass, bundle, effect: 'ok',
+      detail: { app, host: address.host, activate, window: window.window, reused: opened.reused, ...(browser.running ? {} : { started: true }), ...(opened.occluded && !activate ? { occluded: true } : {}), ...activation },
+    })
+    return {
+      app, bundle, activated: activate, ...activation, windows: [window], waitedMs: this.now() - started,
+      window: window.window, url: address.href, reused: opened.reused,
+      ...(browser.running ? {} : { started: true as const }),
+      ...(opened.frontRestored === false ? { frontRestored: false as const } : {}),
+      ...covered,
     }
   }
 
@@ -2328,13 +2555,38 @@ export class DesktopSession {
   }
 
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
-  async look(caller: Caller, options: LookOptions): Promise<LookResult> {
+  async look(caller: Caller, options: LookOptions): Promise<LookResult> { return this.takeLook(caller, options) }
+
+  /**
+   * The picture after an act, an intent or a batch (`afterShot`): a look at the window as it is now, whole and at
+   * the default size. To policy and to the trail it is a look like any other (`observe.pixels`, a `screen.look`
+   * line), with two differences. Nobody is asked: where a look needs a person's yes there is no picture, because
+   * an act that is done does not wait for an answer about its picture. A yes given to a look earlier in the same
+   * intent (`approved`) still holds. And it is not a picture the caller chose to look at, so no bare point is read
+   * as a pixel of it (`Shot.after`). It takes no lease and never the foreground, so it waits for no other caller.
+   * Whatever goes wrong comes back as `error`, never as a refusal: the answer of the act it follows stands.
+   */
+  async lookAfter(caller: Caller, window: number, approved?: Set<ActionClass>): Promise<AfterShot> {
+    try {
+      const { shot, path, size, scale } = await this.takeLook(caller, { window }, { approved })
+      return { shot, path, size, scale }
+    } catch (error) {
+      return { error: error instanceof ScreenRefusal ? { code: error.code, message: error.message } : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
+    }
+  }
+
+  /** `after` is set for the picture after an act (lookAfter), with what a person approved earlier in the same intent. */
+  private async takeLook(caller: Caller, options: LookOptions, after?: { approved?: Set<ActionClass> }): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
     // A page is looked at whole: its look takes no crop, and says so (`applied: false`). The same test as below.
     const whole = this.registry.cdpFor(options.window) !== undefined && (options.window < 0 || !this.registry.helper)
     const region = () => options.crop ? this.cropRegion(options.crop, info, whole) : undefined
     // A crop that cannot be taken, such as one read off a picture that is gone, is refused before anyone is asked to allow the look.
-    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, undefined, region)
+    // For the picture after an act nobody is asked at all: it is refused where a person would be.
+    const unasked = (): void => {
+      if (!after?.approved?.has('observe.pixels')) throw new ScreenRefusal('approval_unavailable', 'a look at this window needs approval, and nobody is asked for the picture after an act. A look of your own asks')
+    }
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, after?.approved, after ? unasked : region)
     const crop = region()
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
@@ -2374,9 +2626,10 @@ export class DesktopSession {
       result.edge = { requested: options.edge, longest, clamped: clamped ?? longest < options.edge, ...(edgeMax !== undefined ? { max: edgeMax } : {}) }
     }
     if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}), ...(crop.cut ? { cut: true } : {}) }
+    if (after) shot.after = true
     this.shots.add(shot)
     this.foregroundHolds.get(caller.id)?.looks.add(id)
-    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
+    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id, ...(after ? { after: true } : {}) } })
     return result
   }
 
@@ -2677,22 +2930,39 @@ export class DesktopSession {
   }
 
   /**
-   * One fresh read for an `expect.ax`. A read that settles nothing says which kind it was. A read that left part of
+   * One fresh look for an `expect.ax`. A read that settles nothing says which kind it was. A read that left part of
    * the window out (rows of a long table it did not list, or a text cut at the size limit) still shows what it
    * found: that is `cut`, and only what the read cannot show (that an element is gone, or after a cut text that it is
    * the only one) is left open.
+   *
+   * The look is at what is in view. Where that shows nothing of the element and says it left elements outside the
+   * visible part of the window, the element may only have scrolled out of view, so the look goes on past it, once:
+   * a button a press scrolled away is not gone, and a row out of view has a state to read. Only a whole first read
+   * counts, as for a named target (leftOutOfView), and only a helper that reads past the view counts what it left.
+   * `beyond` starts there: the act's target was found out of view and stayed there.
    */
   private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string, beyond = false): Promise<AxLook> {
     const ax = this.registry.ax
     if (!ax || info.window < 0) return { unread: 'not_native' }
     const { exactName, role } = query
-    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(beyond ? { offscreen: true } : {}) })
-    // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
-    const sheet = tree.raw.sheet_in_parent_window
-    if (sheet) return { unread: 'sheet_in_parent_window', ...(Number.isInteger(sheet) ? { sheet } : {}) }
-    if (tree.window !== info.window) return { unread: 'another_window' }
-    if (tree.raw.cached) return { unread: 'cached' }
-    if (tree.raw.timed_out) return { unread: 'timed_out' }
+    const read = (past: boolean) => ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(past ? { offscreen: true } : {}) })
+    const unread = (tree: AxTreeReply): AxLook | undefined => {
+      // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
+      const sheet = tree.raw.sheet_in_parent_window
+      if (sheet) return { unread: 'sheet_in_parent_window', ...(Number.isInteger(sheet) ? { sheet } : {}) }
+      if (tree.window !== info.window) return { unread: 'another_window' }
+      if (tree.raw.cached) return { unread: 'cached' }
+      if (tree.raw.timed_out) return { unread: 'timed_out' }
+      return undefined
+    }
+    let tree = await read(beyond)
+    let settlesNothing = unread(tree)
+    if (settlesNothing) return settlesNothing
+    if (!beyond && tree.refs === 0 && tree.offscreen && !tree.truncated) {
+      tree = await read(true)
+      settlesNothing = unread(tree)
+      if (settlesNothing) return settlesNothing
+    }
     const nodes = parseAxText(tree.text)
     if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs) return { unread: 'unreadable' }
     const omitted = Number(tree.raw.omitted) > 0 ? Number(tree.raw.omitted) : 0
@@ -2702,8 +2972,10 @@ export class DesktopSession {
       (!role || normaliseRole(n.role) === normaliseRole(role)) && (!exactName || n.label === exactName))
     // The native exact-name filter also matches folded punctuation and AX subroles.
     if (!matches.length && (tree.refs || ref)) return { unread: ref ? 'unreadable' : 'inexact_match' }
+    // Found, and all of it outside the visible part of the window: said beside the verdict, which holds either way.
+    const away = matches.length > 0 && matches.every(n => n.offscreen) ? { offscreen: true as const } : {}
     // A cut text may have lost another match: the one it kept is there, and is not known to be the one meant.
-    if (matches.length !== 1 || tree.truncated) return { matches: matches.length, ...partial }
+    if (matches.length !== 1 || tree.truncated) return { matches: matches.length, ...partial, ...away }
     const node = matches[0]!
     const flags = node.rest.replace(/"(?:[^"\\]|\\.)*"/g, '').split(/\s+/)
     let value = node.value
@@ -2732,7 +3004,7 @@ export class DesktopSession {
       if (value === '1' || value === 'true') selected = true
       if (value === '0' || value === 'false') selected = false
     }
-    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial }
+    return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial, ...away }
   }
 
   /**
@@ -2761,7 +3033,7 @@ export class DesktopSession {
       // `final`: no later read can say anything else (the read was refused, or the window has gone), so a wait ends here.
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'> & { final?: true }> => {
         const checks: Verification['checks'] = {}
-        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'closed' | 'sheetInParentWindow'> = {}
+        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'offscreen' | 'closed' | 'sheetInParentWindow'> = {}
         // Why the first check that could not be made could not. A check that was made is a verdict, and needs no reason.
         let reason: string | undefined
         const settle = (check: string, verdict: Verdict, why: string) => { checks[check] = verdict; if (verdict === 'inconclusive') reason ??= why }
@@ -2808,7 +3080,7 @@ export class DesktopSession {
               for (const check of ['exists', ...state]) settle(check, 'inconclusive', look.unread)
             } else {
               const hit = look
-              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {})
+              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {}, hit.offscreen ? { offscreen: true } : {})
               // A read that found the element shows it is there, whatever it left out. One that found nothing shows
               // that it is gone only when it left nothing out.
               settle('exists', hit.matches > 0 || !hit.cut ? compare(hit.matches > 0, ax.exists ?? true) : 'inconclusive', hit.cut ?? 'read_failed')
@@ -2964,7 +3236,7 @@ export class DesktopSession {
    * the blocker on the desktop, when there is one, in its detail, and so does the error of a result that answers
    * `ok: false`. A refusal before that (`no_window`, `policy_denied`) names none.
    */
-  async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
+  async act(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
     this.refuseStopped(caller)
     if (request.settleMs !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
@@ -2973,8 +3245,15 @@ export class DesktopSession {
       throw new ScreenRefusal('bad_request', PAGE_GENERATION_ERROR)
     }
     const info = await this.windowInfo(request.window)
-    const { sensitive, targetDescription, method, target, to, path, expect, ...rest } = request
+    // Whether the helper may paste is the policy's to say (pasteRule). A request that states it is not read.
+    const { sensitive, targetDescription, method, target, to, path, expect, afterShot, paste: _stated, ...rest } = request as SessionActRequest & { paste?: unknown }
     const foreground = method === 'foreground'
+    // A picture afterwards: this act asked for one, or the session takes one after every act. Only of an act that
+    // was let through to the helper or the page (`handed`, below): one refused before that (its arguments, the
+    // rules, a person, a window another caller holds) has changed nothing to take a picture of. Under a target
+    // policy an act is handed over first and approved then, so there it is let through once it was approved.
+    const wanted = afterShot === true || this.options.afterShot === true
+    let approvedAct = false
     const actionClass = this.actClass(info, foreground, sensitive)
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
     const guarded = this.policy.requiresFacts
@@ -3017,6 +3296,10 @@ export class DesktopSession {
     let found: Pick<SessionActResult, 'offscreen' | 'scrolledIntoView'> | undefined
     // Whether the act has been handed to the helper or the page. Until then nothing of it can have gone out.
     let handed = false
+    // What the helper said of the target when it was described for a person or a classifier: out of view, or not.
+    let unseen: { offscreen?: true; destinationOffscreen?: true } = {}
+    // Where the element was, for the trail: found out of view by its name, or described so.
+    const away = () => ({ ...unseen, ...found })
     try {
       // A person may have been asked, and the lease may have been waited for. After an answer the window is read
       // again whatever was read before. Else a reading that is still fresh is used as it is.
@@ -3046,10 +3329,15 @@ export class DesktopSession {
         // helper act is approved on its own, so none is added and the act goes to the element where it is.
         if (beyond && named.offscreen) {
           handed = true
-          const scrolledIntoView = !guarded && await revealAndTrack(
+          const shown = guarded ? undefined : await revealAndTrack(
             () => this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation),
             () => this.shots.noteScroll(info.window, caller.id))
-          found = { offscreen: true, scrolledIntoView }
+          // Asked to come into view and still outside it: no scroll reaches it, so its name is not enough to act on it.
+          if (shown === 'away') {
+            const refused = awayFromView(named, { name: target.exactName })
+            throw new ScreenRefusal('stale_ref', refused.message, { retryable: false, detail: { window: info.window, ...refused.detail } })
+          }
+          found = { offscreen: true, scrolledIntoView: shown === 'shown' }
         }
       } else if (target) resolved = this.target(target, current, caller)
       else if (request.act === 'scroll') {
@@ -3075,12 +3363,14 @@ export class DesktopSession {
       // A postcondition may have read the window first, too.
       if (!guarded) stillGood()
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
+        unseen = { ...(facts.offscreen ? { offscreen: true } : {}), ...(facts.destination?.offscreen ? { destinationOffscreen: true } : {}) }
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
         // A picture that went stale while a person was asked is refused before the foreground is asked for.
         stillGood()
         await this.announce(lease)
         if (foreground) leave = await this.enterForeground(caller, facts.act)
         stillGood()
+        approvedAct = true
       }) : undefined
       const page = this.registry.cdpFor(request.window)
       // What the page was showing before the act. A dialog that is open after it and is not this one opened under it.
@@ -3091,7 +3381,7 @@ export class DesktopSession {
       try {
         result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
           ? await untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points }))
-          : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
+          : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}), ...(request.act === 'type' || request.act === 'set_value' ? this.pasteRule(caller) : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
         const lost = deliveryUnknown(error)
@@ -3135,15 +3425,23 @@ export class DesktopSession {
       }
       const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
+      // Taken while a foreground this act took is still held: what the act left may close when the front goes back.
+      if (batchShot) batchShot.window = request.window
+      if (wanted) result.afterShot = await this.lookAfter(caller, request.window)
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...focusAudit(result) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
       return result
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined) } })
+      // An act that was let through and refused, or whose reply was lost, may have changed the window, and one the
+      // helper refused shows what it was refused in: its picture is in the refusal's detail.
+      const eligible = guarded ? approvedAct : handed
+      if (eligible && batchShot) batchShot.window = request.window
+      const after = wanted && eligible ? await this.lookAfter(caller, request.window) : undefined
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...awayAudit(away()), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined), ...pasteboardOf(error instanceof ScreenRefusal ? error.detail : undefined), ...shotAudit(after) } })
       // Refused before anything went out, and nothing was scrolled into view for it: the window is as it was.
       if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease)
-      throw await this.withBlocker(error, request.window)
+      throw await this.withBlocker(pictured(error, after), request.window)
     } finally {
       const restored = await leave?.()
       if (result && foreground) {
@@ -3302,9 +3600,10 @@ export class DesktopSession {
 
   /**
    * An intent verb, routed. Always resolves: a refusal (policy, a busy window, a missing backend) comes back as
-   * `ok: false` with `error`, so a caller handles one shape.
+   * `ok: false` with `error`, so a caller handles one shape. `afterShot: true` takes a picture of the window once
+   * the intent has ended, whatever came of it, provided a route was let through (`lookAfter`).
    */
-  async intent(caller: Caller, intent: Intent & { expect?: Expectation }): Promise<IntentResult & { verification?: Verification }> {
+  async intent(caller: Caller, intent: Intent & { expect?: Expectation; afterShot?: boolean }, batchShot?: { window?: number }): Promise<IntentResult & { verification?: Verification }> {
     const started = this.now()
     const refused = (error: unknown): IntentResult => {
       const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('bad_request', error instanceof Error ? error.message : String(error))
@@ -3322,6 +3621,11 @@ export class DesktopSession {
     // every time.
     const approved = new Set<ActionClass>()
     const approvedInFront = new Set<ActionClass>()
+    // A picture afterwards, as for an act: asked for here, or taken by the session after every intent. Only when a
+    // route was let through (`routeRan`, below), since an intent that was refused before that sent nothing. Under a
+    // target policy a route is let through act by act, so there it is the first act that was approved.
+    const wanted = intent.afterShot === true || this.options.afterShot === true
+    let approvedAct = false
     try {
       this.refuseStopped(caller)
       info = await this.windowInfo(intent.window)
@@ -3367,7 +3671,7 @@ export class DesktopSession {
     // tree goes on that answer, so it is asked for once and the audit trail has one decision for it, as before.
     let ahead: { refused?: unknown } | undefined
     const ctx: CheckedRoute = {
-      guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
+      guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame, ...this.pasteRule(caller),
       // For the look after a submit: a closed window by the same list as an expect's, and the owner's own input.
       windowGone: () => this.goneFromOwner(info), ownerActive: () => this.userActive(),
       pageFrame: () => this.pageFrame(caller, info),
@@ -3456,6 +3760,7 @@ export class DesktopSession {
           guardedLeave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
         }
         stillGood()
+        approvedAct = true
       }),
     }), { now: this.options.now }) : this.router
     const openBefore = this.registry.cdpFor(intent.window)?.dialog
@@ -3479,11 +3784,24 @@ export class DesktopSession {
     }
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
+    // An intent writes no `screen.act` line, so its picture is on this one. A look a person approved for one of its routes covers it.
+    if (guarded ? approvedAct : routeRan) {
+      if (batchShot) batchShot.window = intent.window
+      if (wanted) result.afterShot = await this.lookAfter(caller, intent.window, approved)
+    }
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',
       ...(result.error ? { reason: guarded ? result.error.code : refusalAudit(result.error, intent) } : {}),
-      detail: { verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs, ...(result.blocker ? { blocker: result.blocker.kind } : {}) },
+      detail: {
+        verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs,
+        ...(result.blocker ? { blocker: result.blocker.kind } : {}),
+        // A target found outside the visible part of the window, and whether it came into view before the act.
+        ...(result.detail?.offscreen === true ? { offscreen: true, scrolledIntoView: result.detail.scrolledIntoView === true } : {}),
+        // What any of its routes said of the pasteboard: a paste, or one that was kept from it.
+        ...Object.assign({}, ...result.attempts.map(attempt => pasteboardOf(attempt.detail)), pasteboardOf(result.detail)),
+        ...shotAudit(result.afterShot),
+      },
     })
     return result
   }
