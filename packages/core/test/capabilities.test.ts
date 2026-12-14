@@ -4167,9 +4167,9 @@ test("a write by a name the title bar has is aimed at a field or a dropdown that
   assert.deepEqual([refs({ prefer: FIELDS }), refs({})], [['e1'], ['e9']])
 
   // The same through a lookup, which reads the window in view and, where only the title bar matched there, past it.
-  const rig = (view: string[], past: string[] = []) => {
+  const rig = (view: string[], past: string[] = [], cut = false) => {
     const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...view] : view
-    const port = new MemoryHelper((op, f) => op !== 'ax_tree' ? { method_used: 'ax' } : { text: lines(f).join('\n'), refs: lines(f).length, truncated: false, window: 11, ...(f.offscreen || !past.length ? {} : { offscreen: past.length }) })
+    const port = new MemoryHelper((op, f) => op !== 'ax_tree' ? { method_used: 'ax' } : { text: lines(f).join('\n'), refs: lines(f).length, truncated: cut && !!f.offscreen, window: 11, ...(f.offscreen || !past.length ? {} : { offscreen: past.length }) })
     port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
     return new AxBackend(new HelperClient(port))
   }
@@ -4177,6 +4177,8 @@ test("a write by a name the title bar has is aimed at a field or a dropdown that
   // A field below the fold that holds the name: the button is all that matched in view, and it is not what is written to.
   const below = 'e1 AXTextField "Zoom level" value="100" offscreen @140,1650 80×24', twin = 'e2 AXTextField "Zoom step" value="5" offscreen @140,1690 80×24'
   assert.deepEqual(await rig([zoom], [below]).only(11, { name: 'Zoom' }, { offscreen: true, prefer: FIELDS }), { ref: 'e1', line: below, offscreen: true })
+  const partial = await rig([zoom], [below], true).only(11, { name: 'Zoom' }, { offscreen: true, prefer: FIELDS })
+  assert.deepEqual(partial && 'detail' in partial ? [partial.detail.truncated, partial.detail.candidates] : partial, [true, [below]])
   // Two of them there are two.
   const two = await rig([zoom], [below, twin]).only(11, { name: 'Zoom' }, { offscreen: true, prefer: FIELDS })
   assert.deepEqual(two && 'detail' in two ? [two.message, two.detail.matches, two.detail.candidates, two.detail.offscreen] : two, ['2 AXTextField elements match "Zoom". Aim at one by its ref.', 2, [below, twin], true])
