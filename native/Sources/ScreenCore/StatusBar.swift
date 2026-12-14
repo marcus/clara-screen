@@ -29,6 +29,35 @@ public enum StatusBar {
     return CGVector(dx: menubar.maxX - source.maxX, dy: menubar.minY - source.minY)
   }
 
+  /// The tallest a status window is beyond its menu bar, and the largest side of one the window server draws
+  /// where no menu bar shows.
+  static let statusOverhang: CGFloat = 8, serverStatusSide: CGFloat = 64
+
+  /// Whether a window above the app layer is one of the menu bar's status windows rather than something an action
+  /// opened: a clock, a meter, or the mark the system shows while the screen is captured, which the helper's own
+  /// look before a click raises. Such a window lies in a menu bar (`bars`) and is no taller than it. Where the bar
+  /// is hidden the window server still draws its own marks, small, at the top edge of a display. Neither is a
+  /// panel or a menu, which hang below the bar, nor the bar itself.
+  public static func isStatusWindow(_ w: WindowInfo, bars: [CGRect], displays: [CGRect]) -> Bool {
+    if isMenuBar(w, displays: displays) { return false }
+    let f = w.frame
+    if bars.contains(where: { bar in
+      f.midY >= bar.minY - 1 && f.midY <= bar.maxY + 1 && f.midX >= bar.minX - 1 && f.midX <= bar.maxX + 1
+        && f.height <= bar.height + statusOverhang
+    }) { return true }
+    guard w.app == "Window Server", f.width <= serverStatusSide, f.height <= serverStatusSide else { return false }
+    return displays.contains { d in
+      f.minY >= d.minY - 1 && f.maxY <= d.minY + serverStatusSide && f.midX >= d.minX && f.midX <= d.maxX
+    }
+  }
+
+  /// Of the windows above the app layer, the ones whose coming or going can be an action's doing: all but the
+  /// menu bar's status windows, which come and go on their own.
+  public static func chrome(_ windows: [WindowInfo], displays: [CGRect]) -> Set<UInt32> {
+    let bars = windows.filter { isMenuBar($0, displays: displays) }.map(\.frame)
+    return Set(windows.filter { !isStatusWindow($0, bars: bars, displays: displays) }.map(\.id))
+  }
+
   /// Windows above the app layer that came or went across an action on system chrome: Control Center's panel after
   /// a click on its status item, a status menu closing. The clicked window itself does not change when its panel
   /// opens, so this is what tells such a click from one that did nothing.

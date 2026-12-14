@@ -58,6 +58,24 @@ AX refs belong to a window’s tree. Query again after UI changes. A `point:x,y`
 
 Low-level acts can report `changed`, `no_effect` or `unknown`. A batch stops on `no_effect` when a click or press precedes untargeted typing or keys in the same window. A ref-targeted type focuses its own element. Set `requireEffect` to `"changed"` on a prerequisite act to require a visible change. After partial keyboard delivery, focus loss returns `reason: "focus_changed"` with `typedChars` or `combosSent` in the refusal detail. Inspect the window before deciding what input remains. Inspect focus restoration separately. The [eval suite](../evals/README.md) uses independent verifiers for task state and focus changes.
 
+An act's reply names what its verdict rests on in `basis`. For `changed` it lists the kinds of evidence that changed. For `no_effect` it lists the kinds that stayed the same where a change was due: the picture around a pointer click, or the state the act was aimed at. For `unknown` it lists kinds that changed without settling it, and it is absent when nothing could be compared.
+
+| Kind | What was compared |
+| --- | --- |
+| `state`, `label`, `gone` | The element acted on: its value, selection, expanded or enabled state, its name, whether it is still there |
+| `pixels`, `window_pixels` | The picture around the point, and the picture of the window away from it |
+| `focus` | The app's focused element, or the window coming forward |
+| `chrome`, `menu` | A window above the app layer that opened or closed, and a menu |
+| `windows` | Another window of the app that opened or closed, such as a sheet, a dialog or a document |
+| `window_closed`, `window_minimized`, `window_frame`, `title` | The window itself |
+| `sort` | A table's sort order after a column header press |
+
+A click sent as pointer events, by point or by ref, is judged by the picture, by keyboard focus, by windows above the app layer and by the app's other windows. A picture that reads the same is looked at twice more before it counts as `no_effect`. An accessibility press takes no capture. It is judged by the element it pressed, that element's window and the app's other windows, and it is `no_effect` only where the element's own state was the target, as on a checkbox, and no window came or went. A focus act is `no_effect` only when the element had the focus already.
+
+A drag with the real pointer is judged by the picture. A drag sent as window events is `changed` only when the window itself moved. Its release may never reach the view, and a drag that started and is still held changes the picture too, so a picture that changed is `unknown` there, with `basis: ["pixels"]`.
+
+The menu bar's status windows, such as a clock, a meter or the mark shown while the screen is captured, do not count as windows above the app layer. A left click whose `changed` rests only on `chrome`, or on `window_pixels` beside a new window title, is reported as `unknown` with `incidentalChange`. Anything nearer in `basis` keeps it `changed`.
+
 ## Clicks in web content
 
 A plain left click on a ref inside a web page is a short ladder in the helper, not one method.

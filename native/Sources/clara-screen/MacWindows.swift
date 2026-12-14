@@ -341,10 +341,23 @@ enum Windows {
   }
 
   /// On-screen windows above the app layer, whoever owns them: system chrome and its panels (Control Center, a
-  /// status menu, Notification Center), and pop-up menus. Never the helper's own overlay. One window-server read.
+  /// status menu, Notification Center), and pop-up menus. Never the helper's own overlay, and never the menu bar's
+  /// status windows (a clock, a meter, the mark shown while the screen is captured), which come and go whatever an
+  /// action did (StatusBar.chrome). One window-server read.
   static func chromeWindows() -> Set<UInt32> {
-    Set(raw([.optionOnScreenOnly, .excludeDesktopElements]).filter {
+    let above = raw([.optionOnScreenOnly, .excludeDesktopElements]).filter {
       $0.layer > 0 && $0.pid != selfPid && $0.alpha > 0 && $0.frame.width >= Stacking.minChromeSide && $0.frame.height >= Stacking.minChromeSide
+    }
+    return StatusBar.chrome(above.map { WindowInfo(id: $0.id, pid: $0.pid, bundle: "", app: $0.app, title: $0.title, frame: $0.frame, systemChrome: true) },
+                            displays: displayFrames())
+  }
+
+  /// One app's own windows on screen: ordinary ones, sheets, floating panels and dialogs (isAppWindow). An action
+  /// that opened or closed one did something. One window-server read.
+  static func appWindows(pid: pid_t) -> Set<UInt32> {
+    let displays = displayFrames()
+    return Set(raw([.optionOnScreenOnly, .excludeDesktopElements]).filter {
+      $0.pid == pid && $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40 && isAppWindow($0, displays: displays)
     }.map(\.id))
   }
 

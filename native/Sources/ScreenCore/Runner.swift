@@ -197,6 +197,9 @@ public protocol Platform: AnyObject {
   func sheetHost(_ e: Element) -> UInt32?
   /// The app's focused element, for telling whether a click by point moved the keyboard focus; nil when unknown.
   func focusedElement(pid: Int32) -> Element?
+  /// The app's own windows on screen (ordinary ones, sheets, floating panels and dialogs), for telling whether an
+  /// action opened or closed one. One window-server read.
+  func appWindows(pid: Int32) -> Set<UInt32>
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
@@ -296,6 +299,7 @@ public extension Platform {
   func focusedElement(pid: Int32) -> Element? { nil }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
+  func appWindows(pid: Int32) -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
   /// With nobody to ask (a test, a platform with no screen of its own), the request stands.
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision { .allowOnce }
@@ -309,6 +313,7 @@ final class Delivery {
   var restoration: String?
   var combosSent = 0
   var typed = 0   // characters whose key went down
+  var menuSeen = false     // the click ladder saw a menu of the app's open where its control still read closed
 }
 
 public final class Runner<P: Platform> {
@@ -522,6 +527,7 @@ public final class Runner<P: Platform> {
     // is what gets pressed, focused and read for the effect: the ref, or the pressable element just above it.
     let ladder = try webClick(a, element, elementInfo)
     var ladderBefore: AXState?
+    var ladderOpened = false
     var plan: Plan = try ladder == nil ? Methods.choose(a, actions: elementInfo?.actions ?? []) : .webClick
 
     if let p = globalPoint, let top = platform.topWindow(at: p), top.id != w.id, platform.isHidden(bundle: top.bundle) {
@@ -581,8 +587,8 @@ public final class Runner<P: Platform> {
     // read (a walk of up to 120 accessibility nodes) and wait for a menu to animate in. A left click's pop-up menu is
     // a window above the app layer, which the chrome read before and after already catches.
     let contextClick = pointClick && (a.button == .right || a.mods.contains(.ctrl))
-    // Only clicks by point sent as events get the before-and-after check: an accessibility press reports its own
-    // success, and a ref's click is aimed at a known element.
+    // Only a click or a drag sent as pointer events has its picture compared before and after, by point or by ref:
+    // nothing else says whether the view took it. An accessibility press is judged by what accessibility reads.
     var before: (thumb: [UInt8], region: [UInt8])?
     // Background events can make an AppKit app order the window front without activating it (seen on the first
     // event click into a freshly launched app). Nothing here can lower another app's window without reordering
@@ -591,7 +597,7 @@ public final class Runner<P: Platform> {
     // The same app's windows (and Open and Save panels) already in front of the target: a modal dialog among them takes
     // the input, which the reply names as blocked_by instead of a bare no_effect.
     let blockersBefore = a.op.isInput ? platform.blockers(w) : []
-    let probeBefore = { if isPointTarget, let lp = probePoint { before = self.platform.effectProbe(window: w, around: lp) } }
+    let probeBefore = { if let lp = probePoint { before = self.platform.effectProbe(window: w, around: lp) } }
 
     var methodUsed = "ax"
     var extra: JSON = [:]
@@ -634,11 +640,33 @@ public final class Runner<P: Platform> {
     }
 
     // A click on system chrome shows in other windows, not its own: the menu bar looks the same with Control Center open.
-    // A click by point in an app window can too: a context menu is a window of its own above the app layer, and
-    // neither it nor a move of keyboard focus need change a pixel near the point.
-    let chromeBefore: Set<UInt32>? = w.systemChrome || pointClick ? platform.chromeWindows() : nil
-    let menuBefore: Bool? = contextClick ? platform.openMenu(window: w) != nil : nil
-    let focusedBefore: P.Element? = pointClick ? platform.focusedElement(pid: w.pid) : nil
+    // A click sent as pointer events in an app window can too: a context menu is a window of its own above the app
+    // layer, and neither it nor a move of keyboard focus need change a pixel near the point. A click by ref that
+    // goes as pointer events is judged as one by point is.
+    let refPointer = !isPointTarget && (a.op == .click || a.op == .press) && (plan == .events || plan == .foreground)
+    var pointerClick = pointClick || refPointer
+    let context = contextClick || (refPointer && (a.button == .right || a.mods.contains(.ctrl)))
+    var chromeBefore: Set<UInt32>? = w.systemChrome || pointerClick ? platform.chromeWindows() : nil
+    let menuBefore: Bool? = context ? platform.openMenu(window: w) != nil : nil
+    // An accessibility press says it was delivered, not what it did, so the app's focused element is read around it
+    // too: focus that went to something else is a sign of what it did. A focus act is judged by where the keyboard
+    // ended up.
+    let pressedByRef = element != nil && semantic == nil && [.axPress, .axShowMenu, .axAction, .webClick].contains(plan)
+    var focusedBefore: P.Element? = pointerClick || pressedByRef || plan == .axFocus ? platform.focusedElement(pid: w.pid) : nil
+    // Another window of the app that opens or closes (a sheet, a dialog, a document a double click opened) shows a
+    // click or a press did something where the picture near the point and the pressed element's state do not.
+    let othersBefore: Set<UInt32>? = pointerClick || pressedByRef ? platform.appWindows(pid: w.pid).subtracting([w.id]) : nil
+    // A click that becomes a pointer event only after accessibility refused it is watched from then on, as any
+    // pointer click is from the start.
+    func watchPointer() {
+      guard !pointerClick else { return }
+      pointerClick = true
+      chromeBefore = platform.chromeWindows()
+      focusedBefore = platform.focusedElement(pid: w.pid)
+      probeBefore()
+    }
+    // What a point click's accessibility pick acted on, with its state before, and whether focus was what it set.
+    var picked: (element: P.Element, info: NodeInfo, before: AXState?, focus: Bool)?
 
     // A queued action and the cursor glide can both outlast the original observation.
     if let expected = a.expectedFacts {
@@ -692,6 +720,7 @@ public final class Runner<P: Platform> {
           try refuseSecure(under.map(\.info))
           if under.isEmpty || under.contains(where: { $0.element == element! }) {
             var c = a; c.op = .click; c.button = .left; c.mods = []
+            watchPointer()
             try sendPointer(c, w, p, start: start, foreground: false, d)
             methodUsed = "event"; extra["fallback"] = "event"
           } else {
@@ -826,11 +855,11 @@ public final class Runner<P: Platform> {
       }
       if c.rungs.first == .press { try checkHeader(c.control, c.info) }
       ladderBefore = platform.state(c.control)
-      let answer = try climb(c, a, w, ref: element!, at: globalPoint, before: ladderBefore, start: start, d)
+      let answer = try climb(c, a, w, ref: element!, at: globalPoint, before: ladderBefore, start: start, d, beforePointer: watchPointer)
       methodUsed = answer.rung.rawValue
       if !answer.outcome.earlier.isEmpty { extra["tried"] = answer.outcome.earlier.map(\.json) }
       if answer.outcome.pointerIsFallback { extra["fallback"] = "event" }
-      if answer.seen == .opened { axEffect = .changed }
+      ladderOpened = answer.seen == .opened
       targeted = Self.toggles(c.info)
     case .pickThenEvents:
       let p = globalPoint!
@@ -850,6 +879,7 @@ public final class Runner<P: Platform> {
         }
         watchPid = owner(e)
         handled = true
+        picked = (e, cands[i].info, platform.state(e), how == .focus)
         switch how {
         case .press:
           // A press the element certainly did not take goes as events instead; an uncertain one is never sent again.
@@ -976,10 +1006,8 @@ public final class Runner<P: Platform> {
       platform.pause(a.settle)
     }
 
-    // Where the ladder has not said what its click did, its control does: its state before and after.
-    if let ladder, axEffect == nil {
-      axEffect = Effect.ax(before: ladderBefore, after: platform.state(ladder.control), targeted: targeted)
-    }
+    // What the ladder's click did, from its control's state before and after.
+    if let ladder { axEffect = Effect.ax(before: ladderBefore, after: platform.state(ladder.control), targeted: targeted) }
 
     // Typing by events into a text field: on a ref, if its value did not change, try AXSelectedText, then
     // clipboard-preserving Edit > Paste (never for secure fields). When char-by-char events did change the field,
@@ -1078,30 +1106,66 @@ public final class Runner<P: Platform> {
     if let acted { reply["acted"] = ["role": AXTree.shortRole(acted.role), "label": AXTree.displayLabel(acted)] }
     if let after = platform.window(w.id), after.title != w.title { reply["window_title"] = after.title }
 
-    var effect: Effect
-    if let axEffect { effect = axEffect }
-    else if let element, let stateBefore {
-      effect = Effect.ax(before: stateBefore, after: platform.state(element), targeted: targeted, focus: plan == .axFocus)
-    } else if before != nil, platform.window(w.id) == nil {
-      // The click closed its window (a popover's item, an alert's button): nothing is left to compare, and that is a change.
-      effect = .changed
-    } else if let before, let lp = probePoint, let after = platform.effectProbe(window: w, around: lp) {
-      let t = Effect.differs(before.thumb, after.thumb)
-      // The region is colour, so a thin selection outline shows; a grayscale one is compared as before.
-      let r = before.region.count == Effect.rgbRegionBytes
-        ? Effect.differsRGB(before.region, after.region) : Effect.differs(before.region, after.region, fraction: 0.01)
-      if t == nil && r == nil { effect = .unknown }
-      else { effect = (t == true || r == true) ? .changed : .noEffect }
-    } else { effect = .unknown }
+    // What the act changed, and what says so (Evidence). First the act's own reading: the state of the element it
+    // was aimed at, or what a typed field holds.
+    var evidence = Evidence()
+    if let axEffect {
+      evidence.add(axEffect, plan == .axCancelMenu ? .menu : plan == .foreground && a.op == .focus ? .focus : .state)
+    } else if let element, let stateBefore {
+      let read = Effect.ax(before: stateBefore, after: platform.state(element), targeted: targeted, focus: plan == .axFocus)
+      if plan == .axFocus {
+        // Where the keyboard is now: on another element than before or, where the app could not say before, on the
+        // element asked for or inside it.
+        let now = platform.focusedElement(pid: w.pid)
+        let moved = now.map { n in focusedBefore.map { $0 != n } ?? isInside(n, element) } ?? false
+        let verdict = Effect.focusAct(flag: read, hadFocus: stateBefore.focused == true, appFocusMoved: moved)
+        if let kind = verdict.basis { evidence.add(verdict.effect, kind) }
+      } else {
+        evidence.add(read, .state)
+      }
+    }
+    // What the ladder saw open while it looked stands, whatever its control reads once things have settled: the
+    // control's own state, or a menu of the app's where the control still read closed.
+    if ladderOpened { evidence.changed(d.menuSeen ? .menu : .state) }
+    // A point click that accessibility pressed, selected or focused is read at what it acted on. Only a change
+    // counts: an element that reads the same may have answered somewhere else.
+    if let picked {
+      evidence.add(Effect.ax(before: picked.before, after: platform.state(picked.element), targeted: false, focus: picked.focus), .state)
+    }
+    // A click or a drag sent as pointer events: the picture before and after.
+    if let before, let lp = probePoint {
+      if platform.window(w.id) == nil {
+        // The click closed its window (a popover's item, an alert's button): nothing is left to compare, and that is a change.
+        evidence.changed(.windowClosed)
+      } else if let after = platform.effectProbe(window: w, around: lp) {
+        var picture = Effect.picture(before: before, after: after)
+        // A view can paint its answer after the settle time: a picture that reads the same gets two more looks
+        // before it counts as no effect.
+        for _ in 0..<Effect.lateLooks where picture == .same {
+          platform.pause(Effect.lateLookGap)
+          guard let again = platform.effectProbe(window: w, around: lp) else { break }
+          picture = Effect.picture(before: before, after: again)
+        }
+        switch picture {
+        case .near, .window:
+          let kind: Basis = picture == .near ? .pixels : .windowPixels
+          // The release of a drag sent as window events may never reach the view, and a drag that started and is
+          // still held changes the picture too: it settles nothing. The real pointer's release always arrives.
+          if a.op == .drag, methodUsed == "event" { evidence.unsettled(kind) } else { evidence.changed(kind) }
+        case .same: evidence.same(.pixels)
+        case .unreadable: break
+        }
+      }
+    }
     // A drag that moved or resized its own window (by the title bar, by an edge) leaves the window's pixels as they
     // were: the frame says what changed.
-    if effect != .changed, a.op == .drag, let after = platform.window(w.id), after.frame != w.frame { effect = .changed }
+    if a.op == .drag, let now = platform.window(w.id), now.frame != w.frame { evidence.changed(.windowFrame) }
     if let chromeBefore {
       var after = platform.chromeWindows()
       // A panel animates in or out (Control Center: about 0.2 s to open, 0.35 s to close): a few more looks before
       // the action is called ineffective. A context menu is quicker, and only a context click waits for one.
-      if after == chromeBefore, effect != .changed {
-        let (looks, gap) = w.systemChrome ? (8, 0.05) : (contextClick ? (4, 0.03) : (0, 0))
+      if after == chromeBefore, evidence.effect != .changed {
+        let (looks, gap) = w.systemChrome ? (8, 0.05) : (context ? (4, 0.03) : (0, 0))
         for _ in 0..<looks {
           platform.pause(gap)
           if menuBar { restoreFocus() }
@@ -1110,27 +1174,65 @@ public final class Runner<P: Platform> {
         }
       }
       if let c = StatusBar.changes(before: chromeBefore, after: after) {
-        effect = .changed
+        evidence.changed(.chrome)
         if !c.opened.isEmpty { reply["chrome_opened"] = c.opened.map(Int.init) }
         if !c.closed.isEmpty { reply["chrome_closed"] = c.closed.map(Int.init) }
       }
     }
     // What pixels near the point miss: a menu that opened, or keyboard focus that moved to another element. Focus
-    // that appeared or went (one read nil) counts only against a definite no_effect, since a failed read looks the same.
-    if effect != .changed, menuBefore == false, platform.openMenu(window: w) != nil { effect = .changed }
-    if effect != .changed, pointClick {
+    // that appeared or went (one read nil) counts only against a definite no_effect, since a failed read looks the
+    // same. Focus is still read when all that changed so far is elsewhere, so the verdict says everything it rests on.
+    if evidence.effect != .changed, menuBefore == false, platform.openMenu(window: w) != nil { evidence.changed(.menu) }
+    if !evidence.changedAtTarget, pointerClick {
       let focusedAfter = platform.focusedElement(pid: w.pid)
-      if let focusedBefore, let focusedAfter { if focusedBefore != focusedAfter { effect = .changed } }
-      else if effect == .noEffect, (focusedBefore == nil) != (focusedAfter == nil) { effect = .changed }
+      if let focusedBefore, let focusedAfter { if focusedBefore != focusedAfter { evidence.changed(.focus) } }
+      else if evidence.effect == .noEffect, (focusedBefore == nil) != (focusedAfter == nil) { evidence.changed(.focus) }
     }
+    // Another window of the app came or went while the target stayed on screen. That counts against a state or a
+    // picture that stayed the same, too.
+    if !evidence.changedAtTarget, let othersBefore {
+      let now = platform.appWindows(pid: w.pid)
+      if now.contains(w.id), now.subtracting([w.id]) != othersBefore { evidence.changed(.windows) }
+    }
+    // An accessibility press or action says it was delivered, not what it did. Where the state of what it pressed
+    // says nothing, that element and its window are read once more: an element that is gone or renamed, a window
+    // that closed, was minimized, moved or retitled, and keyboard focus that went to something else each show it did
+    // something. None of them missing shows that it did not.
+    let aimed: (element: P.Element, info: NodeInfo, before: AXState?)? = picked.map { ($0.element, $0.info, $0.before) }
+      ?? ladder.map { ($0.control, $0.info, ladderBefore) }
+      ?? (pressedByRef ? element.flatMap { e in elementInfo.map { (e, $0, stateBefore) } } : nil)
+    if evidence.effect == .unknown, evidence.unsettled.isEmpty, methodUsed == "ax" || methodUsed == "ax_focus_key", let aimed {
+      if let now = platform.window(w.id) {
+        switch platform.liveInfo(aimed.element) {
+        // Gone only where it answered before the act: an element that never did says nothing by not answering now.
+        case .gone: if aimed.before != nil { evidence.changed(.gone) }
+        case .ok(let info): if info.label != aimed.info.label { evidence.changed(.label) }
+        case .denied, .unresponsive: break
+        }
+        if now.minimized { evidence.changed(.windowMinimized) }
+        if now.frame != w.frame { evidence.changed(.windowFrame) }
+        if now.title != w.title { evidence.changed(.title) }
+      } else {
+        evidence.changed(.windowClosed)
+      }
+      // Focus on what was pressed, inside it or around it is the press itself, not what it led to.
+      if !pointerClick, let focusedBefore, let now = platform.focusedElement(pid: w.pid), now != focusedBefore,
+         !isInside(now, aimed.element), !isInside(aimed.element, now) {
+        evidence.changed(.focus)
+      }
+    }
+    var effect = evidence.effect, basis = evidence.basis
     if let header, methodUsed == "ax" {
       reply["column_header"] = true
       if let after = platform.columnHeader(header.element) {
         effect = header.before.effect(after: after)
         if let direction = after.direction { reply["sort_direction"] = direction }
       } else { effect = .unknown }
+      basis = effect == .unknown ? [] : [.sort]
     }
     reply["effect"] = effect.rawValue
+    // What the verdict rests on, when it rests on anything.
+    if !basis.isEmpty { reply["basis"] = basis.map(\.rawValue) }
     if !blockersBefore.isEmpty {
       // Where the input went: keys to the keyboard's owner; a pointer event to whatever is under its point. An
       // accessibility press reaches its element through any window in front, so only a modal one can block it.
@@ -1745,7 +1847,7 @@ public final class Runner<P: Platform> {
   /// acted ends it as an uncertain press always has, so nothing is pressed twice. A control that still says it is
   /// closed after the last rung says so, and a click that nothing could send says why. Every rung tried is named.
   private func climb(_ c: WebClick, _ a: ActRequest, _ w: WindowInfo, ref element: P.Element, at point: CGPoint?,
-                     before: AXState?, start: Date, _ d: Delivery) throws -> (rung: ClickLadder.Rung, seen: ClickLadder.Seen, outcome: ClickLadder.Outcome) {
+                     before: AXState?, start: Date, _ d: Delivery, beforePointer: () -> Void) throws -> (rung: ClickLadder.Rung, seen: ClickLadder.Seen, outcome: ClickLadder.Outcome) {
     // Only a control that lists AXExpanded and reads closed says afterwards whether the click opened it, and only
     // where opening is what a click is for.
     let saysClosed = ClickLadder.opens(role: c.info.role, expanded: before?.expanded, takesCaret: c.caret,
@@ -1758,7 +1860,9 @@ public final class Runner<P: Platform> {
         if seen != .stillClosed { return seen }
       }
       // A pop-up's list can be a menu of the app's rather than part of the page.
-      return platform.openMenu(window: w) != nil ? .opened : .stillClosed
+      guard platform.openMenu(window: w) != nil else { return .stillClosed }
+      d.menuSeen = true
+      return .opened
     }
     var pressed = AXOutcome.ok
     var cover: NodeInfo?
@@ -1816,6 +1920,8 @@ public final class Runner<P: Platform> {
           cover = under.first?.info
           return .skipped(.covered)
         }
+        // From here the click is a pointer event, judged by what shows afterwards.
+        beforePointer()
         try sendPointer(a, w, point, start: start, foreground: false, d)
         return .delivered(look())
       }

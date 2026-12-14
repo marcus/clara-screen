@@ -240,6 +240,23 @@ test('a click says which ways it tried before the one that answered, on a reply 
   assert.equal('tried' in refusalFromHelper({ error: 'failed', detail: 'press may have happened' }).detail!, false)
 })
 
+test('an act says what its effect verdict rests on, when the helper names it', async () => {
+  const replies: HelperReply[] = [
+    { method_used: 'event', effect: 'changed', basis: ['pixels', 'focus'] },
+    { method_used: 'ax', effect: 'unknown' },
+    { method_used: 'ax', effect: 'unknown', basis: [] },
+    { method_used: 'ax', effect: 'changed', basis: 'state' },
+    { method_used: 'ax', effect: 'changed', basis: ['state', 3] },
+  ]
+  const client = new HelperClient(new MemoryHelper(() => replies.shift()!))
+  const click = () => client.act({ act: 'click', window: 11, lease: 'L1', target: { point: { x: 4, y: 9 } } })
+  assert.deepEqual((await click()).basis, ['pixels', 'focus'])
+  assert.equal('basis' in await click(), false, 'an older helper names nothing')
+  assert.equal('basis' in await click(), false, 'nothing was compared')
+  assert.equal('basis' in await click(), false, 'a list that is not one is left out')
+  assert.equal('basis' in await click(), false, 'and so is one that holds anything but names')
+})
+
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
   let seq = 0
   const port = new MemoryHelper((op, fields) => {
