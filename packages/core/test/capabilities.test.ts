@@ -15,7 +15,7 @@ import {
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
 import { identifyBrowser, localProbe, machineProbe } from '../src/capabilities/cdp-browser.ts'
-import { neverWritten } from '../src/capabilities/helper-port.ts'
+import { CONNECTION_LOST, neverWritten } from '../src/capabilities/helper-port.ts'
 import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { AX_CANDIDATES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
@@ -169,6 +169,40 @@ test('pushed events reach listeners and keep the hello current', async () => {
   } finally { port.close(); await helper.close() }
 })
 
+test('a port tells its listeners when the connection it had to the helper is lost: not when there never was one, and not when it was closed', async () => {
+  const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
+  const never: string[] = []
+  none.onEvent(e => never.push(e.event))
+  assert.equal(await none.connect(), false)
+  assert.deepEqual(never, [], 'nothing was held on a connection that never was')
+
+  const helper = await socketHelper((message, socket) => {
+    if (message.op === 'hello') return { ok: true }
+    if (message.op === 'drop') { socket.destroy(); return undefined }
+    return { ok: true }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  const events: string[] = []
+  port.onEvent(e => events.push(e.event))
+  try {
+    assert.equal(await port.connect(), true)
+    assert.deepEqual(events, [])
+    // The helper ends the connection (it was quit, or started again). What it held for this client went with it.
+    await assert.rejects(port.request('drop'), refusal('unavailable'))
+    assert.deepEqual(events, [CONNECTION_LOST])
+    // The next request connects again, which is no news, and a second loss is.
+    await port.request('ping')
+    assert.deepEqual(events, [CONNECTION_LOST])
+    await assert.rejects(port.request('drop'), refusal('unavailable'))
+    assert.deepEqual(events, [CONNECTION_LOST, CONNECTION_LOST])
+    // A port its owner closes has lost nothing.
+    await port.request('ping')
+    port.close()
+    await new Promise(r => setTimeout(r, 30))
+    assert.deepEqual(events, [CONNECTION_LOST, CONNECTION_LOST])
+  } finally { port.close(); await helper.close() }
+})
+
 test('a missing helper is unavailable at once, a silent one times out, and a dropped one fails what was in flight', async () => {
   const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
   await assert.rejects(none.request('windows'), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).retryable === true)
@@ -219,7 +253,7 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.deepEqual([noWin.code, noWin.detail?.window, noWin.detail?.frame, noWin.detail?.app, noWin.detail?.title, noWin.detail?.fallback, noWin.detail?.systemChrome],
     ['no_window', 42, { x: 10, y: 20, width: 300, height: 200 }, 'Audacity', 'Export', 'look', false])
   // A window lease another client holds: who, and when its hold lapses unless it is renewed.
-  const held = refusalFromHelper({ error: 'not_leased', detail: 'window 42 is held by Ana through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'ana', held_by_name: 'Ana', expires_in_ms: 42_000 })
+  const held = refusalFromHelper({ error: 'not_leased', detail: 'window 42 is held by "Ana" through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'ana', held_by_name: 'Ana', expires_in_ms: 42_000 })
   assert.deepEqual([held.code, held.retryable, held.detail?.holderId, held.detail?.holder, held.detail?.expiresInMs], ['not_leased', true, 'ana', 'Ana', 42_000])
   const partial = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_changed', combos_sent: 2 })
   assert.deepEqual([partial.retryable, partial.detail?.reason, partial.detail?.combosSent], [false, 'focus_changed', 2])
