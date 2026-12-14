@@ -200,8 +200,12 @@ final class FakeMac: Platform {
   }
   func pointer() -> CGPoint { pointerAt }
   func warp(_ p: CGPoint) { log.append("warp"); pointerAt = p }
+  /// What the window looks like once `probes` has run out: the same capture every time until a test changes it.
+  var picture: (thumb: [UInt8], region: [UInt8])?
+  var captures = 0
   func effectProbe(window: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? {
-    guard !probes.isEmpty else { return nil }
+    captures += 1
+    guard !probes.isEmpty else { return picture }
     let p = probes.removeFirst(); return (p, p)
   }
   var glides: [CGPoint?] = []
@@ -701,6 +705,41 @@ final class RunnerTests: XCTestCase {
     // An element from another window (occluding) is never pressed.
     mac.candidates = [("other", NodeInfo(role: "AXButton", label: "X", actions: ["AXPress"]), false, false, 8)]
     XCTAssertEqual(try act(.click, .point(CGPoint(x: 10, y: 10)))["method_used"] as? String, "event")
+  }
+
+  /// The reply says what a click was aimed at whichever way it went. One pressed through accessibility names what
+  /// was pressed. One sent to its point names what is under the point.
+  func testAClickSentToItsPointNamesWhatIsUnderIt() throws {
+    mac.candidates = [("ok", mac.nodes["ok"]!, false, false, 7)]
+    let byEvent = try act(.click, .point(CGPoint(x: 70, y: 65))) { $0.method = .event }
+    XCTAssertEqual(byEvent["method_used"] as? String, "event")
+    XCTAssertEqual(byEvent["acted"] as? NSDictionary, ["role": "button", "label": "OK"] as NSDictionary)
+    XCTAssertNil(byEvent["picked"], "nothing was pressed through accessibility")
+    // A press the element refused goes on as an event to the same point.
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    let refused = try act(.click, .point(CGPoint(x: 70, y: 65)))
+    XCTAssertEqual(refused["method_used"] as? String, "event")
+    XCTAssertEqual(refused["acted"] as? NSDictionary, ["role": "button", "label": "OK"] as NSDictionary)
+    XCTAssertNil(refused["picked"])
+    // The real pointer.
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    let real = try act(.click, .point(CGPoint(x: 70, y: 65))) { $0.method = .foreground }
+    XCTAssertEqual(real["method_used"] as? String, "foreground")
+    XCTAssertEqual(real["acted"] as? NSDictionary, ["role": "button", "label": "OK"] as NSDictionary)
+    // What another window of the app has under the point is not what a click in this window is aimed at.
+    mac.candidates = [("other", NodeInfo(role: "AXButton", label: "X", actions: ["AXPress"]), false, false, 8)]
+    let covered = try act(.click, .point(CGPoint(x: 70, y: 65))) { $0.method = .event }
+    XCTAssertEqual(covered["method_used"] as? String, "event")
+    XCTAssertNil(covered["acted"])
+    // Nor is an element that cannot say which window it is in. System chrome's elements sit in no accessibility
+    // window, so there the one under the point is the chrome's own.
+    mac.candidates = [(element: "ok", info: mac.nodes["ok"]!, selectable: false, focusable: false, window: nil)]
+    XCTAssertNil(try act(.click, .point(CGPoint(x: 70, y: 65))) { $0.method = .event }["acted"])
+    try dock()
+    mac.candidates = [(element: "safari", info: mac.nodes["safari"]!, selectable: false, focusable: false, window: nil)]
+    let inDock = try dockAct(.click, .point(CGPoint(x: 70, y: 40))) { $0.method = .event }
+    XCTAssertEqual(inDock["method_used"] as? String, "event")
+    XCTAssertEqual(inDock["acted"] as? NSDictionary, ["role": "dockItem", "label": "Safari"] as NSDictionary)
   }
 
   func testForegroundNeedsTheLeaseRaisesAndPutsThePointerBack() throws {

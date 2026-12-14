@@ -246,14 +246,25 @@ export interface ActResult {
   chromeClosed?: number[]
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
-  /** The element the act was aimed at. `secure` marks a password field, which the helper leaves unnamed. */
+  /**
+   * The element the act was aimed at: the ref, the element a click by point was pressed on, or the element under
+   * the point when the click went there as a pointer event. `secure` marks a password field, which the helper
+   * leaves unnamed.
+   */
   acted?: { role?: string; label?: string; secure?: boolean }
   /**
    * For a click on a ref inside web content, the ways tried before the one in `methodUsed`, in order: `ax` (a
-   * press), `ax_focus_key` (keyboard focus, then the role's key) or `event` (a pointer event), each with what came
-   * of it, such as `still_closed`, `refused` or `not_key_window`. Absent when the first way answered.
+   * press), `ax_focus_key` (keyboard focus, then the role's key) or `event` (a pointer event). `delivered` says
+   * whether it went out: a press the app answered, a key or a pointer event that was posted. `result` says what
+   * came of it: `no_change` (delivered, and nothing in the window was seen to change), `refused`, or why it was
+   * not sent, such as `not_in_front` or `covered`. Absent when the first way answered.
    */
-  tried?: { method: string; result: string }[]
+  tried?: { method: string; result: string; delivered?: boolean }[]
+  /**
+   * The click was delivered and its control still reads closed, and nothing more was sent. `basis` names what
+   * else was seen to change. Read the window before sending anything else: the click may have done its work.
+   */
+  stillClosed?: boolean
   /**
    * What `effect` rests on. For `changed`, the kinds of evidence that changed; for `no_effect`, the kinds that
    * stayed the same where a change was due (the picture around a pointer click, the state the act was aimed at);

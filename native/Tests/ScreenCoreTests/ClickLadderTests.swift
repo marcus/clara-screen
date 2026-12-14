@@ -38,11 +38,13 @@ final class ClickLadderTests: XCTestCase {
 
   // MARK: the walk
 
+  private let nothing = R.delivered(.nothing)
+
   func testStopsAtTheFirstRungThatOpensTheControl() {
-    let (sent, out) = walk([.press, .focusKey, .pointer], [.press: .delivered(.stillClosed), .focusKey: .delivered(.opened)])
+    let (sent, out) = walk([.press, .focusKey, .pointer], [.press: nothing, .focusKey: .delivered(.opened)])
     XCTAssertEqual(sent, [.press, .focusKey])
     XCTAssertEqual(out.end, .delivered(.focusKey, .opened))
-    XCTAssertEqual(out.earlier, [ClickLadder.Tried(.press, .delivered(.stillClosed))])
+    XCTAssertEqual(out.earlier, [ClickLadder.Tried(.press, nothing)])
     XCTAssertFalse(out.pointerIsFallback)
   }
 
@@ -54,20 +56,41 @@ final class ClickLadderTests: XCTestCase {
     XCTAssertTrue(out.earlier.isEmpty, "the first rung answered: the reply has nothing to add")
   }
 
-  func testAComboBoxThatOnlyTookFocusIsOpenedAnotherWay() {
-    let (sent, out) = walk([.press, .focusKey, .pointer],
-                           [.press: .delivered(.stillClosed), .focusKey: .delivered(.stillClosed), .pointer: .delivered(.opened)])
-    XCTAssertEqual(sent, [.press, .focusKey, .pointer])
-    XCTAssertEqual(out.end, .delivered(.pointer, .opened))
-    XCTAssertEqual(out.earlier.map(\.result.word), ["still_closed", "still_closed"])
-    XCTAssertTrue(out.pointerIsFallback)
+  func testAnythingSeenToChangeEndsTheLadderWhileTheControlStillReadsClosed() {
+    // "Still reads closed" does not say that the press did nothing: a page can toggle and leave the attribute stale,
+    // answer late, or put a ticket in a basket.
+    for seen in [ClickLadder.Seen.changed([.pixels]), .changed([.focus, .windows]), .focused, .unread] {
+      let (sent, out) = walk([.press, .focusKey, .pointer], [.press: .delivered(seen)])
+      XCTAssertEqual(sent, [.press], "\(seen)")
+      XCTAssertEqual(out.end, .delivered(.press, seen))
+      XCTAssertTrue(out.earlier.isEmpty)
+    }
   }
 
-  func testARungThatCannotBeSentOrIsRefusedOutrightIsPassedOver() {
+  func testOnlyARungThatChangedNothingAtAllIsFollowedByAnotherAndThenByOneAtMost() {
+    // In front: a press, then focus plus the key. A pointer event would be a third activation.
+    let front = walk([.press, .focusKey, .pointer], [.press: nothing, .focusKey: nothing, .pointer: .delivered(.opened)])
+    XCTAssertEqual(front.sent, [.press, .focusKey])
+    XCTAssertEqual(front.out.end, .stillClosed(.focusKey))
+    XCTAssertEqual(front.out.tried.map(\.result.word), ["no_change", "no_change"])
+    // In the background no key is sent, so the one further way is the pointer event.
+    let back = walk([.press, .focusKey, .pointer], [.press: nothing, .focusKey: .skipped(.notInFront), .pointer: .delivered(.opened)])
+    XCTAssertEqual(back.sent, [.press, .focusKey, .pointer])
+    XCTAssertEqual(back.out.end, .delivered(.pointer, .opened))
+    XCTAssertEqual(back.out.earlier.map(\.result.word), ["no_change", "not_in_front"])
+    XCTAssertTrue(back.out.pointerIsFallback)
+    XCTAssertEqual(ClickLadder.deliveries, 2)
+  }
+
+  func testARungThatCannotBeSentOrIsRefusedOutrightIsPassedOverAndIsNoDelivery() {
     let (sent, out) = walk([.press, .focusKey, .pointer], [.press: .refused, .focusKey: .skipped(.focusElsewhere)])
     XCTAssertEqual(sent, [.press, .focusKey, .pointer])
     XCTAssertEqual(out.end, .delivered(.pointer, .unjudged))
     XCTAssertEqual(out.earlier.map(\.result.word), ["refused", "focus_elsewhere"])
+    // A press the app refused outright was certainly not taken: two ways may still be delivered after it.
+    let after = walk([.press, .focusKey, .pointer], [.press: .refused, .focusKey: nothing, .pointer: nothing])
+    XCTAssertEqual(after.sent, [.press, .focusKey, .pointer])
+    XCTAssertEqual(after.out.end, .stillClosed(.pointer))
   }
 
   func testARungThatMayHaveActedEndsTheLadder() {
@@ -75,26 +98,25 @@ final class ClickLadderTests: XCTestCase {
     XCTAssertEqual(first.sent, [.press], "never a second press for one request")
     XCTAssertEqual(first.out.end, .uncertain(.press))
     XCTAssertTrue(first.out.earlier.isEmpty)
-    let later = walk([.press, .focusKey, .pointer], [.press: .delivered(.stillClosed), .focusKey: .uncertain])
+    let later = walk([.press, .focusKey, .pointer], [.press: nothing, .focusKey: .uncertain])
     XCTAssertEqual(later.sent, [.press, .focusKey])
     XCTAssertEqual(later.out.end, .uncertain(.focusKey))
     XCTAssertEqual(later.out.earlier.map(\.rung), [.press])
   }
 
   func testALadderThatRunsOutSaysTheControlIsStillClosed() {
-    let closed = R.delivered(.stillClosed)
-    let (sent, out) = walk([.press, .focusKey, .pointer], [.press: closed, .focusKey: closed, .pointer: closed])
+    let (sent, out) = walk([.press, .focusKey, .pointer], [.press: nothing, .focusKey: .skipped(.notInFront), .pointer: nothing])
     XCTAssertEqual(sent, [.press, .focusKey, .pointer])
     XCTAssertEqual(out.end, .stillClosed(.pointer))
     XCTAssertEqual(out.earlier, out.tried, "no rung answered, so every one is named")
     // The last rungs could not be sent: the one that was delivered still decides.
-    let partly = walk([.press, .focusKey, .pointer], [.press: closed, .focusKey: .skipped(.notKeyWindow), .pointer: .skipped(.covered)])
+    let partly = walk([.press, .focusKey, .pointer], [.press: nothing, .focusKey: .skipped(.notKeyWindow), .pointer: .skipped(.covered)])
     XCTAssertEqual(partly.out.end, .stillClosed(.press))
-    XCTAssertEqual(partly.out.tried.map(\.result.word), ["still_closed", "not_key_window", "covered"])
+    XCTAssertEqual(partly.out.tried.map(\.result.word), ["no_change", "not_key_window", "covered"])
   }
 
   func testAClickNothingCouldSendIsNotADeliveredOne() {
-    let (sent, out) = walk([.press, .focusKey], [.press: .refused, .focusKey: .skipped(.noKey)])
+    let (sent, out) = walk([.press, .focusKey], [.press: .refused, .focusKey: .skipped(.notInFront)])
     XCTAssertEqual(sent, [.press, .focusKey])
     XCTAssertEqual(out.end, .nothingSent)
     XCTAssertEqual(out.earlier.count, 2)
@@ -109,23 +131,88 @@ final class ClickLadderTests: XCTestCase {
     XCTAssertEqual(sent, 1)
   }
 
-  func testEachRungTriedHasAWordForTheReply() {
-    XCTAssertEqual(ClickLadder.Tried(.press, .delivered(.stillClosed)).json as? [String: String], ["method": "ax", "result": "still_closed"])
-    XCTAssertEqual(ClickLadder.Tried(.focusKey, .skipped(.secureFocus)).json as? [String: String], ["method": "ax_focus_key", "result": "secure_focus"])
-    XCTAssertEqual(ClickLadder.Tried(.pointer, .skipped(.covered)).json as? [String: String], ["method": "event", "result": "covered"])
-    XCTAssertEqual(R.delivered(.unjudged).word, "delivered")
-    XCTAssertEqual(R.delivered(.opened).word, "opened")
-    XCTAssertEqual(R.refused.word, "refused")
-    XCTAssertEqual(R.uncertain.word, "uncertain")
+  func testEachRungTriedSaysWhatCameOfItAndWhetherItWasDelivered() {
+    func said(_ rung: Rung, _ result: R) -> [String] {
+      let j = ClickLadder.Tried(rung, result).json
+      return [j["method"] as? String ?? "?", j["result"] as? String ?? "?", (j["delivered"] as? Bool).map { "\($0)" } ?? "not said"]
+    }
+    XCTAssertEqual(said(.press, nothing), ["ax", "no_change", "true"], "delivered, and nothing was seen to change")
+    XCTAssertEqual(said(.focusKey, .skipped(.notInFront)), ["ax_focus_key", "not_in_front", "false"])
+    XCTAssertEqual(said(.focusKey, .skipped(.secureFocus)), ["ax_focus_key", "secure_focus", "false"])
+    XCTAssertEqual(said(.pointer, .skipped(.covered)), ["event", "covered", "false"])
+    XCTAssertEqual(said(.press, .refused), ["ax", "refused", "false"])
+    XCTAssertEqual(said(.press, .uncertain), ["ax", "uncertain", "not said"], "it may have happened")
+    XCTAssertEqual(said(.press, .delivered(.opened)), ["ax", "opened", "true"])
+    for seen in [ClickLadder.Seen.unjudged, .changed([.windows]), .focused, .unread] {
+      XCTAssertEqual(said(.pointer, .delivered(seen)), ["event", "delivered", "true"], "\(seen): it took, or may have")
+    }
   }
 
-  // MARK: what a control says, and which key it takes
+  // MARK: what a watched control shows
 
-  func testOnlyAReadableAnswerSaysWhetherAControlIsOpen() {
-    XCTAssertEqual(ClickLadder.seen(expanded: true), .opened)
-    XCTAssertEqual(ClickLadder.seen(expanded: false), .stillClosed)
-    XCTAssertEqual(ClickLadder.seen(expanded: nil), .unjudged, "gone or replaced: not known to be closed, so nothing more is sent")
+  func testAControlThatOpensOrNoLongerSaysEndsTheWatch() {
+    XCTAssertEqual(ClickLadder.look(expanded: true, changed: [], picture: nil, last: false), .opened)
+    XCTAssertEqual(ClickLadder.look(expanded: true, changed: [.focus], picture: .near, last: true), .opened)
+    XCTAssertEqual(ClickLadder.look(expanded: nil, changed: [], picture: nil, last: false), .unjudged,
+                   "gone or replaced: not known to be closed, so nothing more is sent")
   }
+
+  func testAnythingElseThatChangedEndsTheWatchAndIsNamed() {
+    XCTAssertEqual(ClickLadder.signs(state: true, focus: true, windows: true), [.state, .focus, .windows])
+    XCTAssertEqual(ClickLadder.signs(state: false, focus: false, windows: false), [])
+    // A window above the app layer that came or went: the menu of this window, or some other pop-up or panel.
+    XCTAssertEqual(ClickLadder.signs(state: false, focus: false, windows: false, above: .menu), [.menu])
+    XCTAssertEqual(ClickLadder.signs(state: true, focus: false, windows: true, above: .chrome), [.state, .windows, .chrome])
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [.menu], picture: nil, last: false), .changed([.menu]))
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [.windows], picture: nil, last: false), .changed([.windows]))
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [], picture: .near, last: false), .changed([.pixels]))
+    // The basket's count is somewhere else in the window.
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [], picture: .window, last: false), .changed([.windowPixels]))
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [.state], picture: .window, last: true), .changed([.state, .windowPixels]))
+  }
+
+  func testOnlyTheLastLookCanSayThatNothingChangedAndOnlyWithAPictureThatReadsTheSame() {
+    XCTAssertNil(ClickLadder.look(expanded: false, changed: [], picture: nil, last: false), "look again")
+    XCTAssertNil(ClickLadder.look(expanded: false, changed: [], picture: .same, last: false), "a page can answer late")
+    XCTAssertNil(ClickLadder.look(expanded: false, changed: [], picture: .unreadable, last: false), "it may still open")
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [], picture: .same, last: true), .nothing)
+    // What cannot be read is not known to be the same.
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [], picture: .unreadable, last: true), .unread)
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [], picture: nil, last: true), .unread)
+  }
+
+  func testAControlThatOnlyTookTheFocusIsWatchedToTheEndAndIsNeverNothing() {
+    // The focus arrives before the page has answered, so it does not end the watch. It still rules out "nothing".
+    XCTAssertNil(ClickLadder.look(expanded: false, changed: [.focus], onControl: true, picture: nil, last: false))
+    XCTAssertNil(ClickLadder.look(expanded: false, changed: [.focus], onControl: true, picture: .same, last: false))
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [.focus], onControl: true, picture: .same, last: true), .focused)
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [.focus], onControl: true, picture: .unreadable, last: true), .focused)
+    XCTAssertEqual(ClickLadder.look(expanded: true, changed: [.focus], onControl: true, picture: nil, last: false), .opened)
+    // Anything besides ends it at once, and focus that went anywhere else does too.
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [.focus], onControl: true, picture: .near, last: false), .changed([.focus, .pixels]))
+    XCTAssertEqual(ClickLadder.look(expanded: false, changed: [.focus], onControl: false, picture: nil, last: false), .changed([.focus]))
+  }
+
+  func testTheWatchOutlastsAPageThatAnswersLateAndTakesItsPictureEveryFourthLook() {
+    XCTAssertGreaterThanOrEqual(Double(ClickLadder.looks) * ClickLadder.lookGap, 1.0, "a page that answers after 0.7 s is still watched")
+    XCTAssertEqual((1...ClickLadder.looks).filter(ClickLadder.takesPicture), [4, 8, 12, 16, 20])
+    XCTAssertTrue(ClickLadder.takesPicture(look: ClickLadder.looks), "the last look always takes one")
+  }
+
+  func testAWatchThatMaySendMoreNeedsTheWholePictureToReadTheSame() {
+    let still = [UInt8](repeating: 10, count: 64), painted = [UInt8](repeating: 200, count: 64)
+    // A window that changed size between two captures is compared around the point only, and that says nothing of
+    // the rest. For a verdict that is enough. For a watch that may send more, "the same" needs the whole of it.
+    let wider = [UInt8](repeating: 10, count: 80)
+    XCTAssertEqual(Effect.picture(before: (still, still), after: (wider, still)), .same)
+    XCTAssertEqual(Effect.picture(before: (still, still), after: (wider, still), whole: true), .unreadable)
+    XCTAssertEqual(Effect.picture(before: (still, still), after: (still, []), whole: true), .unreadable)
+    XCTAssertEqual(Effect.picture(before: (still, still), after: (still, still), whole: true), .same)
+    XCTAssertEqual(Effect.picture(before: (still, still), after: (wider, painted), whole: true), .near, "a change that was seen is one")
+    XCTAssertEqual(Effect.picture(before: (still, still), after: (painted, []), whole: true), .window)
+  }
+
+  // MARK: which key a control takes
 
   func testTheActivationKeyIsNeverReturnExceptOnALink() {
     XCTAssertEqual(ClickLadder.activationKey(role: "AXLink"), "return")
@@ -235,26 +322,41 @@ final class ClickLadderTests: XCTestCase {
   func testAPointOnAPagesCanvasIsNeverAPress() {
     // A page draws its seating plan on a canvas: one image, and the point says which seat.
     let plan = NodeInfo(role: "AXImage", label: "Seating plan", actions: ["AXPress"])
-    let page: (Int) -> Bool = { _ in true }
-    XCTAssertNil(AXTree.pick([(plan, false, false)], right: false, inPage: page), "a press carries no coordinates")
+    let canvas: (Int) -> Bool = { $0 == 0 }
+    XCTAssertNil(AXTree.pick([(plan, false, false)], right: false, canvas: canvas), "a press carries no coordinates")
     let group = NodeInfo(role: "AXGroup", actions: ["AXPress"])
-    XCTAssertNil(AXTree.pick([(plan, false, false), (group, false, false)], right: false, inPage: page))
+    XCTAssertNil(AXTree.pick([(plan, false, false), (group, false, false)], right: false, canvas: canvas))
     // An image inside a link is the link.
     let link = NodeInfo(role: "AXLink", label: "Deck plan", actions: ["AXPress"])
-    XCTAssertEqual(AXTree.pick([(plan, false, false), (link, false, false)], right: false, inPage: page)?.index, 1)
-    XCTAssertEqual(AXTree.pick([(plan, false, false), (link, false, false)], right: false, inPage: page)?.how, .press)
-    // An app's own image that offers a press is a control, pressed as before.
+    XCTAssertEqual(AXTree.pick([(plan, false, false), (link, false, false)], right: false, canvas: canvas)?.index, 1)
+    XCTAssertEqual(AXTree.pick([(plan, false, false), (link, false, false)], right: false, canvas: canvas)?.how, .press)
+    // An image that is no canvas is a control, pressed as before.
     XCTAssertEqual(AXTree.pick([(plan, false, false)], right: false)?.how, .press)
+  }
+
+  func testOnlyAnImageOfAPageThatNamesNoSourceIsACanvas() {
+    XCTAssertTrue(AXTree.isCanvas(role: "AXImage", inPage: true, listsURL: false), "drawn by the page")
+    XCTAssertFalse(AXTree.isCanvas(role: "AXImage", inPage: true, listsURL: true), "a picture with a click handler keeps its press")
+    XCTAssertFalse(AXTree.isCanvas(role: "AXImage", inPage: false, listsURL: false), "an app's own image")
+    XCTAssertFalse(AXTree.isCanvas(role: "AXButton", inPage: true, listsURL: false))
+    XCTAssertFalse(AXTree.isCanvas(role: "AXGroup", inPage: true, listsURL: false), "a canvas with fallback content is a group")
+    // Nothing is asked of an element that is no image.
+    var asked = 0
+    func ask(_ answer: Bool) -> Bool { asked += 1; return answer }
+    XCTAssertFalse(AXTree.isCanvas(role: "AXLink", inPage: ask(true), listsURL: ask(false)))
+    XCTAssertEqual(asked, 0)
   }
 }
 
 /// The ladder as the runner walks it, on a page in memory: a ferry timetable with a fare link, a port picker, a
-/// Book button and a return-trip checkbox.
+/// Book button and a return-trip checkbox. The browser is in the background unless a test brings it forward.
 final class ClickLadderRunnerTests: XCTestCase {
   var mac: FakeMac!
   var leases: LeaseTable!
   var runner: Runner<FakeMac>!
   let t0 = Date(timeIntervalSince1970: 2_000_000)
+  /// Two pictures of the window: as it stands, and with something painted.
+  let still = [UInt8](repeating: 10, count: 64), painted = [UInt8](repeating: 200, count: 64)
 
   override func setUp() {
     mac = FakeMac()
@@ -272,6 +374,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     for e in ["link", "text", "note", "port", "book", "trip"] { mac.states[e] = AXState(expanded: false) }
     mac.listed["port"] = ["AXExpanded"]
     mac.values["trip"] = "0"
+    mac.picture = (still, still)
     leases = LeaseTable()
     runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
     runner.now = { [unowned self] in self.t0 }
@@ -294,12 +397,32 @@ final class ClickLadderRunnerTests: XCTestCase {
   private var mouseDowns: Int { mac.posted.filter { if case .mouse(.down, _, _, _, _, _) = $0 { return true }; return false }.count }
   private var keysDown: [UInt16] { mac.posted.compactMap { if case .key(let k) = $0, k.down { return k.keyCode }; return nil } }
   private func tried(_ j: JSON?) -> [String] { (j?["tried"] as? [JSON] ?? []).map { "\($0["method"] ?? "?") \($0["result"] ?? "?")" } }
+  private func delivered(_ j: JSON?) -> [Bool?] { (j?["tried"] as? [JSON] ?? []).map { $0["delivered"] as? Bool } }
   /// The picker opens on a key or on a pointer release, as a page's own widget does.
   private func openPort(onKey: UInt16? = nil, onPointer: Bool = false) {
     mac.onPost = { [unowned self] event in
       if case .key(let k) = event, k.down, k.keyCode == onKey { mac.states["port"]!.expanded = true }
       if onPointer, case .mouse(.up, _, _, _, _, _) = event { mac.states["port"]!.expanded = true }
     }
+  }
+  /// The browser is the app in front, as when its owner is in it or asked for it.
+  private func inFront(focus: String? = nil) { mac.front = 200; mac.focused = focus }
+  /// What the page hears of a click: a press, a key, a pointer release.
+  private func hear(_ heard: @escaping (String) -> Void) {
+    mac.onPress = { _ in heard("press") }
+    mac.onPost = { event in
+      if case .key(let k) = event, k.down { heard("key") }
+      if case .mouse(.up, _, _, _, _, _) = event { heard("pointer") }
+    }
+  }
+  /// A page that is busy: it handles each thing it hears `lag` looks after it arrives, in order. The returned
+  /// closure lets it finish what is still waiting.
+  private func slowPage(lag: Int, _ handle: @escaping (String) -> Void) -> () -> Void {
+    var tick = 0, queue: [(due: Int, what: String)] = []
+    func drain() { while let next = queue.first, next.due <= tick { queue.removeFirst(); handle(next.what) } }
+    mac.onPause = { tick += 1; drain() }
+    hear { queue.append((tick + lag, $0)) }
+    return { tick += 1000; drain() }
   }
 
   // MARK: the pressable element above the ref
@@ -321,6 +444,16 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(r["method_used"] as? String, "ax")
   }
 
+  func testATextFarBelowTheWindowIsPressedThroughItsLink() throws {
+    // A pointer event cannot reach it there, and a press needs no place on screen.
+    mac.nodes["link"]!.frame = CGRect(x: 146, y: 898, width: 88, height: 20)
+    mac.nodes["text"]!.frame = CGRect(x: 150, y: 900, width: 80, height: 16)
+    let r = try click("text")
+    XCTAssertEqual(presses, ["perform link AXPress"])
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+  }
+
   func testOutsideWebContentNothingAboveARefIsPressed() throws {
     mac.webArea = []
     let r = try click("text")
@@ -339,7 +472,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(r["method_used"] as? String, "event")
   }
 
-  // MARK: a control the press leaves closed
+  // MARK: a control the press leaves closed, with nothing at all seen to change
 
   func testAPressThatOpensTheControlStopsTheLadder() throws {
     mac.onPress = { [unowned self] e in mac.states[e]!.expanded = true }
@@ -350,11 +483,46 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(r["method_used"] as? String, "ax")
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertNil(r["tried"])
+    XCTAssertNil(r["still_closed"])
+    XCTAssertEqual(mac.captures, 1, "the picture taken before the press, in case it shows nothing")
   }
 
-  func testAComboBoxThePressLeavesClosedGetsFocusPlusItsKey() throws {
-    // The press only gives it the keyboard focus, as a page's own combo box does. Down opens it.
-    mac.onPress = { [unowned self] e in mac.focused = e }
+  func testInTheBackgroundAPressThatChangedNothingIsFollowedByAPointerEventAndNoKey() throws {
+    var looks = 0
+    mac.onPause = { looks += 1 }
+    openPort(onPointer: true)
+    let r = try click("port")
+    XCTAssertEqual(presses, ["perform port AXPress"], "pressed once")
+    XCTAssertFalse(mac.log.contains("focus port"), "no focus write into an app that is not in front")
+    XCTAssertTrue(keysDown.isEmpty)
+    XCTAssertEqual(mouseDowns, 1)
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(r["fallback"] as? String, "event")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key not_in_front"])
+    XCTAssertEqual(delivered(r), [true, false])
+    XCTAssertGreaterThanOrEqual(looks, ClickLadder.looks, "the press was watched for the whole second first")
+    // One picture before each way, and one at every fourth look while nothing shows: five for the press, none
+    // for the pointer event, which opened the control at the first look.
+    XCTAssertEqual(mac.captures, 7)
+  }
+
+  func testAnAppThatLeftTheFrontMeanwhileGetsNoKey() throws {
+    // In front when the click began, and behind another app once the press was watched.
+    inFront(focus: "port")
+    mac.onPress = { [unowned self] _ in mac.front = 100 }
+    openPort(onKey: Keys.named["down"], onPointer: true)
+    let r = try click("port")
+    XCTAssertFalse(mac.log.contains("focus port"))
+    XCTAssertTrue(keysDown.isEmpty, "the key would go to an app that is not in front")
+    XCTAssertEqual(mouseDowns, 1)
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key not_in_front"])
+    XCTAssertEqual(r["method_used"] as? String, "event")
+  }
+
+  func testInFrontAComboBoxThePressLeavesClosedGetsItsKey() throws {
+    // The press left it closed with the keyboard focus on it, as a page's own combo box does. Down opens it.
+    inFront(focus: "port")
     openPort(onKey: 125)
     let r = try click("port")
     XCTAssertEqual(presses, ["perform port AXPress"], "pressed once")
@@ -363,12 +531,12 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(mouseDowns, 0)
     XCTAssertEqual(r["method_used"] as? String, "ax_focus_key")
     XCTAssertEqual(r["effect"] as? String, "changed")
-    XCTAssertEqual(tried(r), ["ax still_closed"])
+    XCTAssertEqual(tried(r), ["ax no_change"])
     XCTAssertNil(r["fallback"])
   }
 
-  func testFocusIsWrittenWhenThePressLeftItElsewhere() throws {
-    mac.focused = "book"
+  func testInFrontFocusIsWrittenWhenItIsNotOnTheControl() throws {
+    inFront(focus: "book")
     mac.onFocus = { [unowned self] e in mac.focused = e }
     openPort(onKey: 125)
     let r = try click("port")
@@ -377,28 +545,262 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(r["method_used"] as? String, "ax_focus_key")
   }
 
-  func testAMenuOfTheAppsOwnCountsAsOpened() throws {
-    // A pop-up whose list is a menu: the control still reads closed, the menu is there.
-    mac.nodes["menu"] = NodeInfo(role: "AXMenu")
-    mac.onPress = { [unowned self] _ in mac.openMenuElement = "menu" }
+  func testFocusAloneThatOpensTheControlNeedsNoKey() throws {
+    inFront(focus: "book")
+    mac.onFocus = { [unowned self] e in mac.focused = e; mac.states[e]!.expanded = true }
     let r = try click("port")
-    XCTAssertTrue(mac.posted.isEmpty)
-    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertTrue(mac.log.contains("focus port"))
+    XCTAssertTrue(mac.posted.isEmpty, "it is open: a key now would move the choice")
+    XCTAssertEqual(r["method_used"] as? String, "ax_focus_key")
     XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(tried(r), ["ax no_change"])
+  }
+
+  func testInFrontTheKeyIsTheOneFurtherWayAndNoPointerEventFollows() {
+    inFront(focus: "port")
+    let e = error { try self.click("port") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "still_closed")
+    XCTAssertEqual(tried(e?.extra), ["ax no_change", "ax_focus_key no_change"])
+    XCTAssertEqual(keysDown, [125])
+    XCTAssertEqual(mouseDowns, 0, "a third way for one request")
+    XCTAssertTrue(e?.detail.hasPrefix("a press and focus plus its key were delivered to comboBox \"Port\"") == true, e?.detail ?? "")
   }
 
   func testThePointerComesLastAndTheReplyNamesWhatWasTriedBeforeIt() throws {
     mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    inFront(focus: "book")
     mac.onFocus = { [unowned self] e in mac.focused = e }
     openPort(onPointer: true)
     let r = try click("port")
     XCTAssertEqual(presses, ["perform port AXPress"])
     XCTAssertEqual(keysDown, [125])
-    XCTAssertEqual(mouseDowns, 1)
+    XCTAssertEqual(mouseDowns, 1, "a press the app refused outright was not a delivery")
     XCTAssertEqual(r["method_used"] as? String, "event")
     XCTAssertEqual(r["fallback"] as? String, "event")
     XCTAssertEqual(r["effect"] as? String, "changed")
-    XCTAssertEqual(tried(r), ["ax refused", "ax_focus_key still_closed"])
+    XCTAssertEqual(tried(r), ["ax refused", "ax_focus_key no_change"])
+    XCTAssertEqual(delivered(r), [false, true])
+  }
+
+  // MARK: no second way on a guess
+
+  func testAToggleThatLeavesItsAttributeStaleIsClickedOnce() throws {
+    // The page shows and hides a panel on every click and never says so: the port still reads closed.
+    for method in [InputMethod.auto, .ax, .event] {
+      setUp()
+      var open = false, heard: [String] = []
+      hear { [unowned self] in heard.append($0); open.toggle(); mac.picture = open ? (painted, painted) : (still, still) }
+      let r = try click("port") { $0.method = method }
+      XCTAssertEqual(heard, [method == .event ? "pointer" : "press"], "\(method): one activation")
+      XCTAssertTrue(open, "\(method): a second way would have closed the panel again")
+      XCTAssertEqual(r["method_used"] as? String, method == .event ? "event" : "ax")
+      XCTAssertEqual(r["effect"] as? String, "changed")
+      XCTAssertEqual(r["basis"] as? [String], ["pixels"], "what was seen")
+      XCTAssertEqual(r["still_closed"] as? Bool, true, "and it never says the control opened")
+      XCTAssertNil(r["tried"])
+    }
+  }
+
+  func testAControlThatOnlyTookTheFocusIsNotClickedAgain() throws {
+    // The press puts the keyboard focus on the button, as a browser does, and whatever else the page did does not
+    // show in the window. Focus alone does not say the press did nothing.
+    var looks = 0, heard: [String] = []
+    mac.onPause = { looks += 1 }
+    hear { heard.append($0) }
+    mac.onPress = { [unowned self] e in mac.focused = e; heard.append("press") }
+    let r = try click("port")
+    XCTAssertEqual(heard, ["press"])
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "unknown", "taking the focus is the press arriving, not what it did")
+    XCTAssertEqual(r["basis"] as? [String], ["focus"])
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+    XCTAssertGreaterThanOrEqual(looks, ClickLadder.looks, "watched to the end: the page may still answer")
+  }
+
+  func testAPageThatAnswersLateIsClickedOnce() throws {
+    // 4 looks are 0.2 s, 14 are 0.7 s. The control opens once the page gets to the click.
+    for (lag, focuses) in [(4, false), (14, false), (19, false), (14, true)] {
+      setUp()
+      var open = false, heard: [String] = []
+      let finish = slowPage(lag: lag) { [unowned self] in heard.append($0); open.toggle(); mac.states["port"]!.expanded = open }
+      if focuses { let press = mac.onPress; mac.onPress = { [unowned self] e in mac.focused = e; press?(e) } }
+      let r = try click("port")
+      finish()
+      XCTAssertEqual(heard, ["press"], "\(lag) looks late")
+      XCTAssertTrue(open, "\(lag) looks late: a key on top of the press's answer would have closed it")
+      XCTAssertEqual(r["method_used"] as? String, "ax")
+      XCTAssertEqual(r["effect"] as? String, "changed")
+      XCTAssertNil(r["tried"])
+      XCTAssertNil(r["still_closed"], "it opened while it was watched")
+    }
+  }
+
+  func testAPageSlowerThanTheWatchGetsOneFurtherWayAndNeverAThird() {
+    // Nothing shows for a second and a half. That is what a press that did nothing looks like, so one further way
+    // goes out. Whatever comes of it, there is no third.
+    var heard: [String] = []
+    let finish = slowPage(lag: 30) { heard.append($0) }
+    let e = error { try self.click("port") }
+    finish()
+    XCTAssertEqual(heard, ["press", "pointer"])
+    XCTAssertEqual(e?.extra["reason"] as? String, "still_closed")
+  }
+
+  func testAButtonThatAddsToABasketAndOpensItLaterIsClickedOnce() throws {
+    // The ticket is added at once and counted somewhere else in the window. The basket opens when the page gets to it.
+    var tickets = 0
+    let finish = slowPage(lag: 14) { [unowned self] _ in mac.states["port"]!.expanded = true }
+    let press = mac.onPress
+    mac.onPress = { [unowned self] e in tickets += 1; mac.picture = (painted, still); press?(e) }
+    let r = try click("port")
+    finish()
+    XCTAssertEqual(tickets, 1)
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["basis"] as? [String], ["window_pixels"], "not only the pixels near the control")
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+
+    // The same basket, open by the time the act has settled: the reply does not call it closed any more.
+    setUp()
+    var pauses = 0
+    mac.onPress = { [unowned self] _ in mac.picture = (painted, still) }
+    mac.onPause = { [unowned self] in pauses += 1; if pauses == ClickLadder.pictureEvery + 1 { mac.states["port"]!.expanded = true } }
+    let opened = try click("port")
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(opened["effect"] as? String, "changed")
+    XCTAssertEqual(opened["basis"] as? [String], ["state", "window_pixels"])
+    XCTAssertNil(opened["still_closed"])
+  }
+
+  func testAnOpenerThatMovesTheFocusElsewhereIsClickedOnce() throws {
+    // The press opens a layer and the page puts the keyboard focus on its Close button. The opener still says closed.
+    inFront(focus: "port")
+    mac.nodes["close"] = NodeInfo(role: "AXButton", label: "Close", actions: ["AXPress"], frame: CGRect(x: 600, y: 160, width: 24, height: 24))
+    mac.parents["close"] = "page"
+    mac.onPress = { [unowned self] _ in mac.focused = "close" }
+    let r = try click("port")
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty, "a key now would go to the Close button")
+    XCTAssertFalse(mac.log.contains("focus port"), "and the focus is not pulled back")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["basis"] as? [String], ["focus"])
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+    XCTAssertEqual(mac.captures, 1, "focus that went somewhere else ends the watch at that look: no picture is taken after the one before the press")
+  }
+
+  func testAWindowOfTheAppsThatCameIsNamedAndNothingMoreIsSent() throws {
+    // A dialog of the app's own: the control still reads closed, the dialog is there.
+    mac.onPress = { [unowned self] _ in
+      mac.windows[9] = WindowInfo(id: 9, pid: 200, bundle: "com.example.browser", app: "Browser", frame: CGRect(x: 150, y: 304, width: 200, height: 120))
+    }
+    let r = try click("port")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["basis"] as? [String], ["windows"])
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+  }
+
+  func testAMenuThatCameIsNamedAndNothingMoreIsSent() throws {
+    // A pop-up whose list is a menu: a window above the app layer, and the app says this window has a menu open.
+    // The control still reads closed.
+    mac.nodes["list"] = NodeInfo(role: "AXMenu")
+    mac.onPress = { [unowned self] _ in mac.chrome.insert(9); mac.openMenuElement = "list" }
+    let r = try click("port")
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty, "a pointer event now would land on the menu, or close it")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["basis"] as? [String], ["menu", "chrome"])
+    XCTAssertEqual(r["chrome_opened"] as? [Int], [9], "the window is named as after any pointer click")
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+    XCTAssertNil(r["tried"])
+  }
+
+  func testTheMenuIsOnlyLookedForOnceAWindowAboveTheAppCameOrWent() {
+    // The read walks the app's tree, so a watch that sees no such window never pays for it.
+    _ = error { try self.click("port") }
+    XCTAssertFalse(mac.log.contains("open-menu?"))
+  }
+
+  func testAnotherWindowAboveTheAppEndsTheWatchAndSettlesNothing() throws {
+    // A pop-up of the browser's own, or a banner: something came, so nothing more is sent. The reply names the
+    // window, and a host decides what a window above the app layer alone says about a click.
+    mac.onPress = { [unowned self] _ in mac.chrome.insert(9) }
+    var r = try click("port")
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["basis"] as? [String], ["chrome"])
+    XCTAssertEqual(r["chrome_opened"] as? [Int], [9])
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+
+    // One that came and has gone again by the time the act has settled: it ended the watch, and it shows nothing.
+    setUp()
+    var pauses = 0
+    mac.onPress = { [unowned self] _ in mac.chrome.insert(9) }
+    mac.onPause = { [unowned self] in pauses += 1; if pauses == 2 { mac.chrome.remove(9) } }
+    r = try click("port")
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["effect"] as? String, "unknown")
+    XCTAssertEqual(r["basis"] as? [String], ["chrome"])
+    XCTAssertNil(r["chrome_opened"])
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+  }
+
+  func testWindowsAboveTheAppAreComparedWithHowTheyWereBeforeTheFirstWay() throws {
+    // The control refuses the press, and a help tag of the browser's comes up meanwhile. The pointer event then
+    // opens the control. The reply names the window that came since the click began, not since its last way.
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    mac.onPerform = { [unowned self] _ in mac.chrome.insert(9) }
+    openPort(onPointer: true)
+    let r = try click("port")
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(tried(r), ["ax refused", "ax_focus_key not_in_front"])
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["chrome_opened"] as? [Int], [9])
+  }
+
+  func testAControlWhoseOwnValueChangedIsNotClickedAgain() throws {
+    mac.onPress = { [unowned self] e in mac.values[e] = "Harbour" }
+    let r = try click("port")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["basis"] as? [String], ["state"])
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+  }
+
+  func testWithoutAPictureNothingIsKnownToBeTheSameSoNothingMoreIsSent() throws {
+    mac.picture = nil
+    var r = try click("port")
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["effect"] as? String, "unknown")
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+    XCTAssertNil(r["basis"], "nothing was seen")
+
+    // A picture that was there before the press and cannot be read after it.
+    mac.picture = (still, still); mac.log = []
+    mac.onPress = { [unowned self] _ in mac.picture = nil }
+    r = try click("port")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["effect"] as? String, "unknown")
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+
+    // A window that changed size: around the control it reads the same, and the rest cannot be compared.
+    mac.picture = (still, still); mac.log = []
+    mac.onPress = { [unowned self] _ in mac.picture = ([UInt8](repeating: 10, count: 80), still) }
+    r = try click("port")
+    XCTAssertEqual(presses.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["effect"] as? String, "unknown")
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+    XCTAssertNil(r["basis"])
   }
 
   // MARK: a place to type
@@ -412,6 +814,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty, "no key and no pointer event")
     XCTAssertEqual(r["method_used"] as? String, "ax")
     XCTAssertNil(r["tried"])
+    XCTAssertNil(r["still_closed"], "it is not watched, so nothing is said about it")
   }
 
   func testASearchFieldThatListsExpandedIsNotChased() throws {
@@ -462,6 +865,7 @@ final class ClickLadderRunnerTests: XCTestCase {
   func testARefusedPressOnAPlaceToTypeGoesToThePointerWithNoKey() throws {
     mac.listed["port"] = ["AXExpanded", "AXSelectedTextRange"]
     mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    inFront()
     let r = try click("port")
     XCTAssertTrue(keysDown.isEmpty)
     XCTAssertFalse(mac.log.contains("focus port"))
@@ -481,6 +885,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(r["method_used"] as? String, "ax")
     XCTAssertEqual(r["effect"] as? String, "unknown")
     XCTAssertNil(r["tried"])
+    XCTAssertEqual(mac.captures, 0, "a press on a control that does not say takes no picture of the window")
   }
 
   func testACheckboxWhoseValueDidNotMoveIsNotPressedAnotherWay() throws {
@@ -519,6 +924,14 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  func testAPressThatAccessibilityIsNotGrantedForSendsNothingElse() {
+    mac.performResults["AXPress"] = .denied
+    let e = error { try self.click("port") }
+    XCTAssertEqual(e?.code, .noGrant)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty, "a pointer event would get no further")
+  }
+
   func testTheUserArrivingBetweenRungsStopsTheLadder() {
     mac.onPress = { [unowned self] _ in _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1), kind: "click") }
     XCTAssertEqual(error { try self.click("port") }?.code, .userActive)
@@ -529,31 +942,42 @@ final class ClickLadderRunnerTests: XCTestCase {
 
   // MARK: a ladder that runs out
 
-  func testALadderThatRunsOutSaysSoInsteadOfOk() {
-    mac.onFocus = { [unowned self] e in mac.focused = e }
+  func testALadderThatRunsOutSaysWhatWasDeliveredAndThatNothingChanged() {
+    var looks = 0
+    mac.onPause = { looks += 1 }
     let e = error { try self.click("port") }
     XCTAssertEqual(e?.code, .needsForeground, "auto asks for the foreground rather than taking it")
     XCTAssertEqual(e?.extra["reason"] as? String, "still_closed")
     XCTAssertEqual(e?.retryable, false)
-    XCTAssertEqual(tried(e?.extra), ["ax still_closed", "ax_focus_key still_closed", "event still_closed"])
-    XCTAssertTrue(e?.detail.contains("comboBox \"Port\" still reads closed after a press, focus plus its key, a pointer event") == true, e?.detail ?? "")
+    XCTAssertEqual(tried(e?.extra), ["ax no_change", "ax_focus_key not_in_front", "event no_change"])
+    XCTAssertEqual(delivered(e?.extra), [true, false, true], "each way says whether it was delivered")
+    let said = e?.detail ?? ""
+    XCTAssertTrue(said.hasPrefix("a press and a pointer event were delivered to comboBox \"Port\" and nothing in the window changed"), said)
+    XCTAssertTrue(said.contains("Read the window before sending more"), said)
+    XCTAssertFalse(said.contains("retry"), said)
     XCTAssertEqual(presses.count, 1)
-    XCTAssertEqual(keysDown, [125])
+    XCTAssertTrue(keysDown.isEmpty)
     XCTAssertEqual(mouseDowns, 1)
+    // What a run-out costs: two watches of a second each, and six pictures of the window for each way.
+    XCTAssertGreaterThanOrEqual(looks, 2 * ClickLadder.looks)
+    XCTAssertLessThan(looks, 2 * ClickLadder.looks + 8, "and nothing beyond the pointer event's own pauses")
+    XCTAssertEqual(mac.captures, 12)
   }
 
   func testMethodAxRunsOutWithoutAPointerEventAndMethodEventWithoutAPress() {
-    mac.onFocus = { [unowned self] e in mac.focused = e }
     let ax = error { try self.click("port") { $0.method = .ax } }
     XCTAssertEqual(ax?.code, .failed)
     XCTAssertEqual(ax?.extra["reason"] as? String, "still_closed", "a reason, so another route may still try")
-    XCTAssertEqual(tried(ax?.extra), ["ax still_closed", "ax_focus_key still_closed"])
+    XCTAssertEqual(ax?.retryable, false)
+    XCTAssertEqual(tried(ax?.extra), ["ax no_change", "ax_focus_key not_in_front"])
+    XCTAssertTrue(ax?.detail.hasPrefix("a press was delivered to comboBox \"Port\" and nothing in the window changed") == true, ax?.detail ?? "")
     XCTAssertEqual(mouseDowns, 0)
 
     mac.log = []; mac.posted = []
     let event = error { try self.click("port") { $0.method = .event } }
     XCTAssertEqual(event?.code, .needsForeground)
-    XCTAssertEqual(tried(event?.extra), ["event still_closed"])
+    XCTAssertEqual(tried(event?.extra), ["event no_change"])
+    XCTAssertTrue(event?.detail.hasPrefix("a pointer event was delivered to comboBox \"Port\"") == true, event?.detail ?? "")
     XCTAssertTrue(presses.isEmpty)
     XCTAssertTrue(keysDown.isEmpty)
     XCTAssertEqual(mouseDowns, 1)
@@ -568,60 +992,272 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertNil(r["fallback"])
   }
 
-  // MARK: where a key or a pointer event would land
+  // MARK: a background click does not take the keyboard
+
+  func testABackgroundClickWritesNoFocusAndSendsNoKey() throws {
+    // A focus write would bring this browser forward. Under auto, under method ax and in a guarded act alike.
+    for (name, edit) in [("auto", { (_: inout ActRequest) in }), ("ax", { $0.method = .ax })] as [(String, (inout ActRequest) -> Void)] {
+      setUp()
+      mac.stealFocusOnFocus = true
+      let e = error { try self.click("port", edit) }
+      XCTAssertEqual(e?.extra["reason"] as? String, "still_closed", name)
+      XCTAssertEqual(Array(tried(e?.extra).prefix(2)), ["ax no_change", "ax_focus_key not_in_front"], name)
+      XCTAssertFalse(mac.log.contains("focus port"), name)
+      XCTAssertTrue(keysDown.isEmpty, name)
+      XCTAssertEqual(mac.front, 100, name)
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") }, "\(name): nothing was taken, so nothing is handed back")
+      XCTAssertEqual(e?.extra["took_focus"] as? Bool, false, "\(name): a refusal says what was taken too")
+      XCTAssertNil(e?.extra["focus_restored"], name)
+    }
+    setUp()
+    mac.stealFocusOnFocus = true
+    var a = request("port")
+    a.expectedFacts = try runner.describe(a)
+    let guarded = error { try self.runner.act(a) }
+    XCTAssertEqual(tried(guarded?.extra), ["ax no_change", "ax_focus_key not_in_front", "event no_change"])
+    XCTAssertFalse(mac.log.contains("focus port"))
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testAPressThatBroughtTheAppForwardHandsTheFrontBackRightAfterItsWatch() {
+    mac.onPress = { [unowned self] _ in mac.front = 200 }
+    let e = error { try self.click("port") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "still_closed")
+    XCTAssertEqual(tried(e?.extra), ["ax no_change", "ax_focus_key not_in_front", "event no_change"],
+                   "in front only because the press brought it there: still no focus write and no key")
+    XCTAssertEqual(mac.front, 100)
+    let back = mac.log.firstIndex(of: "activate 100"), pointer = mac.log.firstIndex(of: "event")
+    XCTAssertNotNil(back)
+    XCTAssertNotNil(pointer)
+    if let back, let pointer { XCTAssertLessThan(back, pointer, "not at the end of the act") }
+    XCTAssertEqual(e?.extra["took_focus"] as? Bool, true, "the refusal says it")
+    XCTAssertEqual(e?.extra["focus_restored"] as? Bool, true)
+  }
+
+  func testTheReplySaysTheFrontWasTakenWhereItCannotBeHandedBack() throws {
+    // Another agent holds the foreground: the front is theirs to arrange, and the reply still says what happened.
+    try leases.set(Lease(id: "F", agent: Agent(id: "doc", name: "Doc", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.onPress = { [unowned self] e in mac.front = 200; mac.states[e]!.expanded = true }
+    let r = try click("port")
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
+    XCTAssertEqual(r["took_focus"] as? Bool, true, "never took_focus false with the browser left in front")
+    XCTAssertEqual(r["focus_restored"] as? Bool, false)
+
+    // Left in front by a press that changed nothing: the app was not in front when the click began, so it still
+    // gets no focus write and no key, and the refusal says what was taken.
+    setUp()
+    try leases.set(Lease(id: "F", agent: Agent(id: "doc", name: "Doc", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.onPress = { [unowned self] _ in mac.front = 200 }
+    let e = error { try self.click("port") }
+    XCTAssertEqual(tried(e?.extra), ["ax no_change", "ax_focus_key not_in_front", "event no_change"])
+    XCTAssertFalse(mac.log.contains("focus port"))
+    XCTAssertTrue(keysDown.isEmpty)
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertEqual(e?.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(e?.extra["focus_restored"] as? Bool, false)
+  }
+
+  func testTheKeyGoesToTheControlOrNowhere() throws {
+    // Keyboard focus is on the Clear button inside the picker, and the picker takes no focus itself. Space there
+    // would clear the port.
+    for guarded in [false, true] {
+      setUp()
+      mac.nodes["clear"] = NodeInfo(role: "AXButton", label: "Clear port", actions: ["AXPress"], frame: CGRect(x: 326, y: 282, width: 20, height: 20))
+      mac.parents["clear"] = "port"
+      inFront(focus: "clear")
+      openPort(onPointer: true)
+      var a = request("port")
+      if guarded { a.expectedFacts = try runner.describe(a) }
+      let r = try runner.act(a)
+      XCTAssertTrue(keysDown.isEmpty, "guarded \(guarded): policy saw the picker, not the button inside it")
+      XCTAssertTrue(mac.log.contains("focus port"), "the focus was asked for on the picker itself")
+      XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key focus_elsewhere"])
+      XCTAssertEqual(delivered(r), [true, false])
+      XCTAssertEqual(r["method_used"] as? String, "event")
+    }
+  }
+
+  func testFocusThatLandsOnAPartOfTheControlSendsNoKeyAndIsNoAnswer() throws {
+    // The picker hands the focus it is given to the Clear button inside it. Nothing was activated, so the click
+    // goes on as a pointer event, and Space never goes to that button.
+    mac.nodes["clear"] = NodeInfo(role: "AXButton", label: "Clear port", actions: ["AXPress"], frame: CGRect(x: 326, y: 282, width: 20, height: 20))
+    mac.parents["clear"] = "port"
+    inFront(focus: "book")
+    mac.onFocus = { [unowned self] _ in mac.focused = "clear" }
+    openPort(onPointer: true)
+    let r = try click("port")
+    XCTAssertTrue(mac.log.contains("focus port"))
+    XCTAssertTrue(keysDown.isEmpty)
+    XCTAssertEqual(mouseDowns, 1)
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key focus_elsewhere"])
+    XCTAssertEqual(r["method_used"] as? String, "event")
+  }
+
+  func testAControlThatDoesNotSayIsNeverCalledStillClosed() throws {
+    // The Book button offers no press here and does not list AXExpanded. Asked outright it reads "not expanded",
+    // like everything on the page: that says nothing, and the reply does not repeat it.
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    inFront(focus: "port")
+    mac.onFocus = { [unowned self] _ in mac.focused = "trip" }
+    let r = try click("book")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(r["method_used"] as? String, "ax_focus_key")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["basis"] as? [String], ["focus"])
+    XCTAssertNil(r["still_closed"])
+    XCTAssertEqual(mac.captures, 0)
+  }
+
+  func testFocusThatWentToAThirdPlaceEndsTheClick() throws {
+    // The focus was asked for on the picker and the page put it somewhere else: the page did something.
+    inFront(focus: "book")
+    mac.onFocus = { [unowned self] _ in mac.focused = "trip" }
+    let r = try click("port")
+    XCTAssertTrue(mac.posted.isEmpty, "no key, and no pointer event after it")
+    XCTAssertEqual(r["method_used"] as? String, "ax_focus_key")
+    XCTAssertEqual(r["basis"] as? [String], ["focus"])
+    XCTAssertEqual(r["still_closed"] as? Bool, true)
+    XCTAssertEqual(tried(r), ["ax no_change"])
+  }
 
   func testAKeyIsOnlySentWhereItWouldLandOnTheControl() throws {
     openPort(onPointer: true)
+    func again(focus: String?) { mac.states["port"]!.expanded = false; mac.posted = []; mac.log = []; inFront(focus: focus) }
     // Another window of the app has the keyboard: nothing is focused and no key is sent.
+    again(focus: "book")
     mac.keyWindow = 8
     var r = try click("port")
     XCTAssertFalse(mac.log.contains("focus port"))
     XCTAssertTrue(keysDown.isEmpty)
-    XCTAssertEqual(tried(r), ["ax still_closed", "ax_focus_key not_key_window"])
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key not_key_window"])
     XCTAssertEqual(r["method_used"] as? String, "event")
 
-    // Focus was asked for and went somewhere else.
-    mac.keyWindow = 7; mac.states["port"]!.expanded = false; mac.posted = []; mac.log = []
-    mac.onFocus = { [unowned self] _ in mac.focused = "book" }
+    // The keyboard goes to another window of the app as the focus is written.
+    again(focus: "book")
+    mac.keyWindow = 7
+    mac.onFocus = { [unowned self] e in mac.focused = e; mac.keyWindow = 8 }
+    r = try click("port")
+    XCTAssertTrue(mac.log.contains("focus port"))
+    XCTAssertTrue(keysDown.isEmpty, "the key would go to that window")
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key not_key_window"])
+
+    // The control refuses the focus.
+    again(focus: "book")
+    mac.keyWindow = 7
+    mac.onFocus = nil
+    mac.refusesFocus = ["port"]
+    r = try click("port")
+    XCTAssertTrue(keysDown.isEmpty)
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key focus_refused"])
+
+    // The focus is asked for and stays where it was.
+    again(focus: "book")
+    mac.refusesFocus = []
     r = try click("port")
     XCTAssertTrue(mac.log.contains("focus port"))
     XCTAssertTrue(keysDown.isEmpty, "a key goes to whatever has the focus")
-    XCTAssertEqual(tried(r), ["ax still_closed", "ax_focus_key focus_elsewhere"])
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key focus_elsewhere"])
 
     // Focus is in a password field.
-    mac.states["port"]!.expanded = false; mac.posted = []
-    mac.onFocus = { [unowned self] e in mac.focused = e }
+    again(focus: "port")
     mac.focusedSecure = { true }
     r = try click("port")
     XCTAssertTrue(keysDown.isEmpty)
-    XCTAssertEqual(tried(r), ["ax still_closed", "ax_focus_key secure_focus"])
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key secure_focus"])
   }
 
-  func testFocusInsideTheControlTakesTheKeyOfWhatHoldsIt() throws {
-    // Focus lands on the arrow inside the picker, which no key activates: none is sent.
-    mac.nodes["arrow"] = NodeInfo(role: "AXImage", frame: CGRect(x: 326, y: 282, width: 20, height: 20))
-    mac.parents["arrow"] = "port"
-    mac.onFocus = { [unowned self] _ in mac.focused = "arrow" }
-    openPort(onPointer: true)
-    let r = try click("port")
-    XCTAssertTrue(keysDown.isEmpty)
-    XCTAssertEqual(tried(r), ["ax still_closed", "ax_focus_key no_key"])
-    XCTAssertEqual(r["method_used"] as? String, "event")
+  /// A Fares button that offers no press: focus plus its key is the first way.
+  private func fares() {
+    mac.nodes["fares"] = NodeInfo(role: "AXButton", label: "Fares", frame: CGRect(x: 400, y: 320, width: 60, height: 24))
+    mac.parents["fares"] = "page"
+    mac.webArea.insert("fares")
+    mac.states["fares"] = AXState(expanded: false)
+    mac.listed["fares"] = ["AXExpanded"]
   }
 
-  func testThePointerNeverClicksAPasswordFieldOrAControlOverTheRef() {
+  func testTheUserArrivingAfterTheFocusWriteStopsTheKey() {
+    fares()
+    inFront(focus: "book")
+    mac.onFocus = { [unowned self] e in mac.focused = e; _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1), kind: "click") }
+    let e = error { try self.click("fares") }
+    XCTAssertEqual(e?.code, .userActive)
+    XCTAssertTrue(mac.log.contains("focus fares"))
+    XCTAssertTrue(mac.posted.isEmpty, "the key would go into what the user is doing")
+    XCTAssertEqual(e?.retryable, false, "the focus write left the helper")
+    XCTAssertEqual(e?.extra["took_focus"] as? Bool, false)
+  }
+
+  func testAKeyThatWentIsNotSafeToSendAgain() {
+    fares()
+    inFront(focus: "fares")
+    mac.onPost = { [unowned self] event in
+      if case .key(let k) = event, k.down { _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1), kind: "click") }
+    }
+    let e = error { try self.click("fares") }
+    XCTAssertEqual(e?.code, .userActive, "the user arrived before the pointer event")
+    XCTAssertEqual(keysDown, [49])
+    XCTAssertFalse(mac.log.contains("focus fares"))
+    XCTAssertEqual(mouseDowns, 0)
+    XCTAssertEqual(e?.retryable, false, "Space went out")
+  }
+
+  // MARK: where a pointer event would land
+
+  func testThePointerNeverClicksAPasswordField() {
     // Nothing above the note offers a press and no key activates a text: the pointer event is the only rung.
     let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: mac.nodes["note"]!.frame)
     mac.candidates = [("pw", pw, false, true, 7)]
-    XCTAssertEqual(error { try self.click("note") }?.extra["reason"] as? String, "secure_field")
-    let banner = NodeInfo(role: "AXButton", label: "Accept cookies", actions: ["AXPress"], frame: mac.nodes["note"]!.frame)
-    mac.candidates = [("banner", banner, false, false, 7)]
-    let covered = error { try self.click("note") }
-    XCTAssertEqual(covered?.code, .failed)
-    XCTAssertEqual(covered?.extra["reason"] as? String, "covered")
-    XCTAssertTrue(covered?.detail.hasPrefix("button \"Accept cookies\" is over the middle of staticText \"Sailings may change\"") == true, covered?.detail ?? "")
-    XCTAssertEqual(covered?.retryable, true, "nothing left the helper")
+    let e = error { try self.click("note") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(e?.retryable, false, "the same call would be refused again")
+    XCTAssertNil(e?.extra["cover"], "and nothing about it is named")
     XCTAssertEqual(mouseDowns, 0)
+  }
+
+  func testSomethingElseOverTheRefIsRefusedAndNamedWithItsRef() throws {
+    // A link stretched over its card: the text is not in the link, and the link is what a click there reaches.
+    let more = NodeInfo(role: "AXLink", label: "Island route", actions: ["AXPress"], frame: CGRect(x: 150, y: 236, width: 300, height: 60))
+    mac.nodes["more"] = more
+    mac.parents["more"] = "page"
+    mac.candidates = [("more", more, false, false, 7)]
+    let e = error { try self.click("note") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(e?.retryable, false, "nothing was sent, and the same call would be refused again")
+    XCTAssertEqual(mouseDowns, 0)
+    let cover = e?.extra["cover"] as? JSON
+    XCTAssertEqual(cover?["role"] as? String, "link")
+    XCTAssertEqual(cover?["label"] as? String, "Island route")
+    let ref = try XCTUnwrap(cover?["ref"] as? String)
+    XCTAssertEqual(try runner.refs.resolve(ref, window: 7), "more", "a ref to click it on purpose")
+    XCTAssertTrue(e?.detail.hasPrefix("link \"Island route\" (\(ref)) is over the middle of staticText \"Sailings may change\"") == true, e?.detail ?? "")
+
+    // What is there sits in a window that could not be read: it is named, with no ref for this window.
+    mac.candidates = [("more", more, false, false, nil)]
+    let unread = error { try self.click("note") }
+    XCTAssertEqual(unread?.extra["reason"] as? String, "covered")
+    XCTAssertNil((unread?.extra["cover"] as? JSON)?["ref"])
+    XCTAssertEqual(mouseDowns, 0)
+  }
+
+  func testARefsOwnContentIsNoCoverHoweverDeep() throws {
+    // A section whose middle is on a time twelve levels down inside it.
+    mac.nodes["section"] = NodeInfo(role: "AXGroup", label: "Sailings", frame: CGRect(x: 150, y: 320, width: 400, height: 150))
+    mac.nodes["time"] = NodeInfo(role: "AXStaticText", label: "07:40", frame: CGRect(x: 340, y: 390, width: 40, height: 16))
+    mac.parents["section"] = "page"
+    mac.webArea.insert("section")
+    var above = "section"
+    for i in 1...12 {
+      mac.nodes["level\(i)"] = NodeInfo(role: "AXGroup", frame: mac.nodes["section"]!.frame)
+      mac.parents["level\(i)"] = above
+      above = "level\(i)"
+    }
+    mac.parents["time"] = above
+    mac.candidates = [("time", mac.nodes["time"]!, false, false, 7)]
+    let r = try click("section")
+    XCTAssertEqual(mouseDowns, 1)
+    XCTAssertEqual(r["method_used"] as? String, "event")
   }
 
   func testAPlainTextIsStillClickedByAPointerEvent() throws {
@@ -630,16 +1266,21 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(mouseDowns, 1)
     XCTAssertTrue(presses.isEmpty)
     XCTAssertEqual(r["method_used"] as? String, "event")
-    XCTAssertEqual(r["effect"] as? String, "unknown")
+    // A text does not say whether it is open, so the ladder does not watch it: it is judged as any pointer click
+    // is, by the picture before and after.
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["basis"] as? [String], ["pixels"])
+    XCTAssertNil(r["still_closed"])
     XCTAssertNil(r["tried"])
     XCTAssertNil(r["fallback"], "it was the first rung, not a fallback")
   }
 
-  func testNothingAccessibilityCanDoIsACertainRefusal() {
+  func testNothingAccessibilityCanDoIsACertainRefusalThatNamesTheWayThatWorks() {
     let e = error { try self.click("note") { $0.method = .ax } }
     XCTAssertEqual(e?.code, .failed)
     XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action")
-    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.retryable, false, "the same call would be refused again")
+    XCTAssertTrue(e?.detail.contains("method auto or event sends a pointer event") == true, e?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty)
 
     // A press the app refused outright, with no key to fall back on under method ax.
@@ -648,15 +1289,61 @@ final class ClickLadderRunnerTests: XCTestCase {
     let refused = error { try self.click("text") { $0.method = .ax } }
     XCTAssertEqual(refused?.code, .failed)
     XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(refused?.retryable, false)
     XCTAssertTrue(refused?.detail.contains("not supported here") == true, refused?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // The same on a control with a key, in the background: the key was never sent.
+    let keyless = error { try self.click("port") { $0.method = .ax } }
+    XCTAssertEqual(keyless?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(keyless?.retryable, false)
+    XCTAssertEqual(tried(keyless?.extra), ["ax refused", "ax_focus_key not_in_front"])
+    XCTAssertTrue(keyless?.detail.hasPrefix("nothing pressed comboBox \"Port\" through accessibility (ax refused, ax_focus_key not_in_front)") == true, keyless?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
-  func testARefOffTheWindowIsRefusedForThePointerAsBefore() {
-    mac.nodes["note"]!.frame = CGRect(x: 900, y: 900, width: 40, height: 20)
-    let e = error { try self.click("note") { $0.method = .event } }
-    XCTAssertEqual(e?.code, .badRequest)
+  func testAKeyThatWouldGoIntoAPasswordFieldIsACertainRefusal() {
+    // In front, the press refused outright, and the keyboard in a password field: no key, and under method ax
+    // there is no other way.
+    inFront(focus: "port")
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    mac.focusedSecure = { true }
+    let secure = error { try self.click("port") { $0.method = .ax } }
+    XCTAssertEqual(secure?.code, .failed)
+    XCTAssertEqual(secure?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(secure?.retryable, false)
+    XCTAssertEqual(tried(secure?.extra), ["ax refused", "ax_focus_key secure_focus"])
+    XCTAssertTrue(secure?.detail.contains("no key was sent") == true, secure?.detail ?? "")
+    XCTAssertEqual(secure?.extra["took_focus"] as? Bool, false)
     XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testARefOffTheWindowOrWithNoPlaceInItIsRefusedForThePointer() {
+    mac.nodes["note"]!.frame = CGRect(x: 900, y: 900, width: 40, height: 20)
+    let off = error { try self.click("note") { $0.method = .event } }
+    XCTAssertEqual(off?.code, .badRequest)
+    XCTAssertEqual(off?.extra["reason"] as? String, "outside_window", "a refusal that sent nothing says why")
+    XCTAssertEqual(off?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    mac.nodes["note"]!.frame = nil
+    let nowhere = error { try self.click("note") }
+    XCTAssertEqual(nowhere?.code, .badRequest)
+    XCTAssertEqual(nowhere?.extra["reason"] as? String, "no_position")
+    XCTAssertEqual(nowhere?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAColumnHeaderInAPageIsStillJudgedByItsSort() throws {
+    mac.nodes["departs"] = NodeInfo(role: "AXButton", label: "Departs", actions: ["AXPress"], frame: CGRect(x: 400, y: 200, width: 80, height: 20))
+    mac.parents["departs"] = "page"
+    mac.webArea.insert("departs")
+    mac.headers["departs"] = ColumnHeaderState(rows: ["row0", "row1"], rowText: [["07:40"], ["09:10"]])
+    mac.onPress = { [unowned self] e in mac.headers[e] = ColumnHeaderState(rows: ["row0", "row1"], rowText: [["09:10"], ["07:40"]]) }
+    let r = try click("departs")
+    XCTAssertEqual(r["column_header"] as? Bool, true)
+    XCTAssertEqual(r["effect"] as? String, "changed", "the rows changed places")
+    XCTAssertEqual(presses, ["perform departs AXPress"])
   }
 
   // MARK: a click by point on a canvas
@@ -681,6 +1368,17 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(downs, [CGPoint(x: 500, y: 300)])
     XCTAssertEqual(r["method_used"] as? String, "event")
     XCTAssertNil(r["picked"])
+  }
+
+  func testAPictureOfAPageThatNamesItsSourceKeepsItsPress() throws {
+    // An img with a click handler: it lists AXURL, which a canvas does not.
+    let a = seat()
+    mac.listed["plan"] = ["AXURL"]
+    let r = try runner.act(a)
+    XCTAssertEqual(presses, ["perform plan AXPress"])
+    XCTAssertTrue(mac.posted.isEmpty, "a pointer event is what a page in the background drops")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["picked"] as? String, "image \"Seating plan\"")
   }
 
   func testMethodAxRefusesAPointOnACanvasInsteadOfPressingIt() {

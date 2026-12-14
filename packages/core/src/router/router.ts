@@ -79,6 +79,9 @@ interface Route {
  * `stale_shot` is a picture no route can aim by any more, and another route would only ask a person about it again.
  */
 const TERMINAL: ReadonlySet<string> = new Set(['hidden_app', 'look_only', 'locked', 'stopped', 'no_window', 'minimized', 'bad_request', 'user_denied', 'stale_shot', 'dialog_open'])
+/** The way of clicking a route sends, as a helper refusal names it in `tried`. */
+const WAY_OF: Partial<Record<RouteStep, string>> = { window_event: 'event' }
+const WAY_WORDS: Readonly<Record<string, string>> = { event: 'a background pointer event' }
 const STRATEGY_STEPS: Readonly<Record<Exclude<Strategy, 'auto'>, readonly RouteStep[]>> = {
   ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], event: ['window_event'], foreground: ['foreground'],
 }
@@ -250,6 +253,8 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // choose names the refusals after which no option was sent and another route may still choose.
   if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
+  // Something else is over the target, so the pointer event was not sent. The same call would be refused again.
+  if (outcome.detail?.helper && outcome.detail.reason === 'covered') return false
   return !TERMINAL.has(outcome.code)
 }
 
@@ -281,6 +286,13 @@ function unconfirmedClick(thrown: unknown, step: RouteStep, strategy: string, kn
     message: `The click may have happened: ${step} sent it once and it was not confirmed. No other route was tried. Read the window again before sending more input. If it shows that nothing happened, send the click again with strategy "${strategy}". (${thrown instanceof Error ? thrown.message : String(thrown)})`,
     detail: { ...known, ...refusal?.detail, reason: 'delivery_unknown' },
   }
+}
+
+/** The ways of clicking that a refusal lists as delivered: sent, taken by the app, and seen to change nothing. */
+function deliveredWays(detail: Record<string, unknown> | undefined): string[] {
+  const tried = detail?.tried
+  if (!Array.isArray(tried)) return []
+  return tried.flatMap(t => t && typeof t === 'object' && t.delivered === true && typeof t.method === 'string' ? [t.method as string] : [])
 }
 
 export class IntentRouter {
@@ -397,9 +409,17 @@ export class IntentRouter {
     let error: RouteError | undefined
     let skipError: RouteError | undefined
     let looked = false
+    // Ways of clicking that an earlier route's refusal lists as delivered. A route that would send the same thing
+    // again is passed over, so an intent adds no activation to what the act already limited.
+    const delivered = new Set<string>()
     for (const step of plan) {
       const route = routes[step]
       if (!route) continue
+      const way = WAY_OF[step]
+      if (way && delivered.has(way)) {
+        skipped.push({ backend: step, reason: `${WAY_WORDS[way] ?? way} was already delivered and nothing in the window changed` })
+        continue
+      }
       const skip = await route.skip()
       if (skip) {
         skipped.push({ backend: step, reason: skip.reason })
@@ -471,6 +491,7 @@ export class IntentRouter {
       // Another route can end the intent, so an attempt that touched the pasteboard says so in its own entry.
       const pasteboard = pasteboardOf(outcome.detail)
       attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message, ...(Object.keys(pasteboard).length ? { detail: pasteboard } : {}) })
+      for (const sent of deliveredWays(outcome.detail)) delivered.add(sent)
       error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
@@ -514,6 +535,8 @@ export class IntentRouter {
       // A different route cannot safely replay partial text, an act whose reply was lost, or overrule a keyboard safety check.
       const terminal = TERMINAL.has(thrown.code) || thrown.code === 'user_active' || thrown.code === 'not_leased'
         || thrown.detail?.reason === 'secure_field' || thrown.detail?.reason === 'focus_changed' || thrown.detail?.reason === 'delivery_unknown'
+        // Something else is over the target: the real pointer would click that, which is what the refusal prevents.
+        || thrown.detail?.reason === 'covered'
         || (typeof thrown.detail?.combosSent === 'number' && thrown.detail.combosSent > 0)
         // No route drives a window that another client holds. Any other `busy` (the pointer model's queue) leaves the next one open.
         || thrown.detail?.reason === 'other_client'
@@ -615,6 +638,7 @@ export class IntentRouter {
       ...(result.clipboardChanged ? { clipboardChanged: true } : {}),
       ...(result.acted ? { acted: result.acted } : {}),
       ...(result.tried ? { tried: result.tried } : {}),
+      ...(result.stillClosed ? { stillClosed: true } : {}),
       ...(result.tookFocus !== undefined ? { tookFocus: result.tookFocus } : {}),
       ...(result.targetAlreadyFront ? { targetAlreadyFront: true } : {}),
       ...(result.tookFocus && result.methodUsed !== 'foreground' && result.focusRestored !== undefined ? { focusRestored: result.focusRestored } : {}),

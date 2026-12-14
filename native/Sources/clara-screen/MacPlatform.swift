@@ -482,10 +482,11 @@ final class MacPlatform: Platform {
   func pause(_ s: Double) { if s > 0 { Thread.sleep(forTimeInterval: s) } }
 
   func isFocusedSecure(pid: Int32) -> Bool { AX.focusedElement(pid: pid).map(AX.isSecure) ?? false }
-  /// Walks up to 12 parents looking for a browser's AXWebArea.
+  /// Walks up to the top looking for a browser's AXWebArea, at most ClickLadder.depth parents: a control of an
+  /// app-like page sits under a dozen wrappers and more.
   func isInsideWebArea(_ e: El) -> Bool {
     var cur: AXUIElement? = e.e
-    for _ in 0..<12 {
+    for _ in 0...ClickLadder.depth {
       guard let el = cur else { return false }
       if AX.attr(el, kAXRoleAttribute) as? String == "AXWebArea" { return true }
       guard let p = AX.attr(el, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { return false }

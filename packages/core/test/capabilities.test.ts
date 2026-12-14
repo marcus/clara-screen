@@ -664,21 +664,56 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
 test('a click says which ways it tried before the one that answered, on a reply and on a refusal', async () => {
   const replies: HelperReply[] = [
     { method_used: 'ax' },
-    { method_used: 'event', fallback: 'event', effect: 'changed', tried: [{ method: 'ax', result: 'still_closed' }, { method: 'ax_focus_key', result: 'no_key' }, { method: 7 }, 'ax'] },
+    { method_used: 'event', fallback: 'event', effect: 'changed', tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front', delivered: false }, { method: 7 }, 'ax'] },
     { method_used: 'ax', tried: 'ax' },
+    { method_used: 'ax', tried: [{ method: 'ax', result: 'uncertain', delivered: 'yes' }] },
   ]
   const client = new HelperClient(new MemoryHelper(() => replies.shift()!))
   const click = () => client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e4' } })
   assert.equal('tried' in await click(), false, 'the first way answered, so there is nothing to list')
   const third = await click()
-  assert.deepEqual([third.methodUsed, third.tried], ['event', [{ method: 'ax', result: 'still_closed' }, { method: 'ax_focus_key', result: 'no_key' }]], 'an entry without both words is dropped')
+  assert.deepEqual([third.methodUsed, third.tried], ['event', [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front', delivered: false }]], 'an entry without both words is dropped')
   assert.equal('tried' in await click(), false, 'a list that is not one is left out')
+  assert.deepEqual((await click()).tried, [{ method: 'ax', result: 'uncertain' }], 'delivered is said only as yes or no')
 
-  // A click that ran out of ways: the refusal names each one, and its reason says the control is known to be closed.
-  const closed = refusalFromHelper({ error: 'needs_foreground', detail: 'combo box "Port" still reads closed', retryable: false, reason: 'still_closed', tried: [{ method: 'ax', result: 'still_closed' }, { method: 'event', result: 'still_closed' }] })
-  assert.deepEqual([closed.code, closed.retryable, closed.detail?.reason, closed.detail?.tried],
-    ['needs_foreground', false, 'still_closed', [{ method: 'ax', result: 'still_closed' }, { method: 'event', result: 'still_closed' }]])
-  assert.equal('tried' in refusalFromHelper({ error: 'failed', detail: 'press may have happened' }).detail!, false)
+  // A click that ran out of ways: the refusal names each one with whether it was delivered, and what the click took.
+  const closed = refusalFromHelper({
+    error: 'needs_foreground', detail: 'a press and a pointer event were delivered to comboBox "Port" and nothing in the window changed', retryable: false, reason: 'still_closed',
+    tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'event', result: 'no_change', delivered: true }], took_focus: true, focus_restored: true,
+  })
+  assert.deepEqual([closed.code, closed.retryable, closed.detail?.reason, closed.detail?.tried, closed.detail?.tookFocus, closed.detail?.focusRestored],
+    ['needs_foreground', false, 'still_closed', [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'event', result: 'no_change', delivered: true }], true, true])
+  const plain = refusalFromHelper({ error: 'failed', detail: 'press may have happened' }).detail!
+  assert.deepEqual(['tried' in plain, 'tookFocus' in plain, 'focusRestored' in plain, 'cover' in plain], [false, false, false, false])
+})
+
+test('a click whose control still reads closed says so, with what else was seen to change', async () => {
+  const replies: HelperReply[] = [
+    { method_used: 'ax', effect: 'changed', still_closed: true, basis: ['focus', 'pixels'] },
+    { method_used: 'ax', effect: 'unknown', still_closed: true },
+    { method_used: 'ax', effect: 'changed', still_closed: 'yes', basis: ['focus', 3] },
+    { method_used: 'ax', effect: 'changed', basis: [] },
+  ]
+  const client = new HelperClient(new MemoryHelper(() => replies.shift()!))
+  const click = () => client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e4' } })
+  const seen = await click()
+  assert.deepEqual([seen.effect, seen.stillClosed, seen.basis], ['changed', true, ['focus', 'pixels']])
+  const unread = await click()
+  assert.deepEqual([unread.effect, unread.stillClosed, 'basis' in unread], ['unknown', true, false], 'nothing could be compared')
+  const odd = await click()
+  assert.deepEqual(['stillClosed' in odd, 'basis' in odd], [false, false], 'only true, and only a list of words')
+  assert.equal('basis' in await click(), false)
+})
+
+test('a refused click names what is over its target, with a ref to click it on purpose', () => {
+  const covered = refusalFromHelper({
+    error: 'failed', detail: 'link "Island route" (e9) is over the middle of staticText "Two sailings a day"', retryable: false, reason: 'covered',
+    cover: { ref: 'e9', role: 'link', label: 'Island route', frame: 4 }, took_focus: false,
+  })
+  assert.deepEqual([covered.code, covered.retryable, covered.detail?.reason, covered.detail?.cover, covered.detail?.tookFocus],
+    ['unavailable', false, 'covered', { ref: 'e9', role: 'link', label: 'Island route' }, false])
+  assert.deepEqual(refusalFromHelper({ error: 'failed', reason: 'covered', cover: { role: 'group' } }).detail?.cover, { role: 'group' }, 'an element of another window has no ref here')
+  assert.equal('cover' in refusalFromHelper({ error: 'failed', reason: 'covered', cover: 'e9' }).detail!, false)
 })
 
 test('an act says what its effect verdict rests on, when the helper names it', async () => {
