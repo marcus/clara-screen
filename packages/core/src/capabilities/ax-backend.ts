@@ -698,10 +698,11 @@ export class AxBackend implements CapabilityBackend {
   /**
    * Writes a field's value. With `repair` the helper makes up for a text field that acknowledges the write and
    * ignores it, as WebKit inputs do (`method: auto`): it replaces the field's selection, or pastes or types when
-   * the window has the keyboard, and reads the field back.
+   * the window has the keyboard, and reads the field back. `paste: false` keeps the pasteboard out of the repair,
+   * for a caller whose policy does not allow the clipboard: the text is typed where it would have been pasted.
    */
-  setValue(window: number, ref: string, text: string, options: { lease?: string; confirm?: boolean; repair?: boolean } = {}): Promise<ActResult> {
-    return this.helper.act({ act: 'set_value', window, target: { ref }, text, method: options.repair ? 'auto' : 'ax', ...(options.confirm ? { confirm: true } : {}), ...(options.lease ? { lease: options.lease } : {}) })
+  setValue(window: number, ref: string, text: string, options: { lease?: string; confirm?: boolean; repair?: boolean; paste?: false } = {}): Promise<ActResult> {
+    return this.helper.act({ act: 'set_value', window, target: { ref }, text, method: options.repair ? 'auto' : 'ax', ...(options.confirm ? { confirm: true } : {}), ...(options.lease ? { lease: options.lease } : {}), ...(options.paste === false ? { paste: false as const } : {}) })
   }
 
   /** Roles whose value is the text in them. A password field is told apart by `secure`. */

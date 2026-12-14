@@ -125,6 +125,23 @@ export function neverWritten(refusal: { code: string; message: string; retryable
   return refusal.message === NOT_CONNECTED || refusal.message.startsWith(`${NOT_RUNNING} (`) || refusal.message.startsWith(`${WENT_AWAY} before `)
 }
 
+/**
+ * A helper's refusal of an act that went by another method than `auto`, to keep the pasteboard out of it
+ * (HelperClient.withoutPaste). Its sentence is about the method that went and can name `auto` as the way on, which
+ * would go the same way again. So it says what was sent and why, and it is marked as an act that was kept from
+ * pasting. `typesOver`: the helper replaces a field's text by keys (`set_value_keys`), so for a value that went as
+ * the plain write `event` is a way on, and the sentence names it; an older one answers that with the plain write
+ * again. Only what the helper answered: a request that was never written keeps its words, which `neverWritten`
+ * reads, and so does a reply that was lost.
+ */
+function sentInPlaceOfAuto(error: unknown, method: string, typesOver: boolean): unknown {
+  if (!(error instanceof ScreenRefusal) || error.detail?.helper !== true) return error
+  const way = method === 'ax' && typesOver ? '. Method event types the value over what the field holds' : ''
+  return new ScreenRefusal(error.code, `${error.message}. It was sent with method ${method} in place of auto: under auto the running helper can paste, and this caller's policy does not allow the clipboard${way}`, {
+    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, pasteWithheld: true },
+  })
+}
+
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
 export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const helperCode = String(message.error ?? 'failed')
@@ -162,6 +179,8 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.app === 'string' ? { app: message.app } : {}),
       ...(typeof message.title === 'string' ? { title: message.title } : {}),
       ...(typeof message.fallback === 'string' ? { fallback: message.fallback } : {}),
+      // The act came to where it pastes its text and typed instead: its request kept the pasteboard out (`paste: false`).
+      ...(message.paste_withheld === true ? { pasteWithheld: true } : {}),
       ...(triedOf(message.tried) ? { tried: triedOf(message.tried) } : {}),
       ...(coverOf(message.cover) ? { cover: coverOf(message.cover) } : {}),
       ...(typeof message.system_chrome === 'boolean' ? { systemChrome: message.system_chrome } : {}),
@@ -710,9 +729,39 @@ export class HelperClient {
     }
   }
 
+  /**
+   * How an act that may not paste (`paste: false`) goes to the helper that is running. One whose hello says
+   * `act_no_paste` reads the field: it gets the act as asked and types where it would have pasted. A helper from
+   * before the field would paste all the same, so it gets the act by a method under which no released helper
+   * pastes: a `type` under `auto` goes as `event`, a `set_value` under `auto` as `ax` (the plain write, with no
+   * repair). `ax` and `event` never paste and go as asked. `foreground` has no such stand-in: there such a helper
+   * pastes a text of more than one character that holds an `@` or a letter outside ASCII and no Tab or Return (a
+   * `set_value` only since `set_value_keys`). For that text nothing is sent, and the refusal says why and names
+   * the ways that work (`reason: needs_clipboard`, not retryable); any other text goes as asked.
+   */
+  private async withoutPaste(request: Omit<ActRequest, 'settleMs'>): Promise<Omit<ActRequest, 'settleMs'>> {
+    if (request.paste !== false || (request.act !== 'type' && request.act !== 'set_value')) return request
+    const hello = await this.hello()
+    if (hello.capabilities?.act_no_paste === true) return request
+    const method = request.method ?? 'auto'
+    if (method === 'auto') return { ...request, method: request.act === 'type' ? 'event' : 'ax' }
+    const text = request.text ?? ''
+    const pasted = method === 'foreground' && (request.act === 'type' || hello.capabilities?.set_value_keys === true)
+      && text.length > 1 && /@|[^\x00-\x7f]/.test(text) && !/[\t\r\n]/.test(text)
+    if (!pasted) return request
+    const version = typeof hello.helper_version === 'string' ? ` (${hello.helper_version})` : ''
+    throw new ScreenRefusal('unavailable', `the running Clara Screen helper${version} pastes this text when it is sent in front (it holds an @ or a letter outside ASCII) and is older than paste: false, which would have it typed. This caller's policy does not allow the clipboard, so nothing was sent. Send it with method event (strategy event for an intent), which types it in the background, or allow the clipboard class for this caller, or update the app`, {
+      retryable: false, detail: { reason: 'needs_clipboard', ...(typeof hello.helper_version === 'string' ? { helperVersion: hello.helper_version } : {}) },
+    })
+  }
+
   async act(request: ActRequest, timeoutMs?: number): Promise<ActResult> {
-    const { settleMs, ...rest } = request
+    const { settleMs, ...asked } = request
+    const rest = await this.withoutPaste(asked)
+    const standsIn = rest.method !== asked.method
+    const typesOver = standsIn && (await this.hello()).capabilities?.set_value_keys === true
     const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs)
+      .catch(error => { throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error })
     const blockedBy = blockedByOf(reply.blocked_by)
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
     const chromeOpened = nums(reply.chrome_opened)
@@ -735,7 +784,7 @@ export class HelperClient {
       ...(typeof reply.selected === 'boolean' ? { selected: reply.selected } : {}),
       ...(typeof reply.visible === 'boolean' ? { visible: reply.visible } : {}),
       ...(typeof reply.reason === 'string' ? { reason: reply.reason } : {}),
-      methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
+      methodUsed: String(reply.method_used ?? rest.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
       ...(reply.target_already_front === true ? { targetAlreadyFront: true } : {}),
@@ -765,6 +814,9 @@ export class HelperClient {
       ...(typeof reply.matched_menu === 'string' ? { matchedMenu: reply.matched_menu } : {}),
       ...(typeof reply.picked === 'string' ? { picked: reply.picked } : {}),
       ...(reply.repaired === true ? { repaired: true } : {}),
+      // The helper says it of text it typed where it would have pasted. A helper from before `paste: false` cannot:
+      // there it is the method that was changed to keep the pasteboard out.
+      ...(reply.paste_withheld === true || standsIn ? { pasteWithheld: true } : {}),
       raw: reply,
     }
   }

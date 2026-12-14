@@ -146,4 +146,9 @@ export interface RouteContext {
   pageFrame?(): Promise<PageFrame | undefined>
   /** Told each time a scroll_until route has scrolled the window, so a host can retire what it knew about where things were. */
   scrolled?(): void
+  /**
+   * False keeps the pasteboard out of every act a route sends with text (ActRequest.paste): a host sets it for a
+   * caller whose policy does not allow the clipboard. The helper then types where it would have pasted.
+   */
+  paste?: false
 }

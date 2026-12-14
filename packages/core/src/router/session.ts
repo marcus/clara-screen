@@ -34,7 +34,7 @@ import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal, refusalAudit } from './act-audit.ts'
-import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, revealAndTrack, unchangedHeader } from './router.ts'
+import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
@@ -276,7 +276,7 @@ export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or
 /** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
 export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
-export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
+export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method' | 'paste'> {
   /** A named target must resolve to one live AX ref in a fresh, complete read. */
   target?: PointInput | { exactName: string; role?: string }
   to?: PointInput
@@ -995,7 +995,11 @@ const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable',
  * nothing is read as input that may have gone out.
  */
 function leftNothing(error: unknown): boolean {
-  if (!(error instanceof ScreenRefusal) || error.detail?.helper !== true || error.code === 'needs_foreground') return false
+  if (!(error instanceof ScreenRefusal)) return false
+  // The one refusal of the host's own that is read here: the act was not sent, because the helper that is running
+  // would have pasted its text and the caller's policy keeps the clipboard out (HelperClient.act).
+  if (error.detail?.helper !== true) return error.detail?.reason === 'needs_clipboard'
+  if (error.code === 'needs_foreground') return false
   const { reason, typedChars, combosSent, partialDelivery, focusClick, focusPress } = error.detail
   if (typedChars || combosSent || partialDelivery === true || focusClick === true || focusPress === true) return false
   return REFUSED_AGAIN.has(reason) || (error.retryable === true && MAY_BE_SENT_AGAIN.has(reason))
@@ -1272,6 +1276,17 @@ export class DesktopSession {
 
   private actClass(info: WindowInfo, foreground: boolean, sensitive = false): ActionClass {
     return sensitive ? 'act.sensitive' : this.actionClassFor(foreground ? 'act.foreground' : 'act.background', info.bundle)
+  }
+
+  /**
+   * Whether the helper may paste for this caller's acts. On its own the helper pastes some text of a `type` or a
+   * `set_value`: it stages the text on the general pasteboard, which is the person's. That is the `clipboard` class
+   * as much as a clipboard call is, so the caller's effect for the class decides it, as it decides such a call.
+   * Anything but `allow` keeps the pasteboard out: the act says `paste: false` and the helper types. Nobody is
+   * asked under `prompt`: a paste inside an act is not worth a prompt per typed word, and the text goes by keys.
+   */
+  private pasteRule(caller: Caller): { paste?: false } {
+    return this.policy.evaluate({ caller, actionClass: 'clipboard' }).effect === 'allow' ? {} : { paste: false }
   }
 
   /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */
@@ -2973,7 +2988,8 @@ export class DesktopSession {
       throw new ScreenRefusal('bad_request', PAGE_GENERATION_ERROR)
     }
     const info = await this.windowInfo(request.window)
-    const { sensitive, targetDescription, method, target, to, path, expect, ...rest } = request
+    // Whether the helper may paste is the policy's to say (pasteRule). A request that states it is not read.
+    const { sensitive, targetDescription, method, target, to, path, expect, paste: _stated, ...rest } = request as SessionActRequest & { paste?: unknown }
     const foreground = method === 'foreground'
     const actionClass = this.actClass(info, foreground, sensitive)
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
@@ -3091,7 +3107,7 @@ export class DesktopSession {
       try {
         result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
           ? await untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points }))
-          : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
+          : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}), ...(request.act === 'type' || request.act === 'set_value' ? this.pasteRule(caller) : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
         const lost = deliveryUnknown(error)
@@ -3136,11 +3152,11 @@ export class DesktopSession {
       const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...focusAudit(result) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...focusAudit(result), ...pasteboardOf(result) } })
       return result
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined), ...pasteboardOf(error instanceof ScreenRefusal ? error.detail : undefined) } })
       // Refused before anything went out, and nothing was scrolled into view for it: the window is as it was.
       if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease)
       throw await this.withBlocker(error, request.window)
@@ -3367,7 +3383,7 @@ export class DesktopSession {
     // tree goes on that answer, so it is asked for once and the audit trail has one decision for it, as before.
     let ahead: { refused?: unknown } | undefined
     const ctx: CheckedRoute = {
-      guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
+      guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame, ...this.pasteRule(caller),
       // For the look after a submit: a closed window by the same list as an expect's, and the owner's own input.
       windowGone: () => this.goneFromOwner(info), ownerActive: () => this.userActive(),
       pageFrame: () => this.pageFrame(caller, info),
@@ -3483,7 +3499,11 @@ export class DesktopSession {
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',
       ...(result.error ? { reason: guarded ? result.error.code : refusalAudit(result.error, intent) } : {}),
-      detail: { verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs, ...(result.blocker ? { blocker: result.blocker.kind } : {}) },
+      detail: {
+        verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs, ...(result.blocker ? { blocker: result.blocker.kind } : {}),
+        // What any of its routes said of the pasteboard: a paste, or one that was kept from it.
+        ...Object.assign({}, ...result.attempts.map(attempt => pasteboardOf(attempt.detail)), pasteboardOf(result.detail)),
+      },
     })
     return result
   }

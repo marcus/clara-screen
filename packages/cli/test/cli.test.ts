@@ -104,10 +104,12 @@ class MemoryHelper implements HelperPort {
   calls: { op: string; fields: Record<string, any> }[] = []
   /** Windows that appear later, as an app that was just started would. */
   extraWindows: Record<string, unknown>[] = []
+  /** What the helper said when the port connected. It reads `paste: false` on an act, as every one since the field does. */
+  hello: Record<string, unknown> = { helper_version: '1.0.0', build_version: 'a123def', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { act_no_paste: true } }
   async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
     this.calls.push({ op, fields })
     const f = fields as Record<string, any>
-    if (op === 'hello') return { helper_version: '1.0.0', build_version: 'a123def', grants: { ax: true, screen: true }, armed: true, locked: false }
+    if (op === 'hello') return this.hello
     if (op === 'windows') return { windows: [...this.extraWindows, { window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }, { window: 12, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }] }
     if (op === 'ax_tree') return { text: 'e1 AXWindow "Inbox"\n  e3 AXButton "Save" press', refs: 2, truncated: false, window: f.window, generation: 1 }
     if (op === 'capture') return { path: SHOT, size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 0, y: 0, width: 800, height: 600 }, window: f.target.window, generation: 1 }
@@ -117,7 +119,7 @@ class MemoryHelper implements HelperPort {
     if (op === 'act') { if (f.method === 'event' && !this.allowEvents) throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: f.method ?? 'auto' } }
     return {}
   }
-  state(): HelperState { return { connected: true, socket: 'memory' } }
+  state(): HelperState { return { connected: true, socket: 'memory', hello: this.hello } }
   onEvent(_listener: (e: HelperEvent) => void): () => void { return () => {} }
   of(op: string): Record<string, any>[] { return this.calls.filter(c => c.op === op).map(c => c.fields) }
 }
@@ -5117,10 +5119,7 @@ test('ax --ref forwards the byte budget and keeps a long value intact', async ()
 
 /** A helper that reads `full`: its hello says so. The stock one stands for a helper from before that. */
 class WholeTextHelper extends ScriptedHelper {
-  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
-    const reply = await super.request(op, fields)
-    return op === 'hello' ? { ...reply, capabilities: { ax_full_text: true } } : reply
-  }
+  override hello: Record<string, unknown> = { ...new MemoryHelper().hello, capabilities: { ax_full_text: true, act_no_paste: true } }
 }
 
 /** Two lines with double quotes: what a text editor holds, and what one line of a tree cannot show as it is. */
@@ -5394,10 +5393,7 @@ test('a name is taken from the start of a text, and only an agent\'s own search 
 
 /** A helper that reads past the visible part of the window and keeps a read to the page: its hello says so. */
 class WideHelper extends ScriptedHelper {
-  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
-    const reply = await super.request(op, fields)
-    return op === 'hello' ? { ...reply, capabilities: { ax_full_text: true, ax_offscreen: true, ax_web_scope: true } } : reply
-  }
+  override hello: Record<string, unknown> = { ...new MemoryHelper().hello, capabilities: { ax_full_text: true, ax_offscreen: true, ax_web_scope: true, act_no_paste: true } }
 }
 
 test('ax --offscreen reads past the visible part of the window on a helper that can, and a plain read says what it left outside', async () => {

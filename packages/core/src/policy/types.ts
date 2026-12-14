@@ -3,7 +3,8 @@ import type { Caller, ScreenErrorCode } from '../types.ts'
 
 /**
  * Clipboard copy also requires authorization for the window act.
- * - clipboard: read, write or copy
+ * - clipboard: read, write or copy, and the pastes the helper makes on its own inside a type or a set_value. A session
+ *   asks nobody about those: for a caller the class does not allow, the act says `paste: false` and the text is typed.
  * - observe.metadata: window list, display bounds
  * - observe.ax: accessibility tree text
  * - observe.pixels: screenshots, video frames

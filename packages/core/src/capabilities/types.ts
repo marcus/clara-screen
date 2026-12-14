@@ -156,6 +156,14 @@ export interface ActRequest {
   unit?: 'line' | 'pixel'
   confirm?: boolean
   method?: ActMethod
+  /**
+   * False keeps the pasteboard out of the act. On its own the helper pastes some text of a `type` or a `set_value`
+   * (it stages the text on the general pasteboard, presses Edit > Paste and puts back what was there), and the
+   * pasteboard is the person's. A session sends false for a caller whose policy does not allow the `clipboard`
+   * class: the helper then types where it would have pasted, and the result says so (`pasteWithheld`). Read for
+   * `type` and `set_value`, the acts that can paste. HelperClient.act says what a helper from before the field gets.
+   */
+  paste?: false
   generation?: number
   settleMs?: number
 }
@@ -304,6 +312,12 @@ export interface ActResult {
   picked?: string
   /** The text went in wrong at first and was put right through the selection. */
   repaired?: boolean
+  /**
+   * The request kept the pasteboard out of the act (`paste: false`), and that changed how it went: the helper typed
+   * text it would have pasted, or, for a helper from before the field, the act went by a method that cannot paste
+   * in place of the one asked for (`methodUsed` says which). Absent for an act that had no need of the pasteboard.
+   */
+  pasteWithheld?: boolean
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }

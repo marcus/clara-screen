@@ -360,6 +360,8 @@ public extension Platform {
 final class Delivery {
   var left = false
   var restoration: String?
+  /// The act came to a place where it pastes its text, and the request kept the pasteboard out of it (`paste: false`).
+  var pasteWithheld = false
   var combosSent = 0
   var typed = 0   // characters whose key went down
   /// One look at the app's keyboard focus while text goes into a text field named by ref: what the app names, by
@@ -512,6 +514,8 @@ public final class Runner<P: Platform> {
     do {
       var reply = try run(a, d)
       if let status = d.restoration { reply["restoration"] = status }
+      // An act that was kept from pasting says so, and so does not read like one that had no need to.
+      if d.pasteWithheld { reply["paste_withheld"] = true }
       return reply
     } catch var e as ScreenError {
       if let status = d.restoration { e.extra["restoration"] = status }
@@ -525,8 +529,31 @@ public final class Runner<P: Platform> {
       if d.combosSent > 0 { e.extra["combos_sent"] = d.combosSent }
       if e.retryable == nil { e.retryable = !d.left }
       if d.typed > 0, e.extra["typed_chars"] == nil { e.extra["typed_chars"] = d.typed }
+      if d.pasteWithheld { e = Self.keptFromPasting(e) }
       throw e
     }
+  }
+
+  /// The one way an act reaches the pasteboard: Edit > Paste pressed with the text staged there, and what was on it
+  /// put back. An act whose request keeps the pasteboard out (`paste: false`, a caller whose policy does not allow
+  /// the clipboard) stages nothing: this answers nil, as it does for an app with no Paste to press, so the keys
+  /// carry the text, and the act is marked as kept from pasting.
+  private func paste(_ text: String, _ a: ActRequest, _ w: WindowInfo, _ d: Delivery) -> String? {
+    guard a.paste else { d.pasteWithheld = true; return nil }
+    return platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 })
+  }
+
+  /// The failure of an act that was kept from pasting says so (`paste_withheld`), whatever went wrong. Where the
+  /// keys changed the field and it does not hold the text, a paste would have carried it whole, so the sentence
+  /// names that way too. Keys that do not show get the mark and no more: a paste that does not show is refused for
+  /// the same reason by the same two refusals (typedNowhere, keysUnseen), so the clipboard is no way on from there.
+  /// The reason stays what it was: keys were sent, and what may be sent next follows from that.
+  static func keptFromPasting(_ e: ScreenError) -> ScreenError {
+    var extra = e.extra
+    extra["paste_withheld"] = true
+    let way = (extra["reason"] as? String) == "value_mismatch"
+      ? "; the text was typed and not pasted, because this caller's policy does not allow the clipboard: with the clipboard class allowed it is pasted whole" : ""
+    return ScreenError(e.code, e.detail + way, retryable: e.retryable, extra: extra)
   }
 
   private func run(_ a: ActRequest, _ d: Delivery) throws -> JSON {
@@ -2544,7 +2571,8 @@ public final class Runner<P: Platform> {
   /// Returns `pasted: true` when paste was pressed (confirmed changed, replaced an identical selection, unreadable,
   /// or not shown by a text area: events must not double-send), or `pasted: false` when events should run instead:
   /// no paste was pressed. One that was pressed and does not show in a one-line field throws, and keys never follow
-  /// a pressed paste. `changed` is nil where the field's value does not say what the paste did.
+  /// a pressed paste. `changed` is nil where the field's value does not say what the paste did. A request that keeps
+  /// the pasteboard out of the act (`paste: false`) is `pasted: false` too.
   private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: TypeTarget?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
     guard a.op == .type, a.method != .event, !w.systemChrome, let target,
@@ -2554,8 +2582,8 @@ public final class Runner<P: Platform> {
     }
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
-    if focusedNow { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
-    guard let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) else { return (true, false, nil, nil) }
+    if focusedNow, a.paste { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
+    guard let path = paste(text, a, w, d) else { return (true, false, nil, nil) }
     d.left = true
     if let before = target.before {
       if waitForChange(target.element, from: before) != nil {
@@ -2864,11 +2892,12 @@ public final class Runner<P: Platform> {
 
     let movesFocus = text.contains(where: Self.movesFocus)
     // The pasteboard is used where it was before: as the repair of method auto, and in front for the text a `type`
-    // there would paste (an address, a letter outside ASCII). Never under event.
+    // there would paste (an address, a letter outside ASCII). Never under event, and never for a request that keeps
+    // the pasteboard out of the act (`paste`): the keys below carry the text then.
     let pastes = a.method == .auto || (foreground && text.count > 1 && text.contains(where: { $0 == "@" || !$0.isASCII }))
     if pastes, !movesFocus, foreground || (try? checkKeyWindow(w)) != nil {
       try checkCancelled(start, a, foreground)
-      if let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
+      if let path = paste(text, a, w, d) {
         d.left = true
         extra["fallback"] = "paste"; extra["menu_item"] = path
         // No key follows a paste that was pressed, as for a `type`. One that does not show went to whatever has
