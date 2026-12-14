@@ -498,12 +498,14 @@ const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request',
  * newest back, a picture is attached while the batch has fewer than MAX_BATCH_IMAGES and the reply with it stays
  * within MAX_BATCH_REPLY_BYTES; the newest is attached whatever its size, as a look alone would send it. The blocks
  * are in step order, each after a line naming its step and shot. `omitted` has the steps whose picture was left out
- * for the cap, or because a later step wrote its picture over the same file.
+ * for the cap, or because a later look wrote over its file: what the file holds then is the later step's picture,
+ * whether or not that step attaches it, and it never goes out under the earlier step's line.
  */
 async function batchImages(args: Args, batch: BatchResult): Promise<{ content: unknown[]; omitted: number[] }> {
   const steps: unknown[] = Array.isArray(args.steps) ? args.steps : []
   const attached: { step: number; shot: unknown; data: Buffer }[] = [], omitted: number[] = []
-  const files = new Set<string>()
+  // The files later looks wrote, by what they are and not by how they were spelled.
+  const written = new Set<string>()
   // The reply carries the result twice, as text and as structured content. The rest is for imagesOmitted and the envelope.
   const text = JSON.stringify(batch)
   let room = MAX_BATCH_REPLY_BYTES - Buffer.byteLength(JSON.stringify(text)) - Buffer.byteLength(text) - 2048
@@ -512,13 +514,15 @@ async function batchImages(args: Args, batch: BatchResult): Promise<{ content: u
   for (let i = batch.results.length - 1; i >= 0; i--) {
     const entry = batch.results[i]!, step = steps[i], look = entry.result
     if (entry.tool !== 'desktop_look' || !entry.ok || !isObject(look) || typeof look.path !== 'string') continue
-    if (isObject(step) && isObject(step.args) && step.args.image === false) continue
     let data: Buffer | undefined
     try {
-      const fits = !attached.length || (attached.length < MAX_BATCH_IMAGES && cost((await stat(look.path)).size) <= room)
-      if (fits && !files.has(look.path)) data = await readFile(look.path)
+      const file = await stat(look.path), id = `${file.dev}:${file.ino}`
+      const overwritten = written.has(id)
+      written.add(id)
+      if (isObject(step) && isObject(step.args) && step.args.image === false) continue
+      const fits = !attached.length || (attached.length < MAX_BATCH_IMAGES && cost(file.size) <= room)
+      if (fits && !overwritten) data = await readFile(look.path)
     } catch { continue /* the path is still in the text */ }
-    files.add(look.path)
     if (!data) { omitted.unshift(i); continue }
     room -= cost(data.length)
     attached.unshift({ step: i, shot: look.shot, data })

@@ -1018,6 +1018,12 @@ test('a batch over MCP attaches the image of each look step, as a look alone doe
   const out = join(scratch, 'same-out.jpg')
   const same = await batch([look({ out }), click, look({ out })])
   assert.deepEqual([same.labels, same.images.map(i => i[0]), same.structuredContent.imagesOmitted], [[`steps[2] ${same.shot(2)}`], [2], [0]])
+  // That holds when the second look attaches none, and when it names the file another way: a later picture never goes
+  // out under an earlier step's line.
+  const silent = await batch([look({ out }), click, look({ out, image: false })])
+  assert.deepEqual([silent.kinds, silent.structuredContent.imagesOmitted], [['text'], [0]])
+  const respelled = await batch([look({ out }), look({ out: `${scratch}/./same-out.jpg` })])
+  assert.deepEqual([respelled.labels, respelled.images.map(i => i[0]), respelled.structuredContent.imagesOmitted], [[`steps[1] ${respelled.shot(1)}`], [2], [0]])
 
   // The command line prints paths, as before: nothing is added to its reply.
   for (const run of [one, ten, same]) assert.equal('imagesOmitted' in run.cli, false)
