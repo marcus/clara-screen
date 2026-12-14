@@ -511,7 +511,9 @@ function effectMissed(step: number, result: unknown, required: true | 'changed')
 
 /**
  * The blocker each caller was last told of in full, by what tells one from another, and when. A session may serve
- * several callers (a host that embeds the tool table), and what one of them has read the others have not.
+ * several callers (a host that embeds the tool table), and what one of them has read the others have not. An entry
+ * goes when its caller is told that there is none, and all of them go with the session. Nothing else drops one: a
+ * caller that leaves while a blocker is up leaves a short string and a time behind.
  */
 const BLOCKER_TOLD = new WeakMap<DesktopSession, Map<string, { key: string; at: number }>>()
 /**

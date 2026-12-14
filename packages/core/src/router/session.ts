@@ -1209,8 +1209,9 @@ export class DesktopSession {
   /**
    * One low-level act, delivered the way the request says. Holds the window for the caller. `method: foreground`
    * takes the foreground lease for the length of the act (policy permitting) and gives it back afterwards, so a
-   * caller never has to hold it first. A refusal names the blocker on the desktop, when there is one, in its detail,
-   * and so does the error of a result that answers `ok: false`.
+   * caller never has to hold it first. Once the act has its window, its permission and its lease, a refusal names
+   * the blocker on the desktop, when there is one, in its detail, and so does the error of a result that answers
+   * `ok: false`. A refusal before that (`no_window`, `policy_denied`) names none.
    */
   async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
     const info = await this.windowInfo(request.window)
