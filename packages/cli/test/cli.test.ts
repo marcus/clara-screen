@@ -273,6 +273,15 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
   assert.deepEqual([noProfile.code, noProfile.json.error.code], [1, 'bad_config'])
 })
 
+test('a policy file with an app rule that cannot be read answers no check, where it used to answer allow', async () => {
+  const path = join(scratch, 'unreadable-rule.json')
+  writeFileSync(path, JSON.stringify({ version: 1, bundles: { 'com.*.vault': 'hidden' } }))
+  const check = await run('--socket', 'off', '--policy', path, 'policy', 'check', '--class', 'observe.pixels', '--bundle', 'com.example.vault')
+  assert.deepEqual([check.code, check.json.error.code, check.json.effect], [1, 'bad_config', undefined])
+  assert.equal(check.json.error.message, 'app rule "com.*.vault" cannot be read: a * goes once, at the end of a bundle id')
+  assert.equal((await run('--socket', 'off', '--policy', path, 'policy', 'show')).json.error.code, 'bad_config')
+})
+
 test('with no helper, health still answers and screen commands fail with a structured refusal', async () => {
   const health = await run(...OFF, 'health')
   assert.equal(health.code, 0)

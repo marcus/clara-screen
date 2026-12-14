@@ -416,8 +416,8 @@ test('a rule in the file that names only built-in hidden apps is kept, has no ef
   assert.deepEqual(['com.apple.PasswordsHelper', 'com.apple.TextEdit', 'com.example.Notes'].map(b => engine.access(b)), ['drive', 'look', 'drive'])
 })
 
-test('invalid legacy entries are dropped, and bundles win over apps', () => {
-  assert.deepEqual(parsePolicyConfig({ apps: { 'not a bundle': 'look', 'com.example.A': 'look' } }).config.bundles, { 'com.example.A': 'look' })
+test('a legacy entry whose key cannot be read stops the file, and bundles win over apps', () => {
+  assert.throws(() => parsePolicyConfig({ apps: { 'not a bundle': 'look', 'com.example.A': 'look' } }), badConfig)
   assert.deepEqual(parsePolicyConfig({ apps: 'nope' }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
   const both = parsePolicyConfig({ version: 1, apps: { 'com.example.A': 'look' }, bundles: { 'com.example.A': 'drive' } })
   assert.deepEqual(both.config.bundles, { 'com.example.A': 'drive' })
@@ -427,7 +427,7 @@ test('invalid legacy entries are dropped, and bundles win over apps', () => {
 test('entries that cannot be understood fall to the stricter reading, with a warning', () => {
   const { config, warnings } = parsePolicyConfig({
     defaultProfile: 'yolo',
-    bundles: { 'com.example.A': 'hiden', 'bad bundle!': 'look', 'com.example.B': 'look' },
+    bundles: { 'com.example.A': 'hiden', 'com.example.B': 'look' },
     callers: { 'agent-1': 'missing', 'agent-2': 'half' },
     trustTiers: { trusted: 42 },
     profiles: {
@@ -444,7 +444,7 @@ test('entries that cannot be understood fall to the stricter reading, with a war
     profiles: { half: { name: 'half', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny' } } },
     systemChrome: true,
   })
-  assert.equal(warnings.length, 12)
+  assert.equal(warnings.length, 11)
   assert.ok(warnings.includes('app com.example.A has unknown access hiden; hiding it'))
   assert.ok(warnings.includes('profile readonly dropped: built-in profiles cannot be redefined'))
   // Whatever the parser returns, the engine accepts, and the real readonly is untouched.
@@ -452,14 +452,35 @@ test('entries that cannot be understood fall to the stricter reading, with a war
   assert.equal(engine.evaluate({ caller: agent, actionClass: 'act.background', bundle: MAIL }).effect, 'deny')
 })
 
-test('a family rule is read from the file, and a * anywhere but the end is dropped with a warning', () => {
-  const { config, warnings } = parsePolicyConfig({ bundles: { 'com.example.*': 'look', 'com.example.Notes*': 'hidden', 'com.*.vault': 'hidden', '*.example': 'hidden', 'com.example.**': 'look', '*': 'look' } })
+test('a family rule is read from the file', () => {
+  const { config, warnings } = parsePolicyConfig({ bundles: { 'com.example.*': 'look', 'com.example.Notes*': 'hidden' } })
   assert.deepEqual(config.bundles, { 'com.example.*': 'look', 'com.example.Notes*': 'hidden' })
-  assert.deepEqual(warnings, ['com.*.vault', '*.example', 'com.example.**', '*'].map(rule => `app ${rule} dropped: a * is read only at the end of a bundle id, for every app whose id starts with it`))
+  assert.deepEqual(warnings, [])
   const text = serializePolicyConfig(config)
   assert.deepEqual(parsePolicyConfig(text), { config, warnings: [], migrated: false })
   const engine = new PolicyEngine(config)
   assert.deepEqual([engine.access('com.example.Paint'), engine.access('com.example.NotesHelper'), engine.access('com.example.notes')], ['look', 'hidden', 'hidden'])
+})
+
+test('an app rule whose key cannot be read stops the file, as it stops the engine', () => {
+  // Dropped with a warning, a rule meant to hide an app would leave it open: there is no stricter reading to fall to.
+  const refused = (bundles: Record<string, string>): string => {
+    try { parsePolicyConfig(JSON.stringify({ version: 1, bundles })) } catch (error) { if (badConfig(error)) return (error as ScreenRefusal).message; throw error }
+    return 'read'
+  }
+  for (const key of ['com.*.vault', '*.example', 'com.example.**', '*', 'com.example.*.*']) {
+    assert.equal(refused({ [key]: 'hidden' }), `app rule ${JSON.stringify(key)} cannot be read: a * goes once, at the end of a bundle id`, key)
+    assert.throws(() => new PolicyEngine({ bundles: { [key]: 'hidden' } }), badConfig, key)
+  }
+  // A key that is not made of what a bundle id is made of. One with letters outside ASCII is among them: core and
+  // the helper lower-case a few of those differently, and a rule has to read the same on both sides.
+  for (const key of ['bad bundle!', 'com.example.my_app', '', '.com.example', 'com.example.\u039f\u03a3', 'com.ex\u00e4mple.app', 'com.example.' + 'a'.repeat(250)]) {
+    assert.match(refused({ [key]: 'hidden' }), /^app rule ".*cannot be read: a bundle id is up to 255 ASCII letters, digits, "\." and "-"$/, key)
+  }
+  assert.equal(refused({ 'com.example.app': 'hidden', 'com.example.-app.9': 'look', '9com.example.*': 'drive' }), 'read')
+  // The other rules in the file do not make up for it, and neither does a rule that would only have opened an app.
+  assert.notEqual(refused({ 'com.example.Bank': 'hidden', 'com.*.vault': 'drive' }), 'read')
+  assert.equal(refused({ ['com.example.' + 'a'.repeat(250)]: 'hidden' }).length < 140, true, 'a long key is cut in the message')
 })
 
 test('text that is not JSON is refused rather than read as an empty policy', () => {

@@ -1,8 +1,11 @@
 /**
  * The policy file. Read loosely so a hand edit cannot stop the service, but never loosely in the permissive
  * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
- * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`. An app rule whose key
- * cannot be read names no app to be strict about: it is dropped, and `warnings` says so.
+ * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`.
+ *
+ * What has no stricter reading is the exception, and stops the file as `bad_config`: an app rule whose key cannot
+ * be read. It names no app to be strict about, so read loosely it is the default instead of the rule that was
+ * meant: `com.*.vault` hides nothing.
  *
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
@@ -20,7 +23,10 @@ export interface ParsedPolicyConfig {
   migrated: boolean
 }
 
-/** A bundle id, or the start of one followed by `*` for every app whose id starts with it. */
+/**
+ * The key of an app rule: a bundle id, or the start of one followed by `*` for every app whose id starts with it.
+ * ASCII letters, digits, `.` and `-` only, which is what a bundle id is made of.
+ */
 const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}\*?$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -35,6 +41,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     }
   }
   const warnings: string[] = []
+  const shown = (value: unknown): string => { const text = JSON.stringify(value); return text.length > 40 ? `${text.slice(0, 40)}...` : text }
   const file = isObject(raw) ? raw : {}
   if (raw !== undefined && raw !== null && !isObject(raw)) warnings.push('the policy file is not an object; using defaults')
   const migrated = isObject(file.apps) && file.version === undefined
@@ -67,8 +74,9 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   // Legacy `apps` first, so a current `bundles` entry for the same app wins.
   for (const [bundle, access] of [...entries(file.apps), ...entries(file.bundles)]) {
     const pattern = bundlePattern(bundle)
-    if (!pattern) { warnings.push(`app ${bundle} dropped: a * is read only at the end of a bundle id, for every app whose id starts with it`); continue }
-    if (!BUNDLE.test(bundle)) { warnings.push(`app ${bundle} dropped: not a bundle id`); continue }
+    // The engine refuses the same key. Dropped with a warning, a rule meant to hide an app would leave it open.
+    if (!pattern) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a * goes once, at the end of a bundle id`)
+    if (!BUNDLE.test(bundle)) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id is up to 255 ASCII letters, digits, "." and "-"`)
     if (BUNDLE_ACCESS.includes(access as BundleAccess)) bundles[bundle] = access as BundleAccess
     else { bundles[bundle] = 'hidden'; warnings.push(`app ${bundle} has unknown access ${String(access)}; hiding it`) }
     // Kept as written, and said: the engine and the helper both ask the built-in list first.
