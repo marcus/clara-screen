@@ -15,6 +15,8 @@ private func panel(_ rect: NSRect, clickThrough: Bool, level: NSWindow.Level) ->
   let p = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
   p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false
   p.ignoresMouseEvents = clickThrough
+  // Known to the code that places the user's clicks, which runs off the main thread (Windows.clickedPid).
+  if clickThrough { Windows.notePassThrough(p.windowNumber) }
   p.level = level
   p.sharingType = .none
   p.isReleasedWhenClosed = false
