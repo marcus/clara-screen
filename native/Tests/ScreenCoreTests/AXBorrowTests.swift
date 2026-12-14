@@ -1790,6 +1790,61 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(steps(), 8)
   }
 
+  func testARefusalAfterKeysWereTypedDoesNotSayThatNothingWasSent() throws {
+    // The field has the keyboard focus and takes no press, so the text is typed into it and nothing else went out
+    // before the keys. The page takes the text out again and lists nothing. The keys were sent all the same: the
+    // refusal does not say that nothing was, and does not invite the same call again.
+    /// The page empties the field once the whole text was typed into it.
+    func emptiesTheField() {
+      let tick = mac.onPause
+      mac.onPause = { [unowned self] in
+        tick?()
+        if typed() == "Suite" { mac.values["combo"] = "" }
+      }
+    }
+    // A field of a Chromium page that takes no write through its selection, behind.
+    comboPage(["Inside cabin", "Suite"], listAfter: nil, chromium: true, presses: false)
+    mac.focused = "combo"
+    emptiesTheField()
+    var e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(typed(), "Suite")
+    XCTAssertEqual(mac.values["combo"], "")
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(e?.retryable, false, "keys were typed")
+    XCTAssertTrue(e?.detail.hasSuffix("press the option by its ref. Nothing was chosen.") == true, e?.detail ?? "")
+
+    // The person takes the window while the text is typed: two keys went down and the rest was not sent. The
+    // refusal says what the field holds now, and does not invite the same call again.
+    setUp()
+    comboPage(["Inside cabin", "Suite"], listAfter: nil, chromium: true, presses: false)
+    mac.focused = "combo"
+    let hears = mac.onPost
+    mac.onPost = { [unowned self] ev in
+      hears?(ev)
+      if mac.values["combo"] == "Su" { _ = runner.leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1), kind: "key") }
+    }
+    e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(e?.code, .userActive)
+    XCTAssertEqual(typed(), "Su")
+    XCTAssertEqual(e?.retryable, false, "two keys went down")
+    XCTAssertEqual(e?.extra["value_after"] as? String, "Su")
+
+    // A refusal before the first key still says that nothing was sent, and invites the same call again: here the
+    // person took the window just as the text was about to be typed.
+    setUp()
+    comboPage(["Inside cabin", "Suite"], listAfter: nil, chromium: true, presses: false)
+    mac.focused = "combo"
+    mac.focusedSecure = { [unowned self] in
+      _ = runner.leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1), kind: "key")
+      return false
+    }
+    e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(e?.code, .userActive)
+    XCTAssertTrue(mac.posted.isEmpty, "\(mac.posted)")
+    XCTAssertEqual(e?.retryable, true, "no key went down")
+    XCTAssertTrue(e?.detail.hasSuffix("Nothing was sent.") == true, e?.detail ?? "")
+  }
+
   func testAFieldOfAWebKitPageIsNotGivenTheKeyboardFocusFromTheBackground() throws {
     // A browser on WebKit comes to the front when a field of its page is given the keyboard focus through
     // accessibility. A background route does not take the front: the focus is not written, nothing is typed, and

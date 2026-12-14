@@ -475,7 +475,9 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     var refuseDenied: (AXOutcome) throws -> Void
     /// Throws when keys sent now would not reach this window, or this call sends none.
     var keysReach: () throws -> Void
-    var type: (String) throws -> Void
+    /// Types the text into whatever holds the keyboard. `went` is called once a key of it went down, also where
+    /// the rest is then refused. A refusal before the first key leaves it uncalled.
+    var type: (_ text: String, _ went: () -> Void) throws -> Void
     /// One key by name. Only Escape is ever sent, to close a list this call opened.
     var key: (String) throws -> Void
     /// A left click at a global point, only when `element` is what the click lands on in this window. False when it
@@ -1127,9 +1129,11 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       guard settle(250, { self.focusIsOn(field) }) else { return nil }
     }
     // The sender asks once more whether a password field holds the keyboard, and refuses the text if one does.
+    // A key that went down was sent, also where the rest of the text is then refused: only a refusal before the
+    // first key still says that nothing was.
     sentEvents = true
     typedInto = (field, before)   // before the keys: text that stopped halfway is taken out again too
-    try hooks.type(text)
+    try hooks.type(text, { self.touched = true })
     heard = (field, text)
     stirredPage()
     return "typed"
