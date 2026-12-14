@@ -577,6 +577,29 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertFalse(e?.detail.contains("Boarding") ?? true)
   }
 
+  func testAValueTypedWithAReturnIsUnknownWhereTheFieldReadsAsItDidBefore() throws {
+    // A field that sends its text on Return and empties reads, after the keys, as it did before them. A Return
+    // moves on from the field, so its value says nothing, and that is not a sign that nothing happened.
+    mac.values["field"] = ""
+    mac.focused = "field"
+    var keeps = false
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down else { return }
+      if k.keyCode == 36 { if !keeps { self.mac.values["field"] = "" }; return }
+      if let s = k.unicode { self.mac.values["field", default: ""] += s }
+    }
+    let sent = try set("field", "Pier 9\n", .event)
+    XCTAssertEqual(sent["effect"] as? String, "unknown", "the keys went, and what they did could not be read")
+    XCTAssertNil(sent["basis"])
+    XCTAssertEqual(keysPosted, "Pier 9")
+    XCTAssertEqual(mac.values["field"], "")
+    // One that keeps the text is seen to have changed.
+    keeps = true
+    let kept = try set("field", "Pier 9\n", .event)
+    XCTAssertEqual(kept["effect"] as? String, "changed")
+    XCTAssertEqual(mac.values["field"], "Pier 9")
+  }
+
   func testKeysThatLeaveOtherTextInTheFieldAreAMismatch() {
     mac.values["field"] = "Ferry ticket"
     mac.focused = "field"

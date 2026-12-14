@@ -1050,8 +1050,9 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(try act(.type, nil) { $0.text = "xyz" }["effect"] as? String, "unknown")
   }
 
-  func testATextAreaThatReadsAsBeforeIsNoEffectAndNothingFollowsTheKeys() throws {
-    // A terminal or a code editor need not repeat the keys in its value, so its silence is not a miss.
+  func testATextAreaThatReadsAsBeforeIsUnknownAndNothingFollowsTheKeys() throws {
+    // A terminal or a code editor need not repeat the keys in its value, so its silence is not a miss. It is not
+    // a sign that the keys changed nothing either: the effect is unknown, never no_effect.
     XCTAssertTrue(TypedReadback.mirrors(role: "AXTextField"))
     XCTAssertTrue(TypedReadback.mirrors(role: "AXSearchField"))
     XCTAssertTrue(TypedReadback.mirrors(role: "AXComboBox"))
@@ -1061,15 +1062,31 @@ final class TypeArrivesTests: XCTestCase {
     mac.focused = "area"
     mac.onPaste = { _ in XCTFail("nothing is pasted after keys"); return "Edit > Paste" }
     let r = try act(.type, ref("area")) { $0.text = "xyz" }
-    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["effect"] as? String, "unknown")
+    XCTAssertNil(r["basis"], "nothing that was read says what the keys did")
     XCTAssertEqual(r["method_used"] as? String, "event")
     XCTAssertEqual(keysPosted, "xyz")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("insert ") || $0.hasPrefix("paste ") || $0.hasPrefix("replace-selection ") },
                    "the text is never sent a second time by another path")
+    // Keys that went over a selection which already was the text are seen to change nothing: that is no_effect.
+    mac.values["area"] = "xyz"
+    mac.selections["area"] = "xyz"
+    XCTAssertEqual(try act(.type, ref("area")) { $0.text = "xyz" }["effect"] as? String, "no_effect")
+    mac.values["area"] = "$ "
+    mac.selections["area"] = nil
+    // With a submit asked for, nothing is submitted on keys that do not show, and the refusal says that they went.
+    mac.posted = []
+    let held = error { try self.act(.type, self.ref("area")) { $0.text = "xyz"; $0.confirm = true } }
+    XCTAssertEqual(held?.code, .failed)
+    XCTAssertEqual(held?.retryable, false)
+    XCTAssertEqual(held?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(held?.extra["typed_chars"] as? Int, 3)
+    XCTAssertEqual(held?.detail, "nothing was submitted: the keys were sent and textArea \"Log\" reads as it did before; not every control shows what is typed into it, so read the window before sending anything more")
+    XCTAssertEqual(keysPosted, "xyz", "no Return followed")
     // The same with no target, in the background and in the foreground.
-    XCTAssertEqual(try act(.type, nil) { $0.text = "xyz" }["effect"] as? String, "no_effect")
+    XCTAssertEqual(try act(.type, nil) { $0.text = "xyz" }["effect"] as? String, "unknown")
     try foregroundLease()
-    XCTAssertEqual(try act(.type, nil) { $0.text = "xyz"; $0.method = .foreground }["effect"] as? String, "no_effect")
+    XCTAssertEqual(try act(.type, nil) { $0.text = "xyz"; $0.method = .foreground }["effect"] as? String, "unknown")
   }
 
   func testAOneLineFieldThatLostAKeyIsAMismatchByLengthsOnly() throws {
@@ -1292,7 +1309,7 @@ final class TypeArrivesTests: XCTestCase {
     mac.focused = "area"
     mac.onPaste = { _ in "Edit > Paste" }
     let quiet = try act(.type, ref("area")) { $0.text = "abc@example.test" }
-    XCTAssertEqual(quiet["effect"] as? String, "no_effect")
+    XCTAssertEqual(quiet["effect"] as? String, "unknown", "what the paste did is not known, and the reply does not say it changed nothing")
     XCTAssertEqual(quiet["fallback"] as? String, "paste")
     XCTAssertEqual(quiet["method_used"] as? String, "ax_menu")
     XCTAssertTrue(mac.posted.isEmpty, "the paste was pressed, so no key carries the text again")

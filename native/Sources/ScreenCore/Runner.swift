@@ -837,7 +837,11 @@ public final class Runner<P: Platform> {
       }
       methodUsed = wrote.method
       axEffect = wrote.effect
-      targeted = true
+      // A write is aimed at the value it leaves, so a value that reads as before shows that nothing happened. Keys
+      // that left the field's value out of the answer (a Tab or a Return in the text moves on from the field) are
+      // not: a field that sends its text and empties on Return reads as it did before, and so does a text area that
+      // never shows what it holds. There the effect is unknown unless the element is seen to have changed.
+      targeted = !(wrote.effect == nil && d.typed > 0)
     case .axInsertText:
       // Only a certain refusal falls back to replacing the value; an uncertain insert may have landed already.
       // A secure field's value is never read, so it is never rebuilt from it.
@@ -1055,22 +1059,26 @@ public final class Runner<P: Platform> {
     // Typing by events into a text field is read back. Once the keys have gone nothing else carries the text: an
     // insert or a paste on top of keys that left the field as it was could land the text twice. A one-line field
     // always shows what is typed into it, so one that reads as before is a miss and the caller reads the window; a
-    // text area need not (a terminal, a code editor), so it stays no_effect. When the keys did change the field,
-    // the readback is checked for corruption (such as macOS Text Replacement expanding mid-stream, or dropped
-    // keys). A field that was empty is repaired through its selection, but only while the app names it as its
-    // keyboard focus, and only if it named no other element at any look while the keys went (every few characters
-    // and after the last): the repair writes the whole text, and keys that went to another element have left part
-    // of it there, also when the keyboard is back on the field by now. Anything else fails honestly with
-    // value_mismatch.
+    // text area need not (a terminal, a code editor that keeps its text out of its accessibility value), so its
+    // silence says nothing about the keys and the effect is unknown, never no_effect: that word is for input that
+    // was seen to change nothing, as keys typed over a selection that already was the text. When the keys did
+    // change the field, the readback is checked for corruption (such as macOS Text Replacement expanding
+    // mid-stream, or dropped keys). A field that was empty is repaired through its selection, but only while the
+    // app names it as its keyboard focus, and only if it named no other element at any look while the keys went
+    // (every few characters and after the last): the repair writes the whole text, and keys that went to another
+    // element have left part of it there, also when the keyboard is back on the field by now. Anything else fails
+    // honestly with value_mismatch.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
+    var unshown: P.Element?   // the text area the keys went to, when it reads as it did before
     if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
        !text.contains(where: Self.movesFocus), let target = typeTarget, let before = target.before {
       let stillSameTarget = element != nil || platform.focusedElement(pid: w.pid) == target.element
       if stillSameTarget {
         var after = platform.value(target.element)
         func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
-        if d.typed > 0, unchanged(), !TypedReadback.typedOver(before: before, typed: text, selected: target.selected),
-           mirrorsTyping(target.element, elementInfo) {
+        let over = TypedReadback.typedOver(before: before, typed: text, selected: target.selected)
+        let mirrors = mirrorsTyping(target.element, elementInfo)
+        if d.typed > 0, unchanged(), !over, mirrors {
           // A slow app gets half a second to show the keys before they count as lost.
           after = waitForChange(target.element, from: before) ?? after
           if unchanged() { throw Self.typedNowhere(pasted: false) }
@@ -1090,12 +1098,22 @@ public final class Runner<P: Platform> {
             throw Self.valueMismatch(expected: text, actual: current, wrong, app: w.app, movedTo: movedTo, strayedTo: d.strayed)
           }
         }
-        if after != nil { axEffect = unchanged() ? .noEffect : .changed }
+        if after != nil {
+          if !unchanged() { axEffect = .changed }
+          else if over || mirrors || d.typed == 0 { axEffect = .noEffect }
+          else { axEffect = .unknown; unshown = target.element }
+        }
       }
     }
 
     if a.confirm, let element, let info = elementInfo {
       try checkCancelled(start, a, foreground)
+      // Keys that a text area does not show may be in it or not. Nothing is submitted on that, and the refusal
+      // says what is known: the keys went.
+      if unshown == element {
+        let unseen = Self.keysUnseen(info)
+        throw ScreenError(unseen.code, "nothing was submitted: \(unseen.detail)", retryable: unseen.retryable, extra: unseen.extra)
+      }
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
         throw ScreenError(.failed, "the field did not accept the text; nothing was submitted")
       }
@@ -2294,7 +2312,7 @@ public final class Runner<P: Platform> {
   /// Returns `pasted: true` when paste was pressed (confirmed changed, replaced an identical selection, unreadable,
   /// or not shown by a text area: events must not double-send), or `pasted: false` when events should run instead:
   /// no paste was pressed. One that was pressed and does not show in a one-line field throws, and keys never follow
-  /// a pressed paste.
+  /// a pressed paste. `changed` is nil where the field's value does not say what the paste did.
   private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: TypeTarget?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
     guard a.op == .type, a.method != .event, !w.systemChrome, let target,
@@ -2319,10 +2337,10 @@ public final class Runner<P: Platform> {
         return (true, true, path, false)
       }
       // The paste was pressed and the field does not show it. A one-line field would have: the paste went to
-      // whatever has the keyboard, or nowhere. A text area need not show it. Either way no key follows it, since
-      // keys sent now would go where the paste went.
+      // whatever has the keyboard, or nowhere. A text area need not show it, so what the paste did there is not
+      // known (no effect is named). Either way no key follows it, since keys sent now would go where the paste went.
       if mirrorsTyping(target.element, nil) { throw Self.typedNowhere(pasted: true) }
-      return (true, true, path, false)
+      return (true, true, path, nil)
     }
     return (true, true, path, nil)
   }
