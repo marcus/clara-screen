@@ -33,6 +33,11 @@ enum AX {
     var names: CFArray?
     return AXUIElementCopyAttributeNames(e, &names) == .success && ((names as? [String])?.contains(a) ?? false)
   }
+  /// How many values an array attribute holds, counted without fetching them; nil when the app does not say.
+  static func count(_ e: AXUIElement, _ a: String) -> Int? {
+    var n: CFIndex = 0
+    return AXUIElementGetAttributeValueCount(e, a as CFString, &n) == .success ? n : nil
+  }
   /// An element's children. When AXChildren fails, AXChildrenInNavigationOrder and then AXContents stand in; an
   /// element that is gone or hung is not asked twice. Follows vercel-labs/agent-desktop (Apache-2.0),
   /// tree/properties/element.rs.
@@ -240,13 +245,15 @@ enum AX {
         let char = at(10) as? String, vk = (at(11) as? NSNumber)?.intValue
         if !(char ?? "").isEmpty || vk != nil { shortcut = MenuShortcut(char: char, virtualKey: vk, modifiers: (at(12) as? NSNumber)?.intValue ?? 0) }
       }
-      // State came in the same round trip. One thing is asked after it, and only of a row that answered "not
-      // expanded": whether it lists the attribute, since a web view answers false for a row that cannot open too.
-      let expanded = AXTree.expandedState(role: r, disclosing: at(15) as? Bool, expanded: at(16) as? Bool) { lists(e, kAXExpandedAttribute) }
+      // State came in the same round trip. One thing it cannot say: whether a row that answered "not expanded" can
+      // open, since a web view answers false for a row that cannot too. That is a request of its own (the row's
+      // attribute names), and it is not made here, where every act and every lookup reads elements: the row is
+      // noted, and the read that shows its line asks (`LiveAX.canOpen`).
+      let expansion = AXTree.expansionRead(role: r, disclosing: at(15) as? Bool, expanded: at(16) as? Bool)
       return .success(NodeInfo(role: r, subrole: subrole, label: label, value: value, actions: actions(e), frame: frame(at(8), at(9)),
                                enabled: (at(6) as? Bool) ?? true, focused: (at(7) as? Bool) ?? false, shortcut: shortcut,
-                               selected: at(14) as? Bool, expanded: expanded, level: (at(17) as? NSNumber)?.intValue,
-                               mark: at(18) as? String, running: (at(19) as? Bool) ?? false))
+                               selected: at(14) as? Bool, expanded: expansion.expanded, level: (at(17) as? NSNumber)?.intValue,
+                               mark: at(18) as? String, running: (at(19) as? Bool) ?? false, mayBeCollapsed: expansion.mayBeCollapsed))
     }
   }
 
@@ -890,6 +897,10 @@ struct LiveAX: AXSource {
     guard let src = AX.childSource(e.e) else { return nil }
     return AX.values(e.e, src.attribute, from: index, maxCount: maxCount)?.map(El.init)
   }
+  // A web view answers "not expanded" for attributes it does not list, so its false counts only when it lists this one.
+  func canOpen(_ e: El) -> Bool { AX.lists(e.e, kAXExpandedAttribute) }
+  func countRows(_ e: El) -> Int? { AX.count(e.e, kAXRowsAttribute) }
+  func countSelectedRows(_ e: El) -> Int? { AX.count(e.e, kAXSelectedRowsAttribute) }
 }
 
 /// A light view of menus for the shortcut search: role, title, enabled and key equivalent in one round trip per item.

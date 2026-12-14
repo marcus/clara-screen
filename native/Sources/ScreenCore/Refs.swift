@@ -125,5 +125,8 @@ public final class RecordingSource<S: AXSource>: AXSource {
   public func children(_ e: S.Element, from index: Int, maxCount: Int) -> [S.Element]? { base.children(e, from: index, maxCount: maxCount) }
   public func visibleRowPage(_ e: S.Element) -> AXRowPage<S.Element>? { base.visibleRowPage(e) }
   public func visibleRows(_ e: S.Element) -> [S.Element]? { base.visibleRows(e) }
+  public func canOpen(_ e: S.Element) -> Bool { base.canOpen(e) }
+  public func countRows(_ e: S.Element) -> Int? { base.countRows(e) }
+  public func countSelectedRows(_ e: S.Element) -> Int? { base.countSelectedRows(e) }
   public func last(_ e: S.Element) -> NodeInfo? { seen[e] }
 }
