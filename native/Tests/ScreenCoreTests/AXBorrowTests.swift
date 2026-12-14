@@ -485,6 +485,21 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertNil(taken?.extra["reason"])
   }
 
+  func testAStateThatCouldNotBeReadIsNotAnElementWithoutIt() {
+    // The app did not answer the read, so nothing is known about the element: nothing is sent, and the refusal is
+    // not the certain one. It may be sent again.
+    mac.states["row"] = AXState(expanded: false)
+    mac.unreadableStates = ["row", "ok"]
+    for (e, name) in [("row", "expand"), ("row", "collapse"), ("ok", "select")] {
+      let failed = error { try self.verb(e, name) }
+      XCTAssertEqual(failed?.code, .failed, "\(name) \(e)")
+      XCTAssertEqual(failed?.detail, "the element's state could not be read, so \(name) sent nothing; read the element before retrying", "\(name) \(e)")
+      XCTAssertEqual(failed?.retryable, true, "\(name) \(e)")
+      XCTAssertNil(failed?.extra["reason"], "\(name) \(e)")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
+  }
+
   func testExpandAndCollapse() throws {
     mac.states["row"] = AXState(expanded: false)
     XCTAssertEqual(try verb("row", "expand")["effect"] as? String, "changed")

@@ -1809,6 +1809,11 @@ public final class Runner<P: Platform> {
     func unsupported(_ detail: String) -> ScreenError {
       ScreenError(.failed, detail, retryable: false, extra: ["reason": "unsupported_action"])
     }
+    /// The element has no such state, so the verb is not for it. Where its state could not be read at all, nothing is
+    /// known about the element: that is not the certain refusal, and it may be sent again.
+    func noState(_ detail: String) -> ScreenError {
+      before == nil ? ScreenError(.failed, "the element's state could not be read, so \(name) sent nothing; read the element before retrying") : unsupported(detail)
+    }
     /// The verdict and the state under `key`, from one read of the element after the verb ran.
     func readBack(_ key: String, _ state: KeyPath<AXState, Bool?>) -> (effect: Effect, extra: JSON) {
       let after = platform.state(e)
@@ -1878,7 +1883,7 @@ public final class Runner<P: Platform> {
       let want = verb == .expand
       let reached = { self.platform.state(e)?.expanded == want }
       guard let now = before?.expanded else {
-        throw unsupported("\(AXTree.shortRole(info.role)) has no expanded state; press it instead")
+        throw noState("\(AXTree.shortRole(info.role)) has no expanded state; press it instead")
       }
       if now == want { return (.noEffect, ["already": true, "expanded": want]) }
       d.left = true
@@ -1928,7 +1933,7 @@ public final class Runner<P: Platform> {
       let own = { (s: AXState?) -> Bool? in s?.selected ?? (byValue ? s?.checked : nil) }
       // Nothing says whether it is selected: a press would be a click, not a selection, and nothing could be read back.
       guard own(before) != nil || rowBefore?.selected != nil else {
-        throw unsupported("\(AXTree.shortRole(info.role)) has no selected state; press it instead")
+        throw noState("\(AXTree.shortRole(info.role)) has no selected state; press it instead")
       }
       let reached = { own(self.platform.state(e)) == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
       if own(before) == true || rowBefore?.selected == true { return (.noEffect, ["already": true, "selected": true]) }

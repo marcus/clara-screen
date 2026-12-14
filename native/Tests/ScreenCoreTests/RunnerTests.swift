@@ -86,8 +86,11 @@ final class FakeMac: Platform {
   var onHeaderRead: (() -> Void)?
   func columnHeader(_ e: String) -> ColumnHeaderState<String>? { onHeaderRead?(); return headers[e] }
   var states: [String: AXState] = [:]
+  /// Elements whose state the app does not answer for, though the element is there.
+  var unreadableStates: Set<String> = []
   func state(_ e: String) -> AXState? {
     guard let n = nodes[e] else { return nil }
+    if unreadableStates.contains(e) { return nil }
     var s = states[e] ?? AXState()
     s.secure = n.secure
     s.value = n.secure ? nil : (values[e] ?? n.value)
