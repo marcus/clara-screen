@@ -346,6 +346,43 @@ final class LeaseTests: XCTestCase {
     }
   }
 
+  func testStopThatCameSinceACallBeganHoldsItEvenWhenScreenControlIsRearmed() {
+    // A call that waits before it sends asks again what held when it began: a person may have stopped it meanwhile.
+    let began = t0
+    let t = LeaseTable()
+    XCTAssertNil(t.stopSince(began, agent: "clara", shown: "Clara"))
+    // A stop on another agent, or on this one before the call began, is not this call's.
+    _ = t.stop(agent: "doc", now: began.addingTimeInterval(1)) { _ in }
+    _ = t.stop(agent: "clara", now: began.addingTimeInterval(-1)) { _ in }
+    XCTAssertNil(t.stopSince(began, agent: "clara", shown: "Clara"))
+    // One on this agent since then is, and says so.
+    _ = t.stop(agent: "clara", now: began.addingTimeInterval(2)) { _ in }
+    var e = t.stopSince(began, agent: "clara", shown: "Clara")
+    XCTAssertEqual(e?.code, .stopped)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "agent_stopped")
+    XCTAssertEqual(e?.detail, "The user stopped Clara")
+    XCTAssertNil(t.stopSince(began.addingTimeInterval(3), agent: "clara", shown: "Clara"), "a call that began after the stop is its client's to refuse")
+    // Everything stopped: as any call is refused while that lasts.
+    let all = LeaseTable()
+    _ = all.stop(now: began.addingTimeInterval(1))
+    e = all.stopSince(began, agent: "clara", shown: "Clara")
+    XCTAssertEqual(e?.code, .stopped)
+    XCTAssertEqual(e?.detail, "screen control is stopped")
+    // Re-armed since, what was under way when the stop came stays stopped, and what began after it goes on.
+    all.arm()
+    e = all.stopSince(began, agent: "clara", shown: "Clara")
+    XCTAssertEqual(e?.code, .stopped)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "all_stopped")
+    XCTAssertNil(all.stopSince(began.addingTimeInterval(2), agent: "clara", shown: "Clara"))
+    // A stop from before the call began that was re-armed before it began is none of its business.
+    let old = LeaseTable()
+    _ = old.stop(now: began.addingTimeInterval(-5))
+    old.arm()
+    XCTAssertNil(old.stopSince(began, agent: "clara", shown: "Clara"))
+  }
+
   func testUserInALeasedWindowPausesItForFiveSeconds() throws {
     let t = LeaseTable()
     try t.set(lease("L1", "clara", window: 7))

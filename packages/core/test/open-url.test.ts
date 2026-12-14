@@ -182,8 +182,13 @@ class Browsers implements HelperPort {
   next = 100
   /** Decides an open instead of the helper's own rule: a reply, or a thrown refusal. */
   onOpen: ((fields: Record<string, any>) => HelperReply) | undefined
+  /** What happens while the helper has the open: an event it sends before it answers, as its focus watch does. */
+  during: ((fields: Record<string, any>) => void) | undefined
   /** Added to the reply of an open. */
   beside: Record<string, unknown> = {}
+  private listeners = new Set<(e: HelperEvent) => void>()
+  /** An event from the helper, to everything that listens. */
+  emit(event: HelperEvent): void { for (const listener of [...this.listeners]) listener(event) }
 
   private told(window: number): Record<string, unknown> {
     const w = this.windows.find(w => w.window === window)!
@@ -206,6 +211,7 @@ class Browsers implements HelperPort {
         return { bundle: f.bundle, family, running: this.running.has(f.bundle), ...(this.running.has(f.bundle) ? { pid: 500, launched: true } : {}) }
       }
       case 'open_url': {
+        this.during?.(f)
         if (this.onOpen) return this.onOpen(f)
         const family = this.families[f.bundle]!, own = [...this.ledger].filter(([w, who]) => who === f.agent.id && this.windows.find(x => x.window === w)?.bundle === f.bundle).map(([w]) => w)
         if (f.reuse !== false && own.length) return { window: this.told(own.at(-1)!), reused: true, family, ...this.beside }
@@ -220,7 +226,7 @@ class Browsers implements HelperPort {
     }
   }
   state(): HelperState { return { connected: true, socket: 'memory', hello: this.hello } }
-  onEvent(_listener: (e: HelperEvent) => void): () => void { return () => {} }
+  onEvent(listener: (e: HelperEvent) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   of(op: string): Record<string, any>[] { return this.calls.filter(c => c.op === op).map(c => c.fields) }
   /** The ops that were asked, without the hello and the window reads round them. */
   asked(): string[] { return this.calls.map(c => c.op).filter(op => !['hello', 'windows', 'window_info'].includes(op)) }
@@ -417,13 +423,19 @@ test('a browser that cannot be asked for a window is refused with the ones that 
 })
 
 test('what the helper refuses reaches the caller with whether anything was sent', async () => {
-  const cases: [refusal: ScreenRefusal, code: string, retryable: boolean, reason: string, effect: string][] = [
+  const cases: [refusal: ScreenRefusal, code: string, retryable: boolean | undefined, reason: string, effect: string][] = [
     [helperSaid('no_grant', 'macOS has not allowed Clara Screen to control Safari, so nothing was sent to it. A person allows it in System Settings, under Privacy & Security, Automation', 'no_automation', { grant: 'automation', app: 'Safari' }, false), 'no_grant', false, 'no_automation', 'refused'],
     [helperSaid('timeout', 'macOS is asking the person whether Clara Screen may control Safari, and they have not answered yet. Nothing was sent to it: send the same call again once they have', 'automation_unanswered', { grant: 'automation', app: 'Safari' }, true), 'timeout', true, 'automation_unanswered', 'refused'],
     [helperSaid('user_active', 'The user is using Safari, and a new window would come up in front of theirs. Nothing was sent: try again after 5 seconds without user input', '', { app: 'Safari' }, true), 'user_active', true, '', 'refused'],
     [helperSaid('failed', 'Safari refused the request (error -10000), and it shows no new window: nothing was opened', 'browser_refused', { app: 'Safari' }, false), 'unavailable', false, 'browser_refused', 'refused'],
     [helperSaid('failed', 'Safari was asked for the page, and the window could not be told for certain: 2 windows are new, and the one it made cannot be told from the rest. It is not recorded as this caller\'s and will not be closed for it. Do not open the page again: list the windows of Safari, and leave what is there to the person', 'open_url_unconfirmed', { app: 'Safari', count: 2 }, false), 'inconclusive', false, 'open_url_unconfirmed', 'unknown'],
     [helperSaid('failed', 'Safari was asked to take the page in window 100, which is this caller\'s, and did not say whether it did (no answer in time). Read the window before asking again', 'delivery_unknown', { app: 'Safari', window: 100 }, false), 'unavailable', false, 'delivery_unknown', 'unknown'],
+    // A Chromium-family browser comes in front of every app when it makes a window: held back while the person is in any app.
+    [helperSaid('user_active', 'The user is using the Mac, and Google Chrome comes in front of every app for a moment when it makes a window. Nothing was sent: try again after 5 seconds without user input', '', { app: 'Google Chrome' }, true), 'user_active', true, '', 'refused'],
+    // A stop that came while the helper waited, for a person or for its turn: nothing more was sent.
+    [helperSaid('stopped', 'screen control is stopped', ''), 'stopped', undefined, '', 'refused'],
+    [helperSaid('stopped', 'The user stopped Agent A', 'agent_stopped', {}, false), 'stopped', false, 'agent_stopped', 'refused'],
+    [helperSaid('locked', 'the screen is locked or asleep', 'locked', {}, true), 'locked', true, 'locked', 'refused'],
   ]
   for (const [said, code, retryable, reason, effect] of cases) {
     const { helper, session, audit } = browsing()
@@ -452,6 +464,77 @@ test('what the helper refuses reaches the caller with whether anything was sent'
   assert.deepEqual((await untold.session.windows(alice)).map(w => w.own), [undefined], 'and no window is the caller\'s')
 })
 
+test('the focus watch rides with the open, and what it saw reaches the caller, refused or not', async () => {
+  const watching = () => {
+    const helper = new Browsers()
+    helper.hello = { ...helper.hello, capabilities: { open_url: true, window_info: true, watch_launch: true } }
+    return { ...browsing({ helper }), helper }
+  }
+  // The watch a launch gets is armed when the call begins, and is over by the time a browser that had to be
+  // started, or a slow one, makes its window. So the helper is handed its token, and arms it anew right before it
+  // asks the browser for a window. What the watch then sees is the helper's event under that token.
+  const came = watching()
+  came.helper.during = f => came.helper.emit({ event: 'took_focus', launch: f.launch, restored: true })
+  const opened = await came.session.open(alice, { url: 'https://example.com/', app: 'Google Chrome' })
+  const [armed] = came.helper.of('watch_launch')
+  assert.deepEqual([typeof armed!.launch, armed!.launch.length > 8, armed!.bundle, came.helper.of('open_url')[0]!.launch], ['string', true, 'com.google.Chrome', armed!.launch])
+  assert.deepEqual([opened.unexpectedActivation, opened.tookFocus, opened.focusRestored], [true, true, true])
+  assert.deepEqual(came.audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.detail?.tookFocus, e.detail?.focusRestored]), [['ok', true, true]])
+  // The front that did not go back is said as that.
+  const stayed = watching()
+  stayed.helper.during = f => stayed.helper.emit({ event: 'took_focus', launch: f.launch, restored: false })
+  const kept = await stayed.session.open(alice, { url: 'https://example.com/', app: 'Google Chrome' })
+  assert.deepEqual([kept.unexpectedActivation, kept.tookFocus, kept.focusRestored], [true, true, false])
+  // A browser that stayed behind says nothing of it, and neither does a switch the person may have made
+  // themselves or a watch that is another call's.
+  const behind = watching()
+  behind.helper.during = f => {
+    behind.helper.emit({ event: 'took_focus', launch: f.launch, restored: false, user_input: true })
+    behind.helper.emit({ event: 'took_focus', launch: 'another-call', restored: false })
+  }
+  const quiet = await behind.session.open(alice, { url: 'https://example.com/' })
+  assert.deepEqual(['unexpectedActivation' in quiet, 'tookFocus' in quiet, 'focusRestored' in quiet], [false, false, false])
+  // With activate the browser is to come forward: nothing is watched, and no token goes with the open.
+  const forward = watching()
+  await forward.session.open(alice, { url: 'https://example.com/', activate: true })
+  assert.deepEqual([forward.helper.of('watch_launch'), 'launch' in forward.helper.of('open_url')[0]!], [[], false])
+
+  // A request for a window went out and the open was refused all the same: the browser may be in front. The
+  // watch is looked at and left to run, and the refusal says what it saw.
+  const lost = watching()
+  lost.helper.during = f => lost.helper.emit({ event: 'took_focus', launch: f.launch, restored: false })
+  lost.helper.onOpen = () => { throw helperSaid('failed', 'Google Chrome was asked for a window for the page, and the window could not be told for certain: it answered, and no new window is listed. It is not recorded as this caller\'s and will not be closed for it. Do not open the page again: list the windows of Google Chrome, and leave what is there to the person', 'open_url_unconfirmed', { app: 'Google Chrome', count: 0 }, false) }
+  const untold = await refusalOf(lost.session.open(alice, { url: 'https://example.com/', app: 'Google Chrome' }))
+  assert.deepEqual([untold.code, untold.retryable, untold.detail?.reason, untold.detail?.tookFocus, untold.detail?.focusRestored], ['inconclusive', false, 'open_url_unconfirmed', true, false])
+  assert.deepEqual(lost.helper.of('watch_launch').map(f => f.cancel === true), [false], 'the watch is not ended while the browser may still come forward')
+  assert.deepEqual(lost.audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.detail?.tookFocus, e.detail?.focusRestored]), [['unknown', true, false]])
+  // Refused with nothing seen: the watch is asked once what it has, and the refusal is the helper's as it came.
+  const calm = watching()
+  calm.helper.onOpen = () => { throw helperSaid('user_active', 'The user is using the Mac, and Google Chrome comes in front of every app for a moment when it makes a window. Nothing was sent: try again after 5 seconds without user input', '', { app: 'Google Chrome' }, true) }
+  const held = await refusalOf(calm.session.open(alice, { url: 'https://example.com/', app: 'Google Chrome' }))
+  assert.deepEqual([held.code, held.retryable, 'tookFocus' in (held.detail ?? {})], ['user_active', true, false])
+  assert.deepEqual(calm.helper.of('watch_launch').map(f => f.cancel === true), [false, false])
+  // A stop that came after the browser had made the window and before the page was sent into it: the refusal is
+  // the stop, it names the window the caller now has, and the trail has both.
+  const cut = watching()
+  cut.helper.during = f => cut.helper.emit({ event: 'took_focus', launch: f.launch, restored: true })
+  cut.helper.onOpen = () => { throw helperSaid('stopped', 'screen control is stopped. Google Chrome had made window 100 for this caller by then, and the page was not sent into it: the window is this caller\'s and shows no page', '', { window: 100, app: 'Google Chrome', page_sent: false }) }
+  const stopped = await refusalOf(cut.session.open(alice, { url: 'https://example.com/', app: 'Google Chrome' }))
+  assert.deepEqual([stopped.code, stopped.detail?.window, stopped.detail?.tookFocus, stopped.detail?.focusRestored, /shows no page/.test(stopped.message)], ['stopped', 100, true, true, true])
+  assert.deepEqual(cut.audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.detail?.window, e.detail?.pageSent, e.detail?.tookFocus, e.detail?.focusRestored]), [['refused', 100, false, true, true]])
+  // Refused before the helper was asked for the page at all: there is nothing to watch for, and the watch is ended.
+  const early = watching()
+  const hello = early.helper.hello
+  early.helper.request = (request => async (op: string, fields: Record<string, unknown> = {}) => {
+    const reply = await request(op, fields)
+    // The screen locks right after the watch was armed.
+    if (op === 'watch_launch' && !fields.cancel) early.helper.hello = { ...hello, locked: true }
+    return reply
+  })(early.helper.request.bind(early.helper))
+  await assert.rejects(early.session.open(alice, { url: 'https://example.com/' }), refused('locked', true, 'locked'))
+  assert.deepEqual([early.helper.of('open_url'), early.helper.of('watch_launch').map(f => f.cancel === true)], [[], [false, true]])
+})
+
 test('a browser that is not running is started as any app is, and its own windows stay a person\'s', async () => {
   const { helper, session, launched, audit } = browsing()
   helper.running.delete('com.google.Chrome')
@@ -478,6 +561,20 @@ test('a browser that is not running is started as any app is, and its own window
   ran.helper.onOpen = () => { throw helperSaid('failed', 'Safari is still opening or closing windows', 'browser_settling', { app: 'Safari' }, true) }
   await assert.rejects(ran.session.open(alice, { url: 'https://example.com/' }), refused('unavailable', true, 'browser_settling'))
   assert.deepEqual([ran.launched, ran.helper.of('open_url').length], [[], 1])
+})
+
+test('a stop or lock during navigation prevents the final browser activation', async () => {
+  for (const locked of [false, true]) {
+    const { helper, session, launched, audit } = browsing()
+    helper.during = () => { helper.hello = { ...helper.hello, locked, armed: locked } }
+    const error = await refusalOf(session.open(alice, { url: 'https://example.com/', activate: true }))
+    assert.deepEqual([error.code, error.retryable, error.detail?.window], [locked ? 'locked' : 'stopped', false, 100])
+    assert.match(error.message, /page was sent/)
+    const record = audit.find(e => e.event === 'screen.open')
+    assert.deepEqual([record?.effect, record?.detail?.pageSent, error.detail?.pageSent], ['partial', true, true])
+    assert.deepEqual([launched, helper.of('open_url').length, helper.of('lease_clear').length], [[], 1, 1])
+    await session.close()
+  }
 })
 
 test('with activate the browser comes forward with the page, under the foreground lease', async () => {
