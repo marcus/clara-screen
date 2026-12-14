@@ -80,6 +80,9 @@ test('an act line names its target in an ordinary session and holds no screen te
   const open = fixture(undefined)
   await open.session.act(caller, byName)
   assert.deepEqual(lines(open), [{ window: 1, act: 'press', methodUsed: 'auto', target: { exactName: 'Send', role: 'AXMenuItem' }, acted: { role: 'menuItem', label: 'Send' } }])
+  // An exact name is a label too: one that reads like a path is recorded as `true`.
+  await open.session.act(caller, { window: 1, act: 'press', target: { exactName: '~/Desktop/Tax Return 2025.pdf', role: 'AXMenuItem' } })
+  assert.deepEqual(lines(open).at(-1)?.target, { exactName: true, role: 'AXMenuItem' })
   await open.session.close()
 
   // With a classifier the facts stay out of the trail, and so does everything else that names what is on screen.
@@ -97,6 +100,18 @@ test('an act line names its target in an ordinary session and holds no screen te
   ])
   assert.doesNotMatch(JSON.stringify(f.trail), /Send|Compose|sample|MenuItem|Envelope/i)
   await f.session.close()
+})
+
+test('target facts still take a label that the audit leaves out for reading like an address', async () => {
+  // The audit applies a wider test than the one target facts refuse on. A guarded session acts on these as before.
+  for (const label of ['token=abc123', 'Day/Week/Month', 'Desktop/Tax Return 2025.pdf', 'mailto:alex@bakery.example', '~/Desktop']) {
+    const f = fixture('allow')
+    f.label = label
+    await f.session.act(caller, press)
+    assert.equal(f.classified[0]?.label, label)
+    assert.equal(f.acts.length, 1)
+    await f.session.close()
+  }
 })
 
 test('menu denial is terminal across routes', async () => {

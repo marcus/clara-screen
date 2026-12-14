@@ -1037,6 +1037,38 @@ test('an act line says what was acted on, and never what was typed', async () =>
   assert.doesNotMatch(JSON.stringify(audit), /hunter2|vault|token=|keys\.txt/i)
 })
 
+test('an act line leaves out a label that reads like an address or a path, and keeps ordinary ones', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const recorded = async (label: string) => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'link', label } })
+    await session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e8' } })
+    return (audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.acted as { label?: string }).label
+  }
+  const leftOut = [
+    // An address: with a scheme, as a host with a path, a host with a query, a host and port, or a query on its own.
+    'https://bakery.example/reset?token=abc123', 'file:///Volumes/Vault/plan.txt', 'bakery.example/reset?token=abc123',
+    'bakery.example?token=abc123', 'www.bakery.example', 'localhost:8080', 'mailto:alex@bakery.example?subject=Order', 'tel:5550100',
+    'see mailto:alex@bakery.example', 'token=abc123&session=xyz', 'token=abc123',
+    // A path: from the root, from home, from here, with a drive letter, with backslashes, down three folders, or to a file.
+    '/Volumes/Vault/keys.txt', 'open /Volumes/Vault/keys.txt', '~/Desktop/Tax Return 2025.pdf', '~sam/plan.txt', './notes.txt', '../plans/q3.txt',
+    'C:\\Users\\sam\\plan.txt', 'Users\\sam\\plan.txt', 'Projects/Clients/Harbour', 'Desktop/Tax Return 2025.pdf', 'see docs/readme.md for more',
+    // The price of "down three folders": three words joined by slashes go too.
+    'Day/Week/Month',
+  ]
+  const kept = [
+    'Save', 'Message 1', 'Subject', 'Tax Return 2025.pdf', 'alex@bakery.example',
+    // One slash between words is ordinary writing, and so is a date.
+    'Q3/Q4 plan', 'Show/Hide Sidebar', 'and/or', 'n/a', '24/7', '1/2', '12/31/2025',
+    // A colon or an equals sign with a space after it, a time, an abbreviation, a version.
+    'Re: Order 42', 'Today at 3:45 PM', '10:30', 'Total = 42', 'Dr. Lund', 'e.g. apples', 'v1.2',
+    // Nothing marks these as an address or a path, so they stay: a host on its own, two names, a path spelt with its own separator.
+    'bakery.example', 'Clients/Orchard', 'Disk > Clients > Orchard',
+  ]
+  for (const label of leftOut) assert.equal(await recorded(label), undefined, `left out: ${label}`)
+  for (const label of kept) assert.equal(await recorded(label), label, `kept: ${label}`)
+  assert.doesNotMatch(JSON.stringify(audit), /token=|Vault|Harbour|5550100|Desktop|readme|plan\.txt|notes\.txt|q3\.txt|localhost|www\./)
+})
+
 test('health names what works, what is in the way and who holds what', async () => {
   const { vla } = pointerModel({ down: true })
   const { desktop, session } = sessionFor({ vla })

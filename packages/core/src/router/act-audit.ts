@@ -6,9 +6,9 @@
  * - What was typed is never recorded. Text is a length. A key that types a character is written `char`, because a
  *   list of keys can spell text as well as `type` can. For the same reason a refusal that quotes keys it could not
  *   read is kept as its code (actRefusal).
- * - A label is on-screen text. It is cut to AUDIT_LABEL_LIMIT characters. It is left out when it reads like a URL
- *   or a path, when the element is a password field, and when the act typed into something that its own content
- *   may name.
+ * - A label is on-screen text. It is cut to AUDIT_LABEL_LIMIT characters. It is left out when it reads like an
+ *   address or a path (ADDRESS_OR_PATH), when the element is a password field, and when the act typed into
+ *   something that its own content may name.
  * - A guarded session (one with a target classifier, docs/target-policy.md) keeps screen metadata out of its
  *   audit. There the line holds no label, role or name: only refs, points, lengths and key names.
  */
@@ -28,11 +28,28 @@ const clip = (text: string): string => {
   return chars.length > AUDIT_LABEL_LIMIT ? `${chars.slice(0, AUDIT_LABEL_LIMIT).join('')}…` : text
 }
 
+/**
+ * Text that reads like an address or a path, which is where tokens, account names and file names sit. A line leaves
+ * such a label out. The test starts from the one target facts apply (URL_LIKE: a scheme with `//`, a path from the
+ * root, a host with a path) and adds what that one lets through, since a log keeps what it is given. One slash
+ * between two words stays (`Q3/Q4 plan`, `and/or`), and so do a date and a file name on its own.
+ */
+const ADDRESS_OR_PATH: readonly RegExp[] = [
+  URL_LIKE,
+  /(?:^|\s)[A-Za-z][A-Za-z0-9+.-]*:\S/,                      // a scheme, a host and port, a drive letter: `mailto:a@b`, `localhost:8080`, `C:\a`
+  /(?:^|\s)www\.\S/,                                         // a host, written as a browser shows one
+  /[^\s=]=[^\s=]/,                                           // a query, with or without what it follows: `token=abc123`
+  /(?:^|\s)(?:~[^\s/]*|\.\.?)\//,                            // from home or from here: `~/a`, `./a`, `../a`
+  /\S\\\S/,                                                  // names joined by backslashes
+  /(?:^|\s)(?:[^\s/]*[A-Za-z][^\s/]*\/){2}[^\s/]*[A-Za-z]/,  // three names down or more: `Projects/Clients/Harbour`
+  /\S\/[^/]*\.[A-Za-z][A-Za-z0-9]{0,7}(?=\s|$)/,             // a folder and a file: `Desktop/Tax Return 2025.pdf`
+]
+
 /** On-screen text short enough for a log line, or nothing when it should not be kept at all. */
 function shortLabel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const text = value.replace(/\s+/g, ' ').trim()
-  return text && !URL_LIKE.test(text) ? clip(text) : undefined
+  return text && !ADDRESS_OR_PATH.some(test => test.test(text)) ? clip(text) : undefined
 }
 
 // Keys, read the way the helper reads them (native/Sources/ScreenCore/Keys.swift). A name this list lacks is
