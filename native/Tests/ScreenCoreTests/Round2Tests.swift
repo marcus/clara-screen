@@ -148,7 +148,7 @@ final class PointClickEffectTests: XCTestCase {
   }
   func act(_ target: Target, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: .click, window: 7); a.lease = "L"; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   func onUp(_ f: @escaping () -> Void) { mac.onPost = { e in if case .mouse(.up, _, _, _, _, _) = e { f() } } }
 
@@ -297,7 +297,7 @@ final class SheetRefTests: XCTestCase {
     runner.refs.observe(window, size: mac.windows[window]!.frame.size)
     var a = ActRequest(op: .click, window: window); a.lease = lease
     a.target = .ref(runner.refs.ref(for: e, window: window))
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   func code(_ f: () throws -> Any) -> ErrorCode? { do { _ = try f(); return nil } catch { return (error as? ScreenError)?.code } }
 

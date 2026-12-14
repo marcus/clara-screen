@@ -31,7 +31,7 @@ final class ForegroundHandoffTests: XCTestCase {
   func release(_ id: String = "F") { if let l = leases.clear(id) { runner.foregroundEnded(l) } }
   func foregroundClick() throws -> JSON {
     var a = ActRequest(op: .click, window: 7); a.lease = "F"; a.target = .point(CGPoint(x: 10, y: 10)); a.method = .foreground
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
 
   // MARK: when the user is asked
@@ -709,7 +709,7 @@ final class ForegroundHandoffTests: XCTestCase {
   }
   private func foregroundFocus(_ window: UInt32 = 7) throws -> JSON {
     var a = ActRequest(op: .focus, window: window); a.lease = "F"; a.method = .foreground
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   private func raises() -> [String] { mac.log.filter { $0.hasPrefix("raise") || $0.hasPrefix("activate") || $0.hasPrefix("done-note") } }
 

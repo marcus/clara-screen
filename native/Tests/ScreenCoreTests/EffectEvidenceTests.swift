@@ -179,7 +179,7 @@ final class EffectEvidenceRunnerTests: XCTestCase {
 
   private func act(_ op: ActOp, _ target: Target?, lease: String = "L", _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: op, window: 7); a.lease = lease; a.target = target; edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   private func ref(_ e: String) -> Target {
     runner.refs.observe(7, size: mac.windows[7]!.frame.size)

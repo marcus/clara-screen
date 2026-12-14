@@ -290,7 +290,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     var a = ActRequest(op: op, window: 7); a.lease = "L"
     if let e { runner.refs.observe(7, size: mac.windows[7]!.frame.size); a.target = .ref(runner.refs.ref(for: e, window: 7)) }
     edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
   func verb(_ e: String, _ name: String) throws -> JSON { try act(.action, e) { $0.action = name } }
   func error(_ f: () throws -> Any) -> ScreenError? {
@@ -2230,6 +2230,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertEqual(r["method_used"] as? String, "ax")
     XCTAssertEqual(r["took_focus"] as? Bool, false)
+    XCTAssertEqual(r["input_sent"] as? Bool, true, "the item was pressed")
     XCTAssertNil(r["opened"])
     XCTAssertEqual(performed("pop.m.1"), 1)
     XCTAssertEqual(performed("pop"), 0, "the menu never opened")
@@ -2241,6 +2242,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(again["already"] as? Bool, true)
     XCTAssertEqual(again["effect"] as? String, "no_effect")
     XCTAssertEqual(again["delivery"] as? String, "none")
+    XCTAssertEqual(again["input_sent"] as? Bool, false)
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("focus") }, "already chosen: nothing is touched")
   }
 
@@ -3120,7 +3122,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       XCTAssertEqual(facts["label"] as? String, "Deck", "the facts name the control")
       XCTAssertNil(facts["value"])
       a.expectedFacts = facts
-      return try runner.act(a)
+      return try sentChecked(runner, mac, a)
     }
     let e = error { try guarded("Del") }
     XCTAssertEqual(e?.extra["reason"] as? String, "option_inexact", "the host approved the words \"Del\", not \"Delete account\"")

@@ -11,6 +11,7 @@ export type {
 } from './helper-port.ts'
 export type { NoPage } from './helper-port.ts'
 export { FOREGROUND_LEASE_MS, HELPER_PROTOCOL_VERSION, HELPER_SOCKET, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, openerMark, refusalFromHelper, windowFromHelper } from './helper-port.ts'
+export { countingSent, noteSent } from './sent.ts'
 export type { AxChoiceUnresolved, AxFindOptions, AxMatchOptions, AxNode, AxQuery, AxSurface } from './ax-backend.ts'
 export { AX_CHOICE_ROLES, AX_CONTAINER_ROLES, AX_INTERACTIVE_ROLES, AxBackend, axBounds, countCutTexts, choiceTarget, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
 export type { EventMode, EventOptions } from './event-backend.ts'

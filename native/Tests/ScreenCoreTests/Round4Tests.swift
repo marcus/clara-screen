@@ -270,7 +270,7 @@ final class Round4Tests: XCTestCase {
   func drag(_ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
     var a = ActRequest(op: .drag, window: 7); a.lease = "F"; a.method = .foreground
     a.target = .point(CGPoint(x: 10, y: 10)); a.to = .point(CGPoint(x: 200, y: 200)); edit(&a)
-    return try runner.act(a)
+    return try sentChecked(runner, mac, a)
   }
 
   func testDragThatChangesTheCanvasReportsChanged() throws {

@@ -1272,11 +1272,13 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     // A menu this call opened holds the keyboard until it closes: cancelled through accessibility, in the background.
     for _ in 0..<2 {
       guard let menu = ownMenu() else { break }
-      _ = platform.perform(menu, action: "AXCancel", timeout: 2)
+      // A cancel the menu took is input as well. It tells the runner only: what this call touched is not changed
+      // by closing what it opened.
+      if case .unsupported = platform.perform(menu, action: "AXCancel", timeout: 2) {} else { hooks.didSend() }
       if settle(200, { self.ownMenu() == nil }) { break }
       // AppKit context menus answer the menu's cancel without closing; cancelling an item closes them.
       if let item = platform.children(menu).first(where: { self.platform.info($0)?.actions.contains("AXCancel") == true }) {
-        _ = platform.perform(item, action: "AXCancel", timeout: 2)
+        if case .unsupported = platform.perform(item, action: "AXCancel", timeout: 2) {} else { hooks.didSend() }
         _ = settle(200, { self.ownMenu() == nil })
       }
     }

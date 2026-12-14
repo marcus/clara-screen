@@ -12,6 +12,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
+import { noteSent } from './sent.ts'
 import { ACT_EFFECTS, clamp, RoiPressGuard } from './types.ts'
 import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, Choice, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
 
@@ -203,8 +204,55 @@ function sentInPlaceOfAuto(error: unknown, method: string, typesOver: boolean): 
   if (!(error instanceof ScreenRefusal) || error.detail?.helper !== true) return error
   const way = method === 'ax' && typesOver ? '. Method event types the value over what the field holds' : ''
   return new ScreenRefusal(error.code, `${error.message}. It was sent with method ${method} in place of auto: under auto the running helper can paste, and this caller's policy does not allow the clipboard${way}`, {
-    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, pasteWithheld: true },
+    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.sent !== undefined ? { sent: error.sent } : {}), detail: { ...error.detail, pasteWithheld: true },
   })
+}
+
+/**
+ * Whether a request that delivers input may have been carried out although it failed with no answer of the helper's.
+ * Its reply was lost: the helper did not answer in time, or the connection went while the request was pending, also
+ * when it was this side that closed it. The port names the op on the refusal of such a request and calls it not
+ * retryable (`unanswered`), which is how one that was pending at a close is known: `replyLost` goes by the sentence,
+ * and the port adds to it for an op that delivers input. Or it failed in a way that is no refusal at all. A request
+ * that was never written, and one refused on this side before it was, sent nothing.
+ */
+function mayHaveRun(error: unknown): boolean {
+  if (!(error instanceof ScreenRefusal)) return true
+  if (error.detail?.helper === true) return false
+  return replyLost(error) || (error.retryable === false && typeof error.detail?.op === 'string')
+}
+
+/**
+ * The helper's reasons for an act it called retryable, in some release, after a write or a Select All had gone, or
+ * after the field's own selection may have been written (`no_select_all`).
+ */
+const WENT_ALL_THE_SAME: ReadonlySet<unknown> = new Set(['write_ignored', 'selection_unconfirmed', 'no_select_all'])
+
+/**
+ * Whether input went out to the app before an act failed, or may have: what the call it was part of answers as
+ * `sent`. False is a promise that none did, so whatever does not show that is true.
+ *
+ * A helper that says it (`input_sent`, on the refusal as `sent`) is taken at its word. A request that was never
+ * written sent nothing, and one whose reply was lost may have been carried out (`mayHaveRun`). A refusal of an older
+ * helper, which does not say, is read by what that helper did say (docs/architecture.md, "Read a refusal"). A count
+ * or a mark of input says that some went, and so does a way of clicking that it lists as delivered. After that the
+ * flag, which it sets from whether the act had begun: `retryable: true` says that nothing went, but for a value that
+ * was written before its confirming key was held back ("nothing was submitted") and the reasons above. No flag at
+ * all is a refusal from before the act was looked at. With `retryable: false` the act had begun, and that helper
+ * does not say how far it got: a reason there is not read as "nothing went", since a dropdown that was opened first
+ * and a control whose value was written first give the same reasons. So it is not known, which is true.
+ */
+export function sentBefore(error: unknown): boolean {
+  if (!(error instanceof ScreenRefusal)) return true
+  if (error.sent !== undefined) return error.sent
+  const detail = error.detail
+  if (detail?.helper !== true) return mayHaveRun(error)
+  if (Number(detail.typedChars) > 0 || Number(detail.combosSent) > 0 || detail.focusClick === true || detail.focusPress === true) return true
+  // A way of clicking that the refusal lists as delivered went to the app, whatever the flag beside it says.
+  if (Array.isArray(detail.tried) && detail.tried.some(way => way?.delivered === true)) return true
+  if (error.retryable === undefined) return false
+  if (!error.retryable) return true
+  return WENT_ALL_THE_SAME.has(detail.reason) || error.message.startsWith('nothing was submitted')
 }
 
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
@@ -222,6 +270,9 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const lead = reason && code === 'unavailable' && !words(text).includes(words(reason)) ? `${reason}: ` : ''
   return new ScreenRefusal(code, lead + text, {
     ...(typeof message.retryable === 'boolean' ? { retryable: message.retryable } : {}),
+    // Whether input went out before an act was refused. On the wire it is `input_sent`: a refused key sequence has
+    // a count named `sent` there already, which stays in `detail`.
+    ...(typeof message.input_sent === 'boolean' ? { sent: message.input_sent } : {}),
     detail: {
       ...(reason !== undefined ? { reason } : {}),
       helper: true, helperCode,
@@ -1033,8 +1084,18 @@ export class HelperClient {
     // A text that goes by keys takes its time. The lease the act goes under is made to last it, and so is the wait.
     const keys = keysMs(rest)
     if (keys && rest.lease) await this.keepLease?.(rest.lease, keys, rest.method === 'foreground')
-    const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs ?? (keys ? REQUEST_MS + keys : undefined))
-      .catch(error => { throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error })
+    let reply: HelperReply
+    try {
+      reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs ?? (keys ? REQUEST_MS + keys : undefined))
+    } catch (error) {
+      if (sentBefore(error)) noteSent()
+      throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error
+    }
+    // The helper says whether input went out. An older one does not, and its reply is read by what it did: a state
+    // verb or a choose that found things as wanted says `already` and sent nothing, and a focus that names no
+    // element only brought the window forward. Any other act that was answered was sent.
+    const sent = typeof reply.input_sent === 'boolean' ? reply.input_sent as boolean : undefined
+    if (sent ?? !(reply.already === true || (request.act === 'focus' && request.target === undefined))) noteSent()
     const blockedBy = blockedByOf(reply.blocked_by)
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
     const chromeOpened = nums(reply.chrome_opened)
@@ -1048,6 +1109,7 @@ export class HelperClient {
     // Every key the helper is known to put on an act reply has a field of the same name in camelCase. A caller that
     // drops `raw` then loses nothing the helper said, and a surface can leave out of `raw` what a field says already.
     return {
+      ...(sent !== undefined ? { sent } : {}),
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
       // A state verb's own words: there was nothing to do, and the state it read back.
@@ -1154,10 +1216,22 @@ export class HelperClient {
    * wanted state and scrolls, and returns at once. Only for a helper whose hello says `capabilities.pointer_step`.
    */
   async pointerStep(options: PointerStepOptions): Promise<PointerStepReply> {
-    const reply = await this.request('pointer_step', defined({
-      window: options.window, lease: options.lease, x: options.x, y: options.y, left: options.left, right: options.right,
-      scroll_dy: options.scrollDy || undefined, scroll_unit: options.scrollDy ? 'line' : undefined,
-    }))
+    // A step that only moves the pointer, with no button down, presses nothing, and moving there again is the same
+    // move: it is not counted as input, as on a page (sentInput in cdp-backend.ts). A step that lets a button go
+    // follows the one that pressed it, which was.
+    const input = options.left || options.right || !!options.scrollDy
+    let reply: HelperReply
+    try {
+      reply = await this.request('pointer_step', defined({
+        window: options.window, lease: options.lease, x: options.x, y: options.y, left: options.left, right: options.right,
+        scroll_dy: options.scrollDy || undefined, scroll_unit: options.scrollDy ? 'line' : undefined,
+      }))
+    } catch (error) {
+      // A step that the helper refused was not made: it checks before it posts. One whose reply was lost may have been.
+      if (input && mayHaveRun(error)) noteSent()
+      throw error
+    }
+    if (input) noteSent()
     return {
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),
       ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),
