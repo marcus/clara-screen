@@ -1,12 +1,13 @@
 /**
  * The policy file. Read loosely so a hand edit cannot stop the service, but never loosely in the permissive
  * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
- * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`.
+ * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`. An app rule whose key
+ * cannot be read names no app to be strict about: it is dropped, and `warnings` says so.
  *
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
 import { ScreenRefusal } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundlePattern } from './profiles.ts'
 import type { ActionClass, BundleAccess, Effect, PolicyConfig, RiskProfile } from './types.ts'
 
 export const POLICY_CONFIG_VERSION = 1
@@ -19,7 +20,8 @@ export interface ParsedPolicyConfig {
   migrated: boolean
 }
 
-const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/
+/** A bundle id, or the start of one followed by `*` for every app whose id starts with it. */
+const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}\*?$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const entries = (v: unknown): [string, unknown][] => isObject(v) ? Object.entries(v) : []
@@ -64,6 +66,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   const bundles: Record<string, BundleAccess> = {}
   // Legacy `apps` first, so a current `bundles` entry for the same app wins.
   for (const [bundle, access] of [...entries(file.apps), ...entries(file.bundles)]) {
+    if (!bundlePattern(bundle)) { warnings.push(`app ${bundle} dropped: a * is read only at the end of a bundle id, for every app whose id starts with it`); continue }
     if (!BUNDLE.test(bundle)) { warnings.push(`app ${bundle} dropped: not a bundle id`); continue }
     if (BUNDLE_ACCESS.includes(access as BundleAccess)) bundles[bundle] = access as BundleAccess
     else { bundles[bundle] = 'hidden'; warnings.push(`app ${bundle} has unknown access ${String(access)}; hiding it`) }

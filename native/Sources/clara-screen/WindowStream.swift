@@ -304,9 +304,9 @@ final class WindowStreams {
     failures.append((id, error))
   }
 
-  func updateHidden(_ bundles: [String]) {
+  func updateHidden(_ hidden: [String], visible: [String]) {
     lock.withLock {
-      hiddenApps.update(bundles)
+      hiddenApps.update(hidden: hidden, visible: visible)
       for id in registry.matching({ $0.isHidden }) {
         let error = ScreenError(.hiddenApp, "window is hidden from agents")
         registry.stop(id)?.stop(error)

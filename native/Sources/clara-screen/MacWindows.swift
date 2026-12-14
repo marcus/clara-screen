@@ -5,19 +5,24 @@ import ScreenCore
 
 let selfPid = getpid()
 
-/// Password managers and Apple Pay sheets stay hidden even if core forgets to say so.
-let builtinHidden: Set<String> = [
-  "com.1password.1password", "com.agilebits.onepassword7", "com.agilebits.onepassword-osx",
-  "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.Passwords.MenuBarExtra",
-  "com.apple.PassbookUIService", "com.apple.PassKit.PaymentAuthorizationUIExtension", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
-]
-
+/// The apps hidden from agents: the built-in list (password managers, sign-in and payment sheets stay hidden even if
+/// core forgets to say so) and the app rules of the last request that stated any. HiddenRules reads them as core does.
+/// One table serves every client, so clients on one Mac should state the same rules.
 final class HiddenApps {
   private let lock = NSLock()
-  private var fromCore: Set<String> = []
-  func update(_ list: [String]?) { if let list { lock.withLock { fromCore = Set(list) } } }
-  func contains(_ bundle: String) -> Bool { !bundle.isEmpty && (builtinHidden.contains(bundle) || lock.withLock { fromCore.contains(bundle) }) }
-  var all: Set<String> { lock.withLock { fromCore.union(builtinHidden) } }
+  private var rules = HiddenRules()
+  private var stated: (hidden: [String], visible: [String]) = ([], [])
+  /// Replaces both lists together: what a request leaves out, the client no longer says.
+  func update(hidden: [String], visible: [String]) {
+    lock.withLock {
+      guard hidden != stated.hidden || visible != stated.visible else { return }
+      stated = (hidden, visible)
+      rules = HiddenRules(hidden: hidden, visible: visible)
+    }
+  }
+  func contains(_ bundle: String) -> Bool { current.isHidden(bundle) }
+  /// One reading of the rules, for a caller that checks many apps against it.
+  var current: HiddenRules { lock.withLock { rules } }
 }
 let hiddenApps = HiddenApps()
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   ACTION_CLASSES, BUILTIN_PROFILES, HIDDEN_DEFAULTS, POLICY_CONFIG_VERSION, PolicyEngine,
@@ -80,20 +81,56 @@ test('an unknown action class is denied', () => {
 
 test('password managers and payment sheets are hidden by default, under every profile', () => {
   const labels = Object.values(HIDDEN_DEFAULTS)
-  for (const label of ['1Password', 'Keychain Access', 'Passwords', 'Apple Pay sheet', 'App Store payment sheet', 'Wallet']) assert.ok(labels.includes(label), label)
-  for (const profile of Object.keys(BUILTIN_PROFILES)) for (const bundle of Object.keys(HIDDEN_DEFAULTS)) {
+  for (const label of ['1Password', 'Bitwarden', 'Dashlane', 'LastPass', 'Keychain Access', 'Passwords', 'Apple Pay sheet', 'App Store payment sheet', 'Wallet']) assert.ok(labels.includes(label), label)
+  // An id each default covers: the id itself, or one that starts with what a rule ending in * names.
+  const covered = (rule: string): string => rule.endsWith('*') ? `${rule.slice(0, -1)}x` : rule
+  for (const profile of Object.keys(BUILTIN_PROFILES)) for (const bundle of Object.keys(HIDDEN_DEFAULTS).map(covered)) {
     const engine = withProfile(profile)
     assert.deepEqual(effects(engine, agent, { bundle, userActive: false }), Array(7).fill('deny'), `${profile} ${bundle}`)
     assert.equal(engine.evaluate({ caller: agent, actionClass: 'observe.metadata', bundle }).code, 'hidden_app')
   }
   const d = new PolicyEngine().evaluate({ caller: agent, actionClass: 'observe.pixels', bundle: 'com.1password.1password' })
-  assert.equal(d.matchedRule, 'default:com.1password.1password:hidden')
+  assert.equal(d.matchedRule, 'default:com.1password.*:hidden')
   assert.equal(d.reason, '1Password is hidden from agents')
+})
+
+test('a default covers a whole family of apps, and nothing that only looks like one', () => {
+  const engine = new PolicyEngine()
+  for (const bundle of [
+    'com.1password.1password', 'com.1password.safari', 'com.agilebits.onepassword7', 'com.agilebits.onepassword-osx', 'com.bitwarden.desktop',
+    'com.dashlane.Dashlane', 'com.lastpass.LastPass', 'com.yubico.ykman', 'com.apple.Passwords.MenuBarExtra', 'com.apple.PassbookUIService',
+    'com.apple.AuthenticationServicesCore.AuthenticationServicesAgent',
+  ]) assert.equal(engine.access(bundle), 'hidden', bundle)
+  // A family ends where its rule says: the dot is part of it, and a name that merely contains it is another app.
+  for (const bundle of ['com.1passwords.app', 'com.example.1password', 'com.example.bitwarden.desktop', 'com.apple.TextEdit']) assert.equal(engine.access(bundle), 'drive', bundle)
+})
+
+test('the helper keeps the same built-in list, so a default means the same thing on both sides', () => {
+  const swift = readFileSync(new URL('../../../native/Sources/ScreenCore/AppRules.swift', import.meta.url), 'utf8')
+  const list = /static let builtin: \[String\] = \[([^\]]*)\]/.exec(swift)?.[1] ?? ''
+  assert.deepEqual([...list.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort(), Object.keys(HIDDEN_DEFAULTS).sort())
 })
 
 test('bundle ids match case-insensitively', () => {
   assert.equal(new PolicyEngine().access('COM.APPLE.passwords'), 'hidden')
   assert.equal(new PolicyEngine({ bundles: { 'com.Example.App': 'look' } }).access('com.example.app'), 'look')
+  assert.equal(new PolicyEngine({ bundles: { 'com.Example.*': 'look' } }).access('COM.EXAMPLE.Editor'), 'look')
+})
+
+test('a rule ending in * covers a family, and the most specific rule decides', () => {
+  const engine = withProfile('unattended', { bundles: {
+    'com.example.*': 'hidden', 'com.example.editor': 'drive', 'com.example.tools.*': 'look', 'com.example.tools.vault': 'hidden', 'com.example.tools.vault.viewer*': 'prompt',
+  } })
+  const access = (bundle: string) => engine.access(bundle)
+  // An exact id before any family, both ways: the named app is opened and the rest of its family stays hidden.
+  assert.deepEqual(['com.example.editor', 'COM.Example.Editor', 'com.example.editor.helper', 'com.example.mail'].map(access), ['drive', 'drive', 'hidden', 'hidden'])
+  // Then the longest family.
+  assert.deepEqual(['com.example.tools.grep', 'com.example.tools.vault', 'com.example.tools.vault.viewer2', 'com.example.tools.vaults'].map(access), ['look', 'hidden', 'prompt', 'look'])
+  // What comes before the * is read as written: it has to start the id, and nothing shorter matches.
+  assert.deepEqual(['com.example', 'com.examples.app', 'org.com.example.app'].map(access), ['drive', 'drive', 'drive'])
+  assert.equal(engine.evaluate({ caller: agent, actionClass: 'observe.ax', bundle: 'com.example.mail' }).matchedRule, 'bundle:com.example.*:hidden')
+  assert.deepEqual(effects(engine, agent, { bundle: 'com.example.tools.grep' }), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny', 'deny'])
+  assert.equal(engine.evaluate({ caller: agent, actionClass: 'act.background', bundle: 'com.example.tools.grep' }).matchedRule, 'bundle:com.example.tools.*:look')
 })
 
 test('a user rule overrides a hidden default', () => {
@@ -101,6 +138,48 @@ test('a user rule overrides a hidden default', () => {
   assert.equal(engine.access('com.apple.Passwords'), 'drive')
   assert.deepEqual(effects(engine, agent, { bundle: 'com.apple.Passwords' }), Array(7).fill('allow'))
   assert.ok(!engine.hiddenBundles().includes('com.apple.Passwords'))
+  // The helper holds the defaults too, so it has to be told what the user opened.
+  assert.deepEqual(engine.visibleBundles(), ['com.apple.passwords'])
+})
+
+test('naming an app opens it inside a family hidden by default, and the same family rule replaces the default', () => {
+  const named = withProfile('unattended', { bundles: { 'com.1password.1password': 'look' } })
+  assert.deepEqual(['com.1password.1password', 'com.1password.safari'].map(b => named.access(b)), ['look', 'hidden'])
+  assert.ok(named.hiddenBundles().includes('com.1password.*'), 'the rest of the family is still hidden')
+  assert.deepEqual(named.visibleBundles(), ['com.1password.1password'])
+  assert.equal(named.evaluate({ caller: agent, actionClass: 'act.background', bundle: 'com.1password.1password' }).reason, '1Password is look-only')
+  const family = withProfile('unattended', { bundles: { 'COM.Bitwarden.*': 'prompt' } })
+  assert.equal(family.access('com.bitwarden.desktop'), 'prompt')
+  assert.deepEqual(family.hiddenBundles().filter(b => /bitwarden/i.test(b)), [])
+  assert.deepEqual(family.bundleRules().find(r => /bitwarden/i.test(r.bundle)), { bundle: 'COM.Bitwarden.*', access: 'prompt', source: 'set', label: 'Bitwarden' })
+})
+
+test('a wider family rule never opens what a more specific default hides', () => {
+  const engine = withProfile('unattended', { bundles: { 'com.apple.*': 'drive', 'com.*': 'look' } })
+  const hidden = ['com.apple.Passwords', 'com.apple.keychainaccess', 'com.apple.Passwords.MenuBarExtra', 'com.apple.AuthenticationServicesCore.AuthenticationServicesAgent', 'com.1password.1password', 'com.bitwarden.desktop']
+  assert.deepEqual(hidden.map(b => engine.access(b)), hidden.map(() => 'hidden'))
+  // What the rules were written for still follows them.
+  assert.deepEqual(['com.apple.TextEdit', 'com.example.app', 'org.example.app'].map(b => engine.access(b)), ['drive', 'look', 'drive'])
+  // The other way round needs no care: a wide hidden rule hides everything under it that is not opened by name.
+  const strict = withProfile('unattended', { bundles: { 'com.*': 'hidden', 'com.apple.TextEdit': 'drive' } })
+  assert.deepEqual(['com.apple.Safari', 'com.apple.TextEdit', 'com.apple.Passwords'].map(b => strict.access(b)), ['hidden', 'drive', 'hidden'])
+})
+
+test('an app rule decides before a target classifier, which can only tighten what the rule left open', () => {
+  const asked: string[] = []
+  const config: PolicyConfig = { defaultProfile: 'unattended', bundles: { 'com.example.*': 'hidden', 'com.example.tools.*': 'look', 'com.example.forms.*': 'prompt', 'com.example.editor': 'drive' } }
+  const decide = (verdict: Effect | 'act.sensitive', bundle: string) => {
+    const engine = new PolicyEngine(config, { classify: facts => { asked.push(facts.bundle); return verdict } })
+    const d = engine.evaluate({ caller: agent, actionClass: 'act.background', bundle, facts: { act: 'press', method: 'auto', bundle, window: 1, generation: 1, title: '' } })
+    return [d.effect, d.code ?? d.matchedRule]
+  }
+  assert.deepEqual(decide('allow', 'com.example.mail'), ['deny', 'hidden_app'])
+  assert.deepEqual(decide('allow', 'com.example.tools.grep'), ['deny', 'look_only'])
+  assert.deepEqual(asked, [], 'a hidden or look-only app is refused before its control is described to anyone')
+  assert.deepEqual(decide('allow', 'com.example.forms.order'), ['prompt', 'bundle:com.example.forms.*:prompt'])
+  assert.deepEqual(decide('allow', 'com.example.editor'), ['allow', 'profile:unattended:act.background'])
+  assert.deepEqual(decide('deny', 'com.example.editor'), ['deny', 'policy_denied'])
+  assert.deepEqual(decide('prompt', 'com.example.editor'), ['prompt', 'target'])
 })
 
 test('look allows observation and denies every act class', () => {
@@ -142,7 +221,8 @@ test('without a bundle id, observation follows the profile and acting is look-on
 test('hiddenBundles and bundleRules list defaults and user rules', () => {
   const engine = new PolicyEngine({ bundles: { [MAIL]: 'hidden', 'com.apple.Passbook': 'look', 'com.example.Notes': 'prompt' } })
   const hidden = engine.hiddenBundles()
-  assert.ok(hidden.includes(MAIL) && hidden.includes('com.1password.1password') && !hidden.includes('com.apple.Passbook'))
+  assert.ok(hidden.includes(MAIL) && hidden.includes('com.1password.*') && !hidden.includes('com.apple.Passbook'))
+  assert.deepEqual(engine.visibleBundles(), ['com.apple.Passbook', 'com.example.Notes'])
   const rules = engine.bundleRules()
   assert.deepEqual(rules.find(r => r.bundle === 'com.apple.Passbook'), { bundle: 'com.apple.Passbook', access: 'look', source: 'set', label: 'Wallet' })
   assert.deepEqual(rules.find(r => r.bundle === 'com.apple.keychainaccess'), { bundle: 'com.apple.keychainaccess', access: 'hidden', source: 'default', label: 'Keychain Access' })
@@ -192,6 +272,8 @@ test('the engine rejects a config it cannot honour', () => {
   assert.throws(() => new PolicyEngine({ profiles: { other: careful } }), badConfig)
   assert.throws(() => new PolicyEngine({ profiles: { careful: { name: 'careful', effects: { 'observe.ax': 'allow' } } as unknown as RiskProfile } }), badConfig)
   assert.throws(() => new PolicyEngine({ bundles: { [MAIL]: 'everything' } } as unknown as PolicyConfig), badConfig)
+  // A * is read in one place only. Anywhere else the rule would match nothing, and say nothing.
+  for (const rule of ['com.*.vault', '*.example', 'com.example.**', '*']) assert.throws(() => new PolicyEngine({ bundles: { [rule]: 'hidden' } }), badConfig, rule)
 })
 
 // authorize
@@ -345,6 +427,16 @@ test('entries that cannot be understood fall to the stricter reading, with a war
   // Whatever the parser returns, the engine accepts, and the real readonly is untouched.
   const engine = new PolicyEngine(config)
   assert.equal(engine.evaluate({ caller: agent, actionClass: 'act.background', bundle: MAIL }).effect, 'deny')
+})
+
+test('a family rule is read from the file, and a * anywhere but the end is dropped with a warning', () => {
+  const { config, warnings } = parsePolicyConfig({ bundles: { 'com.example.*': 'look', 'com.example.Notes*': 'hidden', 'com.*.vault': 'hidden', '*.example': 'hidden', 'com.example.**': 'look', '*': 'look' } })
+  assert.deepEqual(config.bundles, { 'com.example.*': 'look', 'com.example.Notes*': 'hidden' })
+  assert.deepEqual(warnings, ['com.*.vault', '*.example', 'com.example.**', '*'].map(rule => `app ${rule} dropped: a * is read only at the end of a bundle id, for every app whose id starts with it`))
+  const text = serializePolicyConfig(config)
+  assert.deepEqual(parsePolicyConfig(text), { config, warnings: [], migrated: false })
+  const engine = new PolicyEngine(config)
+  assert.deepEqual([engine.access('com.example.Paint'), engine.access('com.example.NotesHelper'), engine.access('com.example.notes')], ['look', 'hidden', 'hidden'])
 })
 
 test('text that is not JSON is refused rather than read as an empty policy', () => {

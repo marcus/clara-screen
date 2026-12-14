@@ -77,7 +77,9 @@ final class Helper {
   // MARK: ops
 
   func handle(_ r: Request) throws -> JSON {
-    if let bundles = r.strings("hidden_bundles") { streams.updateHidden(bundles) }
+    // One statement of the client's app rules in two lists: a request that carries either replaces both.
+    let hidden = r.strings("hidden_bundles"), visible = r.strings("visible_bundles")
+    if hidden != nil || visible != nil { streams.updateHidden(hidden ?? [], visible: visible ?? []) }
     // ax and look use ax_tree and capture on the wire. Lease renewals use
     // lease_set. A window number alone does not identify the calling agent.
     switch r.op {

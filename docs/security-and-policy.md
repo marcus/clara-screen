@@ -29,16 +29,21 @@ The CLI and MCP read `~/.config/clara-screen/policy.json` on startup if present.
   "bundles": {
     "com.apple.mail": "hidden",
     "com.apple.Safari": "look",
-    "com.apple.systempreferences": "prompt"
+    "com.apple.systempreferences": "prompt",
+    "com.apple.Terminal": "look",
+    "com.example.bank.*": "hidden"
   },
   "callers": { "docs-reader": "readonly" }
 }
 ```
 
 - Bundle IDs match without regard to case. `hidden` excludes observation and input. `look` denies input. `prompt` adds approval to otherwise allowed input. `drive` defers to the profile.
-- Explicit app rules override built-in hidden defaults, including Passwords, Keychain Access, 1Password and payment interfaces. Most other apps default to `drive`. Apps without an identifier are look-only except recognized system surfaces such as the Dock. Set `systemChrome` to false to exclude those surfaces.
+- A rule names one app by its bundle ID, or a family of apps by the start of an ID followed by `*`. `com.example.bank.*` covers every ID that starts with `com.example.bank.`, and `com.example.Notes*` covers Notes and its helpers. A `*` anywhere else is not read. The rule is dropped and `policy show` lists a warning.
+- The most specific matching rule decides. An exact ID comes before any family, then the longest family. Of two equally specific rules, yours comes before a built-in default.
+- Built-in defaults hide password managers (1Password, Bitwarden, Dashlane, LastPass, Passwords and Keychain Access), YubiKey software, passkey and sign-in sheets and payment interfaces. `policy show` lists them. To open one, name the app or repeat the default’s own family rule. A wider rule such as `"com.apple.*": "drive"` leaves Passwords hidden.
+- Most other apps default to `drive`, including terminals, launchers and script editors, which run commands on your behalf. Consider `look` for the ones you use, such as `com.apple.Terminal`, `com.googlecode.iterm2`, `com.mitchellh.ghostty`, `dev.warp.*`, `net.kovidgoyal.kitty`, `org.alacritty`, `com.github.wez.wezterm`, `com.apple.ScriptEditor2`, `com.apple.Automator`, `com.raycast.macos` and `com.runningwithcrayons.Alfred*`. Apps without an identifier are look-only except recognized system surfaces such as the Dock. Set `systemChrome` to false to exclude those surfaces.
 - A caller binding wins over a trust-tier binding, then the default applies. `--profile` changes only the default. The CLI accepts `--caller` or `CLARA_SCREEN_CALLER`. A caller name is a label supplied by the client. Embedders should derive identities and trust tiers from a trusted host.
-- The helper shares hidden-bundle state across clients. Use consistent exclusions for all clients on a Mac. A hidden app’s content can still appear in another app, a notification or a browser tab.
+- The helper reads rules the same way and keeps the same built-in list. It shares one rule table across clients. Use consistent rules for all clients on a Mac. A hidden app’s content can still appear in another app, a notification or a browser tab, and hiding an app does not filter text it already put on the [clipboard](clipboard.md).
 
 Inspect the actual binding and preview a decision from a checkout without opening a window.
 

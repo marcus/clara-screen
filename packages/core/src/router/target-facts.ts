@@ -98,5 +98,6 @@ export function guardedHelper(helper: HelperClient, info: WindowInfo, authorize:
   }
   const scoped = new GuardedHelper(helper.port, { systemChrome: helper.systemChrome })
   scoped.hiddenBundles = helper.hiddenBundles
+  scoped.visibleBundles = helper.visibleBundles
   return scoped
 }

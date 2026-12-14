@@ -23,13 +23,35 @@ export const BUILTIN_PROFILES: Readonly<Record<BuiltinProfileName, RiskProfile>>
   unattended: profile('unattended', 'Everything not blocked by an app rule is allowed. For dedicated hosts and eval VMs.', 'allow', 'allow', 'allow'),
 })
 
-/** Hidden unless the user says otherwise: a screenshot of one puts secrets into a model provider's logs. */
+/**
+ * Hidden unless the user says otherwise: a screenshot of one puts secrets into a model provider's logs. A key is a
+ * bundle id, or a vendor's whole family as an id prefix ending in `*`. The helper holds the same list
+ * (native/Sources/ScreenCore/AppRules.swift) for clients that say nothing; a test keeps the two equal.
+ */
 export const HIDDEN_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
-  'com.1password.1password': '1Password',
-  'com.agilebits.onepassword7': '1Password 7',
+  'com.1password.*': '1Password',
+  'com.agilebits.*': '1Password 7 or earlier',
+  'com.bitwarden.*': 'Bitwarden',
+  'com.dashlane.*': 'Dashlane',
+  'com.lastpass.*': 'LastPass',
+  'com.yubico.*': 'YubiKey software',
   'com.apple.keychainaccess': 'Keychain Access',
   'com.apple.Passwords': 'Passwords',
+  'com.apple.Passwords.MenuBarExtra': 'Passwords menu bar item',
+  'com.apple.AuthenticationServices*': 'Passkey and sign-in sheet',
   'com.apple.PassKit.PaymentAuthorizationUIExtension': 'Apple Pay sheet',
   'com.apple.AMSUIPaymentViewService': 'App Store payment sheet',
   'com.apple.Passbook': 'Wallet',
+  'com.apple.PassbookUIService': 'Wallet sheet',
 })
+
+/**
+ * How the key of an app rule is read, here and in the helper: one bundle id, or every id that starts with the text
+ * before a final `*` (`com.example.*`, `com.example.Notes*`). Lower-cased, because bundle ids compare without regard
+ * to case. `undefined` for a `*` anywhere else or on its own: such a rule would match nothing and say nothing.
+ */
+export function bundlePattern(rule: string): { text: string; family: boolean } | undefined {
+  const star = rule.indexOf('*')
+  if (star < 0) return { text: rule.toLowerCase(), family: false }
+  return star > 0 && star === rule.length - 1 ? { text: rule.slice(0, -1).toLowerCase(), family: true } : undefined
+}

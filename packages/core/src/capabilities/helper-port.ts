@@ -344,17 +344,20 @@ export interface HelperClientOptions {
 }
 
 /**
- * Names and types for the helper's ops. `hiddenBundles` rides on every request so capture can exclude those apps.
+ * Names and types for the helper's ops. `hiddenBundles` rides on every request so capture can exclude those apps,
+ * and `visibleBundles` with it: the app rules that keep an app visible. The helper hides its own built-in list
+ * unless one of these names the app at least as exactly, and reads the two lists as one statement of the rules.
  * `systemChrome` is on unless someone switches it off, and only then does a request say so (`system_chrome: false`).
  */
 export class HelperClient {
   readonly port: HelperPort
   hiddenBundles: string[] = []
+  visibleBundles: string[] = []
   systemChrome: boolean
   constructor(port: HelperPort, options: HelperClientOptions = {}) { this.port = port; this.systemChrome = options.systemChrome !== false }
 
   request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
-    const extra = { ...(this.hiddenBundles.length ? { hidden_bundles: this.hiddenBundles } : {}), ...(this.systemChrome === false ? { system_chrome: false } : {}) }
+    const extra = { ...(this.hiddenBundles.length ? { hidden_bundles: this.hiddenBundles } : {}), ...(this.visibleBundles.length ? { visible_bundles: this.visibleBundles } : {}), ...(this.systemChrome === false ? { system_chrome: false } : {}) }
     return this.port.request(op, Object.keys(extra).length ? { ...fields, ...extra } : fields, timeoutMs)
   }
 
