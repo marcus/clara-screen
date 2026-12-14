@@ -718,6 +718,24 @@ final class RunnerTests: XCTestCase {
     }
   }
 
+  func testScrollRefClipsToOuterViewportAndWindowAndRefusesWhenHidden() throws {
+    mac.nodes["table"] = NodeInfo(role: "AXTable", frame: CGRect(x: 20, y: 40, width: 500, height: 700))
+    mac.nodes["inner"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 20, y: 80, width: 400, height: 300))
+    mac.nodes["outer"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 30, y: 50, width: 500, height: 150))
+    mac.parents["table"] = "inner"
+    mac.parents["inner"] = "outer"
+    _ = try act(.scroll, ref("table")) { $0.dy = 1 }
+    guard case let .scroll(_, _, _, global, _)? = mac.posted.last else { return XCTFail("missing wheel") }
+    XCTAssertEqual(global, CGPoint(x: 260, y: 150))
+    mac.posted.removeAll()
+    mac.nodes["outer"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 20, y: 400, width: 400, height: 100))
+    let target = ref("table")
+    let failure = error { try self.act(.scroll, target) { $0.dy = 1 } }
+    XCTAssertEqual(failure?.code, .badRequest)
+    XCTAssertEqual(failure?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   func testScrollDirectionAndTicks() throws {
     _ = try act(.scroll, .point(CGPoint(x: 10, y: 10))) { $0.dy = 3 }
     let ticks = mac.posted.compactMap { e -> Int32? in if case let .scroll(_, dy, _, _, _) = e { return dy }; return nil }

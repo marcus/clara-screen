@@ -584,7 +584,12 @@ public final class Runner<P: Platform> {
     if a.op == .action, a.action.flatMap(Semantic.parse) == .choose, let element, let info = elementInfo {
       try refuseUnlessItHoldsOptions(element, info, a.target)
     }
-    let globalPoint = try point(a.target, element: elementInfo, window: w)
+    let globalPoint: CGPoint?
+    if a.op == .scroll, let element, let frame = elementInfo?.frame {
+      globalPoint = try scrollPoint(element, frame: frame, window: w)
+    } else {
+      globalPoint = try point(a.target, element: elementInfo, window: w)
+    }
     // A plain left click on a ref inside web content is a ladder of ways rather than one (ClickLadder). Its control
     // is what gets pressed, focused and read for the effect: the ref, or the pressable element just above it.
     let ladder = try webClick(a, element, elementInfo)
@@ -1315,7 +1320,10 @@ public final class Runner<P: Platform> {
     // System chrome is never activated or raised: it is over the app windows as it stands.
     if w.systemChrome { return true }
     guard platform.overlapping(w, behind: false).isEmpty else { return false }
-    if w.bundle == Stacking.openSavePanelBundle { return !keyboard || platform.keyboardFocusPid() == w.pid }
+    if w.bundle == Stacking.openSavePanelBundle {
+      // AppKit can give a sibling panel in this same service process the keyboard.
+      return !keyboard || (platform.keyboardFocusPid() == w.pid && otherKeyWindow(w) == nil)
+    }
     guard platform.focusedPid() == w.pid else { return false }
     if let key = platform.focusedWindow(pid: w.pid) { return key == w.id || platform.ownsFocusedWindow(w) }
     // No known key sibling. Raising Finder here dismisses inline rename, but a
@@ -1355,6 +1363,9 @@ public final class Runner<P: Platform> {
     if panel {
       guard platform.overlapping(w, behind: false).isEmpty else {
         throw ScreenError(.failed, "the \(w.app) window \(w.id) is still covered; nothing was sent", retryable: true)
+      }
+      if keyboard, platform.keyboardFocusPid() == w.pid, let sibling = otherKeyWindow(w) {
+        throw ScreenError(.failed, "window \(sibling) still has the keyboard instead of panel \(w.id). Nothing was sent", retryable: true)
       }
       guard isFront(w, keyboard: keyboard) else {
         throw ScreenError(.failed, "the \(w.app) window \(w.id) does not have the keyboard (another app does); nothing was sent. Click in it with method foreground first", retryable: true)
@@ -2148,6 +2159,26 @@ public final class Runner<P: Platform> {
     let text = a.op == .type || a.keys.contains(where: Keys.isTextKey)
     let way = info?.secure == true && text ? "Use set_value, which needs no keyboard focus" : "Click it first: keys sent with no target then go to it"
     return ScreenError(.failed, "the element refused focus; no key was sent. \(way)", retryable: false, extra: ["reason": "focus_refused"])
+  }
+
+  /// A table can report its entire content frame. Aim the wheel where the window and all enclosing
+  /// scroll areas actually show the target, before testing for an overlapping hidden window.
+  private func scrollPoint(_ element: P.Element, frame: CGRect, window: WindowInfo) throws -> CGPoint {
+    var visible = frame.intersection(window.frame)
+    var current = element
+    for _ in 0..<64 {
+      guard !visible.isEmpty, let parent = platform.parent(current) else { break }
+      current = parent
+      guard let box = platform.box(parent) else { continue }
+      if box.role == "AXWindow" || box.role == "AXApplication" { break }
+      if box.role == "AXScrollArea", let viewport = box.frame {
+        visible = visible.intersection(viewport)
+      }
+    }
+    guard !visible.isEmpty else {
+      throw ScreenError(.badRequest, "scroll target is outside its visible area. Scroll its container instead", retryable: false)
+    }
+    return WindowSpace.center(visible)
   }
 
   func point(_ t: Target?, element: NodeInfo?, window w: WindowInfo) throws -> CGPoint? {
