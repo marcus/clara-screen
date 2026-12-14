@@ -34,9 +34,8 @@ import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal } from './act-audit.ts'
-import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
+import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, revealAndTrack, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
-import { replyLost } from '../capabilities/helper-port.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
 export interface SessionOptions {
@@ -1133,10 +1132,6 @@ export class DesktopSession {
       // list for an answer: the helper's refusal is its answer.
       try { real = await helper.windows(options) } catch (error) { if (!pages.length || whole) throw error }
     }
-    // An app's own windows are native ones, and a page is no answer to whether it shows any. The helper is asked
-    // again, so that a refusal the lines above let pass is the answer here. Not for an app this session has just
-    // started or asked to quit (`sent`): the news is then what the launcher did, and the list goes on as it was.
-    if (helper && options?.ownerBundle && !this.sent.has(options.ownerBundle) && pages.length && !real.length) real = await helper.windows(options)
     const all = [...real, ...pages]
     const at = this.now()
     this.windowCache.clear()
@@ -1196,10 +1191,16 @@ export class DesktopSession {
    * An app asked for by its bundle id gave no name to tell a panel by, so the app each panel is shown for is looked
    * up instead. `hosts` keeps those answers for the length of one `open` or `quit`, which reads the list many times.
    */
-  private async appWindows(bundle: string, app: string, launcher: AppLauncher, hosts: Map<string, boolean>): Promise<WindowInfo[]> {
+  private async appWindows(bundle: string, app: string, launcher: AppLauncher, hosts: Map<string, boolean>, sent = false): Promise<WindowInfo[]> {
     const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase(), byId = app.toLowerCase() === key
     const shown: WindowInfo[] = []
-    for (const w of await this.listWindows({ ownerBundle: bundle })) {
+    // Before dispatch a failed list must stop the action. After dispatch the launcher can still
+    // tell us whether the process runs. Keep this local to the call, even for concurrent opens.
+    const windows = await this.listWindows({ ownerBundle: bundle }).catch(error => {
+      if (!sent || !launcher.isRunning || !(error instanceof ScreenRefusal)) throw error
+      return []
+    })
+    for (const w of windows) {
       if (w.minimized || w.window < 0) continue
       const owner = w.bundle?.toLowerCase(), host = w.panelFor ?? w.app
       if (owner === key) shown.push(w)
@@ -1246,19 +1247,6 @@ export class DesktopSession {
     const closest = near.filter((_, i) => bundles[i] && this.policy.access(bundles[i]) !== 'hidden').slice(0, 3)
     const meant = closest.length > 1 ? `${closest.slice(0, -1).join(', ')} or ${closest.at(-1)}` : closest[0]
     return new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac${meant ? `. Did you mean ${meant}?` : ''}`, { detail: { reason: 'no_such_app', ...(meant ? { closest } : {}) } })
-  }
-
-  /** The bundle ids of apps this session has started or asked to quit, for as long as the call that did it runs. */
-  private readonly sent = new Set<string>()
-
-  /**
-   * Marks an app as started or asked to quit, from `now()` until the call that did it ends. Before that, a helper
-   * that cannot list is the answer to what the app shows. After it the news is what the launcher did: on a host
-   * with attached pages the list goes on as it was, with no native window in it, and the reply goes by the
-   * launcher's word on whether the app runs.
-   */
-  private afterSend(bundle: string): { now(): void; [Symbol.dispose](): void } {
-    return { now: () => { this.sent.add(bundle) }, [Symbol.dispose]: () => { this.sent.delete(bundle) } }
   }
 
   /**
@@ -1605,17 +1593,15 @@ export class DesktopSession {
     await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
     const started = this.now()
     const hosts = new Map<string, boolean>()
-    const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app, launcher, hosts)
+    const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app, launcher, hosts, true)
     // Only an app with no window yet can be showing a splash screen next.
-    const fresh = !(await matching()).length
-    using sent = this.afterSend(bundle)
+    const fresh = !(await this.appWindows(bundle, app, launcher, hosts)).length
     using watch = activate ? undefined : await this.registry.helper?.watchLaunch(bundle, caller)
     let leave: LeaveForeground | undefined
     try {
       if (activate) leave = await this.enterForeground(caller, `open ${app}`)
       await this.launchStop(caller)
       await launcher.launch(app, { activate })
-      sent.now()
     } catch (error) {
       await watch?.cancel()
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
@@ -1676,7 +1662,7 @@ export class DesktopSession {
     // Without a launcher that can say whether the process runs, the app is there for as long as it shows a window.
     const read = async (): Promise<{ running?: boolean; windows: WindowInfo[] }> => {
       const running = await launcher.isRunning?.(bundle)
-      return { ...(running !== undefined ? { running } : {}), windows: await this.appWindows(bundle, app, launcher, hosts) }
+      return { ...(running !== undefined ? { running } : {}), windows: await this.appWindows(bundle, app, launcher, hosts, running !== undefined) }
     }
     const there = (state: { running?: boolean; windows: WindowInfo[] }): boolean => state.running === true || state.windows.length > 0
     const before = launcher.isRunning ? { running: await launcher.isRunning(bundle), windows: [] } : await read()
@@ -1689,8 +1675,6 @@ export class DesktopSession {
       this.record('screen.quit', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app } })
       throw error
     }
-    using sent = this.afterSend(bundle)
-    sent.now()
     const deadline = Date.now() + Math.max(0, request.timeoutMs ?? QUIT_TIMEOUT_MS)
     let state = await read()
     while (there(state) && Date.now() < deadline) {
@@ -2220,7 +2204,7 @@ export class DesktopSession {
         : options.menubar ? 'menubar: a page has no menu bar' : options.skeleton ? 'skeleton: a page read has none' : undefined
       if (none) throw new ScreenRefusal('bad_request', `a page read does not take ${none}. Narrow it with query, role or exactName, and size it with maxBytes`)
       const read = await page.outline({ query: options.query, role: options.role, exactName: options.exactName, maxBytes: options.maxBytes })
-      return { window: options.window, text: read.text, refs: 0, truncated: read.truncated }
+      return { window: options.window, text: read.text, refs: 0, truncated: read.truncated, ...('clipped' in read && typeof read.clipped === 'number' && read.clipped > 0 ? { clipped: read.clipped } : {}) }
     }
     if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
     const reply = await this.registry.ax.tree(options)
@@ -2712,7 +2696,10 @@ export class DesktopSession {
         // Found out of view: bring it into view first, where it can scroll itself there. Under a target policy every
         // helper act is approved on its own, so none is added and the act goes to the element where it is.
         if (beyond && named.offscreen) {
-          found = { offscreen: true, scrolledIntoView: guarded ? false : await this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation) }
+          const scrolledIntoView = !guarded && await revealAndTrack(
+            () => this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation),
+            () => this.shots.noteScroll(info.window, caller.id))
+          found = { offscreen: true, scrolledIntoView }
         }
       } else if (target) resolved = this.target(target, current, caller)
       else if (request.act === 'scroll') {
@@ -2754,7 +2741,7 @@ export class DesktopSession {
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
-        const lost = replyLost(error)
+        const lost = deliveryUnknown(error)
         if (lost && scrolls) this.shots.noteScroll(request.window, caller.id)
         if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }

@@ -20,7 +20,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     outside: 0, trees: [] as Record<string, unknown>[],
   }
   const helper: HelperPort = {
-    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true } }),
+    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true } } }),
     onEvent: listener => { state.emit = listener; return () => {} },
     async request(op, fields = {}) {
       const window = { window: 1, pid: 2, bundle, frame: { x: 0, y: 0, width: 100, height: 80 } }
@@ -203,6 +203,17 @@ test('a named target found past the visible part is approved and acted on where 
   const checked = await f.session.act(caller, { window: 1, act: 'press', target: { exactName: 'Send' }, expect: { ax: { exists: true }, waitMs: 0 } })
   assert.deepEqual([checked.ok, checked.verification?.outcome, checked.scrolledIntoView], [true, 'verified', false])
   assert.equal(f.trees.at(-1)!.offscreen, true)
+  await f.session.close()
+})
+
+test('choose approves only the named offscreen control and option, without first revealing it', async () => {
+  const f = fixture('prompt')
+  f.outside = 1
+  f.tree = () => 'e1 AXPopUpButton "Send" offscreen'
+  const result = await f.session.intent(caller, { window: 1, verb: 'choose', target: { exactName: 'Send' }, text: 'Later' })
+  assert.deepEqual([result.ok, result.detail?.offscreen, result.detail?.scrolledIntoView], [true, true, false])
+  assert.deepEqual(f.approvals.map(a => [a.facts?.action, a.facts?.ref, a.facts?.option]), [['choose', 'e1', 'Later']])
+  assert.deepEqual(f.acts.map(a => [a.name, a.target]), [['choose', { ref: 'e1' }]])
   await f.session.close()
 })
 

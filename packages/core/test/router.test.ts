@@ -381,7 +381,7 @@ test('an intent target takes exactName as a named act does: the whole label of o
   assert.equal((await router.drag(MAIL, { exactName: 'From' }, { exactName: 'To' })).backendUsed, 'foreground')
   assert.equal((await router.scrollUntil(MAIL, { exactName: 'Harbour line', role: 'AXRow' }, 'Sailing 40', { strategy: 'event', maxSteps: 1 })).error?.detail?.reason, 'max_steps')
   assert.deepEqual(desktop.of('act').map(f => [f.act, f.method, f.target.ref, f.path?.[0]?.ref]), [
-    ['press', 'ax', 'e50', undefined], ['click', 'event', 'e50', undefined], ['set_value', 'ax', 'e41', undefined], ['drag', 'foreground', 'e40', 'e41'], ['scroll', 'event', 'e30', undefined],
+    ['press', 'ax', 'e50', undefined], ['click', 'event', 'e50', undefined], ['set_value', 'auto', 'e41', undefined], ['drag', 'foreground', 'e40', 'e41'], ['scroll', 'event', 'e30', undefined],
   ])
   assert.ok(desktop.of('ax_tree').filter(f => f.exact_name).every(f => f.fresh === true))
 
@@ -1050,6 +1050,27 @@ test('choose aims at a dropdown or at nothing: a name that fits no dropdown, or 
   assert.deepEqual([button.ok, button.error?.code, button.error?.detail?.role, button.triedBackends, desktop.of('act').length], [false, 'bad_request', 'AXButton', ['ax'], 1])
 })
 
+test('choose honors an exact label, checks the role before revealing it and expires pictures after a reveal', async () => {
+  const { session, desktop } = sessionFor()
+  desktop.hello.capabilities = { skylight_post: true, ax_offscreen: true }
+  desktop.outside = 2
+  desktop.tree = (_, f) => f.offscreen
+    ? DECK + ' offscreen\n  e10 AXButton "Other" press offscreen'
+    : TREE + '\n  e11 AXPopUpButton "Deck plan" press'
+  desktop.onAct = f => f.name === 'scroll_to' ? { method_used: 'ax', visible: true } : chose()
+  const picture = await session.look(alice, { window: MAIL })
+  const choose = (exactName: string) => session.intent(alice, { verb: 'choose', window: MAIL, target: { exactName }, text: 'Upper deck' })
+  assert.equal((await choose('Other')).error?.code, 'not_found')
+  assert.equal((await choose('Dec')).error?.code, 'not_found')
+  assert.deepEqual(desktop.of('act'), [])
+  const done = await choose('Deck')
+  assert.deepEqual([done.ok, done.detail?.ref, done.detail?.offscreen, done.detail?.scrolledIntoView], [true, 'e9', true, true])
+  assert.deepEqual(desktop.of('act').map(f => [f.name, f.target.ref]), [['scroll_to', 'e9'], ['choose', 'e9']])
+  assert.ok(desktop.of('ax_tree').filter(f => f.exact_name).every(f => f.fresh))
+  await assert.rejects(session.act(alice, { window: MAIL, act: 'click', target: { shot: picture.shot, x: 100, y: 100 } }), refusal('stale_shot'))
+  await session.close()
+})
+
 test('choose stops where the option is not there, is not one option, or was pressed and nothing moved', async () => {
   const run = async (onAct: (f: Record<string, any>) => HelperReply, text = 'Lower') => {
     const { desktop, router } = setup()
@@ -1169,6 +1190,10 @@ test('choose sends an option once: the foreground route follows only a refusal t
     assert.match(gone.result.error!.message, /^The option may have been chosen: ax sent the request once and no answer came back\. No other route was tried\./)
   }
   assert.equal((await run(() => { throw lost[0]! })).result.error?.code, 'timeout')
+
+  const receipt = { reason: 'delivery_unknown', op: 'act' }
+  const dropped = await run(() => { throw new ScreenRefusal('unavailable', 'connection lost after write', { detail: receipt }) })
+  assert.deepEqual([dropped.result.error?.detail, dropped.result.error?.retryable, dropped.acts], [{ ...receipt, ref: 'e9' }, false, 1])
 
   // A helper that was never written to is not a lost answer: the next route may still reach it.
   const down = await run(f => { if (!inFront(f)) throw new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }); return chose({ method_used: 'foreground' }) })
@@ -3688,6 +3713,10 @@ test('a scroll the session sent makes the pictures of that window stale, for cer
   desktop.onAct = f => { if (f.act === 'scroll') throw new ScreenRefusal('timeout', 'the helper did not answer'); return { method_used: f.method ?? 'auto' } }
   await assert.rejects(scroll(), refusal('timeout'))
   await assert.rejects(click(menu.shot), own)
+  const next = await session.look(alice, { window: MAIL })
+  desktop.onAct = () => { throw new ScreenRefusal('unavailable', 'connection closed after write', { detail: { reason: 'delivery_unknown', op: 'act' } }) }
+  await assert.rejects(scroll(), refusal('unavailable'))
+  await assert.rejects(click(next.shot), own)
   await session.close()
 })
 
@@ -3790,7 +3819,7 @@ test('scroll_until goes on by the container it took from a picture: its own scro
 })
 
 test('a scroll step of scroll_until whose reply was lost counts as a scroll, on every route', async () => {
-  const lost = (code: 'timeout' | 'unavailable' = 'timeout') => new ScreenRefusal(code, 'no answer in time')
+  const lost = (code: 'timeout' | 'unavailable' = 'timeout') => new ScreenRefusal(code, 'no answer in time', code === 'unavailable' ? { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } } : {})
   // What the scroll_until came to, and what a click by a picture taken before it gets afterwards.
   const run = async (o: { page?: ReturnType<typeof fakePage>; vla?: VlaBackend; tree?: string; onAct?: Desktop['onAct']; strategy?: 'event' | 'foreground' | 'cdp' | 'vla'; container?: true }) => {
     const { desktop, registry } = setup({ ...(o.page ? { page: o.page.cdp } : {}), ...(o.vla ? { vla: o.vla } : {}) })
@@ -3812,6 +3841,7 @@ test('a scroll step of scroll_until whose reply was lost counts as a scroll, on 
   assert.deepEqual(await run({ strategy: 'foreground', onAct: noScroll() }), ['foreground:timeout', 'stale_shot scrolled'])
   // One that was refused before it was sent moved nothing.
   assert.deepEqual(await run({ strategy: 'event', onAct: f => { if (f.act === 'scroll') throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: 'event' } } }), ['window_event:needs_foreground', 'sent'])
+  assert.deepEqual(await run({ strategy: 'event', onAct: () => { throw new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }) } }), ['window_event:unavailable', 'sent'])
   // The accessibility route asked the scroll area to show the text and heard nothing. The next route finds it in view.
   const shown = 'e1 AXWindow "Inbox"\n  e8 AXStaticText "Message 1"'
   const noAction: Desktop['onAct'] = f => { if (f.act === 'action') throw lost(); return { method_used: f.method ?? 'auto' } }
@@ -4430,7 +4460,7 @@ test('the audit says when a type clicked its field or sent keys the app did not 
   await assert.rejects(type(), refusal('needs_foreground'))
   const acts = audit.filter(e => e.event === 'screen.act')
   assert.deepEqual(acts.map(e => [e.effect, e.detail?.focusClick, e.detail?.focusConfirmed]), [['ok', true, false], ['ok', undefined, undefined], ['refused', true, undefined]])
-  assert.deepEqual(Object.keys(acts[1]!.detail!).sort(), ['act', 'methodUsed', 'window'], 'a type that did neither adds nothing to its entry')
+  assert.deepEqual(acts[1]!.detail, { act: 'type', window: MAIL, methodUsed: 'event', target: { ref: 'e5' }, textLength: 5 })
   assert.equal(JSON.stringify(acts).includes('Hello'), false, 'and the text is never there')
   await session.close()
 })
@@ -4932,7 +4962,7 @@ test('a click that may have happened ends the intent: no other route clicks the 
   assert.deepEqual([once.ok, once.triedBackends, once.error?.retryable, once.error?.detail?.reason, pinned.desktop.acts(), classified], [false, ['ax'], false, 'delivery_unknown', ['press:ax'], ['press:ax']])
 })
 
-test('a press whose reply was lost on the socket is not sent again by another route, once the client says that it was lost', async t => {
+test('a press whose reply was lost on the socket is not sent again by another route', async () => {
   // The real socket client against a scripted helper: the press reaches the app, and the connection goes before the reply does.
   const { createServer } = await import('node:net')
   const { SocketHelperPort } = await import('../src/capabilities/index.ts')
@@ -4963,11 +4993,6 @@ test('a press whose reply was lost on the socket is not sent again by another ro
   await new Promise<void>(listening => server.listen(join(dir, 's.sock'), listening))
   const port = new SocketHelperPort({ path: join(dir, 's.sock') })
   try {
-    // Telling a lost reply to an act from a lost reply to a read is the client's own change. Until it is in, the
-    // press comes back as a miss that may be retried, and there is nothing here to hold the router to.
-    const lost = await port.request('act', { act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'ax' }).then(() => undefined, (e: unknown) => e as ScreenRefusal)
-    if (lost?.detail?.reason !== 'delivery_unknown') return t.skip('the helper client does not yet say when the reply to an act was lost')
-    got.length = 0
     const router = new IntentRouter(new CapabilityRegistry({ helper: port }), { scrollSettleMs: 0, focusSettleMs: 0 })
     const click = await router.click(MAIL, 'Save')
     assert.deepEqual([click.ok, click.triedBackends, click.error?.retryable, click.error?.detail?.reason, got], [false, ['ax'], false, 'delivery_unknown', ['press:ax']])
@@ -5997,7 +6022,7 @@ test('partial typing, a secure field and takeover refusals never fall through to
   }
   // A `busy` that is about something else, as the pointer model's queue is, leaves the next route open.
   const { router, desktop } = setup()
-  desktop.onAct = f => { if (f.method === 'ax') throw new ScreenRefusal('busy', 'still queued at position 2', { retryable: true, detail: { position: 2 } }); return { method_used: f.method } }
+  desktop.onAct = f => { if (f.act === 'set_value') throw new ScreenRefusal('busy', 'still queued at position 2', { retryable: true, detail: { position: 2 } }); return { method_used: f.method } }
   const result = await router.setField(MAIL, 'Subject', 'A\tB')
   assert.deepEqual([result.ok, result.attempts.map(a => `${a.backend}:${a.code ?? 'ok'}`).slice(0, 2), desktop.acts().length > 1], [true, ['ax:busy', `${result.backendUsed}:ok`], true])
 })

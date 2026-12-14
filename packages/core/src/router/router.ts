@@ -7,7 +7,7 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
-import { choiceTarget } from '../capabilities/ax-backend.ts'
+import { AX_CHOICE_ROLES, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
@@ -25,6 +25,20 @@ import type {
   ChooseIntent, ClickIntent, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
   ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec,
 } from './types.ts'
+
+/** Current transports mark uncertain delivery explicitly. Older ports report only a lost reply. */
+export function deliveryUnknown(error: unknown): boolean {
+  return (error instanceof ScreenRefusal && error.detail?.reason === 'delivery_unknown') || replyLost(error)
+}
+
+/** A reveal that moved the view or lost its reply invalidates earlier pictures, just like a wheel step. */
+export async function revealAndTrack(reveal: () => Promise<boolean>, scrolled?: () => void): Promise<boolean> {
+  let visible: boolean
+  try { visible = await reveal() }
+  catch (error) { if (deliveryUnknown(error)) scrolled?.(); throw error }
+  if (visible) scrolled?.()
+  return visible
+}
 
 export const CDP_ROI_ERROR = 'ROI is unsupported on CDP pages. Use a native helper window or omit roi.'
 
@@ -568,17 +582,24 @@ export class IntentRouter {
    * target policy it is not: every helper act is approved on its own there, so none is slipped in ahead of the one
    * asked for, and the act goes to the element where it is.
    */
-  private async axRef(window: number, t: TargetSpec, ctx: CheckedRoute, options: { menubar?: boolean; prefer?: readonly string[] } = {}): Promise<AxHit | undefined> {
+  private async axRef(window: number, t: TargetSpec, ctx: CheckedRoute, options: { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean } = {}): Promise<AxHit | undefined> {
     if (t.ref) return { ref: t.ref }
     const ax = this.registry.ax
     if (!ax || !(t.exactName || words(t) || t.role)) return undefined
     const found = t.exactName
       ? await ax.named(window, t.exactName, t.role, { offscreen: true })
-      : await ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { ...options, offscreen: true })
+      : await ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { menubar: options.menubar, prefer: options.prefer, fresh: options.dropdown, offscreen: true })
     if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail)
     if (!found) return undefined
+    if (options.dropdown) {
+      // Validate the role before even scrolling. A ref given directly is checked by the helper.
+      const chosen = choiceTarget(parseAxText(found.line ?? ''), { role: t.role, name: t.exactName ?? words(t) })
+      if (!chosen) return undefined
+      if (!('ref' in chosen)) throw new Unresolved(chosen.message, chosen.detail)
+    }
     if (!found.offscreen) return { ref: found.ref }
-    return { ref: found.ref, found: { offscreen: true, scrolledIntoView: ctx.guarded ? false : await ax.reveal(window, found.ref, ctx.lease) } }
+    const scrolledIntoView = !ctx.guarded && await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
+    return { ref: found.ref, found: { offscreen: true, scrolledIntoView } }
   }
 
   /** What a helper event can aim at: a point as given, a ref, or a ref found by name. */
@@ -1008,7 +1029,7 @@ export class IntentRouter {
 
   // choose: the helper's own verb, in the background and then, where a menu has to open, with the window in front
 
-  private chooseRoutes(intent: ChooseIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+  private chooseRoutes(intent: ChooseIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, text } = intent, t = spec(intent.target), r = this.registry
     const lease = ctx.lease ? { lease: ctx.lease } : {}
     const route = (step: 'ax' | 'foreground', send: (ref: string) => Promise<ActResult>): Route => ({
@@ -1017,13 +1038,12 @@ export class IntentRouter {
       run: async () => {
         // Both routes look the same way, so one miss is the answer. A name that fits several dropdowns alike, or
         // only things that hold no options, is not resolved by taking the first: nothing is sent.
-        const aim = await this.choiceRef(window, t)
+        const aim = await this.axRef(window, t, ctx, { prefer: [...AX_CHOICE_ROLES], dropdown: true })
         if (!aim) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
-        if (!('ref' in aim)) return fail('not_found', aim.message, { terminal: true, detail: aim.detail })
         const ref = aim.ref
         let result: ActResult
         try { result = await send(ref) } catch (thrown) { return this.chooseRefused(thrown, step, ref) }
-        const outcome = this.acted(result, { ref, ...result.choice })
+        const outcome = this.acted(result, { ref, ...aim.found, ...result.choice })
         const choice = result.choice
         // Sent, and the control still shows what it showed. Nothing was seen to change, and still the option may
         // have acted (it can be a command, and the control then shows what it showed): it is not sent another way.
@@ -1042,15 +1062,6 @@ export class IntentRouter {
     }
   }
 
-  /** The dropdown a target means: its ref as given, or the one dropdown its name fits (see choiceTarget). */
-  private async choiceRef(window: number, t: TargetSpec): Promise<ReturnType<typeof choiceTarget>> {
-    if (t.ref) return { ref: t.ref }
-    const ax = this.registry.ax
-    if (!ax || !(words(t) || t.role)) return undefined
-    const query = { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }
-    return choiceTarget(await ax.findAll(window, query), query)
-  }
-
   /**
    * A choose that did not come back with a choice, as the route's outcome. An option is sent once per intent: it may
    * be a command, and a control may act on every change. So the next route runs only after a refusal that says no
@@ -1065,10 +1076,11 @@ export class IntentRouter {
       return {
         ok: false, code: thrown instanceof ScreenRefusal ? thrown.code : 'failed', terminal: true, retryable: false,
         message: `The option may have been chosen: ${step} sent the request once and no answer came back. No other route was tried. Read the control before choosing again. (${thrown instanceof Error ? thrown.message : String(thrown)})`,
-        detail: { ref, reason: 'delivery_unknown' },
+        detail: { ...(thrown instanceof ScreenRefusal ? thrown.detail : {}), ref, reason: 'delivery_unknown' },
       }
     }
     const refused = this.fromThrown(thrown)
+    if (!refused.ok && refused.detail?.reason === 'delivery_unknown') return { ...refused, detail: { ...refused.detail, ref } }
     // A refusal of the session itself (policy, a lease) came before anything was written to the helper.
     if (refused.ok || refused.detail?.helper !== true) return refused
     // The helper names why nothing was chosen. A text that singles out no option is no reason to bring the window
@@ -1170,7 +1182,7 @@ export class IntentRouter {
 
     // A scroll whose reply was lost may have moved the content: it counts, as it does for a `scroll` act.
     const sent = async <T>(scroll: Promise<T>): Promise<T> => {
-      try { return await scroll } catch (error) { if (replyLost(error)) ctx.scrolled?.(); throw error }
+      try { return await scroll } catch (error) { if (deliveryUnknown(error)) ctx.scrolled?.(); throw error }
     }
     const visibleInAx = async (): Promise<boolean> => (await r.ax!.findAll(window, { text: targetText }, { fresh: true })).length > 0
     const centre = async (): Promise<Point | undefined> => {
