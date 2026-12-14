@@ -84,7 +84,9 @@ Commands
                                         --skeleton lists only the containers; --fresh reads past the helper's cache;
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. A page attached over DevTools
-                                        takes --query, --role, --exact-name and --max-bytes, in waits too
+                                        takes --query, --role, --exact-name and --max-bytes, in waits too. Its lines have no
+                                        ref (refs counts them) and say offscreen outside the viewport; omitted counts what
+                                        --max-bytes left out
                                         --gone waits for no match instead: only a fresh, complete read of what is in view
                                         with none counts, or the window closing. neverSeen in the answer: no look found a
                                         match, in the second the wait gives one to show (less with a shorter --wait-ms).

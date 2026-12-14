@@ -196,6 +196,29 @@ test('a read whose store did not hold adds no watcher: a page whose defineProper
   assert.equal((await page.outline()).text.split('\n')[1], 'input "Passphrase" secure filled 10,40 200x24')
 })
 
+test('a page that gives another key for each read gets one watcher and one property, and a box it showed since is still withheld', async () => {
+  const { fields, world, left, page } = countedForm()
+  await page.outline()
+  assert.deepEqual(left(), [1, 1])
+  // The same key while one read runs, so each read finds its own store again, and another key for the next read,
+  // so none finds what the read before it kept.
+  runInNewContext(`(() => { let key = Symbol('clara-screen.credential-fields'); Symbol.for = () => key; globalThis.nextKey = () => { key = Symbol('clara-screen.credential-fields') } })()`, world)
+  for (let i = 0; i < 10; i++) { runInNewContext('nextKey()', world); await page.outline(); await page.locate({ name: 'Passenger' }) }
+  assert.deepEqual(left(), [1, 1], 'twenty more reads, and no watcher and no property more')
+  // What the first read kept is found by the property it left, so the box it noted is known whatever key is given.
+  fields[1]!.type = 'text'
+  runInNewContext('nextKey()', world)
+  assert.equal((await page.outline()).text.split('\n')[1], 'input "Passphrase" secure filled 10,40 200x24')
+  assert.equal(await page.locate({ text: 'harbour-9-gull' }), undefined)
+
+  // A key that does not carry this tool's name would not be found that way, so nothing is kept under one.
+  const nameless = countedForm()
+  runInNewContext(`(() => { let key = Symbol(); Symbol.for = () => key; globalThis.nextKey = () => { key = Symbol() } })()`, nameless.world)
+  for (let i = 0; i < 5; i++) { runInNewContext('nextKey()', nameless.world); await nameless.page.outline() }
+  assert.deepEqual(nameless.left(), [0, 0])
+  assert.equal((await nameless.page.outline()).text.split('\n')[1], 'input "Passphrase" secure filled 10,40 200x24')
+})
+
 test('a credential field that only a label names is read by the label\'s text', async () => {
   const labelled = (attrs: Record<string, string>, value: string, label: string) => Object.assign(field(attrs, value), { labels: [{ innerText: label }] })
   const page = formPage([
@@ -241,6 +264,20 @@ test('progress values can be read and located without losing the rest of the pag
     assert.deepEqual((await page.outline()).text.split('\n'), [`progressbar "${value}" 10,10 200x24`, 'input "Ada Lark" 10,40 200x24'])
     assert.equal((await page.locate({ name: 'Loading' }))?.text, String(value))
   }
+})
+
+test('a number that a page read prints as an element\'s name finds the element as a target', async () => {
+  // A slider the page built: its value is a number, and nothing else names it.
+  const slider = Object.assign(field({ role: 'slider' }), { tagName: 'FERRY-SLIDER', value: 50 })
+  const page = formPage([field({ placeholder: 'Passenger' }, 'Ada Lark'), slider])
+  assert.equal((await page.outline({ exactName: '50' })).text, 'slider "50" 10,40 200x24')
+  // The name the read gives is the name a click or a fill is aimed by.
+  const found = await page.locate({ name: '50' })
+  assert.deepEqual([found?.tag, found?.y, found?.text], ['ferry-slider', 52, '50'])
+  assert.equal((await page.locate({ text: '50' }))?.tag, 'ferry-slider')
+  // A credential control is not found by the number it holds, as before.
+  const code = Object.assign(field({ autocomplete: 'one-time-code', role: 'spinbutton', placeholder: 'Code' }), { tagName: 'FERRY-CODE', value: 737 })
+  assert.equal(await formPage([code]).locate({ name: '737' }), undefined)
 })
 
 // A control the page builds can keep a value of any type. With a credential autocomplete it is a credential field
@@ -338,6 +375,13 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
     await counted.evaluate('Symbol.for = name => Symbol(name); 0')
     for (let i = 0; i < 5; i++) { await counted.outline(); await counted.locate({ name: 'Passenger' }) }
     assert.deepEqual(await left(), [1, 1])
+    // The same key while one read runs and another for the next read: what the first read kept is found by its
+    // name, so the document still has one of each, and a box the page has shown since is still withheld.
+    await counted.evaluate(`(() => { let key = Symbol('clara-screen.credential-fields'); Symbol.for = () => key; window.nextKey = () => { key = Symbol('clara-screen.credential-fields') } })(); 0`)
+    for (let i = 0; i < 5; i++) { await counted.evaluate('nextKey(); 0'); await counted.outline(); await counted.locate({ name: 'Passenger' }) }
+    assert.deepEqual(await left(), [1, 1])
+    await counted.evaluate('document.getElementById("pass").type = "text"; nextKey(); 0')
+    assert.match((await counted.outline()).text.split('\n')[1]!, /^input "Passphrase" secure filled /)
 
     // A password box that only a label names is read by the label's text. A field that is not one reads as before.
     const odd = await chrome.open(`<!doctype html><title>Ferry booking</title><form>
@@ -1374,7 +1418,7 @@ test('a page read says how many elements it left out, and its filters reach ever
 
   // The budget of every other read: 8192 bytes unless told otherwise. What did not fit is counted, and said.
   const usual = await read()
-  assert.deepEqual([usual.truncated, usual.listed + usual.left, usual.first, usual.refs], [true, 402, 'a "Sailing 1" 10,10 200x24', 0])
+  assert.deepEqual([usual.truncated, usual.listed + usual.left, usual.first, usual.refs], [true, 402, 'a "Sailing 1" 10,10 200x24', usual.listed])
   assert.ok(usual.bytes <= 8192 && usual.bytes > 8000 && usual.listed > 100 && usual.left > 100, `${usual.bytes} bytes, ${usual.listed} listed, ${usual.left} left`)
   const small = await read({ maxBytes: 600 })
   assert.deepEqual([small.truncated, small.listed + small.left, small.bytes <= 600, small.listed > 5], [true, 402, true, true])
@@ -1382,11 +1426,11 @@ test('a page read says how many elements it left out, and its filters reach ever
   assert.deepEqual([tiny.truncated, tiny.bytes <= 512, tiny.listed > 5], [true, true, true], 'the smallest budget is 512 bytes')
   // With room for all of it there is no cut and no notice.
   const whole = await read({ maxBytes: 65536 })
-  assert.deepEqual([whole.truncated, whole.listed, whole.left, whole.lines.at(-1)], [false, 402, 0, 'button "Book" 10,12040 200x24'])
+  assert.deepEqual([whole.truncated, whole.listed, whole.left, whole.lines.at(-1)], [false, 402, 0, 'button "Book" offscreen 10,12040 200x24'])
 
   // A filter is applied before the cut, so it finds what an unfiltered read left out.
-  assert.deepEqual((await read({ query: 'sailing 401' })).lines, ['a "Sailing 401" 10,12010 200x24'])
-  for (const role of ['button', 'AXButton']) assert.deepEqual([(await read({ role })).lines, (await read({ role })).truncated], [['button "Book" 10,12040 200x24'], false], role)
+  assert.deepEqual((await read({ query: 'sailing 401' })).lines, ['a "Sailing 401" offscreen 10,12010 200x24'])
+  for (const role of ['button', 'AXButton']) assert.deepEqual([(await read({ role })).lines, (await read({ role })).truncated], [['button "Book" offscreen 10,12040 200x24'], false], role)
   const links = await read({ role: 'link' })
   assert.deepEqual([links.truncated, links.listed + links.left], [true, 401])
   assert.deepEqual((await read({ role: 'a', query: 'sailing 40', maxBytes: 65536 })).lines.map(l => l.split('"')[1]), ['Sailing 40', 'Sailing 400', 'Sailing 401'])
@@ -1401,9 +1445,161 @@ test('a page read says how many elements it left out, and its filters reach ever
 
   // Waiting takes the same filters.
   const waited = await session.ax(agent, { window, role: 'button', exactName: 'Book', waitMs: 300 })
-  assert.deepEqual([waited.text, waited.reads], ['button "Book" 10,12040 200x24', 1])
+  assert.deepEqual([waited.text, waited.reads], ['button "Book" offscreen 10,12040 200x24', 1])
   await assert.rejects(session.ax(agent, { window, exactName: 'Sailing 402', waitMs: 100 }), refusal('timeout'))
   await assert.rejects(session.ax(agent, { window, query: 'book', ref: 'e12', waitMs: 100 }), refusal('bad_request'))
+})
+
+/** `matches` as a browser answers it, for the selectors a role stands for: a list of `tag[name=value]:not([name=value])`. */
+const matchesSelector = (el: { tagName: string; getAttribute(name: string): string | null }, selector: string): boolean => selector.split(',').some(one => {
+  if (one === '*') return true
+  const [, tag, rest] = /^([a-z0-9-]*)(.*)$/.exec(one)!
+  const tests = rest!.match(/:not\(\[[^\]]+\]\)|\[[^\]]+\]/g) ?? []
+  assert.equal(tests.join(''), rest, `a selector this stand-in does not read: ${one}`)
+  return (!tag || tag === el.tagName.toLowerCase()) && tests.every(test => {
+    const [name, value] = test.replace(/^:not\(/, '').replace(/[[\])]/g, '').split('=')
+    const has = value === undefined ? el.getAttribute(name!) !== null : el.getAttribute(name!) === value
+    return has !== test.startsWith(':not(')
+  })
+})
+/** An element of a page as its scripts see it: its tag, its attributes and the text it shows, one row below the last. */
+const element = (tag: string, attrs: Record<string, string> = {}, text = '') => {
+  const el = Object.assign(field(attrs), { tagName: tag.toUpperCase(), innerText: text })
+  return Object.assign(el, { matches: (selector: string) => matchesSelector(el, selector) })
+}
+/** The lines of a read, without the lines that are no element. */
+const listed = (text: string): string[] => text.split('\n').filter(line => line && !line.startsWith('…'))
+const namesOf = async (page: CdpBackend, options: object): Promise<string[]> => listed((await page.outline(options)).text).map(line => line.split('"')[1]!)
+
+test('a query on a page read is looked for in what a line says of its element, never in its place and size, so a wait for a number waits', async () => {
+  const fields = [element('a', {}, 'Fares'), element('button', {}, 'Book'), field({ type: 'password', placeholder: 'Passphrase' }, 'harbour-9-gull')]
+  const registry = new CapabilityRegistry()
+  const window = registry.attachCdp(formPage(fields))
+  const session = new DesktopSession({ registry })
+  const lines = async (options: object) => listed((await session.ax(agent, { window, ...options })).text)
+  assert.deepEqual(await lines({}), ['a "Fares" 10,10 200x24', 'button "Book" 10,40 200x24', 'input "Passphrase" secure filled 10,70 200x24'])
+  // Every line ends in numbers, and none of them is something the element says.
+  for (const query of ['24', '200', '200x24', 'x2', '10,', '10,40']) assert.deepEqual(await lines({ query }), [], query)
+  // Its role, its name and the words for a credential field are.
+  assert.deepEqual([await lines({ query: 'fares' }), await lines({ query: 'BUTTON' }), await lines({ query: 'secure filled' })],
+    [['a "Fares" 10,10 200x24'], ['button "Book" 10,40 200x24'], ['input "Passphrase" secure filled 10,70 200x24']])
+
+  // So a wait for a number is a wait. It ends when an element says the number, not at the first look at any line.
+  await assert.rejects(session.ax(agent, { window, query: '24', waitMs: 100 }), refusal('timeout'))
+  fields.push(element('a', {}, 'Sailing 24'))
+  fields.forEach((f, row) => { f.row = row })
+  const waited = await session.ax(agent, { window, query: '24', waitMs: 100 })
+  assert.deepEqual([waited.text, waited.refs, waited.reads], ['a "Sailing 24" 10,100 200x24', 1, 1])
+
+  // A page that answers with the text itself is searched the same way, in what comes before the place and size.
+  const texted = Object.assign(formPage([]), { evaluate: async () => 'button "Save" 10,10 80x24\nlink "Help" offscreen 10,900 40x16' })
+  assert.deepEqual([(await texted.outline({ query: '80x24' })).text, (await texted.outline({ query: '10,' })).text, (await texted.outline({ query: 'offscreen' })).text], ['', '', ''])
+  assert.deepEqual([(await texted.outline({ query: 'HELP' })).text, (await texted.outline({ query: 'help' })).shown], ['link "Help" offscreen 10,900 40x16', 1])
+})
+
+test('a query and an exact name find a name as it is typed on a keyboard: straight quotes and plain hyphens for the typographic ones', async () => {
+  const page = formPage([element('button', {}, 'Don\u2019t save'), element('a', {}, 'Wi\u2011Fi on board'), element('a', {}, 'Fares \u201Cfrom\u201D 4')])
+  assert.deepEqual([await namesOf(page, { query: "don't" }), await namesOf(page, { query: 'wi-fi' }), await namesOf(page, { query: '"from"' })], [['Don\u2019t save'], ['Wi\u2011Fi on board'], ['Fares \u201Cfrom\u201D 4']])
+  assert.deepEqual([await namesOf(page, { exactName: "Don't save" }), await namesOf(page, { exactName: 'Wi-Fi on board' })], [['Don\u2019t save'], ['Wi\u2011Fi on board']])
+  // The other way round too, and the name as the page writes it finds it as before.
+  assert.deepEqual([await namesOf(page, { query: 'don\u2019t' }), await namesOf(page, { exactName: 'Don\u2019t save' })], [['Don\u2019t save'], ['Don\u2019t save']])
+  // An exact name is still the whole name, in the same case.
+  assert.deepEqual([await namesOf(page, { exactName: "don't save" }), await namesOf(page, { exactName: "Don't" })], [[], []])
+})
+
+test('a role on a page read is taken in any case, with or without its prefix, and names what a window read names by it', async () => {
+  const fields = [
+    element('h1', {}, 'Timetable'), element('button', {}, 'Search'), element('input', { placeholder: 'Passenger' }),
+    element('input', { type: 'checkbox', 'aria-label': 'Return trip' }), element('input', { type: 'radio', 'aria-label': 'Upper deck' }),
+    element('input', { type: 'submit', 'aria-label': 'Book' }), element('textarea', { placeholder: 'Notes for this booking' }), element('div', { role: 'heading' }, 'Decks'),
+    element('input', { type: 'range', 'aria-label': 'Bikes' }), element('input', { type: 'reset', 'aria-label': 'Clear' }), element('input', { type: 'file', 'aria-label': 'Ticket' }),
+  ]
+  // A document that answers a selector, which is how a target's lookup asks for the elements of a role.
+  const world = formWorld(fields)
+  const page = formPage(fields, { ...world, document: { ...world.document, querySelectorAll: (selector: string) => fields.filter(f => matchesSelector(f, selector)) } })
+  for (const role of ['button', 'Button', 'AXButton', 'axbutton', 'AXBUTTON']) assert.deepEqual(await namesOf(page, { role }), ['Search', 'Book', 'Clear'], role)
+  // A heading is one by its tag as well as by its role.
+  for (const role of ['heading', 'AXHeading']) assert.deepEqual(await namesOf(page, { role }), ['Timetable', 'Decks'], role)
+  // A text field takes text. A checkbox, a radio button, a slider and a button are inputs of other kinds, each
+  // under its own role. An input that has no role word of its own is still an input, by its tag.
+  for (const role of ['textfield', 'AXTextField']) assert.deepEqual(await namesOf(page, { role }), ['Passenger', 'Notes for this booking'], role)
+  assert.deepEqual([await namesOf(page, { role: 'checkbox' }), await namesOf(page, { role: 'AXRadioButton' }), await namesOf(page, { role: 'radio' }), await namesOf(page, { role: 'AXSlider' })],
+    [['Return trip'], ['Upper deck'], ['Upper deck'], ['Bikes']])
+  assert.deepEqual(await namesOf(page, { role: 'input' }), ['Passenger', 'Return trip', 'Upper deck', 'Book', 'Bikes', 'Clear', 'Ticket'])
+  // A target is aimed by the same role words.
+  assert.deepEqual([(await page.locate({ name: 'Search', role: 'axbutton' }))?.y, (await page.locate({ name: 'Timetable', role: 'AXHeading' }))?.y, await page.locate({ name: 'Return trip', role: 'textfield' })], [52, 22, undefined])
+  // So text typed at a name goes to the field that takes text, not to a button whose name is that word.
+  assert.deepEqual([(await page.locate({ name: 'Book', role: 'textfield' }))?.tag, (await page.locate({ name: 'Book' }))?.tag], ['textarea', 'input'])
+})
+
+test('the result of a page read counts what its text lists and what it left out, as the read of a window does', async () => {
+  const registry = new CapabilityRegistry()
+  const window = registry.attachCdp(formPage(timetable()))
+  const session = new DesktopSession({ registry })
+  const usual = await session.ax(agent, { window })
+  const left = Number(NOT_LISTED.exec(usual.text.split('\n').at(-1)!)![1])
+  assert.deepEqual([usual.truncated, usual.refs, usual.omitted, usual.refs + left], [true, listed(usual.text).length, left, 402])
+  // A read with room for all of it left nothing out, and a search that found nothing listed nothing.
+  const whole = await session.ax(agent, { window, maxBytes: 65536 })
+  assert.deepEqual([whole.truncated, whole.refs, 'omitted' in whole], [false, 402, false])
+  const none = await session.ax(agent, { window, query: 'no such sailing' })
+  assert.deepEqual([none.text, none.refs, 'omitted' in none], ['', 0, false])
+  // A wait hands on the counts of the read that ended it.
+  const links = await session.ax(agent, { window, role: 'link', waitMs: 100 })
+  assert.deepEqual([links.truncated, links.refs + links.omitted!, links.reads], [true, 401, 1])
+})
+
+test('a line of a page read says offscreen for an element outside the viewport, and no search finds that word', async () => {
+  // A viewport 600 high, and a sailing every 30: the twenty-first is the first below it.
+  const page = formPage(timetable())
+  const lines = (await page.outline({ maxBytes: 65536 })).text.split('\n')
+  assert.deepEqual(lines.slice(18, 22), ['a "Sailing 19" 10,550 200x24', 'a "Sailing 20" 10,580 200x24', 'a "Sailing 21" offscreen 10,610 200x24', 'a "Sailing 22" offscreen 10,640 200x24'])
+  assert.equal(lines.filter(line => / offscreen \d+,\d+ \d+x\d+$/.test(line)).length, 382)
+  // It says where an element is, as the numbers after it do. It is not something the element says.
+  assert.deepEqual([(await page.outline({ query: 'offscreen' })).total, (await page.outline({ query: 'screen' })).total], [0, 0])
+  // Above the viewport and beside it are outside it too. An element that only reaches into it is in it.
+  const at = (left: number, top: number) => Object.assign(element('a', {}, 'Fares'), { getBoundingClientRect: () => ({ left, top, right: left + 200, bottom: top + 24, width: 200, height: 24 }) })
+  const around = formPage([at(10, -40), at(10, -20), at(-300, 10), at(-150, 10), at(900, 10), at(700, 10)])
+  assert.deepEqual((await around.outline()).text.split('\n').map(line => line.includes(' offscreen ')), [true, false, true, false, true, false])
+})
+
+test('a page read says in a line of its own how many names it cut, before the line for what it left out', async () => {
+  const long = (i: number) => element('a', {}, `Sailing ${i} ` + 'by way of the outer reef '.repeat(4))
+  // One cut name on a whole read.
+  const one = await formPage([element('a', {}, 'Fares'), long(1)]).outline()
+  assert.deepEqual([one.text.split('\n').at(-1), one.clipped, one.truncated], ['… 1 text cut short', 1, false])
+  // A cut read makes room for both lines, counts only the names it shows, and stays inside its bytes.
+  const cut = await formPage(Array.from({ length: 30 }, (_, i) => long(i + 1))).outline({ maxBytes: 1024 })
+  const tail = cut.text.split('\n').slice(-2)
+  assert.deepEqual([cut.truncated, tail[0], cut.clipped, cut.shown + Number(NOT_LISTED.exec(tail[1]!)![1])], [true, `… ${cut.shown} texts cut short`, cut.shown, 30])
+  assert.ok(cut.shown > 3 && Buffer.byteLength(cut.text) <= 1024, `${cut.shown} shown in ${Buffer.byteLength(cut.text)} bytes`)
+  // No name cut, no such line.
+  assert.equal((await formPage(timetable()).outline({ maxBytes: 600 })).text.split('\n').filter(line => line.startsWith('…')).length, 1)
+})
+
+test('the bytes of a page read: maxBytes 0 is the smallest budget, a read that fills its bytes exactly is whole, and a long role attribute hides nothing', async () => {
+  // As for a window: 0 is a number, and the smallest budget is 512 bytes. Only a read that names no size has 8192.
+  const tiny = await formPage(timetable()).outline({ maxBytes: 0 })
+  assert.deepEqual([tiny.truncated, Buffer.byteLength(tiny.text) <= 512, tiny.shown > 5], [true, true, true])
+  assert.ok(Buffer.byteLength((await formPage(timetable()).outline({ maxBytes: Number.NaN })).text) > 8000)
+
+  // Thirty sailings are more than the smallest budget. A budget of exactly their bytes holds them all, and one byte less does not.
+  const thirty = () => formPage(timetable().slice(0, 30))
+  const all = (await thirty().outline({ maxBytes: 65536 })).text
+  const exact = await thirty().outline({ maxBytes: Buffer.byteLength(all) })
+  assert.deepEqual([Buffer.byteLength(all) > 512, exact.truncated, exact.text === all], [true, false, true])
+  assert.equal((await thirty().outline({ maxBytes: Buffer.byteLength(all) - 1 })).truncated, true)
+
+  // One element cannot take the bytes of the rest: a role attribute is shown to 40 characters.
+  const odd = formPage([element('div', { role: 'x'.repeat(70_000) }, 'Odd'), ...timetable().slice(0, 5)])
+  assert.deepEqual((await odd.outline()).text.split('\n').slice(0, 2), [`${'x'.repeat(40)} "Odd" 10,10 200x24`, 'a "Sailing 1" 10,40 200x24'])
+  assert.deepEqual([(await odd.outline()).truncated, (await odd.outline()).shown], [false, 6])
+})
+
+test('an empty exact name names no element of a page', async () => {
+  const page = formPage([element('input', {}), element('a', {}, 'Fares')])
+  assert.deepEqual((await page.outline()).text.split('\n'), ['input "" 10,10 200x24', 'a "Fares" 10,40 200x24'])
+  assert.deepEqual([(await page.outline({ exactName: '' })).text, (await page.outline({ exactName: '' })).total], ['', 0])
 })
 
 test('a real page of 401 links and a button: the read is cut where it says, and a filter finds the rest', needsChrome, async () => {
@@ -1420,13 +1616,21 @@ test('a real page of 401 links and a button: the read is cut where it says, and 
       const result = await session.ax(agent, { window, ...options })
       const lines = result.text ? result.text.split('\n') : []
       const left = NOT_LISTED.exec(lines.at(-1) ?? '')
-      return { truncated: result.truncated, bytes: Buffer.byteLength(result.text), listed: left ? lines.length - 1 : lines.length, left: left ? Number(left[1]) : 0, names: lines.map(l => l.split('"')[1]), lines }
+      return { truncated: result.truncated, refs: result.refs, omitted: result.omitted, bytes: Buffer.byteLength(result.text), listed: left ? lines.length - 1 : lines.length, left: left ? Number(left[1]) : 0, names: lines.map(l => l.split('"')[1]), lines }
     }
     const usual = await read()
     assert.deepEqual([usual.truncated, usual.listed + usual.left, usual.names[0], usual.bytes <= 8192], [true, 404, 'Sailing 1', true])
     assert.ok(usual.listed > 100 && usual.left > 100, `${usual.listed} listed, ${usual.left} left`)
+    // The result counts what the text says: the lines it lists, and the elements its last line says it left out.
+    assert.deepEqual([usual.refs, usual.omitted], [usual.listed, usual.left])
     const whole = await read({ maxBytes: 65536 })
     assert.deepEqual([whole.truncated, whole.listed, whole.left, whole.names.slice(-3)], [false, 404, 0, ['Book', 'Morning', 'Morning']])
+    assert.deepEqual([whole.refs, whole.omitted], [404, undefined])
+    // The first link is in the viewport and the last is far below it, which its line says before its place.
+    assert.deepEqual([/ offscreen /.test(whole.lines[0]!), / offscreen \d+,\d+ \d+x\d+$/.test(whole.lines[400]!)], [false, true])
+    // A number is looked for in what an element says, never in where it is: every link here is 20 high.
+    assert.deepEqual((await read({ query: '20', maxBytes: 65536 })).names, [20, 120, ...Array.from({ length: 10 }, (_, i) => 200 + i), 220, 320].map(n => `Sailing ${n}`))
+    await assert.rejects(session.ax(agent, { window, query: 'x20', waitMs: 100 }), refusal('timeout'))
     // One element is one line, whatever its role attribute holds.
     assert.match(whole.lines.at(-2)!, /^tab list "Morning" /)
 
@@ -1439,5 +1643,33 @@ test('a real page of 401 links and a button: the read is cut where it says, and 
     await assert.rejects(session.ax(agent, { window, ref: 'e12' }), refusal('bad_request'))
     const waited = await session.ax(agent, { window, role: 'button', waitMs: 500 })
     assert.deepEqual([waited.text.split('"')[1], waited.truncated], ['Book', false])
+  } finally { await chrome.stop() }
+})
+
+test('a real page: a filter takes a name as it is typed and a role as a window read names it, and a number that names an element finds it', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    // The typographic characters are written as entities: the page is loaded from a URL that names no character set.
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title>
+      <h1>Timetable</h1><h4>Decks</h4>
+      <button type="button">Don&rsquo;t save</button> <a href="#wifi">Wi&#8209;Fi on board</a>
+      <input placeholder="Passenger"> <input type="checkbox" aria-label="Return trip"> <input type="radio" aria-label="Upper deck">
+      <input type="range" aria-label="Bikes" min="0" max="10" value="3"> <input type="submit" value="Book"> <textarea placeholder="Notes for this booking"></textarea>
+      <ferry-slider id="cars" role="slider" style="display:block;width:200px;height:24px"></ferry-slider>`)
+    await page.evaluate('document.getElementById("cars").value = 50; 0')
+    const names = (options: object = {}) => namesOf(page, options)
+    const dont = 'Don\u2019t save', wifi = 'Wi\u2011Fi on board'
+    assert.deepEqual(await names(), ['Timetable', dont, wifi, 'Passenger', 'Return trip', 'Upper deck', 'Bikes', 'Book', 'Notes for this booking', '50'])
+    // A straight quote and a plain hyphen find the typographic ones, in a search and in an exact name.
+    assert.deepEqual([await names({ query: "don't" }), await names({ exactName: "Don't save" }), await names({ query: 'wi-fi' }), await names({ exactName: 'Wi-Fi on board' })], [[dont], [dont], [wifi], [wifi]])
+    // A role in any case, with or without its prefix. A text field takes text, and the other inputs have their own roles.
+    for (const role of ['button', 'axbutton', 'AXButton']) assert.deepEqual(await names({ role }), [dont, 'Book'], role)
+    assert.deepEqual([await names({ role: 'AXHeading' }), await names({ role: 'textfield' }), await names({ role: 'checkbox' }), await names({ role: 'AXRadioButton' }), await names({ role: 'slider' })],
+      [['Timetable'], ['Passenger', 'Notes for this booking'], ['Return trip'], ['Upper deck'], ['Bikes', '50']])
+    // A target is aimed by the same role words: a heading by its tag, and text typed at a name goes to the field that
+    // takes text, not to the button of that name.
+    assert.deepEqual([(await page.locate({ name: 'Decks', role: 'AXHeading' }))?.tag, (await page.locate({ name: 'Book', role: 'textfield' }))?.tag, (await page.locate({ name: 'Book' }))?.tag], ['h4', 'textarea', 'input'])
+    // The number a read prints as the name of a control the page built is a name a target finds it by.
+    assert.deepEqual([(await page.locate({ name: '50' }))?.tag, (await page.locate({ name: '50' }))?.text], ['ferry-slider', '50'])
   } finally { await chrome.stop() }
 })

@@ -3844,7 +3844,7 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
   const two = { text: sailings.slice(0, 2).join('\n'), refs: 2 }
   assert.equal((exactAxTarget({ ...read, ...two, timedOut: true }, { window: 11, exactName: 'Book' }) as { message: string }).message, '2 or more elements are named "Book". Aim at one by its ref, or narrow by role.')
   assert.deepEqual(exactAxTarget({ ...read, ...two, window: 12 }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 2, truncated: false, candidates: sailings.slice(0, 2) } })
-  // A read that counted no element has no candidates, whatever text it holds: a page's outline is not a list of matches.
+  // A read that counted no element has no candidates, whatever text it holds.
   assert.deepEqual(exactAxTarget({ window: 11, truncated: false, refs: 0, text: 'e1 AXButton "Search"\ne2 AXLink "Fares"' }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 0, truncated: false } })
 })
 

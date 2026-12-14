@@ -5410,6 +5410,29 @@ test('a read says that its lines carry the state an element is in, and hands tho
   rt.session.close()
 })
 
+test('a read says how a page attached over DevTools is read, and its answer has the counts it names', async () => {
+  // What an agent on MCP is told of a page read. Each sentence is looked for, so that a merge cannot drop one unseen.
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  for (const words of [
+    'A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too.',
+    'Its lines have no ref (refs counts them) and say offscreen outside the viewport.',
+    'When it leaves elements out, truncated is true, omitted counts them and its last line says how many.',
+  ]) assert.ok(tool.description.includes(words), words)
+  const help = (await run('help')).out
+  for (const words of ['takes --query, --role, --exact-name and --max-bytes, in waits too. Its lines have no', 'ref (refs counts them) and say offscreen outside the viewport; omitted counts what', '--max-bytes left out']) assert.ok(help.includes(words), words)
+
+  // The tool's answer for a page whose script lists two of five elements.
+  const rt = await createRuntime({ helper: new ScriptedHelper(), policyPath: POLICY })
+  const page = rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.browser', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
+    evaluate: async () => ({ lines: ['a "Sailing 1" 10,10 200x24', 'a "Sailing 2" offscreen 10,640 200x24'], total: 5, cuts: [] }),
+    pageInfo: async () => ({ title: 'Timetable', url: 'https://timetable.example/' }), blocker: async () => undefined, viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
+  }))
+  const read = await callTool(rt, 'desktop_ax', { window: page }) as Record<string, any>
+  assert.deepEqual([read.refs, read.omitted, read.truncated], [2, 3, true])
+  assert.deepEqual(read.text.split('\n'), ['a "Sailing 1" 10,10 200x24', 'a "Sailing 2" offscreen 10,640 200x24', '… 3 more elements not listed; use query, role or exactName, or raise maxBytes'])
+  rt.session.close()
+})
+
 test('act on a named target that is not in view finds it past the visible part, scrolls it into view and says so', async () => {
   const line = 'e9 AXButton "Send order" press offscreen\n'
   const press = { act: 'press', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }
