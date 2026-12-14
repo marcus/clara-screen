@@ -83,7 +83,16 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
 
   func validateMenuItem(_ item: NSMenuItem) -> Bool {
-    item.action != #selector(checkForUpdates) || updater.canCheckForUpdates
+    if item.action == #selector(copySelection(_:)) {
+      return NSApp.target(forAction: #selector(NSText.copy(_:)), to: nil, from: item) != nil
+    }
+    return item.action != #selector(checkForUpdates) || updater.canCheckForUpdates
+  }
+
+  /// Copy goes through `Clipboard`, which keeps AppKit's write of the selection apart from an agent's paste on
+  /// another thread. When an agent's operation holds the board, nothing is copied and the Mac beeps.
+  @objc private func copySelection(_ sender: Any?) {
+    if !Clipboard.copySelection(from: sender) { NSSound.beep() }
   }
 
   @objc private func checkForUpdates() { updater.checkForUpdates() }
@@ -97,7 +106,7 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
     addAppCommands(to: submenu("Clara Screen"))
     let edit = submenu("Edit")
-    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Copy", action: #selector(copySelection(_:)), keyEquivalent: "c").target = self
     edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     let windows = submenu("Window")
     windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
