@@ -1912,7 +1912,7 @@ final class SafetyTests: XCTestCase {
        { self.mac.focusedSecure = { true }; return try self.act(.type, nil) { $0.text = "x" } }),
       ("a key with the keyboard in a password field", "secure_field", false, "nothing more was typed. Name the field you mean by its ref to type into it",
        { self.mac.focusedSecure = { true }; return try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("a") } }),
-      ("a read-only value", "not_settable", false, "nothing was written. Send key events instead: type or keys",
+      ("a read-only value", "not_settable", false, "nothing was written. Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it",
        { self.mac.setResult = .notSettable("AXValue"); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),
       ("a write the element does not take", "unsupported_action", false, "nothing was written. Use another target or value, or key events",
        { self.mac.setResult = .unsupported("AXError -25205"); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),

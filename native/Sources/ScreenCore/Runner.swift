@@ -2784,8 +2784,11 @@ public final class Runner<P: Platform> {
   }
 
   /// Throws for a write that did not certainly happen. One the app answered with an error after it was sent may have
-  /// landed, and says so as a reason: the same text sent another way, as keys, would be there twice.
-  private func write(_ r: AXOutcome, _ what: String) throws {
+  /// landed, and says so as a reason: the same text sent another way, as keys, would be there twice. `instead` is
+  /// what the refusal for a read-only value names in place of the write. The default is for text that was to be
+  /// added or cleared, which keys do; a set_value replaces what a control holds and names its own way
+  /// (ValueLadder.insteadOfWrite).
+  private func write(_ r: AXOutcome, _ what: String, instead: String = "Send key events instead: type or keys") throws {
     try refuseDenied(r)
     switch r {
     case .ok, .stillRunning: return
@@ -2793,7 +2796,7 @@ public final class Runner<P: Platform> {
     // came first), and the same call would be refused again, so it is not retryable. The reason says that nothing was
     // written, which leaves keys as a way in that sends nothing twice.
     case .unsupported(let why) where r.isNotSettable("AXValue"):
-      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. Send key events instead: type or keys",
+      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. \(instead)",
                         retryable: false, extra: ["reason": "not_settable"])
     // Not asked: the app did not answer whether the attribute can be written. Nothing is known about it and nothing
     // was sent, and the app may answer the next time, so this one may be sent again.
@@ -3093,7 +3096,7 @@ public final class Runner<P: Platform> {
         } else if case .unsupported = r, foreground, ways.contains(.keys) {
           continue   // not settable: with the window in front the keys carry it
         } else {
-          try write(r, "the value")
+          try write(r, "the value", instead: ValueLadder.insteadOfWrite(role: info.role, subrole: info.subrole, actions: info.actions, secure: info.secure))
         }
         last = readValue(e, info, wanted: text, since: was, looks: 5)
         try refuseLanding(last)
@@ -3134,14 +3137,22 @@ public final class Runner<P: Platform> {
           }
           d.left = true
           var typed = a; typed.op = .type
-          try focusForKeys(typed, w, e, info, start: start, foreground: foreground, d, &extra)
-          platform.pause(0.05)   // let WebKit re-validate Edit > Select All and Paste after taking focus
-          // What the field holds is selected, so that the paste, the keys or Delete replace it and nothing else.
-          if held?.isEmpty != true { selected = try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
-          else if !AXTree.textRoles.contains(info.role) {
-            // An empty stepper's field has nothing to select. The focus ladder above is for text fields, so what
-            // the app names as its focus is looked at here.
-            _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
+          do {
+            try focusForKeys(typed, w, e, info, start: start, foreground: foreground, d, &extra)
+            platform.pause(0.05)   // let WebKit re-validate Edit > Select All and Paste after taking focus
+            // What the field holds is selected, so that the paste, the keys or Delete replace it and nothing else.
+            if held?.isEmpty != true { selected = try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
+            else if !AXTree.textRoles.contains(info.role) {
+              // An empty stepper's field has nothing to select. The focus ladder above is for text fields, so what
+              // the app names as its focus is looked at here.
+              _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
+            }
+          } catch let kept as ScreenError where !repair && inWeb && kept.extra["reason"] as? String == "focus_elsewhere"
+                    && keyboardIsInPasswordField(of: w) {
+            // The keyboard stayed in a password field of the page. The refusal for any other element names method
+            // foreground, which for a value is the write first: that is stopped for the same password field. A
+            // repair keeps the refusal it had, which says that a write went before the keys were tried.
+            throw Self.keysBesidePassword(w, info, clicked: kept.extra["focus_click"] != nil)
           }
         } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0
                   && refused.extra["reason"] as? String != "secure_field" {
@@ -3188,6 +3199,13 @@ public final class Runner<P: Platform> {
     var keys = a; keys.op = .keys; keys.keys = [combo]
     try sendEvents(keys, w, element: e, globalPoint: point, start: start, foreground: true, d)
     return true
+  }
+
+  /// Whether the app names a password field of this window as its keyboard focus: what stops a value write into
+  /// a page (setValue), read the same way for the keys of one.
+  private func keyboardIsInPasswordField(of w: WindowInfo) -> Bool {
+    guard let other = platform.focusedElement(pid: w.pid), platform.elementWindowIDs(other).contains(w.id) else { return false }
+    return platform.info(other)?.secure == true
   }
 
   /// Text fields have just gone through focusForKeys. Give a stepper time to answer too.
@@ -3251,7 +3269,7 @@ public final class Runner<P: Platform> {
       if platform.selectionCovers(e) == true { return .selectAll }
       if look < 3 { platform.pause(0.03) }
     }
-    throw Self.selectionUnconfirmed(w, info, .unshown)
+    throw Self.selectionUnconfirmed(w, info, .unshown, appNamesIt: focus == .onField)
   }
 
   /// Selects what a text field holds through the field's own selection, for an app with no Select All to press.
