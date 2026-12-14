@@ -26,10 +26,12 @@ final class ClipboardTests: XCTestCase {
     put(1, .rtf, [1, 2])
     put(1, .html, [3, 4])
     put(2, .png, [5, 6])
+    // Written past AppKit: let it see both items before a test reads the board through it.
+    _ = board.settledItems { $0.count == 2 }
   }
 
   private func checkSeed(_ board: NSPasteboard) throws {
-    let items = try XCTUnwrap(board.pasteboardItems)
+    let items = try XCTUnwrap(board.settledItems { $0.count == 2 })
     XCTAssertEqual(items.count, 2)
     XCTAssertEqual(items.first?.types, [.rtf, .html])
     XCTAssertEqual(items.first?.data(forType: .rtf), Data([1, 2]))
@@ -90,7 +92,7 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(result.text, "delayed")
       XCTAssertEqual(result.restoration, .restored)
       XCTAssertEqual(calls, 1)
-      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
+      XCTAssertTrue(board.settledItems()?.isEmpty == true)
     }
   }
 
@@ -148,7 +150,7 @@ final class ClipboardTests: XCTestCase {
       guard case .failure(let failure) = result else { return XCTFail() }
       XCTAssertEqual(failure.code, .tooLarge)
       XCTAssertEqual(failure.restoration, .restored)
-      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
+      XCTAssertTrue(board.settledItems()?.isEmpty == true)
     }
   }
 

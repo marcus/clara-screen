@@ -661,7 +661,9 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (action === 'profiles') return { profiles: session.policy.profiles() }
       if (action === 'check') {
         if (!ACTION_CLASSES.includes(args.actionClass as ActionClass)) throw bad(`actionClass is one of ${ACTION_CLASSES.join(', ')}`)
-        return session.policy.evaluate({ caller: who, actionClass: args.actionClass as ActionClass, ...(typeof args.bundle === 'string' ? { bundle: args.bundle } : {}), ...(typeof args.userActive === 'boolean' ? { userActive: args.userActive } : {}) })
+        // Decided as the act would be: the session makes any act on one of the system's own prompts act.sensitive.
+        const actionClass = session.actionClassFor(args.actionClass as ActionClass, typeof args.bundle === 'string' ? args.bundle : undefined)
+        return session.policy.evaluate({ caller: who, actionClass, ...(typeof args.bundle === 'string' ? { bundle: args.bundle } : {}), ...(typeof args.userActive === 'boolean' ? { userActive: args.userActive } : {}) })
       }
       if (action !== 'show') throw bad('action is show, profiles or check')
       const binding = session.policy.profileFor(who)

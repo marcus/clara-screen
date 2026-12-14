@@ -44,7 +44,9 @@ test('known system prompts are blockers by bundle id, and ordinary windows are n
   const auth = blockerFromWindow({ window: 3, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: 'Installer wants to make changes' })
   assert.deepEqual(auth, { kind: 'auth_sheet', message: 'an authentication prompt is waiting for a password or Touch ID (SecurityAgent)', surface: 'local-macos', detectedBy: 'window_list', window: 3, app: 'SecurityAgent', bundle: 'com.apple.SecurityAgent', title: 'Installer wants to make changes' })
   assert.equal(blockerFromWindow({ bundle: 'com.apple.UserNotificationCenter' })?.kind, 'tcc_modal')
-  assert.equal(blockerFromWindow({ bundle: 'com.apple.CoreServicesUIAgent' })?.kind, 'verification_gate')
+  // Gatekeeper's prompts are CoreServicesUIAgent's, under the id its Info.plist reports. Ids nothing reports match nothing.
+  assert.equal(blockerFromWindow({ bundle: 'com.apple.coreservices.uiagent' })?.kind, 'verification_gate')
+  for (const unused of ['com.apple.CoreServicesUIAgent', 'com.apple.gatekeeper', 'com.apple.coreautha', 'com.apple.tccd']) assert.equal(blockerFromWindow({ bundle: unused }), undefined, unused)
   assert.equal(blockerFromWindow({ bundle: 'com.apple.loginwindow' }, 'tart-vm')?.surface, 'tart-vm')
   // A title that merely sounds like a prompt decides nothing.
   assert.equal(blockerFromWindow({ bundle: 'com.apple.Notes', title: 'Enter your password' }), undefined)

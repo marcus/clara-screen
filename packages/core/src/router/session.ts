@@ -16,11 +16,12 @@ import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
+import { BLOCKER_BUNDLE_IDS, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
 import { Leases } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
-import { PolicyEngine, refusalFor } from '../policy/index.ts'
+import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
 import { Shots, windowPoint } from '../shots.ts'
@@ -51,9 +52,9 @@ export interface SessionOptions {
   /** Whether the helper asks the person before it hands the foreground over. Unset leaves it to the helper. */
   promptForeground?: boolean
   /**
-   * Apps where every act is `act.sensitive`. Default: `SENSITIVE_BUNDLES`, the system's own password and
-   * authentication prompts. Starting an app is never sensitive on this account: `open` is a background or a
-   * foreground act, and an app a person wants asked about first is `prompt` in the policy's `bundles`.
+   * Apps where every act is `act.sensitive`, `open` and `quit` of the app included. Default: `SENSITIVE_BUNDLES`,
+   * the lock screen and the system's own password, consent and Gatekeeper prompts; a list given here replaces it.
+   * An app a person only wants to be asked about first is `prompt` in the policy's `bundles`.
    */
   sensitiveBundles?: readonly string[]
   /**
@@ -270,11 +271,13 @@ export interface AppLauncher {
 export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
 
 /**
- * The system's own password and Touch ID prompts. System Settings is not here: it is driven like any app, macOS
- * guards the settings that matter with its own authentication and privacy prompts, and a person who wants to be
+ * The lock screen and the system's own password, Touch ID, privacy consent and Gatekeeper prompts: every window
+ * that is reported as a blocker, taken from that table so the two cannot drift apart. A prompt that waits for a
+ * person is never one an agent answers unasked; reading it is not an act. System Settings is not here: it is
+ * driven like any app, macOS guards the settings that matter with these prompts, and a person who wants to be
  * asked first sets `"com.apple.systempreferences": "prompt"` in the policy's `bundles`.
  */
-export const SENSITIVE_BUNDLES: readonly string[] = ['com.apple.SecurityAgent', 'com.apple.LocalAuthentication.UIAgent']
+export const SENSITIVE_BUNDLES: readonly string[] = BLOCKER_BUNDLE_IDS
 const OPEN_SETTLE_MS = 350
 const OPEN_TIMEOUT_MS = 8_000
 const QUIT_TIMEOUT_MS = 3_000
@@ -422,7 +425,9 @@ export class DesktopSession {
   private record(event: string, caller: Caller, fields: { actionClass?: ActionClass; bundle?: string; effect?: string; reason?: string; detail?: Record<string, unknown> }): void {
     if (!this.audit) return
     try {
-      const done = this.audit.record({ at: this.now(), event, caller, ...fields })
+      // The trail names the class an act was decided under: sensitive for an app on the list, whichever class its caller names.
+      const actionClass = fields.actionClass && this.actionClassFor(fields.actionClass, fields.bundle)
+      const done = this.audit.record({ at: this.now(), event, caller, ...fields, ...(actionClass ? { actionClass } : {}) })
       if (done instanceof Promise) done.catch(() => {})
     } catch { /* the audit trail never breaks a call */ }
   }
@@ -445,12 +450,21 @@ export class DesktopSession {
       ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
     })
-    if (decision.effect !== 'allow') throw refusalFor(decision)
+    if (decision.effect === 'allow') return
+    const refusal = refusalFor(decision)
+    // An act refused on one of the system's own prompts names it: the prompt is why the act was sensitive, and it is a person's to answer.
+    // Opening or quitting such an app names no window (window 0), so there is no prompt to point at.
+    const blocker = actionClass === 'act.sensitive' && info?.window ? blockerFromWindow(info, this.registry.surface) : undefined
+    throw blocker ? new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, blocker } }) : refusal
+  }
+
+  /** The class an act on this app is decided under, for a preview as for the act: `act.sensitive` on a sensitive app, whatever was asked. */
+  actionClassFor(actionClass: ActionClass, bundle?: string): ActionClass {
+    return isActClass(actionClass) && bundle !== undefined && this.sensitive.has(bundle.toLowerCase()) ? 'act.sensitive' : actionClass
   }
 
   private actClass(info: WindowInfo, foreground: boolean, sensitive = false): ActionClass {
-    if (sensitive || (info.bundle && this.sensitive.has(info.bundle.toLowerCase()))) return 'act.sensitive'
-    return foreground ? 'act.foreground' : 'act.background'
+    return sensitive ? 'act.sensitive' : this.actionClassFor(foreground ? 'act.foreground' : 'act.background', info.bundle)
   }
 
   /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */
@@ -653,7 +667,7 @@ export class DesktopSession {
    * Starts an app and waits for a window of it to be listed. In the background unless `activate` is set, which is
    * a foreground act. The app's bundle id is found first, without starting it, so policy decides as it does for any
    * act on that app: a hidden or look-only app is refused before it runs, and one the policy file marks `prompt` is
-   * asked about. Starting an app is never `act.sensitive` because of which app it is.
+   * asked about. An app on the `sensitiveBundles` list, a system prompt's agent by default, is `act.sensitive`.
    *
    * An app that was not showing a window gets `openSettleMs` after its first one appears, and the list is read
    * again: a splash screen that closed is replaced by the window that followed it. `activated` is what was asked;
@@ -669,7 +683,7 @@ export class DesktopSession {
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
-    await this.authorize(caller, actionClass, { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
+    await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
     const started = this.now()
     const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app)
     // Only an app with no window yet can be showing a splash screen next.
@@ -724,6 +738,9 @@ export class DesktopSession {
    * The app is asked, never killed. One that stops to ask about unsaved changes is still there at the deadline:
    * `quit` is false, `timedOut` is set, and `windows` holds what it shows (the sheet, or the Save panel macOS runs
    * for it) so the caller can answer it. An app that was not running is `quit: true` at once.
+   *
+   * Quitting an app on the `sensitiveBundles` list is `act.sensitive`, as opening it is: the agent behind a system
+   * prompt is one by default, and quitting it would dismiss the prompt.
    */
   async quit(caller: Caller, request: QuitRequest): Promise<QuitResult> {
     const app = typeof request.app === 'string' ? request.app.trim() : ''
@@ -734,7 +751,7 @@ export class DesktopSession {
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
     const actionClass: ActionClass = 'act.background'
-    await this.authorize(caller, actionClass, { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `quit ${app}`)
+    await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `quit ${app}`)
     const started = this.now()
     // Without a launcher that can say whether the process runs, the app is there for as long as it shows a window.
     const read = async (): Promise<{ running?: boolean; windows: WindowInfo[] }> => {
