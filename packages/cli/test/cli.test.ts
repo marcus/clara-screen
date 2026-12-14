@@ -4123,6 +4123,74 @@ test('a click the helper saw change at its target carries a batch on, whatever e
   await rt.session.close()
 })
 
+test('keys with no target do not follow a click that left its control closed, and such a click is listed as unverified', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  // What the helper answers a click that it delivered and whose control still reads closed. Anything that painted
+  // in the window during its watch stands beside that as a change.
+  let reply: HelperReply = { method_used: 'ax', effect: 'changed', basis: ['window_pixels'], still_closed: true }
+  helper.act = f => f.act === 'keys' || f.act === 'type' ? { method_used: 'event', effect: 'unknown' } : reply
+  const click = { tool: 'desktop_act', args: { window: 11, act: 'click', target: 'ref:e3' } }
+  const routed = { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3', strategy: 'ax' } }
+  const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['down'] } }
+  const type = { tool: 'desktop_act', args: { window: 11, act: 'type', text: 'Harbour' } }
+  const followed = (): number => helper.of('act').filter(a => a.act === 'keys' || a.act === 'type').length
+  const batch = (steps: object[], extra: object = {}) => callTool(rt, 'desktop_batch', { steps, ...extra }) as Promise<any>
+  const closedOf = (result: any): unknown => result.stillClosed ?? result.detail?.stillClosed
+
+  // The smallest case: the click, then a key for the list it was to open. The list did not open, so the key would
+  // go to whatever has the keyboard. The batch ends at the click, by the rule alone or by the caller's own word.
+  for (const first of [click, routed]) {
+    for (const blind of [keys, type]) {
+      for (const required of [{}, { requireEffect: true }, { requireEffect: 'changed' }]) {
+        const label = `${first.tool} then ${blind.args.act} ${JSON.stringify(required)}`
+        const before = followed()
+        const stopped = await batch([{ ...first, ...required }, blind])
+        const step = stopped.results[0]
+        assert.deepEqual([stopped.ok, stopped.completed, stopped.failedAt, stopped.stopped, stopped.results.length, stopped.unverified, followed() - before],
+          [false, 0, 0, true, 1, undefined, 0], label)
+        assert.deepEqual([step.ok, closedOf(step.result), step.error.code, step.error.retryable, step.error.detail.stillClosed, step.error.detail.effect, step.error.detail.step],
+          [false, true, 'no_effect', false, true, 'changed', 0], label)
+        assert.equal(toolFailed('desktop_batch', stopped), true, label)
+      }
+    }
+  }
+  const stopped = await batch([click, keys])
+  assert.deepEqual(stopped.results[0].error.detail, { step: 0, effect: 'changed', required: 'not_no_effect', stillClosed: true, methodUsed: 'ax' })
+  assert.equal(stopped.results[0].error.message, 'steps[0] was delivered by ax and its control still reads closed: what else was seen to change does not show that it opened. The keys after it name no target and would go wherever the keyboard is. Look at the window first, or set requireEffect false on this step to let them follow.')
+
+  // With nothing else seen to change the helper says unknown beside it, which lets keys follow any other click.
+  reply = { method_used: 'event', effect: 'unknown', still_closed: true }
+  const noSign = await batch([click, keys])
+  assert.deepEqual([noSign.failedAt, noSign.results.length, noSign.results[0].error.detail], [0, 1, { step: 0, effect: 'unknown', required: 'not_no_effect', stillClosed: true, methodUsed: 'event' }])
+  assert.equal(noSign.results[0].error.message, 'steps[0] was delivered by event and its control still reads closed. The keys after it name no target and would go wherever the keyboard is. Look at the window first, or set requireEffect false on this step to let them follow.')
+  reply = { method_used: 'event', effect: 'unknown' }
+  const plain = await batch([click, keys])
+  assert.deepEqual([plain.ok, plain.completed], [true, 2], 'a click that says nothing of a closed control is judged as it was')
+
+  // A step that asks for no effect is taken at its word: the keys follow, and the click is listed as not verified,
+  // although its reply says that something changed.
+  reply = { method_used: 'ax', effect: 'changed', basis: ['window_pixels'], still_closed: true }
+  const sent = followed()
+  const waived = await batch([{ ...click, requireEffect: false }, keys])
+  assert.deepEqual([waived.ok, waived.completed, waived.unverified, followed() - sent], [true, 2, [0, 1], 1])
+  // Keys that name their target need nothing of the click, and neither does a batch that ends with it. The click
+  // is listed there too: what changed beside a control that still reads closed is not the click seen to work.
+  const aimed = await batch([click, { tool: 'desktop_act', args: { window: 11, act: 'type', text: '2.5', target: 'ref:e5' } }])
+  assert.deepEqual([aimed.ok, aimed.completed, aimed.unverified?.includes(0)], [true, 2, true])
+  for (const first of [click, routed]) {
+    for (const required of [{}, { requireEffect: true }, { requireEffect: 'changed' }]) {
+      const last = await batch([{ ...first, ...required }])
+      assert.deepEqual([last.ok, last.completed, last.unverified, closedOf(last.results[0].result)], [true, 1, [0], true], `${first.tool} ${JSON.stringify(required)}`)
+    }
+  }
+  // The same change beside a control that opened is the click seen to work.
+  reply = { method_used: 'ax', effect: 'changed', basis: ['window_pixels'] }
+  const opened = await batch([click, keys])
+  assert.deepEqual([opened.ok, opened.completed, opened.unverified], [true, 2, [1]])
+  await rt.session.close()
+})
+
 test('a state verb that found nothing to do says already with the state it read, and a batch does not take that for a miss', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

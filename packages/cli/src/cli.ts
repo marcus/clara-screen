@@ -207,13 +207,16 @@ Commands
                                         click or press before untargeted keys/type in that window stops on no_effect by default
                                         unless the step says already and focused: the field had the keyboard, where those keys go.
                                         already and selected still stops: a tab that was selected says nothing of where they go
+                                        a click that says stillClosed stops there too, whatever its effect: the control still reads
+                                        closed, so nothing shows where those keys would go
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
                                         or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
                                         --continue-on-error runs the steps after a failed one, except after input that went out and is not
                                         known to have done what was asked: delivery_unknown, wrong_field, or error inconclusive
-                                        ok covers delivery and checks. unverified lists steps without observed changes
+                                        ok covers delivery and checks. unverified lists steps without observed changes,
+                                        and clicks that said stillClosed
                                         a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent
