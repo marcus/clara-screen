@@ -41,7 +41,19 @@ Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an inten
 
 ## Choose in a dropdown
 
-`choose` brings a control to one of its options by the option's text. It works on a pop-up button, a page's `<select>`, a combo box and a list. `set_field` does not set a pop-up. Use `intent choose --window 123 --target "Deck" --text "Upper deck"`, or `{"verb":"choose","window":123,"target":"Deck","text":"Upper deck"}` over MCP. Both routes send one [helper action](../native/Sources/ScreenCore/ChooseOption.swift), which is also `act action --name choose --text "Upper deck" --target ref:e12`.
+`choose` brings a control to one of its options by the option's text. `set_field` does not set a pop-up. It acts only on a control that holds options:
+
+| Control | Role |
+| --- | --- |
+| A pop-up button. A page's `<select>` is one, and so is a button that a page gives a list or a menu | `AXPopUpButton` |
+| A menu button | `AXMenuButton` |
+| A combo box | `AXComboBox` |
+| A list itself: a list box, or the table or outline that an app draws one as | `AXList`, `AXTable`, `AXOutline` |
+| A text field, only by ref, and only where it names a list as its own or says whether it is expanded | `AXTextField`, `AXSearchField` |
+
+Anything else is refused as `bad_request` with `reason: not_a_dropdown` and the role that was found in `error.detail.role`. That happens before the window comes forward and before anything is sent, because a press on a button, a link or a checkbox is that control's own command. A name is resolved among dropdowns only. Where it fits several of one kind alike, or only things that hold no options, nothing is sent and the intent ends as `not_found`. `error.detail.candidates` then has the lines of what the name fits, each starting with a ref to aim at.
+
+Use `intent choose --window 123 --target "Deck" --text "Upper deck"`, or `{"verb":"choose","window":123,"target":"Deck","text":"Upper deck"}` over MCP. Both routes send one [helper action](../native/Sources/ScreenCore/ChooseOption.swift), which is also `act action --name choose --text "Upper deck" --target ref:e12`.
 
 The helper reads the control first. An option that is already chosen comes back with `already: true` and nothing is sent. The text is matched against what the control offers: exactly, then ignoring case and spacing, then as the one option that starts with it or contains it. Two matches are a `bad_request` that names the candidates. No match is `not_found` with up to 20 options in `error.detail.options`, and whatever the call opened is closed again first. After a choice the control is read back. `detail` has `chosen`, `valueAfter`, `verified`, `delivery` and, where a list had to open, `opened`. A choice that left the control showing its old value fails as `no_effect` and is not tried a second way. Read the window before choosing again.
 

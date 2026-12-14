@@ -12,6 +12,23 @@
 // background: it presses an item the control lists while closed, and otherwise answers needs_foreground.
 import Foundation
 
+// MARK: what choose acts on
+
+public enum OptionControl {
+  /// The roles choose acts on: the controls that hold options. A pop-up button (a page's select is one, and so is
+  /// a button that a page gives a list or a menu), a menu button, a combo box, and a list itself: a list box, or
+  /// the table or outline that an app draws one as. Anything else is refused before the first press: a press on
+  /// a button, a link or a checkbox is that control's own command, and no way of looking for options.
+  public static let roles: Set<String> = ["AXPopUpButton", "AXMenuButton", "AXComboBox", "AXList", "AXTable", "AXOutline"]
+  /// A text field holds options only where it says so: it names a list as its own (aria-controls, aria-owns) or
+  /// says whether it is expanded, as the text field inside an ARIA 1.0 combo box does.
+  public static let fieldRoles: Set<String> = ["AXTextField", "AXSearchField"]
+  /// The lists a text field can name as its own.
+  public static let listRoles: Set<String> = ["AXList", "AXMenu", "AXTable", "AXOutline", "AXGrid"]
+  /// How a refusal names what choose acts on.
+  public static let named = "a pop-up button, a menu button, a combo box or a list"
+}
+
 // MARK: the match rule
 
 public enum OptionMatch {
@@ -247,7 +264,7 @@ public enum OptionFlow {
 
 private let optionRoles: Set<String> = ["AXStaticText", "AXMenuItem", "AXRow", "AXCell", "AXGroup", "AXLink", "AXButton",
                                         "AXRadioButton", "AXCheckBox", "AXMenuItemCheckbox", "AXMenuItemRadio"]
-private let listRoles: Set<String> = ["AXList", "AXMenu", "AXTable", "AXOutline", "AXGrid"]
+private let listRoles = OptionControl.listRoles
 private let menuRoles: Set<String> = ["AXPopUpButton", "AXMenuButton", "AXComboBox"]
 
 /// A pop-up button, HTML select, combo box, list box or page-drawn dropdown, driven through accessibility.
@@ -627,6 +644,8 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   }
 
   func open() throws -> Bool {
+    // A list is the control and shows what it has: there is nothing to open, and a press on it would be a command.
+    if listRoles.contains(role) { return false }
     if tried { return true }
     if isOpen() { return sawMenu }
     guard let info = platform.info(element) else { return false }

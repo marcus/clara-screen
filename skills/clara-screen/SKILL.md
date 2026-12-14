@@ -24,6 +24,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 Use `desktop_intent` with `verb: "choose"`, the control as `target` and the option as `text` for a pop-up button, a page select, a combo box or a list. `set_field` does not set a pop-up, and pressing one in the background can open a menu that takes the keyboard of the whole desktop.
 
+- The target has to be a dropdown. A name that fits none, or several alike, ends as `not_found` with the lines it fits in `error.detail.candidates`: aim at one by its ref. A ref to anything else is a `bad_request` that names its role.
 - `detail.already` means the option was chosen before and nothing was sent. `detail.verified: false` means nobody saw the choice land: read the control before going on.
 - `not_found` lists what the control offers in `error.detail.options`. A `bad_request` names the options that all match. Send the full text of one.
 - A menu that has to open is left closed in the background and the intent moves to the foreground route. Check policy first, and check `tookFocus` and `focusRestored` afterwards.

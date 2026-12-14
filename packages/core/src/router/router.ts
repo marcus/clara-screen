@@ -7,6 +7,7 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
+import { choiceTarget } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
@@ -63,8 +64,6 @@ const STRATEGY_STEPS: Readonly<Record<Exclude<Strategy, 'auto'>, readonly RouteS
   ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], event: ['window_event'], foreground: ['foreground'],
 }
 const FIELD_ROLES = ['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield']
-/** What a name most likely means when something is to be chosen in it: the dropdown, before a label of the same name. */
-const CHOICE_ROLES = ['popupbutton', 'combobox', 'menubutton', 'list', 'table', 'outline', 'textfield', 'searchfield']
 
 const spec = (target: TargetInput): TargetSpec => typeof target === 'string' ? { name: target } : target && typeof target === 'object' ? target : {}
 const words = (t: TargetSpec): string | undefined => t.name ?? t.text
@@ -537,9 +536,12 @@ export class IntentRouter {
       step,
       skip: () => this.noHelper(window, step === 'ax' ? r.ax : r.foreground, step) ?? (named(t) ? undefined : { reason: `${step} needs a ref, a role or a name`, code: 'bad_request' }),
       run: async () => {
-        const ref = await this.axRef(window, t, { prefer: CHOICE_ROLES })
-        // Both routes look the same way, so one miss is the answer.
-        if (!ref) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
+        // Both routes look the same way, so one miss is the answer. A name that fits several dropdowns alike, or
+        // only things that hold no options, is not resolved by taking the first: nothing is sent.
+        const aim = await this.choiceRef(window, t)
+        if (!aim) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
+        if (!('ref' in aim)) return fail('not_found', aim.message, { terminal: true, detail: aim.detail })
+        const ref = aim.ref
         let result: ActResult
         try { result = await send(ref) } catch (thrown) { return this.chooseRefused(thrown, step, ref) }
         const outcome = this.acted(result, { ref, ...result.choice })
@@ -558,6 +560,15 @@ export class IntentRouter {
       ax: route('ax', ref => r.ax!.choose(window, ref, text, { ...lease, ...(intent.strategy === 'ax' ? { axOnly: true } : {}) })),
       foreground: route('foreground', ref => r.foreground!.send({ act: 'action', name: 'choose', window, target: { ref }, text, ...lease })),
     }
+  }
+
+  /** The dropdown a target means: its ref as given, or the one dropdown its name fits (see choiceTarget). */
+  private async choiceRef(window: number, t: TargetSpec): Promise<ReturnType<typeof choiceTarget>> {
+    if (t.ref) return { ref: t.ref }
+    const ax = this.registry.ax
+    if (!ax || !(words(t) || t.role)) return undefined
+    const query = { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }
+    return choiceTarget(await ax.findAll(window, query), query)
   }
 
   /**

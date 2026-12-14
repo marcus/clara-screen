@@ -114,6 +114,8 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.value_after === 'string' ? { valueAfter: message.value_after } : {}),
       ...(typeof message.took_focus === 'boolean' ? { tookFocus: message.took_focus } : {}),
       ...(typeof message.focus_restored === 'boolean' ? { focusRestored: message.focus_restored } : {}),
+      // A choose aimed at what holds no options: the role that was found.
+      ...(typeof message.role === 'string' ? { role: message.role } : {}),
     },
   })
 }

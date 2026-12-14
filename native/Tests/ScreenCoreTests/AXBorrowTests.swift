@@ -1238,6 +1238,93 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  /// What went out to the app or the desktop: an action, a write, a focus, an event, a window brought forward, the
+  /// cursor moved. Reads are not in it.
+  private func sends() -> [String] {
+    let out = ["perform ", "attr ", "focus ", "set ", "insert ", "replace-selection ", "select", "menu ", "paste ", "event", "fg-event", "activate ", "raise ", "warp", "glide "]
+    return mac.log.filter { line in out.contains { line.hasPrefix($0) } }
+  }
+
+  func testChooseIsRefusedOnWhatHoldsNoOptionsBeforeAnythingIsSent() throws {
+    // What a name leads to when no dropdown carries it. Each of these takes a press, a focus or a click as its own
+    // command: a button acts, a checkbox is ticked, a link is followed, a radio button in the middle of a group is
+    // what a click on the group lands on, and text typed into a field replaces what it held.
+    mac.nodes["text"] = NodeInfo(role: "AXStaticText", label: "Deck", frame: slot)
+    mac.nodes["link"] = NodeInfo(role: "AXLink", label: "Deck plan", actions: ["AXPress"], frame: slot)
+    mac.nodes["group"] = NodeInfo(role: "AXRadioGroup", label: "Deck", frame: CGRect(x: 150, y: 150, width: 300, height: 24))
+    for (i, name) in ["Main deck", "Upper deck", "Car deck"].enumerated() {
+      mac.nodes["group.\(i)"] = NodeInfo(role: "AXRadioButton", label: name, value: i == 0 ? "1" : "0", actions: ["AXPress"],
+                                         frame: CGRect(x: 150 + 100 * i, y: 150, width: 100, height: 24))
+      mac.parents["group.\(i)"] = "group"
+    }
+    mac.nodes["field"]!.label = "Notes"
+    mac.candidates = ["group.1", "group", "text", "field"].map { (element: $0, info: mac.nodes[$0]!, selectable: false, focusable: false, window: 7) }
+    mac.selectionResult = .ok
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+    try runner.setForegroundLease(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)), prompt: false)
+    let cases = [("ok", "button \"OK\""), ("box", "checkBox \"Wrap\""), ("radio", "radioButton \"Left\""), ("link", "link \"Deck plan\""),
+                 ("text", "staticText \"Deck\""), ("group", "radioGroup \"Deck\""), ("field", "textField \"Notes\""), ("row", "row"), ("tri", "disclosureTriangle")]
+    for (e, what) in cases {
+      for inFront in [false, true] {
+        mac.log = []; mac.posted = []
+        let refused = error { try self.choose(e, "Car deck") { if inFront { $0.method = .foreground } } }
+        XCTAssertEqual(refused?.code, .badRequest, e)
+        XCTAssertEqual(refused?.extra["reason"] as? String, "not_a_dropdown", e)
+        XCTAssertEqual(refused?.extra["role"] as? String, mac.nodes[e]!.role, "the refusal carries the role that was found")
+        XCTAssertEqual(refused?.retryable, false, e)
+        XCTAssertTrue(refused?.detail.contains(" is a \(what); nothing was sent") == true, refused?.detail ?? "")
+        XCTAssertTrue(refused?.detail.contains("a pop-up button, a menu button, a combo box or a list") == true, refused?.detail ?? "")
+        XCTAssertEqual(sends(), [], "\(e): nothing is pressed, focused, typed or clicked, and the window stays where it is")
+        XCTAssertTrue(mac.posted.isEmpty, e)
+      }
+    }
+    XCTAssertEqual(mac.values["field"], "abc", "the field keeps its text")
+    XCTAssertEqual(mac.values["box"], "0")
+  }
+
+  func testATextFieldHoldsOptionsOnlyWhereItNamesAListOrSaysWhetherItIsExpanded() throws {
+    // The text field inside an ARIA 1.0 combo box names the list as its own.
+    mac.nodes["port"] = NodeInfo(role: "AXTextField", label: "Port", value: "", frame: slot)
+    mac.values["port"] = ""
+    mac.nodes["ports"] = NodeInfo(role: "AXList")
+    mac.webArea = ["port"]
+    for (i, name) in ["Harbor", "Island"].enumerated() {
+      mac.nodes["ports.\(i)"] = NodeInfo(role: "AXStaticText", label: name, actions: ["AXPress"], frame: slot.offsetBy(dx: 0, dy: CGFloat(30 * (i + 1))))
+      mac.parents["ports.\(i)"] = "ports"
+    }
+    mac.linked["port"] = ["ports"]
+    mac.onPress = { [unowned self] e in if e == "ports.1" { mac.values["port"] = "Island" } }
+    let r = try choose("port", "Island")
+    XCTAssertEqual(r["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("ports.1"), 1)
+
+    // One that says whether it is expanded is taken for a dropdown too, whatever comes of looking in it.
+    mac.nodes["cabin"] = NodeInfo(role: "AXSearchField", label: "Cabin", value: "", frame: slot)
+    mac.values["cabin"] = ""
+    mac.states["cabin"] = AXState(expanded: false)
+    XCTAssertNotEqual(error { try self.choose("cabin", "Suite") }?.extra["reason"] as? String, "not_a_dropdown")
+
+    // A plain field is not one. Nothing is typed into it and it is not given the keyboard.
+    mac.log = []; mac.posted = []
+    let plain = error { try self.choose("field", "Island") }
+    XCTAssertEqual(plain?.extra["reason"] as? String, "not_a_dropdown")
+    XCTAssertEqual(plain?.extra["role"] as? String, "AXTextField")
+    XCTAssertEqual(sends(), [])
+    XCTAssertEqual(mac.values["field"], "abc")
+  }
+
+  func testAListIsTheControlItselfAndIsNeverOpened() {
+    // A list that shows no rows has nothing to open, and a press or a click on it would be the page's own command.
+    mac.nodes["extras"] = NodeInfo(role: "AXList", label: "Extras", actions: ["AXPress"], frame: slot)
+    mac.candidates = [(element: "extras", info: mac.nodes["extras"]!, selectable: false, focusable: false, window: 7)]
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+    mac.log = []
+    let e = error { try self.choose("extras", "Pet") }
+    XCTAssertNotNil(e)
+    XCTAssertEqual(sends().filter { !$0.hasPrefix("glide") }, [], "no press, no focus and no click on the list")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   func testAppActionsStillResolve() throws {
     mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", label: "Tab", actions: ["Name:Close Tab\nTarget:0x0\nSelector:(null)"], frame: mac.nodes["ok"]!.frame)
     _ = try verb("tab", "Close Tab")

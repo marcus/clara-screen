@@ -523,6 +523,11 @@ public final class Runner<P: Platform> {
     if a.confirm, !AXTree.confirmRoles.contains(elementInfo?.role ?? "") {
       throw ScreenError(.badRequest, "confirm needs a text field, combo box or stepper")
     }
+    // choose acts on a control that holds options and on nothing else. Said here, before the cursor moves, before
+    // the window comes forward and before anything is sent.
+    if a.op == .action, a.action.flatMap(Semantic.parse) == .choose, let element, let info = elementInfo {
+      try refuseUnlessItHoldsOptions(element, info, a.target)
+    }
     let globalPoint = try point(a.target, element: elementInfo, window: w)
     var plan = try Methods.choose(a, actions: elementInfo?.actions ?? [])
 
@@ -1976,6 +1981,26 @@ public final class Runner<P: Platform> {
     }
   }
 
+  /// choose is for a dropdown: one of OptionControl's roles, or a text field that names a list of its own or says
+  /// whether it is expanded. On anything else a press, a focus or a click would be that control's own command (a
+  /// button's action, a checkbox ticked, a link followed), so it is refused with the role that was found, and
+  /// nothing is sent.
+  private func refuseUnlessItHoldsOptions(_ e: P.Element, _ info: NodeInfo, _ target: Target?) throws {
+    if info.secure {
+      throw ScreenError(.failed, "choose does not act on a password field; nothing was done", retryable: false, extra: ["reason": "secure_field"])
+    }
+    if OptionControl.roles.contains(info.role) { return }
+    if OptionControl.fieldRoles.contains(info.role) {
+      if platform.state(e)?.expanded != nil { return }
+      if platform.linkedElements(e).contains(where: { OptionControl.listRoles.contains(self.platform.info($0)?.role ?? "") }) { return }
+    }
+    var what = "the target"
+    if case let .ref(r)? = target { what = r }
+    let name = info.label.isEmpty ? "" : " \"\(AXTree.clean(info.label, 40))\""
+    throw ScreenError(.badRequest, "choose acts on a control that holds options: \(OptionControl.named). \(what) is a \(AXTree.shortRole(info.role))\(name); nothing was sent",
+                      retryable: false, extra: ["reason": "not_a_dropdown", "role": info.role])
+  }
+
   /// What may lie over an element at a point and still leave a click there to the element: its text, its picture,
   /// a cell or a group that only lays it out.
   private static var passiveRoles: Set<String> { ["AXStaticText", "AXImage", "AXCell", "AXGroup", "AXLayoutArea", "AXUnknown"] }
@@ -1987,7 +2012,6 @@ public final class Runner<P: Platform> {
   private func runChoose(_ a: ActRequest, _ e: P.Element, _ info: NodeInfo, window w: WindowInfo, start: Date, foreground: Bool, _ d: Delivery)
       throws -> (effect: Effect, extra: JSON, sentEvents: Bool, menuReleased: Bool?) {
     let want = try OptionFlow.wanted(a.text)
-    if info.secure { throw ScreenError(.failed, "choose does not act on a password field; nothing was done", retryable: false, extra: ["reason": "secure_field"]) }
     let events = a.method != .ax
     /// Keys and clicks as their own acts, through the same guards. The counts of a type or keys act are not this
     /// verb's to report: its reply says how the option was chosen.

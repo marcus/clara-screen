@@ -414,6 +414,37 @@ test('choose brings a dropdown to an option with the helper\'s own verb, and tak
   assert.deepEqual([pinned.triedBackends, d.desktop.of('act').at(-1)!.method], [['foreground'], 'foreground'])
 })
 
+test('choose aims at a dropdown or at nothing: a name that fits no dropdown, or two alike, sends no act', async () => {
+  const run = async (lines: string[], target: string | { name?: string; role?: string; ref?: string } = 'Deck') => {
+    const { desktop, router } = setup()
+    desktop.tree = [TREE, ...lines.map(l => '  ' + l)].join('\n')
+    desktop.onAct = () => chose()
+    const result = await router.choose(MAIL, target, 'Car deck')
+    return { result, acts: desktop.of('act') }
+  }
+  // What the name used to be resolved to when no dropdown carried it: the first match, which was then pressed.
+  for (const line of ['e9 AXCheckBox "Deck chair" press', 'e9 AXLink "Deck plan" press', 'e9 AXRadioButton "Main deck" press', 'e9 AXButton "Deck" press', 'e9 AXStaticText "Deck"', 'e9 AXTextField "Deck" value=""']) {
+    const { result, acts } = await run([line])
+    assert.deepEqual([result.ok, result.error?.code, result.triedBackends, acts.length], [false, 'not_found', ['ax'], 0], line)
+    assert.match(result.error!.message, /^Nothing that matches "Deck" holds options: choose acts on a pop-up button, a menu button, a combo box or a list\./)
+    assert.deepEqual(result.error?.detail, { matches: 1, candidates: [line] }, 'what the name fits comes back, each line starting with a ref')
+  }
+  // Two dropdowns of one kind that the name fits alike: the first is not taken for the one that was meant.
+  const twins = await run(['e9 AXPopUpButton "Deck" value="Main deck" press', 'e10 AXStaticText "Deck"', 'e11 AXPopUpButton "Deck" value="Car deck" press'])
+  assert.deepEqual([twins.result.ok, twins.result.error?.code, twins.result.triedBackends, twins.acts.length], [false, 'not_found', ['ax'], 0])
+  assert.equal(twins.result.error?.message, '2 AXPopUpButton elements match "Deck". Aim at one by its ref.')
+  assert.deepEqual(twins.result.error?.detail, { matches: 2, candidates: ['e9 AXPopUpButton "Deck" value="Main deck" press', 'e11 AXPopUpButton "Deck" value="Car deck" press'] })
+  // By its ref either one is chosen in.
+  const byRef = await run(['e9 AXPopUpButton "Deck" value="Main deck" press', 'e11 AXPopUpButton "Deck" value="Car deck" press'], { ref: 'e11' })
+  assert.deepEqual([byRef.result.ok, byRef.acts.map(a => a.target)], [true, [{ ref: 'e11' }]])
+  // A ref is handed to the helper as it is. What it points at is the helper's to judge, and it refuses before a press.
+  const { desktop, router } = setup()
+  desktop.tree = TREE
+  desktop.onAct = () => { throw new ScreenRefusal('bad_request', 'choose acts on a control that holds options: a pop-up button, a menu button, a combo box or a list. e3 is a button "Save"; nothing was sent', { retryable: false, detail: { helper: true, helperCode: 'bad_request', reason: 'not_a_dropdown', role: 'AXButton' } }) }
+  const button = await router.choose(MAIL, { ref: 'e3' }, 'Car deck')
+  assert.deepEqual([button.ok, button.error?.code, button.error?.detail?.role, button.triedBackends, desktop.of('act').length], [false, 'bad_request', 'AXButton', ['ax'], 1])
+})
+
 test('choose stops where the option is not there, is not one option, or was pressed and nothing moved', async () => {
   const run = async (onAct: (f: Record<string, any>) => HelperReply, text = 'Lower') => {
     const { desktop, router } = setup()
