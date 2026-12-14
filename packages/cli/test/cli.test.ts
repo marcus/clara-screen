@@ -1592,6 +1592,8 @@ test('windows --lines says each window on a line with what it is picked by, and 
   for (const option of ['--lines', '--no-system-chrome']) assert.ok(help.includes(option), option)
   const schema = TOOLS.find(t => t.name === 'desktop_windows')!.inputSchema as { properties: Record<string, { type: string }> }
   assert.deepEqual([schema.properties.lines?.type, schema.properties.systemChrome?.type], ['boolean', 'boolean'])
+  // The schema goes to every client on every connection, and keeps to what the option is. The legend of a line is in the help.
+  assert.ok(JSON.stringify(schema.properties.lines).length < 140 && !/minimized|display N/.test(JSON.stringify(schema.properties.lines)))
 
   const { helper, rt } = await runtime()
   const desk = { pid: 5300, bundle: 'com.example.ferrydesk', app: 'Ferry Desk', display: 1, front: false, minimized: false, onscreen: true }
