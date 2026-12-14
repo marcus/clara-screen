@@ -158,8 +158,10 @@ export function countCutTexts(text: string): number {
  * control that outranks every exact match on 1 or 2: `AXButton "Mix (2) Playlist"` is what `Mix (2)` means when the
  * only exact match is the row around it. Ties keep the tree's order, so the result is the same every time.
  *
- * The title bar's own buttons are no match while anything else is one. Every titled window has them, so a `Close`
- * in the window would never be the only one, and `close` would be the exact name that hides `Close Tab`.
+ * The title bar's own buttons give way to a match that is as good as they are by 1 to 3, and to nothing less. Every
+ * titled window has them, so a `Close` button in the window would never be the only one: beside it the title bar's
+ * is no match. A label that only holds the word, or a text of that name where the button is a control, is less
+ * than the button of that very name and does not set it aside: `Close` beside `Close Tab` is the window's own.
  */
 export function matchAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions = {}): AxNode[] {
   return rankAxNodes(nodes, query, options).map(r => r.node)
@@ -264,9 +266,14 @@ function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchO
     return { node, index, exact, tier: t, top: t === 0 ? surface : 0, surface }
   }
   type Ranked = ReturnType<typeof rank>
-  const order = (a: Ranked, b: Ranked): number => b.top - a.top || a.tier - b.tier || Number(b.exact) - Number(a.exact) || b.surface - a.surface || a.index - b.index
-  // What matched in the window itself, or failing that the title bar's own buttons.
-  const inWindow = (matched: Ranked[]): Ranked[] => { const inside = matched.filter(r => !r.node.titleBar); return inside.length ? inside : matched }
+  // How good a match is, apart from where the tree lists it.
+  const standing = (a: Ranked, b: Ranked): number => b.top - a.top || a.tier - b.tier || Number(b.exact) - Number(a.exact) || b.surface - a.surface
+  const order = (a: Ranked, b: Ranked): number => standing(a, b) || a.index - b.index
+  // What matched in the window itself, and the title bar's own buttons where nothing there is as good a match.
+  const inWindow = (matched: Ranked[]): Ranked[] => {
+    const inside = matched.filter(r => !r.node.titleBar)
+    return matched.filter(r => !r.node.titleBar || !inside.some(other => standing(other, r) <= 0))
+  }
   if (!want) return role ? inWindow(pool.map((n, i) => rank(n, i, true))).sort(order) : []
   const ranked = inWindow(pool.flatMap((n, i) => has(n, s => s === want) ? [rank(n, i, true)] : has(n, s => s.includes(want)) ? [rank(n, i, false)] : [])).sort(order)
   const best = ranked.find(r => r.exact)
@@ -561,9 +568,12 @@ export class AxBackend implements CapabilityBackend {
    * answer in view stands as it was, and what merely holds the words out of view counts only when nothing in view
    * matched at all. An exact match in view is the target, and nothing is read past it.
    *
-   * The title bar's own buttons are in view in every window, and they are a match only when nothing else in the
-   * window is (see matchAxNodes). So when they are all that matched in view, the name is looked for past it as if
-   * nothing had: a `Close` button further down the window is what `Close` means, and not the window's own.
+   * The title bar's own buttons are in view in every window, and they give way to a match that is as good as they
+   * are (see matchAxNodes). So when they are all that matched in view, the name is looked for past it too, exact
+   * or not: a `Close` button further down the window is what `Close` means, and not the window's own. What is found
+   * there is ranked together with them, since a read that was cut may not list them, and takes their place by the
+   * rule above, where it has that very name. A link below the fold that only holds the word does not, and neither
+   * does a text of that name.
    *
    * A read that was cut at its byte budget, or ran out of time, lists some of what matches: the count of several
    * alike says `or more`, and `truncated` is set.
@@ -576,8 +586,11 @@ export class AxBackend implements CapabilityBackend {
     let alike = best(inView.found), truncated = inView.truncated
     const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
     if (options.offscreen && inView.past && (!exact(alike) || titleBar)) {
-      const past = await inView.past(), there = best(past.found)
-      if (!alike.length || exact(there) || (titleBar && there.some(n => !n.titleBar))) { alike = there; truncated = past.truncated }
+      const past = await inView.past()
+      // A read past the view lists the title bar last, and one that was cut may not have got as far. Its buttons
+      // that matched in view are ranked with what was found there, whether or not that read lists them.
+      const there = best(titleBar ? [...past.found, ...alike] : past.found)
+      if (!alike.length || exact(there)) { alike = there; truncated = past.truncated }
     }
     const first = alike[0], words = query.name ?? query.text
     if (!first) return undefined
