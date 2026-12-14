@@ -1265,6 +1265,12 @@ test('windows keeps the titles that hold the words, whatever their case, and wai
     await assert.rejects(callTool(dark, 'desktop_windows', args), (e: any) => e.code === 'no_grant' && e.detail.grant === 'screen_recording', JSON.stringify(args))
   }
   assert.deepEqual(numbers(await callTool(dark, 'desktop_windows', { app: 'Mail', waitMs: 0 }) as { windows: { window: number }[] }), [11], 'a wait by app needs no title')
+  // A wait for an app's windows to go does. The helper lists a window that is off screen (its app hidden, another
+  // Space) only when it has a title, so without titles a hidden app's windows drop out of the list: not gone.
+  untitled.calls = []
+  const blind = await refusal(callTool(dark, 'desktop_windows', { app: 'Mail', gone: true, waitMs: 5000 }))
+  assert.deepEqual([blind.code, blind.detail, untitled.of('windows').length], ['no_grant', { grant: 'screen_recording' }, 0])
+  assert.match(blind.message, /hidden/)
   await dark.session.close()
 
   // From the command line the exit status says whether the window came.
@@ -1597,6 +1603,14 @@ test('a gone wait that has not seen its match goes on looking for a second befor
   const absent = await refusal(windows({ app: 'Mail', titleContains: 'order form', waitMs: 2000 }))
   assert.deepEqual([absent.code, absent.detail], ['timeout', { waitedMs: 2000, windows: [] }])
 
+  // The Screen Recording grant goes during a gone wait: titles stop coming, and with them the windows of a hidden
+  // app. The wait ends on that, not on a list it can no longer trust.
+  helper.extraWindows = [form]
+  const granted = helper.state.bind(helper)
+  setTimeout(() => { helper.state = () => ({ ...granted(), hello: { grants: { ax: true, screen: false } } }); helper.extraWindows = [] }, 400)
+  const dark = await refusal(windows({ app: 'Mail', gone: true, waitMs: 8000 }))
+  assert.deepEqual([dark.code, dark.detail], ['no_grant', { grant: 'screen_recording' }])
+  helper.state = granted
   // In a batch: a key, the wait, a key. The status shows 400 ms after the first key and stays 2 s. The second key
   // goes out when the status has gone, not before it showed.
   const sent: number[] = []

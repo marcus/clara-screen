@@ -695,6 +695,12 @@ export class DesktopSession {
     let seen = false
     for (;;) {
       if (signal?.aborted) throw cancelledWait({ waitedMs: elapsed() })
+      // The helper lists a window that is off screen (its app hidden, another Space) only when it has a title, and
+      // the window server gives titles only with the Screen Recording grant. Without it the windows of an app that
+      // was hidden drop out of the list, which is not gone. Asked before every look: a grant can go during a wait.
+      if (gone && this.registry.helper?.port.state().hello?.grants?.screen === false) {
+        throw new ScreenRefusal('no_grant', 'A wait for windows to go needs the Screen Recording grant: without it the helper reads no window title, and it lists the windows of a hidden app, or of another Space, only by their titles. They would read as gone. Grant it, or check another way.', { detail: { grant: 'screen_recording' } })
+      }
       const began = this.now()
       // A host of pages alone has no helper to ask. Anywhere else its windows are part of the answer.
       const windows = await this.matchingWindows(caller, filter, this.registry.surface !== 'headless-cdp')
