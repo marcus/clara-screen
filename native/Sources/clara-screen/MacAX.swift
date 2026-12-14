@@ -509,8 +509,6 @@ enum AX {
     }
   }
 
-  private static let pasteLock = NSLock()
-
   /// Same as MenuAX, but marks items enabled so MenuShortcuts.find can check whether a shortcut exists at all
   /// before putting transient string data on the pasteboard (when the clipboard is empty or holds non-text data,
   /// AppKit/WebKit disables Edit > Paste until plain text is present).
@@ -552,28 +550,7 @@ enum AX {
 
   /// Give the application time to read the temporary text after a delivered or uncertain press.
   static func pasteText(_ text: String, on pb: NSPasteboard, pressPaste: () -> String?) -> String? {
-    pasteLock.withLock {
-      let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
-        item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
-      }.filter { !$0.isEmpty }
-      pb.clearContents()
-      pb.setString(text, forType: .string)
-      pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-      let written = pb.changeCount
-      let path = pressPaste()
-      if path != nil { Thread.sleep(forTimeInterval: 0.12) }
-      // Remove our temporary text even if Paste stayed disabled or the clipboard started empty.
-      if pb.changeCount == written {
-        pb.clearContents()
-        let items: [NSPasteboardItem] = saved.map { pairs in
-          let item = NSPasteboardItem()
-          for (t, d) in pairs { item.setData(d, forType: t) }
-          return item
-        }
-        if !items.isEmpty { pb.writeObjects(items) }
-      }
-      return path
-    }
+    try? Clipboard(on: pb).paste(text, pressPaste: pressPaste).get().path
   }
 
   /// One element in full for a ref-scoped read: untruncated value (capped), selected text and both frames.

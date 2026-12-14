@@ -1,0 +1,201 @@
+import AppKit
+
+/// All operations are synchronous. Only Content.text can carry clipboard text.
+/// The caller owns action policy and delivery, including any Runner error details.
+struct Clipboard {
+  enum Restoration: String {
+    case unchanged, restored, skippedChanged, failed, notRequested
+  }
+
+  enum Code: String, Error {
+    case busy, accessDenied, unreadable, tooLarge, changed, sendFailed, timeout, writeFailed, restoreFailed
+  }
+
+  struct Failure: Error {
+    let code: Code
+    let restoration: Restoration
+
+    init(_ code: Code, _ restoration: Restoration = .unchanged) {
+      self.code = code
+      self.restoration = restoration
+    }
+  }
+
+  struct Content {
+    let text: String?
+    let types: [String]?
+    let restoration: Restoration
+  }
+
+  // A Copy callback can enter Runner while another Runner operation tries to paste.
+  // Never wait for this lock, including on reentry from the same thread.
+  private static let gate = NSLock()
+  private let board: NSPasteboard
+  private let maxBytes: Int
+  private let pause: () -> Void
+
+  init(on board: NSPasteboard = .general, maxBytes: Int = 8 * 1024 * 1024,
+       pause: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.01) }) {
+    self.board = board
+    self.maxBytes = min(max(maxBytes, 0), 8 * 1024 * 1024)
+    self.pause = pause
+  }
+
+  private var canRead: Bool {
+    if #available(macOS 15.4, *), board.name == .general {
+      return board.accessBehavior == .alwaysAllow
+    }
+    return true
+  }
+
+  func read(includeTypes: Bool = false) -> Result<Content, Failure> {
+    guard Self.gate.try() else { return .failure(Failure(.busy)) }
+    defer { Self.gate.unlock() }
+    guard canRead else { return .failure(Failure(.accessDenied)) }
+    let count = board.changeCount
+    let result = contents(includeTypes: includeTypes)
+    guard board.changeCount == count else { return .failure(Failure(.changed, .skippedChanged)) }
+    return result.mapError { Failure($0) }
+  }
+
+  /// Intentional replacement. No read access to the previous contents is required.
+  func write(_ text: String) -> Result<Void, Failure> {
+    guard Self.gate.try() else { return .failure(Failure(.busy)) }
+    defer { Self.gate.unlock() }
+    guard text.utf8.count <= maxBytes else { return .failure(Failure(.tooLarge)) }
+    let count = board.declareTypes([.string], owner: nil)
+    guard board.changeCount == count, board.setString(text, forType: .string),
+          board.changeCount == count else { return .failure(Failure(.writeFailed, .notRequested)) }
+    return .success(())
+  }
+
+  /// Send once after preflight. A throw means delivery cannot be attributed, so
+  /// never read or roll back a coincident change in that case.
+  func copy(includeTypes: Bool = false, timeoutMs: Int = 500,
+            sendCopy: () throws -> Void) -> Result<Content, Failure> {
+    guard Self.gate.try() else { return .failure(Failure(.busy)) }
+    defer { Self.gate.unlock() }
+    guard canRead else { return .failure(Failure(.accessDenied)) }
+    let original = board.changeCount
+    let saved: [NSPasteboardItem]
+    switch snapshot() {
+    case .failure(let code): return .failure(Failure(code))
+    case .success(let items): saved = items
+    }
+    guard board.changeCount == original else { return .failure(Failure(.changed, .skippedChanged)) }
+    do { try sendCopy() } catch {
+      return .failure(Failure(.sendFailed, board.changeCount == original ? .unchanged : .skippedChanged))
+    }
+
+    // AppKit can advance the count multiple times during a single Copy. Pin
+    // the first different value observed and never follow a later generation.
+    let deadline = ContinuousClock.now + .milliseconds(min(max(timeoutMs, 0), 2000))
+    var observed = board.changeCount
+    while observed == original && ContinuousClock.now < deadline {
+      pause()
+      observed = board.changeCount
+    }
+    guard observed != original else { return .failure(Failure(.timeout)) }
+    pause() // Give the owner a chance to finish supplying the declared data.
+    guard board.changeCount == observed else { return .failure(Failure(.changed, .skippedChanged)) }
+    let result = contents(includeTypes: includeTypes)
+    let status = restore(saved, replacing: observed)
+    guard status != .skippedChanged else { return .failure(Failure(.changed, status)) }
+    switch result {
+    case .failure(let code): return .failure(Failure(code, status))
+    case .success(let value):
+      guard status == .restored else { return .failure(Failure(.restoreFailed, status)) }
+      return .success(Content(text: value.text, types: value.types, restoration: status))
+    }
+  }
+
+  struct Paste {
+    let path: String?
+    let restoration: Restoration
+  }
+
+  func paste(_ text: String, pressPaste: () -> String?) -> Result<Paste, Failure> {
+    guard Self.gate.try() else { return .failure(Failure(.busy)) }
+    defer { Self.gate.unlock() }
+    guard canRead else { return .failure(Failure(.accessDenied)) }
+    guard text.utf8.count <= maxBytes else { return .failure(Failure(.tooLarge)) }
+    let original = board.changeCount
+    let saved: [NSPasteboardItem]
+    switch snapshot() {
+    case .failure(let code): return .failure(Failure(code))
+    case .success(let items): saved = items
+    }
+    guard board.changeCount == original else { return .failure(Failure(.changed, .skippedChanged)) }
+    let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    let count = board.declareTypes([.string, transient], owner: nil)
+    guard board.changeCount == count, board.setData(Data(), forType: transient),
+          board.changeCount == count, board.setString(text, forType: .string),
+          board.changeCount == count else {
+      return .failure(Failure(.writeFailed, restore(saved, replacing: count)))
+    }
+    let path = pressPaste()
+    // Preserve the delivery result even if cleanup fails. Retrying could paste twice.
+    if path != nil { Thread.sleep(forTimeInterval: 0.12) }
+    return .success(Paste(path: path, restoration: restore(saved, replacing: count)))
+  }
+
+  private func contents(includeTypes: Bool) -> Result<Content, Code> {
+    guard let items = board.pasteboardItems else { return .failure(.unreadable) }
+    var types = [String]()
+    var seen = Set<String>()
+    var typeBudget = 64 * 1024
+    var textBudget = maxBytes
+    var strings = [String]()
+    for item in items {
+      if includeTypes {
+        for type in item.types where seen.insert(type.rawValue).inserted {
+          typeBudget -= type.rawValue.utf8.count + 1
+          guard typeBudget >= 0 else { return .failure(.tooLarge) }
+          types.append(type.rawValue)
+        }
+      }
+      guard item.types.contains(.string) else { continue }
+      guard let string = item.string(forType: .string) else { return .failure(.unreadable) }
+      textBudget -= string.utf8.count + (strings.isEmpty ? 0 : 1)
+      guard textBudget >= 0 else { return .failure(.tooLarge) }
+      strings.append(string)
+    }
+    return .success(Content(text: strings.isEmpty ? nil : strings.joined(separator: "\n"),
+                            types: includeTypes ? types : nil, restoration: .notRequested))
+  }
+
+  /// Materialize every representation into fresh writable items before mutation.
+  /// AppKit exposes no size preflight for an individual promised representation.
+  private func snapshot() -> Result<[NSPasteboardItem], Code> {
+    guard let items = board.pasteboardItems else { return .failure(.unreadable) }
+    var saved = [NSPasteboardItem]()
+    var remaining = maxBytes
+    var typeBudget = 64 * 1024
+    for item in items {
+      let types = item.types
+      guard !types.isEmpty else { return .failure(.unreadable) }
+      let clone = NSPasteboardItem()
+      for type in types {
+        typeBudget -= type.rawValue.utf8.count + 1
+        guard typeBudget >= 0 else { return .failure(.tooLarge) }
+        guard let data = item.data(forType: type) else { return .failure(.unreadable) }
+        remaining -= data.count
+        guard remaining >= 0 else { return .failure(.tooLarge) }
+        guard clone.setData(data, forType: type) else { return .failure(.unreadable) }
+      }
+      guard clone.types == types else { return .failure(.unreadable) }
+      saved.append(clone)
+    }
+    return .success(saved)
+  }
+
+  private func restore(_ saved: [NSPasteboardItem], replacing count: Int) -> Restoration {
+    // NSPasteboard has no atomic compare-and-clear. Check immediately before
+    // clearing and again before writing, using the generation returned by AppKit.
+    guard board.changeCount == count else { return .skippedChanged }
+    let cleared = board.clearContents()
+    guard board.changeCount == cleared else { return .skippedChanged }
+    if saved.isEmpty { return .restored }
+    return board.writeObjects(saved) ? .restored : .failed
+  }
+}
