@@ -723,7 +723,13 @@ test('read-text gives the CLI, MCP, the API and a batch step the same lines, and
   // The shot rides in the crop: there is no flag or argument of its own to forget or to give without one.
   const flag = await run('read-text', '--window', '11', '--shot', 'shot_a1', ...OFF)
   assert.deepEqual([flag.code, /--shot/.test(flag.err)], [2, true])
-  assert.ok((await run('help')).out.includes('read-text --window N [--crop x,y,w,h]\n'))
+  assert.ok((await run('help')).out.includes('read-text --window N [--crop x,y,w,h] [--languages ja-JP,ko-KR]\n'))
+  // Languages are a list of names, and a flag without one is said, not skipped.
+  assert.deepEqual(toolCall(['read-text'], { window: '11', languages: 'ja-JP, ko-KR' }).args, { window: 11, languages: ['ja-JP', 'ko-KR'] })
+  for (const names of [',', '', ' , ']) {
+    const none = await run('read-text', '--window', '11', '--languages', names, ...OFF)
+    assert.deepEqual([none.code, /--languages needs language names such as ja-JP,ko-KR/.test(none.err)], [2, true], JSON.stringify(names))
+  }
 
   const auditPath = join(scratch, 'read-text-audit')
   const { helper, rt } = await runtime({ auditPath })
@@ -741,8 +747,10 @@ test('read-text gives the CLI, MCP, the API and a batch step the same lines, and
   const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_read_text', args: { window: 11, crop: { x: 0, y: 0, w: 400, h: 60 } } }] }) as { ok: boolean; results: { ok: boolean; result: { lines: unknown } }[] }
   assert.deepEqual([batch.ok, batch.results[0]!.result.lines], [true, TIMETABLE])
   assert.deepEqual([helper.of('read_text').length, helper.of('capture').length], [4, 0])
+  assert.equal('languages' in asked, false, 'nothing is said about languages unless the caller says it')
 
-  for (const bad of [{ crop: [1, 2, 3, 4] }, { crop: { x: 0, y: 0, width: 0, height: 5 } }, { shot: 'shot_a1' }, { crop: { shot: '', x: 0, y: 0, width: 5, height: 5 } }, { crop: { shot: 7, x: 0, y: 0, width: 5, height: 5 } }]) {
+  for (const bad of [{ crop: [1, 2, 3, 4] }, { crop: { x: 0, y: 0, width: 0, height: 5 } }, { shot: 'shot_a1' }, { crop: { shot: '', x: 0, y: 0, width: 5, height: 5 } }, { crop: { shot: 7, x: 0, y: 0, width: 5, height: 5 } },
+    { languages: [] }, { languages: 'ja-JP' }, { languages: ['ja-JP', ' '] }, { languages: [7] }, { languages: Array.from({ length: 9 }, () => 'ja-JP') }]) {
     await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, ...bad }), refusedAs('bad_request'), JSON.stringify(bad))
   }
   await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, crop: 'shot:shot_none:0,0,5,5' }), refusedAs('no_shot'))
@@ -752,6 +760,22 @@ test('read-text gives the CLI, MCP, the API and a batch step the same lines, and
   const read = audit.trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event === 'screen.read_text')
   assert.deepEqual(read.map(entry => [entry.actionClass, entry.bundle, entry.effect, entry.detail]), Array.from({ length: 4 }, () => ['observe.pixels', 'com.apple.Mail', 'ok', { window: 11, lines: 2 }]))
   assert.doesNotMatch(audit, /Harbour|07:40/)
+})
+
+test('read-text passes the languages to expect to the helper, and its word on one it does not know back to the caller', async t => {
+  const { helper, rt } = await runtime()
+  t.after(() => rt.session.close())
+  await callTool(rt, 'desktop_read_text', { window: 11, languages: ['ja-JP', ' ko-KR '] })
+  assert.deepEqual(helper.of('read_text').at(-1)!.languages, ['ja-JP', 'ko-KR'])
+  assert.deepEqual((await rt.session.readText(rt.caller, { window: 11, languages: ['th-TH'] })).lines, TIMETABLE)
+  assert.deepEqual(helper.of('read_text').at(-1)!.languages, ['th-TH'])
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_read_text', args: { window: 11, languages: ['zh-Hans'], crop: '0,0,400,60' } }] }) as { ok: boolean }
+  assert.deepEqual([batch.ok, helper.of('read_text').at(-1)!.languages, helper.of('read_text').at(-1)!.rect], [true, ['zh-Hans'], { x: 0, y: 0, width: 400, height: 60 }])
+  // Which languages there are is the helper's to say: it knows the Mac it runs on.
+  const original = helper.request.bind(helper)
+  const unknown = 'languages: "tlh" is not a language the recognizer knows on this Mac; it knows en-US, ja-JP'
+  helper.request = async (op, fields) => { const reply = await original(op, fields); if (op === 'read_text') throw refusalFromHelper({ ok: false, error: 'bad_request', detail: unknown }); return reply }
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, languages: ['tlh'] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message === unknown)
 })
 
 test('read-text takes a crop in the pixels of an earlier look, as a look does, and gives its boxes in them', async t => {
@@ -2329,7 +2353,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
     query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift',
-    instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1',
+    instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1', languages: 'ja-JP,ko-KR',
   }
   const LINE: Record<string, string[]> = {
     health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],

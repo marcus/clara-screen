@@ -46,12 +46,15 @@ Commands
                                         image's pixels: its crop and scale are applied for you. Past that image's
                                         edge it is cut, and the reply's crop says cut
                                         occluded means the image may be stale. Check occludedBy and prefer ax
-  read-text --window N [--crop x,y,w,h]
+  read-text --window N [--crop x,y,w,h] [--languages ja-JP,ko-KR]
                                         text drawn in the window that ax cannot see (a canvas grid, a chart, a
                                         terminal), recognized on this Mac. lines come in reading order as
                                         [text, x, y, width, height, confidence], boxes in window points. With
                                         --crop shot:<id>:x,y,w,h, a rectangle in an earlier look's pixels, the
                                         boxes are in that look's pixels too
+                                        Latin and Cyrillic are read. --languages names what else to expect,
+                                        most likely first (ja-JP, zh-Hans, ko-KR, th-TH, ar-SA): with it each
+                                        line is read in the script it is detected as, which takes longer
   ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n] [--wait-ms n]
                                         --menubar reads the left-side main menu (File, Edit) of an app window.
                                         For right-side status items, find the Menubar window with windows --app "Window Server"
@@ -134,7 +137,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
   windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display'],
   open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
-  look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop'],
+  look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'fresh', 'max-bytes', 'wait-ms'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
   act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect'],
@@ -269,7 +272,9 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
     }
     case 'read-text': {
       const crop = text(flags, 'crop')
-      return { name: 'desktop_read_text', args: defined({ window, crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)) }) }
+      const languages = text(flags, 'languages')?.split(',').map(s => s.trim()).filter(Boolean)
+      if (flags.languages !== undefined && !languages?.length) throw new UsageError('--languages needs language names such as ja-JP,ko-KR')
+      return { name: 'desktop_read_text', args: defined({ window, crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), languages }) }
     }
     case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {

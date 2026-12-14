@@ -221,8 +221,8 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_read_text',
-    description: 'Read text drawn in a window that desktop_ax cannot see (canvas grid, chart, terminal, remote view), recognized on the Mac. Returns lines in reading order as [text, x, y, width, height, confidence], boxes in window points for point targets. With a crop in a look\'s pixels the boxes are in them too, for shot targets. Look-alike characters (0 and O, 1 and l) can be misread at full confidence. Read small text in a wide window from a crop.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' }, crop: { description: 'Part to read, as desktop_look takes it: in window points, or in an earlier look\'s pixels with its shot id.', anyOf: [{ type: 'object' }, { type: 'string' }] } } },
+    description: 'Read text drawn in a window that desktop_ax cannot see (canvas grid, chart, terminal, remote view), recognized on the Mac. Returns lines in reading order as [text, x, y, width, height, confidence], boxes in window points for point targets. With a crop in a look\'s pixels the boxes are in them too, for shot targets. Reads Latin and Cyrillic. For Chinese, Japanese, Korean, Thai or Arabic pass languages; other scripts come back wrong. Look-alike characters (0 and O, 1 and l) can be misread at full confidence. Read small text in a wide window from a crop.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' }, crop: { description: 'Part to read, as desktop_look takes it: in window points, or in an earlier look\'s pixels with its shot id.', anyOf: [{ type: 'object' }, { type: 'string' }] }, languages: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, description: 'Languages to expect, most likely first: "ja-JP", "zh-Hans", "ko-KR", "th-TH", "ar-SA". With any, each line is read in the script it is detected as. Slower.' } } },
   },
   {
     name: 'desktop_ax',
@@ -775,7 +775,11 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     case 'desktop_read_text': {
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
-      return session.readText(caller, { window: windowOf(args), ...(crop ? { crop } : {}) })
+      const languages = args.languages
+      if (languages !== undefined && languages !== null && !(Array.isArray(languages) && languages.length >= 1 && languages.length <= 8 && languages.every(l => typeof l === 'string' && l.trim() !== ''))) {
+        throw bad('languages is a list of one to eight language names such as "ja-JP"')
+      }
+      return session.readText(caller, { window: windowOf(args), ...(crop ? { crop } : {}), ...(Array.isArray(languages) ? { languages: languages.map(l => String(l).trim()) } : {}) })
     }
     case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'maxBytes']) })
     case 'desktop_act': {

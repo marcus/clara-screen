@@ -278,7 +278,8 @@ final class Helper {
   /// a capture that stays in memory: for what accessibility cannot see, such as a grid drawn on a canvas. Lines come
   /// in reading order as `[text, x, y, width, height, confidence]` with the box in window points, so the middle of
   /// one is a point to click. The capture is the one `capture` takes, with its refusals, at the window's own pixels
-  /// up to `Shot.maxEdge`. Nothing is written, and the log does not hold the text.
+  /// up to `Shot.maxEdge`. `languages` names what to expect besides Latin and Cyrillic; a name the recognizer does
+  /// not know is refused before anything is captured. Nothing is written, and the log does not hold the text.
   func readText(_ r: Request) throws -> JSON {
     if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
     let wid = try r.require(r.windowID("window"), "window")
@@ -289,12 +290,19 @@ final class Helper {
       }
       rect = parsed
     }
+    var languages: [String] = []
+    if r.raw["languages"] != nil {
+      guard let asked = r.strings("languages"), !asked.isEmpty, asked.count <= 8 else {
+        throw ScreenError(.badRequest, "languages is a list of one to eight language names such as ja-JP")
+      }
+      languages = try TextReader.expected(asked)
+    }
     let t0 = Date()
     let shot = try Capture.shot(["window": Int(wid)], edge: ScreenCore.Shot.maxEdge, rect: rect, displays: Displays.current(), systemChrome: try r.systemChrome())
     let covers = Windows.occludedBy(wid, region: shot.frame)
     let window = shot.windowFrame ?? shot.frame
     let region = shot.rect ?? CGRect(origin: .zero, size: window.size)
-    var reply: JSON = ["window": Int(wid), "rect": rectJSON(region), "scale": shot.scale, "lines": try TextReader.read(shot.image, region: region),
+    var reply: JSON = ["window": Int(wid), "rect": rectJSON(region), "scale": shot.scale, "lines": try TextReader.read(shot.image, region: region, languages: languages),
                        "generation": refs.observe(wid, size: window.size).generation, "ms": Int(Date().timeIntervalSince(t0) * 1000)]
     if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
     return reply

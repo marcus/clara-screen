@@ -208,6 +208,12 @@ export interface ReadTextOptions {
   window: number
   /** Only this part of the window: in window points from its top left, or, with a shot id, in the pixels of that earlier look. The boxes come back in the space the crop was given in. */
   crop?: Frame | ShotRegion
+  /**
+   * Languages to expect, most likely first, as the recognizer names them (`ja-JP`, `zh-Hans`, `ko-KR`, `th-TH`, `ar-SA`).
+   * Without them a read takes the Latin and Cyrillic scripts. With any, the recognizer works out the script of each
+   * line and reads every script it knows; that takes longer and can turn a lone Latin letter into another script's.
+   */
+  languages?: string[]
 }
 /** What each entry of `lines` holds, in order. */
 export const TEXT_COLUMNS = ['text', 'x', 'y', 'width', 'height', 'confidence'] as const
@@ -1015,7 +1021,7 @@ export class DesktopSession {
     const shot = options.crop && 'shot' in options.crop ? this.shots.get(options.crop.shot) : undefined
     let reply: HelperReadTextReply
     try {
-      reply = await helper.readText({ window: options.window, agent: caller, ...(crop ? { rect: crop.rect } : {}) })
+      reply = await helper.readText({ window: options.window, agent: caller, ...(crop ? { rect: crop.rect } : {}), ...(options.languages?.length ? { languages: options.languages } : {}) })
     } catch (error) {
       if (!isUnknownOp(error)) throw error
       throw new ScreenRefusal('unavailable', 'the Clara Screen helper that is running is older than this command and cannot read text; update the app, then try again', { detail: { reason: 'read_text_unsupported' } })

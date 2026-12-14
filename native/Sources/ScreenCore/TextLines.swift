@@ -435,4 +435,27 @@ public enum TextLines {
       return latin && alike ? String(word.map { lookAlikes[$0] ?? $0 }) : String(word)
     }.joined(separator: " ")
   }
+
+  /// The confidence a line is held to when its text cannot be a reading: the recognizer's own lowest mark.
+  public static let doubt = 0.3
+
+  /// Whether a word of the text is written in two alphabets at once: letters side by side, one that only Latin
+  /// has and one that only Cyrillic has. Nothing is spelled so. It is what the recognizer makes of a script it
+  /// does not know, Greek or Hebrew, and it gives such a line full confidence. A letter drawn the same in both
+  /// alphabets counts for neither, and a hyphen parts two words, so `USB-порт` is no such word.
+  public static func garbled(_ text: String) -> Bool {
+    guard text.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) else { return false }
+    let twins = Set(lookAlikes.values)
+    var latin = false, cyrillic = false
+    for c in text {
+      guard c.isLetter else { latin = false; cyrillic = false; continue }
+      if c.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) {
+        if lookAlikes[c] == nil { cyrillic = true }
+      } else if c.unicodeScalars.allSatisfy({ $0.value < 0x0250 }), !twins.contains(c) {
+        latin = true
+      }
+      if latin, cyrillic { return true }
+    }
+    return false
+  }
 }

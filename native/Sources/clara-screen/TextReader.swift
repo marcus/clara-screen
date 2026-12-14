@@ -11,9 +11,10 @@ enum TextReader {
 
   /// The text in a picture that shows `region` of a window (window points from its top left): its lines in reading
   /// order as `[text, x, y, width, height, confidence]`, each box in window points, and a line that spans two cells
-  /// of a grid as the two it is.
-  static func read(_ image: CGImage, region: CGRect) throws -> [[Any]] {
-    var found = try lines(in: image)
+  /// of a grid as the two it is. `languages` are what to expect besides the Latin and Cyrillic a read takes anyway
+  /// (see `lines`); they are taken as `expected` returns them.
+  static func read(_ image: CGImage, region: CGRect, languages: [String] = []) throws -> [[Any]] {
+    var found = try lines(in: image, languages: languages)
     // The picture's pixels are looked at only when there is text to place in them.
     if !found.isEmpty, let pixels = picture(image) {
       var again = 0
@@ -25,7 +26,7 @@ enum TextReader {
           guard again < readAgainLimit else { return [line] }
           again += 1
         }
-        return settled(line, by: rule, in: image)
+        return settled(line, by: rule, in: image, languages: languages)
       }
     }
     return TextLines.rows(TextLines.order(found), picture: (image.width, image.height), region: region)
@@ -37,7 +38,7 @@ enum TextReader {
   /// of the first. When a side comes back empty or different, or is too thin for the recognizer to take (it refuses
   /// a picture under three pixels), the line stays as it was read, and one line that cannot be read again is no
   /// reason to fail the read of a whole window.
-  static func settled(_ line: TextLines.Line, by rule: TextLines.Rule?, in image: CGImage) -> [TextLines.Line] {
+  static func settled(_ line: TextLines.Line, by rule: TextLines.Rule?, in image: CGImage, languages: [String] = []) -> [TextLines.Line] {
     switch rule {
     case nil: return [line]
     case .bar(let without)?: return without.text.isEmpty ? [] : [without]
@@ -49,26 +50,57 @@ enum TextReader {
         let part = CGRect(x: CGFloat(side.lowerBound), y: line.box.minY - pad, width: CGFloat(side.count), height: line.box.height + 2 * pad)
           .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height)).integral
         guard !part.isNull, part.width >= 3, part.height >= 3, let cut = image.cropping(to: part),
-              let read = try? lines(in: cut), !read.isEmpty else { return [line] }
+              let read = try? lines(in: cut, languages: languages), !read.isEmpty else { return [line] }
         sides += read.map { TextLines.Line($0.text, $0.box.offsetBy(dx: part.minX, dy: part.minY), confidence: $0.confidence) }
       }
       return TextLines.adds(sides, upTo: line) ? sides : [line]
     }
   }
 
-  /// The lines Vision finds in a picture, boxes in its pixels from the top left, in no particular order.
-  static func lines(in image: CGImage) throws -> [TextLines.Line] {
+  /// The languages the recognizer knows on this Mac, as it names them: `en-US`, `ja-JP`, `zh-Hans`.
+  static let known: [String] = {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    return (try? request.supportedRecognitionLanguages()) ?? []
+  }()
+
+  /// The languages a caller asked for, as the recognizer names them. It ignores a name it does not know without a
+  /// word, and the read would come back as if nothing had been asked: a name that is not one of `known` is refused,
+  /// with the names that are.
+  static func expected(_ asked: [String]) throws -> [String] {
+    try asked.map { name in
+      let wanted = name.replacingOccurrences(of: "_", with: "-").lowercased()
+      guard let match = known.first(where: { $0.lowercased() == wanted }) else {
+        throw ScreenError(.badRequest, "languages: \"\(name)\" is not a language the recognizer knows on this Mac; it knows \(known.joined(separator: ", "))")
+      }
+      return match
+    }
+  }
+
+  /// The lines Vision finds in a picture, boxes in its pixels from the top left, in no particular order. Without
+  /// `languages` it reads the Latin and Cyrillic scripts. With them it works out the script of each line itself
+  /// and reads any it knows (Chinese, Japanese, Korean, Thai, Arabic as well), preferring the languages named,
+  /// first to last, where it cannot tell. That costs time, and on a page of Latin text now and then a letter
+  /// read as a character of another script, so it is for the caller to ask.
+  static func lines(in image: CGImage, languages: [String] = []) throws -> [TextLines.Line] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     // Figures and codes are read as drawn, never corrected into words.
     request.usesLanguageCorrection = false
+    if !languages.isEmpty {
+      request.recognitionLanguages = languages
+      request.automaticallyDetectsLanguage = true
+    }
     do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([request]) } catch {
       throw ScreenError(.failed, "text recognition failed: \(error.localizedDescription)")
     }
     return (request.results ?? []).compactMap { seen in
       guard let best = seen.topCandidates(1).first else { return nil }
       let box = TextLines.pixels(seen.boundingBox, width: image.width, height: image.height)
-      return TextLines.Line(TextLines.latinized(best.string), box, confidence: Double(best.confidence), words: words(of: best, in: image))
+      let text = TextLines.latinized(best.string)
+      // A word in two alphabets at once is no reading, whatever the recognizer says of it.
+      let sure = TextLines.garbled(text) ? min(Double(best.confidence), TextLines.doubt) : Double(best.confidence)
+      return TextLines.Line(text, box, confidence: sure, words: words(of: best, in: image))
     }
   }
 

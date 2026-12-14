@@ -272,6 +272,8 @@ export interface HelperReadTextOptions {
   window: number
   /** Only this part of the window, in window points from its top left. */
   rect?: Frame
+  /** Languages to expect besides the Latin and Cyrillic a read takes anyway, most likely first, as the recognizer names them (`ja-JP`). */
+  languages?: string[]
   /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
   agent?: { id: string; name: string; colour?: string }
 }
@@ -446,7 +448,7 @@ export class HelperClient {
    */
   async readText(options: HelperReadTextOptions): Promise<HelperReadTextReply> {
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
-    const reply = await this.request('read_text', defined({ window: options.window, rect: options.rect, agent }))
+    const reply = await this.request('read_text', defined({ window: options.window, rect: options.rect, languages: options.languages, agent }))
     const lines: TextRow[] = []
     for (const row of Array.isArray(reply.lines) ? reply.lines : []) {
       // A row that is not a text and five numbers is dropped, never guessed at.

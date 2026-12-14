@@ -7,6 +7,7 @@ Use `desktop_read_text` for text that accessibility does not expose: a spreadshe
 | `clara-screen read-text --window 123` | `{"window":123}` |
 | `clara-screen read-text --window 123 --crop 0,60,640,290` | `{"window":123,"crop":{"x":0,"y":60,"width":640,"height":290}}` |
 | `clara-screen read-text --window 123 --crop shot:shot_ab12cd34ef56:40,80,600,300` | `{"window":123,"crop":{"shot":"shot_ab12cd34ef56","x":40,"y":80,"width":600,"height":300}}` |
+| `clara-screen read-text --window 123 --languages ja-JP,ko-KR` | `{"window":123,"languages":["ja-JP","ko-KR"]}` |
 
 Replace 123 with a native app window from `clara-screen windows`. The TypeScript API takes the same object as `session.readText(caller, options)`. The tool also runs as a `desktop_batch` step.
 
@@ -24,6 +25,20 @@ Replace 123 with a native app window from `clara-screen windows`. The TypeScript
 A `crop` is spelled as `desktop_look` takes it. Besides window points it can be a rectangle in the pixels of an earlier `desktop_look` image of the same window: `{shot, x, y, width, height}` or `"shot:<id>:x,y,w,h"`. Then `region` and the boxes come back in that image's pixels too, under its `shot` id, ready for `shot:<id>:x,y` targets, and `scale` is that image's pixels per point. A rectangle that runs past the image is cut at its edge. The text is read from a new picture, not from the stored image. A shot of another window, or one taken before the window was resized, is refused as it is for a target.
 
 A grid costs about 27 bytes a cell: a 1400 point wide window of one, about 125 cells with their row and column headers, came back as 162 lines in 4.3 KB.
+
+## Scripts and languages
+
+A read takes Latin and Cyrillic text. In renders of labels and sentences in 18 languages, 45 of the texts were in the nine languages written in those two scripts. At 20 and 26 pixel type 41 and 42 of them came back as drawn, and 39 at 13 pixels. What went wrong was one character at a time: the dotted capital `İ` of Turkish read as `i`, `º` as `°`, an accent lost at the smallest size.
+
+No other script is read. Chinese, Japanese, Korean, Thai, Arabic, Greek, Hebrew and Devanagari come back as a few Latin letters and signs, often at confidence 1, or not at all.
+
+Pass `languages` for the first five of those: the languages to expect, most likely first, as the recognizer names them, such as `ja-JP`, `zh-Hans`, `zh-Hant`, `ko-KR`, `th-TH` and `ar-SA`. The recognizer then works out the script of each line and reads it in that script. It reads every script it knows, whichever were named: the names settle what it prefers where it cannot tell. Latin and Cyrillic are still read. In the same renders the Japanese, Chinese, Korean and Thai texts then came back as drawn, 4 or 5 of 5 in each language, and 2 to 4 of 5 in Arabic.
+
+Leave `languages` out for a window of Latin text. A read with it took from a tenth to two fifths longer, and it can turn a lone Latin letter into a character of another script: 5 of 16 pictures of Latin text came back with one.
+
+A name the recognizer does not know is refused as `bad_request`, with the names it does know. Those depend on the macOS version. Greek, Hebrew and Hindi were not among them when this was written, so text in those comes back wrong with `languages` too.
+
+Confidence does not tell a script that was read from one that was not. Text in a script that is not read cannot be told from Latin text in general, and often comes back at 1. With `languages`, lines read right in Japanese, Chinese, Thai and Arabic came back at 0.3 or 0.5. One case is caught: a word that mixes letters only Latin has with letters only Cyrillic has is no reading, and its line comes back at confidence 0.3 at most.
 
 ## Accuracy and limits
 

@@ -554,4 +554,21 @@ final class TextLinesTests: XCTestCase {
     let owl = "\u{0421}\u{041E}\u{0412}\u{0410}"
     XCTAssertEqual(TextLines.latinized("\(owl) \u{0421}B-5503"), "\(owl) CB-5503")
   }
+
+  func testAWordInTwoAlphabetsAtOnceIsNoReading() {
+    // What the recognizer makes of Greek and Hebrew: Latin and Cyrillic letters in one word, at full confidence.
+    for text in ["Avaxwonon 12:30 ant\u{00F3} Inv \u{0430}\u{043F}\u{043E}\u{00DF}\u{00E1}\u{0434}\u{0440}\u{0430} 3", "\u{041B}\u{041F}\u{0422}\u{0410}N", "L\u{0416}*0 A* 42.75",
+                 "\u{043A}a\u{043B}\u{043F}u\u{00E9}\u{0440}\u{0430}"] {
+      XCTAssertTrue(TextLines.garbled(text), text)
+    }
+    // A Russian line, also with a Latin word hyphened to a Russian one, and Latin text are readings.
+    let port = "USB-\u{043F}\u{043E}\u{0440}\u{0442}", net = "5G-\u{0441}\u{0435}\u{0442}\u{044C}"
+    let flight = "\u{0420}\u{0435}\u{0439}\u{0441} \u{0422}\u{0423}-154 \u{0432} 9:40"
+    for text in [port, net, flight, "Outer quay 42.75", "PK-3390", "D\u{00E9}part \u{00E0} 12 h 30", ""] {
+      XCTAssertFalse(TextLines.garbled(text), text)
+    }
+    // A letter drawn the same in both alphabets settles nothing: АВГ with a Latin A and B may be the Russian word.
+    XCTAssertFalse(TextLines.garbled("AB\u{0413}-12"))
+    XCTAssertFalse(TextLines.garbled("0xe\u{0431}\u{0430}7"))
+  }
 }

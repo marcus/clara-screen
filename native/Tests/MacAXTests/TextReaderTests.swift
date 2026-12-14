@@ -235,6 +235,58 @@ final class TextReaderTests: XCTestCase {
     }
   }
 
+  /// Three lines at two pixels a point in the system face, 100 pixels apart: Latin, Korean and Japanese.
+  private func signs() throws -> CGImage {
+    let width = 800, height = 340
+    let made = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    let ctx = try XCTUnwrap(made)
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let font = try XCTUnwrap(CTFontCreateUIFontForLanguage(.system, 26, nil))
+    let attributes = [NSAttributedString.Key(kCTFontAttributeName as String): font as Any, NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1) as Any]
+    // Busan harbour, departure 09:15. For Tokyo, 12:30.
+    let lines = ["Pier 3 at 07:40", "\u{BD80}\u{C0B0}\u{D56D} \u{CD9C}\u{BC1C} 09:15", "\u{6771}\u{4EAC}\u{884C}\u{304D} 12:30"]
+    for (row, text) in lines.enumerated() {
+      ctx.textPosition = CGPoint(x: 40, y: CGFloat(height - 100 * row - 80))
+      CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes)), ctx)
+    }
+    return try XCTUnwrap(ctx.makeImage())
+  }
+
+  func testOtherScriptsAreReadWhenALanguageIsNamed() throws {
+    try requireRecognizer()
+    guard TextReader.known.contains("ko-KR"), TextReader.known.contains("ja-JP") else { throw XCTSkip("the recognizer on this Mac knows neither Korean nor Japanese") }
+    let image = try signs()
+    let region = CGRect(x: 0, y: 0, width: 400, height: 170)
+    func hangul(_ text: String) -> Bool { text.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) } }
+    func japanese(_ text: String) -> Bool { text.unicodeScalars.contains { (0x3040...0x30FF).contains($0.value) || (0x4E00...0x9FFF).contains($0.value) } }
+    // As a read is without a word about languages: Latin and Cyrillic, so the first line and nothing true of the others.
+    let plain = try TextReader.read(image, region: region).compactMap { $0[0] as? String }
+    XCTAssertTrue(plain.contains("Pier 3 at 07:40"), "\(plain)")
+    XCTAssertFalse(plain.contains(where: hangul) || plain.contains(where: japanese), "\(plain)")
+    // With one language named the recognizer works out the script of each line, the one that was not named too.
+    let named = try TextReader.read(image, region: region, languages: try TextReader.expected(["ko-KR"])).compactMap { $0[0] as? String }
+    XCTAssertTrue(named.contains("Pier 3 at 07:40"), "\(named)")
+    XCTAssertTrue(named.contains(where: hangul), "\(named)")
+    XCTAssertTrue(named.contains(where: japanese), "\(named)")
+  }
+
+  func testALanguageTheRecognizerDoesNotKnowIsRefusedByName() throws {
+    XCTAssertEqual(try TextReader.expected([]), [])
+    let known = TextReader.known
+    guard let some = known.first else { throw XCTSkip("the recognizer on this Mac names no languages") }
+    // A name is taken in any case and with an underscore, and comes back as the recognizer writes it.
+    XCTAssertEqual(try TextReader.expected([some.uppercased().replacingOccurrences(of: "-", with: "_"), some]), [some, some])
+    // It ignores a name it does not know, so that one is refused here, with the names it does know.
+    XCTAssertThrowsError(try TextReader.expected([some, "tlh-Latn"])) { error in
+      let refusal = error as? ScreenError
+      XCTAssertEqual(refusal?.code, .badRequest)
+      XCTAssertTrue(refusal?.detail.contains("\"tlh-Latn\"") == true, "\(String(describing: refusal))")
+      XCTAssertTrue(refusal?.detail.contains(known.joined(separator: ", ")) == true, "\(String(describing: refusal))")
+    }
+  }
+
   func testAPictureWithoutTextHasNoLines() throws {
     try requireRecognizer()
     let made = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
