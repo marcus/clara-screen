@@ -389,7 +389,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     edit(&a)
     return a
   }
-  private func click(_ e: String, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON { try runner.act(request(e, edit)) }
+  private func click(_ e: String, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON { try sentChecked(runner, mac, request(e, edit)) }
   private func error(_ f: () throws -> Any) -> ScreenError? {
     do { _ = try f(); return nil } catch { return error as? ScreenError }
   }

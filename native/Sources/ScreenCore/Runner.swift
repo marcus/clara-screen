@@ -366,6 +366,25 @@ public extension Platform {
 /// can say whether the same call is safe to send again from what was delivered, never from its error code.
 final class Delivery {
   var left = false
+  /// Whether input went out to the app, which is what a reply says as `input_sent`: an event that was posted, a menu
+  /// command that was pressed, or an accessibility action or a write of a value, of text or of a selection that the
+  /// app did not refuse outright. `left` cannot say this. It turns true before the app is asked, so it is true after
+  /// a write the app refused, and it turns true for what is only on the way to input: the window brought forward,
+  /// the keyboard moved to the field that keys are meant for. Neither of those is input, and neither is the caret
+  /// put at the end of a text, or the pointer moved to where a click will go. A focus counts where it is the act: a
+  /// `focus` by ref, a click that accessibility answers by focusing, the focus a `choose` opens a list with.
+  /// Raised by `went` alone. Whatever sends something new for an act calls it, or the reply says nothing was sent.
+  private(set) var sent = false
+  /// An event was posted or a menu command was pressed: input went out.
+  func went() { left = true; sent = true }
+  /// An accessibility action or write, by what the app answered. An answer that proves it did not happen (the element
+  /// does not take it, the attribute is read-only, the grant is gone) leaves `sent` as it was. Any other may have
+  /// happened, an error after the call was made included.
+  @discardableResult func went(_ r: AXOutcome) -> AXOutcome {
+    if case .unsupported = r { return r }
+    if !r.isDenied { went() }
+    return r
+  }
   var restoration: String?
   /// The act came to a place where it pastes its text, and the request kept the pasteboard out of it (`paste: false`).
   var pasteWithheld = false
@@ -556,6 +575,10 @@ public final class Runner<P: Platform> {
   /// that knows the same call would be refused again says `retryable: false` itself, with a `reason` that tells a
   /// caller nothing was sent. One that does not say gets `retryable` here, from delivery: true when nothing left the
   /// helper. A failure that is not retryable and names no reason is read as input that may have arrived.
+  ///
+  /// Every reply, and every failure, also says `input_sent`: whether input went out to the app (Delivery.sent).
+  /// `retryable` stays what it was, set from `left`, so a refusal can be not retryable and say that nothing was sent:
+  /// the keyboard was moved to a field, or the window came forward, and then the act stopped.
   public func act(_ a: ActRequest) throws -> JSON {
     let d = Delivery()
     do {
@@ -563,6 +586,7 @@ public final class Runner<P: Platform> {
       if let status = d.restoration { reply["restoration"] = status }
       // An act that was kept from pasting says so, and so does not read like one that had no need to.
       if d.pasteWithheld { reply["paste_withheld"] = true }
+      reply["input_sent"] = d.sent
       return reply
     } catch var e as ScreenError {
       if let status = d.restoration { e.extra["restoration"] = status }
@@ -577,6 +601,7 @@ public final class Runner<P: Platform> {
       if e.retryable == nil { e.retryable = !d.left }
       if d.typed > 0, e.extra["typed_chars"] == nil { e.extra["typed_chars"] = d.typed }
       if d.pasteWithheld { e = Self.keptFromPasting(e) }
+      e.extra["input_sent"] = d.sent
       throw e
     }
   }
@@ -890,7 +915,7 @@ public final class Runner<P: Platform> {
           try checkCancelled(start, a, foreground)
         }
         d.left = true
-        let r = platform.perform(element!, action: raw, timeout: 2)
+        let r = d.went(platform.perform(element!, action: raw, timeout: 2))
         // Web content can refuse AXPress outright: then, and only then, the element's middle gets a window-targeted
         // click, after checking that no password field or covering control sits under that point. An uncertain or
         // delivered press is never sent again.
@@ -944,9 +969,9 @@ public final class Runner<P: Platform> {
       // Only a certain refusal falls back to replacing the value; an uncertain insert may have landed already.
       // A secure field's value is never read, so it is never rebuilt from it.
       d.left = true
-      switch platform.insertText(element!, a.text ?? "") {
+      switch d.went(platform.insertText(element!, a.text ?? "")) {
       case .unsupported where !(elementInfo?.secure ?? true):
-        try write(platform.setValue(element!, (platform.value(element!) ?? "") + (a.text ?? "")), "the text")
+        try write(d.went(platform.setValue(element!, (platform.value(element!) ?? "") + (a.text ?? ""))), "the text")
       case let r: try write(r, "the text")
       }
       targeted = true
@@ -956,11 +981,12 @@ public final class Runner<P: Platform> {
       guard platform.setFocused(element!) else {
         throw ScreenError(.failed, "the element refused focus; nothing was pressed or typed. Click it instead", retryable: false, extra: ["reason": "focus_refused"])
       }
+      d.went()   // the focus is the act
       targeted = true
     case .axCancelMenu:
       watchPid = owner(openMenu)
       d.left = true
-      let r = platform.perform(openMenu!, action: "AXCancel", timeout: 2)
+      let r = d.went(platform.perform(openMenu!, action: "AXCancel", timeout: 2))
       if case .unsupported = r {
         // The menu certainly did not take the cancel: the key goes as an event, as it would have.
         plan = .events
@@ -973,7 +999,7 @@ public final class Runner<P: Platform> {
         if platform.openMenu(window: w) != nil,
            let item = platform.children(openMenu!).first(where: { platform.info($0)?.actions.contains("AXCancel") == true }) {
           // AppKit context menus return success on AXMenu's AXCancel without dismissing; cancelling an item closes it.
-          _ = platform.perform(item, action: "AXCancel", timeout: 2)
+          d.went(platform.perform(item, action: "AXCancel", timeout: 2))
           for _ in 0..<4 { platform.pause(0.05); if platform.openMenu(window: w) == nil { break } }
         }
         axEffect = platform.openMenu(window: w) == nil ? .changed : .unknown
@@ -1027,17 +1053,19 @@ public final class Runner<P: Platform> {
           // A press the element certainly did not take goes as events instead; an uncertain one is never sent again.
           try checkHeader(e, cands[i].info)
           d.left = true
-          let r = platform.perform(e, action: "AXPress", timeout: 2)
+          let r = d.went(platform.perform(e, action: "AXPress", timeout: 2))
           if case .unsupported = r, a.method != .ax { handled = false } else { try check(r, "AXPress") }
         case .showMenu:
           if platform.isInsideWebArea(e) { handled = false; webMenu = true }
           else { try perform(e, "AXShowMenu", d) }
-        case .select: d.left = true; guard platform.setSelected(e) else { throw ScreenError(.failed, "row refused selection") }
+        // The write answers yes or no, and a no does not say that nothing happened: it counts as sent either way.
+        case .select: d.went(); guard platform.setSelected(e) else { throw ScreenError(.failed, "row refused selection") }
         case .focus:
           d.left = true
           guard platform.setFocused(e) else {
             throw ScreenError(.failed, "field refused focus; nothing was clicked. Click it with method event instead", retryable: false, extra: ["reason": "focus_refused"])
           }
+          d.went()   // the focus is what this click did
         }
         if handled {
           acted = cands[i].info
@@ -1231,7 +1259,7 @@ public final class Runner<P: Platform> {
           var watch = FieldWatch<P.Element>()
           let focus = fieldFocus(target.element, pid: w.pid, &watch)
           if before.isEmpty, a.method != .event, focus == .onField, d.strayed == nil,
-             platform.replaceTextViaSelection(target.element, text) == .ok, waitForText(target.element, text) {
+             d.went(platform.replaceTextViaSelection(target.element, text)) == .ok, waitForText(target.element, text) {
             if !foreground { methodUsed = "ax"; extra["fallback"] = "selected_text" }
             extra["repaired"] = true
             after = platform.value(target.element)
@@ -1266,7 +1294,7 @@ public final class Runner<P: Platform> {
       let hasConfirm = info.actions.contains("AXConfirm")
       var titleAtConfirm = hasConfirm ? platform.window(w.id)?.title : nil
       // AXConfirm targets this exact field, even in a non-key window. Only a definite refusal can fall back to Return.
-      let result = hasConfirm ? platform.perform(element, action: "AXConfirm", timeout: 2) : .unsupported("no AXConfirm")
+      let result = hasConfirm ? d.went(platform.perform(element, action: "AXConfirm", timeout: 2)) : .unsupported("no AXConfirm")
       if case .unsupported = result {
         try checkCancelled(start, a, foreground)
         if foreground {
@@ -2479,7 +2507,7 @@ public final class Runner<P: Platform> {
         case .press:
           let before = mark()
           d.left = true
-          pressed = platform.perform(c.control, action: "AXPress", timeout: 2)
+          pressed = d.went(platform.perform(c.control, action: "AXPress", timeout: 2))
           switch pressed {
           case .ok: return ended(watch(before))
           case .unsupported: return .refused
@@ -2498,22 +2526,24 @@ public final class Runner<P: Platform> {
             d.left = true
             guard platform.setFocused(c.control) else { return .skipped(.focusRefused) }
             platform.pause(0.08)
-            // Focus alone opens some controls.
-            if saysClosed, platform.state(c.control)?.expanded == true { return ended(.opened) }
+            // Focus alone opens some controls: there the focus is what clicked, and it counts as sent.
+            if saysClosed, platform.state(c.control)?.expanded == true { d.went(); return ended(.opened) }
             // The key goes to the control or nowhere: not to what held the focus before, and not to a part of the
             // control that holds it now. Focus that went to a third place is the page answering the write, and ends
             // the click like any other change.
             let focus = platform.focusedElement(pid: w.pid)
             guard focus == c.control else {
               let within = focus.map { isInside($0, c.control, levels: ClickLadder.depth) } == true
-              return focus == held || within ? .skipped(.focusElsewhere) : ended(.changed([.focus]))
+              if focus == held || within { return .skipped(.focusElsewhere) }
+              d.went()   // the page answered the focus write: it is what this click did
+              return ended(.changed([.focus]))
             }
           }
           guard !platform.isFocusedSecure(pid: w.pid) else { return .skipped(.secureFocus) }
           guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
           try checkCancelled(start, a, false)
           let before = mark()
-          d.left = true
+          d.went()
           // A key that went down always comes up.
           for k in Keys.events(Keys.Combo(mods: [], keyCode: key, char: nil)) {
             platform.post(.key(k), pid: w.pid, window: w, foreground: false)
@@ -2728,7 +2758,7 @@ public final class Runner<P: Platform> {
 
   private func perform(_ e: P.Element, _ action: String, _ d: Delivery) throws {
     d.left = true
-    try check(platform.perform(e, action: action, timeout: action == "AXShowMenu" ? 0.5 : 2), action)
+    try check(d.went(platform.perform(e, action: action, timeout: action == "AXShowMenu" ? 0.5 : 2)), action)
   }
 
   /// Throws for an action that did not certainly happen. An uncertain failure says so, in words and as
@@ -2924,7 +2954,7 @@ public final class Runner<P: Platform> {
     try checkCancelled(start, a, foreground)
     if focusedNow, a.paste { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
     guard let path = paste(text, a, w, d) else { return (true, false, nil, nil) }
-    d.left = true
+    d.went()
     if let before = target.before {
       if waitForChange(target.element, from: before) != nil {
         return (true, true, path, true)
@@ -2971,7 +3001,7 @@ public final class Runner<P: Platform> {
     let text = a.text ?? "", foreground = a.method == .foreground
     guard let info else {
       d.left = true
-      try write(platform.setValue(e, text), "the value")
+      try write(d.went(platform.setValue(e, text)), "the value")
       return ("ax", nil)
     }
     let inWeb = platform.isInsideWebArea(e)
@@ -2999,7 +3029,7 @@ public final class Runner<P: Platform> {
       var pressed = false
       if ValueLadder.pressesFirst(role: info.role, secure: info.secure, inWeb: inWeb, focused: focused, actions: info.actions) {
         d.left = true
-        let press = platform.perform(e, action: "AXPress", timeout: 2)
+        let press = d.went(platform.perform(e, action: "AXPress", timeout: 2))
         try refuseDenied(press)
         if press == .ok {
           pressed = true
@@ -3055,7 +3085,7 @@ public final class Runner<P: Platform> {
       switch way {
       case .value, .otherKind:
         d.left = true
-        let r = platform.setValue(e, text, otherKind: way == .otherKind)
+        let r = d.went(platform.setValue(e, text, otherKind: way == .otherKind))
         if way == .otherKind {
           // A control with one kind of value has nothing more to offer.
           try refuseDenied(r)
@@ -3076,7 +3106,7 @@ public final class Runner<P: Platform> {
         // step was taken leaves the text perhaps replaced, or selected for whatever is sent next. So nothing follows
         // it, as nothing follows an uncertain value write: the next way's refusal would say that nothing was sent,
         // and keys would add to a write that lands late. Only a certain refusal goes on to the next way.
-        let replaced = platform.replaceTextViaSelection(e, text)
+        let replaced = d.went(platform.replaceTextViaSelection(e, text))
         if case .failed = replaced { try write(replaced, "the text through its selection") }
         guard replaced == .ok else { continue }
         last = readValue(e, info, wanted: text, since: was, looks: 10)
@@ -3151,7 +3181,7 @@ public final class Runner<P: Platform> {
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
     if platform.triggerMenuShortcut(pid: w.pid, combo: combo) != nil {
-      d.left = true
+      d.went()
       return true
     }
     guard foreground else { return false }
@@ -3242,7 +3272,9 @@ public final class Runner<P: Platform> {
       guard platform.caretToEnd(e), platform.selectionCovers(e) == false else { return false }
     case false?: break
     }
-    d.left = true
+    // A selection that is written is input: the text it covers is what the next key replaces. The write answers yes
+    // or no, and a no does not say that nothing happened, so it counts as sent either way.
+    d.went()
     guard platform.selectWholeText(e) else { return false }
     // An app can report a selection a moment after it took the write.
     var shown = false
@@ -3279,7 +3311,7 @@ public final class Runner<P: Platform> {
       let now = platform.value(e) ?? ""
       var watch = FieldWatch<P.Element>()
       if a.method != .event, d.strayed == nil, fieldFocus(e, pid: w.pid, &watch) == .onField,
-         platform.replaceTextViaSelection(e, text) == .ok,
+         d.went(platform.replaceTextViaSelection(e, text)) == .ok,
          readValue(e, info, wanted: text, since: now, looks: 10) == .holds {
         extra["fallback"] = "selected_text"; extra["menu_item"] = nil; extra["repaired"] = true
         return (foreground ? plain : "ax", .holds)
@@ -3314,7 +3346,7 @@ public final class Runner<P: Platform> {
     if pastes, !movesFocus, foreground || (try? checkKeyWindow(w)) != nil {
       try checkCancelled(start, a, foreground)
       if let path = paste(text, a, w, d) {
-        d.left = true
+        d.went()
         extra["fallback"] = "paste"; extra["menu_item"] = path
         // No key follows a paste that was pressed, as for a `type`. One that does not show went to whatever has
         // the keyboard, or nowhere, or shows late, and the caller reads the window before anything more is sent.
@@ -3419,7 +3451,7 @@ public final class Runner<P: Platform> {
     /// when the press was certainly refused.
     func pressAndJudge(_ target: P.Element, _ reached: () -> Bool) throws -> Bool? {
       d.left = true
-      let r = platform.perform(target, action: "AXPress", timeout: 2)
+      let r = d.went(platform.perform(target, action: "AXPress", timeout: 2))
       try refuseDenied(r)
       switch r {
       case .unsupported: return nil
@@ -3441,7 +3473,7 @@ public final class Runner<P: Platform> {
       d.left = true
       // Chromium reports AXValue settable on a web tab (AXRadioButton, subrole AXTabButton) and crashes when it is
       // written, so a tab is only ever pressed. Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state_radio.rs.
-      let r = info.subrole == "AXTabButton" ? nil : platform.setAttribute(e, "AXValue", .int(want ? 1 : 0))
+      let r = info.subrole == "AXTabButton" ? nil : d.went(platform.setAttribute(e, "AXValue", .int(want ? 1 : 0)))
       let wrote = try r.map { try settle($0, reached) } ?? false
       // A box whose value is read-only and that has no press does not take the verb, as an element without
       // AXScrollToVisible does not take scroll_to: nothing was sent, and the same call would be refused again.
@@ -3486,7 +3518,7 @@ public final class Runner<P: Platform> {
       var took = false   // the app accepted an action or a write, whatever came of it
       let verbAction = want ? "AXExpand" : "AXCollapse"
       if info.actions.contains(verbAction) {
-        let r = platform.perform(e, action: verbAction, timeout: 2)
+        let r = d.went(platform.perform(e, action: verbAction, timeout: 2))
         try refuseDenied(r)
         switch r {
         case .unsupported: break
@@ -3497,7 +3529,7 @@ public final class Runner<P: Platform> {
         }
       }
       for attr in ["AXDisclosing", "AXExpanded"] where !done {
-        if try settle(platform.setAttribute(e, attr, .bool(want)), reached) { took = true; done = waitFor(reached) }
+        if try settle(d.went(platform.setAttribute(e, attr, .bool(want))), reached) { took = true; done = waitFor(reached) }
       }
       var pressed = false   // a press went through without changing the state: reported as no effect
       if !done, !reached(), info.actions.contains("AXPress") {
@@ -3554,11 +3586,11 @@ public final class Runner<P: Platform> {
       }
       if let row {
         // AppKit NSOutlineView/NSTableView selection lives on the enclosing AXRow, not the AXCell.
-        done = try wrote(platform.setAttribute(row, "AXSelected", .bool(true)))
+        done = try wrote(d.went(platform.setAttribute(row, "AXSelected", .bool(true))))
         if done { selectedViaRow = true }
       }
-      if !done { done = try wrote(platform.setAttribute(e, "AXSelected", .bool(true))) }
-      if !done, let parent = parentEl { done = try wrote(platform.selectChild(e, in: parent)) }
+      if !done { done = try wrote(d.went(platform.setAttribute(e, "AXSelected", .bool(true)))) }
+      if !done, let parent = parentEl { done = try wrote(d.went(platform.selectChild(e, in: parent))) }
       if !done {
         guard try pressIfStill(reached, e, info) else {
           let detail = "\(role) cannot be selected"
@@ -3583,7 +3615,7 @@ public final class Runner<P: Platform> {
     case .clear:
       if !info.secure, before?.value == "" { return { (.noEffect, ["already": true]) } }
       d.left = true
-      let r = platform.setAttribute(e, "AXValue", .string(""))
+      let r = d.went(platform.setAttribute(e, "AXValue", .string("")))
       // A value that is read-only, or one the app did not answer for, says so with its reason.
       if r.isNotSettable("AXValue") || r.isSettableUnknown("AXValue") { try write(r, "the value") }
       if info.secure { try write(r, "the value"); return { (.unknown, [:]) } }   // never read back
@@ -3613,7 +3645,7 @@ public final class Runner<P: Platform> {
       // Always sent, also to an element that reads in view: a frame read before the action may be an old one (a page
       // in a browser moves a moment after it answers), and asking again costs an element in view nothing.
       d.left = true
-      try check(platform.perform(e, action: "AXScrollToVisible", timeout: 2), "AXScrollToVisible")
+      try check(d.went(platform.perform(e, action: "AXScrollToVisible", timeout: 2)), "AXScrollToVisible")
       // The scroll may show a moment later: until the element is seen in view, wait up to half a second for it.
       var now: (frame: CGRect?, visible: Bool?) = (nil, nil)
       _ = waitFor { now = look(); return now.visible == true }
@@ -3685,7 +3717,7 @@ public final class Runner<P: Platform> {
     }
     let hooks = AXOptionDriver<P>.Hooks(
       willSend: { try self.checkCancelled(start, a, foreground) },
-      didSend: { d.left = true },
+      didSend: { d.went() },
       refuseDenied: { try self.refuseDenied($0) },
       keysReach: {
         guard events else {
@@ -3763,7 +3795,9 @@ public final class Runner<P: Platform> {
 
   private func post(_ e: InputEvent, _ w: WindowInfo, _ start: Date, _ a: ActRequest, foreground: Bool, _ d: Delivery) throws {
     try checkCancelled(start, a, foreground)
-    d.left = true
+    // A pointer that moves with no button held presses nothing. It leads a click as a focus leads keys, so the act
+    // has begun with it and no input has gone.
+    if case .mouse(.move, _, _, _, _, _) = e { d.left = true } else { d.went() }
     platform.post(e, pid: w.pid, window: w, foreground: foreground)
   }
 
@@ -3866,7 +3900,7 @@ public final class Runner<P: Platform> {
               ? platform.triggerMenuShortcut(pid: w.pid, combo: combo)
               : platform.triggerMenuShortcut(pid: w.pid, combo: combo, matching: hit.path)
             if let item = pressed {
-              d.left = true
+              d.went()
               d.combosSent += 1
               menuItems.append(item)
               continue
@@ -3878,7 +3912,7 @@ public final class Runner<P: Platform> {
           try checkCancelled(start, a, foreground)
           try checkKeyWindow(w)
         }
-        d.left = true
+        d.went()
         menuItems.append(nil)
         for k in Keys.events(combo) { platform.post(.key(k), pid: w.pid, window: w, foreground: foreground); platform.pause(0.001) }
         d.combosSent += 1

@@ -1,0 +1,289 @@
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+/// Runs one act on the fake Mac and holds the answer to what the fake took in. Every reply and every refusal says
+/// `input_sent`, and input that reached the fake is never answered as not sent. The act helpers of the runner's
+/// tests go through here, so a new way of sending that forgets the mark (Delivery.went) fails in the first test
+/// that uses it.
+func sentChecked(_ runner: Runner<FakeMac>, _ mac: FakeMac, _ a: ActRequest, file: StaticString = #filePath, line: UInt = #line) throws -> JSON {
+  mac.inputSeen = false
+  do {
+    let reply = try runner.act(a)
+    XCTAssertNotNil(reply["input_sent"] as? Bool, "\(a.op.rawValue): a reply says input_sent", file: file, line: line)
+    if mac.inputSeen {
+      XCTAssertEqual(reply["input_sent"] as? Bool, true, "\(a.op.rawValue): input reached the app and the reply says none was sent", file: file, line: line)
+    }
+    return reply
+  } catch let e as ScreenError {
+    XCTAssertNotNil(e.extra["input_sent"] as? Bool, "\(a.op.rawValue): a refusal says input_sent: \(e.detail)", file: file, line: line)
+    if mac.inputSeen {
+      XCTAssertEqual(e.extra["input_sent"] as? Bool, true, "\(a.op.rawValue): input reached the app and the refusal says none was sent: \(e.detail)", file: file, line: line)
+    }
+    throw e
+  }
+}
+
+/// `input_sent` on the reply to an act and on its refusal: whether input went out to the app. It has its own mark,
+/// set where an event is posted and where the app answers an accessibility action or write, so it is false after a
+/// write the app refused and after a step that is only on the way to input (the keyboard moved to a field, the
+/// window brought forward). `retryable` is still set from whether the act had begun, so the two can differ.
+final class SentTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", title: "Timetable", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress", "AXShowMenu"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
+    mac.nodes["field"] = NodeInfo(role: "AXTextField", label: "Cabin note", value: "", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+    mac.nodes["other"] = NodeInfo(role: "AXTextField", label: "Search", value: "", frame: CGRect(x: 150, y: 120, width: 200, height: 24))
+    mac.nodes["box"] = NodeInfo(role: "AXCheckBox", label: "Wrap", value: "0", actions: ["AXPress"], frame: CGRect(x: 150, y: 260, width: 60, height: 30))
+    mac.values = ["box": "0"]
+    leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(60)))
+  }
+
+  private func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
+    return try sentChecked(runner, mac, a)
+  }
+  private func ref(_ e: String) -> Target {
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    return .ref(runner.refs.ref(for: e, window: 7))
+  }
+  private func refusal(_ f: () throws -> Any) -> ScreenError? {
+    do { _ = try f(); return nil } catch { return error as? ScreenError }
+  }
+  private func sent(_ e: ScreenError?) -> Bool? { e?.extra["input_sent"] as? Bool }
+  private func wrote() -> Bool {
+    mac.log.contains { l in ["perform ", "insert ", "paste ", "menu ", "replace-selection ", "attr "].contains { l.hasPrefix($0) } }
+  }
+
+  /// Refused before anything went. Some of these asked the app for a write and were told no: the act had begun, so
+  /// the old mark was up, and still nothing was sent.
+  func testARefusalBeforeAnythingWentSaysNothingWasSent() throws {
+    let cases: [(name: String, reason: String?, again: Bool, run: () throws -> Any)] = [
+      ("a disabled control", "disabled", false,
+       { self.mac.nodes["ok"]!.enabled = false; return try self.act(.click, self.ref("ok")) }),
+      ("a press the element has no action for", "unsupported_action", true,
+       { self.mac.nodes["ok"]!.actions = ["AXShowMenu"]; return try self.act(.click, self.ref("ok")) { $0.method = .ax } }),
+      ("a read-only value", "not_settable", false,
+       { self.mac.setResult = .notSettable("AXValue"); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),
+      ("a write the element does not take", "unsupported_action", false,
+       { self.mac.setResult = .unsupported("AXError -25205"); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),
+      ("a value the app would not answer for", "settable_unknown", true,
+       { self.mac.setResult = .settableUnknown("AXValue", AXCode.cannotComplete); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),
+      ("typing with the keyboard in a password field", "secure_field", false,
+       { self.mac.focusedSecure = { true }; return try self.act(.type, nil) { $0.text = "x" } }),
+      ("keys while another window of the app is key", nil, true,
+       { self.mac.keyWindow = 8; return try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }),
+      ("typing while the app names no key window", nil, true,
+       { self.mac.keyWindow = nil; return try self.act(.type, nil) { $0.text = "x" } }),
+    ]
+    for c in cases {
+      setUp()
+      let e = refusal(c.run)
+      XCTAssertNotNil(e, "\(c.name): refused")
+      XCTAssertEqual(e?.extra["reason"] as? String, c.reason, c.name)
+      XCTAssertEqual(e?.retryable, c.again, c.name)
+      XCTAssertEqual(sent(e), false, "\(c.name): \(e?.detail ?? "")")
+      XCTAssertTrue(mac.posted.isEmpty, "\(c.name): no event went out")
+      XCTAssertFalse(wrote(), "\(c.name): \(mac.log)")
+    }
+  }
+
+  /// The same over the wire: the field is a top-level boolean of the failure, beside `retryable`.
+  func testTheFailureReplyCarriesItBesideRetryable() throws {
+    mac.setResult = .notSettable("AXValue")
+    let e = try XCTUnwrap(refusal { try self.act(.setValue, self.ref("field")) { $0.text = "x" } })
+    let wire = Wire.failure(3, e)
+    XCTAssertEqual(wire["input_sent"] as? Bool, false)
+    XCTAssertEqual(wire["retryable"] as? Bool, false)
+  }
+
+  /// A focus write is all that went, and it is no input: the element refused it, or another element kept the
+  /// keyboard, so nothing was pressed, typed or written.
+  func testAFocusOnTheWayToKeysIsNoInput() throws {
+    mac.refusesFocus = ["field"]
+    let byRef = refusal { try self.act(.focus, self.ref("field")) }
+    XCTAssertEqual(byRef?.extra["reason"] as? String, "focus_refused")
+    XCTAssertEqual(sent(byRef), false, "a focus the element refused")
+
+    setUp()
+    mac.refusesFocus = ["field"]
+    let keys = refusal { try self.act(.keys, self.ref("field")) { $0.keys = try! Keys.parseSequence("return") } }
+    XCTAssertEqual(keys?.extra["reason"] as? String, "focus_refused")
+    XCTAssertEqual(sent(keys), false, "keys aimed at a ref that refused the keyboard")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // The app goes on naming another field, and a button lies over the middle of the one asked for: no click goes.
+    setUp()
+    mac.values["field"] = ""; mac.values["other"] = "harbour"
+    mac.focused = "other"
+    mac.candidates = [("send", NodeInfo(role: "AXButton", label: "Send", actions: ["AXPress"]), false, false, 7), ("field", mac.nodes["field"]!, false, true, 7)]
+    let elsewhere = refusal { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(elsewhere?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertEqual(elsewhere?.retryable, true)
+    XCTAssertEqual(sent(elsewhere), false, "only the focus write went")
+    XCTAssertTrue(mac.log.contains("focus field"), "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// Where the two marks part: the person takes the window right after the keyboard was moved to the field. The act
+  /// had begun, so the refusal is not retryable by the old rule, and it says that no input went.
+  func testAnActStoppedAfterOnlyAFocusWriteSaysNothingWasSent() throws {
+    mac.onFocus = { [unowned self] _ in _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1)) }
+    let e = refusal { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(e?.code, .userActive)
+    XCTAssertEqual(e?.retryable, false, "set from whether the act had begun")
+    XCTAssertEqual(sent(e), false, "and nothing was typed")
+    XCTAssertNil(e?.extra["typed_chars"])
+    XCTAssertTrue(mac.log.contains("focus field"), "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// The move that leads a click presses nothing. The person takes the window right after it: the act had begun, and
+  /// no button went down.
+  func testAPointerThatOnlyMovedIsNoInput() throws {
+    mac.onPost = { [unowned self] e in
+      if case .mouse(.move, _, _, _, _, _) = e { _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1)) }
+    }
+    let e = refusal { try self.act(.click, .point(CGPoint(x: 10, y: 10))) }
+    XCTAssertEqual(e?.code, .userActive)
+    XCTAssertEqual(e?.retryable, false, "set from whether the act had begun")
+    XCTAssertEqual(sent(e), false, "only the move went")
+    XCTAssertEqual(mac.posted.count, 1, "\(mac.posted)")
+  }
+
+  /// A click for the keyboard is a click: after it the refusal says that input went.
+  func testAClickForTheKeyboardIsInput() throws {
+    mac.values["field"] = ""; mac.values["other"] = "harbour"
+    mac.focused = "other"
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    let e = refusal { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertEqual(e?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(sent(e), true)
+    XCTAssertFalse(mac.posted.isEmpty)
+  }
+
+  func testInputThatWentIsSaidOnTheReplyAndOnTheRefusal() throws {
+    XCTAssertEqual(try act(.click, ref("ok"))["input_sent"] as? Bool, true, "a press by accessibility")
+    XCTAssertEqual(try act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") }["input_sent"] as? Bool, true, "a key")
+    XCTAssertEqual(try act(.click, .point(CGPoint(x: 10, y: 10)))["input_sent"] as? Bool, true, "a click by pointer events")
+    XCTAssertEqual(try act(.scroll, .point(CGPoint(x: 10, y: 10))) { $0.dy = 3 }["input_sent"] as? Bool, true, "a scroll")
+    XCTAssertEqual(try act(.setValue, ref("field")) { $0.text = "address" }["input_sent"] as? Bool, true, "a value write")
+    XCTAssertEqual(mac.values["field"], "address")
+
+    // A press the app answered with an error may have happened.
+    setUp()
+    mac.axResult = .failed("cannot complete")
+    let uncertain = refusal { try self.act(.click, self.ref("ok")) }
+    XCTAssertEqual(uncertain?.retryable, false)
+    XCTAssertEqual(sent(uncertain), true, "an uncertain press counts as sent")
+
+    // Typing cut short: three characters went before the person took the window.
+    setUp()
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      if case let .key(k) = e, k.down { downs += 1; if downs == 3 { _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1)) } }
+    }
+    let cut = refusal { try self.act(.type, nil) { $0.text = "timetable" } }
+    XCTAssertEqual(cut?.code, .userActive)
+    XCTAssertEqual(cut?.extra["typed_chars"] as? Int, 3)
+    XCTAssertEqual(sent(cut), true)
+  }
+
+  /// A selection that was written is input, and the flag beside it can still say that the same call may go again.
+  /// The app has no Select All to press, the field took the whole of its text as its selection and never showed it,
+  /// and nothing was typed.
+  func testASelectionThatWasWrittenIsInput() throws {
+    func field() {
+      mac.nodes["field"]!.actions = ["AXPress"]
+      mac.values["field"] = "Ferry ticket"
+      mac.focused = "field"
+    }
+    field()
+    mac.onSelectWhole = { _ in true }
+    mac.selectionCovered = { _ in false }
+    let e = refusal { try self.act(.setValue, self.ref("field")) { $0.text = "Pier 9"; $0.method = .event } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "no_select_all")
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(sent(e), true, "the field's selection was written")
+    XCTAssertTrue(mac.log.contains("select-whole field"), "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // The same refusal for a field that reports no selection at all: nothing was written to it.
+    setUp()
+    field()
+    mac.selectionCovered = { _ in nil }
+    let none = refusal { try self.act(.setValue, self.ref("field")) { $0.text = "Pier 9"; $0.method = .event } }
+    XCTAssertEqual(none?.extra["reason"] as? String, "no_select_all")
+    XCTAssertEqual(sent(none), false)
+    XCTAssertFalse(mac.log.contains("select-whole field"), "\(mac.log)")
+  }
+
+  /// A focus counts where it is the act: asked for by ref, and taken.
+  func testAFocusByRefIsTheActItself() throws {
+    let r = try act(.focus, ref("field"))
+    XCTAssertEqual(r["input_sent"] as? Bool, true)
+    XCTAssertTrue(mac.log.contains("focus field"))
+  }
+
+  /// A named action that finds its state there already sends nothing, and says so.
+  func testAnActionThatHadNothingToDoSentNothing() throws {
+    let already = try act(.action, ref("box")) { $0.action = "uncheck" }
+    XCTAssertEqual(already["already"] as? Bool, true)
+    XCTAssertEqual(already["input_sent"] as? Bool, false)
+    XCTAssertFalse(wrote(), "\(mac.log)")
+    let checked = try act(.action, ref("box")) { $0.action = "check" }
+    XCTAssertNil(checked["already"])
+    XCTAssertEqual(checked["input_sent"] as? Bool, true)
+  }
+
+  /// A menu that came up during the call, and that the call did not open, is closed on the way out. That cancel is
+  /// an accessibility action like any other: the option was found chosen, nothing was sent to choose it, and the
+  /// reply still says that input went.
+  func testAChooseThatOnlyClosedAMenuSaysThatInputWent() throws {
+    mac.nodes["pop"] = NodeInfo(role: "AXPopUpButton", label: "Deck", value: "Upper deck", actions: ["AXPress"], frame: CGRect(x: 150, y: 300, width: 120, height: 24))
+    mac.values["pop"] = "Upper deck"
+    mac.nodes["pop.m"] = NodeInfo(role: "AXMenu", actions: ["AXCancel"]); mac.parents["pop.m"] = "pop"
+    for (i, name) in ["Main deck", "Upper deck"].enumerated() {
+      mac.nodes["pop.m.\(i)"] = NodeInfo(role: "AXMenuItem", label: name, actions: ["AXPress"]); mac.parents["pop.m.\(i)"] = "pop.m"
+    }
+    mac.nodes["stray"] = NodeInfo(role: "AXMenu", actions: ["AXCancel"])
+    // The first time the open menu is asked for is the call noting what was open before it: none. Then one is.
+    var asked = 0
+    mac.onMenuAsked = { [unowned self] in asked += 1; if asked == 2 { mac.openMenuElement = "stray" } }
+    let r = try act(.action, ref("pop")) { $0.action = "choose"; $0.text = "upper" }
+    XCTAssertEqual(r["chosen"] as? String, "Upper deck")
+    XCTAssertEqual(r["delivery"] as? String, "none", "nothing was sent to choose")
+    XCTAssertEqual(mac.log.filter { $0 == "perform stray AXCancel" }.count, 1, "\(mac.log)")
+    XCTAssertEqual(r["input_sent"] as? Bool, true)
+  }
+
+  /// Bringing the window forward is no input, whether the act ends there or the app never comes forward.
+  func testBringingTheWindowForwardIsNoInput() throws {
+    try leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.front = 100; mac.activateWorks = false
+    let stayed = refusal { try self.act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground } }
+    XCTAssertEqual(stayed?.code, .failed)
+    XCTAssertEqual(stayed?.retryable, true)
+    XCTAssertEqual(sent(stayed), false, "the app did not come forward, so no click went")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // In front, the click is input like any other.
+    setUp()
+    try leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.front = 100; mac.keyWindow = 8
+    let clicked = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground }
+    XCTAssertEqual(clicked["took_focus"] as? Bool, true)
+    XCTAssertEqual(clicked["input_sent"] as? Bool, true)
+  }
+}
