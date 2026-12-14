@@ -2,15 +2,18 @@
  * A cursor colour for a caller that names none. Agents sharing a screen are told apart by the colour of their
  * cursor, action pill and window outline, so every caller gets one, and the same one each time.
  *
- * The colours are twelve hues at one relative luminance, about 0.165. That is dark enough for the pill's white
- * text (4.5:1 or better) and light enough for an outline round a dark window (3:1 or better against #1e1e1e).
- * It leaves hue as the only difference, so the hues are spread until no two colours are close (0.07 or more apart
- * in OKLab). A test measures all three. Twelve is about what fits at one luminance. Two callers land on the same
- * colour once in twelve, and a host that minds gives each its own.
+ * Each colour is dark enough for the pill's white text (4.5:1 or better) and light enough for an outline round a
+ * dark window (3:1 or better against #1e1e1e). That leaves a narrow band of lightness, so the twelve differ mostly
+ * by hue, spread until no two are close (0.07 or more apart in OKLab). Hue alone is little to a red-green
+ * colour-blind eye, so three of them also differ in how vivid or how light they are: a brick where an orange would
+ * be, a moss for an olive, an indigo a shade lighter. To that eye no two are closer than 0.025, and only ochre has
+ * neighbours inside 0.035 (green and red). A blue-yellow colour-blind eye, far rarer, is not helped: it sees the
+ * five from green to indigo as much the same. A test measures all of it. Twelve is about what fits in the band.
+ * Two callers land on the same colour once in twelve, and a host that minds gives each its own.
  */
 export const CALLER_COLOURS: readonly string[] = Object.freeze([
-  '#cf2f6f', '#d53132', '#b75500', '#936a00', '#667900', '#0d8400',
-  '#008161', '#007c8e', '#0076bd', '#5063e8', '#8f50d7', '#b83dac',
+  '#cf2f6f', '#d53132', '#a35754', '#936a00', '#5d703d', '#0d8400',
+  '#008161', '#007c8e', '#0076bd', '#5468ed', '#8f50d7', '#b83dac',
 ])
 
 /**
