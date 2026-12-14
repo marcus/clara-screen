@@ -17,21 +17,23 @@ enum TextReader {
     // The picture's pixels are looked at only when there is text to place in them.
     if !found.isEmpty, let pixels = picture(image) {
       var again = 0
-      found = try found.flatMap { TextLines.cells($0, in: pixels) }.flatMap { line -> [TextLines.Line] in
+      found = found.flatMap { TextLines.cells($0, in: pixels) }.flatMap { line -> [TextLines.Line] in
         let rule = TextLines.rule(in: line, picture: pixels)
         if case .joined? = rule {
           guard again < readAgainLimit else { return [line] }
           again += 1
         }
-        return try settled(line, by: rule, in: image)
+        return settled(line, by: rule, in: image)
       }
     }
     return TextLines.rows(TextLines.order(found), picture: (image.width, image.height), region: region)
   }
 
   /// A line as it stands, or without a rule that was read as a `|`, or as the two cells it joins without a space,
-  /// each read again on its own. When a side comes back empty the line stays as it was: text is never dropped.
-  static func settled(_ line: TextLines.Line, by rule: TextLines.Rule?, in image: CGImage) throws -> [TextLines.Line] {
+  /// each read again on its own. When a side comes back empty, or is too thin for the recognizer to take (it
+  /// refuses a picture under three pixels), the line stays as it was: text is never dropped, and one line that
+  /// cannot be read again is no reason to fail the read of a whole window.
+  static func settled(_ line: TextLines.Line, by rule: TextLines.Rule?, in image: CGImage) -> [TextLines.Line] {
     switch rule {
     case nil: return [line]
     case .bar(let without)?: return without.text.isEmpty ? [] : [without]
@@ -42,9 +44,8 @@ enum TextReader {
       for side in [left, right] {
         let part = CGRect(x: CGFloat(side.lowerBound), y: line.box.minY - pad, width: CGFloat(side.count), height: line.box.height + 2 * pad)
           .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height)).integral
-        guard !part.isNull, let cut = image.cropping(to: part) else { return [line] }
-        let read = try lines(in: cut)
-        guard !read.isEmpty else { return [line] }
+        guard !part.isNull, part.width >= 3, part.height >= 3, let cut = image.cropping(to: part),
+              let read = try? lines(in: cut), !read.isEmpty else { return [line] }
         sides += read.map { TextLines.Line($0.text, $0.box.offsetBy(dx: part.minX, dy: part.minY), confidence: $0.confidence) }
       }
       return sides

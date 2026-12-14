@@ -88,7 +88,7 @@ final class TextReaderTests: XCTestCase {
     // What the recognizer now and then makes of a fare and the boat beside it: one word across the rule, which
     // leaves no space to cut at. Each side is read again on its own.
     let both = TextLines.Line("42.75Ferry", CGRect(x: 362, y: 28, width: 154, height: 30))
-    let sides = try TextReader.settled(both, by: TextLines.rule(in: both, picture: pixels), in: image)
+    let sides = TextReader.settled(both, by: TextLines.rule(in: both, picture: pixels), in: image)
     XCTAssertEqual(sides.map(\.text), ["42.75", "Ferry"])
     if sides.count == 2 {
       XCTAssertLessThanOrEqual(sides[0].box.maxX, CGFloat(Self.rule))
@@ -98,7 +98,18 @@ final class TextReaderTests: XCTestCase {
     // A line with no rule through a word is not read again: it comes back as it is.
     let name = TextLines.Line("Outer quay", CGRect(x: 20, y: 28, width: 132, height: 30))
     XCTAssertNil(TextLines.rule(in: name, picture: pixels))
-    XCTAssertEqual(try TextReader.settled(name, by: nil, in: image), [name])
+    XCTAssertEqual(TextReader.settled(name, by: nil, in: image), [name])
+  }
+
+  func testASideTooThinToReadLeavesTheLineAsItWas() throws {
+    try requireRecognizer()
+    let image = try timetable()
+    // The recognizer refuses a picture two pixels wide. A side like that is not worth the whole read: the line
+    // stays as it was read, and so does one whose side holds nothing.
+    let boat = TextLines.Line("Ferry", CGRect(x: 428, y: 28, width: 88, height: 30))
+    XCTAssertEqual(TextReader.settled(boat, by: .joined(left: 428..<430, right: 452..<517), in: image), [boat])
+    XCTAssertEqual(TextReader.settled(boat, by: .joined(left: 380..<381, right: 452..<517), in: image), [boat])
+    XCTAssertEqual(TextReader.settled(boat, by: .joined(left: 452..<517, right: 560..<640), in: image), [boat])
   }
 
   func testAPictureWithoutTextHasNoLines() throws {

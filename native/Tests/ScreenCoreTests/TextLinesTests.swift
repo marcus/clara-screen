@@ -194,6 +194,20 @@ final class TextLinesTests: XCTestCase {
     for piece in TextLines.cells(fareAndCode, in: ruledSheet) { XCTAssertNil(TextLines.rule(in: piece, picture: ruledSheet)) }
   }
 
+  func testTheEdgeOfTheTextNextDoorIsNotACellOfThisLine() {
+    // The recognizer drew the code's box wide enough to take in the rule and the last two pixels of the fare. That
+    // ink goes on past the box: it is the end of the fare, which is read as a line of its own, and two pixels are
+    // nothing to read again.
+    XCTAssertNil(TextLines.rule(in: Line("QF-204", CGRect(x: 68, y: 20, width: 82, height: 20)), picture: ruledSheet))
+    // The same from the other side: the fare's box runs on into the first pixels of the code.
+    XCTAssertNil(TextLines.rule(in: Line("12.50", CGRect(x: 20, y: 20, width: 72, height: 20)), picture: ruledSheet))
+    // A cell that holds one thin figure is still a cell: its ink ends inside the box.
+    var gray = [UInt8](repeating: 255, count: 200 * 60)
+    paint(&gray, x: 80..<82, y: 0..<60, 228); ink(&gray, x: 66..<70, y: 24..<36); ink(&gray, x: 90..<150, y: 24..<36)
+    let one = Line("1QF-204", CGRect(x: 64, y: 20, width: 86, height: 20))
+    XCTAssertEqual(TextLines.rule(in: one, picture: TextLines.Picture(width: 200, height: 60, gray: gray)!), .joined(left: 64..<70, right: 90..<151))
+  }
+
   func testARuleReadAsABarIsTakenOffTheText() {
     // The box starts at the rule and the text with a bar: the recognizer read the grid line as a character.
     let start = Line("|QF-204", CGRect(x: 78, y: 20, width: 72, height: 20), confidence: 0.5)

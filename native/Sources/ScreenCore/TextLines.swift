@@ -129,15 +129,23 @@ public enum TextLines {
   }
 
   /// A rule inside one of the line's words, when it matters. A rule that only grazes a box drawn a little wide is
-  /// nothing: the text has no `|` there, and there is ink on one side of it only.
+  /// nothing: the text has no `|` there, and there is ink on one side of it only. Nor is a box that also takes in
+  /// the last pixels of the text next door: that ink goes on past the box, and what is inside is thinner than a
+  /// letter. It is the neighbour's, which is read as a line of its own.
   public static func rule(in line: Line, picture: Picture) -> Rule? {
     guard let band = bands(of: line, in: picture) else { return nil }
     let start = max(0, Int(line.box.minX)), end = min(picture.width, Int(line.box.maxX) + 1)
     let spans = line.words.isEmpty ? [line.box] : line.words.map { $0.box.intersection(line.box) }
+    // Ink no further into the box than a third of the line's height is thinner than most letters.
+    let reach = max(2, Int(line.box.height) / 3)
     for (i, span) in spans.enumerated() where !span.isNull {
       guard let gap = ruledGap(from: span.minX, to: span.maxX, line: band.middle, around: band.around, in: picture) else { continue }
-      let before = inked(from: max(start, Int(span.minX)), to: gap.lowerBound, line: band.middle, in: picture)
-      let after = inked(from: gap.upperBound, to: min(end, Int(span.maxX) + 1), line: band.middle, in: picture)
+      var before = inked(from: max(start, Int(span.minX)), to: gap.lowerBound, line: band.middle, in: picture)
+      var after = inked(from: gap.upperBound, to: min(end, Int(span.maxX) + 1), line: band.middle, in: picture)
+      if before, i == 0, inked(from: start - 2, to: start, line: band.middle, in: picture),
+         !inked(from: start + reach, to: gap.lowerBound, line: band.middle, in: picture) { before = false }
+      if after, i == spans.count - 1, inked(from: end, to: end + 2, line: band.middle, in: picture),
+         !inked(from: gap.upperBound, to: end - reach, line: band.middle, in: picture) { after = false }
       if before, after { return .joined(left: start..<gap.lowerBound, right: gap.upperBound..<end) }
       if i == 0, !before, line.text.hasPrefix("|") {
         let text = String(line.text.dropFirst()).trimmingCharacters(in: .whitespaces)
