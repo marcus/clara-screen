@@ -33,11 +33,16 @@ public final class LeaseTable {
   public static let userIdleInterval: TimeInterval = 5
   /// How long recent input warrants asking before an agent takes the foreground.
   public static let userRecent: TimeInterval = 15
+  /// How long a window lease keeps other clients out from when it was set or renewed, at most. Core asks for exactly
+  /// this term and renews well inside it. A client that asked for longer keeps its lease while nobody else wants the
+  /// window, and a holder that has gone this long without renewing gives way to another client.
+  public static let longestHold: TimeInterval = 60
 
   private let lock = NSLock()
   private var leases: [String: Lease] = [:]
-  /// The client (a socket connection) that set each window lease. None: nobody said, or that client has gone.
-  private var clients: [String: String] = [:]
+  /// The client (a socket connection) that set each window lease, and until when the lease keeps other clients out.
+  /// None: nobody said, or that client has gone.
+  private var clients: [String: (id: String, until: Date)] = [:]
   private var lastUserInput: [UInt32: Date] = [:]
   private var lastUserClick: [UInt32: Date] = [:]
   private var lastForegroundInput: Date?
@@ -56,9 +61,10 @@ public final class LeaseTable {
   public func agent(id: String) -> Agent? { lock.withLock { leases.values.first { $0.agent.id == id }?.agent } }
 
   /// Replaces any lease with the same id, and another lease on the same window when the same client set it (core
-  /// moved it), when it has lapsed, or when its client named none or is gone (`connected` says). Each core knows only
-  /// its own leases, so a live window lease of another client stands: the request is refused, naming the holder and
-  /// the time left. A lease id is its holder's proof, so a core that reconnected goes on with the lease it has.
+  /// moved it), when it has lapsed or gone `longestHold` without being renewed, or when its client named none or is
+  /// gone (`connected` says). Each core knows only its own leases, so a live window lease of another client stands:
+  /// the request is refused, naming the holder and the time left. A lease id is its holder's proof, so a core that
+  /// reconnected goes on with the lease it has.
   @discardableResult
   public func set(_ l: Lease, client: String? = nil, now: Date = Date(), connected: (String) -> Bool = { _ in true }) throws -> [Lease] {
     try lock.withLock {
@@ -67,11 +73,10 @@ public final class LeaseTable {
         throw ScreenError(.notLeased, "foreground lease held by \(other.agent.name)")
       }
       if let w = l.window, let other = leases.values.first(where: {
-        guard $0.window == w, $0.id != l.id, $0.expires > now, let holder = clients[$0.id] else { return false }
-        return holder != client && connected(holder)
-      }) {
-        // The holder chose its own expiry. One far past what an Int holds must not stop the helper.
-        let ms = Int(min((other.expires.timeIntervalSince(now) * 1000).rounded(.up), 9e15))
+        guard $0.window == w, $0.id != l.id, let holder = clients[$0.id], holder.until > now else { return false }
+        return holder.id != client && connected(holder.id)
+      }), let until = clients[other.id]?.until {
+        let ms = Int((until.timeIntervalSince(now) * 1000).rounded(.up))
         throw ScreenError(.notLeased, "window \(w) is held by \(other.agent.name) through another client for up to \((ms + 999) / 1000) more seconds",
                           retryable: true, extra: ["held_by": other.agent.id, "held_by_name": other.agent.name, "expires_in_ms": ms])
       }
@@ -81,7 +86,8 @@ public final class LeaseTable {
         leases[k] = nil; clients[k] = nil
       }
       leases[l.id] = l
-      if l.window != nil { clients[l.id] = client }
+      // The holder chose its own expiry. It keeps others out no longer than core's own term, unless it renews.
+      if l.window != nil { clients[l.id] = client.map { ($0, min(l.expires, now.addingTimeInterval(Self.longestHold))) } }
       return displaced
     }
   }

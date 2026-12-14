@@ -139,13 +139,28 @@ final class LeaseTests: XCTestCase {
     XCTAssertEqual(try t.set(lease("L2", "doc", window: 7, ttl: 100), client: "c2", now: later, connected: { $0 != "c9" }).map(\.id), ["L1"])
   }
 
-  func testAHoldersExpiryFarPastWhatAnIntHoldsIsStillAnswered() throws {
+  func testAWindowIsKeptFromAnotherClientForAMinuteAtMostWhateverItsHolderAskedFor() throws {
     let t = LeaseTable()
-    // The holder chooses its own expiry, and the time left is sent as whole milliseconds.
+    // A client names its own expiry. One that asks for ten minutes, or for longer than a count of milliseconds can
+    // say, keeps another client out for the term core asks for and no longer, unless it renews.
     try t.set(lease("L1", "clara", window: 7, ttl: 1e300), client: "c1", now: t0)
-    XCTAssertThrowsError(try t.set(lease("L2", "doc", window: 7), client: "c2", now: t0)) {
-      XCTAssertEqual(($0 as? ScreenError)?.extra["expires_in_ms"] as? Int, 9_000_000_000_000_000)
+    XCTAssertThrowsError(try t.set(lease("L2", "doc", window: 7), client: "c2", now: t0.addingTimeInterval(18))) {
+      XCTAssertEqual(($0 as? ScreenError)?.extra["expires_in_ms"] as? Int, 42_000)
     }
+    // Renewed: a minute from the renewal.
+    try t.set(lease("L1", "clara", window: 7, ttl: 600), client: "c1", now: t0.addingTimeInterval(30))
+    XCTAssertThrowsError(try t.set(lease("L2", "doc", window: 7), client: "c2", now: t0.addingTimeInterval(89))) {
+      XCTAssertEqual(($0 as? ScreenError)?.extra["expires_in_ms"] as? Int, 1_000)
+    }
+    // While nobody else wants the window the holder goes on with the lease it asked for.
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(500)))
+    // A minute after the renewal another client takes the window, and the holder's lease gives way.
+    XCTAssertEqual(try t.set(lease("L2", "doc", window: 7, ttl: 150), client: "c2", now: t0.addingTimeInterval(90)).map(\.id), ["L1"])
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(91)))
+    // A shorter term keeps others out no longer than it runs.
+    try t.set(lease("L3", "clara", window: 8, ttl: 20), client: "c1", now: t0)
+    XCTAssertThrowsError(try t.set(lease("L4", "doc", window: 8), client: "c2", now: t0.addingTimeInterval(19)))
+    XCTAssertEqual(try t.set(lease("L4", "doc", window: 8), client: "c2", now: t0.addingTimeInterval(20)).map(\.id), ["L3"])
   }
 
   func testALeaseSetWithoutAClientKeepsNobodyOutButIsKeptOutLikeAnyOther() throws {
