@@ -685,7 +685,7 @@ test('a crop is also given in the pixels of an earlier look: look at the whole w
   // The rows wanted are at 640,400 in that picture, 320 pixels by 160. In window points that is 800,500, 400 by 200.
   const cut = toolCall(['look'], { window: '40', crop: `shot:${whole.shot}:640,400,320,160`, edge: '1600' })
   helper.capture = { size: { width: 1600, height: 800 }, scale: 4, frame: { x: 850, y: 560, width: 400, height: 200 }, window_frame: frame, rect: { x: 800, y: 500, width: 400, height: 200 } }
-  const zoom = await callTool(rt, cut.name, cut.args) as { shot: string; crop: unknown }
+  const zoom = await callTool(rt, cut.name, cut.args) as { shot: string; crop: object }
   assert.deepEqual(helper.of('capture').at(-1)!.rect, { x: 800, y: 500, width: 400, height: 200 })
   assert.deepEqual(zoom.crop, { requested: { x: 800, y: 500, width: 400, height: 200 }, applied: true, rect: { x: 800, y: 500, width: 400, height: 200 } })
   // A crop inside that crop, over MCP, as an object: the first crop's corner and scale are the tool's to apply.
@@ -700,6 +700,10 @@ test('a crop is also given in the pixels of an earlier look: look at the whole w
   // In a batch too: the keys are settled before step one, the rectangle when its step runs.
   const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: { window: 40, crop: { shot: whole.shot, x: 0, y: 0, w: 320, h: 160 } } }] }) as { ok: boolean }
   assert.deepEqual([batch.ok, helper.of('capture').at(-1)!.rect], [true, { x: 0, y: 0, width: 400, height: 200 }])
+  // A rectangle that runs past the picture's corner is cut there, and the reply says so.
+  const over = await call({ window: 40, crop: `shot:${whole.shot}:1180,700,400,400` })
+  assert.deepEqual([helper.of('capture').at(-1)!.rect, over.structuredContent.crop.requested, over.structuredContent.crop.cut], [{ x: 1475, y: 875, width: 125, height: 125 }, { x: 1475, y: 875, width: 125, height: 125 }, true])
+  assert.equal('cut' in zoom.crop!, false)
 
   // Refused as a shot point is, and nothing is captured: no such shot, a rectangle outside it, a shot of another window.
   const taken = helper.of('capture').length

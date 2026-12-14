@@ -197,8 +197,12 @@ export interface LookResult {
   occludedBy?: number[]
   /** Set when an edge was asked for: what came back, and whether it is smaller than asked (the helper's ceiling, or a window with fewer pixels). */
   edge?: { requested: number; longest: number; clamped: boolean; max?: number }
-  /** Set when a crop was asked for, with `requested` in window points whichever way it was given. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
-  crop?: { requested: Frame; applied: boolean; rect?: Frame }
+  /**
+   * Set when a crop was asked for, with `requested` in window points whichever way it was given. `applied: false` means
+   * the image is the whole window; shot pixels map correctly either way. `cut` says a rectangle given in a picture's
+   * pixels ran past that picture: `requested` is then the part that was inside it.
+   */
+  crop?: { requested: Frame; applied: boolean; rect?: Frame; cut?: true }
 }
 export interface WindowFrameRequest extends Partial<Frame> {
   window: number
@@ -891,7 +895,7 @@ export class DesktopSession {
    * The part of a window a crop names, in window points: itself when it was given that way, and for a rectangle in
    * the pixels of an earlier look the part of the window that picture shows there, under the checks a shot point
    * gets. This is the one place that turns a picture's rectangle into window points, for a look and for anything
-   * else that reads a region of a window.
+   * else that reads a region of a window. `cut` is set when the rectangle ran past the picture and its edge cut it.
    *
    * No time of last use is passed for the picture (the 0), on purpose. A crop only chooses what to read, and a read
    * returns what is there now: when the owner has used the window since, or the caller has scrolled it, the caller
@@ -900,8 +904,12 @@ export class DesktopSession {
    * and spec(). A window that was resized or rebuilt since the picture is refused either way, because the rectangle
    * no longer names the same part of it.
    */
-  private cropRegion(crop: Frame | ShotRegion, info: WindowInfo): { rect: Frame } {
-    return { rect: 'shot' in crop ? windowRegion(this.shots.get(crop.shot), crop, info, 0, info.generation) : crop }
+  private cropRegion(crop: Frame | ShotRegion, info: WindowInfo): { rect: Frame; cut?: true } {
+    if (!('shot' in crop)) return { rect: crop }
+    const shot = this.shots.get(crop.shot)
+    const rect = windowRegion(shot, crop, info, 0, info.generation)
+    const cut = crop.x < 0 || crop.y < 0 || crop.x + crop.width > shot.size.width || crop.y + crop.height > shot.size.height
+    return { rect, ...(cut ? { cut: true } : {}) }
   }
 
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
@@ -944,7 +952,7 @@ export class DesktopSession {
       const longest = Math.max(result.size.width, result.size.height)
       result.edge = { requested: options.edge, longest, clamped: clamped ?? longest < options.edge, ...(edgeMax !== undefined ? { max: edgeMax } : {}) }
     }
-    if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
+    if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}), ...(crop.cut ? { cut: true } : {}) }
     this.shots.add(shot)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
     return result

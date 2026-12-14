@@ -823,9 +823,16 @@ test('a crop given in the pixels of an earlier look reaches the helper in window
   assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 300, y: 175, width: 100, height: 50 })
   await session.act(alice, { act: 'click', window: MAIL, target: { shot: closer.shot, x: 200, y: 100 }, method: 'event' })
   assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 350, y: 200 } })
-  // A rectangle that runs past the image is cut at the image.
-  await session.look(alice, { window: MAIL, crop: { shot: zoom.shot, x: 1000, y: 300, width: 900, height: 900 } })
+  // A rectangle that runs past the image is cut at the image, and the reply says so: requested is what was left of it.
+  const past = await session.look(alice, { window: MAIL, crop: { shot: zoom.shot, x: 1000, y: 300, width: 900, height: 900 } })
   assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 450, y: 225, width: 50, height: 25 })
+  assert.deepEqual(past.crop, { requested: { x: 450, y: 225, width: 50, height: 25 }, applied: true, rect: { x: 450, y: 225, width: 50, height: 25 }, cut: true })
+  const edge = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: -10, y: 0, width: 110, height: 100 } })
+  assert.deepEqual([edge.crop?.requested, edge.crop?.cut], [{ x: 0, y: 0, width: 50, height: 50 }, true])
+  // One that reaches the last pixel and no further was not cut, and neither was one given in window points.
+  const whole2 = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 1400, y: 1000, width: 200, height: 200 } })
+  const points = await session.look(alice, { window: MAIL, crop: { x: 700, y: 500, width: 400, height: 400 } })
+  assert.deepEqual(['cut' in whole2.crop!, 'cut' in points.crop!, 'cut' in zoom.crop!], [false, false, false])
 
   // Refused as a shot point is, before the helper is asked for a picture.
   const taken = captures()
