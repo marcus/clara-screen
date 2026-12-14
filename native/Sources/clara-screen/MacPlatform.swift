@@ -95,9 +95,12 @@ final class MacPlatform: Platform {
     return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
   }
   /// Only an attribute the element says is settable is written: Chromium crashes on some writes it never offered.
+  /// An element that could not be asked is not written either, and is not called read-only: `AXOutcome.unwritable`.
   /// Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state.rs and chain_disclosure_steps.rs.
   func setAttribute(_ e: El, _ name: String, _ v: AXAttrValue) -> AXOutcome {
-    guard AX.settable(e.e, name) else { return .notSettable(name) }
+    var settable: DarwinBoolean = false
+    let asked = AXUIElementIsAttributeSettable(e.e, name as CFString, &settable)
+    if let unsent = AXOutcome.unwritable(asked.rawValue, settable: settable.boolValue, name) { return unsent }
     let value: CFTypeRef = switch v {
     case .bool(let b): b ? kCFBooleanTrue : kCFBooleanFalse
     case .int(let i): NSNumber(value: i)
