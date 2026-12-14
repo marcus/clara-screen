@@ -446,6 +446,19 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(mac.values["other"], "Ada")
   }
 
+  func testAStepperDoesNotGetKeysWhenTheFocusReadFails() {
+    mac.focusUnread = true
+    selectAllInTheMenu()
+    mac.selectionCovered = { _ in true }
+    for value in ["", "3"] {
+      mac.values["seats"] = value
+      let e = error { try self.set("seats", "15", .event) }
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown")
+      XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
+      XCTAssertTrue(mac.posted.isEmpty)
+    }
+  }
+
   func testAStepperFieldIsGivenSelectAllOnlyWhenItReportsATextSelection() throws {
     mac.values["seats"] = "3"
     mac.focused = "seats"
@@ -669,6 +682,36 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(writes, ["set field Pier 9"])
     XCTAssertTrue(mac.posted.isEmpty)
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") }, "a write that holds brings nothing forward")
+  }
+
+  func testAnIgnoredWriteDoesNotMakeAFocusClickRetryable() {
+    mac.ignoreSetValue = true
+    mac.values = ["field": "", "other": "Ada"]
+    mac.focused = "other"
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onPost = { [unowned self] event in
+      if case .mouse(.up, _, _, _, _, _) = event { self.mac.focusUnread = true }
+    }
+    let e = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(keysPosted, "")
+  }
+
+  func testAPasteThatMovesFocusDoesNotRepairBySelection() {
+    mac.ignoreSetValue = true
+    mac.values = ["field": ""]
+    mac.focused = "field"
+    mac.onPaste = { [unowned self] _ in
+      self.mac.values["field"] = "Pier"
+      self.mac.focused = "other"
+      self.mac.selectionResult = .ok
+      return "Edit > Paste"
+    }
+    let e = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(mac.values["field"], "Pier")
   }
 
   func testAPasteThatDoesNotShowIsTypedOverOnlyAfterSelectingTheFieldAgain() {

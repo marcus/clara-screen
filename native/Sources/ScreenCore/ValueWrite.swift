@@ -141,13 +141,6 @@ public enum ValueLadder {
 // MARK: the runner's refusals
 
 extension Runner {
-  /// A control by role and label, never by what is in it.
-  static func called(_ i: NodeInfo) -> String {
-    if i.secure { return "a password field" }
-    let label = AXTree.displayLabel(i)
-    return AXTree.shortRole(i.role) + (label.isEmpty ? "" : " \"\(AXTree.clean(label, 40))\"")
-  }
-
   /// The refusal for a control that reads as it did before a write, with nothing else sent. The same call is safe
   /// to send again, and another way of sending the value is safe to try. In a web page the value may sit in a
   /// field that could not be told (the one with the page's focus), and the refusal says so.

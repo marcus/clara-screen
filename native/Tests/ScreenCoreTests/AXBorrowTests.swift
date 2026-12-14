@@ -991,7 +991,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       }
       if e.hasPrefix("list."), let i = Int(e.dropFirst(5)) { mac.nodes["btn"]!.label = items[i]; close() }
     }
-    mac.onPost = { [unowned self] ev in if case .key(let k) = ev, k.down, k.keyCode == Keys.escape { close() } }
+    mac.onPost = { ev in if case .key(let k) = ev, k.down, k.keyCode == Keys.escape { close() } }
   }
 
   /// A page "page" with a button "btn" that names no list of its own. A press draws "menu" elsewhere in the page,
@@ -1886,7 +1886,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.focused = nil
     mac.onPost = nil
     mac.onPause = nil
-    mac.onPress = { [unowned self] e in
+    mac.onPress = { e in
       if e == "combo", !up { up = true; cabin(shows: "Suite", selected: true) }
       if e == "list.0" { picked += 1 }
     }

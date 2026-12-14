@@ -270,8 +270,8 @@ final class ClipboardTests: XCTestCase {
   // AppKit's pasteboard is not built for two threads. Every act reads the board's change count before and after,
   // on its own request thread, while another request may be pasting. Without one lock around every use of the
   // board this crashes inside AppKit within a few hundred pastes.
-  func testAnActOnAnotherThreadDoesNotCrashAPaste() throws {
-    try withBoard { board in
+  func testAnActOnAnotherThreadDoesNotCrashAPaste() {
+    withBoard { board in
       board.setString("the owner's text", forType: .string)
       let clipboard = Clipboard(on: board)
       let pasting = NSLock()

@@ -336,11 +336,9 @@ export class IntentRouter {
       // have landed (a press the app did not confirm, a reply that was lost) is not sent again by another route either.
       if (!outcome.ok && (outcome.detail?.partialDelivery === true || outcome.detail?.reason === 'delivery_unknown')) outcome = { ...outcome, terminal: true, retryable: false }
       try {
-        // What the accessibility route left is looked at before the route gives back what it took.
-        if (outcome.ok && step === 'ax') {
-          if (submit) unseen = await this.submitSeen(submit.intent, outcome.detail, submit.title)
-          await this.markAlready(intent, outcome.detail)
-        }
+        // A replacement on any route has a field ref to check. Plain typing only inserts at the caret.
+        if (outcome.ok && submit) unseen = await this.submitSeen(submit.intent, outcome.detail, submit.title)
+        if (outcome.ok && step === 'ax') await this.markAlready(intent, outcome.detail)
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
         if (ctx.verify && attempted && possiblyDelivered(outcome)) {
@@ -419,7 +417,7 @@ export class IntentRouter {
    * holds. The route was let read the tree before it acted. A read that fails leaves the receipt as it is.
    */
   private async markAlready(intent: Intent, detail: Record<string, unknown> | undefined): Promise<void> {
-    if (!detail || detail.effect !== 'no_effect' || typeof detail.ref !== 'string') return
+    if (!detail || detail.already === true || detail.effect !== 'no_effect' || typeof detail.ref !== 'string') return
     const press = intent.verb === 'click' && intent.button !== 'right'
     if (!press && !(intent.verb === 'set_field' && !intent.submit)) return
     try {
@@ -837,7 +835,7 @@ export class IntentRouter {
         const replaces = 'ref' in target && r.helper?.port.state().hello?.capabilities?.set_value_keys === true
         const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }
         return sent(replaces ? backend!.setValue(window, target.ref, text, options) : backend!.type(window, text, { target, ...options }), async typed => {
-          const outcome = this.acted(typed)
+          const outcome = this.acted(typed, intent.submit && replaces ? { ref: target.ref } : {})
           // A Tab or a Return in the text moves on from the field, and so does a submit: its value says nothing then.
           if (ignored === undefined || !outcome.ok || !('ref' in target) || intent.submit || /[\t\r\n]/.test(text)) return outcome
           const seen = await look(target.ref)

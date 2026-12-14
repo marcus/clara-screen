@@ -13,7 +13,6 @@ import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
-import { refusalFromHelper } from '../src/capabilities/index.ts'
 import type { CheckedRoute } from '../src/router/router.ts'
 import { ScreenRefusal, nearestKey, refuseUnknownKeys } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
@@ -1970,7 +1969,7 @@ test('an intent says when its type clicked the field, went unconfirmed or left t
   const { router, desktop } = setup()
   let reply: Record<string, unknown> = { method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: false }
   desktop.onAct = f => {
-    if (f.method === 'ax') throw refusalFromHelper({ error: 'failed', retryable: true, detail: 'the element refused the value; nothing was written' })
+    if (f.act === 'set_value') throw refusalFromHelper({ error: 'failed', retryable: true, detail: 'the element refused the value; nothing was written' })
     return reply
   }
   const typed = await router.setField(MAIL, { ref: 'e5' }, 'Hello')
@@ -2836,7 +2835,7 @@ test('a type refused after a click for focus is checked before another route, an
       : request(op, fields)
     desktop.onAct = f => {
       // The accessibility write is refused before anything is sent, so the next route may be tried.
-      if (f.method === 'ax') throw refusalFromHelper({ error: 'failed', retryable: true, detail: 'the element refused the value; nothing was written' })
+      if (f.act === 'set_value') throw refusalFromHelper({ error: 'failed', retryable: true, detail: 'the element refused the value; nothing was written' })
       if (f.method === 'event') throw elsewhere(clicked)
       value = 'Hello'
       return { method_used: 'foreground', effect: 'changed' }
@@ -2848,18 +2847,18 @@ test('a type refused after a click for focus is checked before another route, an
   // Nothing was sent: the real pointer is the next route, with or without something to check.
   for (const expect of [false, true]) {
     const { result, acts } = await run(false, expect)
-    assert.deepEqual([result.ok, result.backendUsed, result.triedBackends, acts], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:ax', 'type:event', 'type:foreground']])
+    assert.deepEqual([result.ok, result.backendUsed, result.triedBackends, acts], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'type:event', 'type:foreground']])
     assert.equal(result.verification?.outcome, expect ? 'verified' : undefined)
   }
   // A click went. What was asked for is checked before anything else is tried, and the intent ends there: the click
   // is input that was delivered, so the caller reads the window, with the click named in the detail.
   const checked = await run(true, true)
-  assert.deepEqual([checked.result.ok, checked.result.triedBackends, checked.acts], [false, ['ax', 'window_event'], ['set_value:ax', 'type:event']])
+  assert.deepEqual([checked.result.ok, checked.result.triedBackends, checked.acts], [false, ['ax', 'window_event'], ['set_value:auto', 'type:event']])
   assert.deepEqual([checked.result.error?.code, checked.result.error?.retryable, checked.result.error?.detail?.reason, checked.result.error?.detail?.focusClick, checked.result.verification?.outcome],
     ['needs_foreground', false, 'focus_elsewhere', true, 'failed'])
   // With nothing to check, the next route is the real pointer, as the refusal says.
   const unchecked = await run(true, false)
-  assert.deepEqual([unchecked.result.ok, unchecked.result.backendUsed, unchecked.acts], [true, 'foreground', ['set_value:ax', 'type:event', 'type:foreground']])
+  assert.deepEqual([unchecked.result.ok, unchecked.result.backendUsed, unchecked.acts], [true, 'foreground', ['set_value:auto', 'type:event', 'type:foreground']])
   assert.deepEqual(unchecked.result.attempts.map(a => a.code), ['unavailable', 'needs_foreground', undefined])
 })
 
@@ -3421,9 +3420,14 @@ test('a submit is looked at: one that shows says so, and one that shows nothing 
   // With expect the caller's own check decides, and nothing more is read.
   const checked = await submit({}, 'ax_confirm', { expect: { ax: { exactName: 'Go to', exists: true }, waitMs: 0 } })
   assert.deepEqual([checked.ok, checked.verification?.outcome, checked.detail?.submitted, looks()], [true, 'verified', undefined, 0])
-  // Only a write by the accessibility route is looked at: typed text is not known to be all the field holds.
+  // A helper without replacement support inserts at the caret. The field may also hold other text.
   const typed = await submit({}, 'return', { strategy: 'event' })
   assert.deepEqual([typed.ok, typed.backendUsed, typed.detail?.confirmed, typed.detail?.submitted, looks()], [true, 'window_event', 'return', undefined, 0])
+  // With replacement support the whole field is known, even on the event route.
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+  const replaced = await submit({}, 'return', { strategy: 'event' })
+  assert.deepEqual([replaced.ok, replaced.backendUsed, replaced.error?.detail?.reason, looks(), desktop.acts()],
+    [false, 'window_event', 'submit_not_seen', 4, ['set_value:event']])
   // Without submit nothing is watched, and a helper that does not say it confirmed is taken at its word.
   desktop.calls = []
   const plain = await session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Harbour' })

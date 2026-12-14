@@ -816,6 +816,7 @@ public final class Runner<P: Platform> {
       } catch var refused as ScreenError {
         // A refusal still says what was pressed or clicked to bring the focus to the field.
         for key in ["focus_press", "focus_click"] where extra[key] != nil { refused.extra[key] = true }
+        if refused.extra["focus_click"] != nil { refused.retryable = false }
         throw refused
       }
       methodUsed = wrote.method
@@ -2359,12 +2360,11 @@ public final class Runner<P: Platform> {
           try focusForKeys(typed, w, e, info, start: start, foreground: foreground, d, &extra)
           platform.pause(0.05)   // let WebKit re-validate Edit > Select All and Paste after taking focus
           // What the field holds is selected, so that the paste, the keys or Delete replace it and nothing else.
-          if held?.isEmpty != true { try selectField(a, w, e, info, at: point, start: start, d) }
+          if held?.isEmpty != true { try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
           else if !AXTree.textRoles.contains(info.role) {
             // An empty stepper's field has nothing to select. The focus ladder above is for text fields, so what
             // the app names as its focus is looked at here.
-            var under: [P.Element]?
-            if settledFieldFocus(e, pid: w.pid, under: &under) == .elsewhere { throw focusElsewhere(w, info, foreground: foreground, clicked: false) }
+            _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
           }
         } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0 {
           keysRefused = refused
@@ -2411,18 +2411,26 @@ public final class Runner<P: Platform> {
     return true
   }
 
+  /// Text fields have just gone through focusForKeys. Give a stepper time to answer too.
+  private func replacementFocus(_ e: P.Element, in w: WindowInfo, _ info: NodeInfo, clicked: Bool, foreground: Bool) throws -> FieldFocus {
+    var watch = FieldWatch<P.Element>()
+    let focus = AXTree.textRoles.contains(info.role) ? fieldFocus(e, pid: w.pid, &watch) : settledFieldFocus(e, pid: w.pid, &watch)
+    if focus == .unread { throw focusUnread(w, info, clicked: clicked) }
+    if focus == .elsewhere || (focus == .nothing && watch.other != nil) {
+      throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
+    }
+    return focus
+  }
+
   /// Selects what the field holds, so that a paste, keys or Delete replace it. Select All goes to whatever has the
   /// keyboard, and what follows it replaces everything there, so that has to be this field. A text field is taken
   /// to be it when the app names it as its keyboard focus, or when after Select All the field itself reports the
   /// whole of its text selected. A stepper's field has to report that selection, and is not given a Select All
   /// when it reports none: on a control that does not edit text (a date's month), Select All selects the page
   /// around it. Without that, nothing follows the Select All, which has changed a selection at most.
-  private func selectField(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, at point: CGPoint?, start: Date, _ d: Delivery) throws {
-    let foreground = a.method == .foreground, text = AXTree.textRoles.contains(info.role)
-    var under: [P.Element]?
-    let focus = text ? fieldFocus(e, pid: w.pid, under: &under) : settledFieldFocus(e, pid: w.pid, under: &under)
-    // A stepper's field is not one the focus ladder covers (focusForKeys), so the app's answer is looked at here.
-    if focus == .elsewhere { throw focusElsewhere(w, info, foreground: foreground, clicked: false) }
+  private func selectField(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, at point: CGPoint?, start: Date, clicked: Bool, _ d: Delivery) throws {
+    let text = AXTree.textRoles.contains(info.role)
+    let focus = try replacementFocus(e, in: w, info, clicked: clicked, foreground: a.method == .foreground)
     if !text, platform.selectionCovers(e) == nil { throw Self.selectionUnconfirmed(w, info, pressed: false) }
     guard try selectAll(a, w, e, at: point, start: start, d) else {
       throw ScreenError(.needsForeground, "\(w.app) has no Select All to press in the background, so the text in \(Self.called(info)) could not be replaced; nothing was typed; retry with method foreground",
@@ -2450,7 +2458,9 @@ public final class Runner<P: Platform> {
     func settle(_ verdict: ValueVerdict, method: String) throws -> (method: String, verdict: ValueVerdict) {
       guard verdict == .other else { return (method, verdict) }
       let now = platform.value(e) ?? ""
-      if a.method != .event, platform.replaceTextViaSelection(e, text) == .ok,
+      var watch = FieldWatch<P.Element>()
+      if a.method != .event, fieldFocus(e, pid: w.pid, &watch) == .onField,
+         platform.replaceTextViaSelection(e, text) == .ok,
          readValue(e, info, wanted: text, since: now, looks: 10) == .holds {
         extra["fallback"] = "selected_text"; extra["menu_item"] = nil; extra["repaired"] = true
         return (foreground ? plain : "ax", .holds)
@@ -2491,7 +2501,7 @@ public final class Runner<P: Platform> {
     // The paste was not taken, or not yet: whatever the field holds then is selected before the keys, under the
     // same rule as the first time.
     if pasted {
-      do { try selectField(a, w, e, info, at: point, start: start, d) }
+      do { try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
       catch let refused as ScreenError where refused.code == .needsForeground || refused.code == .failed { throw Self.typedNowhere(pasted: true) }
     }
     var typed = a; typed.op = .type
