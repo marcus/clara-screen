@@ -733,6 +733,9 @@ test('a page with no native window answers to the rule on the browser that serve
     const look = unboundPage({ bundles: { [HARBOR]: 'look' } })
     assert.deepEqual((await look.session.windows(alice)).map(w => [w.window, w.bundle]), [[-1, HARBOR]])
     assert.deepEqual(await pageTools(look.session, look.window, dir), { intent: 'look_only', act: 'look_only', ax: 'ok', look: 'ok', cdp: 'look_only' })
+    // Scrolling is input too, by an act or by an intent that scrolls until something shows.
+    await assert.rejects(look.session.act(alice, { act: 'scroll', window: look.window, target: { point: { x: 5, y: 5 } }, dy: 3 }), refusal('look_only'))
+    assert.equal((await look.session.intent(alice, { verb: 'scroll_until', window: look.window, targetText: 'Arrivals' })).error?.code, 'look_only')
     assert.deepEqual(look.log, [])
     await assert.rejects(look.session.cdp(alice, { window: look.window, method: 'Page.captureScreenshot' }), (e: unknown) => refusal('look_only')(e) && (e as ScreenRefusal).detail?.matchedRule === `bundle:${HARBOR}:look`
       && (e as ScreenRefusal).message === `${HARBOR} is look-only` && !('heldAs' in (e as ScreenRefusal).detail!))
