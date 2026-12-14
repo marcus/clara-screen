@@ -1,0 +1,73 @@
+# Target policy for embedded sessions
+
+A trusted host can ask for approval when a caller presses Send, even in an app
+where ordinary background input is allowed. Install a synchronous classifier on
+the session's policy engine. The classifier receives untrusted screen content.
+Treat labels and titles as data.
+
+```ts
+const policy = new PolicyEngine(config, {
+  approvals,
+  classify(facts) {
+    if (facts.secure) return 'deny'
+    if (facts.label === 'Send' || facts.menuPath?.at(-1) === 'Send') return 'prompt'
+    return 'allow'
+  },
+})
+const session = new DesktopSession({ registry, policy })
+```
+
+The classifier can tighten bundle and profile rules. A throw or invalid result
+denies delivery. A prompt needs an approving handler. Sensitive targets also
+have to pass the delivery class, including active-user foreground rules. Both
+checks can ask for approval. Existing sessions without a classifier keep their
+original behavior and need no helper update.
+
+## Scope
+
+| Entry point | Behavior with a classifier |
+| --- | --- |
+| Session act, including batch steps | Check each resolved native action |
+| Session intent | Check each native delivery, including menu levels, focus and repeated scrolls |
+| Direct CDP or pointer model | Refuse because the next control cannot be pinned |
+| Routed CDP or pointer model | Excluded from the guarded native router |
+| App launch, quit, window geometry and observation | Existing bundle and profile policy |
+| Stock CLI and MCP | No host callback configured |
+
+The guarded router uses the built-in native routes even when the host supplies
+a custom router. The trusted host must keep raw capabilities, the socket and
+standalone routers behind the session. The internal helper read has no CLI or
+MCP tool. A policy evaluation without facts checks only the ordinary rules.
+
+## What the host receives
+
+After AX observation authorization, the helper checks the window owner and
+generation and reads live metadata. Exact names resolve to a unique ref first.
+The host and approval handler receive the same facts. These include the act,
+method, window, generation, bundle and title. A resolved control contributes
+its role, label, secure flag and ref when addressed by ref. A drag includes
+the destination. Menu items contribute their live ancestor path. Command
+shortcuts include a path when the app advertises an equivalent. Key names
+use canonical spellings. Text contributes its UTF-16 length and whether it
+contains a line break. Submission is a separate flag.
+
+Secure labels are blank. The description omits typed content and AX values.
+An HTTP or HTTPS window document contributes only its host when available.
+URL-like titles and labels are suppressed. Other visible labels or titles
+can still be private. Keep the facts ephemeral. Core omits them, custom
+target descriptions and approval comments from the guarded action audit.
+
+## Failure and freshness
+
+Core reads the facts again after authorization and any foreground handoff.
+The helper checks them under its app lock after cursor movement. An old
+helper, unresolved required target, timeout or mismatch stops dispatch.
+The client allows 2.5 seconds per read. The helper checks a two-second
+budget between operations. An in-flight accessibility call can outlast it.
+Metadata fields are limited to 512 UTF-16 units. Menu paths and key lists
+are limited to 16 entries. Send command shortcuts separately.
+
+This is a comparison of observable metadata. Identically labelled controls
+at the same point can be indistinguishable, and an app can change between
+the final check and OS delivery. Browser host and shortcut availability
+depend on the app. A host that needs either should deny when it is absent.

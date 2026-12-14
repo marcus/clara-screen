@@ -118,6 +118,16 @@ final class Helper {
         runner.checkLaunch(token: token, cancel: try r.flag("cancel", default: false))
       }
       return [:]
+    case "describe":
+      guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted") }
+      // Reuse act parsing without transporting typed content or requiring scroll deltas.
+      var fields = r.raw
+      if r.string("act") == "type" || r.string("act") == "set_value" { fields["text"] = "" }
+      if r.string("act") == "scroll" { fields["dy"] = 1 }
+      let action = try ActRequest.parse(Request(fields))
+      let pid = try r.require(r.int("expected_pid"), "expected_pid")
+      let bundle = try r.require(r.string("expected_bundle"), "expected_bundle")
+      return try runner.describe(action, expectedPid: pid, expectedBundle: bundle)
     case "act":
       let a = try ActRequest.parse(r)
       invalidate(a.window)

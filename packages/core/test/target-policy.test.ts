@@ -1,0 +1,149 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { CapabilityRegistry } from '../src/capabilities/registry.ts'
+import { DesktopSession } from '../src/router/session.ts'
+import { PolicyEngine } from '../src/policy/index.ts'
+import type { ApprovalRequest, AuditEntry, Effect, HelperPort, TargetFacts, PolicyConfig } from '../src/index.ts'
+
+const caller = { id: 'fixture', name: 'Test' }
+const press = { window: 1, act: 'press', target: { ref: 'e1' } } as const
+
+function fixture(effect: Effect | undefined, config: PolicyConfig = {}, active = false) {
+  const state = {
+    ref: 'e1', label: 'Send', generation: 1, missing: false, secure: false, host: 'example.test', approvals: [] as ApprovalRequest[],
+    classified: [] as TargetFacts[], audit: [] as AuditEntry[], change: () => {},
+    reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[],
+  }
+  const helper: HelperPort = {
+    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true }, armed: true } }),
+    onEvent: () => () => {},
+    async request(op, fields = {}) {
+      const window = { window: 1, pid: 2, bundle: 'example.test', frame: { x: 0, y: 0, width: 100, height: 80 } }
+      if (op === 'window_info') return { window }
+      if (op === 'windows') return { windows: [window] }
+      if (op === 'ax_tree') return { window: 1, generation: 1, refs: 1, unique_ref: 'e1', text: 'e1 AXMenuItem "Send"' }
+      if (op === 'describe') {
+        state.reads.push(fields)
+        if (state.missing) return {}
+        return { window: 1, pid: 2, bundle: window.bundle, generation: state.generation, title: 'Compose',
+          ...(state.secure ? { role: 'AXSecureTextField', label: '', secure: true } :
+            { role: 'AXMenuItem', label: state.label, secure: false, menuPath: ['File', state.label] }),
+          ...(fields.act === 'keys' ? { keys: ['cmd+s'] } : {}), ref: state.ref,
+          browserHost: state.host, value: 'omitted' }
+      }
+      if (op === 'act') state.acts.push(fields)
+      return {}
+    },
+  }
+  const policy = new PolicyEngine(config, {
+    classify: effect === undefined ? undefined : facts => { state.classified.push(facts); return effect },
+    approvals: { async requestApproval(request) {
+      state.approvals.push(request)
+      state.change()
+      return { approved: true, reason: 'Send' }
+    } },
+    audit: { record(entry) { state.audit.push(entry) } },
+  })
+  return Object.assign(state, { session: new DesktopSession({ registry: new CapabilityRegistry({ helper }), policy, userActive: () => active }) })
+}
+
+test('Send by exact name in a batch exposes only facts to approval and pins delivery', async () => {
+  const f = fixture('prompt')
+  await f.session.withForegroundHold(caller, () => f.session.act(caller, {
+    window: 1, act: 'set_value', target: { exactName: 'Send' }, text: 'sample\n', targetDescription: 'sample',
+  }))
+  assert.equal(f.approvals.length, 1)
+  const facts = f.approvals[0]?.facts
+  assert.equal(facts?.label, 'Send')
+  assert.equal(facts?.textLength, 7)
+  assert.equal(facts?.hasNewline, true)
+  assert.equal(facts?.browserHost, 'example.test')
+  assert.doesNotMatch(JSON.stringify([f.reads, f.approvals, f.classified]), /sample|omitted/)
+  assert.doesNotMatch(JSON.stringify(f.audit), /Send|Compose|sample/)
+  assert.equal(f.acts[0]?.generation, 1)
+  await f.session.close()
+})
+
+test('menu denial is terminal across routes', async () => {
+  const f = fixture('deny')
+  const result = await f.session.intent(caller, { window: 1, verb: 'menu', path: ['Send'] })
+  assert.equal(result.error?.code, 'policy_denied')
+  assert.deepEqual(f.classified[0]?.menuPath, ['File', 'Send'])
+  assert.equal(f.acts.length, 0)
+  assert.equal(f.classified.length, 1)
+  await f.session.close()
+})
+
+test('hidden windows never reach describe', async () => {
+  const f = fixture('allow', { bundles: { 'example.test': 'hidden' } })
+  await assert.rejects(f.session.act(caller, press), { code: 'hidden_app' })
+  assert.equal(f.reads.length, 0)
+  await f.session.close()
+})
+
+test('missing describe and changed targets refuse before act', async () => {
+  for (const change of ['missing', 'generation', 'ref', 'label']) {
+    const f = fixture('prompt')
+    f.missing = change === 'missing'
+    f.change = () => {
+      if (change === 'generation') f.generation++
+      else if (change === 'ref') f.ref = 'e2'
+      else f.label = 'Delete'
+    }
+    await assert.rejects(f.session.act(caller, press))
+    assert.equal(f.approvals.length, f.missing ? 0 : 1)
+    assert.equal(f.acts.length, 0)
+    await f.session.close()
+  }
+})
+
+test('an AX denial prevents description and approval', async () => {
+  const f = fixture('prompt', { defaultProfile: 'limited', profiles: { limited: { name: 'limited', effects: {
+    'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt',
+    'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny',
+  } } } })
+  await assert.rejects(f.session.act(caller, press), { code: 'policy_denied' })
+  assert.equal(f.reads.length, 0)
+  assert.equal(f.approvals.length, 0)
+  await f.session.close()
+})
+
+test('allow preserves the bundle prompt and passes only canonical key names and menu path', async () => {
+  const f = fixture('allow', { bundles: { 'example.test': 'prompt' } })
+  await f.session.act(caller, { window: 1, act: 'keys', keys: ['command+s'] })
+  assert.deepEqual(f.approvals[0]?.facts?.keys, ['cmd+s'])
+  assert.deepEqual(f.approvals[0]?.facts?.menuPath, ['File', 'Send'])
+  assert.equal(f.acts.length, 1)
+  await f.session.close()
+})
+
+test('secure targets keep sensitive and foreground gates', async () => {
+  const f = fixture('allow', {}, true)
+  f.secure = true
+  await f.session.act(caller, press)
+  assert.equal(f.approvals[0]?.actionClass, 'act.sensitive')
+  assert.equal(f.approvals[0]?.facts?.secure, true)
+  await assert.rejects(f.session.act(caller, { ...press, method: 'foreground' }), { code: 'user_active' })
+  assert.equal(f.acts.length, 1)
+  await f.session.close()
+})
+
+test('a full URL or an opaque delivery cannot bypass classification', async () => {
+  const f = fixture('allow')
+  f.host = 'https://example.test/path'
+  await assert.rejects(f.session.act(caller, press), { code: 'policy_denied' })
+  await assert.rejects(f.session.act(caller, { ...press, method: 'cdp' }), { code: 'policy_denied' })
+  assert.equal(f.classified.length, 0)
+  assert.equal(f.acts.length, 0)
+  await f.session.close()
+})
+
+test('no classifier keeps the original delivery path with an older helper', async () => {
+  const f = fixture(undefined)
+  f.missing = true
+  await f.session.act(caller, press)
+  assert.equal(f.reads.length, 0)
+  assert.equal(f.acts.length, 1)
+  assert.equal(f.acts[0]?.expected_facts, undefined)
+  await f.session.close()
+})

@@ -1,4 +1,4 @@
-export type { ActionClass, BundleAccess, Effect, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
+export type { ActionClass, ElementFacts, TargetFacts, BundleAccess, Effect, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
 export type { BuiltinProfileName } from './profiles.ts'
 export { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, isActClass } from './profiles.ts'
 export type { BundleRule, PolicyPorts, ProfileBinding } from './engine.ts'

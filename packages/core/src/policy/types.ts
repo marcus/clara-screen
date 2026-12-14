@@ -49,7 +49,33 @@ export interface PolicyConfig {
   systemChrome?: boolean
 }
 
+/** Ephemeral, untrusted screen metadata for a trusted host. Never persist it in audit. */
+export interface ElementFacts {
+  role?: string
+  label?: string
+  secure?: boolean
+  ref?: string
+  menuPath?: readonly string[]
+}
+
+export interface TargetFacts extends ElementFacts {
+  act: import('../capabilities/types.ts').ActKind
+  method: import('../capabilities/types.ts').ActMethod
+  bundle: string
+  window: number
+  generation: number
+  title: string
+  browserHost?: string
+  destination?: ElementFacts
+  keys?: readonly string[]
+  textLength?: number
+  hasNewline?: boolean
+  confirm?: boolean
+  action?: string
+}
+
 export interface PolicyRequest {
+  facts?: Readonly<TargetFacts>
   caller: Caller
   actionClass: ActionClass
   /** The target app. Leave out only when there is no single target (window list, display shot). */

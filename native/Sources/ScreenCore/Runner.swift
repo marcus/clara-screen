@@ -106,6 +106,8 @@ public struct ColumnHeaderState<Element: Hashable>: Equatable {
 /// Everything the runner needs from macOS.
 public protocol Platform: AnyObject {
   associatedtype Element: Hashable
+  func documentHost(_ w: WindowInfo) -> String?
+  func policyHit(_ w: WindowInfo, at point: CGPoint) -> Element?
   func window(_ id: UInt32) -> WindowInfo?
   func topWindow(at global: CGPoint) -> WindowInfo?
   /// Other apps' on-screen windows that overlap `w` and are in front of it (or, with `behind`, behind it), for telling
@@ -252,6 +254,10 @@ private struct ShortcutSource: AXSource {
 }
 
 public extension Platform {
+  func documentHost(_ w: WindowInfo) -> String? { nil }
+  func policyHit(_ w: WindowInfo, at point: CGPoint) -> Element? {
+    pickCandidates(pid: w.pid, at: point).first { $0.window == w.id }?.element
+  }
   func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 2)
@@ -473,6 +479,11 @@ public final class Runner<P: Platform> {
       throw ScreenError(.staleGeneration, "window \(a.window) is at generation \(genNow), not \(g); look again")
     }
 
+    if let expected = a.expectedFacts {
+      guard expected["pid"] as? Int == Int(w.pid), expected["bundle"] as? String == w.bundle else {
+        throw ScreenError(.staleGeneration, "window owner changed")
+      }
+    }
     let (element, elementInfo) = try resolveTarget(a.target, window: w, generation: a.generation)
     // A disabled control takes nothing: say so plainly rather than an uncertain failure. Scrolling over one still
     // scrolls what contains it. Follows vercel-labs/agent-desktop (Apache-2.0), core/actionability/gates.rs.
@@ -607,6 +618,14 @@ public final class Runner<P: Platform> {
     let menuBefore: Bool? = contextClick ? platform.openMenu(window: w) != nil : nil
     let focusedBefore: P.Element? = pointClick ? platform.focusedElement(pid: w.pid) : nil
 
+    // A queued action and the cursor glide can both outlast the original observation.
+    if let expected = a.expectedFacts {
+      let current = try describe(a, expectedPid: Int(w.pid), expectedBundle: w.bundle)
+      guard NSDictionary(dictionary: current).isEqual(to: expected) else {
+        throw ScreenError(.staleRef, "target changed after classification")
+      }
+      try checkCancelled(start, a, foreground)
+    }
     sent = true
     // Safari accepts AXValue and AXConfirm outside an editing session without navigating. Focus the field before
     // the write so its editor handles the confirmation. Typing by events already focuses the ref before typing.
@@ -789,6 +808,9 @@ public final class Runner<P: Platform> {
       var webMenu = false
       if let (i, how) = AXTree.pick(cands.map { ($0.info, $0.selectable, $0.focusable) }, right: a.button == .right, showMenu: a.method == .ax) {
         let e = cands[i].element
+        if a.expectedFacts != nil, platform.policyHit(w, at: p) != e {
+          throw ScreenError(.staleRef, "the point resolved to a different control")
+        }
         watchPid = owner(e)
         handled = true
         switch how {
@@ -1522,7 +1544,7 @@ public final class Runner<P: Platform> {
 
   /// A ref's element, checked at the moment of acting: under a minute old, still alive, and still the role and label
   /// the agent read. A ref that fails is dropped, so it never presses whatever took its place.
-  private func live(_ r: String, window w: WindowInfo, generation: Int?) throws -> (P.Element, NodeInfo) {
+  func live(_ r: String, window w: WindowInfo, generation: Int?) throws -> (P.Element, NodeInfo) {
     let entry = try refs.entry(r, window: w.id, generation: generation)
     let info: NodeInfo
     switch platform.liveInfo(entry.element) {
@@ -1602,7 +1624,7 @@ public final class Runner<P: Platform> {
     return true
   }
 
-  private func point(_ t: Target?, element: NodeInfo?, window w: WindowInfo) throws -> CGPoint? {
+  func point(_ t: Target?, element: NodeInfo?, window w: WindowInfo) throws -> CGPoint? {
     switch t {
     case .point(let p)?:
       guard p.x >= 0, p.y >= 0, p.x <= w.frame.width, p.y <= w.frame.height else {
@@ -1989,7 +2011,14 @@ public final class Runner<P: Platform> {
         try checkCancelled(start, a, foreground)
         // A background app drops Cmd key events posted to it, so a Cmd combo its menu bar lists is pressed there.
         if !foreground, a.method == .auto, combo.mods.contains(.cmd) {
-          if let hit = platform.menuEquivalent(pid: w.pid, combo: combo) {
+          let resolved = platform.menuEquivalent(pid: w.pid, combo: combo)
+          if let expected = a.expectedFacts {
+            let approved = expected["menuPath"] as? [String]
+            guard approved == resolved?.path.components(separatedBy: " > "), resolved?.disabled != true else {
+              throw ScreenError(.staleRef, "the shortcut target changed or is disabled")
+            }
+          }
+          if let hit = resolved {
             // Lookup may take time. Check focus and cancellation again before pressing. The press
             // adapter ignores disabled branches and can find another enabled copy of the command.
             try checkCancelled(start, a, foreground)

@@ -15,13 +15,14 @@ import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
-import type { CapabilityRegistry, HealthReport } from '../capabilities/registry.ts'
+import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
 import { Leases } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, refusalFor } from '../policy/index.ts'
-import type { ActionClass, PolicyConfig } from '../policy/index.ts'
+import { guardedHelper } from './target-facts.ts'
+import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
 import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
@@ -415,7 +416,7 @@ export class DesktopSession {
   }
 
   /** Policy says yes, or this throws the refusal. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string): Promise<void> {
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts): Promise<void> {
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
@@ -430,7 +431,7 @@ export class DesktopSession {
       ...(info?.systemChrome ? { systemChrome: true } : {}),
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
-      ...(targetDescription ? { targetDescription } : {}),
+      ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
     })
     if (decision.effect !== 'allow') throw refusalFor(decision)
   }
@@ -438,6 +439,27 @@ export class DesktopSession {
   private actClass(info: WindowInfo, foreground: boolean, sensitive = false): ActionClass {
     if (sensitive || (info.bundle && this.sensitive.has(info.bundle.toLowerCase()))) return 'act.sensitive'
     return foreground ? 'act.foreground' : 'act.background'
+  }
+
+  /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */
+  private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
+    const classes = new Set<ActionClass>([foreground ? 'act.foreground' : 'act.background', this.actClass(info, foreground, sensitive)])
+    for (const actionClass of classes) {
+      const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, systemChrome: info.systemChrome, userActive: false })
+      if (decision.effect === 'deny') throw refusalFor(decision)
+    }
+  }
+
+  private async authorizeTarget(caller: Caller, info: WindowInfo, facts: TargetFacts, foreground: boolean, sensitive = false) {
+    const actionClass = this.actClass(info, foreground, sensitive || facts.secure || facts.destination?.secure)
+    if (actionClass === 'act.sensitive') {
+      await this.authorize(caller, foreground ? 'act.foreground' : 'act.background', info, undefined, facts)
+    }
+    await this.authorize(caller, actionClass, info, undefined, facts)
+  }
+
+  private unsupportedTarget(): never {
+    throw new ScreenRefusal('policy_denied', 'Target policy requires a native action with live facts')
   }
 
   // Windows
@@ -1116,7 +1138,12 @@ export class DesktopSession {
     const foreground = method === 'foreground'
     const actionClass = this.actClass(info, foreground, sensitive)
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
-    await this.authorize(caller, actionClass, info, describe)
+    const guarded = this.policy.requiresFacts
+    if (guarded) {
+      this.preflight(caller, info, foreground, sensitive)
+      if (method === 'cdp' || info.window < 0) this.unsupportedTarget()
+      await this.authorize(caller, 'observe.ax', info)
+    } else await this.authorize(caller, actionClass, info, describe)
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
@@ -1128,8 +1155,9 @@ export class DesktopSession {
             || (target.role !== undefined && (typeof target.role !== 'string' || !target.role.trim()))) {
           throw new ScreenRefusal('bad_request', 'an AX target needs an exactName and optional role')
         }
-        const tree = await this.ax(caller, { window: info.window, exactName: target.exactName, role: target.role, fresh: true })
-        if (!tree.uniqueRef || tree.refs !== 1 || tree.truncated || tree.timedOut || tree.cached || !Number.isInteger(tree.generation)) {
+        const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true }
+        const tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
+        if (tree.window !== info.window || !tree.uniqueRef || tree.refs !== 1 || tree.truncated || tree.timedOut || tree.cached || !Number.isInteger(tree.generation)) {
           throw new ScreenRefusal('stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', {
             detail: { window: info.window, matches: tree.refs, truncated: tree.truncated },
           })
@@ -1143,12 +1171,17 @@ export class DesktopSession {
         ...(path ? { path: path.map(p => this.target(p, info)) } : {}),
       }
       const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
-      if (foreground) leave = await this.enterForeground(caller, describe)
+      if (foreground && !guarded) leave = await this.enterForeground(caller, describe)
+      const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
+        await this.authorizeTarget(caller, info, facts, foreground, sensitive)
+        await this.announce(lease)
+        if (foreground) leave = await this.enterForeground(caller, facts.act)
+      }) : undefined
       const page = this.registry.cdpFor(request.window)
       try {
         result = method === 'cdp' || (page && request.window < 0)
           ? await this.actOnPage(request.window, { ...rest, ...points })
-          : await this.requireHelper().act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
+          : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
         if (!verify || !(error instanceof ScreenRefusal) || !['timeout', 'unavailable'].includes(error.code)) throw error
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
@@ -1173,7 +1206,7 @@ export class DesktopSession {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
       return result
     } catch (error) {
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
       throw await this.withBlocker(error, request.window)
     } finally {
       const restored = await leave?.()
@@ -1217,6 +1250,7 @@ export class DesktopSession {
   /** Any DevTools method on the page attached to a window. Counted as an act: it can do anything a page can. */
   async cdp(caller: Caller, request: { window: number; method: string; params?: Record<string, unknown> }): Promise<unknown> {
     const info = await this.windowInfo(request.window)
+    if (this.policy.requiresFacts) this.unsupportedTarget()
     const page = this.registry.cdpFor(request.window)
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${request.window}`)
     const actionClass = this.actClass(info, false)
@@ -1230,6 +1264,7 @@ export class DesktopSession {
 
   /** The pointer model, driven directly: one instruction or several. Refuses as `vla_unavailable` when there is none to reach. */
   async vla(caller: Caller, request: VlaRequest): Promise<VlaRunResult[]> {
+    if (this.policy.requiresFacts) this.unsupportedTarget()
     const instructions = request.instructions ?? (request.instruction ? [request.instruction] : [])
     if (!instructions.length) throw new ScreenRefusal('bad_request', 'vla needs an instruction')
     const foreground = request.foreground === true
@@ -1302,24 +1337,30 @@ export class DesktopSession {
       // A prompt only a person can clear is named even when nothing was attempted.
       const blocker = await this.blockerNow(Number.isInteger(intent.window) ? intent.window : undefined)
       if (blocker) result.blocker = blocker
-      this.record('intent.result', caller, { effect: 'refused', reason: result.error?.message, detail: { verb: intent.verb, window: intent.window, code: result.error?.code } })
+      this.record('intent.result', caller, { effect: 'refused', reason: this.policy.requiresFacts ? result.error?.code : result.error?.message, detail: { verb: intent.verb, window: intent.window, code: result.error?.code } })
       return result
     }
-    const describe = describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
+    const guarded = this.policy.requiresFacts
+    let routeForeground = false
+    let guardedLeave: LeaveForeground | undefined
+    const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     const ctx: CheckedRoute = {
-      verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
+      guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       gate: async step => {
         const foreground = isForegroundStep(step)
+        routeForeground = foreground
+        if (guarded) this.preflight(caller, info, foreground)
         if (step.startsWith('vla')) await this.authorize(caller, 'observe.pixels', info)
         else if (step !== 'cdp') await this.authorize(caller, 'observe.ax', info)
-        await this.authorize(caller, this.actClass(info, foreground), info, describe)
+        if (!guarded) await this.authorize(caller, this.actClass(info, foreground), info, describe)
         await this.announce(lease)
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
-        const leave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
+        const leave = guarded ? undefined : await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
         return async receipt => {
           ctx.foregroundLease = undefined
-          const restored = await leave()
+          const restored = await (leave ?? guardedLeave)?.()
+          guardedLeave = undefined
           if (step === 'vla+foreground') {
             receipt.detail ??= { tookFocus: false, focusRestored: null }
             noteVlaHandback(receipt.detail.vla ?? [], restored, receipt.detail)
@@ -1329,7 +1370,22 @@ export class DesktopSession {
         }
       },
     }
-    const result = await this.router.run(routed, ctx)
+    // Use the same native routes with a per-call delivery guard. Opaque CDP and model
+    // operations cannot bind their next input to the target that was approved.
+    if (guarded && (!this.registry.helper || info.window < 0)) {
+      return refused(new ScreenRefusal('policy_denied', 'Target policy requires native actions'))
+    }
+    const router = guarded ? new IntentRouter(new CapabilityRegistry({
+      surface: this.registry.surface,
+      helper: guardedHelper(this.requireHelper(), info, async facts => {
+        await this.authorizeTarget(caller, info, facts, routeForeground)
+        await this.announce(lease)
+        if (routeForeground && !guardedLeave) {
+          guardedLeave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
+        }
+      }),
+    }), { now: this.options.now }) : this.router
+    const result = await router.run(routed, ctx)
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
       const blocker = await this.blockerNow(intent.window)
@@ -1338,7 +1394,7 @@ export class DesktopSession {
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',
-      ...(result.error ? { reason: result.error.message } : {}),
+      ...(result.error ? { reason: guarded ? result.error.code : result.error.message } : {}),
       detail: { verb: intent.verb, window: intent.window, backendUsed: result.backendUsed, triedBackends: result.triedBackends, elapsedMs: result.elapsedMs, ...(result.blocker ? { blocker: result.blocker.kind } : {}) },
     })
     return result

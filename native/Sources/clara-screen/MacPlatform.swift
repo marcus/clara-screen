@@ -18,6 +18,30 @@ final class MacPlatform: Platform {
   let overlay: Overlay
   init(overlay: Overlay) { self.overlay = overlay }
 
+  func documentHost(_ w: WindowInfo) -> String? {
+    guard !w.systemChrome, let root = AX.window(w),
+          let document = AX.attr(root, kAXDocumentAttribute) as? String,
+          document.utf8.count <= 8192, let url = URL(string: document),
+          let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else { return nil }
+    return url.host?.lowercased()
+  }
+
+  // One hit and at most six ancestors. Never walk all descendants for policy.
+  func policyHit(_ w: WindowInfo, at point: CGPoint) -> El? {
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AX.app(w.pid), Float(point.x), Float(point.y), &hit) == .success,
+          let hit else { return nil }
+    let first = El(e: hit)
+    var element = first
+    for _ in 0..<6 {
+      guard let node = info(element) else { return nil }
+      if node.secure || node.actions.contains("AXPress") || node.role == "AXButton" { return element }
+      guard let next = parent(element), next != element else { break }
+      element = next
+    }
+    return first
+  }
+
   func window(_ id: UInt32) -> WindowInfo? { Windows.info(id) }
   func topWindow(at p: CGPoint) -> WindowInfo? { Windows.top(at: p) }
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }

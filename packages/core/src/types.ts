@@ -104,6 +104,7 @@ export interface AuditEntry {
 export interface AuditSink { record(entry: AuditEntry): void | Promise<void> }
 
 export interface ApprovalRequest {
+  facts?: Readonly<import('./policy/types.ts').TargetFacts>
   id: string
   caller: Caller
   actionClass: string
