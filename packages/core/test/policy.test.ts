@@ -352,10 +352,12 @@ test('entries that cannot be understood fall to the stricter reading, with a war
     bundles: { 'com.example.A': 'hidden', 'com.example.B': 'look' },
     callers: { 'agent-1': 'readonly', 'agent-2': 'half' },
     trustTiers: { trusted: 'readonly' },
-    profiles: { half: { name: 'half', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny' } } },
+    profiles: { half: { name: 'half', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny' }, idleOnlyForeground: true } },
     systemChrome: true,
   })
-  assert.equal(warnings.length, 12)
+  assert.equal(warnings.length, 13)
+  // A restriction that is there and cannot be read is kept: "yes" was read as off, and said nothing.
+  assert.ok(warnings.includes('profile half: idleOnlyForeground is true or false, not "yes"; keeping the foreground for when the user is idle'))
   assert.ok(warnings.includes('app com.example.A has unknown access hiden; hiding it'))
   assert.ok(warnings.includes('profile readonly dropped: built-in profiles cannot be redefined'))
   // Whatever the parser returns, the engine accepts, and the real readonly is untouched.
@@ -441,4 +443,14 @@ test('concurrent defers idleOnlyForeground to the helper handoff prompt when for
   assert.equal(concurrent.evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true }).code, 'user_active')
   assert.equal(withProfile('readonly').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).code, 'policy_denied')
   assert.equal(withProfile('supervised').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).effect, 'prompt')
+})
+
+test('idleOnlyForeground that is there and cannot be read keeps the restriction, with a warning', () => {
+  const effects = BUILTIN_PROFILES.concurrent.effects
+  // Plain, it is what it says. Left out or null, the profile has none. Anything else was read as off, and said nothing.
+  for (const [given, read, warned] of [[true, true, 0], [false, undefined, 0], [undefined, undefined, 0], [null, undefined, 0], ['true', true, 1], ['yes', true, 1], ['false', true, 1], [1, true, 1], [0, true, 1]] as const) {
+    const { config, warnings } = parsePolicyConfig({ profiles: { careful: { effects, ...(given !== undefined ? { idleOnlyForeground: given } : {}) } } })
+    assert.deepEqual([config.profiles.careful!.idleOnlyForeground, warnings.length], [read, warned], JSON.stringify(given))
+  }
+  assert.deepEqual(parsePolicyConfig({ profiles: { careful: { effects, idleOnlyForeground: 'false' } } }).warnings, ['profile careful: idleOnlyForeground is true or false, not "false"; keeping the foreground for when the user is idle'])
 })

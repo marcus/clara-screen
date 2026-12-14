@@ -71,10 +71,13 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
       if (EFFECTS.includes(effect as Effect)) effects[c] = effect as Effect
       else { effects[c] = 'deny'; warnings.push(`profile ${name}: ${c} has no valid effect, so it is denied`) }
     }
+    // A restriction that is there and cannot be read is kept: "yes" was read as off, and nothing was said.
+    const idle = value.idleOnlyForeground ?? false
+    if (typeof idle !== 'boolean') warnings.push(`profile ${name}: idleOnlyForeground is true or false, not ${JSON.stringify(idle)}; keeping the foreground for when the user is idle`)
     profiles[name] = {
       name, effects,
       ...(typeof value.description === 'string' ? { description: value.description } : {}),
-      ...(value.idleOnlyForeground === true ? { idleOnlyForeground: true } : {}),
+      ...(idle !== false ? { idleOnlyForeground: true } : {}),
     }
   }
   const known = (name: unknown): name is string => typeof name === 'string' && (Object.hasOwn(BUILTIN_PROFILES, name) || Object.hasOwn(profiles, name))
