@@ -136,22 +136,40 @@ const OWNERS_LIST = /^(window|history|bookmarks)$|\brecent(ly)?\b/
 const isMenuItem = (node: AxNode): boolean => MENU_ITEM_ROLES.has(normaliseRole(node.role))
 /** The Apple menu, by the rule the helper keeps it shut with in a read of the menu bar. */
 const isAppleMenu = (node: AxNode): boolean => normaliseRole(node.role) === 'menubaritem' && node.label === 'Apple'
-/** A menu title as it is compared: case and runs of space do not matter, and three dots at the end are an ellipsis. */
-const menuTitle = (s: string): string => s.trim().replace(/\s+/g, ' ').replace(/\.\.\.$/, '…').toLowerCase()
+/**
+ * A menu title as it is compared. Case and runs of space do not matter, and three dots at the end are an ellipsis,
+ * with or without a space before it. Punctuation is read as it is typed, the way the helper folds a query
+ * (AXTree.fold): apps write "What's New" with a curly apostrophe and "Wi-Fi" with a non-breaking hyphen, which
+ * nobody types. So every quote and prime is an apostrophe (the helper lists a straight double quote as one too), the
+ * typographic hyphens and the minus sign are "-", no-break and thin spaces are spaces, and direction marks are
+ * dropped. An accent is the same letter composed or not: Swift compares strings that way, and a file name in a menu
+ * comes decomposed. Folding cannot pick the wrong item: two titles that fold alike are one title twice, which the
+ * walk refuses.
+ */
+const menuTitle = (s: string): string => s.normalize('NFC').replace(/[\u200e\u200f]/g, '')
+  .replace(/["\u2018\u2019\u201b\u2032\u201c\u201d\u201f\u2033]/g, "'").replace(/[\u2010-\u2013\u2212]/g, '-')
+  .trim().replace(/\s+/g, ' ').replace(/ ?(?:…|\.\.\.)$/, '…').toLowerCase()
 const withoutEllipsis = (title: string): string => title.replace(/\s*…$/, '')
 const titles = (items: readonly AxNode[]): string => items.map(i => i.label).join(' > ')
 /** One title is the other, or the other with more after a mark: `Sailings` and `Sailings - Edited`. */
 const sameDocument = (a: string, b: string): boolean => a === b || (b.startsWith(a) && /^ [^\p{L}\p{N} ]/u.test(b.slice(a.length)))
 
 /**
- * The items of one menu that a name of a menu path means: the ones with that whole title, apart from case, runs of
- * space and `...` for `…`. A name given without an ellipsis also finds the title that ends in one, when no item has
- * the bare title: `Save` finds `Save…`. Not the other way round. The ellipsis says a dialog comes first, so `Print…`
- * does not find a `Print` that prints at once.
+ * The items of one menu that a name of a menu path means: the ones with that whole title, as titles are compared
+ * (menuTitle). A name given without an ellipsis also finds the title that ends in one, when no item has the bare
+ * title: `Save` finds `Save…`. Not the other way round. The ellipsis says a dialog comes first, so `Print…` does not
+ * find a `Print` that prints at once.
  *
  * A title that only contains the name is no match at any level of a path: `Pin` is not `Unpin Route`, and a menu
  * picked by part of its title would decide which command is reached just as much as the last name does.
  * More than one item is an ambiguity for the caller to refuse. The first in tree order is never taken for it.
+ *
+ * This is stricter than a query of the tree, on purpose, and is to stay so. A query finds what contains its words
+ * and drops an ellipsis on either side (fold here, AXTree.matches in the helper), which suits looking for an
+ * element. A path chooses a command with no look at what was found, so only punctuation is folded the helper's way.
+ *
+ * The helper lists a title of more than 80 characters cut short, with an ellipsis. Such an item is found by its
+ * title as listed and not by the whole one: what was cut could be all that tells it from a namesake.
  */
 export function matchMenuItems(items: readonly AxNode[], name: string): AxNode[] {
   const want = menuTitle(name)

@@ -687,6 +687,49 @@ test('part of a title is never taken for the item', () => {
     [['Unpin Route'], ['Delete All Sailings…'], ['Delete All Sailings…'], ['Save…'], ['Save…'], ['Print']])
 })
 
+test('a menu title is compared as it is typed: quotes, hyphens, spaces and accents count as the helper folds them', async () => {
+  const menu = (...labels: string[]) => labels.map((label, i) => ({ ref: `e${i}`, role: 'AXMenuItem', label, depth: 0, rest: '' }))
+  const found = (title: string, typed: string) => matchMenuItems(menu('Other', title), typed).map(i => i.label)
+  // What an app shows, and what a person types for it. Written as escapes: half of these look alike or cannot be seen.
+  const pairs: [string, string, string][] = [
+    ['a curly apostrophe', 'What\u2019s New', "What's New"],
+    ['curly double quotes', 'Rename \u201cSailings\u201d', 'Rename "Sailings"'],
+    ['a straight double quote, which the helper lists as an apostrophe', "Rename 'Sailings'", 'Rename "Sailings"'],
+    ['a prime', 'Pier 5\u2032', "Pier 5'"],
+    ['a non-breaking hyphen', 'Wi\u2011Fi Settings', 'Wi-Fi Settings'],
+    ['an en dash', 'Pier 1\u20132', 'Pier 1-2'],
+    ['a minus sign', 'Zoom \u2212', 'Zoom -'],
+    ['a no-break space', 'Page\u00a0Setup', 'Page Setup'],
+    ['a narrow no-break space', 'Tout s\u00e9lectionner\u202f?', 'Tout s\u00e9lectionner ?'],
+    ['a left-to-right mark', '\u200eSailings', 'Sailings'],
+    ['a decomposed accent, as a file name has it', 'Cafe\u0301 menu.rtf', 'Caf\u00e9 menu.rtf'],
+  ]
+  assert.deepEqual(pairs.filter(([, title, typed]) => found(title, typed).length !== 1 || found(typed, title).length !== 1).map(([what]) => what), [], 'each is found, whichever way round')
+  for (const [what, title, typed] of pairs) {
+    assert.deepEqual([found(title, typed), found(typed, title)], [[title], [typed]], what)
+    assert.deepEqual(found(`${title}\u2026`, typed), [`${title}\u2026`], `${what}, before an ellipsis that was left out`)
+  }
+  // A space before the ellipsis is the app's way of writing it, and still an ellipsis.
+  for (const typed of ['Page Setup\u2026', 'page setup...', 'Page Setup ...', 'Page Setup']) assert.deepEqual(found('Page Setup \u2026', typed), ['Page Setup \u2026'], typed)
+  // The fold changes how a character is read, not what a name finds: the ellipsis still goes one way, and a
+  // title that only contains the name is still not found.
+  assert.deepEqual([found('Print', 'Print\u2026'), found('Print', 'Print ...'), found('Don\u2019t Round Fares', "Don't Round"), found('Wi\u2011Fi Settings', 'Wi-Fi')], [[], [], [], []])
+
+  // Titles that fold alike are one title twice. The walk presses neither and names both.
+  const bar = [
+    'm1 AXMenuBarItem "Fares" cancel,press,pick', '  m2 AXMenu "Fares" cancel',
+    '    m3 AXMenuItem "Don\u2019t Round" cancel,press,pick', '    m4 AXMenuItem "What\u2019s New" cancel,press,pick', "    m5 AXMenuItem \"Don't Round\" cancel,press,pick",
+  ].join('\n')
+  const port = menuPort(bar), path = ['Fares', "Don't Round"]
+  await assert.rejects(walker(port).menu(11, path), stopped('bad_request', {
+    reason: 'ambiguous', path, index: 1, found: ['Fares'], pressed: false,
+    candidates: [{ ref: 'm3', label: 'Don\u2019t Round', position: 1 }, { ref: 'm5', label: "Don't Round", position: 3 }],
+  }))
+  assert.deepEqual(acts(port), [])
+  await walker(port).menu(11, ['Fares', "What's New"])
+  assert.deepEqual(acts(port), ['press:m4'])
+})
+
 test('a disabled item on a menu path is not pressed, and the refusal names that item', async () => {
   const nodes = parseAxText('m1 AXMenuBarItem "File"\n  m7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled\n  m8 AXMenuItem "Open" press\n  m9 AXTextField "State" value="disabled" press')
   assert.deepEqual(nodes.map(n => n.disabled ?? false), [false, true, false, false], 'the flag is a bare word, not a value that says so')
