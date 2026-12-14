@@ -170,6 +170,13 @@ function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown 
 const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'options_unread'])
 /** The reasons with which the text itself is the trouble: it fits no option, several, or only part of one. Every route would read the same list. */
 const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'option_ambiguous', 'option_inexact'])
+/**
+ * The helper's reasons for which a value goes on to its next route: none of the text was sent. The control read as
+ * it did before a write, with nothing sent after it (`write_ignored`), or its text could not be shown to be
+ * selected, so nothing was typed over it (`selection_unconfirmed`). The same call would end the same way, so the
+ * helper does not call these retryable. One up to 0.2.1 did, and is read the same way.
+ */
+const VALUE_GOES_ON: ReadonlySet<string> = new Set(['write_ignored', 'selection_unconfirmed'])
 
 /** `verify` is the caller's check after an act. `found.offscreen`: the act's target was found out of view and stayed there, so the check looks there too. */
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: (found?: { offscreen?: boolean }) => Promise<Verification>; systemChrome?: boolean }
@@ -207,6 +214,10 @@ function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
   // A request the helper's port never wrote did nothing: the helper is not running, or went away before the line went out.
   if (neverWritten(outcome)) return false
+  // The helper names the refusals after which none of a value's text was sent, and another route may put the value
+  // there. Never one that names input it sent on the way (a click for the keyboard, typed characters, pressed keys):
+  // what that did is the caller's to read first.
+  if (outcome.detail?.helper && VALUE_GOES_ON.has(String(outcome.detail.reason)) && !sentInput(outcome.detail)) return false
   // choose names the refusals after which no option was sent and another route may still choose.
   if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
