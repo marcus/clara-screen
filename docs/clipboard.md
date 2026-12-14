@@ -8,7 +8,7 @@ Use `desktop_clipboard` for plain text. The CLI prints JSON. MCP takes the same 
 | `clara-screen clipboard write --text "sample"` | `{"action":"write","text":"sample"}` |
 | `clara-screen clipboard copy --window 123` | `{"action":"copy","window":123}` |
 
-Replace 123 with a native app window from `clara-screen windows`. Copy uses its current selection. It sends one Command+C through the normal background shortcut path. It can fail when the menu is disabled or another window has keyboard focus. It never requests foreground access or retries. Write intentionally replaces all items.
+Replace 123 with a native app window from `clara-screen windows`. Copy uses its current selection. It sends one Command+C through the normal background shortcut path. It can fail when the menu is disabled, when another window has keyboard focus or when the app's menu bar was not read to the end. It never requests foreground access or retries. Write intentionally replaces all items.
 
 Read and copy return `text` when there is plain text, joining multiple strings with a newline. Add `--types` or `includeTypes: true` to get the distinct pasteboard type names in `types`. A successful read or write reports `restoration: "notRequested"`. Successful copy reports `restoration: "restored"`. Write never echoes the text.
 
