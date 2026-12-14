@@ -1797,10 +1797,17 @@ public final class Runner<P: Platform> {
   /// The reply says `already: true` when there was nothing to do, which tells that apart from a write or a press that
   /// was sent and changed nothing, and carries the state read back: `checked`, `expanded`, `selected` or `visible`.
   /// `scroll_to` always asks the app to scroll, so it has no nothing-to-do case and never says `already`.
+  /// An element that does not take the verb is refused with `reason: unsupported_action` and is never retryable:
+  /// nothing was done, and the same call would be refused again.
   /// Follows vercel-labs/agent-desktop (Apache-2.0): toggle_state.rs, chain_disclosure_steps.rs, select/, scroll_into_view.rs.
   private func runSemantic(_ verb: Semantic, _ e: P.Element, _ info: NodeInfo, before: AXState?, window w: WindowInfo, _ d: Delivery) throws -> (effect: Effect, extra: JSON) {
     let name = verb.rawValue
     func effect() -> Effect { Effect.ax(before: before, after: platform.state(e), targeted: true) }
+    /// The element does not take the verb. Only where nothing was done: a write or a press the app accepted and
+    /// then ignored was sent, and fails without this reason.
+    func unsupported(_ detail: String) -> ScreenError {
+      ScreenError(.failed, detail, retryable: false, extra: ["reason": "unsupported_action"])
+    }
     /// The verdict and the state under `key`, from one read of the element after the verb ran.
     func readBack(_ key: String, _ state: KeyPath<AXState, Bool?>) -> (effect: Effect, extra: JSON) {
       let after = platform.state(e)
@@ -1848,11 +1855,11 @@ public final class Runner<P: Platform> {
     }
     switch verb {
     case .check, .uncheck:
-      guard Self.toggles(info) else { throw ScreenError(.failed, "\(name) needs a checkbox, switch or radio button, not \(AXTree.shortRole(info.role))") }
+      guard Self.toggles(info) else { throw unsupported("\(name) needs a checkbox, switch or radio button, not \(AXTree.shortRole(info.role))") }
       let want = verb == .check
       let reached = { self.platform.state(e)?.checked == want }
       if before?.checked == want { return (.noEffect, ["already": true, "checked": want]) }
-      if !want, info.role == "AXRadioButton" { throw ScreenError(.failed, "a radio button is unchecked by checking another") }
+      if !want, info.role == "AXRadioButton" { throw unsupported("a radio button is unchecked by checking another") }
       d.left = true
       // Chromium reports AXValue settable on a web tab (AXRadioButton, subrole AXTabButton) and crashes when it is
       // written, so a tab is only ever pressed. Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state_radio.rs.
@@ -1860,7 +1867,8 @@ public final class Runner<P: Platform> {
       // A written value some controls ignore (AppKit buttons) is pressed instead, while it still differs.
       if !(wrote && waitFor(reached)) {
         guard try pressIfStill(reached, e, info) else {
-          throw ScreenError(.failed, wrote ? "the \(AXTree.shortRole(info.role)) ignored the value and has no press" : "the \(AXTree.shortRole(info.role)) refused the value and has no press")
+          if wrote { throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) ignored the value and has no press") }
+          throw unsupported("the \(AXTree.shortRole(info.role)) refused the value and has no press")
         }
         _ = waitFor(reached)   // the press is judged like the write: once it shows, or after half a second
       }
@@ -1869,7 +1877,7 @@ public final class Runner<P: Platform> {
       let want = verb == .expand
       let reached = { self.platform.state(e)?.expanded == want }
       guard let now = before?.expanded else {
-        throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) has no expanded state; press it instead")
+        throw unsupported("\(AXTree.shortRole(info.role)) has no expanded state; press it instead")
       }
       if now == want { return (.noEffect, ["already": true, "expanded": want]) }
       d.left = true
@@ -1877,20 +1885,21 @@ public final class Runner<P: Platform> {
       // then a press of the element, then its disclosure triangle: a row's sits in a cell, one level further down.
       // Follows vercel-labs/agent-desktop (Apache-2.0), chain_disclosure_steps.rs.
       var done = false
+      var took = false   // the app accepted an action or a write, whatever came of it
       let verbAction = want ? "AXExpand" : "AXCollapse"
       if info.actions.contains(verbAction) {
         let r = platform.perform(e, action: verbAction, timeout: 2)
         try refuseDenied(r)
         switch r {
         case .unsupported: break
-        case .ok, .stillRunning: done = waitFor(reached)
+        case .ok, .stillRunning: took = true; done = waitFor(reached)
         case .failed(let why):
           done = waitFor(reached)
           if !done { throw ScreenError(.failed, "\(name) failed (\(why)); it may have happened, so read the element before retrying") }
         }
       }
       for attr in ["AXDisclosing", "AXExpanded"] where !done {
-        if try settle(platform.setAttribute(e, attr, .bool(want)), reached) { done = waitFor(reached) }
+        if try settle(platform.setAttribute(e, attr, .bool(want)), reached) { took = true; done = waitFor(reached) }
       }
       var pressed = false   // a press went through without changing the state: reported as no effect
       if !done, !reached(), info.actions.contains("AXPress") {
@@ -1904,7 +1913,10 @@ public final class Runner<P: Platform> {
           if let r = try pressAndJudge(triangle, reached) { done = r; pressed = true }
         }
       }
-      if !done, !reached(), !pressed { throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot be \(name)ed") }
+      if !done, !reached(), !pressed {
+        let detail = "\(AXTree.shortRole(info.role)) cannot be \(want ? "expanded" : "collapsed")"
+        throw took ? ScreenError(.failed, detail) : unsupported(detail)
+      }
       return readBack("expanded", \.expanded)
     case .select:
       let parentEl = platform.parent(e)
@@ -1944,13 +1956,12 @@ public final class Runner<P: Platform> {
       let r = platform.setAttribute(e, "AXValue", .string(""))
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
       let emptied = { self.platform.state(e)?.value == "" }
-      guard try settle(r, emptied) else { throw ScreenError(.failed, "the element refused the value") }
+      guard try settle(r, emptied) else { throw unsupported("the element refused the value") }
       _ = waitFor(emptied)
       return (effect(), [:])
     case .scrollTo:
       guard info.actions.contains("AXScrollToVisible") else {
-        throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead",
-                          retryable: false, extra: ["reason": "unsupported_action"])
+        throw unsupported("\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead")
       }
       let frame = info.frame
       d.left = true

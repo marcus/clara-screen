@@ -453,6 +453,38 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(error { try self.verb("ok", "check") }?.code, .failed)
   }
 
+  func testAVerbTheElementDoesNotTakeIsRefusedForGoodWithOneReason() {
+    // Nothing was done, and the same call would be refused again: never retryable, with one reason for every verb.
+    mac.states["row"] = AXState(expanded: false)
+    mac.attrResults = ["AXDisclosing": .unsupported("x"), "AXExpanded": .unsupported("x")]
+    mac.elementAttrResults["ok"] = .unsupported("AXError -25205")
+    for (e, name) in [("ok", "check"), ("radio", "uncheck"), ("box", "expand"), ("row", "expand"), ("row", "collapse"), ("ok", "clear"), ("ok", "scroll_to")] {
+      if name == "collapse" { mac.states["row"] = AXState(expanded: true) }
+      let refused = error { try self.verb(e, name) }
+      XCTAssertEqual(refused?.code, .failed, "\(name) \(e)")
+      XCTAssertEqual(refused?.retryable, false, "\(name) \(e)")
+      XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action", "\(name) \(e): \(refused?.detail ?? "not refused")")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+    XCTAssertEqual(error { try self.verb("row", "collapse") }?.detail, "row cannot be collapsed")
+
+    // A write the app took and then ignored was sent. With nothing left to press it fails as it did, with no such reason.
+    mac.attrResults = [:]; mac.ignoredAttrs = ["AXValue"]; mac.nodes["box"]!.actions = []
+    let ignored = error { try self.verb("box", "check") }
+    XCTAssertEqual(ignored?.detail, "the checkBox ignored the value and has no press")
+    XCTAssertNil(ignored?.extra["reason"])
+    // The same box refusing the write outright: nothing was done.
+    mac.ignoredAttrs = []; mac.attrResults["AXValue"] = .unsupported("AXError -25205")
+    let refused = error { try self.verb("box", "check") }
+    XCTAssertEqual(refused?.detail, "the checkBox refused the value and has no press")
+    XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    // A row whose write was taken and changed nothing is not one that cannot be expanded at all.
+    mac.attrResults = [:]; mac.ignoredAttrs = ["AXDisclosing", "AXExpanded"]; mac.states["row"] = AXState(expanded: false)
+    let taken = error { try self.verb("row", "expand") }
+    XCTAssertEqual(taken?.detail, "row cannot be expanded")
+    XCTAssertNil(taken?.extra["reason"])
+  }
+
   func testExpandAndCollapse() throws {
     mac.states["row"] = AXState(expanded: false)
     XCTAssertEqual(try verb("row", "expand")["effect"] as? String, "changed")
