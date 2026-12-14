@@ -318,9 +318,9 @@ final class TypeArrivesTests: XCTestCase {
     let e = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
-    XCTAssertEqual(e?.retryable, true, "nothing was typed, so the same call is safe to send again")
+    XCTAssertEqual(e?.retryable, false, "a click is input: after one the window is read before anything is sent again")
     XCTAssertNil(e?.extra["typed_chars"])
-    XCTAssertEqual(e?.detail, "Target kept its keyboard focus on textField \"Search\", not on textField \"Cabin note\", so nothing was typed; retry with method foreground")
+    XCTAssertEqual(e?.detail, "Target kept its keyboard focus on textField \"Search\", not on textField \"Cabin note\", which was clicked once, so nothing was typed; read the window, then retry with method foreground")
     XCTAssertEqual(e?.extra["focus_click"] as? Bool, true, "the refusal says a click went out")
     XCTAssertFalse(e?.detail.contains("harbour") ?? true, "the element that kept the focus is named, never what is in it")
     XCTAssertEqual(keysPosted, "")
@@ -332,6 +332,8 @@ final class TypeArrivesTests: XCTestCase {
     let untouched = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
     XCTAssertEqual(untouched?.extra["reason"] as? String, "focus_elsewhere")
     XCTAssertNil(untouched?.extra["focus_click"])
+    XCTAssertEqual(untouched?.retryable, true, "nothing was sent, so the same call is safe to send again")
+    XCTAssertEqual(untouched?.detail, "Target kept its keyboard focus on textField \"Search\", not on textField \"Cabin note\", so nothing was typed; retry with method foreground")
     XCTAssertTrue(mac.posted.isEmpty)
     // A password field that has the keyboard is named as one, and nothing of it is read.
     mac.focused = "pw"
@@ -408,7 +410,8 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
     XCTAssertEqual(e?.extra["focus_click"] as? Bool, true, "the field was clicked once before giving up")
-    XCTAssertEqual(e?.detail, "Target had its keyboard focus on textField \"Search\" and does not say that it moved to textField \"Cabin note\", so nothing was typed; retry with method foreground")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "Target had its keyboard focus on textField \"Search\" and does not say that it moved to textField \"Cabin note\", which was clicked once, so nothing was typed; read the window, then retry with method foreground")
     XCTAssertEqual(keysPosted, "")
     XCTAssertEqual(clicks, 1)
     XCTAssertEqual(mac.values["other"], "harbour")
@@ -565,11 +568,41 @@ final class TypeArrivesTests: XCTestCase {
     let e = error { try self.act(.type, self.ref("field")) { $0.text = "hi"; $0.method = .foreground } }
     XCTAssertEqual(e?.code, .failed)
     XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
-    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.retryable, false, "the real pointer clicked, and the same call would get the same answer")
     XCTAssertEqual(e?.extra["focus_click"] as? Bool, true)
-    XCTAssertTrue(e?.detail.hasSuffix("so nothing was typed; read the window before typing again") ?? false)
+    XCTAssertEqual(e?.detail, "Target kept its keyboard focus on textField \"Search\", not on textField \"Cabin note\", which was clicked once, so nothing was typed; the same call would get the same answer: method ax (inserts through accessibility) and set_value (replaces the value) need no keyboard focus")
     XCTAssertEqual(keysPosted, "")
     XCTAssertEqual(mac.pointerAt, CGPoint(x: 1, y: 1))
+    // The two ways it names do reach the field, with no key and no click.
+    mac.posted = []
+    let inserted = try act(.type, ref("field")) { $0.text = "hi"; $0.method = .ax }
+    XCTAssertEqual(inserted["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.values["field"], "hi")
+    let set = try act(.setValue, ref("field")) { $0.text = "aft" }
+    XCTAssertEqual(set["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.values["field"], "aft")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAWindowThatIsStillNotKeyAfterTheClickSaysThatAClickWent() throws {
+    mac.values["field"] = ""
+    mac.keyWindow = 8   // another window of the app has the keyboard, and the click does not change that
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertTrue(e?.detail.hasSuffix("; the field was clicked once, so read the window first") ?? false, e?.detail ?? "")
+    XCTAssertEqual(clicks, 1)
+    XCTAssertEqual(keysPosted, "")
+    // With nothing safe to click the refusal is the one it was, and says nothing of a click.
+    mac.posted = []
+    mac.candidates = []
+    let untouched = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(untouched?.code, .needsForeground)
+    XCTAssertNil(untouched?.extra["focus_click"])
+    XCTAssertEqual(untouched?.retryable, true)
+    XCTAssertTrue(mac.posted.isEmpty)
   }
 
   // MARK: 5. what the field says afterwards (pure)

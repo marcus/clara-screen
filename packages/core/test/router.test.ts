@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
+import { CapabilityRegistry, CdpBackend, VlaBackend, refusalFromHelper } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
 import { pointerModel } from './pointer-model.ts'
 import { Leases } from '../src/leases.ts'
@@ -1578,6 +1578,46 @@ test('partial typing, a secure field and takeover refusals never fall through to
     assert.deepEqual([result.ok, result.error?.code, result.error?.detail], [false, error.code, error.detail])
     assert.deepEqual(desktop.acts(), ['set_value:ax'])
   }
+})
+
+test('a type refused after a click for focus is checked before another route, and one that sent nothing goes on', async () => {
+  // What the helper answers when the app goes on naming another element: with nothing sent, and after the one click.
+  const elsewhere = (clicked: boolean) => refusalFromHelper({ error: 'needs_foreground', retryable: !clicked, reason: 'focus_elsewhere', ...(clicked ? { focus_click: true } : {}),
+    detail: 'Mail kept its keyboard focus on textField "Search", not on textField "Subject", so nothing was typed' })
+  const run = async (clicked: boolean, expect: boolean) => {
+    const { session, desktop } = sessionFor()
+    let value = ''
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields) => op === 'ax_tree' && fields?.ref === 'e5'
+      ? { text: `e5 AXTextField "Subject" value="${value}"`, refs: 1, generation: 1, element: { ref: 'e5', value, valueTruncated: false } }
+      : request(op, fields)
+    desktop.onAct = f => {
+      // The accessibility write is refused before anything is sent, so the next route may be tried.
+      if (f.method === 'ax') throw refusalFromHelper({ error: 'failed', retryable: true, detail: 'the element refused the value; nothing was written' })
+      if (f.method === 'event') throw elsewhere(clicked)
+      value = 'Hello'
+      return { method_used: 'foreground', effect: 'changed' }
+    }
+    const result = await session.intent(alice, { window: MAIL, verb: 'set_field', target: { ref: 'e5' }, text: 'Hello', ...(expect ? { expect: { ax: { value: 'Hello' }, waitMs: 0 } } : {}) })
+    await session.close()
+    return { result, acts: desktop.acts() }
+  }
+  // Nothing was sent: the real pointer is the next route, with or without something to check.
+  for (const expect of [false, true]) {
+    const { result, acts } = await run(false, expect)
+    assert.deepEqual([result.ok, result.backendUsed, result.triedBackends, acts], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:ax', 'type:event', 'type:foreground']])
+    assert.equal(result.verification?.outcome, expect ? 'verified' : undefined)
+  }
+  // A click went. What was asked for is checked before anything else is tried, and the intent ends there: the click
+  // is input that was delivered, so the caller reads the window, with the click named in the detail.
+  const checked = await run(true, true)
+  assert.deepEqual([checked.result.ok, checked.result.triedBackends, checked.acts], [false, ['ax', 'window_event'], ['set_value:ax', 'type:event']])
+  assert.deepEqual([checked.result.error?.code, checked.result.error?.retryable, checked.result.error?.detail?.reason, checked.result.error?.detail?.focusClick, checked.result.verification?.outcome],
+    ['needs_foreground', false, 'focus_elsewhere', true, 'failed'])
+  // With nothing to check, the next route is the real pointer, as the refusal says.
+  const unchecked = await run(true, false)
+  assert.deepEqual([unchecked.result.ok, unchecked.result.backendUsed, unchecked.acts], [true, 'foreground', ['set_value:ax', 'type:event', 'type:foreground']])
+  assert.deepEqual(unchecked.result.attempts.map(a => a.code), ['unavailable', 'needs_foreground', undefined])
 })
 
 test('waits and exact-name acts require AX permission even when driving the window is allowed', async () => {

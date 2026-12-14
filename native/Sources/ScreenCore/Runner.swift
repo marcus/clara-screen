@@ -886,7 +886,13 @@ public final class Runner<P: Platform> {
         // Typing by ref into a window that is not the app's key window: accessibility focus alone leaves the keyboard
         // where it was, so the middle of the field gets a window-targeted click, then the key window is read again.
         guard a.op == .type, let element, let info = elementInfo,
-              try focusFieldByClick(a, w, element, info, start: start, d), (try? checkKeyWindow(w)) != nil else { throw refused }
+              try focusFieldByClick(a, w, element, info, start: start, d) else { throw refused }
+        // The click went. A window that is still not key gets no key, and the refusal says that a click did go.
+        do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground {
+          var after = still.extra
+          after["focus_click"] = true
+          throw ScreenError(.needsForeground, "\(still.detail); the field was clicked once, so read the window first", retryable: false, extra: after)
+        }
         extra["focus_click"] = true
       }
       d.left = true

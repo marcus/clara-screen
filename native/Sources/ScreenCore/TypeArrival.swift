@@ -282,22 +282,28 @@ extension Runner {
     return AXTree.shortRole(i.role) + (label.isEmpty ? "" : " \"\(AXTree.clean(label, 40))\"")
   }
 
-  /// The refusal for a field the keyboard would not come to. No key went, so the same call is safe to send again;
-  /// `focus_click` says a click at the field did go. In the background it is needs_foreground: a real click can move
-  /// the focus where a click sent to the window is ignored. Typing without a target is not offered as the way out,
-  /// since those keys go to whatever the app does name. The element that kept the focus is named by role and label,
-  /// never by what is in it. `other` is the element the app named at an earlier look, for an app that names nothing
-  /// now: the keyboard was there, and nothing shows that it moved.
+  /// The refusal for a field the keyboard would not come to. No key went. With no click sent either, the same call
+  /// is safe to send again. A click is input: once one went (`focus_click`) the refusal is not retryable, says so,
+  /// and the caller reads the window first. In the background it is needs_foreground: a real click can move the
+  /// focus where a click sent to the window is ignored. In the foreground the real pointer has clicked already, so
+  /// the same call would get the same answer, and the reply names the two ways that need no keyboard focus. Typing
+  /// without a target is not offered as a way out, since those keys go to whatever the app does name. The element
+  /// that kept the focus is named by role and label, never by what is in it. `other` is the element the app named
+  /// at an earlier look, for an app that names nothing now: the keyboard was there, and nothing shows that it moved.
   func focusElsewhere(_ w: WindowInfo, _ field: NodeInfo, other: P.Element? = nil, foreground: Bool, clicked: Bool) -> ScreenError {
     let now = platform.focusedElement(pid: w.pid)
     let held = (now ?? other).flatMap { platform.info($0) }.map(Self.called) ?? "another element"
     let what = now == nil && other != nil
       ? "\(w.app) had its keyboard focus on \(held) and does not say that it moved to \(Self.called(field))"
       : "\(w.app) kept its keyboard focus on \(held), not on \(Self.called(field))"
-    let next = foreground ? "read the window before typing again" : "retry with method foreground"
+    let next: String
+    if foreground { next = "the same call would get the same answer: method ax (inserts through accessibility) and set_value (replaces the value) need no keyboard focus" }
+    else if clicked { next = "read the window, then retry with method foreground" }
+    else { next = "retry with method foreground" }
     var extra: JSON = ["reason": "focus_elsewhere"]
     if clicked { extra["focus_click"] = true }
-    return ScreenError(foreground ? .failed : .needsForeground, "\(what), so nothing was typed; \(next)", retryable: true, extra: extra)
+    return ScreenError(foreground ? .failed : .needsForeground, "\(what)\(clicked ? ", which was clicked once" : ""), so nothing was typed; \(next)",
+                       retryable: !clicked && !foreground, extra: extra)
   }
 
   /// The refusal for an app that did not answer when it was asked which element has its keyboard focus. A read that
