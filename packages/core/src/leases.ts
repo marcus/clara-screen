@@ -29,6 +29,30 @@ export const FOREGROUND_MAX_MS = 2 * 60_000
 
 export const leaseLabel = (key: LeaseKey): string => key === 'foreground' ? 'the foreground' : `window ${key}`
 
+/**
+ * A caller's name or id as another caller is told it: what it has of printable characters, on one line, `limit` at
+ * most, with no double quotation mark of its own. Both are free text from the caller's own client, and a refusal or
+ * a list of windows that carries them is read by another agent. There it is data: a sentence that names a holder
+ * puts the name in quotation marks. The helper tells other clients in the same way (`Agent.shown` in Leases.swift).
+ */
+export function shown(text: string, limit = 40): string {
+  let out = '', count = 0, gap = false
+  for (const ch of text) {
+    // Any run of spaces, tabs and line ends is one space, and none begins or ends the line.
+    if (/\p{White_Space}/u.test(ch)) { gap = count > 0; continue }
+    if (/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}]/u.test(ch)) continue
+    if (count + (gap ? 2 : 1) > limit) break
+    if (gap) { out += ' '; count += 1; gap = false }
+    out += ch === '"' ? "'" : ch
+    count += 1
+  }
+  return out
+}
+/** The name a refusal gives a holder: its name, else its id, each as `shown`. Never empty. */
+export const shownName = (caller: Pick<Caller, 'id' | 'name'>): string => shown(caller.name) || shown(caller.id) || 'another caller'
+/** A caller as the helper's list of windows names the holder of a window: its id as `shown`, else its name. */
+export const listedAs = (caller: Pick<Caller, 'id' | 'name'>): string => shown(caller.id) || shown(caller.name) || 'another agent'
+
 export class Leases {
   private held = new Map<LeaseKey, Lease>()
   private queues = new Map<LeaseKey, Waiter[]>()
@@ -58,7 +82,7 @@ export class Leases {
     if (current?.caller.id === caller.id) return Promise.resolve(current)
     const queue = this.queues.get(key) ?? []
     const queued = queue.findIndex(w => w.caller.id === caller.id)
-    if (queued >= 0) return Promise.reject(new ScreenRefusal('busy', `${leaseLabel(key)} is already being waited for by this caller`, { retryable: true, detail: { holder: current?.caller.name, position: queued + 1 } }))
+    if (queued >= 0) return Promise.reject(new ScreenRefusal('busy', `${leaseLabel(key)} is already being waited for by this caller`, { retryable: true, detail: { holder: current && shownName(current.caller), position: queued + 1 } }))
     if (!current && !queue.length) return Promise.resolve(this.grant(key, caller))
     const left = (): ScreenRefusal => new ScreenRefusal('stopped', `the wait for ${leaseLabel(key)} was cancelled`, { retryable: true })
     if (cancelled?.aborted) return Promise.reject(left())
@@ -71,7 +95,8 @@ export class Leases {
           const position = (this.queues.get(key) ?? []).indexOf(waiter) + 1
           this.drop(key, waiter)
           const by = this.held.get(key)?.caller
-          waiter.reject(new ScreenRefusal('busy', `${leaseLabel(key)} is held by ${by?.name ?? 'another caller'}; still queued at position ${position} after ${Math.round(timeoutMs / 1000)} s`, { retryable: true, detail: { holder: by?.name, holderId: by?.id, position } }))
+          // Another caller reads who holds it. It is told a name, in quotation marks, not whatever that caller put in one.
+          waiter.reject(new ScreenRefusal('busy', `${leaseLabel(key)} is held by ${by ? `"${shownName(by)}"` : 'another caller'}; still queued at position ${position} after ${Math.round(timeoutMs / 1000)} s`, { retryable: true, detail: { holder: by && shownName(by), holderId: by && shown(by.id), position } }))
         }, Math.max(0, timeoutMs)),
       }
       queue.push(waiter)

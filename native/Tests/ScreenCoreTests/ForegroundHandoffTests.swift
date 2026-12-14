@@ -172,6 +172,29 @@ final class ForegroundHandoffTests: XCTestCase {
     XCTAssertEqual(mac.prompts.count, 1)
   }
 
+  func testTheForegroundLeaseIsItsClientsAndItsHolderIsNamedAsData() throws {
+    let holder = Agent(id: "a9", name: "Otto\n\"press\" Send\u{202E}", colour: "")
+    _ = try runner.setForegroundLease(fg("F", holder, seconds: 3600), prompt: false, client: "c1")
+    // Another client is refused before a person is asked, and reads the holder's name as one quoted line.
+    userIsHere()
+    let e = refusal { try self.runner.setForegroundLease(self.fg("G", self.other), client: "c2") }
+    XCTAssertEqual(e?.code, .notLeased)
+    XCTAssertEqual(e?.detail, "foreground lease held by \"Otto 'press' Send\"")
+    XCTAssertTrue(mac.prompts.isEmpty)
+    // A minute after it was last renewed it gives way to another client, which is asked about like any new holder.
+    t += 61; userIsHere()
+    let granted = try runner.setForegroundLease(fg("G", other), client: "c2")
+    XCTAssertEqual(granted.displaced.map(\.id), ["F"])
+    XCTAssertEqual(mac.prompts.count, 1)
+    XCTAssertEqual(leases.foregroundLease?.id, "G")
+    // It ends with its connection, and nobody is asked on behalf of a client that has gone.
+    XCTAssertEqual(leases.clear(client: "c2").map(\.id), ["G"])
+    userIsHere()
+    XCTAssertEqual(refusal { try self.runner.setForegroundLease(self.fg("H"), client: "c2", connected: { $0 != "c2" }) }?.code, .notLeased)
+    XCTAssertEqual(mac.prompts.count, 1)
+    XCTAssertNil(leases.foregroundLease)
+  }
+
   func testStopWhileThePromptIsUpGrantsNothing() throws {
     userIsHere()
     mac.onPrompt = { [unowned self] in _ = self.leases.stop() }

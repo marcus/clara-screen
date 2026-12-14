@@ -1418,17 +1418,22 @@ public final class Runner<P: Platform> {
   /// running. Otherwise the lease is granted at once, so unattended runs never wait on anyone. Renewing a lease
   /// already held never asks again. Deny refuses with user_denied; no answer refuses with user_active, which can be
   /// sent again.
+  ///
+  /// `client` is the connection that asks and `connected` says which clients are still there: the lease is that
+  /// client's, ends with it, and gives way to another client like a window lease (LeaseTable.set).
   @discardableResult
-  public func setForegroundLease(_ l: Lease, prompt: Bool = true, reason: String? = nil) throws -> (displaced: [Lease], grant: ForegroundGrant) {
+  public func setForegroundLease(_ l: Lease, prompt: Bool = true, reason: String? = nil, client: String? = nil,
+                                 connected: (String) -> Bool = { _ in true }) throws -> (displaced: [Lease], grant: ForegroundGrant) {
     precondition(l.foreground, "setForegroundLease takes the foreground lease")
     let why = reason.map { AXTree.clean($0.trimmingCharacters(in: .whitespacesAndNewlines), 120) }.flatMap { $0.isEmpty ? nil : $0 }
     // Refusals that need no answer from the user come first, so the user is never asked about a request that cannot stand.
     guard leases.armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
-    let held = leases.foregroundLease
-    if let held, held.id != l.id { throw ScreenError(.notLeased, "foreground lease held by \(held.agent.name)") }
-    let grant = try foregroundGrant(l.agent, renewing: held != nil, prompt: prompt, reason: why)
+    if let client, !connected(client) { throw LeaseTable.clientGone }
+    if let other = leases.foregroundHolder(against: l.id, now: now(), connected: connected) { throw LeaseTable.foregroundHeld(by: other) }
+    let grant = try foregroundGrant(l.agent, renewing: leases.foregroundLease?.id == l.id, prompt: prompt, reason: why)
     if grant == .allowOnce || grant == .allowTimed { leases.forgiveForegroundInput(now: now(), grace: foregroundApprovalGrace) }
-    let displaced = try leases.set(l)
+    // The table decides again, under its lock: the person may have taken a while to answer.
+    let displaced = try leases.set(l, client: client, now: now(), connected: connected)
     foregroundLock.withLock {
       let approved = grant == .allowOnce || grant == .allowTimed
       if var h = foregroundHolds[l.id], grant == .renewed {

@@ -83,6 +83,11 @@ function landedInOf(raw: unknown): { role: string; label: string } | undefined {
 }
 
 const CONNECTION_CLOSED = 'the helper connection was closed'
+/**
+ * The event a port gives its listeners when the connection it had to the helper is lost. The helper never sends
+ * it: it is the port's own word for what the helper cannot say any more.
+ */
+export const CONNECTION_LOST = 'connection_lost'
 const WENT_AWAY = 'Clara Screen went away'
 const NOT_RUNNING = 'Clara Screen is not running'
 const NOT_CONNECTED = 'Clara Screen is not connected'
@@ -294,6 +299,10 @@ export class SocketHelperPort implements HelperPort {
         this.connecting = undefined
         this.log(`helper ${was ? 'disconnected' : 'unavailable'}: ${message}`)
         this.failAll('unavailable', `${WENT_AWAY}: ${message}`)
+        // The helper ends what a client holds when its connection ends, and one that was started again holds
+        // nothing. Listeners are told, so that what they had announced on that connection is announced again.
+        // A port its owner closed has lost nothing.
+        if (was && !this.closed) for (const l of this.events) l({ event: CONNECTION_LOST })
         done(false)
       }
       this.socket = socket
