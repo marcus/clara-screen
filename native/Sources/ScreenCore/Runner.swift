@@ -1074,9 +1074,9 @@ public final class Runner<P: Platform> {
         axEffect = focusReport.took || (!wasFront && isFront(w, keyboard: false)) ? .changed : .noEffect
         break
       }
-      // The real pointer never clicks what is over a ref inside web content (refuseCovered). Looked at before the
-      // window is brought forward, so that a click that is refused moves nothing.
-      let looked = try refuseCovered(a, w, element, elementInfo, at: globalPoint)
+      // Check before raising the window so an existing cover can be refused without taking focus.
+      let checkCover = coverCheck(a, w, element, elementInfo, at: globalPoint)
+      try checkCover?()
       focusReport.took = try bringForward(w, keyboard: a.op == .keys || a.op == .type, d, agent: lease.agent.id, since: start)
       // System chrome is over every app window already, whichever app window is under the point.
       if !w.systemChrome, let p = globalPoint, let top = platform.topWindow(at: p), top.pid != w.pid {
@@ -1086,9 +1086,8 @@ public final class Runner<P: Platform> {
         }
         throw ScreenError(.failed, "\(top.app) is still in front of the target after raising it", retryable: true)
       }
-      // And once more where that look had nothing of this window to go by: another window of the app was over the
-      // ref, and what is under the pointer shows only now that this one is forward.
-      if !looked { _ = try refuseCovered(a, w, element, elementInfo, at: globalPoint) }
+      // Activation can put a new overlay over a point that was clear a moment ago.
+      try checkCover?()
       // A type into a text field gets its focus from the ladder below, which writes nothing to a field the app
       // already names. Everything else keeps the write.
       if let element, a.op == .type || a.op == .keys, !Self.confirmsFocus(a, elementInfo) { _ = platform.setFocused(element) }
@@ -2184,19 +2183,17 @@ public final class Runner<P: Platform> {
     return ("\(delivered) \(over) is over the middle of \(name), so a pointer click there would go to it, in the background or in front: none was sent. Read the window first. \(instead)", extra)
   }
 
-  /// Refuses a click with the real pointer on a ref inside web content that has something else over its middle. The
-  /// click goes to the middle of the ref, so what is there is looked at first, as before a window-targeted pointer
-  /// event (climb). False when accessibility had nothing of this window under that point, as where another window
-  /// of the app is over it: that look says nothing yet. True for a click that may go, and for any act this look is
-  /// not for.
-  private func refuseCovered(_ a: ActRequest, _ w: WindowInfo, _ element: P.Element?, _ info: NodeInfo?, at point: CGPoint?) throws -> Bool {
+  /// Keep the original web control and pointer location across activation. Repeat the hit test
+  /// even if the page has since removed the original element from its accessibility tree.
+  private func coverCheck(_ a: ActRequest, _ w: WindowInfo, _ element: P.Element?, _ info: NodeInfo?, at point: CGPoint?) -> (() throws -> Void)? {
     guard a.op == .click || a.op == .press, let element, let info, let point, inWindow(point, w),
-          platform.isInsideWebArea(element) else { return true }
+          platform.isInsideWebArea(element) else { return nil }
     let control = clickControl(a, element, info)
-    let there = under(point, w)
-    guard let over = whatCovers(element, control: control.control, among: there) else { return !there.isEmpty }
-    let said = covered(over, Self.named(control.info), w)
-    throw ScreenError(.failed, said.text, retryable: false, extra: said.extra)
+    return { [self] in
+      guard let over = whatCovers(element, control: control.control, among: under(point, w)) else { return }
+      let said = covered(over, Self.named(control.info), w)
+      throw ScreenError(.failed, said.text, retryable: false, extra: said.extra)
+    }
   }
 
   /// Whether `e` is `container` or sits inside it, at most `levels` up.

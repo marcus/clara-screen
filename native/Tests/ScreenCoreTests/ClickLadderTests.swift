@@ -1339,6 +1339,19 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  func testARefCoveredOnlyAfterActivationGetsNoPointerClick() {
+    mac.candidates = [("port", mac.nodes["port"]!, false, false, 7)]
+    mac.onPause = { [unowned self] in
+      if mac.log.contains("raise 7") { coverThePort() }
+    }
+    holdTheForeground()
+    let e = error { try self.click("port") { $0.method = .foreground } }
+    XCTAssertTrue(mac.log.contains("raise 7"))
+    XCTAssertEqual(e?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(realPointerEvents, 0)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   func testWhatAnotherWindowOfTheAppHidIsLookedAtOnceTheWindowIsForward() {
     // Another window of the browser is over the picker, so before the raise accessibility answers for that window.
     // Once this one is forward, a link in it turns out to be over the picker.
