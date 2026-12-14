@@ -34,9 +34,13 @@ If a background action reports `targetAlreadyFront`, the app was already in fron
 
 ## Type into a field
 
-- Name the field: `desktop_act` with `act: "type"` and its ref. No key is sent until the app names that field as its keyboard focus. `reason: "focus_elsewhere"` means an address bar or another input kept the keyboard and nothing was typed. Retry with `method: "foreground"`.
+- Name the field: `desktop_act` with `act: "type"` and its ref. No key is sent while the app names another element as its keyboard focus, or does not answer where its focus is.
+- `focusConfirmed: false` means the keys went although the app did not name the field: it says it has no focused element, or names only the page or window the field is in. Read the field before relying on it.
+- `focusClick: true` means the field was clicked once to bring the keyboard to it. The caret is then put at the end of what the field holds. `caretAtEnd: false` means it could not be, so the text went in where the click landed.
+- `reason: "focus_elsewhere"` means an address bar or another input kept the keyboard and nothing was typed. With `retryable: true` nothing was sent: retry with `method: "foreground"`. With `focusClick: true` a click went: read the window first. From `method: "foreground"` the same call gets the same answer. Use `method: "ax"`, which inserts through accessibility, or `set_value`, which replaces the value. Neither needs keyboard focus.
+- `reason: "focus_unknown"` means the app did not answer where its keyboard is. With `retryable: true` nothing was sent: send the call again. With `typedChars` or `combosSent` the input stopped midway and the keyboard may not have moved: read the window, then send the rest.
 - A `type` with no target goes to whatever holds the window's keyboard focus. Use it only when you know what that is.
-- Do not send the text again after `reason: "delivery_unknown"` (it went out and the field reads as before), `"value_mismatch"` (the field changed and does not hold it; the detail has lengths) or `"focus_changed"` (another window took the keyboard; `typedChars` says how far it got). Read the window first.
+- Do not send the text again after `reason: "delivery_unknown"` (it went out and the field reads as before), `"value_mismatch"` (the field changed and what was typed does not account for the change) or `"focus_changed"` (another window took the keyboard; `typedChars` says how far it got). Read the window first. A mismatch carries lengths, never the text: `actualLength`, and `expectedLength`, which is an upper bound (what the field held plus what was typed) whenever `typedLength` is there too.
 - A terminal or a code editor can keep typed text out of its accessibility value, so `effect: "no_effect"` or `"unknown"` after typing there proves nothing. Check with `desktop_look`.
 
 ## Hold focus for dependent steps
