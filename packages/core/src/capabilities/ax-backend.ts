@@ -86,6 +86,19 @@ export function parseAxText(text: string): AxNode[] {
   return nodes
 }
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+const cutAt = (text: string, width: number): boolean => text.endsWith('…') && [...GRAPHEMES.segment(text)].length === width + 1
+
+/**
+ * How many labels and values a tree text shows only in part, for a helper from before it counted them (`clipped`):
+ * that helper cut a label at 80 characters and a value at 60 and ended each with an ellipsis.
+ */
+export function countCutTexts(text: string): number {
+  let cut = 0
+  for (const node of parseAxText(text)) cut += Number(cutAt(node.label, 80)) + Number(node.value !== undefined && cutAt(node.value, 60))
+  return cut
+}
+
 /**
  * Matches for a query, best first. A role, when given, must match. The order:
  *   1. a control in what is open on top (a menu, then a popover, then a sheet or dialog) before the window behind it

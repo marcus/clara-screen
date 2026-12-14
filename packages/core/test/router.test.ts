@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
 import { pointerModel } from './pointer-model.ts'
@@ -978,6 +979,25 @@ test('health names what works, what is in the way and who holds what', async () 
   assert.equal((await session.blocker())?.kind, 'locked')
   session.close()
   assert.equal(session.leases.all().length, 0)
+})
+
+test('a page outline marks and counts a label it cut, and has no whole-text read to offer', async () => {
+  const { cdp } = fakePage()
+  // The outline is a script the page runs. Run it here, on elements that answer what it asks of them.
+  const element = (tag: string, text: string, top: number) => ({ tagName: tag.toUpperCase(), innerText: text, getAttribute: () => null, getBoundingClientRect: () => ({ left: 10, top, width: 300, height: 20 }) })
+  const long = 'quay '.repeat(16) + '.', exact = 'quay '.repeat(15) + 'quay.'
+  assert.deepEqual([long.length, exact.length], [81, 80])
+  const elements = [element('button', 'Save', 10), element('h1', long, 40), element('h2', exact, 70), element('label', 'Say "when"\n  twice', 100)]
+  Object.assign(cdp, { evaluate: async (expression: string) => runInNewContext(expression, { document: { querySelectorAll: () => elements } }) })
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = registry.attachCdp(cdp)
+  const session = new DesktopSession({ registry })
+  const outline = await session.ax(alice, { window: page })
+  assert.deepEqual(outline.text.split('\n'), ['button "Save" 10,10 300x20', `h1 "${long.slice(0, 80)}…" 10,40 300x20`, `h2 "${exact}" 10,70 300x20`, `label "Say 'when' twice" 10,100 300x20`])
+  assert.deepEqual([outline.clipped, outline.truncated], [1, false])
+  assert.equal('clipped' in await session.ax(alice, { window: page, query: 'save' }), false)
+  assert.equal((await session.ax(alice, { window: page, query: 'quay' })).clipped, 1)
+  await assert.rejects(session.ax(alice, { window: page, full: true }), (e: unknown) => refusal('bad_request')(e) && /desktop_cdp/.test((e as ScreenRefusal).message))
 })
 
 // Session: a headless page with no helper at all

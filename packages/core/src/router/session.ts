@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
+import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
@@ -212,10 +212,34 @@ export interface AxOptions extends AxTreeOptions {
   /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
   waitMs?: number
 }
+/**
+ * One element's own text for a read about that element. A line of `text` cannot carry it: a line is one line inside
+ * double quotes, so line breaks become spaces, double quotes single ones, and a long label or value is cut.
+ */
+export interface AxElement {
+  ref: string; role: string
+  /** Its name, whole and as the app has it. */
+  label: string
+  /** Its value, likewise. Left out when it has none or only repeats the name (a static text's does). A text field's is always given. */
+  value?: string
+  selectedText?: string
+  /** A password field: its value is never read. */
+  secure?: true
+  /** UTF-8 bytes of the name or value that maxBytes left out. Null: cut, by a helper that does not say how much is left. */
+  labelLeft?: number
+  valueLeft?: number | null
+}
 export interface AxResult {
   /** Read this same-process window for the actual sheet controls. */
   sheetInParentWindow?: number
   window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string
+  /**
+   * How many labels and values `text` shows only in part, each ending in an ellipsis. Not `truncated`, which is about
+   * elements left out. A read by `ref` gives one of them whole (`element`), and `full` lists them all whole.
+   */
+  clipped?: number
+  /** The element `ref` names, or the one match of a query, role or exactName whose line is cut. */
+  element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
 }
 export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
@@ -284,11 +308,29 @@ const PANEL_SERVICE_BUNDLE = 'com.apple.appkit.xpc.openandsavepanelservice'
 const HELPER_LEASE_MS = 60_000
 const WINDOW_CACHE_MS = 1_500
 
-/** Interactive elements of a page, one per line, in the shape of an AX read. */
-const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
+/** Interactive elements of a page, one per line, in the shape of an AX read. A label over 80 characters is cut there and ends in an ellipsis. */
+const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const text = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim(); const label = text.length > 80 ? text.slice(0, 80) + '…' : text; return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
 
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+
+/** Roles whose value is what was typed into them: it is given even when empty, or the same as the name. */
+const TEXT_ROLES: ReadonlySet<string> = new Set(['textfield', 'textarea', 'combobox', 'searchfield'])
+/** The helper's element as a caller reads it: its text, and nothing its line in the tree already says. */
+function axElement(raw: unknown): AxElement | undefined {
+  if (!isObject(raw) || typeof raw.ref !== 'string' || typeof raw.role !== 'string') return undefined
+  const label = typeof raw.label === 'string' ? raw.label : ''
+  const value = typeof raw.value === 'string' ? raw.value : undefined
+  const shown = value !== undefined && (TEXT_ROLES.has(normaliseRole(raw.role)) || (value !== '' && value !== label))
+  return {
+    ref: raw.ref, role: raw.role, label,
+    ...(shown ? { value } : {}),
+    ...(typeof raw.selectedText === 'string' && raw.selectedText ? { selectedText: raw.selectedText } : {}),
+    ...(raw.secure === true ? { secure: true as const } : {}),
+    ...(typeof raw.labelLeft === 'number' ? { labelLeft: raw.labelLeft } : {}),
+    ...(raw.valueTruncated === true && shown ? { valueLeft: typeof raw.valueLeft === 'number' ? raw.valueLeft : null } : {}),
+  }
+}
 
 const run = (file: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => new Promise(resolve => {
   // No shell: an app name is one argument, whatever is in it.
@@ -980,16 +1022,22 @@ export class DesktopSession {
   private async readAx(options: AxTreeOptions): Promise<AxResult> {
     const page = this.registry.cdpFor(options.window)
     if (page && (options.window < 0 || !this.registry.ax)) {
+      if (options.full) throw new ScreenRefusal('bad_request', 'full reads a native window. A page attached over DevTools has an outline only, its labels cut at 80 characters: read the page text with desktop_cdp')
       const text = String(await page.evaluate(DOM_OUTLINE) ?? '')
       const lines = options.query ? text.split('\n').filter(l => l.toLowerCase().includes(options.query!.toLowerCase())) : text.split('\n')
-      return { window: options.window, text: lines.join('\n'), refs: 0, truncated: false }
+      const clipped = lines.filter(l => / ".{80}…" -?\d+,-?\d+ \d+x\d+$/.test(l)).length
+      return { window: options.window, text: lines.join('\n'), refs: 0, truncated: false, ...(clipped ? { clipped } : {}) }
     }
     if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
     const reply = await this.registry.ax.tree(options)
     const parent = reply.raw.sheet_in_parent_window
+    // A helper from before `clipped` cut the same texts without counting them.
+    const clipped = reply.clipped ?? countCutTexts(reply.text)
+    const element = axElement(reply.raw.element)
     return {
       ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
+      ...(clipped > 0 ? { clipped } : {}), ...(element ? { element } : {}),
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),

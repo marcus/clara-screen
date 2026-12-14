@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   AxBackend, CapabilityRegistry, CdpBackend, CdpVlaSurface, EventBackend, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, VlaBackend,
-  blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, listCdpTargets, matchAxNodes, parseAxText, refusalFromHelper,
+  blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, countCutTexts, listCdpTargets, matchAxNodes, parseAxText, refusalFromHelper,
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
@@ -510,6 +510,41 @@ test('the tree text parses into nodes and matching prefers exact labels', () => 
   assert.deepEqual(matchAxNodes(nodes, { role: 'AXTextField', name: 'Subject' }).map(n => n.ref), ['e5'])
   assert.deepEqual(matchAxNodes(nodes, { name: 'Delete' }), [])
   assert.deepEqual(matchAxNodes(nodes, {}), [])
+})
+
+test('full goes only to a helper whose hello says it reads it, and the count of cut texts comes back', async () => {
+  const port = new MemoryHelper(op => op === 'ax_tree' ? { text: 'e1 AXStaticText "Sailing times"\n', refs: 1, truncated: false, window: 11, clipped: 2 } : {})
+  const client = new HelperClient(port)
+  // A helper reads only the fields it knows, so one from before full would cut every text as it always did.
+  await assert.rejects(client.axTree({ window: 11, full: true }), (e: unknown) =>
+    refusal('unavailable')(e) && (e as ScreenRefusal).retryable === false && (e as ScreenRefusal).detail?.reason === 'full_unsupported' && (e as ScreenRefusal).detail?.helperVersion === '1.0.0')
+  assert.equal(port.of('ax_tree').length, 0)
+  const plain = await client.axTree({ window: 11 })
+  assert.equal(plain.clipped, 2)
+  assert.deepEqual(port.of('ax_tree')[0], { window: 11 })
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_full_text: true } }
+  await client.axTree({ window: 11, full: true, query: 'sailing', skeleton: true })
+  assert.deepEqual(port.of('ax_tree')[1], { window: 11, query: 'sailing', skeleton: true, full: true })
+  // A helper from before the count says nothing, and nothing is made up here.
+  const old = new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: '', refs: 0, truncated: false, window: 11 } : {}))
+  assert.equal('clipped' in await old.axTree({ window: 11 }), false)
+})
+
+test('cut texts are counted from the text of a helper that did not count them', () => {
+  const label = 'quay/'.repeat(16), value = 'pier/'.repeat(12)
+  assert.equal(countCutTexts(`e1 AXStaticText "${label}…"\n  e2 AXTextArea "${label}…" value="${value}…" menu\n`), 3)
+  assert.equal(countCutTexts(`e1 AXStaticText "${label}"\ne2 AXTextField "Path" value="${value}"\n`), 0)
+  assert.equal(countCutTexts('e3 AXMenuItem "Save As…" press\n… 1 more rows omitted; use query or maxBytes\n'), 0, 'its own ellipsis, and a note')
+  assert.equal(countCutTexts(`e4 AXStaticText "${label.slice(1)}…"\ne5 AXTextField "" value="${label}…"\n`), 0, 'not cut at the width')
+  assert.equal(countCutTexts(`e6 AXStaticText "${'🍊'.repeat(80)}…"\n`), 1, 'the width is in characters as a person counts them')
+})
+
+test('a line that shows the part of a long label a query matched still parses and matches', () => {
+  const text = 'e9 AXStaticText "Sailing times for th…ask the deckhand for a \'late return\' stamp before six…"\n… 1 text cut short; read one whole by ref, or all with full\n'
+  const nodes = parseAxText(text)
+  assert.deepEqual(nodes.map(n => n.ref), ['e9'], 'the note is no element')
+  assert.deepEqual(matchAxNodes(nodes, { text: 'late return' }).map(n => n.ref), ['e9'])
+  assert.equal(countCutTexts(text), 0, 'a helper that writes this line counts its own cuts')
 })
 
 test('ax acts go through accessibility and the menu bar is walked one level at a time', async () => {

@@ -156,6 +156,12 @@ public enum AXTree {
     public var timedOut = false
     /// The open surfaces passed in, with the refs they were given, in the order listed.
     public var surfaces: [(ref: String, info: NodeInfo)] = []
+    /// Labels and values the text shows only in part, each ending in an ellipsis: cut at the listing width, or where
+    /// the byte limit fell. Apart from `truncated`, which is about elements left out.
+    public var clipped: Int = 0
+    /// The one match of a query, role or exact-name read, when its line shows its text only in part: its text is
+    /// then read whole beside the line (`elementText`), so the line gets no note about the cut.
+    public var soleRef: String?
     /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL.
     public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut }
   }
@@ -190,18 +196,23 @@ public enum AXTree {
     /// an 8 KB read), so the bytes go to the app's own menus. A query or role search, or a read of its ref, still
     /// reaches inside.
     public var collapseAppleMenu = false
+    /// Every label and value whole instead of cut at `labelWidth` and `valueWidth` characters. The byte limit still
+    /// bounds the read: a text is cut only where that limit falls.
+    public var full = false
     /// The walk stops when `now()` reaches this, with what it read so far.
     public var deadline: Date?
     public var now: () -> Date = Date.init
     public init(allowZeroFrame: Bool = false, query: String? = nil, role: String? = nil, exactName: String? = nil, includeRoot: Bool = false,
                 capCollections: Bool = true, inline: Bool = false, windowFrame: CGRect? = nil, skeleton: Bool = false,
-                breadcrumbs: Bool = false, collapseAppleMenu: Bool = false, deadline: Date? = nil, now: @escaping () -> Date = Date.init) {
+                breadcrumbs: Bool = false, collapseAppleMenu: Bool = false, full: Bool = false, deadline: Date? = nil,
+                now: @escaping () -> Date = Date.init) {
       self.allowZeroFrame = allowZeroFrame; self.query = query; self.role = role; self.includeRoot = includeRoot
       self.exactName = exactName
       self.capCollections = capCollections
       self.inline = inline
       self.windowFrame = windowFrame; self.skeleton = skeleton; self.breadcrumbs = breadcrumbs
       self.collapseAppleMenu = collapseAppleMenu
+      self.full = full
       self.deadline = deadline; self.now = now
     }
     var filtering: Bool { exactName != nil || !(query ?? "").isEmpty || !(role ?? "").isEmpty }
@@ -324,11 +335,31 @@ public enum AXTree {
     return true
   }
 
-  /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused`.
+  /// The most characters of a label and of a value on a listing line. A longer one ends in an ellipsis and is counted
+  /// in `Result.clipped`; a ref read of the element, or `Options.full`, shows it whole.
+  public static let labelWidth = 80
+  public static let valueWidth = 60
+
+  /// How a line shows its element's label and value.
+  struct LineText {
+    /// The most characters of the label and of the value. Nil shows it whole, still on one line.
+    var label: Int? = AXTree.labelWidth
+    var value: Int? = AXTree.valueWidth
+    /// The bytes the line may take. A whole text that does not fit is cut there.
+    var room = Int.max
+    /// The element a ref read asked for: its value is shown even when it repeats the label.
+    var requested = false
+    /// The read's query, folded and on one line. A text cut at its width shows the part that matched when that lies
+    /// past the cut.
+    var query: String?
+  }
+
+  /// One element's line: `e42 AXButton "Open" value="…" [cmd+o] press,menu disabled focused`. `short` and `over` count
+  /// the texts it shows only in part: cut at the listing width, and cut where the line's room ran out.
   static func line(_ r: String, _ info: NodeInfo, indent: Int, window: CGRect? = nil, counts: (total: Int, actionable: Int)? = nil,
-                   context: String? = nil, refBytes: Int? = nil) -> (text: String, clipped: Bool) {
+                   context: String? = nil, text: LineText = LineText()) -> (text: String, short: Int, over: Int) {
     let acts = info.actions.filter { !ignoredActions.contains($0) }
-    var head = String(repeating: "  ", count: min(indent, 16)) + r + " " + info.role + " \"" + clean(displayLabel(info), 80) + "\""
+    var head = String(repeating: "  ", count: min(indent, 16)) + r + " " + info.role + " \""
     var tail = ""
     if let s = info.shortcut, info.role == "AXMenuItem" { tail += " [" + s.display + "]" }
     if !acts.isEmpty { tail += " " + acts.map(shortAction).joined(separator: ",") }
@@ -338,21 +369,66 @@ public enum AXTree {
     if let counts { tail += " (\(counts.total) elements, \(counts.actionable) actionable)" }
     if let context { tail += " in " + context }
     tail += "\n"
-    var clipped = false
-    if let v = info.value, !v.isEmpty, v != info.label || refBytes != nil {
-      head += " value=\""
-      if let refBytes {
-        // Reserve the closing quote and all actions, state and bounds before spending bytes on the value.
-        let room = refBytes - head.utf8.count - tail.utf8.count - 1
-        clipped = v.utf8.count > room
-        let prefix = bounded(v, bytes: clipped ? room - "…".utf8.count : room)
-        head += flattened(prefix) + (clipped && room >= "…".utf8.count ? "…" : "")
+    let value = info.value.flatMap { $0.isEmpty || ($0 == info.label && !text.requested) ? nil : $0 }
+    let ellipsis = "…".utf8.count
+    var short = 0, over = 0
+    if let width = text.label {
+      let shown = excerpt(displayLabel(info), width, query: text.query)
+      head += shown.text
+      if shown.cut { short += 1 }
+    } else {
+      // Reserve the closing quote, all actions, state and bounds, and room for a value to say that it was cut.
+      let flat = flattened(displayLabel(info))
+      let room = text.room - head.utf8.count - 1 - tail.utf8.count - (value == nil ? 0 : " value=\"…\"".utf8.count)
+      if flat.utf8.count > room {
+        head += bounded(flat, bytes: room - ellipsis) + (room >= ellipsis ? "…" : "")
+        over += 1
       } else {
-        head += clean(v, 60)
+        head += flat
+      }
+    }
+    head += "\""
+    if let v = value {
+      head += " value=\""
+      if let width = text.value {
+        let shown = excerpt(v, width, query: text.query)
+        head += shown.text
+        if shown.cut { short += 1 }
+      } else {
+        // Reserve the closing quote and all actions, state and bounds before spending bytes on the value.
+        let room = text.room - head.utf8.count - tail.utf8.count - 1
+        let cut = v.utf8.count > room
+        let prefix = bounded(v, bytes: cut ? room - ellipsis : room)
+        head += flattened(prefix) + (cut && room >= ellipsis ? "…" : "")
+        if cut { over += 1 }
       }
       head += "\""
     }
-    return (head + tail, clipped)
+    return (head + tail, short, over)
+  }
+
+  /// A text on one line in at most `width` characters: its start and an ellipsis. When `query` (folded) matched past
+  /// that cut, a shorter start, an ellipsis and the part around the match instead, so the line shows why it is listed.
+  static func excerpt(_ s: String, _ width: Int, query: String? = nil) -> (text: String, cut: Bool) {
+    let flat = flattened(s)
+    guard flat.count > width else { return (flat, false) }
+    if let query, !query.isEmpty {
+      // Compared as the needle is: folded, then on one line (a curly quote folds to the straight one a line cannot hold).
+      let folded = flattened(fold(flat))
+      // A position carries back only while folding keeps the character count, which it does outside a few scripts.
+      if folded.count == flat.count, let hit = folded.range(of: query) {
+        let at = folded.distance(from: folded.startIndex, to: hit.lowerBound)
+        let lead = width / 4, window = width - lead
+        // The part shown starts a few characters before the match and never runs past the end of the text.
+        let start = min(at - 8, flat.count - window)
+        if at + query.count > width, start > lead {
+          let chars = Array(flat)
+          let end = min(chars.count, start + window)
+          return (String(chars[..<lead]) + "…" + String(chars[start..<end]) + (end < chars.count ? "…" : ""), true)
+        }
+      }
+    }
+    return (String(flat.prefix(width)) + "…", true)
   }
 
   /// Window-local bounds in whole points: `@x,y w×h`.
@@ -372,6 +448,13 @@ public enum AXTree {
   /// What can open over a window: a sheet, dialog, popover or menu.
   public static let surfaceRoles: Set<String> = dialogRoles.union(["AXPopover", "AXMenu"])
   public static func isSurface(_ i: NodeInfo) -> Bool { surfaceRoles.contains(i.role) || dialogRoles.contains(i.subrole) || i.subrole == "AXPopover" }
+  /// A web page's own dialog, alert dialog or alert (ARIA): a group with this subrole in the window's tree.
+  public static let webDialogSubroles: Set<String> = ["AXApplicationDialog", "AXApplicationAlertDialog", "AXApplicationAlert"]
+  /// A sheet, dialog or alert, the app's or a web page's. What one says is short and decides which button an agent
+  /// presses, so the static text inside it is listed whole (see `render`).
+  public static func isDialog(_ i: NodeInfo) -> Bool {
+    dialogRoles.contains(i.role) || dialogRoles.contains(i.subrole) || webDialogSubroles.contains(i.subrole)
+  }
 
   /// A popover attached to this tree may extend beyond its host. Only that branch
   /// gets the popover's own viewport. Coordinates still use the requested window.
@@ -485,22 +568,27 @@ public enum AXTree {
                                          ref: (S.Element, NodeInfo) -> String) -> Result {
     // Open surfaces first: a few short lines, at most a quarter of the bytes.
     var head = "", surfaceList: [(ref: String, info: NodeInfo)] = []
+    var headShort = 0, headOver = 0   // texts these lines cut: at the listing width, and where their bytes ran out
     if !surfaces.isEmpty {
       var lines = "", seenSurfaces = Set<S.Element>()
       for s in surfaces where seenSurfaces.insert(s).inserted {
         let i = source.info(s)
         let r = ref(s, i)
         surfaceList.append((r, i))
-        let l = line(r, i, indent: 0, window: options.windowFrame).text
-        if 16 + lines.utf8.count + l.utf8.count <= maxBytes / 4 { lines += l }
+        var text = LineText()
+        if options.full { text.label = nil; text.value = nil; text.room = maxBytes / 4 - 16 - lines.utf8.count }
+        let l = line(r, i, indent: 0, window: options.windowFrame, text: text)
+        if 16 + lines.utf8.count + l.text.utf8.count <= maxBytes / 4 { lines += l.text; headShort += l.short; headOver += l.over }
       }
       if !lines.isEmpty { head = "open surfaces:\n" + lines }
     }
     // A skeleton with nothing but its root line falls through to the ordinary read below.
     if options.skeleton, var res = renderSkeleton(root: root, source: source, clip: clip, maxBytes: max(0, maxBytes - head.utf8.count),
-                                                  options: options, ref: ref) {
+                                                  options: options, shortened: headShort, ref: ref) {
       res.text = head + res.text
       res.surfaces = surfaceList
+      res.clipped += headOver
+      if headOver > 0 { res.truncated = true }
       return res
     }
     var out = "", refs = 0, visited = 0, nodeLimit = maxNodes
@@ -512,6 +600,7 @@ public enum AXTree {
     var incompleteRows = false
     var unreadRows = false   // a paged collection left children unread: `omitted` is a floor
     var matchRef: String?
+    var lastRef: String?
     var capHit = false   // a capped collection's share ran out; the collection notes what it left out
     var marks: [(ref: String, frame: CGRect)] = []
     var seen = Set<S.Element>()
@@ -519,11 +608,33 @@ public enum AXTree {
     var clip = clip
     var budget = max(0, maxBytes - head.utf8.count)   // the whole walk's byte limit: a cap below it is a collection's
     let filtering = options.filtering
+    // Texts the lines show only in part: `clipped` counts them all, `shortened` those cut at the listing width.
+    var clipped = headShort + headOver, shortened = headShort
+    let needle = options.query.map { flattened(fold($0)) }
+    var inDialog = false   // under a sheet, dialog or alert
+    var dialogText = 0     // bytes of dialog text listed whole
+    /// How an element's line shows its label and value. Whole, within the bytes left: the element a ref read asked
+    /// for, every line of a `full` read, the label of an exact-name match (the caller gave it), and static text in a
+    /// sheet, dialog or alert. That last is bounded so a long message cannot crowd out the buttons after it: such
+    /// text is whole while it stays within a quarter of the byte limit and takes at most half of the bytes left.
+    func lineText(_ info: NodeInfo, requested: Bool, room: Int) -> LineText {
+      var text = LineText(room: room, requested: requested, query: needle)
+      if requested || options.full { text.label = nil; text.value = nil; return text }
+      if options.exactName != nil { text.label = nil }
+      if inDialog, info.role == "AXStaticText" {
+        let label = displayLabel(info), value = info.value ?? ""
+        let bytes = label.utf8.count + value.utf8.count
+        if label.count > labelWidth || value.count > valueWidth, dialogText + bytes <= maxBytes / 4, bytes <= room / 2 {
+          dialogText += bytes; text.label = nil; text.value = nil
+        }
+      }
+      return text
+    }
     // Reserve whole-line boundaries for a scoped footer. Spend those bytes on descendants if
     // the complete read fits. Never remove the requested root to make room for a notice.
-    var removable: [(start: String.Index, refs: Int, marks: Int)] = []
+    var removable: [(start: String.Index, refs: Int, marks: Int, clipped: Int, shortened: Int)] = []
     func appendLine(_ line: String, root: Bool = false) {
-      if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count)) }
+      if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count, clipped, shortened)) }
       out += line
     }
     func walk(_ e: S.Element, _ info: NodeInfo, depth: Int, raw: Int, indent: Int, limit: Int, parentLabel: String?, context: String?) {
@@ -549,21 +660,35 @@ public enum AXTree {
         omitted += 1
       } else if show {
         let r = ref(e, info)
-        let (l, clipped) = line(r, info, indent: filtering ? 0 : indent, window: options.windowFrame,
-                                context: options.showsContext ? context : nil, refBytes: raw == 0 && options.includeRoot ? limit : nil)
-        if clipped { valueClipped = true }
+        let requested = raw == 0 && options.includeRoot
+        let lineIndent = filtering ? 0 : indent, lineContext = options.showsContext ? context : nil
+        var (l, short, over) = line(r, info, indent: lineIndent, window: options.windowFrame, context: lineContext,
+                                    text: lineText(info, requested: requested, room: limit - out.utf8.count))
+        if over > 0, requested { valueClipped = true }
+        if over > 0, !requested {
+          // Only `full` cuts a text where the bytes run out, and only when what is left of it shows about what a
+          // plain listing would. Otherwise the line is the plain one: listed if it fits, left out with the rest if not.
+          let plain = line(r, info, indent: lineIndent, window: options.windowFrame, context: lineContext, text: LineText(query: needle))
+          if !options.full || out.utf8.count + plain.text.utf8.count > limit { (l, short, over) = plain }
+        }
         if out.utf8.count + l.utf8.count > limit {
           if limit < budget { capHit = true; return }
           // The byte limit: list nothing more, but keep walking to count what is left.
           truncated = true; counting = true; omitted += 1
         } else {
           appendLine(l, root: raw == 0); refs += 1; nextIndent += filtering ? 0 : 1; listed = r
+          clipped += short + over; shortened += short; lastRef = r
+          // A text cut where the bytes ran out leaves the read incomplete, as an element left out does.
+          if over > 0, !requested { truncated = true }
           if options.exactName != nil { matchRef = r }
           if let f = info.frame { marks.append((r, f)) }
         }
       }
       // Nothing inside a password field is read: some put its characters in child text.
       if info.secure { return }
+      let outerDialog = inDialog
+      if isDialog(info) { inDialog = true }
+      defer { inDialog = outerDialog }
       if options.collapseAppleMenu, !filtering, raw > 0, isAppleMenu(info) {
         if let listed, !counting {
           let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… Apple menu not expanded; read it with ref \(listed) or a query\n"
@@ -699,6 +824,7 @@ public enum AXTree {
     let rootInfo = source.info(root)
     // The root's own line (a ref-scoped read) is not placed in itself; what is under it is.
     walk(root, rootInfo, depth: 0, raw: 0, indent: 0, limit: budget, parentLabel: nil, context: nil)
+    if headOver > 0 { truncated = true }
     // Interrupted counts and unread rows give only a lower bound.
     let atLeast = (counting && stopped) || unreadRows || menuAtLeast || incompleteRows
     let notice: String
@@ -714,8 +840,11 @@ public enum AXTree {
     } else {
       notice = ""
     }
+    // The only match of a search is read whole beside its line: no note sends the caller to read it again. A cut in
+    // the lines of open surfaces is not that match's, so the note stays then.
+    let sole = filtering && !options.includeRoot && refs == 1 && headShort == 0 && clipped > headOver && !truncated && !menuTruncated
     func footer() -> String {
-      var text = ""
+      var text = shortened > 0 && !sole ? shortenedNote(shortened) : ""
       if omitted > 0 {
         text += "… \(atLeast ? "at least " : "")\(omitted) more element\(omitted == 1 ? "" : "s") not listed; \(counting ? "try skeleton" : "scroll, or use query or ref")\n"
       }
@@ -729,6 +858,7 @@ public enum AXTree {
         omitted += refs - last.refs
         refs = last.refs
         marks.removeLast(marks.count - last.marks)
+        clipped = last.clipped; shortened = last.shortened
         tail = footer()
       }
       // Only the root remains. Keep the reason when the detailed count will not fit.
@@ -743,7 +873,13 @@ public enum AXTree {
     // Offscreen rows do not compete with visible matches. Failed reads set truncated.
     let uniqueRef = refs == 1 && !truncated && !menuTruncated ? matchRef : nil
     return Result(text: out, refs: refs, truncated: truncated || menuTruncated, visited: visited + menuVisited, uniqueRef: uniqueRef,
-                  marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList)
+                  marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList,
+                  clipped: clipped, soleRef: sole ? lastRef : nil)
+  }
+
+  /// The line after a listing whose labels or values were cut at the listing width: how many, and how to read them.
+  static func shortenedNote(_ n: Int) -> String {
+    "… \(n) text\(n == 1 ? "" : "s") cut short; read one whole by ref, or all with full\n"
   }
 
   /// The skeleton: the root and each major container under it, indented by nesting, with how many elements an
@@ -751,8 +887,9 @@ public enum AXTree {
   /// are left out. The whole tree is walked (within the node limit, raw depth and deadline) but only containers get refs.
   /// Nil for a compact panel: no container under the root and at most `compactSkeleton` elements (Control Center),
   /// where a count alone gives nothing to act on and the ordinary read fits. No ref is given out then.
+  /// `shortened` counts the texts cut at the listing width in the lines the caller puts before this text.
   static func renderSkeleton<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, options: Options,
-                                          ref: (S.Element, NodeInfo) -> String) -> Result? {
+                                          shortened before: Int = 0, ref: (S.Element, NodeInfo) -> String) -> Result? {
     typealias Entry = SkeletonEntry<S.Element>
     var entries: [Entry] = []
     var visited = 1
@@ -822,17 +959,31 @@ public enum AXTree {
     let (t, a) = walk(root, rootInfo, raw: 0, level: 0, parentLabel: nil, inheritedClip: clip)
     entries[0].total = t; entries[0].actionable = a
     var out = "", refs = 0, marks: [(ref: String, frame: CGRect)] = [], left = 0, truncated = flags.stopped
+    var clipped = before, shortened = before
     let listedEntries = entries.enumerated().filter { $0.offset == 0 || $0.element.total > 0 }.map(\.element)
     if listedEntries.count == 1, !flags.stopped, (1...compactSkeleton).contains(t) { return nil }
     for en in listedEntries {
       if left > 0 { left += 1; continue }
       let r = ref(en.element, en.info)
-      let (l, clipped) = line(r, en.info, indent: en.level, window: options.windowFrame, counts: (en.total, en.actionable),
-                              refBytes: options.includeRoot && en.level == 0 ? maxBytes : nil)
-      if clipped { truncated = true }
+      // The container a ref read asked for is whole within the bytes, and with `full` so is every other one, in what
+      // is left once the closing note has its room.
+      let requested = options.includeRoot && en.level == 0
+      var text = LineText(requested: requested)
+      if requested || options.full {
+        text.label = nil; text.value = nil
+        text.room = requested ? maxBytes : max(0, maxBytes - out.utf8.count - 80)
+      }
+      var (l, short, over) = line(r, en.info, indent: en.level, window: options.windowFrame, counts: (en.total, en.actionable), text: text)
+      if over > 0, !requested {
+        // As in `render`: a text the bytes cut shows about what a plain listing would, or its line is left out.
+        let plain = line(r, en.info, indent: en.level, window: options.windowFrame, counts: (en.total, en.actionable))
+        if out.utf8.count + plain.text.utf8.count + 80 > maxBytes { (l, short, over) = plain }
+      }
+      if over > 0 { truncated = true }
       if options.includeRoot && l.utf8.count > maxBytes { left = 1; truncated = true; continue }
       if out.utf8.count + l.utf8.count + 80 > maxBytes, out.utf8.count > 0 { left = 1; truncated = true; continue }
       out += l; refs += 1
+      clipped += short + over; shortened += short
       if let f = en.info.frame { marks.append((r, f)) }
     }
     let body = out
@@ -841,7 +992,9 @@ public enum AXTree {
     else if flags.stopped { out += "… counts are partial: the walk stopped at the \(maxNodes)-element limit\n" }
     if flags.incompleteRows { truncated = true; out += "… counts are partial: row coverage unknown\n" }
     if options.includeRoot && out.utf8.count > maxBytes { out = body; truncated = true }
-    return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut)
+    if shortened > 0, !options.includeRoot || out.utf8.count + shortenedNote(shortened).utf8.count <= maxBytes { out += shortenedNote(shortened) }
+    return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: nil, marks: marks, timedOut: flags.timedOut,
+                  clipped: clipped)
   }
 
   /// Keep whole characters, even when a ref's byte limit falls inside a multi-byte value.
@@ -853,6 +1006,23 @@ public enum AXTree {
       remaining -= ch.utf8.count
       return remaining >= 0
     })
+  }
+
+  /// One element's label and value for a read of that element, in a form a caller can compare: as the app has them,
+  /// line breaks and quotes included, each whole up to `maxBytes`. A text that limit cut says how many of its UTF-8
+  /// bytes are left. A line of the tree cannot give this: it is one line, inside double quotes.
+  public static func elementText(label: String, value: String?, maxBytes: Int) -> JSON {
+    let shownLabel = bounded(label, bytes: maxBytes)
+    var j: JSON = ["label": shownLabel]
+    if shownLabel.utf8.count < label.utf8.count { j["labelLeft"] = label.utf8.count - shownLabel.utf8.count }
+    if let value {
+      let shown = bounded(value, bytes: maxBytes)
+      let left = value.utf8.count - shown.utf8.count
+      j["value"] = shown
+      j["valueTruncated"] = left > 0
+      if left > 0 { j["valueLeft"] = left }
+    }
+    return j
   }
 
   static func flattened(_ s: String) -> String {

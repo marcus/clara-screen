@@ -11,7 +11,7 @@ export type {
 } from './helper-port.ts'
 export { FOREGROUND_LEASE_MS, HELPER_PROTOCOL_VERSION, HELPER_SOCKET, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, refusalFromHelper, windowFromHelper } from './helper-port.ts'
 export type { AxMatchOptions, AxNode, AxQuery, AxSurface } from './ax-backend.ts'
-export { AX_CONTAINER_ROLES, AX_INTERACTIVE_ROLES, AxBackend, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
+export { AX_CONTAINER_ROLES, AX_INTERACTIVE_ROLES, AxBackend, countCutTexts, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
 export type { EventMode, EventOptions } from './event-backend.ts'
 export { EventBackend } from './event-backend.ts'
 export type { CdpLocated, CdpOptions, CdpQuery, CdpTarget, WebSocketFactory, WebSocketLike } from './cdp-backend.ts'

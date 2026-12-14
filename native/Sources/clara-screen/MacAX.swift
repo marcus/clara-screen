@@ -562,23 +562,21 @@ enum AX {
     }
   }
 
-  /// One element in full for a ref-scoped read: untruncated value (capped), selected text and both frames.
+  /// One element in full for a read of that element: its label and value as the app has them (each whole up to
+  /// `maxBytes`, with what is left when that cut one), selected text and both frames.
   static func elementJSON(_ e: AXUIElement, ref: String, window: CGRect, focused: AXUIElement?, maxBytes: Int) -> JSON? {
     guard var i = info(e) else { return nil }
     if let focused { i.focused = CFEqual(e, focused) }
-    var j: JSON = ["ref": ref, "role": i.role, "subrole": i.subrole, "label": AXTree.displayLabel(i),
+    var j: JSON = ["ref": ref, "role": i.role, "subrole": i.subrole,
                    "actions": i.actions.filter { !$0.hasPrefix("AXScrollToVisible") }.map(AXTree.shortAction),
                    "enabled": i.enabled, "focused": i.focused]
+    // A password field: its value and selection are never read.
+    let value = i.secure ? nil : string(attr(e, kAXValueAttribute)) ?? ""
+    j.merge(AXTree.elementText(label: AXTree.displayLabel(i), value: value, maxBytes: maxBytes)) { _, text in text }
     if i.secure {
-      // A password field: its value and selection are never read.
       j["secure"] = true
-    } else {
-      let full = string(attr(e, kAXValueAttribute)) ?? ""
-      j["value"] = AXTree.bounded(full, bytes: maxBytes)
-      j["valueTruncated"] = full.utf8.count > maxBytes
-      if let sel = attr(e, kAXSelectedTextAttribute) as? String, !sel.isEmpty {
-        j["selectedText"] = AXTree.bounded(sel, bytes: maxBytes)
-      }
+    } else if let sel = attr(e, kAXSelectedTextAttribute) as? String, !sel.isEmpty {
+      j["selectedText"] = AXTree.bounded(sel, bytes: maxBytes)
     }
     if let f = i.frame {
       j["frame"] = rectJSON(f)

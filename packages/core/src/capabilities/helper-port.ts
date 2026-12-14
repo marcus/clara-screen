@@ -276,6 +276,8 @@ export interface AxTreeOptions {
   exactName?: string
   ref?: string
   skeleton?: boolean
+  /** Every label and value whole instead of cut at the listing width. Refused for a helper whose hello lacks `capabilities.ax_full_text`. */
+  full?: boolean
   inline?: boolean
   fresh?: boolean
   maxBytes?: number
@@ -283,7 +285,12 @@ export interface AxTreeOptions {
   /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
   agent?: { id: string; name: string; colour?: string }
 }
-export interface AxTreeReply { text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number; raw: HelperReply }
+export interface AxTreeReply {
+  text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number
+  /** Labels and values the text shows only in part, when the helper counts them. */
+  clipped?: number
+  raw: HelperReply
+}
 export interface LeaseSetOptions {
   lease: string
   agent: Pick<Caller, 'id' | 'name' | 'colour'>
@@ -422,9 +429,18 @@ export class HelperClient {
 
   async axTree(options: AxTreeOptions): Promise<AxTreeReply> {
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
+    if (options.full) {
+      // A helper reads only the fields it knows. One from before `full` would answer with its cut lines as if they were whole.
+      const hello = await this.hello()
+      if (hello.capabilities?.ax_full_text !== true) {
+        throw new ScreenRefusal('unavailable', `the running Clara Screen helper${hello.helper_version ? ` (${hello.helper_version})` : ''} is older than full and would cut long labels and values all the same. Read one element by ref for its whole text, or update the app`, {
+          retryable: false, detail: { reason: 'full_unsupported', ...(hello.helper_version ? { helperVersion: hello.helper_version } : {}) },
+        })
+      }
+    }
     const reply = await this.request('ax_tree', defined({
       window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
-      skeleton: options.skeleton, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
+      skeleton: options.skeleton, full: options.full, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
     }))
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
@@ -432,6 +448,7 @@ export class HelperClient {
       text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated, window: Number(reply.window ?? options.window),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.unique_ref === 'string' && !truncated ? { uniqueRef: reply.unique_ref } : {}),
+      ...(typeof reply.clipped === 'number' ? { clipped: reply.clipped } : {}),
       raw: reply,
     }
   }

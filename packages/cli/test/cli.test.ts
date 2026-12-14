@@ -1712,6 +1712,111 @@ test('ax --ref forwards the byte budget and keeps a long value intact', async ()
   await rt.session.close()
 })
 
+/** A helper that reads `full`: its hello says so. The stock one stands for a helper from before that. */
+class WholeTextHelper extends ScriptedHelper {
+  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    const reply = await super.request(op, fields)
+    return op === 'hello' ? { ...reply, capabilities: { ax_full_text: true } } : reply
+  }
+}
+
+/** Two lines with double quotes: what a text editor holds, and what one line of a tree cannot show as it is. */
+const NOTE = 'The harbor ferry "Tern" leaves pier 4 at 07:15.\nAsk the deckhand for a "late return" stamp before six sharp'
+
+test('ax --full lists whole text on a helper that can, and is refused on one that would cut it all the same', async () => {
+  const call = toolCall(['ax'], { window: '11', query: 'ferry', full: true })
+  assert.deepEqual(call, { name: 'desktop_ax', args: { window: 11, query: 'ferry', full: true } })
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  assert.deepEqual(tool.inputSchema.properties.full, { type: 'boolean' })
+  assert.match(tool.description, /clipped counts those: read one by ref \(element has its label and value whole, line breaks and quotes kept\) or all with full/)
+  const help = (await run('help')).out
+  for (const words of ['[--full]', '--full lists every label and value whole, within --max-bytes', 'clipped counts those', '--ref e12 adds element']) assert.ok(help.includes(words), words)
+
+  const helper = new WholeTextHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const whole = `e2 AXTextArea "" value="${NOTE.replace(/\n/g, ' ').replace(/"/g, "'")}" menu`
+  helper.tree = () => ({ text: whole, refs: 1, truncated: false, clipped: 0 })
+  const reply = await callTool(rt, call.name, call.args) as Record<string, unknown>
+  assert.deepEqual([reply.text, 'clipped' in reply], [whole, false])
+  assert.deepEqual([helper.of('ax_tree')[0]!.full, helper.of('ax_tree')[0]!.query], [true, 'ferry'])
+  await callTool(rt, 'desktop_ax', { window: 11 })
+  assert.equal('full' in helper.of('ax_tree')[1]!, false, 'a plain read asks for nothing new')
+  // A batch step takes it too, and a slip of the key is named.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, full: true, skeleton: true } }] }) as { ok: boolean }
+  assert.equal(batch.ok, true)
+  assert.deepEqual([helper.of('ax_tree')[2]!.full, helper.of('ax_tree')[2]!.skeleton], [true, true])
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, ful: true }), (e: any) => e.code === 'bad_request' && e.detail.suggestions.ful === 'full')
+  rt.session.close()
+
+  // A helper from before full reads only the fields it knows: it would answer with its cut lines as if they were whole.
+  const old = new ScriptedHelper()
+  const oldRt = await createRuntime({ helper: old, policyPath: POLICY })
+  await assert.rejects(callTool(oldRt, call.name, call.args), (e: any) =>
+    e.code === 'unavailable' && e.retryable === false && e.detail.reason === 'full_unsupported' && e.detail.helperVersion === '1.0.0' && /by ref/.test(e.message))
+  assert.equal(old.of('ax_tree').length, 0, 'nothing was read: a cut reply never stands in for a whole one')
+  const step = await callTool(oldRt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, full: true } }] }) as { ok: boolean; results: { error?: { code: string; detail: { reason: string } } }[] }
+  assert.deepEqual([step.ok, step.results[0]!.error!.code, step.results[0]!.error!.detail.reason], [false, 'unavailable', 'full_unsupported'])
+  oldRt.session.close()
+})
+
+test('desktop_ax counts the texts a listing cut and gives a named element its text as the app has it', async () => {
+  const helper = new WholeTextHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const ax = async (args: object = {}) => await callTool(rt, 'desktop_ax', { window: 11, ...args }) as Record<string, any>
+  const listing = `e2 AXTextArea "" value="The harbor ferry 'Tern' leaves pier 4 at 07:15. Ask the deckh…" menu\n… 1 text cut short; read one whole by ref, or all with full\n`
+  helper.tree = () => ({ text: listing, refs: 1, truncated: false, clipped: 1 })
+  const cut = await ax()
+  assert.deepEqual([cut.text, cut.clipped, cut.truncated, 'element' in cut], [listing, 1, false, false], 'a cut text is not a truncated read')
+  helper.tree = () => ({ text: 'e3 AXButton "Save" press\n', refs: 1, truncated: false, clipped: 0 })
+  assert.equal('clipped' in await ax(), false, 'nothing cut, nothing said')
+
+  // A read by ref: the helper's element comes through as its text, without what the line already says.
+  const element = { ref: 'e2', role: 'AXTextArea', subrole: '', label: '', value: NOTE, valueTruncated: false, selectedText: 'Tern', actions: ['menu'], enabled: true, focused: true, frame: { x: 0, y: 32, width: 656, height: 384 } }
+  helper.tree = () => ({ text: `e2 AXTextArea "" value="${NOTE.replace(/\n/g, ' ').replace(/"/g, "'")}" menu focused\n`, refs: 1, truncated: false, clipped: 0, element })
+  const read = await ax({ ref: 'e2' })
+  assert.deepEqual(read.element, { ref: 'e2', role: 'AXTextArea', label: '', value: NOTE, selectedText: 'Tern' })
+  assert.deepEqual([read.element.value.includes('\n'), read.element.value.includes('"Tern"'), read.text.includes('"Tern"')], [true, true, false], 'the line flattens what the element keeps')
+  assert.equal(helper.of('ax_tree').at(-1)!.ref, 'e2')
+
+  const shaped = async (raw: unknown) => { helper.tree = () => ({ text: '', refs: 1, truncated: false, clipped: 0, element: raw }); return (await ax({ ref: 'e2' })).element }
+  // A static text's value is its name over again. A field's value is what it holds, even nothing, even its own name. A button's says nothing.
+  assert.deepEqual(await shaped({ ref: 'e4', role: 'AXStaticText', label: NOTE, value: NOTE, valueTruncated: false }), { ref: 'e4', role: 'AXStaticText', label: NOTE })
+  assert.deepEqual(await shaped({ ref: 'e5', role: 'AXTextField', label: 'Path', value: '', valueTruncated: false }), { ref: 'e5', role: 'AXTextField', label: 'Path', value: '' })
+  assert.deepEqual(await shaped({ ref: 'e5', role: 'AXTextField', label: 'Path', value: 'Path', valueTruncated: false }), { ref: 'e5', role: 'AXTextField', label: 'Path', value: 'Path' })
+  assert.deepEqual(await shaped({ ref: 'e6', role: 'AXButton', label: 'Save', value: '', valueTruncated: false }), { ref: 'e6', role: 'AXButton', label: 'Save' })
+  assert.deepEqual(await shaped({ ref: 'e7', role: 'AXCheckBox', label: 'Return trip', value: '1', valueTruncated: false }), { ref: 'e7', role: 'AXCheckBox', label: 'Return trip', value: '1' })
+  assert.deepEqual(await shaped({ ref: 'e8', role: 'AXTextField', subrole: 'AXSecureTextField', label: 'Passphrase', secure: true }), { ref: 'e8', role: 'AXTextField', label: 'Passphrase', secure: true })
+  // What maxBytes left out is said, in bytes. An older helper says only that it cut its value.
+  assert.deepEqual(await shaped({ ref: 'e2', role: 'AXTextArea', label: 'Notes', labelLeft: 12, value: 'The harbor', valueTruncated: true, valueLeft: 290 }), { ref: 'e2', role: 'AXTextArea', label: 'Notes', value: 'The harbor', labelLeft: 12, valueLeft: 290 })
+  assert.deepEqual(await shaped({ ref: 'e2', role: 'AXTextArea', label: '', value: 'The harbor', valueTruncated: true }), { ref: 'e2', role: 'AXTextArea', label: '', value: 'The harbor', valueLeft: null })
+  for (const raw of [undefined, 'e2', { role: 'AXButton' }, { ref: 'e2' }]) assert.equal(await shaped(raw), undefined)
+  rt.session.close()
+})
+
+test('an older helper has its cuts counted for it, and its ref read still names the element', async () => {
+  // Its hello has no ax_full_text and its replies no clipped: it cut a label at 80 characters and a value at 60.
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const text = [
+    `e1 AXStaticText "${'quay/'.repeat(16)}…"`,
+    `  e2 AXTextArea "" value="${'pier/'.repeat(12)}…" menu`,
+    'e3 AXMenuItem "Save As…" press',
+    `e4 AXStaticText "${'quay/'.repeat(15)}quay…"`,
+    `e5 AXTextField "Path" value="${'pier/'.repeat(16)}…"`,
+  ].join('\n')
+  helper.tree = () => ({ text, refs: 5, truncated: false })
+  const listing = await callTool(rt, 'desktop_ax', { window: 11 }) as Record<string, any>
+  assert.deepEqual([listing.clipped, listing.truncated, listing.text], [2, false, text], 'a label of 80 and a value of 60 that end in an ellipsis; a text with its own ellipsis is whole')
+  helper.tree = () => ({ text: 'e3 AXMenuItem "Save As…" press\n', refs: 1, truncated: false })
+  const whole = await callTool(rt, 'desktop_ax', { window: 11 }) as Record<string, any>
+  assert.equal('clipped' in whole, false)
+  // That helper already sent the element of a ref read. It comes through now.
+  helper.tree = () => ({ text: `e2 AXTextArea "" value="${NOTE.replace(/\n/g, ' ').replace(/"/g, "'")}" menu\n`, refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', subrole: '', label: '', actions: ['menu'], enabled: true, focused: false, value: NOTE, valueTruncated: false } })
+  const read = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2' }) as Record<string, any>
+  assert.deepEqual([read.element, 'clipped' in read], [{ ref: 'e2', role: 'AXTextArea', label: '', value: NOTE }, false])
+  rt.session.close()
+})
+
 test('desktop_ax surfaces a sheet parent without reusing its refs or claiming absence', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
