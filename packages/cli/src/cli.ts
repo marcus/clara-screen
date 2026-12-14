@@ -55,6 +55,8 @@ Commands
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
+         menu looks each name of --path up under the one before it and presses only the last. A name that is
+         missing or fits two items of one menu is refused with nothing pressed; the Apple menu is not walked
   act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]

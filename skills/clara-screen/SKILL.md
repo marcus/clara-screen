@@ -24,6 +24,12 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 On an app window, `desktop_ax` with `menubar: true` (CLI `--menubar`) reads the left-side main menu bar, including File and Edit.
 
+To choose a command, call `desktop_intent` with `verb: "menu"` and a `path` from the menu bar down, such as `"Format>Font>Bold"` (CLI `intent menu --path`). Each name is matched among the items of the one before it, so a title that repeats in another menu is not confused. Only the last item is pressed. A path that ends at a submenu opens it.
+
+A path that cannot be followed presses nothing and says where it stopped. A missing name lists the menu's items in `error.detail.available`. A name that fits two items of one menu is a `bad_request` with both in `error.detail.candidates`: press the one you mean with `desktop_act` and its ref. A disabled item is `needs_foreground` in the background, and `unavailable` when the app is already in front. The Apple menu is refused.
+
+Some menus add items only while they are open. A menu that lists nothing is opened to be read and closed again if the path fails. For one that lists only some of its items, end the path at the menu to open it, read it with `desktop_ax` (`menubar: true`, `fresh: true`, `ref` set to the item that opens it) and press the item you want by its ref.
+
 For right-side status items (`NSStatusItem` or tray icons), including apps with no windows, use Clara Screen directly. No System Events scripting is needed.
 
 1. Call `desktop_windows` with `app: "Window Server"` and find `title: "Menubar"` on the intended display.

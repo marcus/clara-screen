@@ -16,6 +16,7 @@ import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
+import { readMenuBar } from './menu-bar.ts'
 
 const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
 
@@ -512,11 +513,59 @@ test('the tree text parses into nodes and matching prefers exact labels', () => 
   assert.deepEqual(matchAxNodes(nodes, {}), [])
 })
 
-test('ax acts go through accessibility and the menu bar is walked one level at a time', async () => {
-  const bars = ['m1 AXMenuBarItem "File"\nm2 AXMenuBarItem "Edit"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n  m6 AXMenuItem "Print…"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
-  let reads = 0
+// A menu bar as the helper prints it whole. "Column" stands in two menus, and "Standard" twice in one.
+const BAR = [
+  'm1 AXMenuBarItem "Apple" cancel,press,pick',
+  '  m2 AXMenu "Apple" cancel',
+  '    m3 AXMenuItem "Restart…" cancel,press,pick',
+  'm10 AXMenuBarItem "File" cancel,press,pick',
+  '  m11 AXMenu "File" cancel',
+  '    m12 AXMenuItem "Print" [cmd+p] cancel,press,pick',
+  '    m13 AXMenuItem "Print…" [alt+cmd+p] cancel,press,pick',
+  '    m14 AXMenuItem "Export" cancel,press,pick',
+  '      m15 AXMenu "Export" cancel',
+  '        m16 AXMenuItem "PNG" cancel,press,pick',
+  '    m17 AXMenuItem "Export Timetable As..." cancel,press,pick',
+  '    m18 AXMenuItem "Export Fares As..." cancel,press,pick',
+  'm20 AXMenuBarItem "Insert" cancel,press,pick',
+  '  m21 AXMenu "Insert" cancel',
+  '    m22 AXMenuItem "Chart" cancel,press,pick',
+  '      m23 AXMenu "Chart" cancel',
+  '        m24 AXMenuItem "Column" cancel,press,pick',
+  '        m25 AXMenuItem "Line" cancel,press,pick',
+  'm30 AXMenuBarItem "Format" cancel,press,pick',
+  '  m31 AXMenu "Format" cancel',
+  '    m32 AXMenuItem "Cells…" [cmd+1] cancel,press,pick',
+  '    m33 AXMenuItem "Column" cancel,press,pick',
+  '      m34 AXMenu "Column" cancel',
+  '        m35 AXMenuItem "Width…" cancel,press,pick',
+  '        m36 AXMenuItem "AutoFit Selection" cancel,press,pick',
+  '    m37 AXMenuItem "Row Height" cancel,press,pick',
+  '      m38 AXMenu "Row Height" cancel',
+  '        m39 AXMenuItem "Standard" cancel,press,pick',
+  '        m40 AXMenuItem "Tall" cancel,press,pick',
+  '        m41 AXMenuItem "Standard" cancel,press,pick',
+].join('\n')
+
+/** A helper whose menu bar is `bar`, read level by level as the real one is. `open` holds the refs of the open menus. */
+const menuPort = (bar: string | (() => string) = BAR, act: (fields: Record<string, any>) => HelperReply = () => ({ method_used: 'ax' }), open: Set<string> = new Set()) =>
+  new MemoryHelper((op, fields) => op === 'ax_tree' ? readMenuBar(typeof bar === 'function' ? bar() : bar, fields, open) : op === 'act' ? act(fields) : {})
+/** The walk without its pauses. */
+const walker = (port: MemoryHelper) => Object.assign(new AxBackend(new HelperClient(port)), { menuSettleMs: 0 })
+const acts = (port: MemoryHelper) => port.of('act').map(a => `${a.act}:${a.target.ref}`)
+/** A menu path refused before its command: the code, and the whole detail. */
+const stopped = (code: string, detail: Record<string, unknown>, message?: RegExp) => (error: unknown) => {
+  const r = error as ScreenRefusal
+  assert.ok(r instanceof ScreenRefusal, String(error))
+  assert.equal(r.code, code)
+  assert.deepEqual(r.detail, detail)
+  if (message) assert.match(r.message, message)
+  return true
+}
+
+test('ax acts go through accessibility, and a menu path presses only its last item', async () => {
   const port = new MemoryHelper((op, fields) => {
-    if (op === 'ax_tree') return { text: fields.menubar ? bars[Math.min(reads++, 2)] : TREE, refs: 3, truncated: false, window: 11 }
+    if (op === 'ax_tree') return fields.menubar ? readMenuBar(BAR, fields) : { text: TREE, refs: 3, truncated: false, window: 11 }
     return { method_used: 'ax' }
   })
   const ax = new AxBackend(new HelperClient(port))
@@ -540,23 +589,175 @@ test('ax acts go through accessibility and the menu bar is walked one level at a
   ])
 
   port.calls = []
-  await ax.menu(11, ['File', 'Export', 'PNG'], 'L1')
-  assert.deepEqual(port.of('act').map(a => a.target.ref), ['m1', 'm5', 'm8'])
-  assert.deepEqual(port.of('ax_tree').map(t => [t.menubar, t.query, t.fresh ?? false]), [[true, 'File', false], [true, 'Export', true], [true, 'PNG', true]])
-  await assert.rejects(ax.menu(11, ['File', 'Missing']), (e: unknown) => refusal('stale_ref')(e) && (e as ScreenRefusal).detail?.missing === 'Missing')
+  await ax.menu(11, ['File', 'Export', 'PNG'], { lease: 'L1' })
+  assert.deepEqual(port.of('act'), [{ act: 'press', window: 11, target: { ref: 'm16' }, method: 'ax', lease: 'L1' }], 'File and Export are read, not pressed open')
+  assert.deepEqual(port.of('ax_tree').map(t => [t.menubar, t.ref ?? null, t.max_depth, t.fresh, t.query ?? null]),
+    [[true, null, 1, true, null], [true, 'm10', 2, true, null], [true, 'm14', 2, true, null]], 'one fresh read a level, and no search over the whole bar')
   await assert.rejects(ax.menu(11, []), refusal('bad_request'))
+  await assert.rejects(ax.menu(11, ['File', ' ']), refusal('bad_request'))
+  await assert.rejects(ax.menu(11, ['File', '...']), refusal('bad_request'))
 })
 
-test('a menu item the tree marks disabled is not pressed: the walk says it needs the app in front', async () => {
+test('a menu path looks each name up under the item before it, not over the whole menu bar', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  // "Column" is a kind of chart under Insert > Chart before it is a submenu of Format. Tree order must not decide.
+  await ax.menu(11, ['Format', 'Column', 'AutoFit Selection'])
+  assert.deepEqual(acts(port), ['press:m36'])
+  port.calls = []
+  await ax.menu(11, ['Insert', 'Chart', 'Column'])
+  assert.deepEqual(acts(port), ['press:m24'])
+
+  // The first name is a menu of the bar: an item further down is not found for it.
+  port.calls = []
+  const path = ['AutoFit Selection']
+  await assert.rejects(ax.menu(11, path), stopped('stale_ref', { reason: 'missing', path, index: 0, found: [], missing: 'AutoFit Selection', available: ['File', 'Insert', 'Format'], pressed: false },
+    /^no menu item "AutoFit Selection" in the menu bar; it has File, Insert, Format\. Nothing was pressed\.$/))
+  assert.deepEqual(acts(port), [])
+})
+
+test('a name that fits two items of one menu is refused with both, and nothing is pressed', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const twice = ['Format', 'Row Height', 'Standard']
+  await assert.rejects(ax.menu(11, twice), (error: unknown) => stopped('bad_request', {
+    reason: 'ambiguous', path: twice, index: 2, found: ['Format', 'Row Height'], pressed: false,
+    candidates: [{ ref: 'm39', label: 'Standard', position: 1 }, { ref: 'm41', label: 'Standard', position: 3 }],
+  }, /^"Standard" fits 2 items of Format > Row Height: "Standard" \(item 1\), "Standard" \(item 3\); name one in full, or press it by ref\. Nothing was pressed\.$/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  // The looser match is refused the same way when it fits more than one.
+  const loose = ['File', 'as...']
+  await assert.rejects(ax.menu(11, loose), stopped('bad_request', {
+    reason: 'ambiguous', path: loose, index: 1, found: ['File'], pressed: false,
+    candidates: [{ ref: 'm17', label: 'Export Timetable As...', position: 4 }, { ref: 'm18', label: 'Export Fares As...', position: 5 }],
+  }))
+  assert.deepEqual(acts(port), [])
+})
+
+test('a name missing halfway down a menu path presses nothing and says what the menu has', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const typo = ['Format', 'Colunm', 'Width…']
+  await assert.rejects(ax.menu(11, typo), stopped('stale_ref', { reason: 'missing', path: typo, index: 1, found: ['Format'], missing: 'Colunm', available: ['Cells…', 'Column', 'Row Height'], pressed: false },
+    /^no menu item "Colunm" in Format; it has Cells…, Column, Row Height\. Nothing was pressed\.$/))
+  // A path that goes on past a command.
+  const past = ['format', 'cells', 'Border']
+  await assert.rejects(ax.menu(11, past), stopped('stale_ref', { reason: 'missing', path: past, index: 2, found: ['Format', 'Cells…'], missing: 'Border', available: [], pressed: false },
+    /^no menu item "Border" in Format > Cells…: "Cells…" has no submenu\. Nothing was pressed\.$/))
+  assert.deepEqual(acts(port), [])
+})
+
+test('a menu title is matched whole first, then without an ellipsis at its end, then loosely', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const choose = async (...path: string[]) => { port.calls = []; await ax.menu(11, path); return acts(port) }
+  assert.deepEqual(await choose('File', 'Print'), ['press:m12'], 'the item named so, not the one with an ellipsis after it')
+  assert.deepEqual(await choose('File', 'Print…'), ['press:m13'])
+  assert.deepEqual(await choose('file', ' print... '), ['press:m13'], 'case and space do not matter, and three dots are an ellipsis')
+  assert.deepEqual(await choose('Format', 'Cells'), ['press:m32'], 'the ellipsis can be left out when no item goes without one')
+  assert.deepEqual(await choose('Format', 'Column', 'Width...'), ['press:m35'])
+  assert.deepEqual(await choose('File', 'Export'), ['press:m14'], 'a whole title is not taken for the longer ones that contain it')
+  assert.deepEqual(await choose('File', 'Fares'), ['press:m18'], 'with no whole title, the one item that contains the words')
+})
+
+test('a disabled item on a menu path is not pressed, and the refusal names that item', async () => {
   const nodes = parseAxText('m1 AXMenuBarItem "File"\n  m7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled\n  m8 AXMenuItem "Open" press\n  m9 AXTextField "State" value="disabled" press')
   assert.deepEqual(nodes.map(n => n.disabled ?? false), [false, true, false, false], 'the flag is a bare word, not a value that says so')
-  const port = new MemoryHelper((op, fields) => op === 'ax_tree' ? { text: fields.query === 'File' ? 'm1 AXMenuBarItem "File"' : '  m7 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick disabled', refs: 1, truncated: false, window: 11 } : { method_used: 'ax' })
-  const ax = new AxBackend(new HelperClient(port))
-  await assert.rejects(ax.menu(11, ['File', 'Duplicate'], 'L1'), (e: unknown) => {
-    const r = e as ScreenRefusal
-    return refusal('needs_foreground')(e) && r.retryable === true && r.detail?.reason === 'disabled' && r.detail?.item === 'Duplicate' && /File > Duplicate/.test(r.message)
-  })
-  assert.deepEqual(port.of('act').map(a => a.target.ref), ['m1'], 'the disabled item itself was never pressed')
+
+  // The last item is disabled. The "Column" under Insert > Chart is not, and is not what the path means.
+  const path = ['Format', 'Column', 'Width…']
+  const leaf = menuPort(BAR.replace('"Width…" cancel,press,pick', '"Width…" cancel,press,pick disabled'))
+  await assert.rejects(walker(leaf).menu(11, path, { lease: 'L1' }), (error: unknown) => stopped('needs_foreground', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', pressed: false },
+    /^menu item "Format > Column > Width…" is disabled; an app in the background disables some of its menu items\. Nothing was pressed\.$/)(error)
+    && (error as ScreenRefusal).retryable === true)
+  assert.deepEqual(acts(leaf), [], 'neither the disabled item nor the menus above it')
+
+  // A disabled submenu stops the path there: nothing under it is read.
+  const middle = menuPort(BAR.replace('m33 AXMenuItem "Column" cancel,press,pick', 'm33 AXMenuItem "Column" cancel,press,pick disabled'))
+  await assert.rejects(walker(middle).menu(11, path), stopped('needs_foreground', { reason: 'disabled', path, index: 1, found: ['Format'], item: 'Column', pressed: false }, /^menu item "Format > Column" is disabled/))
+  assert.equal(middle.of('ax_tree').some(t => t.ref === 'm33'), false)
+  assert.deepEqual(acts(middle), [])
+
+  // Walked with the app in front, a disabled item is the app's own state: bringing it forward again changes nothing.
+  await assert.rejects(walker(leaf).menu(11, path, { front: true }), (error: unknown) => stopped('unavailable', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', front: true, pressed: false },
+    /^menu item "Format > Column > Width…" is disabled with the app in front, so that is the app's own state/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual(acts(leaf), [])
+})
+
+test('a menu that lists nothing until it opens is opened to be read, and closed again when the path fails', async () => {
+  // File > Open Recent is filled only when it opens. An open menu has a size, a closed one has none.
+  const scene = (opens = true, fails?: ScreenRefusal) => {
+    const state = { filled: false }, open = new Set<string>()
+    const bar = () => [
+      'm1 AXMenuBarItem "File" cancel,press,pick',
+      '  m2 AXMenu "File" cancel',
+      '    m3 AXMenuItem "Open Recent" cancel,press,pick',
+      '      m4 AXMenu "Open Recent" cancel',
+      ...(state.filled ? ['        m5 AXMenuItem "timetable.txt" cancel,press,pick', '        m6 AXMenuItem "Clear Menu" cancel,press,pick'] : []),
+    ].join('\n')
+    const port = menuPort(bar, f => {
+      if (f.act === 'press' && f.target.ref === 'm3' && opens) { state.filled = true; open.add('m2').add('m4') }
+      if (f.act === 'press' && f.target.ref === 'm3' && fails) throw fails
+      if ((f.act === 'press' && f.target.ref === 'm5') || (f.act === 'action' && f.name === 'cancel' && f.target.ref === 'm2')) open.clear()
+      return { method_used: 'ax' }
+    }, open)
+    return { port, ax: walker(port), open }
+  }
+
+  const found = scene()
+  await found.ax.menu(11, ['File', 'Open Recent', 'timetable.txt'], { lease: 'L1' })
+  assert.deepEqual(found.port.of('act').map(a => [a.act, a.target.ref, a.lease]), [['press', 'm3', 'L1'], ['press', 'm5', 'L1']], 'the submenu is opened, then its item is pressed')
+
+  const missing = scene(), path = ['File', 'Open Recent', 'fares.txt']
+  await assert.rejects(missing.ax.menu(11, path, { lease: 'L1' }), stopped('stale_ref', {
+    reason: 'missing', path, index: 2, found: ['File', 'Open Recent'], missing: 'fares.txt', available: ['timetable.txt', 'Clear Menu'], pressed: false, opened: ['File > Open Recent'], closed: true,
+  }, /^no menu item "fares\.txt" in File > Open Recent; it has timetable\.txt, Clear Menu\. No command was pressed\. File > Open Recent was opened to be read and is closed again\.$/))
+  assert.deepEqual(missing.port.of('act').map(a => [a.act, a.target.ref, a.name ?? null, a.lease]), [['press', 'm3', null, 'L1'], ['action', 'm2', 'cancel', 'L1']], 'cancel on the menu under File takes the submenu with it')
+  assert.equal(missing.open.size, 0, 'no menu is left open')
+
+  // In the background a press can open nothing. With the app in front the same is a missing item.
+  const shut = scene(false)
+  await assert.rejects(shut.ax.menu(11, path), (error: unknown) => stopped('needs_foreground', { reason: 'empty', path, index: 2, found: ['File', 'Open Recent'], pressed: false, opened: ['File > Open Recent'], closed: true },
+    /^File > Open Recent lists no items, opened or closed; an app in the background does not always fill its menus\./)(error) && (error as ScreenRefusal).retryable === true)
+  assert.deepEqual(acts(shut.port), ['press:m3'], 'nothing reads open, so nothing is cancelled')
+  await assert.rejects(scene(false).ax.menu(11, path, { front: true }), stopped('stale_ref', { reason: 'missing', path, index: 2, found: ['File', 'Open Recent'], missing: 'fares.txt', available: [], pressed: false, opened: ['File > Open Recent'], closed: true }))
+
+  // A press that is refused opened nothing: its refusal is passed on as it came, and there is nothing to cancel.
+  const refused = scene(false, new ScreenRefusal('policy_denied', 'not allowed here'))
+  await assert.rejects(refused.ax.menu(11, path), (error: unknown) => refusal('policy_denied')(error)
+    && (error as ScreenRefusal).message === 'not allowed here' && (error as ScreenRefusal).detail === undefined)
+  assert.deepEqual(acts(refused.port), ['press:m3'])
+  // A press that fails after its menu came up: the menu is cancelled, and the failure says so.
+  const late = scene(true, new ScreenRefusal('timeout', 'no answer in time'))
+  await assert.rejects(late.ax.menu(11, path), stopped('timeout', { opened: ['File > Open Recent'], closed: true },
+    /^no answer in time \(File > Open Recent was opened to be read and is closed again\)$/))
+  assert.deepEqual(acts(late.port), ['press:m3', 'action:m2'])
+  assert.equal(late.open.size, 0, 'no menu is left open')
+
+  // A first read can be what makes the app fill a menu. It is read once more before anything is opened.
+  let reads = 0
+  const slow = menuPort(() => ['m1 AXMenuBarItem "File"', '  m2 AXMenu "File"', '    m3 AXMenuItem "Open Recent"', '      m4 AXMenu "Open Recent"', ...(reads++ >= 3 ? ['        m5 AXMenuItem "timetable.txt"'] : [])].join('\n'))
+  await walker(slow).menu(11, ['File', 'Open Recent', 'timetable.txt'])
+  assert.deepEqual(acts(slow), ['press:m5'])
+})
+
+test('a menu path does not go into the Apple menu, and a menu too long to list is not guessed at', async () => {
+  const port = menuPort()
+  const ax = walker(port)
+  const apple = ['apple', 'Restart…']
+  await assert.rejects(ax.menu(11, apple), (error: unknown) => stopped('bad_request', { reason: 'apple_menu', path: apple, index: 0, found: [], pressed: false }, /^the Apple menu is the Mac's, not this app's/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual(port.of('ax_tree').map(t => t.ref ?? null), [null], 'the bar was read, and nothing under the Apple menu')
+  // Its items are not found from the bar either, and it is not offered as a menu.
+  await assert.rejects(ax.menu(11, ['Restart…']), (error: unknown) => refusal('stale_ref')(error) && !String((error as ScreenRefusal).detail?.available).includes('Apple'))
+  assert.deepEqual(acts(port), [])
+
+  // The helper cut the read of Format short: a second "Column" could be in what it left out.
+  const long = new MemoryHelper((op, fields) => op === 'ax_tree' ? { ...readMenuBar(BAR, fields), truncated: fields.ref === 'm30' } : { method_used: 'ax' })
+  const path = ['Format', 'Column', 'Width…']
+  await assert.rejects(walker(long).menu(11, path), stopped('bad_request', { reason: 'truncated', path, index: 1, found: ['Format'], pressed: false }, /^Format has more items than one read lists/))
+  assert.deepEqual(acts(long), [])
 })
 
 test('helper-backed health reflects grants, the lock screen and a missing helper', async () => {

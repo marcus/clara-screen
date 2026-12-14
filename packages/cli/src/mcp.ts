@@ -158,7 +158,7 @@ export const TOOLS: readonly ToolDef[] = [
         ...VLA_CONTROLS, expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
         intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
         text: { type: 'string', description: 'set_field: the text to put in the field.' },
-        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Menu items from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG".' },
+        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'menu: items from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG". Each name is looked up among the items of the one before it: the whole title first (case and a trailing ellipsis aside), then a title that contains it. Only the last item is pressed, so a path that ends at a submenu opens it. A name that is missing or fits two items of one menu is refused with nothing pressed: error.detail has found, available or candidates (with refs to press), and pressed false. A disabled item is needs_foreground in the background and unavailable with the app in front. The Apple menu is not walked.' },
         targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
         container: TARGET,
         strategy: { type: 'string', enum: [...STRATEGIES] },

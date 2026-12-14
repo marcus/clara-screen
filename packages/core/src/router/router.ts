@@ -106,9 +106,11 @@ export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
- * pre-delivery refusal makes another route safe while checking a mutation. */
+ * pre-delivery refusal makes another route safe while checking a mutation. A menu path that stopped before its
+ * command says so itself (detail.pressed false). */
 function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.ok) return true
+  if (outcome.detail?.pressed === false) return false
   if (outcome.code === 'not_found') return !!outcome.detail
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
   if (outcome.detail?.helper && outcome.retryable === true) return false
@@ -526,11 +528,12 @@ export class IntentRouter {
   private menuRoutes(intent: MenuIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, path } = intent, r = this.registry
     const explicit = intent.strategy === 'vla'
+    const lease = ctx.lease ? { lease: ctx.lease } : {}
     return {
       ax: {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax'),
-        run: async () => this.acted(await r.ax!.menu(window, path, ctx.lease), { path }),
+        run: async () => this.acted(await r.ax!.menu(window, path, lease), { path }),
       },
       vla: {
         step: 'vla',
@@ -559,11 +562,12 @@ export class IntentRouter {
           let focusRestored: boolean | undefined
           try {
             await this.sleep(this.options.focusSettleMs ?? 150)
-            try { outcome = this.acted(await r.ax!.menu(window, path, ctx.lease), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
+            // The same walk as the ax route, told that the app is in front: an item still disabled is then the app's own state.
+            try { outcome = this.acted(await r.ax!.menu(window, path, { ...lease, front: true }), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
             catch (thrown) {
-              const missing = thrown instanceof ScreenRefusal && thrown.code === 'stale_ref' ? thrown.detail?.missing : undefined
-              if (typeof missing !== 'string') throw thrown
-              outcome = notFound(`menu item "${missing}"`)
+              // With the app in front a missing item is not there. The walk's own words say what the menu has instead.
+              if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'stale_ref' || typeof thrown.detail?.missing !== 'string') throw thrown
+              outcome = fail('not_found', thrown.message, { detail: thrown.detail })
             }
           } finally {
             // Whatever the walk came to, the app that was in front gets its place back.

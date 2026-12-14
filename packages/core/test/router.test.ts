@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
+import { readMenuBar } from './menu-bar.ts'
 import { pointerModel } from './pointer-model.ts'
 import { Leases } from '../src/leases.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
@@ -42,8 +43,8 @@ class Desktop implements HelperPort {
     { window: NAMELESS, pid: 5, bundle: '', app: 'tool', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
   ]
   tree: string | ((window: number) => string) = TREE
-  menubar: string[] | (() => string) = ['m1 AXMenuBarItem "File"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
-  private menuReads = 0
+  /** The app's whole menu bar, as the helper prints it. A function is asked at every read. */
+  menubar: string | (() => string) = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Export"\n      m6 AXMenu "Export"\n        m8 AXMenuItem "PNG"'
   /** Decides each act: return a reply, or throw a refusal. */
   onAct: (fields: Record<string, any>) => HelperReply = fields => ({ method_used: fields.method ?? 'auto' })
   /** Decides each lease the helper is told about: return a reply, or throw a refusal (a person saying no to the foreground). */
@@ -64,7 +65,9 @@ class Desktop implements HelperPort {
       case 'hello': return this.hello
       case 'windows': if (this.hello.locked) throw new ScreenRefusal('locked', 'the screen is locked or asleep'); return { windows: this.windows }
       case 'ax_tree': {
-        const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar[Math.min(this.menuReads++, this.menubar.length - 1)]!) : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
+        const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar) : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
+        // A menu path reads the bar a level at a time: its own items, then what is under one of them.
+        if (f.menubar && (f.ref !== undefined || f.max_depth !== undefined)) return { ...readMenuBar(text, f), generation: 1 }
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
         return { text: lines.join('\n'), refs: lines.length, truncated: false, window: f.window, generation: 1 }
@@ -361,7 +364,8 @@ test('menu walks the menu bar by accessibility, hands page menus to the model, a
   const a = setup()
   const viaAx = await a.router.menu(MAIL, ['File', 'Export', 'PNG'])
   assert.deepEqual([viaAx.ok, viaAx.backendUsed, viaAx.triedBackends], [true, 'ax', ['ax']])
-  assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.target.ref, x.method]), [['press', 'm1', 'ax'], ['press', 'm5', 'ax'], ['press', 'm8', 'ax']])
+  assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.target.ref, x.method]), [['press', 'm8', 'ax']], 'the path is read down to its last item, and only that is pressed')
+  assert.deepEqual(viaAx.detail, { methodUsed: 'ax', path: ['File', 'Export', 'PNG'] })
 
   // Accessibility presses do nothing until the app is in front. For a native window the model is passed over (it
   // cannot see the menu bar), and the foreground route brings the window forward and walks the bar again.
@@ -377,24 +381,85 @@ test('menu walks the menu bar by accessibility, hands page menus to the model, a
   assert.deepEqual([viaForeground.ok, viaForeground.backendUsed, viaForeground.triedBackends], [true, 'foreground', ['ax', 'foreground']])
   assert.match(viaForeground.skipped[0]!.reason, /menu bar/)
   assert.equal(healthy.model.instructions.length, 0)
-  assert.deepEqual(b.desktop.of('act').map(x => [x.act, x.method, x.target?.ref ?? null]), [['press', 'ax', 'm1'], ['focus', 'foreground', null], ['press', 'ax', 'm1'], ['press', 'ax', 'm5'], ['press', 'ax', 'm8']])
+  assert.deepEqual(b.desktop.of('act').map(x => [x.act, x.method, x.target?.ref ?? null]), [['press', 'ax', 'm8'], ['focus', 'foreground', null], ['press', 'ax', 'm8']])
 
   // A page's own nested menu: one instruction per level over one connection.
   const page = fakePage()
   const c = setup({ vla: healthy.vla, page: page.cdp })
-  c.desktop.menubar = ['m1 AXMenuBarItem "Chrome"']
+  c.desktop.menubar = 'm1 AXMenuBarItem "Chrome"'
   const viaModel = await c.router.menu(MAIL, ['File', 'Export', 'PNG'])
   assert.deepEqual([viaModel.ok, viaModel.backendUsed, viaModel.triedBackends], [true, 'vla', ['ax', 'vla']])
   assert.deepEqual(healthy.model.instructions, ['Click "File" in the menu bar', 'Click "Export" in the menu', 'Click "PNG" in the menu'])
   assert.equal(healthy.model.connections, 2, 'one health probe, then one connection for the whole path')
   assert.equal(viaModel.attempts[0]!.code, 'stale_ref')
 
-  // With the model offline the same intent goes on to the foreground and reports the missing item.
+  // With the model offline the same intent goes on to the foreground and reports the missing item, in the walk's
+  // own words: what the menu bar has instead, and that nothing was pressed.
   const d = setup({ vla: pointerModel({ down: true }).vla, page: fakePage().cdp })
-  d.desktop.menubar = ['m1 AXMenuBarItem "Chrome"']
+  d.desktop.menubar = 'm1 AXMenuBarItem "Chrome"'
   const missing = await d.router.menu(MAIL, ['File', 'Export'])
   assert.deepEqual([missing.ok, missing.triedBackends, missing.error?.code], [false, ['ax', 'foreground'], 'not_found'])
   assert.deepEqual(missing.skipped.map(s => s.backend), ['vla'])
+  assert.equal(missing.error?.message, 'no menu item "File" in the menu bar; it has Chrome. Nothing was pressed.')
+  assert.deepEqual(missing.error?.detail, { reason: 'missing', path: ['File', 'Export'], index: 0, found: [], missing: 'File', available: ['Chrome'], pressed: false })
+  assert.deepEqual(d.desktop.acts(), ['focus:foreground'], 'the app came forward to look again, and no menu item was pressed')
+})
+
+test('a menu path is resolved under each parent on every route, and a name that fits two items ends the intent', async () => {
+  // "Column" is a kind of chart under Insert before it is a submenu of Format, and Format > Row Height has "Standard" twice.
+  const bar = (disabled = false) => [
+    'm1 AXMenuBarItem "Apple"', '  m2 AXMenu "Apple"', '    m3 AXMenuItem "Restart…"',
+    'm10 AXMenuBarItem "Insert"', '  m11 AXMenu "Insert"', '    m12 AXMenuItem "Chart"', '      m13 AXMenu "Chart"', '        m14 AXMenuItem "Column"',
+    'm20 AXMenuBarItem "Format"', '  m21 AXMenu "Format"', '    m22 AXMenuItem "Column"', '      m23 AXMenu "Column"', `        m24 AXMenuItem "AutoFit Selection"${disabled ? ' disabled' : ''}`,
+    '    m25 AXMenuItem "Row Height"', '      m26 AXMenu "Row Height"', '        m27 AXMenuItem "Standard"', '        m28 AXMenuItem "Standard"',
+  ].join('\n')
+  const path = ['Format', 'Column', 'AutoFit Selection']
+  const refs = (desktop: Desktop) => desktop.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
+
+  const a = setup()
+  a.desktop.menubar = bar()
+  assert.equal((await a.router.menu(MAIL, path)).backendUsed, 'ax')
+  assert.deepEqual(refs(a.desktop), ['press:ax:m24'], 'not the Column under Insert > Chart, and no menu pressed open on the way')
+
+  // Disabled in the background: the refusal names the item the path means, and the foreground route presses that same one.
+  const b = setup()
+  let forward = false
+  b.desktop.menubar = () => bar(!forward)
+  b.desktop.onAct = f => { if (f.act === 'focus') forward = true; return { method_used: f.method, ...(f.act === 'focus' ? { took_focus: true } : {}) } }
+  const recovered = await b.router.menu(MAIL, path)
+  assert.deepEqual([recovered.ok, recovered.backendUsed, recovered.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+  assert.deepEqual([recovered.attempts[0]!.code, recovered.attempts[0]!.message], ['needs_foreground', 'menu item "Format > Column > AutoFit Selection" is disabled; an app in the background disables some of its menu items. Nothing was pressed.'])
+  assert.deepEqual(refs(b.desktop), [`focus:foreground:${MAIL}`, 'press:ax:m24'])
+
+  // Two items of one menu fit the name. The request is what is wrong, so nothing comes forward to try again.
+  const c = setup()
+  c.desktop.menubar = bar()
+  const twice = await c.router.menu(MAIL, ['Format', 'Row Height', 'Standard'])
+  assert.deepEqual([twice.ok, twice.triedBackends, twice.error?.code, twice.error?.retryable, twice.error?.detail?.reason], [false, ['ax'], 'bad_request', false, 'ambiguous'])
+  assert.deepEqual(twice.error?.detail?.candidates, [{ ref: 'm27', label: 'Standard', position: 1 }, { ref: 'm28', label: 'Standard', position: 2 }])
+  assert.deepEqual(refs(c.desktop), [])
+
+  // The Apple menu ends the intent the same way, on the foreground route as well.
+  for (const strategy of ['auto', 'foreground'] as const) {
+    const d = setup()
+    d.desktop.menubar = bar()
+    const apple = await d.router.menu(MAIL, ['Apple', 'Restart…'], { strategy })
+    assert.deepEqual([apple.ok, apple.error?.code, apple.error?.detail?.reason, apple.error?.detail?.pressed], [false, 'bad_request', 'apple_menu', false])
+    assert.deepEqual(d.desktop.of('act').filter(x => x.act !== 'focus'), [])
+    assert.equal(d.desktop.of('ax_tree').some(t => t.ref !== undefined), false, 'nothing under the Apple menu was read')
+  }
+
+  // A path that stopped before its command delivered nothing, so a postcondition is not checked for it and the next
+  // route may still try.
+  const e = setup()
+  e.desktop.menubar = bar()
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  const typo = await e.router.run({ verb: 'menu', window: MAIL, path: ['Format', 'Colunm', 'AutoFit Selection'] }, { verify })
+  assert.deepEqual([typo.ok, typo.triedBackends, typo.error?.code, typo.verification], [false, ['ax', 'foreground'], 'not_found', undefined])
+  assert.equal(typo.error?.message, 'no menu item "Colunm" in Format; it has Column, Row Height. Nothing was pressed.')
+  assert.equal(checks, 0)
+  assert.deepEqual(refs(e.desktop), [`focus:foreground:${MAIL}`])
 })
 
 test('a menu item disabled in the background is recovered by bringing the app forward and walking the menu bar again', async () => {
@@ -426,9 +491,9 @@ test('a menu item disabled in the background is recovered by bringing the app fo
     assert.deepEqual([result.attempts[0]!.ok, result.attempts[0]!.code], [false, flagged ? 'needs_foreground' : 'unavailable'])
     assert.deepEqual(result.skipped.map(s => s.backend), ['vla'], 'a pointer model cannot see the menu bar of a native window')
     assert.deepEqual(acts(), [
-      'press:ax:m1', ...(flagged ? [] : ['press:ax:m5']),
-      `focus:foreground:${MAIL}`, 'press:ax:m1', 'press:ax:m5', `focus:foreground:${NOTES}`,
-    ], 'forward, the same accessibility walk, then the app that was in front gets its place back')
+      ...(flagged ? [] : ['press:ax:m5']),
+      `focus:foreground:${MAIL}`, 'press:ax:m5', `focus:foreground:${NOTES}`,
+    ], 'forward, the same accessibility walk, then the app that was in front gets its place back: File itself is never pressed open')
     assert.ok(desktop.of('act').every(a => a.act !== 'click' && a.target?.point === undefined), 'the menu bar is never clicked at a window point')
     assert.deepEqual(result.detail, { methodUsed: 'ax', path: ['File', 'Duplicate'], focused: true, focusRestored: true })
     assert.equal(state.active, false, 'Mail is behind Notes again')
@@ -443,7 +508,7 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   const pinned = scene(true)
   const refused = await pinned.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'], strategy: 'ax' })
   assert.deepEqual([refused.ok, refused.error?.code, refused.error?.detail?.reason], [false, 'needs_foreground', 'disabled'])
-  assert.deepEqual(pinned.acts(), ['press:ax:m1'], 'nothing came forward')
+  assert.deepEqual(pinned.acts(), [], 'nothing came forward, and nothing was pressed')
 
   // While the person is working the foreground is not ours to take: no focus is sent at all.
   const busy = scene(true)
@@ -455,11 +520,14 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   assert.deepEqual([denied.ok, denied.error?.code], [false, 'user_active'])
   assert.ok(waiting.desktop.of('act').every(a => a.act !== 'focus'))
 
-  // An item that stays disabled in front as well (nothing is selected): the failure is reported, and focus still goes back.
+  // An item that stays disabled in front as well (nothing is selected): that is the app's own state, so the answer is
+  // no longer that it needs the foreground. Nothing is pressed, and focus still goes back.
   const stuck = scene(true, false)
   const still = await stuck.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'] })
-  assert.deepEqual([still.ok, still.error?.code, still.triedBackends], [false, 'needs_foreground', ['ax', 'foreground']])
-  assert.deepEqual(stuck.acts().slice(-2), ['press:ax:m1', `focus:foreground:${NOTES}`])
+  assert.deepEqual([still.ok, still.error?.code, still.error?.retryable, still.triedBackends], [false, 'unavailable', false, ['ax', 'foreground']])
+  assert.match(still.error!.message, /^menu item "File > Duplicate" is disabled with the app in front/)
+  assert.deepEqual(still.error?.detail, { reason: 'disabled', path: ['File', 'Duplicate'], index: 1, found: ['File'], item: 'Duplicate', front: true, pressed: false })
+  assert.deepEqual(stuck.acts(), [`focus:foreground:${MAIL}`, `focus:foreground:${NOTES}`])
   assert.equal(stuck.state.active, false)
 
   // With the target's own app already in front there is nothing to put back.

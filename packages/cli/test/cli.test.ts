@@ -12,6 +12,7 @@ import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
+import { readMenuBar } from '../../core/test/menu-bar.ts'
 import { pointerModel } from '../../core/test/pointer-model.ts'
 import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
@@ -1213,10 +1214,16 @@ test('batch accepts the CLI menu path and refuses ambiguous intent names before 
   const menu = { tool: 'desktop_intent', args: { window: 11, verb: 'menu', path: 'File > Delete', strategy: 'ax' } }
   await assert.rejects(callTool(rt, 'desktop_batch', { steps: [menu, { ...menu, args: { ...menu.args, intent: 'click' } }] }), /conflicting verb/)
   assert.equal(helper.of('act').length, 0)
-  helper.tree = () => ({ text: 'e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Delete"', refs: 2 })
+  helper.tree = fields => readMenuBar('e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Delete"\ne3 AXMenuBarItem "Edit"\n  e4 AXMenuItem "Delete"', fields)
   const result = await callTool(rt, 'desktop_batch', { steps: [menu] }) as { ok: boolean }
   assert.equal(result.ok, true)
-  assert.deepEqual(helper.of('act').map(f => f.target.ref), ['e1', 'e2'])
+  assert.deepEqual(helper.of('act').map(f => f.target.ref), ['e2'], 'File is read, not pressed open')
+  // The second name is looked up under the first: Edit has its own Delete.
+  await callTool(rt, 'desktop_batch', { steps: [{ ...menu, args: { ...menu.args, path: 'Edit>Delete' } }] })
+  assert.equal(helper.of('act').at(-1)!.target.ref, 'e4')
+  const typo = await callTool(rt, 'desktop_intent', { ...menu.args, path: 'Edit > Dlete' }) as { ok: boolean; error: { code: string; message: string; detail: Record<string, unknown> } }
+  assert.deepEqual([typo.ok, typo.error.code, typo.error.message, typo.error.detail.available], [false, 'stale_ref', 'no menu item "Dlete" in Edit; it has Delete. Nothing was pressed.', ['Delete']])
+  assert.equal(helper.of('act').length, 2, 'a name that is not there presses nothing')
   const help = (await run('help')).out
   for (const term of ['desktop_intent', 'desktop_ax', 'native drag needs --method foreground', 'Drink\\tPrice', 'unverified']) assert.ok(help.includes(term), term)
   rt.session.close()
