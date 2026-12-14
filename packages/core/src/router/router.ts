@@ -103,7 +103,7 @@ export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
     { retryable: false, detail: { methodUsed: result.methodUsed, effect: result.effect, columnHeader: true } })
 }
 
-export type CheckedRoute = RouteContext & { verify?: () => Promise<Verification>; systemChrome?: boolean }
+export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
  * pre-delivery refusal makes another route safe while checking a mutation. */
@@ -225,6 +225,7 @@ export class IntentRouter {
       error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
+      if (ctx.guarded && ['policy_denied', 'approval_denied', 'approval_unavailable', 'stale_ref', 'stale_generation', 'no_grant', 'timeout'].includes(outcome.code)) break
       if (blocker || outcome.terminal || TERMINAL.has(outcome.code)) break
     }
 
@@ -520,7 +521,7 @@ export class IntentRouter {
 
   // menu: ax menu bar -> pointer model, one instruction per level -> the app brought forward and the ax walk again
 
-  private menuRoutes(intent: MenuIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+  private menuRoutes(intent: MenuIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, path } = intent, r = this.registry
     const explicit = intent.strategy === 'vla'
     return {
@@ -548,7 +549,7 @@ export class IntentRouter {
         run: async () => {
           // A helper that owns handback restores once, after the entire hold. An extra focus act here
           // would dismiss menus between steps and could override a user switch.
-          const handback = ctx.foregroundLease && r.helper?.port.state().hello?.capabilities?.foreground_restore === true
+          const handback = (ctx.foregroundLease || ctx.guarded) && r.helper?.port.state().hello?.capabilities?.foreground_restore === true
           const before = handback ? undefined : await this.frontWindow(window)
           const focus = await r.foreground!.focusWindow(window, ctx.lease)
           if (focus.blockedBy) return this.acted(focus)

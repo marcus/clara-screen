@@ -13,6 +13,8 @@ import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFEC
 import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
 
 export interface PolicyPorts {
+  /** Trusted code only. May tighten a decision, never relax it. */
+  classify?(facts: Readonly<import('./types.ts').TargetFacts>): import('./types.ts').Effect
   approvals?: ApprovalHandler
   audit?: AuditSink
   now?(): number
@@ -54,6 +56,8 @@ export class PolicyEngine {
     for (const name of [...Object.values(this.callers), ...Object.values(this.trustTiers)]) this.profile(name)
     this.defaultProfile = this.profile(config.defaultProfile ?? DEFAULT_PROFILE)
   }
+
+  get requiresFacts(): boolean { return this.ports.classify !== undefined }
 
   profiles(): RiskProfile[] { return [...this.profileMap.values()] }
 
@@ -108,6 +112,12 @@ export class PolicyEngine {
     if (actionClass === 'act.foreground' && profile.idleOnlyForeground && !request.foregroundHandoff && request.userActive !== false) {
       return decide('deny', `profile:${profile.name}:idleOnlyForeground`, request.userActive ? 'the user is active; the foreground is only available while they are idle' : 'user activity is unknown; the foreground is only available while they are idle', 'user_active', true)
     }
+    if (act && request.facts && this.requiresFacts) {
+      let result: unknown
+      try { result = this.ports.classify!(request.facts) } catch { /* deny below */ }
+      if (result === 'prompt') return decide('prompt', 'target', 'This action needs approval')
+      if (result !== 'allow') return decide('deny', 'target', 'Target policy denied the action', 'policy_denied')
+    }
     if (effect === 'prompt') return decide('prompt', profileRule, `${bound} (${profile.name}) needs approval for ${actionClass}`)
     if (act && rule.access === 'prompt') return decide('prompt', ruleName, `${app} needs approval before it is driven`)
     return decide('allow', profileRule, `${bound} (${profile.name}) allows ${actionClass}`)
@@ -130,7 +140,7 @@ export class PolicyEngine {
             id: this.ports.id?.() ?? `approval_${++this.count}`,
             caller: request.caller, actionClass: request.actionClass, reason: first.reason, profile: first.profile,
             ...(request.bundle ? { bundle: request.bundle } : {}),
-            ...(request.targetDescription ? { targetDescription: request.targetDescription } : {}),
+            ...(request.facts ? { facts: request.facts } : request.targetDescription ? { targetDescription: request.targetDescription } : {}),
           })
           const by = response?.by ? ` by ${response.by}` : ''
           decision = response?.approved === true
@@ -140,6 +150,9 @@ export class PolicyEngine {
           decision = deny('approval_unavailable', `asking for approval failed: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
+    }
+    if (request.facts && first.effect === 'prompt') {
+      decision = { ...decision, reason: decision.effect === 'allow' ? 'approved' : 'Target approval failed or was refused' }
     }
     this.audit(request, decision, response)
     return decision
@@ -170,8 +183,8 @@ export class PolicyEngine {
         detail: {
           profile: decision.profile, matchedRule: decision.matchedRule, requireApproval: decision.requireApproval,
           ...(decision.code ? { code: decision.code } : {}),
-          ...(request.targetDescription ? { targetDescription: request.targetDescription } : {}),
-          ...(response ? { approval: response } : {}),
+          ...(!request.facts && request.targetDescription ? { targetDescription: request.targetDescription } : {}),
+          ...(response ? { approval: request.facts ? { approved: response.approved === true } : response } : {}),
         },
       })
       if (done instanceof Promise) done.catch(() => {})

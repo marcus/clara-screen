@@ -1,0 +1,97 @@
+import { HelperClient } from '../capabilities/helper-port.ts'
+import type { HelperReply } from '../capabilities/helper-port.ts'
+import type { ActRequest, ActResult, ActTarget } from '../capabilities/types.ts'
+import type { ElementFacts, TargetFacts } from '../policy/types.ts'
+import { ScreenRefusal } from '../types.ts'
+import type { WindowInfo } from '../types.ts'
+
+function unavailable(): never {
+  throw new ScreenRefusal('policy_denied', 'Live target facts are unavailable')
+}
+
+function field(value: unknown): string {
+  if (typeof value !== 'string' || value.length > 512 || /:\/\/|(?:^|\s)(?:[^\s/]+\.[^\s/]+)?\/\S/.test(value)) unavailable()
+  return value
+}
+
+function names(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || !value.length || value.length > 16) unavailable()
+  return Object.freeze(value.map(field))
+}
+
+// Rebuild from an allowlist. Helper envelopes, AX values and raw URLs never cross this boundary.
+function element(raw: HelperReply, target?: ActTarget): ElementFacts {
+  if (!raw || typeof raw !== 'object') unavailable()
+  if (target && 'ref' in target && raw.ref !== target.ref) unavailable()
+  if (target || raw.role !== undefined) {
+    if (!field(raw.role) || typeof raw.secure !== 'boolean') unavailable()
+    field(raw.label)
+    if (raw.secure && raw.label) unavailable()
+  }
+  if (['AXMenuItem', 'AXMenuBarItem'].includes(raw.role) && !raw.menuPath) unavailable()
+  return Object.freeze({
+    ...(raw.role ? { role: raw.role, label: raw.label, secure: raw.secure } : {}),
+    ...(raw.ref !== undefined ? { ref: field(raw.ref) } : {}),
+    ...(raw.menuPath !== undefined ? { menuPath: names(raw.menuPath) } : {}),
+  })
+}
+
+async function read(helper: HelperClient, info: WindowInfo, request: ActRequest) {
+  const { window, act, target, to, path, generation, method, mods, keys, text, name } = request
+  if (window !== info.window || !info.pid || window < 0) unavailable()
+  const destination = path?.at(-1) ?? to
+  let raw: HelperReply
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const timeout = new Promise<never>((_, reject) => { timer = setTimeout(reject, 2500) })
+    raw = await Promise.race([timeout, helper.request('describe', {
+      window, act, target, to: destination, generation, method, mods, name,
+      expected_pid: info.pid, expected_bundle: info.bundle ?? '',
+      ...(act === 'keys' ? { keys, ...(keys === undefined ? { text } : {}) } : {}),
+    }, 2500)])
+  } catch (error) {
+    if (error instanceof ScreenRefusal && ['stale_ref', 'stale_generation', 'hidden_app'].includes(error.code)) {
+      throw new ScreenRefusal(error.code, 'The target is no longer available')
+    }
+    unavailable()
+  } finally { clearTimeout(timer) }
+  if (!raw || raw.ok === false || raw.cached || raw.timed_out || raw.truncated || raw.window !== window ||
+      raw.pid !== info.pid || raw.bundle !== (info.bundle ?? '') || !Number.isSafeInteger(raw.generation) || raw.generation < 1) unavailable()
+  if (generation !== undefined && generation !== raw.generation) throw new ScreenRefusal('stale_generation', 'Window generation changed')
+  if (act === 'type' && !raw.role) unavailable()
+  if (raw.browserHost !== undefined && !/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])$/i.test(field(raw.browserHost))) unavailable()
+  return {
+    window, pid: info.pid, bundle: raw.bundle as string, generation: raw.generation as number, title: field(raw.title),
+    ...element(raw, target),
+    ...(raw.browserHost !== undefined ? { browserHost: field(raw.browserHost) } : {}),
+    ...(destination ? { destination: element(raw.destination, destination) } : {}),
+    ...(act === 'keys' ? { keys: names(raw.keys) } : {}),
+  }
+}
+
+/** Per intent, so simultaneous callers cannot share an approval or replace each other's guard. */
+export function guardedHelper(helper: HelperClient, info: WindowInfo, authorize: (facts: TargetFacts) => Promise<void>): HelperClient {
+  class GuardedHelper extends HelperClient {
+    override async act(input: ActRequest, timeoutMs?: number): Promise<ActResult> {
+      const request = structuredClone(input)
+      const { act, text, name, method } = request
+      const before = await read(helper, info, request)
+      const { pid, ...target } = before
+      await authorize(Object.freeze({
+        ...target, act, method: method ?? 'auto',
+        ...(act === 'action' ? { action: field(name) } : {}),
+        ...(act === 'type' || act === 'set_value' ? {
+          textLength: text?.length ?? 0, hasNewline: /[\r\n\u2028\u2029]/.test(text ?? ''), confirm: !!request.confirm,
+        } : {}),
+      }))
+      const after = await read(helper, info, request)
+      if (before.generation !== after.generation) throw new ScreenRefusal('stale_generation', 'Window changed during approval')
+      if (JSON.stringify(before) !== JSON.stringify(after)) throw new ScreenRefusal('stale_ref', 'Target changed during approval')
+      const pinned = { ...request, generation: before.generation, expected_facts: before }
+      return super.act(pinned, timeoutMs)
+    }
+  }
+  const scoped = new GuardedHelper(helper.port, { systemChrome: helper.systemChrome })
+  scoped.hiddenBundles = helper.hiddenBundles
+  return scoped
+}

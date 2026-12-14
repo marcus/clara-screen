@@ -29,6 +29,7 @@ public struct ActRequest {
   public var unit: ScrollUnit = .line
   public var method: InputMethod = .auto
   public var generation: Int?
+  public var expectedFacts: JSON?
   public var settle: Double = 0.2
   /// Whether the target may be system chrome (the Dock, the menu bar). False keeps the act to app windows.
   public var systemChrome = true
@@ -81,6 +82,9 @@ public struct ActRequest {
     if let u = r.string("unit") { guard let v = ScrollUnit(rawValue: u) else { throw ScreenError(.badRequest, "unit is line or pixel") }; a.unit = v }
     if let m = r.string("method") { guard let v = InputMethod(rawValue: m) else { throw ScreenError(.badRequest, "method is auto, ax, event or foreground") }; a.method = v }
     a.generation = r.int("generation")
+    if r.raw["expected_facts"] != nil {
+      a.expectedFacts = try r.require(r.object("expected_facts"), "target facts")
+    }
     a.systemChrome = try r.systemChrome()
     if let s = r.double("settle_ms") {
       guard s >= 0 else { throw ScreenError(.badRequest, "settle_ms is 0 or more") }
