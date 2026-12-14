@@ -293,8 +293,16 @@ export interface ClipboardResult {
   clipboardChanged?: boolean
 }
 
-/** settleMs is the wait before an act's effect is read. Nothing reads one on a page, so taken there it would be dropped. */
-export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs'
+/**
+ * settleMs is the wait before an act's effect is read. Nothing reads one on a page, so a wait asked for there would be
+ * dropped: it is refused, with the ways to wait that work there. See `waitsOnPage` for the two values that pass.
+ */
+export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs: to wait for a slow page, give the act an expect with waitMs or read the page afterwards with waitMs'
+/**
+ * Whether a settleMs asks for a wait that an act on a page would not make. 0 asks for none, and 200 is what a window
+ * gets when it is left out: a client that writes every key out sends them, and they ask a page for nothing.
+ */
+export const waitsOnPage = (settleMs: number | undefined): boolean => settleMs !== undefined && settleMs !== 0 && settleMs !== 200
 /** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
 export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
@@ -3260,7 +3268,7 @@ export class DesktopSession {
    */
   async act(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
     this.refuseStopped(caller)
-    if (request.settleMs !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
+    if (waitsOnPage(request.settleMs) && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
     }
     if (request.generation !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
