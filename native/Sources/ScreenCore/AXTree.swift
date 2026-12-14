@@ -740,17 +740,32 @@ public enum AXTree {
   /// window's.
   ///
   ///   false  out of view: the frame misses the viewport, or a scroll area above it (a row its list hides, a page
-  ///          scrolled under a toolbar), or that scroll area has no extent
+  ///          scrolled under a toolbar), or that scroll area has no extent. Or the frame is empty and the element
+  ///          is in a web page: nothing of it shows, and a browser that cuts an element's frame to what shows of
+  ///          it (Chromium) leaves one below the fold with just that
   ///   true   in view: it meets the viewport and every parent up to the window
-  ///   nil    the frames cannot say. The element has no frame or an empty one, so it is not placed anywhere. Or one
-  ///          of the parents could not be read, or they end before a window. Or the frame misses a parent that is
-  ///          not a scroll area (a box on a page that clips its rows and one that lets them show past its edge read
-  ///          the same). Or it is a point thick or thinner, which is what a browser that clips its own frames
-  ///          reports for an element its list hides, and what a rule across a page is.
+  ///   nil    the frames cannot say. The element has no frame, or an empty one outside a page, where it is one its
+  ///          app does not show at all and no scroll brings up. Or one of the parents could not be read, or they
+  ///          end before a window. Or the frame misses a parent that is not a scroll area (a box on a page that
+  ///          clips its rows and one that lets them show past its edge read the same). Or it is a point thick or
+  ///          thinner, which is what a browser that clips its own frames reports for an element its list hides,
+  ///          and what a rule across a page is.
   ///
-  /// Only `false` is out of view. A read lists what is `nil` as it lists what is `true`.
+  /// Only `false` is out of view. A read lists what is `nil` as it lists what is `true`, but for an empty frame,
+  /// which it never lists.
   public static func inView<S: Sequence>(_ frame: CGRect?, viewport: CGRect, above: S) -> Bool? where S.Element == Above {
-    guard let f = frame, f.width > 0, f.height > 0 else { return nil }
+    guard let f = frame else { return nil }
+    guard f.width > 0, f.height > 0 else {
+      var looked = 0
+      for parent in above {
+        looked += 1
+        if looked > 64 { break }
+        guard let role = parent.role else { continue }
+        if role == "AXWebArea" { return false }
+        if role == "AXWindow" || role == "AXApplication" || surfaceRoles.contains(role) { break }
+      }
+      return nil
+    }
     var shownIn = viewport
     var sheet: CGRect?   // the frame of the sheet the element is in, where that says more than the window's
     var sure = min(f.width, f.height) > 1
@@ -1002,7 +1017,11 @@ public enum AXTree {
       if depth > maxDepth || raw > maxRawDepth { return }
       // Out of view: a clipped walk counts it and goes no further, an offscreen one marks its line.
       let away = isAway(info)
-      if away, !options.offscreen {
+      // An empty frame: nothing of the element shows, so it is not listed, and what is under it is read all the
+      // same (a box with no height holds what shows past it). In a page it is out of view by the one test: a read
+      // counts it there when it would have listed it, and an offscreen read lists it.
+      let empty = info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false
+      if away, !empty, !options.offscreen {
         // A page that is out of view is a page all the same: counted, and the window is not said to have none.
         let page = info.role == "AXWebArea"
         if page { webAreas += 1 }
@@ -1015,15 +1034,18 @@ public enum AXTree {
       let inheritedClip = clip
       clip = childClip(info, in: inheritedClip)
       defer { clip = inheritedClip }
-      let zero = !options.allowZeroFrame && (info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
-      let show: Bool
-      if zero { show = false }
-      else if options.webOnly && !inWeb { show = false }
-      else if depth == 0 && raw == 0 { show = options.includeRoot && (!filtering || options.matches(info)) }
+      let zero = !options.allowZeroFrame && empty
+      let cut = zero && away
+      let listable: Bool
+      if zero && !cut { listable = false }
+      else if options.webOnly && !inWeb { listable = false }
+      else if depth == 0 && raw == 0 { listable = options.includeRoot && (!filtering || options.matches(info)) }
       // A search leaves out the text that only repeats the name of the listed element it is in, when that element
       // is the one to act on: the text inside a link that matched takes no press, so the link alone is the match.
-      else if filtering { show = options.matches(info) && !isRedundantChild(info, parentLabel: parentLabel) }
-      else { show = listedInTree(info, parentLabel: parentLabel) }
+      else if filtering { listable = options.matches(info) && !isRedundantChild(info, parentLabel: parentLabel) }
+      else { listable = listedInTree(info, parentLabel: parentLabel) }
+      if cut, listable, !options.offscreen { outside += 1 }
+      let show = listable && (!cut || options.offscreen)
       var nextIndent = indent
       var listed: String?
       if show && counting {
@@ -1064,7 +1086,7 @@ public enum AXTree {
                                 query: needle, write: write))
           }
           if options.exactName != nil { matchRef = r }
-          if let f = info.frame { marks.append((r, f)) }
+          if let f = info.frame, !cut { marks.append((r, f)) }
         }
       }
       // Nothing inside a password field is read: some put its characters in child text.
@@ -1401,14 +1423,20 @@ public enum AXTree {
         if visited > maxNodes { flags.stopped = true; break }
         if options.expired() { flags.stopped = true; flags.timedOut = true; break }
         let away = isAway(ci, clip)
-        if away, !options.offscreen { flags.outside += 1; continue }
+        // As in `render`: an empty frame is not listed and what is under it is read; in a page it is out of view.
+        let empty = ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false
+        if away, !empty, !options.offscreen { flags.outside += 1; continue }
         if isSeparator(ci) { continue }
-        let zero = !options.allowZeroFrame && (ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
-        let shown = !zero && listedInTree(ci, parentLabel: parentLabel)
+        let zero = !options.allowZeroFrame && empty
+        let cut = zero && away
+        let hidden = zero && !(cut && options.offscreen)
+        let listable = (!zero || cut) && listedInTree(ci, parentLabel: parentLabel)
+        if cut, listable, !options.offscreen { flags.outside += 1 }
+        let shown = !hidden && listable
         if shown { total += 1; if isActionable(ci) { actionable += 1 } }
         // A count goes no further into the Apple menu than a listing does (see `collapseAppleMenu`).
         if options.collapseAppleMenu, isAppleMenu(ci) { continue }
-        let container = !zero && isSkeletonContainer(ci)
+        let container = !hidden && isSkeletonContainer(ci)
         var index: Int?
         if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1, away: away)) }
         let (t, a) = walk(c, ci, raw: raw + 1, level: container ? level + 1 : level,
@@ -1452,7 +1480,7 @@ public enum AXTree {
                             freeLabel: requested, write: write))
       }
       out += l.text; refs += 1
-      if let f = info.frame { marks.append((r, f)) }
+      if let f = info.frame, !(away && f.isEmpty) { marks.append((r, f)) }
     }
     let body = out
     if left > 0 { out += "… \(left) more container\(left == 1 ? "" : "s"); read one by ref or raise maxBytes\n" }

@@ -1247,6 +1247,39 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertLessThan(pauses, 10)
   }
 
+  func testScrollToCallsWhatAPageGivesNoExtentOutOfViewUntilItShows() throws {
+    // A browser that cuts an element's frame to what shows of it gives a paragraph below the fold of a page no
+    // height, at the page's lower edge. Nothing of it shows: out of view, as a read counts it.
+    let page = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 150, width: 600, height: 350))
+    let cut = CGRect(x: 150, y: 500, width: 60, height: 0)
+    var pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
+    listed(cut, list: page)
+    var r = try verb("item", "scroll_to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform item AXScrollToVisible" }.count, 1)
+    XCTAssertEqual(r["visible"] as? Bool, false, "nothing of it shows")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to come into view")
+    // The page moves a moment after it answers, and the paragraph then has its frame.
+    pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1; if pauses == 2 { self.mac.nodes["item"]!.frame = self.shown } } }
+    r = try verb("item", "scroll_to")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertLessThan(pauses, 10, "read once it showed")
+    // A wheel on its ref has nowhere to land, as on any element of which nothing shows: refused, and nothing is
+    // posted. scroll_to is the act that brings it up.
+    mac.onPerform = nil; mac.onPause = nil
+    listed(cut, list: page)
+    let wheel = error { try self.act(.scroll, "item") { $0.dy = 1 } }
+    XCTAssertEqual(wheel?.code, .badRequest)
+    XCTAssertEqual(wheel?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty)
+    // Outside a page an element with no extent is one its app does not show at all: not said, as before.
+    listed(cut)
+    XCTAssertNil(try verb("item", "scroll_to")["visible"])
+  }
+
   func testScrollToTakesAPopoverAsTheViewOfWhatIsInIt() throws {
     // A popover hangs over the edge of its window (x 100 to 700): a row in it past that edge is on screen, and a
     // read lists it as in view. One test for both.

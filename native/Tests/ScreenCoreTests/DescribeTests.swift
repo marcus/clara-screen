@@ -117,6 +117,18 @@ extension RunnerTests {
     XCTAssertEqual(try runner.describe(press("row"))["offscreen"] as? Bool, false)
   }
 
+  func testDescribeSaysItOfATargetAPageGivesNoExtent() throws {
+    berths()
+    // A browser that cuts frames to what shows gives a button below the fold of its page no height: nothing of it
+    // shows, and a read counts it as out of view.
+    mac.nodes["list"] = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 150, width: 600, height: 350))
+    mac.nodes["row"]!.frame = CGRect(x: 150, y: 500, width: 60, height: 0)
+    XCTAssertEqual(try runner.describe(press("row"))["offscreen"] as? Bool, true)
+    // Outside a page such an element is one its app does not show at all, and is not called out of view.
+    mac.nodes["list"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 150, y: 150, width: 300, height: 150))
+    XCTAssertEqual(try runner.describe(press("row"))["offscreen"] as? Bool, false)
+  }
+
   func testDescribeSaysItOfWhereADragEndsAndOfTheElementThatIsTypedInto() throws {
     berths()
     var drag = ActRequest(op: .drag, window: 7)
