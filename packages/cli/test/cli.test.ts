@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
-import { OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
+import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
@@ -836,7 +836,7 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
   const listed = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 3, method: 'tools/list' })
   const tools = (listed!.result as { tools: { name: string; description: string; inputSchema: { type: string; properties: Record<string, unknown>; required?: string[] } }[] }).tools
   const names = tools.map(t => t.name)
-  for (const name of ['desktop_intent', 'desktop_windows', 'desktop_look', 'desktop_ax', 'desktop_act', 'desktop_vla', 'desktop_health', 'desktop_policy']) assert.ok(names.includes(name), name)
+  for (const name of ['desktop_intent', 'desktop_clipboard', 'desktop_windows', 'desktop_look', 'desktop_ax', 'desktop_act', 'desktop_vla', 'desktop_health', 'desktop_policy']) assert.ok(names.includes(name), name)
   assert.equal(names[0], 'desktop_intent', 'porcelain first')
   assert.equal(new Set(names).size, names.length)
   for (const tool of tools) {
@@ -1740,4 +1740,77 @@ test('unchanged AX column headers fail acts and intents without retrying a possi
   helper.act = () => ({ method_used: 'ax', effect: 'changed', column_header: true })
   assert.equal(toolFailed('desktop_act', await callTool(rt, 'desktop_act', { window: 11, act: 'press', target: 'ref:e3' })), false)
   await rt.session.close()
+})
+
+test('clipboard CLI, MCP and API share authorization, leases, results and redaction', async t => {
+  const auditPath = join(scratch, 'clipboard-audit')
+  const { helper, rt } = await runtime({ profile: 'unattended', auditPath })
+  t.after(() => rt.session.close())
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const result = await original(op, fields)
+    if (op !== 'clipboard') return result
+    if (fields?.action === 'write') throw refusalFromHelper({ error: 'failed', detail: 'private value', restoration: 'notRequested', clipboard_code: 'writeFailed', retryable: true })
+    return { text: 'private value', types: ['plain'], restoration: fields?.action === 'copy' ? 'restored' : 'notRequested' }
+  }
+  const call = toolCall(['clipboard', 'read'], { types: true })
+  assert.deepEqual(call, { name: 'desktop_clipboard', args: { action: 'read', includeTypes: true } })
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: call.name, arguments: call.args } })
+  assert.deepEqual((reply!.result as any).structuredContent, { text: 'private value', types: ['plain'], restoration: 'notRequested' })
+  await assert.rejects(callTool(rt, call.name, { action: 'copy', window: 12 }), refusedAs('look_only'))
+  await assert.rejects(callTool(rt, call.name, { action: 'copy', window: 11, keys: ['cmd+x'] }), refusedAs('bad_request'))
+  const copy = await rt.session.clipboard(rt.caller, { action: 'copy', window: 11 })
+  assert.equal(copy.restoration, 'restored')
+  assert.equal(helper.of('lease_set').length, 1)
+  assert.equal(helper.of('clipboard')[1]?.lease, helper.of('lease_set')[0]?.lease)
+  await assert.rejects(callTool(rt, call.name, { action: 'write', text: 'private value' }), e =>
+    e instanceof ScreenRefusal && e.retryable === false && e.detail?.restoration === 'notRequested' && !JSON.stringify(e.toJSON()).includes('private value'))
+  assert.equal(helper.of('clipboard').length, 3)
+  assert.doesNotMatch(readFileSync(auditPath, 'utf8'), /private value/)
+  const denied = await run('clipboard', 'write', '--text', 'private value', '--profile', 'readonly', ...OFF)
+  assert.equal(denied.json.error.code, 'policy_denied')
+  assert.doesNotMatch(denied.out + denied.err, /private value/)
+})
+
+test('clipboard changes survive compact acts and native refusals', async t => {
+  const { helper, rt } = await runtime()
+  t.after(() => rt.session.close())
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => ({ ...await original(op, fields), ...(op === 'act' ? { clipboard_changed: true, restoration: 'restored' } : {}) })
+  const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: { window: 11, act: 'type', text: 'fixture' } }] }) as any
+  assert.equal(batch.results[0].result.clipboardChanged, true)
+  assert.equal(batch.results[0].result.restoration, 'restored')
+  assert.equal(batch.results[0].result.raw, undefined)
+  assert.equal(refusalFromHelper({ error: 'failed', clipboard_changed: true }).detail?.clipboardChanged, true)
+})
+
+test('clipboard copy stops at a refused lease and never replays a lost reply', async t => {
+  const { helper, rt } = await runtime({ profile: 'unattended' })
+  t.after(() => rt.session.close())
+  const original = helper.request.bind(helper)
+  let deny = true
+  helper.request = async (op, fields) => {
+    const reply = await original(op, fields)
+    if (op === 'lease_set' && deny) throw new ScreenRefusal('not_leased', 'busy')
+    if (op === 'clipboard') throw new ScreenRefusal('timeout', 'lost', { retryable: true })
+    return reply
+  }
+  const copy = () => rt.session.clipboard(rt.caller, { action: 'copy', window: 11 })
+  await assert.rejects(copy(), refusedAs('not_leased'))
+  assert.equal(helper.of('clipboard').length, 0)
+  deny = false
+  await assert.rejects(copy(), error => error instanceof ScreenRefusal && error.code === 'timeout' && error.retryable === false)
+  assert.equal(helper.of('clipboard').length, 1)
+  assert.equal(helper.of('act').length, 0)
+})
+
+test('clipboard write only returns a receipt and a flag-shaped value stays literal', async t => {
+  const { helper, rt } = await runtime({ profile: 'unattended' })
+  t.after(() => rt.session.close())
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => ({ ...await original(op, fields), restoration: 'notRequested', clipboard_changed: true, text: 'discard' })
+  assert.deepEqual(runtimeOptionsFromArgv(['clipboard', 'write', '--text', '--caller=sample']), {})
+  const call = toolCall(['clipboard', 'write'], { text: '--caller=sample' })
+  assert.deepEqual(await callTool(rt, call.name, call.args), { restoration: 'notRequested', clipboardChanged: true })
+  assert.equal(helper.of('clipboard')[0]?.text, '--caller=sample')
 })

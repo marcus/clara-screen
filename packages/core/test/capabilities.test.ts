@@ -1732,3 +1732,22 @@ test('grid fitting cannot bring an off-window region into view or certify mismat
   await assert.rejects(surface.captureJpeg(), (e: ScreenRefusal) => e.detail?.reason === 'stream_size_mismatch')
   await surface.close()
 })
+
+test('oversized clipboard write stays off the socket and a subsequent request succeeds', async () => {
+  const seen: string[] = []
+  const helper = await socketHelper(message => {
+    seen.push(message.op)
+    return { ok: true, restoration: 'notRequested' }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  try {
+    // JSON escaping and multibyte UTF-8 both count against the native line budget.
+    await assert.rejects(port.request('clipboard', { action: 'write', text: 'é\n'.repeat(1024 * 1024) }),
+      e => e instanceof ScreenRefusal && e.code === 'bad_request' && e.detail?.clipboardCode === 'tooLarge')
+    assert.equal((await port.request('clipboard', { action: 'read' })).restoration, 'notRequested')
+    assert.deepEqual(seen, ['hello', 'clipboard'])
+  } finally {
+    port.close()
+    await helper.close()
+  }
+})

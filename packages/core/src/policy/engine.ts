@@ -44,7 +44,11 @@ export class PolicyEngine {
     for (const [name, p] of Object.entries(config.profiles ?? {})) {
       if (Object.hasOwn(BUILTIN_PROFILES, name)) throw bad(`profile ${name} is built in and cannot be redefined`)
       if (p.name !== name) throw bad(`profile ${name} is named ${String(p.name)} inside`)
-      for (const c of ACTION_CLASSES) if (!EFFECTS.includes(p.effects?.[c])) throw bad(`profile ${name} has no valid effect for ${c}`)
+      for (const c of ACTION_CLASSES) {
+        const effect = p.effects?.[c]
+        if (c === 'clipboard' && effect === undefined) continue
+        if (!effect || !EFFECTS.includes(effect)) throw bad(`profile ${name} has no valid effect for ${c}`)
+      }
       this.profileMap.set(name, p)
     }
     for (const [bundle, access] of Object.entries(config.bundles ?? {})) {
@@ -97,7 +101,7 @@ export class PolicyEngine {
     })
     if (!ACTION_CLASSES.includes(actionClass)) return decide('deny', 'unknown-action-class', `unknown action class ${String(actionClass)}`, 'bad_request')
 
-    const act = isActClass(actionClass)
+    const act = isActClass(actionClass) || (actionClass === 'clipboard' && !!bundle)
     const rule = this.rule(bundle)
     const allowedChrome = !bundle && request.systemChrome === true && this.systemChrome
     const app = rule.label ?? bundle ?? (allowedChrome ? 'system chrome' : 'an app without a bundle id')
@@ -105,7 +109,7 @@ export class PolicyEngine {
     if (bundle && rule.access === 'hidden') return decide('deny', ruleName, `${app} is hidden from agents`, 'hidden_app')
     if (act && !allowedChrome && rule.access === 'look') return decide('deny', ruleName, bundle ? `${app} is look-only` : 'an app without a bundle id is look-only', 'look_only')
 
-    const effect = profile.effects[actionClass]
+    const effect = profile.effects[actionClass] ?? 'deny'
     const profileRule = `profile:${profile.name}:${actionClass}`
     const bound = source === 'default' ? 'the default profile' : `the profile bound to this ${source === 'caller' ? 'caller' : 'trust tier'}`
     if (effect === 'deny') return decide('deny', profileRule, `${bound} (${profile.name}) denies ${actionClass}`, 'policy_denied')

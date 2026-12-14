@@ -77,6 +77,9 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
     ...(typeof message.retryable === 'boolean' ? { retryable: message.retryable } : {}),
     detail: {
       helper: true, helperCode,
+      ...(message.clipboard_changed === true ? { clipboardChanged: true } : {}),
+      ...(typeof message.restoration === 'string' ? { restoration: message.restoration } : {}),
+      ...(typeof message.clipboard_code === 'string' ? { clipboardCode: message.clipboard_code } : {}),
       ...(typeof message.reason === 'string' ? { reason: message.reason } : {}),
       ...(typeof message.combos_sent === 'number' ? { combosSent: message.combos_sent } : {}),
       ...(typeof message.typed_chars === 'number' ? { typedChars: message.typed_chars } : {}),
@@ -192,12 +195,19 @@ export class SocketHelperPort implements HelperPort {
     const socket = this.socket
     if (!socket) return Promise.reject(new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }))
     const id = ++this.next
+    const line = JSON.stringify({ ...fields, id, op }) + '\n'
+    // Match the native socket's request limit before an oversized write can drop the connection.
+    if (op === 'clipboard' && Buffer.byteLength(line) > 4 * 1024 * 1024) {
+      return Promise.reject(new ScreenRefusal('bad_request', 'Clipboard request exceeds 4 MiB', {
+        detail: { clipboardCode: 'tooLarge', restoration: 'unchanged' },
+      }))
+    }
     return new Promise((resolve, reject) => {
       socket.ref()
       const settle = () => { this.pending.delete(id); clearTimeout(timer); if (!this.pending.size) socket.unref() }
       const timer = setTimeout(() => { settle(); reject(new ScreenRefusal('timeout', `Clara Screen did not answer ${op} within ${Math.round(timeoutMs / 1000)} s`, { retryable: true })) }, timeoutMs)
       this.pending.set(id, { resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
-      socket.write(JSON.stringify({ ...fields, id, op }) + '\n')
+      socket.write(line)
     })
   }
 
@@ -434,6 +444,8 @@ export class HelperClient {
     const chromeOpened = nums(reply.chrome_opened)
     const chromeClosed = nums(reply.chrome_closed)
     return {
+      ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
+      ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
       methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),

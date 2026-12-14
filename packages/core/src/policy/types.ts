@@ -2,7 +2,8 @@
 import type { Caller, ScreenErrorCode } from '../types.ts'
 
 /**
- * Six orthogonal classes. The capability layer tags each request with exactly one:
+ * Clipboard copy also requires authorization for the window act.
+ * - clipboard: read, write or copy
  * - observe.metadata: window list, display bounds
  * - observe.ax: accessibility tree text
  * - observe.pixels: screenshots, video frames
@@ -10,7 +11,7 @@ import type { Caller, ScreenErrorCode } from '../types.ts'
  * - act.foreground: focus or raise, the real pointer, global shortcuts
  * - act.sensitive: secure fields, payment and authentication sheets, and any act the caller marks as sensitive
  */
-export type ActionClass = 'observe.metadata' | 'observe.ax' | 'observe.pixels' | 'act.background' | 'act.foreground' | 'act.sensitive'
+export type ActionClass = 'observe.metadata' | 'observe.ax' | 'observe.pixels' | 'act.background' | 'act.foreground' | 'act.sensitive' | 'clipboard'
 
 export type Effect = 'allow' | 'prompt' | 'deny'
 
@@ -26,7 +27,7 @@ export type BundleAccess = 'drive' | 'look' | 'hidden' | 'prompt'
 export interface RiskProfile {
   name: string
   description?: string
-  effects: Record<ActionClass, Effect>
+  effects: Record<Exclude<ActionClass, 'clipboard'>, Effect> & { clipboard?: Effect }
   /** act.foreground is refused as `user_active` unless the user is known to be idle. */
   idleOnlyForeground?: boolean
 }

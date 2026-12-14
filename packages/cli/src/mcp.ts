@@ -4,7 +4,7 @@
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
  * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_ax,
- * desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
+ * desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -18,7 +18,7 @@ import {
 import { InitialFocusRefusal, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
 import type { Verification } from '../../core/src/router/session.ts'
-import type { ActionClass, AppLauncher, AuditSink, Caller, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActionClass, AppLauncher, AuditSink, Caller, ClipboardRequest, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.5'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -102,7 +102,7 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
 
 // Tools
 
-export interface ToolDef { name: string; description: string; inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[] } }
+export interface ToolDef { name: string; description: string; inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[]; additionalProperties?: boolean } }
 
 const STATUS_ITEMS = 'For right-side status items (NSStatusItem or tray icons), find app: "Window Server", title: "Menubar" in desktop_windows. Use that window number in desktop_ax with query for the app or icon label.'
 const MENUBAR = 'On an app window, menubar: true reads the left-side main menu bar (File, Edit). ' + STATUS_ITEMS
@@ -167,6 +167,16 @@ export const TOOLS: readonly ToolDef[] = [
         direction: { type: 'string', enum: ['down', 'up'] }, maxSteps: { type: 'integer' }, step: { type: 'number' }, timeoutMs: { type: 'integer' },
       },
     },
+  },
+  {
+    name: 'desktop_clipboard',
+    description: 'Read clipboard text, replace it with text, or copy the selection once from a native window and restore the previous items. Read and copy can include type names. Clipboard access needs separate permission. Never retry uncertain delivery.',
+    inputSchema: { type: 'object', required: ['action'], additionalProperties: false, properties: {
+      action: { type: 'string', enum: ['read', 'write', 'copy'] },
+      text: { type: 'string', description: 'Required for write only.' },
+      window: { type: 'integer', minimum: 1, description: 'Required for copy only.' },
+      includeTypes: { type: 'boolean', description: 'Include type names on read or copy.' },
+    } },
   },
   { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
   {
@@ -593,6 +603,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
+    case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
     case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
     case 'desktop_look': {
@@ -786,6 +797,7 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     if (value === undefined) continue
     const used = (): void => { if (eq < 0) i++ }
     switch (name) {
+      case 'text': used(); break // A literal value may itself look like a runtime option.
       case 'socket': options.socket = value; used(); break
       case 'vla-url': vla.push(...list(value)); used(); break
       case 'cdp-url': options.cdpUrl = value; used(); break

@@ -520,7 +520,7 @@ enum AX {
 
   /// Copies `text` to the general pasteboard, presses the app's Edit > Paste menu item, waits briefly for the app to
   /// read it, and restores the prior pasteboard contents if nothing else changed them. Never called for secure fields.
-  static func pasteText(_ text: String, pid: pid_t) -> String? {
+  static func pasteText(_ text: String, pid: pid_t, restoration: (String) -> Void = { _ in }) -> String? {
     guard let cmdV = (try? Keys.parseSequence("cmd+v"))?.first else { return nil }
     let pb = NSPasteboard.general
     // Reading the pasteboard to restore it must never show the user a privacy prompt: without Always Allow the paste
@@ -534,7 +534,7 @@ enum AX {
       guard pb.types?.contains(.string) != true,
             MenuShortcuts.find(root: El(e: bar), source: AnyMenuAX(), combo: cmdV) != nil else { return nil }
     }
-    return pasteText(text, on: pb) {
+    return pasteText(text, on: pb, restoration: restoration) {
       if hit == nil {
         hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV)
       }
@@ -549,8 +549,16 @@ enum AX {
   }
 
   /// Give the application time to read the temporary text after a delivered or uncertain press.
-  static func pasteText(_ text: String, on pb: NSPasteboard, pressPaste: () -> String?) -> String? {
-    try? Clipboard(on: pb).paste(text, pressPaste: pressPaste).get().path
+  static func pasteText(_ text: String, on pb: NSPasteboard, restoration: (String) -> Void = { _ in },
+                        pressPaste: () -> String?) -> String? {
+    switch Clipboard(on: pb).paste(text, pressPaste: pressPaste) {
+    case .success(let receipt):
+      restoration(receipt.restoration.rawValue)
+      return receipt.path
+    case .failure(let failure):
+      restoration(failure.restoration.rawValue)
+      return nil
+    }
   }
 
   /// One element in full for a ref-scoped read: untruncated value (capped), selected text and both frames.
