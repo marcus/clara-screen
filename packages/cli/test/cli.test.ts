@@ -2637,6 +2637,87 @@ test('transient resolution refuses missing, ambiguous, busy, replaced or stale c
   }
 })
 
+test('in a batch "$new" is the window that stays: one that closes first is passed over, and two that stay are named', async () => {
+  const sheet = { bundle: 'com.apple.Mail', app: 'Mail', generation: 7, frame: { x: 40, y: 60, width: 480, height: 320 } }
+  const open = { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3' } }
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, openSettleMs: 40 })
+  helper.act = f => {
+    if (f.window === 11) {
+      // The menu is still listed when the act returns. Then it goes, and the sheet comes up.
+      helper.extraWindows.push({ ...sheet, window: 21, title: '' })
+      setTimeout(() => { helper.extraWindows = [{ ...sheet, window: 22, title: 'Save' }] }, 15)
+    }
+    // A pop-up in the sheet opens its menu, which is one more new window of the app.
+    if (f.window === 22) helper.extraWindows.push({ ...sheet, window: 23, title: '', frame: { x: 60, y: 90, width: 180, height: 96 } })
+    return { effect: 'changed' }
+  }
+  helper.tree = () => ({ text: 'e4 AXPopUpButton "Format"', refs: 1, generation: 7 })
+  const batch = await callTool(rt, 'desktop_batch', { steps: [open,
+    { tool: 'desktop_ax', args: { window: '$new' } },
+    { tool: 'desktop_act', args: { window: '$new', act: 'press', target: 'ref:e4' } },
+    { tool: 'desktop_ax', args: { window: '$opened', ref: 'e4' } },
+  ] }) as any
+  assert.deepEqual([batch.ok, batch.completed, batch.results.map((r: { window?: number }) => r.window)], [true, 4, [undefined, 22, 22, 22]])
+  assert.deepEqual(helper.of('lease_set').map(l => l.window), [11, 22], 'neither the menu that went nor the one that came later was held')
+  assert.deepEqual([helper.of('ax_tree').some(r => r.window !== 22), helper.of('act').at(-1)!.window], [false, 22])
+  await rt.session.close()
+
+  // Two new windows stay: the step says which, and the next call uses the number of the one that was meant.
+  const both = new ScriptedHelper()
+  const second = await createRuntime({ helper: both, policyPath: POLICY, openSettleMs: 40 })
+  both.act = f => {
+    if (f.window === 11) both.extraWindows.push({ ...sheet, window: 31, title: 'Timetable' }, { ...sheet, window: 32, title: '', frame: { x: 0, y: 0, width: 260, height: 400 } })
+    return { effect: 'changed' }
+  }
+  const refused = await callTool(second, 'desktop_batch', { steps: [open, { tool: 'desktop_ax', args: { window: '$new' } }] }) as any
+  const error = refused.results[1].error
+  assert.deepEqual([refused.ok, refused.failedAt, error.code], [false, 1, 'stale_ref'])
+  assert.equal(error.message, '2 new windows stayed where one was expected: 31 "Timetable" 480×320, 32 (no title) 260×400. Use the number of the one you mean.')
+  assert.deepEqual(error.detail.candidates, [{ window: 31, title: 'Timetable', width: 480, height: 320 }, { window: 32, title: '', width: 260, height: 400 }])
+  assert.deepEqual([second.session.leases.get(31), second.session.leases.get(32)], [undefined, undefined])
+  assert.equal((await callTool(second, 'desktop_ax', { window: error.detail.candidates[0].window }) as { window: number }).window, 31)
+  await second.session.close()
+})
+
+test('a query read in "$new" waits for its match with what is left of waitMs after the window showed, not after it was bound', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, openSettleMs: 300 })
+  let acted = 0
+  helper.act = f => {
+    if (f.window === 11) {
+      acted = Date.now()
+      setTimeout(() => helper.extraWindows.push({ window: 22, bundle: 'com.apple.Mail', app: 'Mail', title: 'Late', generation: 7 }), 100)
+    }
+    return { effect: 'changed' }
+  }
+  // The line the read waits for is in the new window 450 ms after the act, inside the 500 the caller gave it. The
+  // window is watched for 300 ms before it is bound, which is the batch's time and not the match's.
+  helper.tree = f => f.window === 22 && Date.now() - acted >= 450
+    ? { text: 'e9 AXStaticText "Next sailing 14:20"', refs: 1, generation: 7 } : { text: '', refs: 0, generation: f.window === 22 ? 7 : 1 }
+  const batch = await callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'point:10,20' } },
+    { tool: 'desktop_ax', args: { window: '$new', query: 'Next sailing', waitMs: 500 } },
+  ] }) as any
+  assert.deepEqual([batch.ok, batch.results[1].window, batch.results[1].result?.refs, batch.results[1].error], [true, 22, 1, undefined])
+  // The time before the window showed is still charged to the wait: a window that comes 250 ms into the 500 leaves
+  // a match about 250, not another 500.
+  helper.extraWindows = []
+  helper.act = f => {
+    if (f.window === 11) setTimeout(() => helper.extraWindows.push({ window: 23, bundle: 'com.apple.Mail', app: 'Mail', title: 'Later', generation: 7 }), 250)
+    return { effect: 'changed' }
+  }
+  helper.tree = f => ({ text: '', refs: 0, generation: f.window === 23 ? 7 : 1 })
+  const late = await callTool(rt, 'desktop_batch', { steps: [
+    { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'point:10,20' } },
+    { tool: 'desktop_ax', args: { window: '$new', query: 'Next sailing', waitMs: 500 } },
+  ] }) as any
+  const timeout = late.results[1].error
+  assert.deepEqual([late.failedAt, timeout.code, timeout.detail.window], [1, 'timeout', 23])
+  assert.ok(timeout.detail.waitedMs < 400, `the match was waited for ${timeout.detail.waitedMs} ms after a window that took 250 of the 500 to show`)
+  await rt.session.close()
+})
+
 test('CLI health prints the running helper build and version from hello', async t => {
   const helper = new MemoryHelper()
   t.mock.method(OffHelperPort.prototype, 'request', helper.request.bind(helper))

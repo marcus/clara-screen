@@ -56,6 +56,18 @@ Native drags need `foreground`. Background menus that return `needs_foreground`,
 
 Group dependent actions in one `desktop_batch` with `holdForeground: true`. Put the target window first and set `method: "foreground"` on the actions that need it. For example, after verifying the Finder selection, send Return, type the new name and send Return in the same batch. Focus restores once at the end. Check top-level `tookFocus` and `focusRestored`. A null value leaves handback unconfirmed.
 
+## Follow an act into the window it opens
+
+In a `desktop_batch`, put `window: "$new"` on the steps after the act or intent that opens a window, sheet or panel. It is the one new window of that app that stays: a menu that is closing or a splash screen is passed over, and a window still growing is waited for. `waitMs` on the step (default 1000) is how long to wait for it to show. Later `"$new"` steps keep that window, also when a menu or popover opens from it, until another act or intent names a window number.
+
+A window stays when it is still listed, at the same size, 350 ms after it was first seen. That is the whole test: a menu or a tooltip that takes longer than 350 ms to close is bound in place of the sheet that comes after it, and the step is ok. Each `"$new"` step's result gives the number it used in `window`; when it matters which window that is, read it with `desktop_ax` before you act in it. When the batch needs the sheet and something else may be up first, end the batch at the act, wait for the sheet by its title (`desktop_windows` with `app`, `titleContains` and `waitMs`) and use its number in the calls that follow.
+
+The first `"$new"` step takes those 350 ms on top of the wait for the window. A `desktop_ax` step that waits for a match in the window has what is left of `waitMs` once the window showed: the 350 ms are not taken from it.
+
+When two or more new windows stay, the `"$new"` step is refused as `stale_ref` with nothing sent to either, and `error.detail.candidates` lists each one's `window`, `title`, `width` and `height`, and its `layer` when it is not an ordinary window (101 is a pop-up menu, 8 an alert or a modal panel, 3 a floating panel; a sheet has none): use the number you mean in your next call. A `timeout` means none stayed (`error.detail.gone` lists what showed and went) or they were still changing when the wait ended.
+
+`desktop_open` waits out a starting app's first windows by the same rule, for a second and a half at most. `settling: true` in its reply means they were still changing then: list them again with `desktop_windows` before you choose one.
+
 ## Guide the optional visual pointer
 
 For `desktop_vla` (Dexter), pass a tight `roi` in window points with `x`, `y`, `width` and `height`. Aim for at least 2x magnification. Keep nearby landmarks and both drag endpoints visible. Exclude every forbidden control. If that is impossible, choose another method.

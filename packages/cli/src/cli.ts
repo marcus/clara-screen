@@ -44,6 +44,8 @@ Commands
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
+                                        settling: true means its windows were still changing when the wait for them to
+                                        hold still ended: list them again before choosing one
                                         unexpectedActivation flags a background launch that came forward. Check focusRestored
   quit --app "TextEdit" [--timeout-ms n]
                                         ask an app to quit and wait for it to go. quit: false with timedOut means it
@@ -142,7 +144,8 @@ Commands
                                         a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent
-                                        window "$new" or "$opened" waits for one new same-owner window after an act or intent
+                                        window "$new" or "$opened" waits for the one new same-owner window that stays after an act or intent
+                                        one that closes again first is passed over; several that stay are refused with numbers and titles
                                         waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
                                         --compact-steps omits raw data from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"

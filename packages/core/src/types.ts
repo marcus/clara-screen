@@ -130,6 +130,11 @@ export interface WindowInfo {
   /** The window is part of macOS itself (menu bar extras, the Dock, Control Center). Listed unless `systemChrome` is switched off. */
   systemChrome?: boolean
   /**
+   * The window-server layer, when the helper says one that is not an ordinary window's 0: 3 is a floating panel, 8 a
+   * modal panel or an alert, 101 a pop-up menu. A sheet is at 0. It tells two windows with no title apart.
+   */
+  layer?: number
+  /**
    * For an Open or Save panel, which AppKit runs in its own service and lists under that service's name: the name of
    * the app it is shown for (`TextEdit`).
    */

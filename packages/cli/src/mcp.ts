@@ -55,7 +55,7 @@ export interface RuntimeOptions {
    * a test never writes to the home folder.
    */
   shotsPath?: string
-  /** How long desktop_open watches a just-started app's first window (see SessionOptions.openSettleMs). */
+  /** How long a window that has just opened is watched before desktop_open or "$new" answers with it (see SessionOptions.openSettleMs). */
   openSettleMs?: number
 }
 
@@ -175,7 +175,8 @@ const STEP = {
   type: 'object', additionalProperties: false, required: ['tool'],
   properties: {
     tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' },
-    args: { type: 'object' }, waitMs: WAIT, expect: EXPECT,
+    args: { type: 'object', description: 'window "$new" is the new window that stays (one that closes again first is passed over), kept for later steps. Several that stay are refused with their numbers and titles.' },
+    waitMs: WAIT, expect: EXPECT,
     requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: REQUIRE_EFFECT },
     expectChanged: { description: 'Alias for requireEffect.', anyOf: REQUIRE_EFFECT },
   },
@@ -276,7 +277,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled). unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts.',
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
@@ -493,7 +494,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         }
         if (isOpened(input.window)) {
           if (!resolveOpened) throw bad('The opening step failed')
-          const child = await resolveOpened(waitBudget(input.waitMs))
+          const took: { bindingMs?: number } = {}
+          const child = await resolveOpened(waitBudget(input.waitMs), took)
           input.window = resolved = child.window
           if (call.tool === 'desktop_act') {
             if (input.generation !== undefined && input.generation !== child.generation) throw new ScreenRefusal('stale_generation', 'Unexpected window generation')
@@ -501,6 +503,10 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           }
           if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role || input.gone)) delete input.waitMs
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
+          // A wait that goes on in the window is counted from when the window showed. Binding it (watching that it
+          // stays, then taking it) is the batch's time, not the match's, so what the line above took off for it is
+          // given back.
+          if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
         const result = await callTool(runtime, call.tool, input, cancelled)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
