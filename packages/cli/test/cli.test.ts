@@ -1002,9 +1002,14 @@ test('a batch over MCP attaches the image of each look step, as a look alone doe
   // A smaller, older one still fits beside a newer one that did not.
   const mixed = await batch([look(), look(), look()], { bytes: [100_000, 700_000, 400_000] })
   assert.deepEqual([mixed.images.map(i => i[0]), mixed.structuredContent.imagesOmitted, mixed.bytes <= MAX_BATCH_REPLY_BYTES], [[1, 3], [1], true])
-  // The newest picture is sent whatever its size, as a look alone would send it.
+  // The newest picture is sent whatever its size, as a look alone would send it: the megabyte limits the earlier ones.
   const huge = await batch([look(), look()], { bytes: [4, 900_000] })
-  assert.deepEqual([huge.images.map(i => i.length), huge.structuredContent.imagesOmitted], [[900_000], [0]])
+  assert.deepEqual([huge.images.map(i => i.length), huge.structuredContent.imagesOmitted, huge.bytes > MAX_BATCH_REPLY_BYTES], [[900_000], [0], true])
+  // Two fit while each is under about 370 KB of JPEG, as the docs say. Past that the older one is left out.
+  const pair = await batch([look(), look()], { bytes: [370_000, 370_000] }), wide = await batch([look(), look()], { bytes: [380_000, 380_000] })
+  assert.deepEqual([pair.images.map(i => i[0]), pair.structuredContent.imagesOmitted, wide.images.map(i => i[0]), wide.structuredContent.imagesOmitted], [[1, 2], undefined, [2], [0]])
+  const eight = await batch(Array.from({ length: 8 }, () => look()), { bytes: Array.from({ length: 8 }, () => 90_000) })
+  assert.deepEqual([eight.images.length, eight.structuredContent.imagesOmitted, eight.bytes <= MAX_BATCH_REPLY_BYTES], [8, undefined, true])
 
   // Two looks written to one file: the file holds the second picture, so the first step has none to show.
   const out = join(scratch, 'same-out.jpg')
@@ -1023,7 +1028,7 @@ test('a batch over MCP attaches the image of each look step, as a look alone doe
   // The command line prints paths, as before: nothing is added to its reply.
   for (const run of [one, ten, same]) assert.equal('imagesOmitted' in run.cli, false)
   const schema = TOOLS.find(t => t.name === 'desktop_batch')!
-  assert.match(schema.description, /desktop_look step attaches its image.*up to 8 images and a reply of 1 MB.*imagesOmitted/)
+  assert.match(schema.description, /desktop_look step attaches its image.*newest is attached at any size.*up to 8 images in all and a 1 MB reply.*imagesOmitted/)
 })
 
 test('malformed and unknown requests get JSON-RPC errors', async () => {
