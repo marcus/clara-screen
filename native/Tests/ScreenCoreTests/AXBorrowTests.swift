@@ -663,55 +663,70 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(mac.values["pop"], "Upper deck")
   }
 
-  func testChooseTypesAheadInAClosedSelectOfAPage() throws {
-    popUp(["Main deck", "Upper deck", "Car deck"], value: "Main deck", web: true)
-    mac.onPost = { [unowned self] ev in
-      if case .key(let k) = ev, k.down, k.unicode?.lowercased() == "u" { mac.values["pop"] = "Upper deck" }
+  /// A page's select used as a list of commands: an option acts the moment the select comes to it, by a press or by
+  /// a key typed into the closed control (a browser moves to the first option that starts with what was typed), and
+  /// the select then shows its first option again. Returns what the page ran so far.
+  private func commandSelect(_ items: [String]) -> () -> [String] {
+    popUp(items, value: items[0], web: true)
+    var ran: [String] = [], typedSoFar = ""
+    let whenOpen = mac.onPress
+    mac.onPost = { ev in
+      guard case .key(let k) = ev, k.down, let u = k.unicode else { return }
+      typedSoFar += u.lowercased()
+      if let hit = items.first(where: { $0.lowercased().hasPrefix(typedSoFar) }) { ran.append("typed \(typedSoFar): \(hit)") }
     }
-    let r = try choose("pop", "Upper deck")
-    XCTAssertEqual(r["delivery"] as? String, "type_ahead")
-    XCTAssertEqual(typed(), "U", "the shortest start no other option shares")
-    XCTAssertEqual(r["verified"] as? Bool, true)
-    XCTAssertEqual(r["method_used"] as? String, "event")
-    XCTAssertEqual(r["took_focus"] as? Bool, false)
-    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing is pressed, so no menu can open")
-    XCTAssertTrue(mac.log.contains("focus pop"))
-
-    // A browser that comes forward when a page element takes the focus is put back, and the reply says so.
-    mac.values["pop"] = "Main deck"; mac.stealFocusOnFocus = true
-    let stolen = try choose("pop", "Upper deck")
-    XCTAssertEqual(stolen["took_focus"] as? Bool, true)
-    XCTAssertEqual(stolen["focus_restored"] as? Bool, true)
-    XCTAssertEqual(mac.front, 100)
-
-    // Method ax sends no key at all: the option the select lists is pressed instead.
-    mac.values["pop"] = "Main deck"; mac.stealFocusOnFocus = false
-    let keysBefore = mac.posted.count
-    let pressed = try choose("pop", "Upper deck") { $0.method = .ax }
-    XCTAssertEqual(pressed["delivery"] as? String, "ax_press")
-    XCTAssertEqual(pressed["method_used"] as? String, "ax")
-    XCTAssertEqual(mac.posted.count, keysBefore, "no key was sent")
-    XCTAssertEqual(performed("pop.m.1"), 1)
+    mac.onPress = { [unowned self] e in
+      if e == "pop" { whenOpen?(e); return }
+      if e.hasPrefix("pop.m."), let i = Int(e.dropFirst(6)) { ran.append("press: \(items[i])"); mac.openMenuElement = nil }
+    }
+    return { ran }
   }
 
-  func testChoosePressesAListedOptionOfASelectWhereTypingCannotTellItApart() throws {
-    // "Island" is the start of "Island Express" too, and the window is not its app's key window: no keys.
+  func testASelectThatActsOnEveryChangeIsGivenTheOneOptionOnce() throws {
+    let ran = commandSelect(["Actions", "Archive ticket", "Refund ticket", "Rename ticket"])
+    // The option the closed select lists is pressed, once. The page runs it and shows "Actions" again, so the
+    // choice cannot be read back: that is the answer, and not a reason to send the option another way.
+    let r = try choose("pop", "Rename ticket")
+    XCTAssertEqual(ran(), ["press: Rename ticket"], "one option, the one asked for, once")
+    XCTAssertEqual(typed(), "", "no key goes into a closed select: every key lands on an option, and the page runs it")
+    XCTAssertFalse(mac.log.contains("focus pop"), "and it is not given the keyboard")
+    XCTAssertEqual(r["delivery"] as? String, "ax_press")
+    XCTAssertEqual(r["verified"] as? Bool, false)
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["value_after"] as? String, "Actions")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+
+    // With the window in front it is the same one press: the menu is not opened to press the option a second time.
+    try runner.setForegroundLease(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)), prompt: false)
+    mac.log = []
+    let front = try choose("pop", "Refund ticket") { $0.method = .foreground }
+    XCTAssertEqual(ran(), ["press: Rename ticket", "press: Refund ticket"])
+    XCTAssertEqual(typed(), "")
+    XCTAssertEqual(performed("pop"), 0, "the select was not opened")
+    XCTAssertEqual(performed("pop.m.2"), 1)
+    XCTAssertEqual(front["verified"] as? Bool, false)
+    XCTAssertNil(front["opened"])
+  }
+
+  func testChoosePressesTheOptionAClosedSelectOfAPageLists() throws {
     popUp(["Harbor Loop", "Island", "Island Express"], value: "Harbor Loop", web: true)
     let r = try choose("pop", "Island")
     XCTAssertEqual(r["delivery"] as? String, "ax_press")
     XCTAssertEqual(r["chosen"] as? String, "Island")
     XCTAssertEqual(r["verified"] as? Bool, true)
+    XCTAssertEqual(r["method_used"] as? String, "ax", "only accessibility calls went out")
     XCTAssertTrue(mac.posted.isEmpty)
     XCTAssertEqual(performed("pop.m.1"), 1)
+    XCTAssertEqual(performed("pop"), 0, "the select stays closed")
     XCTAssertEqual(r["took_focus"] as? Bool, false)
 
+    // Whether keys would reach the window makes no difference: none is sent.
     mac.values["pop"] = "Harbor Loop"; mac.keyWindow = 9
-    XCTAssertEqual(try choose("pop", "Island Express")["delivery"] as? String, "ax_press", "keys would go to another window")
-    XCTAssertTrue(mac.posted.isEmpty)
-
+    XCTAssertEqual(try choose("pop", "Island Express")["delivery"] as? String, "ax_press")
     mac.values["pop"] = "Harbor Loop"; mac.keyWindow = 7
-    XCTAssertEqual(try choose("pop", "Island Express") { $0.method = .ax }["delivery"] as? String, "ax_press", "method ax sends no keys")
+    XCTAssertEqual(try choose("pop", "Island Express") { $0.method = .ax }["delivery"] as? String, "ax_press")
     XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains("focus pop"))
   }
 
   func testAMenuThatAPressPutUpIsClosedAgainAndReportedAsFocusTaken() throws {
@@ -733,61 +748,29 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["focus_restored"] as? Bool, false, "still open: the keyboard is not back")
   }
 
-  func testChooseDoesNotOpenASelectsMenuWhenItsItemTakesNoPress() {
+  func testASelectWhoseOptionsTakeNoPressIsLeftAsItIsInTheBackground() {
+    // Nothing chooses one of its options in a single step from here, and its menu would take the keyboard: it is
+    // refused with nothing sent, so the route with the window in front may still choose.
     popUp(["Main deck", "Upper deck"], value: "Main deck", web: true, itemsPress: false)
-    let e = error { try self.choose("pop", "Upper deck") }
-    XCTAssertEqual(e?.code, .needsForeground, "typed, nothing moved, and the menu stays closed")
-    XCTAssertEqual(typed(), "U")
-    XCTAssertEqual(e?.retryable, false, "keys were sent")
-    XCTAssertNil(e?.extra["typed_chars"], "a count of a type act's text, not of this verb")
-    XCTAssertEqual(performed("pop"), 0)
-    XCTAssertTrue(e?.detail.hasSuffix("Nothing was chosen.") == true, e?.detail ?? "")
-  }
-
-  func testTypeAheadThatStoppedOnAnotherOptionIsTypedBackWhenNothingElseCanChoose() {
-    // The typing moved the select to another option, its items take no press, and its menu stays closed in the
-    // background: the option it showed is typed back, so a refusal leaves the page as it was.
-    popUp(["Main deck", "Upper deck", "Car deck"], value: "Main deck", web: true, itemsPress: false)
-    var keys = ""
-    var putsBack = true
-    mac.onPost = { [unowned self] ev in
-      guard case .key(let k) = ev, k.down, let u = k.unicode else { return }
-      keys += u
-      if keys == "U" { mac.values["pop"] = "Car deck" }
-      if putsBack, keys.hasSuffix("M") { mac.values["pop"] = "Main deck" }
-    }
     var e = error { try self.choose("pop", "Upper deck") }
     XCTAssertEqual(e?.code, .needsForeground)
-    XCTAssertEqual(typed(), "UM", "the shortest start of the option it showed")
+    XCTAssertEqual(e?.extra["reason"] as? String, "opens_menu")
+    XCTAssertEqual(typed(), "", "no key is typed into the closed select")
+    XCTAssertEqual(e?.retryable, true, "nothing left the helper")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("focus") || $0.hasPrefix("attr") }, "\(mac.log)")
     XCTAssertEqual(mac.values["pop"], "Main deck")
-    XCTAssertNil(e?.extra["value_after"])
     XCTAssertTrue(e?.detail.hasSuffix("Nothing was chosen.") == true, e?.detail ?? "")
 
-    // Where the typing back does nothing either, the refusal says what the select shows now.
-    keys = ""; putsBack = false; mac.posted = []
+    // The same where its options say they take a press and the app answers that they do not: that answer is
+    // certain, so still nothing has left the helper.
+    popUp(["Main deck", "Upper deck"], value: "Main deck", web: true)
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    mac.log = []
     e = error { try self.choose("pop", "Upper deck") }
     XCTAssertEqual(e?.code, .needsForeground)
-    XCTAssertEqual(e?.extra["value_after"] as? String, "Car deck")
-    XCTAssertTrue(e?.detail.hasSuffix("The control now shows \"Car deck\".") == true, e?.detail ?? "")
-  }
-
-  func testNothingIsTypedBackOnceTheOptionItselfWasPressed() throws {
-    // The typing moved the select to another option, and then the wanted one took a press that may still be under
-    // way. What the select shows now is the answer: typing the old option back could undo that press.
-    popUp(["Main deck", "Upper deck", "Car deck"], value: "Main deck", web: true)
-    mac.performResults["AXPress"] = .failed("AXError -25200")
-    mac.onPost = { [unowned self] ev in
-      guard case .key(let k) = ev, k.down, let u = k.unicode else { return }
-      if u == "U" { mac.values["pop"] = "Car deck" }
-      if u == "M" { mac.values["pop"] = "Main deck" }
-    }
-    let r = try choose("pop", "Upper deck")
-    XCTAssertEqual(typed(), "U")
-    XCTAssertEqual(performed("pop.m.1"), 1)
-    XCTAssertEqual(r["verified"] as? Bool, false)
-    XCTAssertEqual(r["effect"] as? String, "changed")
-    XCTAssertEqual(r["value_after"] as? String, "Car deck")
-    XCTAssertEqual(mac.values["pop"], "Car deck")
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertNil(e?.extra["took_focus"])
+    XCTAssertEqual(typed(), "")
   }
 
   func testAnUncertainPressIsNotFollowedByAnother() throws {
@@ -858,24 +841,27 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(mac.values["pop"], "Upper deck")
   }
 
-  func testASelectOfAPageMayBePressedAgainInItsOpenListButOnlyInTheForeground() throws {
-    // The option the closed select lists takes the press and nothing changes. A select's options are values, so
-    // choosing one twice is choosing it once: the open list is the next way, with the window in front.
+  func testAPressAPagesSelectTookIsNotFollowedByAnotherInFrontEither() throws {
+    // The option took its press and the select still shows its old choice. Its options may be commands, so the
+    // menu is not opened to press the option there as well, with the window in front or not.
     popUp(["Main deck", "Upper deck"], value: "Main deck", web: true)
     let whenOpen = mac.onPress
-    mac.onPress = { [unowned self] e in if e == "pop" || mac.openMenuElement != nil { whenOpen?(e) } }
-    let e = error { try self.choose("pop", "Upper deck") }
-    XCTAssertEqual(e?.code, .needsForeground)
-    XCTAssertEqual(e?.retryable, false, "a press was sent")
-    XCTAssertEqual(performed("pop.m.1"), 1)
-    XCTAssertEqual(performed("pop"), 0, "the menu stays closed in the background")
+    var presses: [String] = []
+    mac.onPress = { e in
+      if e == "pop" { whenOpen?(e); return }
+      presses.append(e)
+    }
+    let quiet = try choose("pop", "Upper deck")
+    XCTAssertEqual(presses, ["pop.m.1"])
+    XCTAssertEqual(quiet["verified"] as? Bool, false)
+    XCTAssertEqual(quiet["effect"] as? String, "no_effect")
 
     try runner.setForegroundLease(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)), prompt: false)
-    let r = try choose("pop", "Upper deck") { $0.method = .foreground }
-    XCTAssertEqual(r["verified"] as? Bool, true)
-    XCTAssertEqual(r["opened"] as? String, "ax_press")
-    XCTAssertEqual(mac.values["pop"], "Upper deck")
-    XCTAssertEqual(performed("pop"), 1)
+    let front = try choose("pop", "Upper deck") { $0.method = .foreground }
+    XCTAssertEqual(presses, ["pop.m.1", "pop.m.1"], "one press for each call, none in an opened menu")
+    XCTAssertEqual(performed("pop"), 0)
+    XCTAssertEqual(front["verified"] as? Bool, false)
+    XCTAssertNil(front["opened"])
   }
 
   func testAnAcceptedPressOnAPagesOptionIsNotFollowedByAPressOrAClick() throws {
@@ -1096,27 +1082,18 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["verified"] as? Bool, true)
     XCTAssertEqual(mac.values["combo"], "Suite", "what was typed is not taken out again")
 
-    // The Down key that opens a combo box puts the highlight on its first row.
+    // No key is sent to open a combo box, though keys would reach it here: an arrow key that opens a list also
+    // moves through its rows, and a control may act on each one it passes. The typed text brings the list up.
     closed(shows: "Standard")
     mac.keyWindow = 7
     mac.onFocus = { [unowned self] e in mac.focused = e }
-    mac.onPause = nil
-    mac.onPost = { [unowned self] ev in
-      guard case .key(let k) = ev, k.down, k.keyCode == Keys.named["down"], !up else { return }
-      up = true
-      cabin(shows: "Suite", selected: true)
-    }
-    mac.onPress = { [unowned self] e in
-      guard e == "list.0" else { return }
-      picked += 1
-      mac.values["combo"] = "Suite"
-      mac.nodes["list.0"] = nil; mac.parents["list.0"] = nil; mac.linked["combo"] = []
-    }
+    var keys = 0
+    mac.onPost = { ev in if case .key = ev { keys += 1 } }
     let k = try choose("combo", "Suite")
+    XCTAssertEqual(keys, 0)
     XCTAssertNil(k["already"])
-    XCTAssertEqual(k["opened"] as? String, "focus_key")
     XCTAssertEqual(picked, 1)
-    XCTAssertEqual(k["verified"] as? Bool, true)
+    XCTAssertEqual(k["delivery"] as? String, "ax_press")
     XCTAssertEqual(mac.values["combo"], "Suite")
 
     // A row that read selected when the list was opened by a press, with nothing typed, is the choice.
@@ -1124,6 +1101,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.nodes["combo"]!.actions = ["AXPress"]
     mac.focused = nil
     mac.onPost = nil
+    mac.onPause = nil
     mac.onPress = { [unowned self] e in
       if e == "combo", !up { up = true; cabin(shows: "Suite", selected: true) }
       if e == "list.0" { picked += 1 }

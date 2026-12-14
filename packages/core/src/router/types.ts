@@ -20,8 +20,9 @@ export const AUTO_ROUTES: Readonly<Record<IntentVerb, readonly RouteStep[]>> = {
   set_field: ['ax', 'cdp', 'window_event', 'foreground'],
   menu: ['ax', 'vla', 'foreground'],
   scroll_until: ['ax', 'cdp', 'window_event', 'foreground'],
-  // One helper verb both times. In the background it picks the quiet way itself (a press, type-ahead, a row
-  // selected) and refuses where a menu would have to open; the foreground route is that same verb with the window in front.
+  // One helper verb both times. In the background it takes the option in one step (a press, a row selected, a
+  // click) and refuses, having sent nothing, where a menu would have to open; the foreground route is that same
+  // verb with the window in front. It follows only a refusal that says nothing was sent.
   choose: ['ax', 'foreground'],
 }
 

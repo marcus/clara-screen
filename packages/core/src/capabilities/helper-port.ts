@@ -67,6 +67,19 @@ const blockedByOf = (raw: unknown): BlockedBy | undefined => {
   return Object.keys(out).length ? out : undefined
 }
 
+const CONNECTION_CLOSED = 'the helper connection was closed'
+const WENT_AWAY = 'Clara Screen went away'
+
+/**
+ * Whether a request reached the helper and its answer never came: the helper did not answer in time, or the
+ * connection dropped while the request was pending. What it asked for may have been done. A helper that is not
+ * running or not connected was never written to, and a refusal the helper sent is an answer.
+ */
+export function replyLost(error: unknown): boolean {
+  if (!(error instanceof ScreenRefusal) || error.detail?.helper === true) return false
+  return error.code === 'timeout' || error.message === CONNECTION_CLOSED || error.message.startsWith(`${WENT_AWAY}:`)
+}
+
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
 export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const helperCode = String(message.error ?? 'failed')
@@ -153,7 +166,7 @@ export class SocketHelperPort implements HelperPort {
   close(): void {
     this.closed = true
     this.socket?.destroy()
-    this.failAll('unavailable', 'the helper connection was closed')
+    this.failAll('unavailable', CONNECTION_CLOSED)
   }
 
   async request(op: string, fields: Record<string, unknown> = {}, timeoutMs = REQUEST_MS): Promise<HelperReply> {
@@ -180,7 +193,7 @@ export class SocketHelperPort implements HelperPort {
         this.error = message
         this.connecting = undefined
         this.log(`helper ${was ? 'disconnected' : 'unavailable'}: ${message}`)
-        this.failAll('unavailable', `Clara Screen went away: ${message}`)
+        this.failAll('unavailable', `${WENT_AWAY}: ${message}`)
         done(false)
       }
       this.socket = socket

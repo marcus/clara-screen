@@ -371,7 +371,8 @@ test('choose brings a dropdown to an option with the helper\'s own verb, and tak
   a.desktop.onAct = () => chose()
   const quiet = await a.router.choose(MAIL, 'Deck', 'upper')
   assert.deepEqual([quiet.ok, quiet.backendUsed, quiet.triedBackends], [true, 'ax', ['ax']])
-  // No method: the helper picks between a press, type-ahead and a refusal. method ax would forbid it the keys.
+  // No method: the helper picks between a press, a row selected, a click and a refusal. method ax would forbid it
+  // a click and the text it types into a combo box's field.
   assert.deepEqual(a.desktop.of('act'), [{ act: 'action', window: MAIL, target: { ref: 'e9' }, name: 'choose', text: 'upper' }])
   assert.deepEqual(quiet.detail, { methodUsed: 'ax', tookFocus: false, effect: 'changed', ref: 'e9', chosen: 'Upper deck', valueAfter: 'Upper deck', verified: true, delivery: 'ax_press' })
 
@@ -448,6 +449,57 @@ test('choose stops where the option is not there, is not one option, or was pres
     const refused = await router.run({ verb: 'choose', window: MAIL, ...bad } as never)
     assert.deepEqual([refused.error?.code, refused.error?.message], ['bad_request', 'choose needs a target and text: the option to choose'])
   }
+})
+
+test('choose sends an option once: the foreground route follows only a refusal that says nothing was sent', async () => {
+  const run = async (onAct: (f: Record<string, any>) => HelperReply) => {
+    const { desktop, router } = setup()
+    desktop.tree = DECK
+    desktop.onAct = onAct
+    const result = await router.choose(MAIL, 'Deck', 'Upper deck')
+    return { result, acts: desktop.of('act').length }
+  }
+  const inFront = (f: Record<string, any>) => f.method === 'foreground'
+  const menu = 'its list opens as a menu that takes the whole desktop\'s keyboard'
+
+  // Nothing left the helper: the route with the window in front may choose.
+  const quiet = await run(f => { if (!inFront(f)) throw helperSaid('needs_foreground', menu, 'opens_menu', {}, true); return chose({ method_used: 'foreground' }) })
+  assert.deepEqual([quiet.result.ok, quiet.result.triedBackends, quiet.acts], [true, ['ax', 'foreground'], 2])
+  const untaken = await run(f => { if (!inFront(f)) throw helperSaid('unavailable', 'option "Upper deck" takes no press here', 'unsupported_action', {}, true); return chose({ method_used: 'foreground' }) })
+  assert.deepEqual([untaken.result.ok, untaken.result.triedBackends, untaken.acts], [true, ['ax', 'foreground'], 2])
+
+  // Something left the helper, and it asks for the foreground: an option may have gone out, so no route sends it again.
+  const sent = await run(() => { throw helperSaid('needs_foreground', menu, 'opens_menu', {}, false) })
+  assert.deepEqual([sent.result.ok, sent.result.error?.code, sent.result.error?.retryable, sent.result.triedBackends, sent.acts], [false, 'needs_foreground', false, ['ax'], 1])
+
+  // The helper says that a step that may have chosen went out.
+  const unknown = await run(() => { throw helperSaid('unavailable', 'the option went away. The option may have been chosen: it was sent once and is not sent again.', 'delivery_unknown') })
+  assert.deepEqual([unknown.result.error?.code, unknown.result.error?.detail?.reason, unknown.result.triedBackends, unknown.acts], ['unavailable', 'delivery_unknown', ['ax'], 1])
+
+  // Any other refusal of the helper that does not say "nothing was sent" ends the intent too.
+  for (const [message, reason] of [['option "Upper deck" takes no press here', 'unsupported_action'], ['the option went away before it was pressed; read the window again', ''], ['the field holds text that could not be replaced; nothing was typed', 'unsupported_action']] as const) {
+    const ended = await run(() => { throw helperSaid('unavailable', message, reason) })
+    assert.deepEqual([ended.result.ok, ended.result.triedBackends, ended.acts], [false, ['ax'], 1], message)
+  }
+
+  // No answer came back for a request that was written: it may have been done.
+  const lost = [
+    new ScreenRefusal('timeout', 'Clara Screen did not answer act within 10 s', { retryable: true }),
+    new ScreenRefusal('unavailable', 'the helper connection was closed', { retryable: true }),
+    new ScreenRefusal('unavailable', 'Clara Screen went away: read ECONNRESET', { retryable: true }),
+    new Error('socket hang up'),
+  ]
+  for (const thrown of lost) {
+    const gone = await run(() => { throw thrown })
+    assert.deepEqual([gone.result.ok, gone.result.error?.retryable, gone.result.error?.detail?.reason, gone.result.error?.detail?.ref, gone.result.triedBackends, gone.acts],
+      [false, false, 'delivery_unknown', 'e9', ['ax'], 1], thrown.message)
+    assert.match(gone.result.error!.message, /^The option may have been chosen: ax sent the request once and no answer came back\. No other route was tried\./)
+  }
+  assert.equal((await run(() => { throw lost[0]! })).result.error?.code, 'timeout')
+
+  // A helper that was never written to is not a lost answer: the next route may still reach it.
+  const down = await run(f => { if (!inFront(f)) throw new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }); return chose({ method_used: 'foreground' }) })
+  assert.deepEqual([down.result.ok, down.result.triedBackends, down.acts], [true, ['ax', 'foreground'], 2])
 })
 
 test('a session carries choose to the helper once, under the window lease, and asks for the foreground only on the route that needs it', async () => {

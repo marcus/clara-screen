@@ -7,7 +7,6 @@ final class FakeDropdown: OptionDriver {
   var all: [String]
   var listsWhileClosed = false
   var searchable = false
-  var typeAhead = false                 // a closed HTML select: typing picks the first option that starts so
   var freeText = false                  // a field: it shows whatever is typed, and lists nothing
   var opensAt = "ax_press"
   var needsFront = false                // its list is a menu: left closed, and the flow is told why
@@ -15,13 +14,15 @@ final class FakeDropdown: OptionDriver {
   var staysListed = false               // a press leaves the list as it was
   var staysOpen = false                 // nothing closes it again
   var chosenRow: Int?                   // an option that reads as chosen though the control shows nothing
-  var failChoosing: ScreenError?
-  var putsBack = true                   // a dismissed type-ahead finds its way back to the old option
+  var failChoosing: ScreenError?        // the option took nothing: thrown before anything is sent
+  var failAfterSending: ScreenError?    // something went wrong once the step that may have chosen was out
+  var putsBack = true                   // text typed into the field can be taken out again
   var isOpen = false
   var filterText: String?
   var log: [String] = []
   private(set) var opened = ""
   private(set) var heldBack: ScreenError?
+  private(set) var sent = false
   private var typedFrom: String?
 
   init(value: String = "", options: [String]) { self.value = value; all = options }
@@ -42,17 +43,11 @@ final class FakeDropdown: OptionDriver {
       heldBack = ScreenError(.needsForeground, "the list opens as a menu.", extra: ["reason": "opens_menu"])
       return false
     }
-    if typeAhead { return false }
     isOpen = true; opened = opensAt
     return true
   }
   func filter(_ text: String) throws -> String? {
     log.append("filter:\(text)")
-    if typeAhead {
-      typedFrom = value
-      if let hit = all.first(where: { $0.lowercased().hasPrefix(text.lowercased()) }) { value = hit }
-      return "type_ahead"
-    }
     if freeText { typedFrom = value; value = text; return "typed" }
     guard searchable else { return nil }
     filterText = text
@@ -62,6 +57,8 @@ final class FakeDropdown: OptionDriver {
     let label = options()[index]
     log.append("choose:\(label)")
     if let failChoosing { throw failChoosing }
+    sent = true
+    if let failAfterSending { throw failAfterSending }
     if choosingSetsValue { value = label }
     if !staysListed { isOpen = false; listsWhileClosed = false }
     return "ax_press"
@@ -119,30 +116,6 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(OptionMatch.pick("delete  ACCOUNT", among: opts, exact: true), .one(0))
   }
 
-  func testTypeAheadIsTheShortestStartNoOtherOptionShares() {
-    let routes = ["Choose a route", "Harbor Loop", "Night Crossing", "Island Express", "Island Local"]
-    XCTAssertEqual(OptionMatch.typeAhead("Night Crossing", among: routes), "N")
-    XCTAssertEqual(OptionMatch.typeAhead("Island Local", among: routes), "Island L")
-    XCTAssertEqual(OptionMatch.typeAhead("Island Express", among: routes), "Island E")
-    XCTAssertEqual(OptionMatch.typeAhead("Car deck", among: ["Car", "Car deck"]), "Car d", "never ends on the space")
-    XCTAssertEqual(OptionMatch.typeAhead("  Upper deck ", among: ["Main deck", "  Upper deck "]), "U", "outer space is not typed")
-    XCTAssertNil(OptionMatch.typeAhead("Island", among: ["Island", "Island Express"]), "typing could stop on the longer one")
-    XCTAssertNil(OptionMatch.typeAhead("Pet", among: ["Pet", "pet"]), "two options that type the same")
-    XCTAssertNil(OptionMatch.typeAhead("Meal", among: ["Bicycle", "Pet"]), "not in the list")
-    XCTAssertNil(OptionMatch.typeAhead("Deck\tA", among: ["Deck\tA"]), "a Tab would leave the control")
-    XCTAssertNil(OptionMatch.typeAhead("   ", among: ["   "]))
-  }
-
-  func testTypeAheadNeverEndsOnAKeyThatOnlyRepeatsTheFirst() {
-    // A browser's list takes a second key that repeats the first as "the next option with this letter", not as a
-    // longer start. So the keys go on to the first one that differs: from there the list matches all that was typed.
-    XCTAssertEqual(OptionMatch.typeAhead("aardvark ferry", among: ["aardvark ferry", "abacus ferry"]), "aar")
-    XCTAssertEqual(OptionMatch.typeAhead("00 Depot", among: ["00 Depot", "01 Depot"]), "00 D")
-    XCTAssertEqual(OptionMatch.typeAhead("110", among: ["10", "110", "12"]), "110")
-    XCTAssertEqual(OptionMatch.typeAhead("Aaron pier", among: ["Aaron pier", "Abel pier"]), "Aa", "a capital and a small letter are two keys")
-    XCTAssertNil(OptionMatch.typeAhead("111", among: ["110", "111"]), "nothing in it differs from its first key")
-  }
-
   // MARK: the flow
 
   func testAlreadyChosenSendsNothing() throws {
@@ -191,17 +164,6 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(out.json["filtered"] as? Bool, true)
   }
 
-  func testAClosedSelectTakesTheTextAsTypeAhead() throws {
-    let d = FakeDropdown(value: "One way", options: ["One way", "Return", "Season"]); d.typeAhead = true
-    let out = try OptionFlow.run(d, want: "Season")
-    XCTAssertEqual(out.delivery, "type_ahead")
-    XCTAssertEqual(out.valueAfter, "Season")
-    XCTAssertEqual(out.chosen, "Season")
-    XCTAssertTrue(out.verified)
-    XCTAssertFalse(d.log.contains { $0.hasPrefix("choose") })
-    XCTAssertEqual(d.log.last, "dismiss", "after a choice nothing is typed back")
-  }
-
   func testTextThatAFieldShowsBecauseItWasTypedIsNotAChoice() {
     // A field takes any text. Typing "Standard" into one that lists nothing chose no option: set_field does that.
     let d = FakeDropdown(value: "", options: []); d.freeText = true
@@ -213,25 +175,61 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(d.log, ["open", "filter:Standard", "close"])
   }
 
-  func testTypeAheadThatStopsOnAnotherOptionIsPutBackAndTheListLeftClosed() {
-    // "Sea" could mean several: only the list could say, and opening it takes the keyboard.
-    let d = FakeDropdown(value: "One way", options: ["One way", "Seaside return", "Season"]); d.typeAhead = true; d.needsFront = true
-    let e = refusal { try OptionFlow.run(d, want: "Sea", waitMs: 100) }
+  func testAListThatOnlyOpensAsAMenuIsLeftClosedAndNothingIsSent() {
+    // Its options cannot be read while it is closed, and opening it takes the keyboard: that is the answer. No key
+    // goes into the closed list to try its options one by one.
+    let d = FakeDropdown(value: "One way", options: ["One way", "Seaside return", "Season"]); d.needsFront = true
+    let e = refusal { try OptionFlow.run(d, want: "Season", waitMs: 100) }
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertEqual(e?.extra["reason"] as? String, "opens_menu")
-    XCTAssertEqual(d.value, "One way", "what the typing moved is put back")
-    XCTAssertNil(e?.extra["value_after"])
-    XCTAssertEqual(d.log, ["open", "filter:Sea", "close"])
+    XCTAssertEqual(d.value, "One way")
+    XCTAssertFalse(d.sent)
+    XCTAssertFalse(d.log.contains { $0.hasPrefix("choose") }, "\(d.log)")
+    XCTAssertNil(e?.retryable, "left to the runner, which knows that nothing left the helper")
     XCTAssertTrue(e?.detail.hasSuffix("Nothing was chosen.") == true, e?.detail ?? "")
   }
 
-  func testARefusalSaysWhatTheControlShowsWhenItCouldNotBePutBack() {
-    let d = FakeDropdown(value: "One way", options: ["One way", "Seaside return", "Season"]); d.typeAhead = true; d.needsFront = true; d.putsBack = false
-    let e = refusal { try OptionFlow.run(d, want: "Sea", waitMs: 100) }
-    XCTAssertEqual(e?.code, .needsForeground)
-    XCTAssertEqual(e?.extra["value_after"] as? String, "Seaside return")
-    XCTAssertTrue(e?.detail.contains("now shows \"Seaside return\"") == true, e?.detail ?? "")
+  func testARefusalSaysWhatTheControlShowsWhenTheTypedTextCouldNotBeTakenOut() {
+    let d = FakeDropdown(value: "", options: []); d.freeText = true; d.putsBack = false
+    let e = refusal { try OptionFlow.run(d, want: "Standard", waitMs: 100) }
+    XCTAssertEqual(e?.extra["value_after"] as? String, "Standard")
+    XCTAssertTrue(e?.detail.contains("now shows \"Standard\"") == true, e?.detail ?? "")
     XCTAssertFalse(e?.detail.contains("Nothing was chosen") == true)
+  }
+
+  func testAnOptionIsSentOnceWhateverTheControlShowsAfterwards() throws {
+    // The press was taken and the control shows what it showed: it may have run as a command. It is not sent again.
+    let d = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); d.listsWhileClosed = true
+    d.choosingSetsValue = false; d.staysListed = true
+    let out = try OptionFlow.run(d, want: "Refund ticket")
+    XCTAssertEqual(d.log.filter { $0.hasPrefix("choose") }, ["choose:Refund ticket"])
+    XCTAssertFalse(out.verified)
+    XCTAssertEqual(out.effect, .noEffect)
+    XCTAssertEqual(out.valueAfter, "Actions")
+    XCTAssertEqual(d.log.last, "dismiss", "and no key follows a step that may have chosen")
+  }
+
+  func testARefusalAfterAStepThatMayHaveChosenSaysSoAndInvitesNoOtherRoute() {
+    // Whatever goes wrong once the step is out, the refusal is not one that another route may answer by sending
+    // the option again: needs_foreground would bring the window forward and press it a second time.
+    let d = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); d.listsWhileClosed = true
+    d.choosingSetsValue = false
+    d.failAfterSending = ScreenError(.needsForeground, "its list opens as a menu.", extra: ["reason": "opens_menu"])
+    let e = refusal { try OptionFlow.run(d, want: "Refund ticket") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertTrue(e?.detail.contains("may have been chosen") == true, e?.detail ?? "")
+    XCTAssertFalse(e?.detail.contains("Nothing was chosen") == true, e?.detail ?? "")
+    XCTAssertEqual(d.log, ["choose:Refund ticket", "dismiss"])
+
+    // A refusal before anything went out keeps its own reason and stays open to another route.
+    let before = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); before.listsWhileClosed = true
+    before.failChoosing = ScreenError(.needsForeground, "its list opens as a menu.", extra: ["reason": "opens_menu"])
+    let early = refusal { try OptionFlow.run(before, want: "Refund ticket") }
+    XCTAssertEqual(early?.code, .needsForeground)
+    XCTAssertEqual(early?.extra["reason"] as? String, "opens_menu")
+    XCTAssertNil(early?.retryable)
   }
 
   func testAnOptionThatIsNotThereClosesTheListAndSaysWhatIsOffered() {
@@ -342,12 +340,13 @@ final class ChooseOptionTests: XCTestCase {
       var shown: String, after: String
       init(_ shown: String, after: String) { self.shown = shown; self.after = after }
       let opened = ""; let heldBack: ScreenError? = nil
+      var sent = false
       func current() -> String { shown }
       func options() -> [String] { ["Newest", "Oldest"] }
       func isChosen(_ index: Int) -> Bool { false }
       func open() throws -> Bool { false }
       func filter(_ text: String) throws -> String? { nil }
-      func choose(_ index: Int) throws -> String { shown = after; return "ax_press" }
+      func choose(_ index: Int) throws -> String { sent = true; shown = after; return "ax_press" }
       func dismiss(afterChoice: Bool) -> Bool { true }
       func pause(_ ms: Int) {}
     }

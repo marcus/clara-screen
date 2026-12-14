@@ -1976,6 +1976,10 @@ public final class Runner<P: Platform> {
     }
   }
 
+  /// What may lie over an element at a point and still leave a click there to the element: its text, its picture,
+  /// a cell or a group that only lays it out.
+  private static var passiveRoles: Set<String> { ["AXStaticText", "AXImage", "AXCell", "AXGroup", "AXLayoutArea", "AXUnknown"] }
+
   /// `choose`: brings a dropdown to the option `a.text` names. The match rule and the flow are OptionFlow's; this lends
   /// the driver the runner's guards and senders. Method ax sends no key and no pointer event; method foreground has
   /// the window in front already and may open a menu, which takes the keyboard. Returns the reply's fields, whether
@@ -1996,7 +2000,8 @@ public final class Runner<P: Platform> {
       _ = try sendEvents(c, w, element: e, globalPoint: nil, start: start, foreground: foreground, d)
     }
     let hooks = AXOptionDriver<P>.Hooks(
-      willSend: { try self.checkCancelled(start, a, foreground); d.left = true },
+      willSend: { try self.checkCancelled(start, a, foreground) },
+      didSend: { d.left = true },
       refuseDenied: { try self.refuseDenied($0) },
       keysReach: {
         guard events else { throw ScreenError(.failed, "method ax sends no keys", retryable: false, extra: ["reason": "unsupported_action"]) }
@@ -2012,17 +2017,15 @@ public final class Runner<P: Platform> {
         let combo = try Keys.parseCombo(name)
         try send { $0.op = .keys; $0.keys = [combo] }
       },
-      selectAll: {
-        guard events, (try? self.checkCancelled(start, a, foreground)) != nil,
-              let combo = (try? Keys.parseSequence("cmd+a"))?.first else { return false }
-        return self.platform.triggerMenuShortcut(pid: w.pid, combo: combo) != nil
-      },
       click: { target, p in
         guard events, self.inWindow(p, w) else { return false }
-        // Whatever is under the point takes the click: never a password field, and only the element meant.
+        // Whatever is under the point takes the click: never a password field, and only the element meant. What
+        // lies over it there is hit first, so it may only be the element's own text or picture: a button, a radio
+        // button or a field inside it would take the click for itself.
         let under = self.platform.pickCandidates(pid: w.pid, at: p).filter { $0.window == nil || $0.window == w.id }
         try self.refuseSecure(under.map(\.info))
-        guard under.contains(where: { $0.element == target }) else { return false }
+        guard let at = under.firstIndex(where: { $0.element == target }) else { return false }
+        guard under[..<at].allSatisfy({ Self.passiveRoles.contains($0.info.role) }) else { return false }
         var c = a
         c.op = .click; c.button = .left; c.count = 1; c.mods = []; c.confirm = false
         try self.sendPointer(c, w, p, start: start, foreground: foreground, d)

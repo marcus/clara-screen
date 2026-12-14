@@ -3,9 +3,13 @@
 // the control only when it does not list them closed, choose, read back, close what this call opened) are pure and
 // tested with a fake driver; AXOptionDriver carries them out on the accessibility tree.
 //
+// Two rules hold everywhere. A control may act on every change, so choosing never passes through another option:
+// no key goes into a closed list, and the one option is taken in a single step that can land nowhere else (a press
+// on that option's element, a selection written to its row, a click on it). And a step that may have chosen is sent
+// once: it is not followed by another, in this call or by a later route, and what the control shows is the answer.
+//
 // A native menu takes the whole desktop's keyboard while it is open, so the driver never opens one in the
-// background: it presses an item the control lists while closed, or types the first letters of the option into a
-// closed HTML select, and otherwise answers needs_foreground.
+// background: it presses an item the control lists while closed, and otherwise answers needs_foreground.
 import Foundation
 
 // MARK: the match rule
@@ -41,39 +45,6 @@ public enum OptionMatch {
     let s = norm(shown)
     return !s.isEmpty && s == norm(want)
   }
-
-  /// The keys that bring a closed list to `label` by type-ahead: its shortest start that no other option shares,
-  /// never ending on a space. Nil when another option starts with the whole label (typing could stop on that one),
-  /// when the label is not in the list exactly once, or when it holds a key that leaves the control.
-  ///
-  /// A browser's list takes a second key that repeats the first as "the next option with this letter", not as a
-  /// longer start, and goes back to matching everything typed at the first key that differs. So keys that are one
-  /// character over and over go on to the first that is another, and there is none to send when the label has none.
-  public static func typeAhead(_ label: String, among labels: [String]) -> String? {
-    func plain(_ s: String) -> String { AXTree.fold(s.trimmingCharacters(in: .whitespaces)) }
-    let mine = label.trimmingCharacters(in: .whitespaces)
-    guard !mine.isEmpty, !mine.contains(where: { $0.isNewline || $0 == "\t" }) else { return nil }
-    let me = plain(mine)
-    var same = 0
-    let others = labels.map(plain).filter { other in
-      if other == me { same += 1; return false }
-      return true
-    }
-    guard same == 1 else { return nil }
-    var keys = ""
-    var unique = false
-    for ch in mine {
-      keys.append(ch)
-      if ch == " " { continue }
-      if !unique {
-        let typed = AXTree.fold(keys)
-        unique = !others.contains(where: { $0.hasPrefix(typed) })
-      }
-      let repeats = keys.count > 1 && Set(keys).count == 1
-      if unique, !repeats { return keys }
-    }
-    return nil
-  }
 }
 
 // MARK: the flow
@@ -93,11 +64,14 @@ public protocol OptionDriver: AnyObject {
   var opened: String { get }
   /// Why the list was left closed although it could be opened: opening it takes the keyboard and this call may not.
   var heldBack: ScreenError? { get }
-  /// Types into the control: a combo box's filter, or a closed list's type-ahead when its options could not be read.
-  /// How it was typed, or nil when nothing here takes typing.
+  /// Types into the control's own text field, as a combo box's filter. Never into a closed list: keys there move
+  /// through its options. How it was typed, or nil when nothing here takes typing.
   func filter(_ text: String) throws -> String?
-  /// Chooses the option at `index` of the last `options()`. Returns how it was chosen.
+  /// Chooses the option at `index` of the last `options()` in one step that can land on no other option, and sends
+  /// such a step once. Returns how it was chosen.
   func choose(_ index: Int) throws -> String
+  /// A step that may have chosen an option went out: a press, a selection written to a row, a click.
+  var sent: Bool { get }
   /// Closes what this driver opened. After a choice only what holds the keyboard is closed and no key is sent; after a
   /// miss the list is closed by any means and what was typed is put back. True when nothing of it is open afterwards.
   func dismiss(afterChoice: Bool) -> Bool
@@ -153,7 +127,8 @@ public enum OptionFlow {
 
   /// Brings a control to the option `want` means. Reads it first and touches nothing when it already shows the
   /// option. Takes the options it lists while closed; when it lists none, opens it and looks; else types `want`
-  /// into it (a searchable combo box lists nothing until then) and looks again. One match is chosen and read back.
+  /// into its text field (a searchable combo box lists nothing until then) and looks again. One match is chosen,
+  /// once, and read back.
   /// No match, or several, is refused with what is on offer, after closing what was opened. With `exact` (a host
   /// approved this very text) only an option that is the text, apart from case and spacing, is chosen.
   public static func run(_ d: any OptionDriver, want: String, exact: Bool = false, waitMs: Int = 1500) throws -> Outcome {
@@ -162,17 +137,14 @@ public enum OptionFlow {
       return Outcome(effect: .noEffect, delivery: "none", chosen: was, valueAfter: was, verified: true, already: true)
     }
     var typed: String?   // how the text was typed into the control, once it was
-    /// Looks until an option matches, a closed list shows the text typed into it (it took it as type-ahead, and
-    /// can only show one of its options), or the time is up. A field shows whatever is typed into it: that is
-    /// text set, not an option chosen, and never counts.
-    func look(_ ms: Int) -> (options: [String], hit: OptionMatch.Hit, shown: Bool) {
+    /// Looks until an option matches or the time is up. A field shows whatever is typed into it: that is text set,
+    /// not an option chosen, and never counts.
+    func look(_ ms: Int) -> (options: [String], hit: OptionMatch.Hit) {
       var waited = 0
       while true {
         let options = d.options()
         let hit = OptionMatch.pick(want, among: options, exact: exact)
-        if hit != .none { return (options, hit, false) }
-        if typed == "type_ahead", OptionMatch.isCurrent(d.current(), want) { return (options, .none, true) }
-        if waited >= ms { return (options, .none, false) }
+        if hit != .none || waited >= ms { return (options, hit) }
         d.pause(100); waited += 100
       }
     }
@@ -180,12 +152,20 @@ public enum OptionFlow {
     /// shows when that is no longer what it showed.
     func leaving(_ e: ScreenError) -> ScreenError {
       var e = e
-      let closed = d.dismiss(afterChoice: false)
+      // Once a step that may have chosen went out, no key follows it, and the refusal says that it went: nothing
+      // here, and no other route, sends it again.
+      let sent = d.sent
+      let closed = d.dismiss(afterChoice: sent)
       let now = d.current()
       var end: [String] = []
       if !closed { end.append("The list is still open; close it before going on.") }
       else if !d.opened.isEmpty { end.append("The list was closed again.") }
-      if now != was {
+      if sent {
+        e = ScreenError(e.code == .needsForeground ? .failed : e.code, e.detail, retryable: false, extra: e.extra)
+        e.extra["reason"] = "delivery_unknown"
+        if now != was { e.extra["value_after"] = String(now.prefix(maxText)) }
+        end.append("The option may have been chosen: it was sent once and is not sent again. Read the control before choosing again.")
+      } else if now != was {
         e.extra["value_after"] = String(now.prefix(maxText))
         end.append("The control now shows \"\(AXTree.clean(now, clip))\".")
       } else {
@@ -206,12 +186,6 @@ public enum OptionFlow {
     if found.hit == .none, let how = try closing({ try d.filter(want) }) {
       typed = how
       found = look(waitMs)
-      if found.shown {
-        // What was typed is what the closed list now shows: it took the text as type-ahead.
-        let now = d.current()
-        return Outcome(effect: .changed, delivery: how, chosen: now, valueAfter: now, verified: true,
-                       opened: d.opened, closed: d.dismiss(afterChoice: true), filtered: true)
-      }
     }
     // The list could not be looked at from here: that, not "no such option", is the answer.
     if found.hit == .none, let why = d.heldBack { throw leaving(why) }
@@ -262,7 +236,8 @@ public enum OptionFlow {
         else if was.isEmpty { out.effect = .unknown }
       }
       out.opened = d.opened
-      out.closed = d.dismiss(afterChoice: out.verified)
+      // A step that may have chosen went out: read back or not, no key follows it and nothing typed is taken out.
+      out.closed = d.dismiss(afterChoice: true)
       return out
     }
   }
@@ -286,19 +261,20 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   struct Hooks {
     /// Before anything leaves the helper: the lease still stands and the user is not using the window.
     var willSend: () throws -> Void
+    /// Something left the helper: an action the app took or may have taken, a write, a focus. Not called for one
+    /// the app certainly did not take, so a refusal after only those still says that nothing was sent.
+    var didSend: () -> Void
     var refuseDenied: (AXOutcome) throws -> Void
     /// Throws when keys sent now would not reach this window, or this call sends none.
     var keysReach: () throws -> Void
     var type: (String) throws -> Void
-    /// One key by name: "escape", "down", "space".
+    /// One key by name. Only Escape is ever sent, to close a list this call opened.
     var key: (String) throws -> Void
-    /// Selects all of the focused field's text through the app's own Edit menu. False when it has no such command.
-    var selectAll: () -> Bool
-    /// A left click at a global point, only when `element` is what is under it in this window. False when it is not.
+    /// A left click at a global point, only when `element` is what the click lands on in this window. False when it
+    /// is not.
     var click: (_ element: P.Element, _ at: CGPoint) throws -> Bool
   }
   private enum Source { case none, ownMenu, ownList, linked, openMenu, page }
-  private enum Sent { case chosen, ignored, refused, uncertain }
 
   private let platform: P
   private let w: WindowInfo
@@ -328,10 +304,8 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private(set) var sawMenu = false
   /// A key or pointer event was sent, not only accessibility calls.
   private(set) var sentEvents = false
-  /// What a closed list showed before keys were typed into it as type-ahead, until an option is chosen: a refusal
-  /// types it back. And when the keys went, since a list goes on matching what was typed for about a second.
-  private var typedAheadFrom: String?
-  private var typedAheadAt = Date.distantPast
+  /// A step that may have chosen an option went out. Nothing that could choose is sent after it.
+  private(set) var sent = false
   private var typedInto: (field: P.Element, old: String)?
   private var page: P.Element?
   private var baseline: Set<P.Element>?
@@ -339,8 +313,8 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   /// The lists that came up in the page since this call opened the control.
   private var pageLists: [P.Element] = []
   private var wideLooks = 0
-  /// This call typed into the control or sent it a key: either moves a list's highlight, and many lists mark the
-  /// highlighted row as selected.
+  /// This call typed into the control: that moves a list's highlight, and many lists mark the highlighted row as
+  /// selected.
   private var stirred = false
   /// The option this call pressed while it did not read as selected.
   private var wasOff: P.Element?
@@ -447,7 +421,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
 
   /// A list that is the control shows its choice as its selected rows, and a row this call's press turned on is
   /// chosen. Otherwise, in a list that came up for this call, a selected row may be only the highlight: it does
-  /// not count once this call has typed or sent a key, nor while the control shows another of its options.
+  /// not count once this call has typed, nor while the control shows another of its options.
   func isChosen(_ index: Int) -> Bool {
     guard rowsSelect, found.indices.contains(index) else { return false }
     let (label, option) = found[index]
@@ -679,22 +653,20 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       try hooks.refuseDenied(r)
       switch r {
       case .unsupported: return false
-      case .ok: return cameOpen(how) || mute()
-      case .failed, .stillRunning: _ = cameOpen(how); return true
+      case .ok: hooks.didSend(); return cameOpen(how) || mute()
+      case .failed, .stillRunning: hooks.didSend(); _ = cameOpen(how); return true
       }
     }
     // Its own AXShowMenu first, outside web content only: in a page that opens the browser's context menu.
     if !inWeb, menuRoles.contains(role), info.actions.contains("AXShowMenu"), try act("AXShowMenu", "ax_show_menu") { return true }
     if info.actions.contains("AXPress"), try act("AXPress", "ax_press") { return true }
-    // Keyboard focus and the key that opens a control of its kind, where keys reach this window.
-    if (try? hooks.keysReach()) != nil, !info.secure {
+    // A control that takes text may open its list when it takes the keyboard focus. No key follows: a key that
+    // opens a list also moves through its options, and the control may act on each one it passes.
+    if AXTree.textRoles.contains(role), !info.secure {
       try hooks.willSend()
-      if platform.setFocused(element), settle(200, { self.focusIsOn(self.element) }), !platform.isFocusedSecure(pid: w.pid) {
-        if let key = Self.openingKey(role: role) {
-          sentEvents = true; stirred = true
-          try hooks.key(key)
-          if cameOpen("focus_key") || mute() { return true }
-        } else if cameOpen("focus") { return true }
+      if platform.setFocused(element) {
+        hooks.didSend()
+        if settle(200, { self.focusIsOn(self.element) }), cameOpen("focus") { return true }
       }
     }
     // Last, a pointer click on it: it still reads closed, so this cannot close it again.
@@ -705,53 +677,39 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     return tried
   }
 
-  /// The key that opens a focused control, by role. Never Return: inside a form it could submit the form. A text
-  /// field has none: focus is all it takes.
-  static func openingKey(role: String) -> String? {
-    switch role {
-    case "AXComboBox": return "down"
-    case "AXTextField", "AXTextArea", "AXSearchField": return nil
-    default: return "space"
-    }
-  }
-
   func filter(_ text: String) throws -> String? {
     // Where the typing goes: the search field that took the focus when the list opened, or the control itself when
-    // it takes text. Never a password field, and never a field outside the control that had the focus before. A
-    // closed HTML select whose options could not be read takes the text as type-ahead.
+    // it takes text. Never a password field, never a field outside the control that had the focus before, and never
+    // a closed list: keys there move through its options.
     var target: P.Element?
-    var how = "typed"
     if tried, let f = platform.focusedElement(pid: w.pid), f != element, f != focusAtStart,
        let fi = platform.info(f), AXTree.textRoles.contains(fi.role), !fi.secure, platform.elementWindowIDs(f).contains(w.id) || isSameOrInside(f, element) {
       target = f
     } else if AXTree.textRoles.contains(role) {
       target = element
-    } else if inWeb, role == "AXPopUpButton", found.isEmpty, ownMenu() == nil, !(platform.value(element) ?? "").isEmpty {
-      target = element; how = "type_ahead"
     }
     guard let field = target, let fi = platform.info(field), !fi.secure, fi.enabled else { return nil }
     let before = platform.value(field) ?? ""
-    stirred = true
-    if how == "typed" { typedFilter = true }
-    // A text field's whole text is replaced through its selection where the field allows it: no key window is needed.
-    if how == "typed" {
-      try hooks.willSend()
-      if platform.replaceTextViaSelection(field, text) == .ok, settle(300, { Runner<P>.sameText(self.platform.value(field) ?? "", text) }) {
-        typedInto = (field, before)
-        return how
-      }
+    stirred = true; typedFilter = true
+    // The field's whole text is replaced through its selection where the field allows it: no key window is needed.
+    try hooks.willSend()
+    let replaced = platform.replaceTextViaSelection(field, text)
+    if case .unsupported = replaced {} else { hooks.didSend(); typedInto = (field, before) }
+    if replaced == .ok, settle(300, { Runner<P>.sameText(self.platform.value(field) ?? "", text) }) { return "typed" }
+    // Keys, where they reach this window, and only into a field that is empty. What a field holds is replaced,
+    // never added to, and nothing here selects it all: an app's Select All shortcut may be another command.
+    guard (platform.value(field) ?? "").isEmpty else {
+      throw ScreenError(.failed, "the field holds text that could not be replaced; nothing was typed", extra: ["reason": "unsupported_action"])
     }
     try hooks.keysReach()
     try hooks.willSend()
-    guard platform.setFocused(field), settle(250, { self.focusIsOn(field) }), !platform.isFocusedSecure(pid: w.pid) else { return nil }
-    // What is in the field is replaced, not added to.
-    if how == "typed", !(platform.value(field) ?? "").isEmpty, !hooks.selectAll() {
-      throw ScreenError(.failed, "the field holds text that could not be replaced; nothing was typed", retryable: false, extra: ["reason": "unsupported_action"])
-    }
+    guard platform.setFocused(field) else { return nil }
+    hooks.didSend()
+    guard settle(250, { self.focusIsOn(field) }), !platform.isFocusedSecure(pid: w.pid) else { return nil }
     sentEvents = true
-    if how == "type_ahead" { typedAheadFrom = before; typedAheadAt = Date() } else { typedInto = (field, before) }
-    try hooks.type(how == "type_ahead" ? text.trimmingCharacters(in: .whitespaces) : text)
-    return how
+    typedInto = (field, before)
+    try hooks.type(text)
+    return "typed"
   }
 
   /// The nearest element above an option that offers a press and still covers it: the row around its text. Never
@@ -786,57 +744,35 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       if rows, selectedBefore != true, platform.state(option)?.selected == true { return true }
       return wasUp && !listStillUp(option)   // the list closed on the press
     }
-    /// Whether a way that changed nothing can be told from one that worked. Only then is another way tried: a
-    /// second press on a row that toggles would undo the first.
-    let watchable = !before.isEmpty || selectedBefore != nil || wasUp
-    func goOn(_ s: Sent) -> Bool { s == .refused || (s == .ignored && watchable) }
-    var last = Sent.refused
+    /// How the option was taken, once a step went out that the app took or may have taken. An option may be a
+    /// command, and a control may act on every change: so past that point nothing more is sent that could choose,
+    /// whatever the control shows. Only a step the app certainly did not take is followed by another way.
     var how: String?
-    /// A press was taken. An option may be a command (a menu button's are), so past this point nothing is sent that
-    /// could run it again: no press on its row, no click, and no press in the open list of an app's pop-up. What
-    /// may still follow is a selection written to a row, and the same option in the open list of a page's select:
-    /// its options are values, so choosing one twice is choosing it once.
-    var accepted = false
+    func took(_ way: String) {
+      hooks.didSend()
+      sent = true; how = way
+      _ = settle(500, chosen)
+    }
     func press(_ target: P.Element) throws {
       try hooks.willSend()
       let r = platform.perform(target, action: "AXPress", timeout: 2)
       try hooks.refuseDenied(r)
-      switch r {
-      case .unsupported: return
-      case .ok: accepted = true; how = "ax_press"; last = settle(500, chosen) ? .chosen : .ignored
-      // It may have happened: nothing more is sent, and the read back decides.
-      case .failed, .stillRunning: accepted = true; how = "ax_press"; last = settle(500, chosen) ? .chosen : .uncertain
-      }
+      if case .unsupported = r { return }
+      took("ax_press")
     }
 
-    // A closed HTML select takes the first letters of an option as type-ahead: nothing opens and nothing takes the
-    // keyboard. Only where keys reach this window and no other option starts the same way.
-    if !wasUp, from == .ownMenu, inWeb, role == "AXPopUpButton",
-       let keys = OptionMatch.typeAhead(label, among: found.map(\.label)), (try? hooks.keysReach()) != nil {
-      try hooks.willSend()
-      if platform.setFocused(element), settle(250, { self.focusIsOn(self.element) }), !platform.isFocusedSecure(pid: w.pid) {
-        sentEvents = true; how = "type_ahead"
-        typedAheadFrom = before; typedAheadAt = Date()
-        try hooks.type(keys)
-        last = settle(800, chosen) ? .chosen : .ignored
-      }
-    }
-    if goOn(last), info.actions.contains("AXPress") { try press(option) }
-    if goOn(last), !accepted, let row = pressableAncestor(option) { try press(row) }
+    if info.actions.contains("AXPress") { try press(option) }
+    if how == nil, let row = pressableAncestor(option) { try press(row) }
     // A row of a list takes a selection where it takes no press. Never a menu item: its selection is the highlight.
-    if goOn(last), from == .ownList || from == .linked {
+    if how == nil, from == .ownList || from == .linked {
       try hooks.willSend()
       let r = platform.setAttribute(option, "AXSelected", .bool(true))
       try hooks.refuseDenied(r)
-      switch r {
-      case .unsupported: break
-      case .ok, .stillRunning: how = "ax_select"; last = settle(500, chosen) ? .chosen : .ignored
-      case .failed: how = "ax_select"; last = settle(500, chosen) ? .chosen : .uncertain
-      }
+      if case .unsupported = r {} else { took("ax_select") }
     }
-    // The items a pop-up listed while closed took no press, or a page's select took one and still shows its old
-    // choice: open it and press the one in the open list. Its menu takes the keyboard, so only in the foreground.
-    if goOn(last), !wasUp, from == .ownMenu, !reopened, !accepted || inWeb {
+    // The items a pop-up listed while closed took no press: open it and press the one in the open list. Its menu
+    // takes the keyboard, so only in the foreground. Nothing was sent that could have chosen.
+    if how == nil, !wasUp, from == .ownMenu, !reopened {
       guard foreground || !opensNativeMenu() else {
         throw needsFront("option \"\(AXTree.clean(label, 60))\" could not be chosen while the \(AXTree.shortRole(role)) is closed")
       }
@@ -845,17 +781,15 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
         return try choose(j)
       }
     }
-    // A pointer click on the option, last: only where the option is what is under that point in this window.
-    if goOn(last), !accepted, wasUp || from == .ownList, from == .linked || from == .page || from == .ownList,
+    // A pointer click on the option, last: only where the option is what the click lands on in this window.
+    if how == nil, wasUp || from == .ownList, from == .linked || from == .page || from == .ownList,
        let f = info.frame, f.width > 1, try hooks.click(option, WindowSpace.center(f)) {
-      sentEvents = true; how = "click"
-      _ = settle(500, chosen)
+      sentEvents = true
+      took("click")
     }
     guard let how else {
-      throw ScreenError(.failed, "option \"\(AXTree.clean(label, 60))\" takes no press here; nothing was chosen", retryable: false, extra: ["reason": "unsupported_action"])
+      throw ScreenError(.failed, "option \"\(AXTree.clean(label, 60))\" takes no press here; nothing was chosen", extra: ["reason": "unsupported_action"])
     }
-    // Something was sent for this option: what the control shows now is the answer, and nothing is typed back.
-    typedAheadFrom = nil
     return how
   }
 
@@ -879,17 +813,6 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       }
     }
     if !afterChoice {
-      // Type-ahead that chose nothing may have moved the list to another option: the old one is typed back, as a
-      // new start once the list has stopped adding to the keys it was sent.
-      if let old = typedAheadFrom, !old.isEmpty, !OptionMatch.isCurrent(current(), old),
-         (try? hooks.keysReach()) != nil, focusIsOn(element), !platform.isFocusedSecure(pid: w.pid), (try? hooks.willSend()) != nil {
-        let since = Date().timeIntervalSince(typedAheadAt)
-        if since < 1.2 { platform.pause(1.2 - since) }
-        let keys = OptionMatch.typeAhead(old, among: found.map(\.label)) ?? old.trimmingCharacters(in: .whitespaces)
-        try? hooks.type(keys)
-        _ = settle(600, { OptionMatch.isCurrent(self.current(), old) })
-      }
-      typedAheadFrom = nil
       // A filter typed into a field is taken out again where that needs no key.
       if let typed = typedInto, platform.value(typed.field) != typed.old, (try? hooks.willSend()) != nil {
         _ = platform.replaceTextViaSelection(typed.field, typed.old)

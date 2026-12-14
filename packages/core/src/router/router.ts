@@ -10,7 +10,7 @@
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
-import { HelperVlaSurface } from '../capabilities/helper-port.ts'
+import { HelperVlaSurface, replyLost } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
@@ -541,16 +541,7 @@ export class IntentRouter {
         // Both routes look the same way, so one miss is the answer.
         if (!ref) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
         let result: ActResult
-        try { result = await send(ref) } catch (thrown) {
-          // The helper names why nothing was chosen. Neither a missing option nor two that match is a reason to
-          // bring the window forward and look again: the list would be the same one.
-          const refused = this.fromThrown(thrown)
-          const reason = refused.ok || refused.code !== 'unavailable' ? undefined : refused.detail?.reason
-          if (reason === 'option_not_found') return { ...refused, code: 'not_found', terminal: true }
-          if (reason === 'option_ambiguous') return { ...refused, code: 'bad_request', terminal: true }
-          if (reason === 'disabled') return { ...refused, terminal: true }
-          return refused
-        }
+        try { result = await send(ref) } catch (thrown) { return this.chooseRefused(thrown, step, ref) }
         const outcome = this.acted(result, { ref, ...result.choice })
         const choice = result.choice
         // Chosen, and the control still shows what it showed: not done, and not something to press again another way.
@@ -562,10 +553,38 @@ export class IntentRouter {
       },
     })
     return {
-      // Auto leaves the method to the helper, which may type ahead in a closed select. Pinned to ax it sends no keys.
+      // Auto leaves the method to the helper, which may type a filter into a combo box's field or click an option.
+      // Pinned to ax it sends no key and no pointer event.
       ax: route('ax', ref => r.ax!.choose(window, ref, text, { ...lease, ...(intent.strategy === 'ax' ? { axOnly: true } : {}) })),
       foreground: route('foreground', ref => r.foreground!.send({ act: 'action', name: 'choose', window, target: { ref }, text, ...lease })),
     }
+  }
+
+  /**
+   * A choose that did not come back with a choice, as the route's outcome. An option is sent once per intent: it may
+   * be a command, and a control may act on every change. So the next route runs only after a refusal in which the
+   * helper says that nothing left it (`retryable`), which is how it answers a list that can only open as a menu.
+   * Every other refusal of the helper ends the intent, above all one that follows a step that may have chosen
+   * (`reason: delivery_unknown`), and so does a request whose answer never came.
+   */
+  private chooseRefused(thrown: unknown, step: RouteStep, ref: string): Outcome {
+    if (!(thrown instanceof ScreenRefusal) || replyLost(thrown)) {
+      return {
+        ok: false, code: thrown instanceof ScreenRefusal ? thrown.code : 'failed', terminal: true, retryable: false,
+        message: `The option may have been chosen: ${step} sent the request once and no answer came back. No other route was tried. Read the control before choosing again. (${thrown instanceof Error ? thrown.message : String(thrown)})`,
+        detail: { ref, reason: 'delivery_unknown' },
+      }
+    }
+    const refused = this.fromThrown(thrown)
+    // A refusal of the session itself (policy, a lease) came before anything was written to the helper.
+    if (refused.ok || refused.detail?.helper !== true) return refused
+    // The helper names why nothing was chosen. Neither a missing option nor two that match is a reason to bring the
+    // window forward and look again: the list would be the same one.
+    const reason = refused.detail.reason
+    if (reason === 'option_not_found') return { ...refused, code: 'not_found', terminal: true }
+    if (reason === 'option_ambiguous') return { ...refused, code: 'bad_request', terminal: true }
+    if (refused.retryable !== true) return { ...refused, terminal: true, retryable: false }
+    return refused
   }
 
   // menu: ax menu bar -> pointer model, one instruction per level -> the app brought forward and the ax walk again

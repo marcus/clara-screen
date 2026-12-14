@@ -27,6 +27,7 @@ Use `desktop_intent` with `verb: "choose"`, the control as `target` and the opti
 - `detail.already` means the option was chosen before and nothing was sent. `detail.verified: false` means nobody saw the choice land: read the control before going on.
 - `not_found` lists what the control offers in `error.detail.options`. A `bad_request` names the options that all match. Send the full text of one.
 - A menu that has to open is left closed in the background and the intent moves to the foreground route. Check policy first, and check `tookFocus` and `focusRestored` afterwards.
+- An option is sent once, and no key goes into a closed list. `error.detail.reason: "delivery_unknown"` means the option may have been chosen: read the control before you choose again.
 
 ## Find a menu or status item
 

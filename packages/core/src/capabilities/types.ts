@@ -158,11 +158,11 @@ export interface Choice {
   valueAfter: string
   /** The control was read back showing the option. False is a choice nobody saw land: look before choosing again. */
   verified: boolean
-  /** `ax_press`, `type_ahead`, `ax_select` or `click`; `none` when the option was chosen already. */
+  /** `ax_press`, `ax_select` or `click`: the one step that took the option. `none` when nothing was pressed. */
   delivery: string
   /** The control showed the option before anything was sent. */
   already?: true
-  /** How its list was opened, when it had to be: `ax_show_menu`, `ax_press`, `focus_key`, `focus` or `click`. */
+  /** How its list was opened, when it had to be: `ax_show_menu`, `ax_press`, `focus` or `click`. */
   opened?: string
   /** Present, and false, only while something this act opened is still open. */
   closed?: false
