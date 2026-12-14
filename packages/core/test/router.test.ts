@@ -9925,6 +9925,75 @@ test('a lease that ends during approval cannot authorize a late action', async (
   assert.equal(session.leases.get('foreground'), undefined)
 })
 
+test('a caller that is done gives back everything it holds and its cursor comes down at once: a release of one window leaves the cursor up', async () => {
+  const { session, desktop } = sessionFor()
+  // The helper says what became of focus when the foreground is given back.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    return op === 'lease_clear' && desktop.of('lease_set').some(l => l.lease === fields?.lease && l.foreground) ? { ...reply, focus_restored: true } : reply
+  }
+  const told = (): string[] => desktop.calls.filter(c => c.op === 'lease_clear' || c.op === 'cursor').map(c => c.op === 'cursor' ? `cursor ${c.fields.agent} visible: ${c.fields.visible}` : c.op)
+  const down = (who: Caller): string => `cursor ${who.id} visible: false`
+  const held = (): string[] => session.leases.all().map(l => `${l.key}:${l.caller.id}`)
+  await session.lease(alice, MAIL)
+  await session.lease(alice, NOTES)
+  await session.lease(bob, 'foreground')
+
+  // One window, by name: the helper is told of the lease and nothing about the cursor, which it leaves up a while.
+  assert.equal(await session.release(alice, MAIL), undefined)
+  assert.deepEqual(told(), ['lease_clear'])
+
+  // Everything: each lease is ended and told to the helper, then the cursor is taken down by the caller's id. The
+  // answer is how many leases that was, and what another caller holds is not touched.
+  await session.lease(alice, MAIL)
+  assert.deepEqual(await session.end(alice, 'released'), { released: 2 })
+  assert.deepEqual([told().slice(1), held()], [['lease_clear', 'lease_clear', down(alice)], ['foreground:agent-b']])
+  // With nothing held the answer is none, and a cursor that a release by name left up comes down all the same.
+  assert.deepEqual([await session.end(alice, 'released'), told().slice(4)], [{ released: 0 }, [down(alice)]])
+  // The foreground is one of the things a caller holds: what the helper said became of focus is in the answer.
+  await session.lease(bob, MAIL)
+  assert.deepEqual([await session.end(bob), held(), told().at(-1)], [{ released: 2, focusRestored: true }, [], down(bob)])
+})
+
+test('the cursor of a caller that gave everything back stays up while a window is still held under its id, and no helper keeps the answer waiting', async () => {
+  const { session, desktop } = sessionFor()
+  const downs = (): number => desktop.of('cursor').length
+  const heldBy = (id: string): void => { desktop.windows = desktop.windows.map(w => w.window === NOTES ? { ...w, held_by: id } : w) }
+  const done = async (): Promise<unknown> => { await session.lease(alice, MAIL); return session.end(alice, 'released') }
+  // Another client that was given the same name holds Notes. The helper keeps one cursor for the id, and that client
+  // is using it: the helper's list of windows says who holds each.
+  heldBy('agent-a')
+  assert.deepEqual([await done(), downs(), session.leases.all()], [{ released: 1 }, 0, []])
+  // Held by another caller, the window is no reason to leave this one's cursor up.
+  heldBy('agent-b')
+  assert.deepEqual([await done(), downs()], [{ released: 1 }, 1])
+  // A helper that does not know the request, as an older one may not: the leases are given back all the same.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { if (op === 'cursor') throw new ScreenRefusal('bad_request', 'unknown op cursor'); return request(op, fields) }
+  assert.deepEqual([await done(), session.leases.all()], [{ released: 1 }, []])
+  desktop.request = request
+  // One that cannot list its windows now, since the screen is locked, is not asked to take the cursor down: who
+  // else holds a window under the id is not known.
+  await session.lease(alice, MAIL)
+  desktop.hello = { ...desktop.hello, locked: true }
+  assert.deepEqual([await session.end(alice, 'released'), downs(), session.leases.all()], [{ released: 1 }, 1, []])
+})
+
+test('a hold on the foreground that ends after its caller gave everything back says nothing more of focus: the release said it', async () => {
+  const { session, desktop } = sessionFor()
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => op === 'lease_clear' ? { focus_restored: true } : request(op, fields)
+  const front = { act: 'focus', window: MAIL, method: 'foreground' } as const
+  const told: boolean[] = []
+  // The first step in front takes the foreground for the hold, which would give it back as the hold ends.
+  const released = await session.withForegroundHold(alice, async () => { await session.act(alice, front); return session.end(alice, 'released') }, restored => { told.push(restored) })
+  assert.deepEqual([released, told], [{ released: 2, focusRestored: true }, []])
+  // A caller whose session ended has nobody else to say it to, so the hold does.
+  const ended = await session.withForegroundHold(alice, async () => { await session.act(alice, front); return session.end(alice) }, restored => { told.push(restored) })
+  assert.deepEqual([ended, told], [{ released: 2, focusRestored: true }, [true]])
+})
+
 test('launch polls restrict helper reads by bundle and still reject panels owned by other apps', async () => {
   const { session, desktop } = sessionFor({ launcher: { bundleOf: async () => 'com.apple.Mail', launch: async () => {} } })
   const panel = { bundle: 'com.apple.appkit.xpc.openAndSavePanelService', frame: desktop.windows[0]!.frame }

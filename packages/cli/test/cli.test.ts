@@ -4953,6 +4953,53 @@ test('desktop_lease hold is refused for a caller that policy lets do nothing in 
   await acting.rt.session.close()
 })
 
+test('desktop_lease release with no window gives back everything the caller holds, says how many that was and takes its cursor down, as a tool, over MCP, in a batch and from the command line', async () => {
+  const helper = new ScriptedHelper()
+  helper.extraWindows = [{ window: 21, bundle: 'com.example.Timetable', app: 'Timetable', title: 'Sailings', frame: { x: 40, y: 40, width: 640, height: 480 }, onscreen: true }]
+  // The helper says what became of focus when a lease on the foreground is given back.
+  const scripted = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await scripted(op, fields)
+    return op === 'lease_clear' && helper.of('lease_set').some(l => l.lease === fields?.lease && l.foreground) ? { ...reply, focus_restored: true } : reply
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const downs = (): unknown[] => helper.of('cursor').map(c => [c.agent, c.visible])
+  const hold = (window: number) => callTool(rt, 'desktop_lease', { action: 'hold', window })
+  // Where a caller reads of it: the tool's description, and the command line's help.
+  assert.match(TOOLS.find(t => t.name === 'desktop_lease')!.description, /A release with no window gives back everything this caller holds, answers released with how many that was, and takes its cursor off the screen at once/)
+  assert.ok((await run('help')).out.includes('release with no --window gives back everything the caller holds'))
+  assert.deepEqual(toolCall(['lease', 'release'], {}).args, { action: 'release' })
+
+  // One window by name answers as it did, and its cursor is left to the helper, which keeps it up for a while.
+  await hold(11)
+  await hold(21)
+  assert.deepEqual([await callTool(rt, 'desktop_lease', { action: 'release', window: 21 }), downs()], [{ released: true, key: 21 }, []])
+  // No window: everything, with the count, and then the cursor is taken down by the caller's id.
+  await hold(21)
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_lease', arguments: { action: 'release' } } })
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent], [false, { released: 2 }])
+  assert.deepEqual([await callTool(rt, 'desktop_lease'), helper.of('lease_clear').length, downs()], [{ leases: [] }, 3, [['tester', false]]])
+  // With nothing held it answers none, where a window that is not held is refused by name.
+  assert.deepEqual(await callTool(rt, 'desktop_lease', { action: 'release', window: null }), { released: 0 })
+  await assert.rejects(callTool(rt, 'desktop_lease', { action: 'release', window: 11 }), refusedAs('not_held'))
+
+  // In a batch it is a step like any other. The foreground that an earlier step took is one of the things given
+  // back: the step says what became of focus, and the batch does not say it a second time as it ends.
+  const press = { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } }
+  const done = { tool: 'desktop_lease', args: { action: 'release' } }
+  const batch = await callTool(rt, 'desktop_batch', { steps: [press, { tool: 'desktop_act', args: { act: 'focus', window: 11, method: 'foreground' } }, done] }) as Record<string, any>
+  assert.deepEqual([batch.ok, batch.results[2].result, batch.focusRestored, downs().length], [true, { released: 2, focusRestored: true }, undefined, 3])
+  // A batch that holds the foreground for its target keeps both to its end: the step is refused before the first.
+  const acts = helper.of('act').length
+  await assert.rejects(callTool(rt, 'desktop_batch', { holdForeground: true, steps: [press, done] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && /Cannot release the held foreground or target window during the batch/.test(e.message))
+  assert.equal(helper.of('act').length, acts)
+  await rt.session.close()
+
+  // A command line that runs once holds nothing when it ends, so it has nothing to give back and asks no helper.
+  const once = await run(...OFF, 'lease', 'release', '--compact')
+  assert.deepEqual([once.code, once.json], [0, { released: 0 }])
+})
+
 test('window policy refusals do not claim a lease', async () => {
   const { helper, rt } = await runtime()
   for (const args of [{}, { x: false }, { height: 0 }, { display: 'nearby' }, { display: -1 }, { window: -1, x: 5 }]) {

@@ -247,6 +247,9 @@ Commands
                                         --compact-steps omits raw data from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"
   lease list|hold|release [--window N|foreground]
+                                        release with no --window gives back everything the caller holds and answers
+                                        released with how many that was. The caller's cursor then comes down at once,
+                                        where a release of one window leaves it up for a while
   tools                                 the tool table shared with the MCP server
   call <tool> [--args '{...}']          run any tool with JSON arguments
   mcp [--structured-content off]        serve MCP on stdio (same as clara-screen-mcp). A result goes as a text block

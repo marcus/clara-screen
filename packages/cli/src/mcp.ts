@@ -332,8 +332,8 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_lease',
-    description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. Input calls hold their window on their own. For inline rename or popovers that dismiss on focus loss, use a single desktop_batch with holdForeground true.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground".' } } },
+    description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. A release with no window gives back everything this caller holds, answers released with how many that was, and takes its cursor off the screen at once: the way to say the work is done. Input calls hold their window on their own. For inline rename or popovers that dismiss on focus loss, use a single desktop_batch with holdForeground true.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground". Left out of a release: everything this caller holds.' } } },
   },
   {
     name: 'desktop_health',
@@ -484,7 +484,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     if (!target) throw bad('holdForeground needs a step targeting a native window')
     focusWindow = windowOf(target.args)
     for (const { tool, args: input } of calls) {
-      if (tool === 'desktop_lease' && input.action === 'release' && (input.window === 'foreground' || Number(input.window) === focusWindow)) {
+      // A release that names no window gives back both.
+      if (tool === 'desktop_lease' && input.action === 'release' && (input.window === undefined || input.window === null || input.window === 'foreground' || Number(input.window) === focusWindow)) {
         throw bad('Cannot release the held foreground or target window during the batch')
       }
       if (tool === 'desktop_act' && Number(input.window) === focusWindow && (input.act === 'keys' || input.act === 'type')) {
@@ -1446,6 +1447,12 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       const action = args.action ?? 'list'
       // A host can put several callers in one session, so a holder is listed as another caller may read it.
       if (action === 'list') return { leases: session.leases.all().map(l => ({ key: l.key, caller: listedAs(l.caller), since: l.since, lastInput: l.lastInput })) }
+      // A release that names no window gives back everything the caller holds: it answers how many that was, and
+      // the caller's cursor comes down at once, where a release of one window leaves it for a while.
+      if (action === 'release' && (args.window === undefined || args.window === null)) {
+        const { released, focusRestored } = await session.end(caller, 'released')
+        return { released, ...(focusRestored !== undefined ? session.handback(caller, focusRestored) : {}) }
+      }
       const key = args.window === 'foreground' ? 'foreground' as const : windowOf(args)
       if (action === 'hold') { const lease = await session.hold(caller, key); return { held: true, key: lease.key, lease: lease.id } }
       if (action === 'release') {

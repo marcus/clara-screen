@@ -2383,7 +2383,38 @@ export class DesktopSession {
     return new ScreenRefusal(why.code, why.message, { ...(why.retryable !== undefined ? { retryable: why.retryable } : {}), detail: { ...error.detail, ...why.detail } })
   }
   /** Gives back everything a caller holds: its session ended. */
-  end(caller: Caller): void { this.leases.endCaller(caller.id) }
+  async end(caller: Caller, reason: Extract<EndReason, 'caller_ended' | 'released'> = 'caller_ended'): Promise<{ released: number; focusRestored?: boolean }> {
+    // Or the caller said that it is done, with a release that names no window: `reason` is then `released`, as for
+    // a release that names one. What the caller waits for is withdrawn, and the leases end at once. This resolves
+    // when the helper has been told of each, to how many there were and, where the foreground was one of them, to
+    // what the helper said became of focus.
+    const ended = this.leases.endCaller(caller.id, reason)
+    const said = await Promise.all(ended.map(lease => this.handbacks.get(lease)))
+    // After a window is given back the helper leaves the caller's cursor and its name on screen for a while, since
+    // a caller often comes back to the window. One that gives back everything is done, so both are taken down at
+    // once.
+    await this.cursorDown(caller)
+    const front = ended.findIndex(lease => lease.key === 'foreground')
+    const focusRestored = front < 0 ? undefined : said[front]
+    return { released: ended.length, ...(focusRestored !== undefined ? { focusRestored } : {}) }
+  }
+  /**
+   * Takes a caller's cursor and its name off the screen now, where the helper would leave them a while longer. The
+   * helper keeps one cursor for a caller's id, whichever client works under it. So it stays up while a window is
+   * still held under that id: by another client that was given the same name, or by a call of this caller that took
+   * a window meanwhile. A helper that cannot list its windows now, or does not know the request, leaves the cursor
+   * to go as it did, a little later. Never throws.
+   */
+  private async cursorDown(caller: Caller): Promise<void> {
+    const helper = this.registry.helper
+    // Only a helper this session is connected to can have anything of the caller's on screen.
+    if (!helper?.port.state().connected) return
+    try {
+      const listed = listedAs(caller)
+      if ((await helper.windows()).some(window => window.heldBy === listed)) return
+      await helper.request('cursor', { agent: caller.id, visible: false }, 2_000)
+    } catch { /* it goes a little later */ }
+  }
   /**
    * A lease in use is not idle, and a window's term starts again while nobody waits for it. So a sweep on a tick
    * never ends a lease under the input it was taken for. The foreground keeps its cap.
