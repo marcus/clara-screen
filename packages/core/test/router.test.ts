@@ -2070,11 +2070,13 @@ test('choose sends an option once: the foreground route follows only a refusal t
   const menu = 'its list opens as a menu that takes the whole desktop\'s keyboard, so it is left closed in the background. Send choose again with method foreground. Nothing was sent.'
 
   // The helper says by its reason that no option was sent and what the window in front would change: a menu can
-  // open there, keys reach the control, a list that could not be read may be read. `retryable` is false on each:
-  // the same call would be refused again.
+  // open there, keys reach the control, its field can be given the keyboard focus, a list that could not be read
+  // may be read. The reason is what counts: `retryable` is false on these, as it is where a press or a focus went
+  // out before the refusal.
   const goesOn: [code: string, message: string, reason: string, extra?: Record<string, unknown>][] = [
     ['needs_foreground', menu, 'opens_menu'],
     ['needs_foreground', 'keys sent in the background would not be sure to reach window 7. So nothing was typed into the control. Send choose again with method foreground. Nothing was chosen.', 'key_window'],
+    ['needs_foreground', 'the options of this comboBox could not be read in the background: no list came up for it, and what is left is to give its field the keyboard focus. Written to a field of this page from the background, that brings Mail to the front, so it was not written. Send choose again with method foreground. Nothing was chosen.', 'takes_front'],
     ['unavailable', 'no option matches "Upper deck": the control listed no options, so what it offers could not be read. Nothing was chosen.', 'options_unread', { options: [], read: 0 }],
     ['unavailable', 'no option matches "Upper deck" among the 1000 entries that could be read, and the list was not read in full, so the option may be in the rest.', 'options_unread', { options: ['Main deck'], read: 1000 }],
   ]
@@ -2092,7 +2094,7 @@ test('choose sends an option once: the foreground route follows only a refusal t
   assert.deepEqual([changed.result.ok, changed.result.triedBackends, changed.acts], [true, ['ax', 'foreground'], 2])
 
   // A list that was read in part by both routes: what comes back is that, with what was read, and not "no such option".
-  const partly = await run(() => { throw helperSaid(...goesOn[3]!) })
+  const partly = await run(() => { throw helperSaid(...goesOn[4]!) })
   assert.deepEqual([partly.result.ok, partly.result.error?.code, partly.result.error?.detail?.reason, partly.result.error?.detail?.read, partly.result.error?.detail?.options, partly.result.triedBackends, partly.acts],
     [false, 'unavailable', 'options_unread', 1000, ['Main deck'], ['ax', 'foreground'], 2])
 
@@ -2105,6 +2107,7 @@ test('choose sends an option once: the foreground route follows only a refusal t
   const ends: [code: string, message: string, reason: string][] = [
     ['unavailable', 'option "Upper deck" takes no press, no selection and no click here. Read the control and act on the option by its ref. Nothing was sent.', 'unsupported_action'],
     ['unavailable', 'the field holds text that could not be replaced, so nothing was typed into it.', 'unsupported_action'],
+    ['unavailable', 'no option matches "Upper deck": the text went into the field, and the comboBox listed nothing for it. Most likely it offers nothing for this text: read the window, or send another text. If its list comes up only with the window in front, send choose again with method foreground. Nothing was chosen.', 'nothing_listed'],
     ['unavailable', 'option "Upper deck" is disabled: it cannot be chosen until the control enables it. Nothing was sent.', 'disabled'],
     ['unavailable', 'keyboard focus is in a password field, so typing stopped; nothing more was typed. Nothing was chosen.', 'secure_field'],
     ['unavailable', 'keyboard focus left window 7 during input, so no more keys were sent. Nothing was chosen.', 'focus_changed'],
@@ -2140,6 +2143,34 @@ test('choose sends an option once: the foreground route follows only a refusal t
   assert.deepEqual([down.result.ok, down.result.triedBackends, down.acts], [true, ['ax', 'foreground'], 2])
 })
 
+test('choose says what an earlier route left in the control when a later route ends the intent', async () => {
+  const unread = 'no option matches "Upper deck": the control listed no options, so what it offers could not be read.'
+  const held = 'the field already holds this text and lists no options for it, so nothing was typed into it. Empty the field first (set_field with no text), then choose again. Nothing was chosen.'
+  const run = async (quiet: () => never, front: () => HelperReply) => {
+    const { desktop, router } = setup()
+    desktop.tree = DECK
+    desktop.onAct = f => f.method === 'foreground' ? front() : quiet()
+    return router.run({ verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })
+  }
+  // The route behind typed the text as a filter, read no list and could not take the text out again. The route in
+  // front finds it there and says "Nothing was chosen" of itself. The refusal that ends the intent says both.
+  const typed = () => { throw helperSaid('unavailable', `${unread} The control now shows "Upper deck".`, 'options_unread', { options: [], read: 0, valueAfter: 'Upper deck' }) }
+  const left = await run(typed, () => { throw helperSaid('unavailable', held, 'unsupported_action') })
+  assert.deepEqual([left.ok, left.triedBackends, left.error?.detail?.reason, left.error?.detail?.valueAfter], [false, ['ax', 'foreground'], 'unsupported_action', 'Upper deck'])
+  assert.equal(left.error?.message, `${held} The ax route of this call left the control showing "Upper deck".`)
+  assert.equal(left.attempts[0]!.message, `${unread} The control now shows "Upper deck".`)
+
+  // A later route that says what the control shows has the last word on it.
+  const moved = await run(typed, () => { throw helperSaid('unavailable', `${unread} The control now shows "Upper".`, 'options_unread', { options: [], read: 0, valueAfter: 'Upper' }) })
+  assert.deepEqual([moved.error?.detail?.valueAfter, moved.error?.message], ['Upper', `${unread} The control now shows "Upper".`])
+
+  // A route that left the control as it found it adds nothing, and neither does a choice that was made in the end.
+  const clean = await run(() => { throw helperSaid('unavailable', `${unread} Nothing was chosen.`, 'options_unread', { options: [], read: 0 }) }, () => { throw helperSaid('unavailable', held, 'unsupported_action') })
+  assert.deepEqual([clean.error?.message, clean.error?.detail?.valueAfter], [held, undefined])
+  const done = await run(typed, () => chose({ method_used: 'foreground' }))
+  assert.deepEqual([done.ok, done.backendUsed, done.detail?.valueAfter], [true, 'foreground', 'Upper deck'])
+})
+
 test('a session carries choose to the helper once, under the window lease, and asks for the foreground only on the route that needs it', async () => {
   const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).map(l => l.reason)
   const quiet = sessionFor()
@@ -2166,6 +2197,95 @@ test('a session carries choose to the helper once, under the window lease, and a
     { chosen: 'Upper deck', valueAfter: 'Upper deck', verified: true, delivery: 'ax_press', already: true, opened: 'ax_press', closed: false, filtered: true })
   quiet.desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
   assert.equal('choice' in await quiet.session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), false)
+})
+
+test('keys that a dialog of the app holds back end set_field and choose as blocked, and the window is not brought forward', async () => {
+  // Mail shows a dialog of its own. It has the keyboard of every window of the app, in front or not, so the helper
+  // sends no key for a window behind it and says so: reason `blocked`, not retryable, the dialog in blockedBy. No
+  // route can do better until the dialog is answered, so none is tried, and nobody is asked for the foreground.
+  const DIALOG = 17, blockedBy = { window: DIALOG, title: 'Save changes?', app: 'Mail' }
+  const behind = `window ${DIALOG} "Save changes?" (Mail) is a dialog and has the keyboard, so keys would not reach window ${MAIL} in front either; act in window ${DIALOG} instead`
+  const inFront = `window ${DIALOG} "Save changes?" (Mail) is a dialog and still has the keyboard instead of window ${MAIL}; nothing was sent. Act in window ${DIALOG} instead`
+  const held = (fields: Record<string, unknown> = {}) => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: behind, retryable: false, reason: 'blocked', blocked_by: blockedBy, ...fields })
+  // With the window brought forward first, the helper's refusal is a failure: the port leads it with the reason.
+  const heldInFront = () => refusalFromHelper({ ok: false, error: 'failed', detail: inFront, retryable: false, reason: 'blocked', blocked_by: blockedBy })
+  const readOnly = () => refusalFromHelper({ ok: false, error: 'failed', retryable: false, reason: 'not_settable',
+    detail: 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys' })
+  const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+  const field = { verb: 'set_field' as const, window: MAIL, target: { ref: 'e5' }, text: 'Hello' }
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+
+  // The value is read-only, so the text goes by keys: typed at the caret, or by a helper that replaces a field's
+  // text by keys as a set_value. Either is held back, and the intent ends there under the code `blocked`.
+  for (const replaces of [false, true]) {
+    const a = sessionFor()
+    if (replaces) a.desktop.hello = { ...a.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true, act_no_paste: true } }
+    a.desktop.onAct = f => { if (f.method === 'auto') throw readOnly(); throw f.method === 'foreground' ? heldInFront() : held() }
+    const ended = await a.session.intent(alice, field)
+    await a.session.close()
+    assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.message], [false, ['ax', 'window_event'], 'blocked', false, behind], `replaces by keys: ${replaces}`)
+    assert.deepEqual([ended.error?.detail?.reason, ended.error?.detail?.blockedBy], ['blocked', blockedBy])
+    assert.deepEqual([a.desktop.acts(), foreground(a.desktop)], [['set_value:auto', replaces ? 'set_value:event' : 'type:event'], 0], 'the keys the helper refused, and no foreground lease after them')
+  }
+
+  // The helper's own repair of a write that the field ignored is typing too. It is held back the same way, and the
+  // intent ends on its first route.
+  const b = sessionFor()
+  const unrepaired = `textField "Subject" did not take the accessibility write, and it could not be typed instead: ${behind}`
+  b.desktop.onAct = f => { throw f.method === 'foreground' ? heldInFront() : held({ detail: unrepaired }) }
+  const repair = await b.session.intent(alice, field)
+  await b.session.close()
+  assert.deepEqual([repair.ok, repair.triedBackends, repair.error?.code, repair.error?.retryable, repair.error?.message], [false, ['ax'], 'blocked', false, unrepaired])
+  assert.deepEqual([b.desktop.acts(), foreground(b.desktop)], [['set_value:auto'], 0])
+
+  // Pinned to the foreground, the window comes forward and the dialog keeps the keyboard. An act is told so as the
+  // helper's failure, with the reason in front of the sentence. The intent says it under the same code as above.
+  assert.deepEqual([heldInFront().code, heldInFront().message], ['unavailable', `blocked: ${inFront}`])
+  const c = sessionFor()
+  c.desktop.onAct = () => { throw heldInFront() }
+  const pinned = await c.session.intent(alice, { ...field, strategy: 'foreground' })
+  await c.session.close()
+  assert.deepEqual([pinned.ok, pinned.triedBackends, pinned.error?.code, pinned.error?.retryable, pinned.error?.message], [false, ['foreground'], 'blocked', false, inFront])
+  assert.deepEqual(c.desktop.acts(), ['type:foreground'])
+
+  // Nothing was sent, so a postcondition is not read as if something had been.
+  const d = setup()
+  d.desktop.onAct = f => { if (f.method === 'auto') throw readOnly(); throw f.method === 'foreground' ? heldInFront() : held() }
+  const checked = await d.router.run(field, { verify })
+  assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.code, checked.verification, checks], [false, ['ax', 'window_event'], 'blocked', undefined, 0])
+
+  // A refusal that names a click it sent for the keyboard is not one of these, whatever its reason: the click is
+  // input, so what was asked for is checked first, and the intent ends under the refusal's own code.
+  const e = setup()
+  e.desktop.onAct = f => { if (f.method === 'auto') throw readOnly(); if (f.method === 'event') throw held({ focus_click: true }); return { method_used: f.method, effect: 'changed' } }
+  const clicked = await e.router.run(field, { verify })
+  assert.deepEqual([clicked.ok, clicked.triedBackends, clicked.error?.code, clicked.error?.detail?.focusClick, checks], [false, ['ax', 'window_event'], 'needs_foreground', true, 1])
+  assert.deepEqual(e.desktop.acts(), ['set_value:auto', 'type:event'])
+
+  // An older helper names the dialog and no reason, and says that the same call may be sent again. That refusal
+  // goes on to the foreground as it did, where the helper refuses again.
+  const was = (error: string, detail: string) => refusalFromHelper({ ok: false, error, detail, retryable: true, blocked_by: blockedBy })
+  const g = sessionFor()
+  g.desktop.onAct = f => {
+    if (f.method === 'auto') throw readOnly()
+    throw f.method === 'foreground'
+      ? was('failed', `window ${DIALOG} "Save changes?" (Mail) is in front of window ${MAIL} and has its keyboard; nothing was sent. Act in window ${DIALOG} instead`)
+      : was('needs_foreground', `window ${DIALOG} "Save changes?" (Mail) is in front of window ${MAIL} and has its keyboard; act in window ${DIALOG} instead`)
+  }
+  const older = await g.session.intent(alice, field)
+  await g.session.close()
+  assert.deepEqual([older.ok, older.triedBackends, older.error?.code, g.desktop.acts()], [false, ['ax', 'window_event', 'foreground'], 'unavailable', ['set_value:auto', 'type:event', 'type:foreground']])
+  assert.equal(foreground(g.desktop) > 0, true, 'an older helper is still followed into the foreground')
+
+  // choose types into a combo box to find its option, and those keys are held back the same way.
+  const h = sessionFor()
+  h.desktop.tree = DECK
+  h.desktop.onAct = f => { throw f.method === 'foreground' ? heldInFront() : held({ detail: `${behind}. Nothing was sent.` }) }
+  const chosen = await h.session.intent(alice, { verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })
+  await h.session.close()
+  assert.deepEqual([chosen.ok, chosen.triedBackends, chosen.error?.code, chosen.error?.retryable, chosen.error?.message], [false, ['ax'], 'blocked', false, `${behind}. Nothing was sent.`])
+  assert.deepEqual([chosen.error?.detail?.reason, chosen.error?.detail?.blockedBy, h.desktop.of('act').length, foreground(h.desktop)], ['blocked', blockedBy, 1, 0])
 })
 
 test('menu walks the menu bar by accessibility, hands page menus to the model, and brings the app forward last', async () => {

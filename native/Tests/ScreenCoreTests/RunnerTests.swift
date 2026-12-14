@@ -133,6 +133,13 @@ final class FakeMac: Platform {
   var parents: [String: String] = [:]
   func parent(_ e: String) -> String? { parents[e] }
   func children(_ e: String) -> [String] { parents.filter { $0.value == e }.map(\.key).sorted() }
+  /// How often each element was glanced at. A look over a whole page glances at the page once.
+  var glanced: [String: Int] = [:]
+  func glance(_ e: String) -> (role: String, name: String, children: [String])? {
+    glanced[e, default: 0] += 1
+    guard let i = info(e) else { return nil }
+    return (i.role, i.label.isEmpty && i.role == "AXStaticText" ? i.value ?? "" : i.label, children(e))
+  }
   /// What a control names as its own elsewhere in the tree: a combo box's list (aria-controls).
   var linked: [String: [String]] = [:]
   func linkedElements(_ e: String) -> [String] { linked[e] ?? [] }
@@ -257,9 +264,11 @@ final class FakeMac: Platform {
   var selectionResult: AXOutcome = .unsupported("no selection write")
   /// Fields that store line ends as \n, as many text views do.
   var storesNewlines = false
+  /// The field answers a selection write with ok and keeps what it held, as a WebKit page's field does.
+  var ignoresSelectionWrite = false
   func replaceTextViaSelection(_ e: String, _ s: String) -> AXOutcome {
     log.append("replace-selection \(e) \(s)")
-    if selectionResult == .ok { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
+    if selectionResult == .ok, !ignoresSelectionWrite { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
     return selectionResult
   }
   /// The window each element says it is in; absent means it cannot say.
@@ -1866,9 +1875,10 @@ final class SafetyTests: XCTestCase {
   }
 
   /// `needs_foreground` is read by its code: with `retryable: true` nothing was sent, the same act works with the
-  /// window in front, and the sentence names the method to send it with. A window that is in the way is named
-  /// instead, since the foreground would be refused for it too. Once a click for focus has gone out, the refusal is
-  /// not retryable, and it says that the click went and what is known of it.
+  /// window in front, and the sentence names the method to send it with. A second window of the app that has the
+  /// keyboard gives it up when this one comes forward, so it is named beside that method and not in place of it. An
+  /// Open or Save panel does not, so there the sentence names the panel alone. Once a click for focus has gone out,
+  /// the refusal is not retryable, and it says that the click went and what is known of it.
   func testNeedsForegroundSentNothingAndNamesMethodForeground() throws {
     let menus = FakeAX(nodes: [
       "bar": (NodeInfo(role: "AXMenuBar"), ["undo", "redo"]),
@@ -1899,16 +1909,33 @@ final class SafetyTests: XCTestCase {
       XCTAssertFalse(e?.detail.contains("foreground: true") == true, "\(c.name): \(e?.detail ?? "")")
       XCTAssertTrue(mac.posted.isEmpty, "\(c.name): no event went out")
     }
+    // The app's other document has the keyboard. The window server lists it before this one, whether it covers any
+    // of it or, as here, stands beside it: what the refusal says of it is that it has the keyboard, and it names
+    // the window beside the method, not in place of it.
     setUp()
-    let alert = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
-    mac.keyWindow = 9
-    mac.blockerList = [Blocker(window: alert, modal: true)]
-    let blocked = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }
-    XCTAssertEqual(blocked?.code, .needsForeground)
-    XCTAssertEqual(blocked?.retryable, true)
-    XCTAssertEqual((blocked?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
-    XCTAssertTrue(blocked?.detail.hasSuffix("act in window 9 instead") == true, blocked?.detail ?? "")
-    XCTAssertFalse(blocked?.detail.contains("foreground") == true, blocked?.detail ?? "")
+    let other = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 800, y: 100, width: 400, height: 300))
+    mac.keyWindow = 8
+    mac.blockerList = [Blocker(window: other, modal: false)]
+    let second = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }
+    XCTAssertEqual(second?.code, .needsForeground)
+    XCTAssertEqual(second?.retryable, true)
+    XCTAssertNil(second?.extra["reason"])
+    XCTAssertEqual((second?.extra["blocked_by"] as? JSON)?["window"] as? Int, 8)
+    XCTAssertEqual(second?.detail, "window 8 \"Harbour notes\" (Target) has the keyboard, not window 7, so keys would go there; retry with method foreground, or act in window 8")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // An Open panel that has the keyboard keeps it with the window in front as well, and is not marked modal: the
+    // way on is in the panel, and no method is named.
+    setUp()
+    let open = WindowInfo(id: 57773, pid: 30442, bundle: Stacking.openSavePanelBundle, app: "Open and Save Panel Service", title: "Open",
+                          frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.keyWindow = 57773
+    mac.blockerList = [Blocker(window: open, modal: false)]
+    let panelled = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }
+    XCTAssertEqual(panelled?.code, .needsForeground)
+    XCTAssertEqual(panelled?.retryable, true)
+    XCTAssertNil(panelled?.extra["reason"])
+    XCTAssertEqual((panelled?.extra["blocked_by"] as? JSON)?["window"] as? Int, 57773)
+    XCTAssertEqual(panelled?.detail, "window 57773 \"Open\" (Open and Save Panel Service) has the keyboard, not window 7; act in window 57773 instead")
     XCTAssertTrue(mac.posted.isEmpty)
     setUp()
     mac.keyWindow = 8
@@ -1920,6 +1947,115 @@ final class SafetyTests: XCTestCase {
     XCTAssertEqual(clicked?.extra["reason"] as? String, "focus_elsewhere", "the app names another window, so the click was seen to change nothing")
     XCTAssertTrue(clicked?.detail.hasSuffix("the field was clicked once, so read the window first") == true, clicked?.detail ?? "")
     XCTAssertFalse(mac.posted.isEmpty)
+  }
+
+  /// A modal window of the app has the keyboard whether the app is in front or not, so keys for a window behind it
+  /// would be refused in front as well. The refusal is not retryable and names its own reason and the window, as a
+  /// menu command's does, and nothing is sent first: no key, and no click to bring the keyboard over. A value that
+  /// accessibility wrote before the keys were due is written, and the refusal says what it left.
+  func testKeysForAWindowBehindAModalWindowOfItsAppAreBlocked() throws {
+    let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
+    let holds = "window 9 \"Save changes?\" (Target) is a dialog and has the keyboard"
+    let cases: [(name: String, run: () throws -> Any)] = [
+      ("keys", { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }),
+      ("typing with no target", { try self.act(.type, nil) { $0.text = "hi" } }),
+      ("typing into a field by ref", { try self.act(.type, self.ref("field")) { $0.text = "hi" } }),
+      ("a value by keys", { try self.act(.setValue, self.ref("field")) { $0.text = "hi"; $0.method = .event } }),
+    ]
+    for c in cases {
+      setUp()
+      mac.windows[9] = dialog
+      mac.keyWindow = 9
+      mac.blockerList = [Blocker(window: dialog, modal: true)]
+      mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]   // the field is there to be clicked for the keyboard
+      let e = error(c.run)
+      XCTAssertEqual(e?.code, .needsForeground, c.name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "blocked", c.name)
+      XCTAssertEqual(e?.retryable, false, c.name)
+      XCTAssertEqual((e?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9, c.name)
+      XCTAssertEqual(e?.detail, "\(holds), so keys would not reach window 7 in front either; act in window 9 instead", c.name)
+      XCTAssertNil(e?.extra["focus_click"], c.name)
+      XCTAssertTrue(mac.posted.isEmpty, "\(c.name): no key went out, and no click for the keyboard")
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("focus ") || $0.hasPrefix("menu ") || $0.hasPrefix("paste ") }, "\(c.name): \(mac.log)")
+    }
+    // A dialog that has the keyboard only once the field was clicked for it: no key goes, and the refusal names the
+    // click beside the dialog, since a click is input and what it did is the caller's to read.
+    setUp()
+    mac.windows[9] = dialog
+    mac.values["field"] = ""
+    mac.keyWindow = 8
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onPost = { [unowned self] e in
+      if case .mouse(.up, _, _, _, _, _) = e { self.mac.keyWindow = 9; self.mac.blockerList = [Blocker(window: dialog, modal: true)] }
+    }
+    let late = error { try self.act(.type, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(late?.code, .needsForeground)
+    XCTAssertEqual(late?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(late?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(late?.retryable, false)
+    XCTAssertEqual(late?.detail, "\(holds), so keys would not reach window 7 in front either; act in window 9 instead; the field was clicked once, so read the window first")
+    XCTAssertFalse(mac.posted.contains { if case .key = $0 { return true }; return false }, "the click went, and no key after it")
+    // With method foreground the window is brought forward first and the dialog keeps the keyboard: the same answer,
+    // as the failure of an act that was sent in front.
+    setUp()
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.windows[9] = dialog
+    mac.front = 200; mac.keyWindow = 9; mac.raiseTakesKey = false
+    mac.blockerList = [Blocker(window: dialog, modal: true)]
+    let front = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return"); $0.method = .foreground } }
+    XCTAssertEqual(front?.code, .failed)
+    XCTAssertEqual(front?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(front?.retryable, false)
+    XCTAssertEqual((front?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
+    XCTAssertEqual(front?.detail, "window 9 \"Save changes?\" (Target) is a dialog and still has the keyboard instead of window 7; nothing was sent. Act in window 9 instead")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // A window that is not modal and kept the keyboard is no dialog: the same call may work the next time.
+    let panel = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Tools", frame: CGRect(x: 800, y: 100, width: 200, height: 300))
+    mac.windows[8] = panel
+    mac.keyWindow = 8
+    mac.blockerList = [Blocker(window: panel, modal: false)]
+    let stayed = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return"); $0.method = .foreground } }
+    XCTAssertEqual(stayed?.code, .failed)
+    XCTAssertNil(stayed?.extra["reason"])
+    XCTAssertEqual(stayed?.retryable, true)
+    XCTAssertEqual((stayed?.extra["blocked_by"] as? JSON)?["window"] as? Int, 8)
+    XCTAssertEqual(stayed?.detail, "window 8 \"Tools\" (Target) still has the keyboard instead of window 7; nothing was sent. Act in window 8 instead")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // A value written by accessibility needs no keyboard, so the dialog does not stand in its way.
+    setUp()
+    mac.windows[9] = dialog
+    mac.keyWindow = 9
+    mac.blockerList = [Blocker(window: dialog, modal: true)]
+    XCTAssertEqual(try act(.setValue, ref("field")) { $0.text = "hi"; $0.method = .ax }["effect"] as? String, "changed")
+    // One the field ignored, where the keys cannot take over: the refusal is the modal window's, after what the
+    // write did.
+    setUp()
+    mac.windows[9] = dialog
+    mac.keyWindow = 9
+    mac.blockerList = [Blocker(window: dialog, modal: true)]
+    mac.values["field"] = ""
+    mac.ignoreSetValue = true
+    let ignored = error { try self.act(.setValue, self.ref("field")) { $0.text = "hi" } }
+    XCTAssertEqual(ignored?.code, .needsForeground)
+    XCTAssertEqual(ignored?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(ignored?.retryable, false)
+    XCTAssertTrue(ignored?.detail.hasSuffix("did not take the accessibility write, and it could not be typed instead: \(holds), so keys would not reach window 7 in front either; act in window 9 instead") == true, ignored?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // And one that is written and whose Return the modal window holds back: nothing was submitted, and the same call
+    // would be held back again, where a second window's refusal may be sent again.
+    setUp()
+    mac.windows[9] = dialog
+    mac.keyWindow = 9
+    mac.blockerList = [Blocker(window: dialog, modal: true)]
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    mac.performResults["AXConfirm"] = .unsupported("refused")
+    let unsubmitted = error { try self.act(.setValue, self.ref("field")) { $0.text = "5"; $0.confirm = true } }
+    XCTAssertEqual(unsubmitted?.code, .needsForeground)
+    XCTAssertEqual(unsubmitted?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(unsubmitted?.retryable, false)
+    XCTAssertEqual(unsubmitted?.detail, "nothing was submitted: \(holds), so keys would not reach window 7 in front either; act in window 9 instead")
+    XCTAssertEqual(mac.values["field"], "5", "the value is written by then")
+    XCTAssertTrue(mac.posted.isEmpty, "no Return went anywhere")
   }
 
   /// A focus write the element refused is all that went: nothing was pressed, clicked, typed or written, and the

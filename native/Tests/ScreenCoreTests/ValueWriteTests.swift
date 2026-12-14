@@ -555,6 +555,52 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  /// A selection write the app does not answer for may have replaced the text, or left it selected for whatever is
+  /// sent next. Nothing follows it: not the value write, whose refusal would say that nothing was sent, and no key.
+  func testAnUncertainSelectionWriteEndsTheActAndNothingFollowsIt() {
+    let unanswered = AXOutcome.failed("AXError \(AXCode.cannotComplete)")
+    let then: [(name: String, value: AXOutcome)] = [
+      ("a value write the app would not answer for", .settableUnknown("AXValue", AXCode.cannotComplete)),
+      ("a value write the element does not take", .unsupported("AXError \(AXCode.attributeUnsupported)")),
+      ("a read-only value", .notSettable("AXValue")),
+      ("a value write that would be taken", .ok),
+    ]
+    for c in then {
+      setUp()
+      mac.values["area"] = "Draft"
+      mac.selectionResult = unanswered
+      mac.setResult = c.value
+      let e = error { try self.set("area", "Boarding at nine") }
+      XCTAssertEqual(e?.code, .failed, c.name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown", c.name)
+      XCTAssertEqual(e?.retryable, false, c.name)
+      XCTAssertEqual(e?.detail, "writing the text through its selection failed (AXError -25204); it may have happened, so read the element before retrying", c.name)
+      XCTAssertEqual(writes, ["replace-selection area Boarding at nine"], "\(c.name): nothing follows a write that may have landed")
+      XCTAssertTrue(mac.posted.isEmpty, c.name)
+    }
+    // As a repair too: a text field that kept its text after the value write gets the selection write, and no key
+    // follows one that may have landed.
+    setUp()
+    mac.values["field"] = "Ferry ticket"
+    mac.focused = "field"
+    mac.ignoreSetValue = true
+    mac.selectionResult = unanswered
+    selectAllInTheMenu()
+    keysLand { "field" }
+    let repair = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(repair?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(repair?.retryable, false)
+    XCTAssertEqual(writes, ["set field Pier 9", "replace-selection field Pier 9"], "no Select All, no paste")
+    XCTAssertTrue(mac.posted.isEmpty, "no key after a selection write that may have landed")
+    XCTAssertEqual(mac.values["field"], "Ferry ticket")
+    // Accessibility that was turned off is said as that, and nothing follows it either.
+    setUp()
+    mac.values["area"] = "Draft"
+    mac.selectionResult = .denied
+    XCTAssertEqual(error { try self.set("area", "Boarding at nine") }?.code, .noGrant)
+    XCTAssertEqual(writes, ["replace-selection area Boarding at nine"])
+  }
+
   func testATextAreaInAWebPageKeepsTheValueWriteFirst() throws {
     page(focus: "area")
     mac.values["area"] = "Draft"

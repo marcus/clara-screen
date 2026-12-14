@@ -204,10 +204,11 @@ export function pasteboardOf(from: object | undefined): { restoration?: string; 
 
 /**
  * The helper's reasons for which a choose goes on to its next route: no option was sent, and with the window in
- * front a menu can open (`opens_menu`), keys reach the control (`key_window`), and a list that could not be read,
- * or not in full, may be read (`options_unread`).
+ * front a menu can open (`opens_menu`), keys reach the control (`key_window`), its field can be given the keyboard
+ * focus without the app coming forward for it (`takes_front`), and a list that could not be read, or not in full,
+ * may be read (`options_unread`).
  */
-const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'options_unread'])
+const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'takes_front', 'options_unread'])
 /** The reasons with which the text itself is the trouble: it fits no option, several, or only part of one. Every route would read the same list. */
 const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'option_ambiguous', 'option_inexact'])
 /**
@@ -281,6 +282,21 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // Something else is over the target, so the pointer event was not sent. The same call would be refused again.
   if (outcome.detail?.helper && outcome.detail.reason === 'covered') return false
   return !TERMINAL.has(outcome.code)
+}
+
+/**
+ * Keys or text that the helper held back for a dialog of the app, as the end of an intent: reason `blocked`, with
+ * the dialog in blockedBy. The dialog has the keyboard with the app in front as well, so no route can do better and
+ * none is tried. The intent ends as it does when a window in front took an input (`blocked`), as a menu command
+ * held back for a dialog does, and the app is not brought forward for keys that would be held back again. A refusal
+ * that names input it sent first (a click for the keyboard, typed characters) is not this one: what that did is the
+ * caller's to read, under the refusal's own code. An older helper names the window and no reason, and says that the
+ * same call may be sent again: that refusal goes on to the next route as it did.
+ */
+function heldForModalWindow(thrown: unknown): Outcome | undefined {
+  if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true || thrown.detail.reason !== 'blocked' || sentInput(thrown.detail)) return undefined
+  // From in front the helper's refusal is a failure, which the port leads with the reason. The code says it here.
+  return { ok: false, code: 'blocked', message: thrown.message.replace(/^blocked: /, ''), terminal: true, retryable: false, detail: thrown.detail }
 }
 
 /** Whether a click that was refused once it was on its way may still have reached the app. */
@@ -1139,9 +1155,10 @@ export class IntentRouter {
      */
     const unsubmitted = (ref: string): Outcome => ({ ok: false, code: 'unavailable', terminal: true, retryable: true, detail: { reason: 'not_submitted', methodUsed: 'ax', ref },
       message: 'The field holds the text now, later than its write was checked, and nothing was submitted. Send this set_field again: it submits what the field holds.' })
-    // An act that carries the text, and the two refusals of it that end the intent. A repair inside the helper that
+    // An act that carries the text, and the three refusals of it that end the intent. A repair inside the helper that
     // left other text in the field is refused as a mismatch, and typing on top of that text by another route would
-    // make it worse. And text that may have been delivered would be in the field twice if another route typed it.
+    // make it worse. Text that may have been delivered would be in the field twice if another route typed it. And
+    // keys that a dialog of the app holds back are held back on every route, in front too.
     const sent = async (act: Promise<ActResult>, then: (result: ActResult) => Outcome | Promise<Outcome>): Promise<Outcome> => {
       let result: ActResult
       try { result = await act } catch (thrown) {
@@ -1157,6 +1174,8 @@ export class IntentRouter {
           return { ok: false, code: thrown.code, terminal: true, retryable: false, detail: { ...thrown.detail, reason: 'delivery_unknown' },
             message: 'Keys were sent for the text, the helper did not find it in the field afterwards, and nothing was submitted. Not every field shows what is typed into it, so the text may be there: read the window before sending anything more. No other route was tried.' }
         }
+        const held = heldForModalWindow(thrown)
+        if (held) return held
         if (thrown.detail?.reason !== 'value_mismatch') throw thrown
         return { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail }
       }
@@ -1359,6 +1378,20 @@ export class IntentRouter {
   private chooseRoutes(intent: ChooseIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, text } = intent, t = spec(intent.target), r = this.registry
     const lease = ctx.lease ? { lease: ctx.lease } : {}
+    // What a route that chose nothing left the control showing: text it typed as a filter and could not take out
+    // again. The route after it finds that text there and says "nothing was chosen" of itself, so the refusal that
+    // ends the intent is told what the call left behind.
+    let left: { step: RouteStep; shows: string } | undefined
+    const told = (step: RouteStep, refused: Outcome): Outcome => {
+      if (refused.ok) return refused
+      const shows = refused.detail?.valueAfter
+      if (typeof shows === 'string') {
+        if (shows) left = { step, shows }
+        return refused
+      }
+      if (!left) return refused
+      return { ...refused, message: `${refused.message.replace(/\s+$/, '')} The ${left.step} route of this call left the control showing "${left.shows}".`, detail: { ...refused.detail, valueAfter: left.shows } }
+    }
     const route = (step: 'ax' | 'foreground', send: (ref: string) => Promise<ActResult>): Route => ({
       step,
       skip: () => this.noHelper(window, step === 'ax' ? r.ax : r.foreground, step) ?? (named(t) ? undefined : { reason: `${step} needs a ref, a role or a name`, code: 'bad_request' }),
@@ -1369,7 +1402,7 @@ export class IntentRouter {
         if (!aim) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
         const ref = aim.ref
         let result: ActResult
-        try { result = await send(ref) } catch (thrown) { return this.chooseRefused(thrown, step, ref) }
+        try { result = await send(ref) } catch (thrown) { return told(step, this.chooseRefused(thrown, step, ref)) }
         const outcome = this.acted(result, { ref, ...aim.found, ...result.choice })
         const choice = result.choice
         // Sent, and the control still shows what it showed. Nothing was seen to change, and still the option may
@@ -1406,6 +1439,10 @@ export class IntentRouter {
         detail: { ...(thrown instanceof ScreenRefusal ? thrown.detail : {}), ref, reason: 'delivery_unknown' },
       }
     }
+    // The keys a combo box needs are held back for a dialog of the app, in front too: no option was sent, and the
+    // window is not brought forward to choose there.
+    const held = heldForModalWindow(thrown)
+    if (held) return held
     const refused = this.fromThrown(thrown)
     if (!refused.ok && refused.detail?.reason === 'delivery_unknown') return { ...refused, detail: { ...refused.detail, ref } }
     // A refusal of the session itself (policy, a lease) came before anything was written to the helper.
