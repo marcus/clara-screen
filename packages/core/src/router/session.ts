@@ -1267,6 +1267,10 @@ export class DesktopSession {
     const actionClass = this.actClass(info, foreground, sensitive)
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
     const guarded = this.policy.requiresFacts
+    // The pictures this act aims by are checked each time something was waited for: a person's answer, the window's
+    // lease, the foreground. What the owner did to the window meanwhile makes them stale.
+    const pictures = [target, to, ...(path ?? [])].filter((t): t is ShotPoint => isObject(t) && 'shot' in t)
+    const stillGood = (): void => { for (const aim of pictures) this.pixel(aim, info, caller) }
     if (guarded) {
       this.preflight(caller, info, foreground, sensitive)
       if (method === 'cdp' || info.window < 0) this.unsupportedTarget()
@@ -1275,7 +1279,7 @@ export class DesktopSession {
       // A picture that went stale is refused before a person is asked to approve the click it aims.
       await this.authorize(caller, actionClass, info, describe, undefined, () => {
         try {
-          for (const aim of [target, to, ...(path ?? [])].filter((t): t is ShotPoint => isObject(t) && 'shot' in t)) this.target(aim, info, caller)
+          stillGood()
         } catch (error) {
           this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
           throw error
@@ -1310,10 +1314,13 @@ export class DesktopSession {
       }
       const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
       if (foreground && !guarded) leave = await this.enterForeground(caller, describe)
+      // The helper may have asked the owner for the foreground, and a postcondition may have read the window first.
+      if (!guarded) stillGood()
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
         await this.announce(lease)
         if (foreground) leave = await this.enterForeground(caller, facts.act)
+        stillGood()
       }) : undefined
       const page = this.registry.cdpFor(request.window)
       // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.

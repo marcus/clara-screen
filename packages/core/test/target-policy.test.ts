@@ -181,6 +181,13 @@ test('a click in picture pixels is described, approved and sent at one window po
   // A window point is not the picture's, and goes through as before.
   await f.session.act(caller, { window: 1, act: 'click', target: point })
   assert.deepEqual([f.reads.length, f.approvals.length, f.acts.length], [4, 2, 2])
+  // The owner uses the window while the approval is up. The yes was for a picture that no longer holds: nothing is sent.
+  // A new picture, taken after his earlier input and a moment before the next.
+  await new Promise(r => setTimeout(r, 5))
+  f.session.shots.add({ id: 'shot_b', caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 2 })
+  f.change = () => f.emit({ event: 'user_input', kind: 'scroll', window: 1, pid: 2 })
+  await assert.rejects(f.session.act(caller, { ...click, target: { shot: 'shot_b', x: 50, y: 40 } }), { code: 'stale_shot' })
+  assert.deepEqual([f.approvals.length, f.acts.length], [3, 2])
   await f.session.close()
 })
 

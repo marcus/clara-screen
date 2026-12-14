@@ -1097,6 +1097,27 @@ test('a stale picture is refused before anyone is asked to approve its click, an
   await session.close()
 })
 
+test('a picture is checked again after the helper gave the foreground: input while the owner was asked for it stops the click', async () => {
+  let clock = 10_000
+  const { desktop, session } = sessionFor({ now: () => clock, config: { defaultProfile: 'unattended' } })
+  const used = (): void => { clock += 100; desktop.emit({ event: 'user_input', kind: 'scroll', window: MAIL, pid: 1 }); clock += 100 }
+  const click = (shot: string) => session.act(alice, { act: 'click', window: MAIL, target: { shot, x: 400, y: 300 }, method: 'foreground' })
+  const look = await session.look(alice, { window: MAIL })
+  await click(look.shot)
+  assert.deepEqual(desktop.of('act').map(a => [a.target, a.method]), [[{ point: { x: 200, y: 150 } }, 'foreground']])
+  // The helper asks the owner for the foreground. He scrolls the window, then allows.
+  desktop.onLease = fields => { if (fields.foreground) used(); return {} }
+  const fresh = await session.look(alice, { window: MAIL })
+  await assert.rejects(click(fresh.shot), refusal('stale_shot'))
+  assert.equal(desktop.of('act').length, 1, 'the click was not sent')
+  assert.equal(session.leases.get('foreground'), undefined, 'the foreground was given back')
+  // The same click again is refused before the foreground is asked for.
+  const asked = desktop.of('lease_set').filter(l => l.foreground).length
+  await assert.rejects(click(fresh.shot), refusal('stale_shot'))
+  assert.equal(desktop.of('lease_set').filter(l => l.foreground).length, asked)
+  await session.close()
+})
+
 test('a bare point after a look whose pixels are not window points gets a hint once, and is sent as given', async () => {
   const { desktop, session } = sessionFor()
   let picture: Record<string, unknown> = {}
