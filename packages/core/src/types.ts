@@ -109,6 +109,8 @@ export interface Size { width: number; height: number }
 export interface Point { x: number; y: number }
 /** A point in the pixels of a screenshot, named by the shot's id. */
 export interface ShotPoint { shot: string; x: number; y: number }
+/** A rectangle in the pixels of a screenshot, named by the shot's id. */
+export interface ShotRegion { shot: string; x: number; y: number; width: number; height: number }
 
 export interface WindowInfo {
   window: number

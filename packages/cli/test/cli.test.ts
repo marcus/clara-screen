@@ -17,7 +17,7 @@ import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla,
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
+import { MAX_BATCH_REPLY_BYTES, MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -664,6 +664,52 @@ test('look takes --edge and --crop, and the reply says what the helper did with 
   rt.session.close()
 })
 
+test('a crop is also given in the pixels of an earlier look: look at the whole window, zoom in twice, click what the last picture shows', async () => {
+  // Both spellings, as a shot point has them.
+  assert.deepEqual(toolCall(['look'], { window: '11', crop: 'shot:shot_ab12:10,20,300,40' }).args.crop, { shot: 'shot_ab12', x: 10, y: 20, width: 300, height: 40 })
+  assert.deepEqual(toolCall(['look'], { window: '11', crop: '{"shot":"shot_ab12","x":1,"y":2,"w":30,"h":4}' }).args.crop, { shot: 'shot_ab12', x: 1, y: 2, width: 30, height: 4 })
+  for (const bad of ['shot:shot_ab12:1,2', 'shot:shot_ab12:1,2,3', 'shot:1,2,3,4', 'shot::1,2,3,4', 'shot:shot_ab12:1,2,0,4', 'shot:shot_ab12:-1,2,3,4', 'shot:shot_ab12:a,b,c,d', '{"shot":7,"x":1,"y":2,"width":3,"height":4}', '{"shot":"","x":1,"y":2,"width":3,"height":4}']) {
+    const wrong = await run('look', '--window', '11', '--crop', bad, ...OFF)
+    assert.deepEqual([wrong.code, wrong.err.includes('--crop is {x, y, width, height} or "x,y,w,h" in window points, or {shot, x, y, width, height} or "shot:<id>:x,y,w,h" in the pixels of an earlier look, with a width and height above zero')], [2, true], bad)
+  }
+  assert.ok((await run('help')).out.includes('--crop shot:<id>:x,y,w,h'))
+  assert.match((TOOLS.find(t => t.name === 'desktop_look')!.inputSchema.properties.crop as { description: string }).description, /\{shot, x, y, width, height\} or "shot:<id>:x,y,w,h"/)
+
+  // A window 1600 points wide, looked at whole: the picture is 1280 pixels wide, 0.8 pixels a point.
+  const helper = new ScriptedHelper()
+  const frame = { x: 50, y: 60, width: 1600, height: 1000 }
+  helper.extraWindows = [{ window: 40, bundle: 'com.example.ledger', app: 'Ledger', title: 'Fares', frame, onscreen: true }]
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  helper.capture = { size: { width: 1280, height: 800 }, scale: 0.8, frame }
+  const whole = await callTool(rt, 'desktop_look', { window: 40 }) as { shot: string }
+  // The rows wanted are at 640,400 in that picture, 320 pixels by 160. In window points that is 800,500, 400 by 200.
+  const cut = toolCall(['look'], { window: '40', crop: `shot:${whole.shot}:640,400,320,160`, edge: '1600' })
+  helper.capture = { size: { width: 1600, height: 800 }, scale: 4, frame: { x: 850, y: 560, width: 400, height: 200 }, window_frame: frame, rect: { x: 800, y: 500, width: 400, height: 200 } }
+  const zoom = await callTool(rt, cut.name, cut.args) as { shot: string; crop: unknown }
+  assert.deepEqual(helper.of('capture').at(-1)!.rect, { x: 800, y: 500, width: 400, height: 200 })
+  assert.deepEqual(zoom.crop, { requested: { x: 800, y: 500, width: 400, height: 200 }, applied: true, rect: { x: 800, y: 500, width: 400, height: 200 } })
+  // A crop inside that crop, over MCP, as an object: the first crop's corner and scale are the tool's to apply.
+  helper.capture = { size: { width: 800, height: 400 }, scale: 8, frame: { x: 900, y: 585, width: 100, height: 50 }, window_frame: frame, rect: { x: 850, y: 525, width: 100, height: 50 } }
+  const server = new McpServer(rt)
+  const call = async (args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_look', arguments: args } }))!.result as { isError: boolean; structuredContent: any }
+  const closer = await call({ window: 40, crop: { shot: zoom.shot, x: 200, y: 100, width: 400, height: 200 } })
+  assert.deepEqual([closer.isError, helper.of('capture').at(-1)!.rect, closer.structuredContent.crop.requested], [false, { x: 850, y: 525, width: 100, height: 50 }, { x: 850, y: 525, width: 100, height: 50 }])
+  // A click on what the closest picture shows lands where that pixel is in the window.
+  await callTool(rt, 'desktop_act', { act: 'click', window: 40, target: `shot:${closer.structuredContent.shot}:400,200` })
+  assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 900, y: 550 } })
+  // In a batch too: the keys are settled before step one, the rectangle when its step runs.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: { window: 40, crop: { shot: whole.shot, x: 0, y: 0, w: 320, h: 160 } } }] }) as { ok: boolean }
+  assert.deepEqual([batch.ok, helper.of('capture').at(-1)!.rect], [true, { x: 0, y: 0, width: 400, height: 200 }])
+
+  // Refused as a shot point is, and nothing is captured: no such shot, a rectangle outside it, a shot of another window.
+  const taken = helper.of('capture').length
+  assert.equal((await call({ window: 40, crop: 'shot:shot_nope:0,0,10,10' })).structuredContent.error.code, 'no_shot')
+  assert.equal((await call({ window: 40, crop: { shot: whole.shot, x: 1280, y: 0, width: 10, height: 10 } })).structuredContent.error.code, 'bad_point')
+  assert.equal((await call({ window: 11, crop: `shot:${whole.shot}:0,0,10,10` })).structuredContent.error.code, 'bad_point')
+  assert.equal(helper.of('capture').length, taken)
+  await rt.session.close()
+})
+
 test('an act reports its effect at the top level, and a batch step that requires one stops the batch when nothing changed', async () => {
   const helper = new ScriptedHelper()
   // A background click that selects no cell: delivered, and nothing moved. Typing always lands somewhere.
@@ -896,6 +942,87 @@ test('tools/call returns text and structured content, marks failures, and attach
   assert.equal((await call('desktop_vla', { window: 11, instruction: 'Click "Save"' })).structuredContent.error.code, 'vla_unavailable')
   assert.equal((await call('desktop_health')).structuredContent.backends.ax.available, true)
   rt.session.close()
+})
+
+test('a batch over MCP attaches the image of each look step, as a look alone does, the newest first within a cap', async () => {
+  // Like the real helper, this one writes each picture to a file of its own, of the size the test sets.
+  class PictureHelper extends MemoryHelper {
+    bytes: number[] = []
+    private taken = 0
+    override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+      const reply = await super.request(op, fields)
+      if (op !== 'capture') return reply
+      const n = this.taken++
+      const path = typeof fields.out === 'string' ? fields.out : join(scratch, `picture-${n}.jpg`)
+      writeFileSync(path, Buffer.alloc(this.bytes[n] ?? 4, n + 1))
+      return { ...reply, path }
+    }
+  }
+  const batch = async (steps: object[], extra: { bytes?: number[]; windows?: number; continueOnError?: boolean } = {}) => {
+    const helper = new PictureHelper()
+    helper.allowEvents = true
+    helper.bytes = extra.bytes ?? []
+    helper.extraWindows = Array.from({ length: extra.windows ?? 0 }, (_, i) => ({ window: 100 + i, bundle: 'com.example.timetable', app: 'Timetable', title: `Harbour ferry, sailing ${i} `.padEnd(120, '.'), frame: { x: 0, y: 0, width: 640, height: 480 }, onscreen: true }))
+    const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+    const args = { steps, ...(extra.continueOnError ? { continueOnError: true } : {}) }
+    const sent = (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: args } }))!
+    const reply = sent.result as { content: { type: string; text?: string; data?: string; mimeType?: string }[]; structuredContent: any; isError: boolean }
+    const cli = await callTool(rt, 'desktop_batch', args) as Record<string, unknown>
+    await rt.session.close()
+    const shot = (step: number): string => reply.structuredContent.results[step].result.shot
+    return { ...reply, cli, shot, bytes: Buffer.byteLength(JSON.stringify(sent)), kinds: reply.content.map(c => c.type), labels: reply.content.slice(1).filter(c => c.type === 'text').map(c => c.text), images: reply.content.filter(c => c.type === 'image').map(c => Buffer.from(c.data!, 'base64')) }
+  }
+  const look = (args: object = {}) => ({ tool: 'desktop_look', args: { window: 11, ...args } })
+  const click = { tool: 'desktop_act', args: { act: 'click', window: 11, target: 'point:40,30', method: 'event' } }
+
+  // Act, wait, look in one call: the picture comes with it, where before there was only a path.
+  const one = await batch([click, { tool: 'desktop_ax', args: { window: 11, query: 'Save', waitMs: 100 } }, look()])
+  assert.deepEqual([one.isError, one.kinds, one.labels], [false, ['text', 'text', 'image'], [`steps[2] ${one.shot(2)}`]])
+  assert.deepEqual([one.content[2]!.mimeType, [...one.images[0]!]], ['image/jpeg', [1, 1, 1, 1]])
+  assert.deepEqual(JSON.parse(one.content[0]!.text!), one.structuredContent)
+  assert.equal('imagesOmitted' in one.structuredContent, false)
+
+  // Each look step has its own, in step order, each under a line naming its step and shot. A step that says image false has none.
+  const three = await batch([look(), click, look({ image: false }), look({ crop: '10,20,300,40' })])
+  assert.deepEqual([three.kinds, three.labels], [['text', 'text', 'image', 'text', 'image'], [`steps[0] ${three.shot(0)}`, `steps[3] ${three.shot(3)}`]])
+  assert.deepEqual(three.images.map(i => i[0]), [1, 3])
+  assert.equal('imagesOmitted' in three.structuredContent, false)
+
+  // A look that failed has no picture, and one that ran after a failure still has its own.
+  const failed = await batch([look(), look({ crop: 'shot:shot_nope:0,0,10,10' }), look()], { continueOnError: true })
+  assert.deepEqual([failed.isError, failed.structuredContent.results.map((r: { ok: boolean }) => r.ok), failed.labels], [true, [true, false, true], [`steps[0] ${failed.shot(0)}`, `steps[2] ${failed.shot(2)}`]])
+  const stopped = await batch([look(), { tool: 'desktop_act', args: { act: 'press', window: 12, target: 'ref:e3' } }, look()])
+  assert.deepEqual([stopped.isError, stopped.structuredContent.stopped, stopped.labels], [true, true, [`steps[0] ${stopped.shot(0)}`]])
+
+  // At most eight images a batch: the newest are kept, and the reply names the steps left out. They still have their path.
+  const ten = await batch([look(), look(), click, ...Array.from({ length: 8 }, () => look())])
+  const kept = [3, 4, 5, 6, 7, 8, 9, 10]
+  assert.deepEqual([ten.labels, ten.images.map(i => i[0])], [kept.map(step => `steps[${step}] ${ten.shot(step)}`), kept])
+  assert.deepEqual([ten.structuredContent.imagesOmitted, JSON.parse(ten.content[0]!.text!).imagesOmitted, typeof ten.structuredContent.results[0].result.path], [[0, 1], [0, 1], 'string'])
+  // A reply of at most a megabyte, and a picture is a third larger in base64: two of 360 KB fit, the first of three does not.
+  const heavy = await batch([look(), look(), look()], { bytes: [360_000, 360_000, 360_000] })
+  assert.deepEqual([heavy.images.map(i => [i.length, i[0]]), heavy.structuredContent.imagesOmitted], [[[360_000, 2], [360_000, 3]], [0]])
+  assert.ok(heavy.bytes > 960_000 && heavy.bytes <= MAX_BATCH_REPLY_BYTES, `${heavy.bytes}`)
+  // The batch's own text is part of that megabyte: after a long list of windows only the newer of the two fits.
+  const wordy = await batch([look(), { tool: 'desktop_windows' }, look()], { bytes: [360_000, 360_000], windows: 300 })
+  assert.deepEqual([wordy.images.map(i => i[0]), wordy.structuredContent.imagesOmitted, wordy.structuredContent.results[1].result.windows.length], [[2], [0], 302])
+  assert.ok(wordy.bytes > 520_000 && wordy.bytes <= MAX_BATCH_REPLY_BYTES, `${wordy.bytes}`)
+  // A smaller, older one still fits beside a newer one that did not.
+  const mixed = await batch([look(), look(), look()], { bytes: [100_000, 700_000, 400_000] })
+  assert.deepEqual([mixed.images.map(i => i[0]), mixed.structuredContent.imagesOmitted, mixed.bytes <= MAX_BATCH_REPLY_BYTES], [[1, 3], [1], true])
+  // The newest picture is sent whatever its size, as a look alone would send it.
+  const huge = await batch([look(), look()], { bytes: [4, 900_000] })
+  assert.deepEqual([huge.images.map(i => i.length), huge.structuredContent.imagesOmitted], [[900_000], [0]])
+
+  // Two looks written to one file: the file holds the second picture, so the first step has none to show.
+  const out = join(scratch, 'same-out.jpg')
+  const same = await batch([look({ out }), click, look({ out })])
+  assert.deepEqual([same.labels, same.images.map(i => i[0]), same.structuredContent.imagesOmitted], [[`steps[2] ${same.shot(2)}`], [2], [0]])
+
+  // The command line prints paths, as before: nothing is added to its reply.
+  for (const run of [one, ten, same]) assert.equal('imagesOmitted' in run.cli, false)
+  const schema = TOOLS.find(t => t.name === 'desktop_batch')!
+  assert.match(schema.description, /desktop_look step attaches its image.*up to 8 images and a reply of 1 MB.*imagesOmitted/)
 })
 
 test('malformed and unknown requests get JSON-RPC errors', async () => {
@@ -1922,10 +2049,14 @@ test('targets, points and regions refuse a key of their own that they do not tak
   assert.equal(await intent({ from: 'Card', to: { exactName: 'Done', role: 'button' } }), `to does not take exactName. ${spec}`)
   assert.equal(await intent({ verb: 'scroll_until', targetText: 'Sailing 9', container: { ref: 'e7', point: { x: 1, y: 2, z: 3 } } }), 'container.point does not take z. It takes x, y')
   const region = 'It takes x, y, width, height, w, h'
-  assert.equal(await said('desktop_look', { window: 11, crop: { x: 0, y: 0, widht: 100, height: 50 } }), `crop does not take widht (did you mean width?). ${region}`)
-  assert.equal(await said('desktop_look', { window: 11, crop: { x: 0, y: 0, width: 100, height: 50, scale: 2 } }), `crop does not take scale. ${region}`)
+  assert.equal(await said('desktop_look', { window: 11, crop: { x: 0, y: 0, widht: 100, height: 50 } }), `crop does not take widht (did you mean width?). ${region}, shot`)
+  assert.equal(await said('desktop_look', { window: 11, crop: { x: 0, y: 0, width: 100, height: 50, scale: 2 } }), `crop does not take scale. ${region}, shot`)
+  assert.equal(await said('desktop_look', { window: 11, crop: { shoot: 'shot_ab12', x: 0, y: 0, width: 100, height: 50 } }), `crop does not take shoot (did you mean shot?). ${region}, shot`)
   for (const tool of ['desktop_vla', 'desktop_intent']) {
     assert.equal(await said(tool, { ...PLAIN[tool], roi: { x: 0, y: 0, width: 100, hight: 50 } }), `roi does not take hight (did you mean height?). ${region}`)
+    // A roi is in window points only.
+    assert.equal(await said(tool, { ...PLAIN[tool], roi: { shot: 'shot_ab12', x: 0, y: 0, width: 100, height: 50 } }), `roi does not take shot. ${region}`)
+    assert.match(await said(tool, { ...PLAIN[tool], roi: 'shot:shot_ab12:0,0,100,50' }), /^roi is \{x, y, width, height\} or "x,y,w,h" in window points, with a width and height above zero$/)
   }
   assert.deepEqual(helper.calls, [])
   assert.deepEqual(rt.session.leases.all(), [])
@@ -1985,6 +2116,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'drag', window: 11, target: 'e3', path: [{ point: { x: 1, y: 2, z: 3 } }] } })).message, /^steps\[1\]: path\[0\]\.point does not take z\. It takes x, y$/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { name: 'Save', rle: 'button' } } })).message, /^steps\[1\]: target does not take rle \(did you mean role\?\)/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_look', args: { window: 11, crop: { x: 0, y: 0, width: 9, height: 9, scale: 2 } } })).message, /^steps\[1\]: crop does not take scale\./)
+  assert.match((await said(type('Harbour'), { tool: 'desktop_look', args: { window: 11, crop: { shot: 'shot_ab12', x: 0, y: 0, width: 9, height: 9, edge: 640 } } })).message, /^steps\[1\]: crop does not take edge\. It takes x, y, width, height, w, h, shot$/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_vla', args: { window: 11, instruction: 'Click Save', noProgress: { windowMS: 900 } } })).message, /^steps\[1\]: noProgress does not take windowMS \(did you mean windowMs\?\)\. It takes windowMs, minCalls$/)
   const step = await said(type('Harbour'), { name: 'desktop_act', arguments: { act: 'type', window: 11, text: 'Island' } })
   assert.equal(step.message, 'steps[1] does not take name (did you mean tool?), arguments (did you mean args?). It takes tool, args, waitMs, expect, requireEffect, expectChanged')
