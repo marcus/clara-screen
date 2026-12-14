@@ -25,7 +25,7 @@ import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
 import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
-import { ScreenRefusal } from '../types.ts'
+import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
@@ -439,7 +439,7 @@ export class DesktopSession {
   private record(event: string, caller: Caller, fields: { actionClass?: ActionClass; bundle?: string; effect?: string; reason?: string; detail?: Record<string, unknown> }): void {
     if (!this.audit) return
     try {
-      const done = this.audit.record({ at: this.now(), event, caller, ...fields })
+      const done = this.audit.record({ at: this.now(), event, caller: auditCaller(caller), ...fields })
       if (done instanceof Promise) done.catch(() => {})
     } catch { /* the audit trail never breaks a call */ }
   }

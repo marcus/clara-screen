@@ -13,11 +13,11 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
-import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
+import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, callerColour, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -272,6 +272,20 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
   const idle = await run(...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-idle', '--compact')
   assert.deepEqual(idle.json, { effect: 'allow', reason: 'the default profile (concurrent) allows act.foreground', profile: 'concurrent', matchedRule: 'profile:concurrent:act.foreground', requireApproval: false })
   assert.equal(idle.out.includes('\n'), false, '--compact is one line')
+  // One line is also what a reader that is not a terminal gets unasked. --pretty asks for the indented form.
+  const check = [...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-idle']
+  const indented = JSON.stringify(idle.json, null, 2)
+  assert.equal((await run(...check)).out, idle.out)
+  assert.equal((await run(...check, '--pretty')).out, indented)
+  assert.equal((await run(...check, '--compact=false')).out, indented, 'an explicit no to --compact is still the indented form')
+  assert.equal((await run(...check, '--pretty=false')).out, idle.out)
+  // At a terminal the indented form is the default, and --compact means what it always did.
+  const atTerminal = async (...argv: string[]) => { const out: string[] = []; assert.equal(await main(argv, line => out.push(line), assert.fail, undefined, true), 0); return out.join('\n') }
+  assert.equal(await atTerminal(...check), indented)
+  assert.equal(await atTerminal(...check, '--compact'), idle.out)
+  assert.equal(await atTerminal(...check, '--pretty=false'), idle.out)
+  const both = await run(...check, '--compact', '--pretty')
+  assert.deepEqual([both.code, both.out, both.err.split('\n')[0]], [2, '', 'clara-screen: choose --compact or --pretty'])
   const active = await run(...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-active')
   assert.deepEqual([active.json.effect, active.json.code], ['deny', 'user_active'])
   const look = await run(...OFF, 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.Notes')
@@ -370,6 +384,53 @@ test('command lines become the same tool calls MCP makes', () => {
   assert.deepEqual(toolCall(['health'], { force: true }), { name: 'desktop_health', args: { force: true } })
   assert.deepEqual(toolCall(['call', 'desktop_windows'], {}), { name: 'desktop_windows', args: {} })
   assert.deepEqual(runtimeOptionsFromArgv(['--vla-url', 'ws://a/ws,ws://b/ws', 'health', '--vla-url=ws://c/ws', '--socket=off', '--cdp-window', '42', '--profile', 'supervised']), { vlaUrls: ['ws://a/ws', 'ws://b/ws', 'ws://c/ws'], socket: 'off', cdpWindow: 42, profile: 'supervised' })
+  assert.deepEqual([runtimeOptionsFromArgv(['windows', '--colour', '#36c']), runtimeOptionsFromArgv(['--color=2F6FD0', 'windows'])], [{ colour: '#36c' }, { colour: '2F6FD0' }])
+  // A colour that cannot be read is refused where the command line is read, so the server's own entry refuses it too.
+  for (const argv of [['--colour', 'teal'], ['--color=teal'], ['--caller', 'tester', '--colour', '#12345'], ['--colour=']]) {
+    assert.throws(() => runtimeOptionsFromArgv(argv), (e: unknown) => e instanceof OptionError && e.message === '--colour takes a hex colour such as #2f6fd0', argv.join(' '))
+  }
+  assert.deepEqual(runtimeOptionsFromArgv(['type', '--text', '--colour', 'teal']), {}, 'a literal value is not an option')
+})
+
+test('a caller has a cursor colour: the one given, else one fixed by its id', async () => {
+  const saved = { CLARA_SCREEN_COLOUR: process.env.CLARA_SCREEN_COLOUR, CLARA_SCREEN_COLOR: process.env.CLARA_SCREEN_COLOR }
+  const withEnv = (vars: Record<string, string>) => { delete process.env.CLARA_SCREEN_COLOUR; delete process.env.CLARA_SCREEN_COLOR; Object.assign(process.env, vars) }
+  /** What the helper is told about the caller, and what the runtime warned about. */
+  const sent = async (extra: object = {}, vars: Record<string, string> = {}) => {
+    withEnv(vars)
+    const { helper, rt } = await runtime(extra)
+    await callTool(rt, 'desktop_windows')
+    await rt.session.close()
+    return { agent: helper.of('windows')[0]!.agent, warnings: rt.warnings }
+  }
+  try {
+    assert.deepEqual(await sent(), { agent: { id: 'tester', name: 'tester', colour: callerColour('tester') }, warnings: [] })
+    assert.deepEqual((await sent({ caller: 'agent-7' })).agent, { id: 'agent-7', name: 'agent-7', colour: callerColour('agent-7') })
+    assert.notEqual(callerColour('tester'), callerColour('agent-7'))
+    // Agents numbered in a row each get their own.
+    const numbered = [(await sent({ caller: 'agent-4' })).agent.colour, (await sent({ caller: 'agent-5' })).agent.colour, (await sent({ caller: 'agent-6' })).agent.colour]
+    assert.equal(new Set(numbered).size, 3, numbered.join(' '))
+    // Given, as an option or in the environment under either spelling. The option wins.
+    assert.equal((await sent({ colour: '#36C' })).agent.colour, '#3366cc')
+    assert.equal((await sent({}, { CLARA_SCREEN_COLOUR: '#AA5500' })).agent.colour, '#aa5500')
+    assert.equal((await sent({}, { CLARA_SCREEN_COLOR: '0af' })).agent.colour, '#00aaff')
+    assert.equal((await sent({ colour: '#36c' }, { CLARA_SCREEN_COLOUR: '#aa5500' })).agent.colour, '#3366cc')
+    // A value that is not a colour never reaches the helper, which would draw it pink without a word.
+    assert.deepEqual(await sent({}, { CLARA_SCREEN_COLOUR: 'teal' }), { agent: { id: 'tester', name: 'tester', colour: callerColour('tester') }, warnings: ['colour: teal is not a hex colour such as #2f6fd0; using the one for this caller id'] })
+    assert.equal((await sent({ colour: 'rgb(1,2,3)' })).agent.colour, callerColour('tester'))
+  } finally { withEnv(Object.fromEntries(Object.entries(saved).filter((pair): pair is [string, string] => pair[1] !== undefined))) }
+  // On the command line it is a mistake like any other: nothing runs.
+  const wrong = await run(...OFF, 'policy', 'show', '--colour', 'teal')
+  assert.deepEqual([wrong.code, wrong.out, wrong.err.split('\n')[0]], [2, '', 'clara-screen: --colour takes a hex colour such as #2f6fd0'])
+  assert.equal((await run(...OFF, 'policy', 'show', '--color', '36c')).code, 0)
+  // Given twice, both have to be readable: the second does not excuse the first.
+  const twice = await run(...OFF, 'policy', 'show', '--colour', 'teal', '--colour', '#36c')
+  assert.deepEqual([twice.code, twice.out, twice.err.split('\n')[0]], [2, '', 'clara-screen: --colour takes a hex colour such as #2f6fd0'])
+  // The server refuses it the same way under both of its names, before it answers anything.
+  const served = await run(...OFF, 'mcp', '--caller', 'tester', '--colour', 'teal')
+  assert.deepEqual([served.code, served.out, served.err.split('\n')[0]], [2, '', 'clara-screen: --colour takes a hex colour such as #2f6fd0'])
+  assert.deepEqual(await shell(MCP, ['--socket', 'off', '--caller', 'tester', '--colour', 'teal']), { code: 2, stdout: '', stderr: 'clara-screen-mcp: --colour takes a hex colour such as #2f6fd0\n' })
+  assert.deepEqual(await shell(MCP, ['--socket', 'off', '--color=teal']), { code: 2, stdout: '', stderr: 'clara-screen-mcp: --colour takes a hex colour such as #2f6fd0\n' })
 })
 
 test('act --keys is split as the helper splits a sequence: a comma straight after a plus is the comma key', async () => {
@@ -823,11 +884,15 @@ test('settleMs gives a slow window longer before the effect is read: on an act, 
 
 test('an audit file gets a line per decision', async () => {
   const auditPath = join(scratch, 'audit.jsonl')
-  const { rt } = await runtime({ auditPath })
+  const { helper, rt } = await runtime({ auditPath })
   await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' })
   const lines = readFileSync(auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   assert.deepEqual(lines.map(l => l.event), ['policy.decision', 'policy.decision', 'intent.result'])
   assert.ok(lines.every(l => l.caller.id === 'tester'))
+  // A line says who asked. The colour their cursor is drawn in goes to the helper and stays out of the file.
+  assert.deepEqual(lines.map(l => l.caller), lines.map(() => ({ id: 'tester', name: 'tester' })))
+  assert.doesNotMatch(readFileSync(auditPath, 'utf8'), /colour|#[0-9a-f]{6}/)
+  assert.deepEqual([...new Set(helper.calls.filter(c => c.fields.agent).map(c => c.fields.agent.colour))], [callerColour('tester')])
 })
 
 // vla-check
@@ -901,6 +966,9 @@ test('the files run under plain node, as the bin entries do', async () => {
   const profiles = await shell(CLI, ['policy', 'profiles', '--compact'])
   assert.equal(profiles.code, 0, profiles.stderr)
   assert.deepEqual(JSON.parse(profiles.stdout).profiles.map((p: { name: string }) => p.name), ['readonly', 'supervised', 'concurrent', 'unattended'])
+  const piped = await shell(CLI, ['policy', 'profiles'])
+  assert.equal(piped.stdout, profiles.stdout, 'a pipe gets one line without asking')
+  assert.equal(piped.stdout.trimEnd().includes('\n'), false)
   const health = await shell(CLI, ['health', '--compact'])
   assert.equal(health.code, 0, health.stderr)
   assert.equal(JSON.parse(health.stdout).backends.vla.reason, 'unconfigured')
@@ -914,6 +982,23 @@ test('the files run under plain node, as the bin entries do', async () => {
 })
 
 // MCP
+
+test('an MCP client that names itself becomes the caller, with the colour for its new id unless one was chosen', async () => {
+  const start = async (extra: object = {}) => {
+    const rt = await createRuntime({ helper: new MemoryHelper(), policyPath: POLICY, ...extra })
+    await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-client', version: '1' } } })
+    return rt.caller
+  }
+  const saved = process.env.CLARA_SCREEN_CALLER
+  delete process.env.CLARA_SCREEN_CALLER
+  try {
+    const id = `mcp-test-client-${process.pid}`
+    assert.deepEqual(await start(), { id, name: 'test-client', colour: callerColour(id) })
+    assert.deepEqual(await start({ colour: '#36c' }), { id, name: 'test-client', colour: '#3366cc' })
+    // A host that named the caller keeps its name, and the colour that goes with it.
+    assert.deepEqual(await start({ caller: 'tester' }), { id: 'tester', name: 'tester', colour: callerColour('tester') })
+  } finally { if (saved !== undefined) process.env.CLARA_SCREEN_CALLER = saved }
+})
 
 test('initialize negotiates a version and names the server; notifications get no reply', async () => {
   const { rt } = await runtime()
@@ -2910,12 +2995,15 @@ test('a command refuses an option it does not take, with the nearest it does, an
   assert.equal(await stray('health', '--frce'), 'clara-screen: health does not take --frce (did you mean --force?). It takes --force and the options every command does')
   assert.equal(await stray('windows', '--app'), 'clara-screen: --app needs a value')
   // The options every command takes stay good on every command, and a known option still does its work.
-  const everywhere = ['--caller', 'tester', '--profile', 'readonly', '--audit', join(scratch, 'strict-audit.jsonl'), '--shots-file', 'off', '--vla-url', 'ws://127.0.0.1:9/ws', '--cdp-window', '11', '--surface', 'local-macos', '--compact']
+  const everywhere = ['--caller', 'tester', '--profile', 'readonly', '--audit', join(scratch, 'strict-audit.jsonl'), '--shots-file', 'off', '--vla-url', 'ws://127.0.0.1:9/ws', '--cdp-window', '11', '--surface', 'local-macos', '--colour', '#2f6fd0', '--compact']
   for (const command of [['policy', 'show'], ['health'], ['lease', 'list'], ['version'], ['tools']]) {
     assert.equal((await run(...OFF, ...everywhere, ...command)).code, 0, command.join(' '))
   }
   assert.equal((await run(...OFF, 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.Mail', '--for', 'agent-7', '--trust-tier', 'local', '--user-idle')).code, 0)
   assert.equal((await run(...OFF, 'version', '--cdp-url', 'http://127.0.0.1:9/json')).code, 0)
+  assert.equal((await run(...OFF, 'policy', 'show', '--color', '#2f6fd0', '--pretty')).code, 0)
+  assert.match(await stray('policy', 'show', '--colur', '#2f6fd0'), /policy does not take --colur \(did you mean --colou?r\?\)/)
+  assert.match(await stray('health', '--prety'), /health does not take --prety \(did you mean --pretty\?\)/)
 })
 
 test('a word a command does not take, a value on a switch and an aim given twice are refused, not dropped', async () => {
@@ -3074,7 +3162,7 @@ test('a policy file with a key it does not take stops the command and the server
 test('the help names every option a command takes, and none that no command does', async () => {
   const help = (await run('help')).out
   const named = new Set([...help.matchAll(/--([a-z][a-z-]*)/g)].map(match => match[1]!))
-  const everywhere = [...RUNTIME_OPTIONS, 'compact', 'help']
+  const everywhere = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
   const installer = ['harness', 'all', 'list', 'dry-run', 'force', 'home', 'json']
   for (const [command, options] of Object.entries(COMMAND_OPTIONS)) for (const option of options) assert.ok(named.has(option), `${command} --${option} is not in the help`)
   for (const option of everywhere) assert.ok(named.has(option), `--${option} is not in the help`)

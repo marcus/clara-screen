@@ -49,6 +49,8 @@ Open a blank document in TextEdit. Check the local backends and ask for just tha
 "$cli" --profile readonly windows --app TextEdit
 ```
 
+Commands print JSON. At a terminal it is indented. Piped or captured, which is how an agent reads it, it is one line. `--pretty` and `--compact` choose either form anywhere.
+
 Replace `123` with a number from `windows[].window`. The first command below returns text with element refs. The second writes a screenshot and returns its path and shot ID.
 
 ```sh

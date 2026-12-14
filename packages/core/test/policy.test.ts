@@ -343,6 +343,9 @@ test('authorize records every outcome, and a broken sink cannot break a decision
     detail: { profile: 'supervised', matchedRule: 'profile:supervised:act.foreground', requireApproval: true, targetDescription: 'click "Send" in Mail', approval: { approved: true, by: 'reviewer' } },
   })
   assert.deepEqual([entries[1]!.effect, entries[1]!.detail?.code], ['deny', 'hidden_app'])
+  // A decision names who asked, and their tier. The colour their cursor is drawn in is left out.
+  await engine.authorize({ caller: { ...agent, colour: '#2f6fd0', trustTier: 'trusted' }, actionClass: 'observe.ax', bundle: MAIL })
+  assert.deepEqual(entries[2]!.caller, { ...agent, trustTier: 'trusted' })
   for (const record of [() => { throw new Error('disk full') }, async () => { throw new Error('disk full') }]) {
     const d = await new PolicyEngine({ defaultProfile: 'supervised' }, { audit: { record } }).authorize({ caller: agent, actionClass: 'act.background', bundle: MAIL })
     assert.equal(d.effect, 'allow')

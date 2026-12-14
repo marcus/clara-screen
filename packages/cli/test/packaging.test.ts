@@ -87,6 +87,11 @@ test('source CLI prefers the system app, honors compact JSON and falls back to t
     for (const args of [['setup', '--json'], ['launch-at-login', 'status']]) {
       assert.equal(await main([...args, '--compact'], line => output.push(line), assert.fail, locations), 0)
       assert.equal(output.pop(), JSON.stringify({ source: location, args: args.join(' ') }))
+      // The same line without the flag when the reader is not a terminal, and the indented form on request.
+      assert.equal(await main(args, line => output.push(line), assert.fail, locations), 0)
+      assert.equal(output.pop(), JSON.stringify({ source: location, args: args.join(' ') }))
+      assert.equal(await main([...args, '--pretty'], line => output.push(line), assert.fail, locations), 0)
+      assert.equal(output.pop(), JSON.stringify({ source: location, args: args.join(' ') }, null, 2))
     }
   }
 })

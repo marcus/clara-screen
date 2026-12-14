@@ -992,7 +992,7 @@ test('the pointer model plumbing refuses as vla_unavailable when there is none, 
 })
 
 test('every call leaves an audit entry: the decision, and what came of it', async () => {
-  const { session, audit } = sessionFor()
+  const { desktop, session, audit } = sessionFor()
   await session.windows(alice)
   await session.ax(alice, { window: MAIL })
   await session.look(alice, { window: MAIL })
@@ -1006,6 +1006,14 @@ test('every call leaves an audit entry: the decision, and what came of it', asyn
   const outcome = audit.find(e => e.event === 'intent.result')!
   assert.deepEqual([outcome.effect, outcome.bundle, outcome.detail?.backendUsed, outcome.detail?.triedBackends], ['ok', 'com.apple.Mail', 'ax', ['ax']])
   assert.deepEqual(audit.filter(e => e.event.startsWith('screen.')).map(e => e.event), ['screen.look', 'screen.act'])
+  // An entry says who asked, and the tier that decided for them. The colour their cursor is drawn in is no part of
+  // that: it stays out of the trail, though the helper is told it with every call.
+  const tiered: Caller = { ...alice, trustTier: 'small-model', metadata: { run: 7 } }
+  await session.act(tiered, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual(audit.filter(e => !e.caller || 'colour' in e.caller), [])
+  assert.deepEqual([audit[0]!.caller, audit.at(-1)!.caller], [{ id: 'agent-a', name: 'Agent A' }, { id: 'agent-a', name: 'Agent A', trustTier: 'small-model', metadata: { run: 7 } }])
+  assert.deepEqual([...new Set(desktop.calls.filter(c => c.fields.agent).map(c => c.fields.agent.colour))], ['#e55'])
+  assert.equal(tiered.colour, '#e55', 'the caller itself is left as it was given')
   // A sink that throws does not break the call.
   const broken = sessionFor({ audit: { record: () => { throw new Error('disk full') } } })
   assert.equal((await broken.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
