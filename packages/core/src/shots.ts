@@ -4,9 +4,11 @@
  * the window moves; one taken before a resize, or before the user touched the window, is refused as stale.
  * A caller who sends a bare point after a look whose pixels are not window points is told so once for that window
  * (`hinted`).
- * A scroll sent through this tool marks the pictures of its window (`scrolled`): their content has moved.
+ * A scroll sent through this tool marks the pictures of its window (`scrolled`): their content has moved. The mark
+ * is in the shots file, and a process that holds a picture reads the file again when it changed, so a scroll sent by
+ * one process holds in every other.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { ScreenRefusal } from './types.ts'
 import type { Frame, Point, ShotPoint, Size } from './types.ts'
@@ -77,12 +79,31 @@ function revived(raw: unknown): Shot | undefined {
   }
 }
 
+/** What is known about a picture only grows: a mark another process made on it is taken over, and none is dropped. */
+function takeMarks(mine: Shot, theirs: Shot): void {
+  if (mine.scrolled === undefined && theirs.scrolled !== undefined) mine.scrolled = theirs.scrolled
+  if (theirs.hinted) mine.hinted = true
+}
+
+/** A file as it is now: its inode, time and size. Empty when there is none, nothing when that cannot be told. */
+function stamp(path: string): string | undefined {
+  try {
+    const s = statSync(path, { throwIfNoEntry: false })
+    return s ? `${s.ino}:${s.mtimeMs}:${s.size}` : ''
+  } catch { return undefined }
+}
+
+/** A write that finds the file changed under it starts over, this many tries in all. */
+const WRITE_TRIES = 3
+
 export class Shots {
   private shots = new Map<string, Shot>()
   private keepMs: number
   private max: number
   private path?: string
   private clock: () => number
+  /** The file as this process last read or wrote it. Every write is a new file under the same name, so one stat tells a change. */
+  private seen?: string
   constructor(options: ShotsOptions = {}) {
     this.keepMs = options.keepMs ?? SHOT_KEEP_MS
     this.max = options.max ?? SHOT_MAX
@@ -110,11 +131,13 @@ export class Shots {
   }
 
   get(id: unknown): Shot {
+    // Another process may have marked a picture this one holds.
+    const fresh = this.refresh()
     let shot = typeof id === 'string' ? this.shots.get(id) : undefined
     if (shot && !this.live(shot)) { this.shots.delete(shot.id); shot = undefined }
     // Not taken by this process: another one may have, and left it in the file.
     if (!shot && typeof id === 'string' && this.path) {
-      shot = this.load().get(id)
+      shot = (fresh ?? this.load()).get(id)
       if (shot) this.shots.set(shot.id, shot)
     }
     if (!shot) {
@@ -132,9 +155,10 @@ export class Shots {
       for (const s of shots) if (s.kind === 'window' && s.window === window && s.caller === caller && this.live(s, now) && (!found || s.at >= found.at)) found = s
       return found
     }
+    const fresh = this.refresh()
     let shot = pick(this.shots.values())
     if (!shot && this.path) {
-      shot = pick(this.load().values())
+      shot = pick((fresh ?? this.load()).values())
       if (shot) this.shots.set(shot.id, shot)
     }
     return shot
@@ -148,9 +172,10 @@ export class Shots {
 
   /**
    * `by` scrolled `window` through this tool: every picture of it taken until now shows content that has moved. The
-   * mark is on the pictures, in the file too, so it holds in a later process and needs no clock. A picture of a
-   * display or a region is not marked: it does not say which windows it shows. Returns the ids of the pictures this
-   * scroll marked, which are those that showed the window as it was until now.
+   * mark is on the pictures, in the file too, so it holds in every process that reads the file, a later one and one
+   * that is running, and needs no clock. A picture of a display or a region is not marked: it does not say which
+   * windows it shows. Returns the ids of the pictures this scroll marked, which are those that showed the window as it
+   * was until now.
    */
   noteScroll(window: number, by: string): string[] {
     const marked = new Set<string>()
@@ -159,6 +184,8 @@ export class Shots {
       for (const s of shots) if (s.kind === 'window' && s.window === window && s.scrolled === undefined) { s.scrolled = by; marked.add(s.id); any = true }
       return any
     }
+    // A picture another process's scroll marked first keeps that mark.
+    this.refresh()
     mark(this.shots.values())
     // A run of scroll steps finds nothing new to mark after the first: the file is read each time and written once.
     this.write(all => mark(all.values()))
@@ -167,41 +194,77 @@ export class Shots {
 
   prune(now: number): void { for (const [id, s] of this.shots) if (!this.live(s, now)) this.shots.delete(id) }
 
-  /** The file's shots that have not expired, oldest first. A missing or damaged file is no shots. */
+  /**
+   * Takes in what another process wrote since this one last read the file: the marks on the pictures held here. One
+   * stat, and no read when nothing changed. Returns the file's shots when it did read them.
+   */
+  private refresh(): Map<string, Shot> | undefined {
+    if (!this.path) return undefined
+    const now = stamp(this.path)
+    return now !== undefined && now === this.seen ? undefined : this.load()
+  }
+
+  /**
+   * The file's shots that have not expired, oldest first. A missing or damaged file is no shots. Every read brings the
+   * marks of the pictures held here up to what the file says.
+   */
   private load(): Map<string, Shot> {
     const found = new Map<string, Shot>()
     if (!this.path) return found
+    // Taken before the read: a change that lands between the two is read at the next stat.
+    const now = stamp(this.path)
+    let text: string
+    try { text = readFileSync(this.path, 'utf8') } catch { if (now === '') this.seen = now; return found }
+    this.seen = now
     let list: unknown
-    try { list = (JSON.parse(readFileSync(this.path, 'utf8')) as { shots?: unknown }).shots } catch { return found }
-    const now = this.clock()
+    try { list = (JSON.parse(text) as { shots?: unknown }).shots } catch { return found }
+    const time = this.clock()
     for (const raw of Array.isArray(list) ? list : []) {
       const shot = revived(raw)
-      if (shot && this.live(shot, now)) found.set(shot.id, shot)
+      if (shot && this.live(shot, time)) found.set(shot.id, shot)
+    }
+    for (const [id, theirs] of found) {
+      const mine = this.shots.get(id)
+      if (mine) takeMarks(mine, theirs)
     }
     return found
   }
 
-  /** Adds one shot to the file, or puts its newer state there. */
+  /** Adds one shot to the file, or puts its newer state there, with the marks the file already has on it. */
   private save(shot: Shot): void {
-    this.write(all => { all.delete(shot.id); all.set(shot.id, shot); return true })
+    this.write(all => {
+      const theirs = all.get(shot.id)
+      if (theirs) takeMarks(shot, theirs)
+      all.delete(shot.id); all.set(shot.id, shot)
+      return true
+    })
   }
 
   /**
    * Changes the file: read, drop what expired, apply the change, write whole to a temp file and rename, so a reader
-   * never sees half a file. A change that says it changed nothing writes nothing. Two processes writing at once can
-   * lose one of the two changes, never the file. A file that cannot be written costs only the next process what was
-   * changed, so it never fails a look.
+   * never sees half a file. A change that says it changed nothing writes nothing. When another process changed the
+   * file between the read and the rename, the write starts over from what that process wrote, so neither change is
+   * lost. There is no lock: two renames in the same instant can still lose one of the two changes, never the file.
+   * A file that cannot be written costs only the other processes what was changed, so it never fails a look.
    */
   private write(change: (all: Map<string, Shot>) => boolean): void {
     if (!this.path) return
     try {
-      const all = this.load()
-      if (!change(all)) return
-      const kept = [...all.values()].slice(-this.max)
-      mkdirSync(dirname(this.path), { recursive: true })
-      const temp = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
-      writeFileSync(temp, JSON.stringify({ version: 1, shots: kept.map(stored) }), { mode: 0o600 })
-      renameSync(temp, this.path)
+      for (let tries = 1; ; tries++) {
+        const all = this.load()
+        const read = this.seen
+        if (!change(all)) return
+        const kept = [...all.values()].slice(-this.max)
+        mkdirSync(dirname(this.path), { recursive: true })
+        const temp = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
+        writeFileSync(temp, JSON.stringify({ version: 1, shots: kept.map(stored) }), { mode: 0o600 })
+        if (tries < WRITE_TRIES && stamp(this.path) !== read) { rmSync(temp, { force: true }); continue }
+        // The rename keeps the temp file's inode, time and size: what this process wrote is what it has seen.
+        const mine = stamp(temp)
+        renameSync(temp, this.path)
+        this.seen = mine
+        return
+      }
     } catch { /* memory still has it */ }
   }
 }

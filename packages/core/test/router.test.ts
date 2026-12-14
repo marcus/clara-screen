@@ -1149,6 +1149,49 @@ test('a scroll step of scroll_until whose reply was lost counts as a scroll, on 
   assert.deepEqual(await run({ page: led, strategy: 'vla', vla: pointerModel({ rows: () => [[0.5, 0.5, 0, 0, -1]], status: 'complete' }).vla }), ['vla:timeout', 'stale_shot scrolled'])
 })
 
+test('a picture held by a running process is stale once another process scrolled its window', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'shots-'))
+  try {
+    // Two processes on one desktop and one shots file: a server that stays, and command lines that come and go.
+    const desktop = new Desktop()
+    const start = () => new DesktopSession({ registry: new CapabilityRegistry({ helper: desktop }), userActive: () => false, shotsPath: join(dir, 'shots.json') })
+    const click = (session: DesktopSession, shot: string) => session.act(alice, { act: 'click', window: MAIL, target: { shot, x: 400, y: 300 }, method: 'event' })
+    const line = async (run: (session: DesktopSession) => Promise<unknown>) => { const session = start(); try { await run(session) } finally { await session.close() } }
+    const scroll = (session: DesktopSession, who: Caller) => session.act(who, { act: 'scroll', window: MAIL, target: { point: { x: 400, y: 300 } }, dy: -5, method: 'event' })
+    const stale = (whose: string) => (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).detail?.reason === 'scrolled' && (e as Error).message.startsWith(`${whose} moved the content of window 11 after shot`)
+    const server = start()
+
+    // The server looks and clicks by its picture. Another caller's command line scrolls the window.
+    const first = await server.look(alice, { window: MAIL })
+    await click(server, first.shot)
+    await line(session => scroll(session, bob))
+    const sent = desktop.of('act').length
+    await assert.rejects(click(server, first.shot), stale('a scroll by another caller'))
+    const intent = await server.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: { shot: first.shot, x: 400, y: 300 } }, strategy: 'event' })
+    assert.deepEqual([intent.ok, intent.error?.code, intent.error?.detail?.reason, desktop.of('act').length], [false, 'stale_shot', 'scrolled', sent])
+    // A new look is good, also for a click from a command line.
+    const second = await server.look(alice, { window: MAIL })
+    await click(server, second.shot)
+    await line(session => click(session, second.shot))
+
+    // The same caller scrolling from a command line is told it was its own scroll, and a scroll_until counts as one.
+    await line(session => scroll(session, alice))
+    await assert.rejects(click(server, second.shot), stale('your own scroll'))
+    const third = await server.look(alice, { window: MAIL })
+    let scrolls = 0
+    desktop.onAct = f => { if (f.act === 'scroll') scrolls += 1; return { method_used: f.method ?? 'auto' } }
+    desktop.tree = () => ['e1 AXWindow "Inbox"', ...(scrolls >= 1 ? ['  e9 AXStaticText "Message 40"'] : [])].join('\n')
+    await line(async session => { assert.equal((await session.intent(bob, { verb: 'scroll_until', window: MAIL, targetText: 'Message 40', strategy: 'event' })).ok, true) })
+    await assert.rejects(click(server, third.shot), stale('a scroll by another caller'))
+
+    // A scroll in another window is not this window's.
+    const fourth = await server.look(alice, { window: MAIL })
+    await line(session => session.act(bob, { act: 'scroll', window: NOTES, target: { point: { x: 100, y: 100 } }, dy: -5, method: 'event' }))
+    await click(server, fourth.shot)
+    await server.close()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 test('a stale picture is refused before anyone is asked to approve its click, and a rule that denies still answers first', async () => {
   let clock = 10_000
   const asked: ApprovalRequest[] = []
