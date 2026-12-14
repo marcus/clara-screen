@@ -651,7 +651,8 @@ public enum AXTree {
   /// true is expanded. A false proves nothing alone: an AppKit outline row answers AXDisclosing false whether it is
   /// closed or has nothing under it, and WebKit answers AXExpanded false for any element asked. So only a row is
   /// collapsed, and only when it lists AXExpanded among its attributes: `listsExpanded`, asked of such a row alone.
-  /// Stricter than `AXState.expanded`, which an `expand` acts on and so takes a false as it comes.
+  /// Stricter than `AXState.expanded`, which an `expand` acts on: that takes a false as it comes, and the verb asks
+  /// whether the element lists AXExpanded only inside a page.
   public static func expandedState(role: String, disclosing: Bool?, expanded: Bool?, listsExpanded: () -> Bool) -> Bool? {
     if disclosing == true || expanded == true { return true }
     guard role == "AXRow", expanded == false, listsExpanded() else { return nil }
