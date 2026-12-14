@@ -796,16 +796,26 @@ export class HelperClient {
     }
     return {
       read: async () => {
-        let reply: HelperReply
-        try { reply = await this.request('watch_front', { watch }, FRONT_WATCH_MS) } catch { return undefined }
-        // The hand-back after the reply is the helper's. Its event names every watch it answered.
+        // The helper can emit a hand-back between reading the watch and writing its reply.
+        // Subscribe first and fold those events into this act, never its next one.
+        let reading = true
+        let during: FrontTaken | undefined
         const unsubscribe = this.port.onEvent(event => {
           if (event.event !== 'took_focus' || event.user_input || typeof event.restored !== 'boolean') return
-          if (Array.isArray(event.watches) && event.watches.includes(watch)) late({ focusRestored: event.restored })
+          if (!Array.isArray(event.watches) || !event.watches.includes(watch)) return
+          if (reading) during = { tookFocus: true, focusRestored: event.restored }
+          else late({ focusRestored: event.restored })
         })
-        // Never a reason for a one-shot command to stay alive.
-        setTimeout(unsubscribe, FRONT_TAIL_MS).unref()
-        return reply.took_focus === true && typeof reply.focus_restored === 'boolean' ? { tookFocus: true, focusRestored: reply.focus_restored } : undefined
+        try {
+          const reply = await this.request('watch_front', { watch }, FRONT_WATCH_MS)
+          return during ?? (reply.took_focus === true && typeof reply.focus_restored === 'boolean' ? { tookFocus: true, focusRestored: reply.focus_restored } : undefined)
+        } catch {
+          return during
+        } finally {
+          reading = false
+          // Never a reason for a one-shot command to stay alive.
+          setTimeout(unsubscribe, FRONT_TAIL_MS).unref()
+        }
       },
     }
   }

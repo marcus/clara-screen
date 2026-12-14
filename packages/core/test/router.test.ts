@@ -8103,6 +8103,26 @@ test('a helper that keeps no watch on the front is never asked, and one that ref
   await beside.session.close()
 })
 
+test('a focus event arriving during the watch read is reported once, even with an empty reply', async () => {
+  for (const answered of [false, true]) {
+    const { desktop, session } = sessionFor({ page: fakePage().cdp, config: { defaultProfile: 'unattended' } })
+    desktop.tree = `${TREE}\n${WEB_AREA}`
+    let first = true
+    watching(desktop, token => {
+      if (!first) return {}
+      first = false
+      desktop.emit({ event: 'took_focus', late: true, pid: 1, restored: false, watches: [token] })
+      return answered ? { took_focus: true, focus_restored: false } : {}
+    })
+    const click = { act: 'click', window: MAIL, target: { point: { x: 300, y: 200 } }, method: 'cdp' } as const
+    const result = await session.act(alice, click)
+    assert.deepEqual([result.tookFocus, result.focusRestored, result.lateFocus], [true, false, undefined])
+    const next = await session.act(alice, click)
+    assert.deepEqual([next.tookFocus, next.lateFocus], [undefined, undefined])
+    await session.close()
+  }
+})
+
 test('what the helper finds after a page act has replied is told on that caller\'s next reply, once', async () => {
   const page = fakePage()
   const { desktop, session } = sessionFor({ page: page.cdp, config: { defaultProfile: 'unattended' } })
