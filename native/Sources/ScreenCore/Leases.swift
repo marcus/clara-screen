@@ -63,7 +63,7 @@ public final class LeaseTable {
   /// Replaces any lease with the same id, and another lease on the same window when the same client set it (core
   /// moved it), when it has lapsed or gone `longestHold` without being renewed, or when its client named none or is
   /// gone (`connected` says). Each core knows only its own leases, so a live window lease of another client stands:
-  /// the request is refused, naming the holder and the time left. A lease id is its holder's proof, so a core that
+  /// the request is refused, naming the holder and when its hold lapses unless renewed. A lease id is its holder's proof, so a core that
   /// reconnected goes on with the lease it has.
   @discardableResult
   public func set(_ l: Lease, client: String? = nil, now: Date = Date(), connected: (String) -> Bool = { _ in true }) throws -> [Lease] {
@@ -77,7 +77,7 @@ public final class LeaseTable {
         return holder.id != client && connected(holder.id)
       }), let until = clients[other.id]?.until {
         let ms = Int((until.timeIntervalSince(now) * 1000).rounded(.up))
-        throw ScreenError(.notLeased, "window \(w) is held by \(other.agent.name) through another client for up to \((ms + 999) / 1000) more seconds",
+        throw ScreenError(.notLeased, "window \(w) is held by \(other.agent.name) through another client. The hold lapses in \((ms + 999) / 1000) s unless it is renewed",
                           retryable: true, extra: ["held_by": other.agent.id, "held_by_name": other.agent.name, "expires_in_ms": ms])
       }
       var displaced: [Lease] = []

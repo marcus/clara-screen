@@ -86,7 +86,7 @@ final class LeaseTests: XCTestCase {
       let e = e as? ScreenError
       XCTAssertEqual(e?.code, .notLeased)
       XCTAssertEqual(e?.retryable, true, "nothing was sent, and the window frees up")
-      XCTAssertEqual(e?.detail, "window 7 is held by clara through another client for up to 42 more seconds")
+      XCTAssertEqual(e?.detail, "window 7 is held by clara through another client. The hold lapses in 42 s unless it is renewed")
       XCTAssertEqual(e?.extra["held_by"] as? String, "clara")
       XCTAssertEqual(e?.extra["held_by_name"] as? String, "clara")
       XCTAssertEqual(e?.extra["expires_in_ms"] as? Int, 42_000)

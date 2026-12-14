@@ -182,8 +182,8 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })
   assert.deepEqual([badKey.code, badKey.detail?.reason, badKey.detail?.index, badKey.detail?.count, badKey.detail?.sent, badKey.detail?.grammar],
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
-  // A window lease another client holds: who, and for how long at most.
-  const held = refusalFromHelper({ error: 'not_leased', detail: 'window 42 is held by Ana through another client for up to 42 more seconds', retryable: true, held_by: 'ana', held_by_name: 'Ana', expires_in_ms: 42_000 })
+  // A window lease another client holds: who, and when its hold lapses unless it is renewed.
+  const held = refusalFromHelper({ error: 'not_leased', detail: 'window 42 is held by Ana through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'ana', held_by_name: 'Ana', expires_in_ms: 42_000 })
   assert.deepEqual([held.code, held.retryable, held.detail?.holderId, held.detail?.holder, held.detail?.expiresInMs], ['not_leased', true, 'ana', 'Ana', 42_000])
 })
 

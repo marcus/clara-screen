@@ -864,14 +864,14 @@ test('two agents on the same window take turns: the second waits, is told who ho
   assert.equal(desktop.of('lease_clear').length, 3)
 })
 
-test('a window another client holds is busy here too: the holder and the time left are named, nothing is sent, and no lease is kept', async () => {
+test('a window another client holds is busy here too: the holder and when its hold lapses are named, nothing is sent, and no lease is kept', async () => {
   const clock = { now: 1_000_000 }
   const { desktop, session } = sessionFor({ now: () => clock.now })
   // What the helper answers while another client (a second MCP server, another CLI process) holds the window.
-  const taken = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'not_leased', detail: 'window 11 is held by Agent Z through another client for up to 42 more seconds', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 })
+  const taken = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'not_leased', detail: 'window 11 is held by Agent Z through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 })
   const told = (e: unknown): boolean => {
     const r = e as ScreenRefusal
-    return refusal('busy')(e) && r.retryable === true && /held by Agent Z through another client for up to 42 more seconds/.test(r.message)
+    return refusal('busy')(e) && r.retryable === true && /held by Agent Z through another client\. The hold lapses in 42 s unless it is renewed/.test(r.message)
       && r.detail?.holder === 'Agent Z' && r.detail?.holderId === 'agent-z' && r.detail?.expiresInMs === 42_000
   }
   desktop.onLease = f => { if (f.window === MAIL) throw taken(); return {} }
