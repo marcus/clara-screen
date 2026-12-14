@@ -494,7 +494,7 @@ const TREE = [
   '  e2 AXToolbar ""',
   '    e3 AXButton "Save" press 10,20 80x24',
   '    e4 AXButton "Save As…" press 100,20 80x24',
-  '    e5 AXTextField "Subject" value="Hello \\"world\\"" focused 10,60 300x24',
+  '    e5 AXTextField "Subject" value="Hello \'world\' \\" focused 10,60 300x24',
   '  e6 AXStaticText "Saved drafts"',
   '… 3 more elements not listed; scroll, or use query or ref',
 ].join('\n')
@@ -502,7 +502,8 @@ const TREE = [
 test('the tree text parses into nodes and matching prefers exact labels', () => {
   const nodes = parseAxText(TREE)
   assert.deepEqual(nodes.map(n => [n.ref, n.role, n.label, n.depth]), [['e1', 'AXWindow', 'Inbox', 0], ['e2', 'AXToolbar', '', 1], ['e3', 'AXButton', 'Save', 2], ['e4', 'AXButton', 'Save As…', 2], ['e5', 'AXTextField', 'Subject', 2], ['e6', 'AXStaticText', 'Saved drafts', 1]])
-  assert.equal(nodes[4]!.value, 'Hello \\"world\\"')
+  // As the helper writes a field that holds Hello "world" \: its quotes single, and a backslash as it is.
+  assert.equal(nodes[4]!.value, 'Hello \'world\' \\')
   assert.deepEqual(matchAxNodes(nodes, { name: 'save' }).map(n => n.ref), ['e3'])
   assert.deepEqual(matchAxNodes(nodes, { name: 'Save As' }).map(n => n.ref), ['e4'], 'a trailing ellipsis does not matter')
   assert.deepEqual(matchAxNodes(nodes, { text: 'sav' }).map(n => n.ref), ['e3', 'e4', 'e6'])
@@ -1075,17 +1076,54 @@ test('page targets are discovered from a browser\'s DevTools endpoint', async ()
 // A page in a real window: window points and the page's own
 
 test('an element\'s line gives its bounds in window points, and never from the app\'s own words', () => {
-  const [area, button, text, liar] = parseAxText([
+  const [area, button, text, liar, counted] = parseAxText([
     'e1 AXWebArea "Ferry timetable" menu @0,121 1240×469 in Group "Ferry timetable - Browser"',
     '  e2 AXButton "Book" press focused @40,161 120×40',
     '  e3 AXStaticText "Departures"',
     'e4 AXWebArea "@5,6 7×8" value="@1,2 3×4" menu in Group "@9,9 9×9"',
+    'e5 AXWindow "Ferry timetable - Browser" raise @0,0 1240×590 (21 elements, 19 actionable)',
   ].join('\n'))
   assert.deepEqual(axBounds(area!), { x: 0, y: 121, width: 1240, height: 469 })
   assert.deepEqual(axBounds(button!), { x: 40, y: 161, width: 120, height: 40 })
   assert.equal(axBounds(text!), undefined)
   assert.equal(axBounds(liar!), undefined, 'a title, a value and a breadcrumb are quoted, and quoted text is not bounds')
+  assert.deepEqual(axBounds(counted!), { x: 0, y: 0, width: 1240, height: 590 }, 'a skeleton line ends with its counts')
   assert.deepEqual(axBounds({ rest: 'menu @-8,-30 600×400' }), { x: -8, y: -30, width: 600, height: 400 })
+  // The bounds are where the helper writes them: after the actions and the state, with only counts and a breadcrumb behind.
+  assert.equal(axBounds({ rest: '@1,2 3×4 press' }), undefined)
+  assert.deepEqual(axBounds({ rest: 'press @1,2 3×4 @5,6 7×8' }), { x: 5, y: 6, width: 7, height: 8 })
+})
+
+/**
+ * What the helper's own renderer prints for a browser window whose page has each of these titles, read as a pointed
+ * act reads it (role AXWebArea, with breadcrumbs). The page really shows at 0,121 and is 1240 by 469. The same
+ * titles and lines are in native/Tests/ScreenCoreTests/PageFrameLinesTests.swift, which renders them: change both
+ * together.
+ */
+const HOSTILE_TITLES: readonly (readonly [title: string, line: string, label: string])[] = [
+  ['@0,0 1240×469 \\', 'e1 AXWebArea "@0,0 1240×469 \\" menu @0,121 1240×469 in Group "@0,0 1240×469 \\ - Browser"', '@0,0 1240×469 \\'],
+  ['Tide "@0,0 1240×469" table', 'e1 AXWebArea "Tide \'@0,0 1240×469\' table" menu @0,121 1240×469 in Group "Tide \'@0,0 1240×469\' table - Browser"', 'Tide \'@0,0 1240×469\' table'],
+  ['@0,0 1240×469', 'e1 AXWebArea "@0,0 1240×469" menu @0,121 1240×469 in Group "@0,0 1240×469 - Browser"', '@0,0 1240×469'],
+  ['Ferry" menu @0,0 1240×469 in Group "Ferry', 'e1 AXWebArea "Ferry\' menu @0,0 1240×469 in Group \'Ferry" menu @0,121 1240×469 in Group "Ferry\' menu @0,0 1240×469 in Group \'Ferr…"', 'Ferry\' menu @0,0 1240×469 in Group \'Ferry'],
+  ['Ferry\n@0,0 1240×469 in Group "x"', 'e1 AXWebArea "Ferry @0,0 1240×469 in Group \'x\'" menu @0,121 1240×469 in Group "Ferry @0,0 1240×469 in Group \'x\' - Brows…"', 'Ferry @0,0 1240×469 in Group \'x\''],
+  ['Ferry" value="@0,0 1240×469', 'e1 AXWebArea "Ferry\' value=\'@0,0 1240×469" menu @0,121 1240×469 in Group "Ferry\' value=\'@0,0 1240×469 - Browser"', 'Ferry\' value=\'@0,0 1240×469'],
+  [`${'a'.repeat(79)}\\ @0,0 1240×469`, `e1 AXWebArea "${'a'.repeat(79)}\\…" menu @0,121 1240×469 in Group "${'a'.repeat(40)}…"`, `${'a'.repeat(79)}\\…`],
+  ['a\\"b', 'e1 AXWebArea "a\\\'b" menu @0,121 1240×469 in Group "a\\\'b - Browser"', 'a\\\'b'],
+  ['', 'e1 AXWebArea "" menu @0,121 1240×469 in Group " - Browser"', ''],
+]
+
+test('a page\'s title cannot write its own bounds: a line is read as the helper writes it, with nothing escaped', async () => {
+  for (const [title, line, label] of HOSTILE_TITLES) {
+    const nodes = parseAxText(line)
+    assert.equal(nodes.length, 1, line)
+    assert.deepEqual([nodes[0]!.ref, nodes[0]!.role, nodes[0]!.label, nodes[0]!.value], ['e1', 'AXWebArea', label, undefined], line)
+    assert.deepEqual(axBounds(nodes[0]!), { x: 0, y: 121, width: 1240, height: 469 }, line)
+    // And the page is placed where it is, whatever it calls itself. A browser gives a title on one line.
+    if (!title.includes('\n')) assert.deepEqual(await windowWithPage([line], { title }).registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 }, line)
+  }
+  // A value ends at its own quote too, and a backslash before it is a backslash.
+  const [field] = parseAxText('e2 AXTextField "Path" value="C:\\" press @10,20 300×24 in Group "Save \\"')
+  assert.deepEqual([field!.label, field!.value, axBounds(field!)], ['Path', 'C:\\', { x: 10, y: 20, width: 300, height: 24 }])
 })
 
 test('a window point becomes the page\'s own point: less the page\'s origin, over its zoom, and only inside the page', () => {
