@@ -3960,8 +3960,11 @@ test("a name that only the title bar's button has in view is looked for past it,
     assert.deepEqual(await rig([caption], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, said)
     assert.deepEqual(await rig([fares], 5, whole, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e4', line: minimize }, said)
   }
-  // A control of that very name down there is as good a match, and is the one meant, in a read that was cut too.
-  assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e9', line: below, offscreen: true })
+  // A control of that very name down there is as good a match, and is the one meant. Where the read that found it
+  // was cut it is a candidate, as any one match of a cut look is: another of the name may be in what it left out.
+  assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), {
+    message: '1 or more AXButton elements match "Close". Aim at one by its ref.', detail: { matches: 1, truncated: true, candidates: [below], offscreen: true },
+  })
   assert.deepEqual(await rig([fares.replace('Minimize fares', 'Minimize')], 5, true, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e8', line: fares.replace('Minimize fares', 'Minimize'), offscreen: true })
   // Where the name only partly fits the title bar's own label, what holds the words out of view does not take the
   // place of what holds them in view, as for any other element. One of that very name there does.

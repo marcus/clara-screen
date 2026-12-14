@@ -747,9 +747,9 @@ export class IntentRouter {
    * that nothing matched, which the next route may still find its own way. A name that fits several elements, or
    * an exact name that is not one element, ends the intent with their lines (Unresolved).
    *
-   * A named target is looked for once past the visible part of the window unless its match in view is exact
-   * (AxBackend.named, AxBackend.only), by the same rule: one element there is the target, several alike are the
-   * candidates. One found there is brought into view before the act where it can scroll itself there. Under a
+   * A named target is looked for once past the visible part of the window unless what is in view settles it: an
+   * element with the exact name, or for words a control of that very name (AxBackend.named, AxBackend.only). The
+   * rule there is the same: one element is the target, several alike are the candidates. One found there is brought into view before the act where it can scroll itself there. Under a
    * target policy it is not: every helper act is approved on its own there, so none is slipped in ahead of the one
    * asked for, and the act goes to the element where it is.
    *

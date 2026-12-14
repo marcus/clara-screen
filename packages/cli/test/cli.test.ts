@@ -5583,7 +5583,7 @@ test('act on a named target that is not in view finds it past the visible part, 
   assert.deepEqual([taken.ok, taken.backendUsed, taken.detail?.ref, taken.detail?.offscreen, taken.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
   assert.deepEqual(g.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
   assert.deepEqual(g.helper.of('act').map(x => [x.act, x.target.ref]), [['action', 'e9'], ['press', 'e9']])
-  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless its match in view is exact/)
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); a match from a look there that was cut short comes back as a candidate\./)
   g.rt.session.close()
 })
 

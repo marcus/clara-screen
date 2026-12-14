@@ -580,10 +580,14 @@ export class AxBackend implements CapabilityBackend {
    * nothing matches. When several are alike, none of them is taken: they come back as lines to choose from.
    *
    * With `offscreen`, the name is looked for once past the visible part of the window unless its best match in view
-   * is exact. A match there that is exact is then what the name means, one element or several alike: an element that
-   * only holds the words must not hide the one of that very name below the fold. Where nothing there is exact, the
-   * answer in view stands as it was, and what merely holds the words out of view counts only when nothing in view
-   * matched at all. An exact match in view is the target, and nothing is read past it.
+   * settles it: a control of that very name. The second read lists what is in view and what is not, in one order,
+   * and its best match is what the name means when
+   *   - nothing in view matched,
+   *   - it is exact and the match in view only holds the words, or
+   *   - it is a control of that very name and the match in view is no control: a text or a heading that says
+   *     `Send order` must not hide the button of that name below the fold, as it would not hide it in view.
+   * Otherwise the answer in view stands as it was: what merely holds the words out of view never joins it or takes
+   * its place, and neither does a text, a row or an image of that name.
    *
    * The title bar's own buttons are in view in every window, and they give way to a match that is as good as they
    * are (see matchAxNodes). So when they are all that matched in view, the name is looked for past it too, exact
@@ -593,26 +597,36 @@ export class AxBackend implements CapabilityBackend {
    * does a text of that name.
    *
    * A read that was cut at its byte budget, or ran out of time, lists some of what matches: the count of several
-   * alike says `or more`, and `truncated` is set.
+   * alike says `or more`, and `truncated` is set. A second read that was cut short may have lost a match, so one
+   * match taken from it is not one element either: it comes back as a candidate, with `truncated`. The title bar's
+   * own button is no such match: it was found in view, and stands where the second read brought nothing as good.
    */
   async only(window: number, query: AxQuery, options: AxFindOptions & { prefer?: readonly string[] } = {}): Promise<AxFound | AxUnresolved | undefined> {
     if (query.ref) return { ref: query.ref }
+    const words = query.name ?? query.text
     const best = (nodes: readonly AxNode[]) => bestAxNodes(nodes, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
     const exact = (nodes: readonly AxNode[]) => nodes.length > 0 && isExactAxMatch(nodes[0]!, query)
+    // A role alone names nothing more exactly than the element in view that has it.
+    const settled = (nodes: readonly AxNode[]) => exact(nodes) && (!words || tier(nodes[0]!) === 0)
     const inView = await this.search(window, query, options)
-    let alike = best(inView.found), truncated = inView.truncated
+    let alike = best(inView.found), truncated = inView.truncated, cut = false
     const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
-    if (options.offscreen && inView.past && (!exact(alike) || titleBar)) {
+    if (options.offscreen && inView.past && (!settled(alike) || titleBar)) {
       const past = await inView.past()
       // A read past the view lists the title bar last, and one that was cut may not have got as far. Its buttons
       // that matched in view are ranked with what was found there, whether or not that read lists them.
       const there = best(titleBar ? [...past.found, ...alike] : past.found)
-      if (!alike.length || exact(there)) { alike = there; truncated = past.truncated }
+      if (!alike.length || (exact(there) && (!exact(alike) || tier(there[0]!) === 0))) {
+        // What a cut read brought may be one of several. Where its best is what matched in view already (the title
+        // bar's own button), it brought nothing, and that answer stands as the whole read in view gave it.
+        cut = past.truncated && there.some(n => !alike.some(seen => seen.ref === n.ref))
+        alike = there; truncated = past.truncated
+      }
     }
-    const first = alike[0], words = query.name ?? query.text
+    const first = alike[0]
     if (!first) return undefined
     // Out of view is said of the one element found there, and of candidates when every one of them is there.
-    if (alike.length === 1) return { ref: first.ref, line: axLine(first), ...(first.offscreen ? { offscreen: true as const } : {}) }
+    if (alike.length === 1 && !cut) return { ref: first.ref, line: axLine(first), ...(first.offscreen ? { offscreen: true as const } : {}) }
     const count = `${alike.length}${truncated ? ' or more' : ''}`
     return {
       message: words ? `${count} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${count} elements have role ${first.role}. Aim at one by its ref, or add a name.`,
