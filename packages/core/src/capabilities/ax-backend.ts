@@ -163,6 +163,10 @@ export function countCutTexts(text: string): number {
  * titled window has them, so a `Close` button in the window would never be the only one: beside it the title bar's
  * is no match. A label that only holds the word, or a text of that name where the button is a control, is less
  * than the button of that very name and does not set it aside: `Close` beside `Close Tab` is the window's own.
+ *
+ * That is so for the button's whole label. Letters inside it are no name for it: `Min` is in `minimize`, `OS` in
+ * `close` and `Screen` in `full screen`. A title bar button that only holds the words gives way to whatever else
+ * matches, a text, a cell or a row too, and is the match only where nothing else is.
  */
 export function matchAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions = {}): AxNode[] {
   return rankAxNodes(nodes, query, options).map(r => r.node)
@@ -270,10 +274,12 @@ function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchO
   // How good a match is, apart from where the tree lists it.
   const standing = (a: Ranked, b: Ranked): number => b.top - a.top || a.tier - b.tier || Number(b.exact) - Number(a.exact) || b.surface - a.surface
   const order = (a: Ranked, b: Ranked): number => standing(a, b) || a.index - b.index
-  // What matched in the window itself, and the title bar's own buttons where nothing there is as good a match.
+  // What matched in the window itself, and the title bar's own buttons where nothing there sets them aside. A match
+  // as good as the button does. Any match does where the button only holds the words, which are then letters inside
+  // its label and no name for it.
   const inWindow = (matched: Ranked[]): Ranked[] => {
     const inside = matched.filter(r => !r.node.titleBar)
-    return matched.filter(r => !r.node.titleBar || !inside.some(other => standing(other, r) <= 0))
+    return matched.filter(r => !r.node.titleBar || !inside.some(other => !r.exact || standing(other, r) <= 0))
   }
   if (!want) return role ? inWindow(pool.map((n, i) => rank(n, i, true))).sort(order) : []
   const ranked = inWindow(pool.flatMap((n, i) => has(n, s => s === want) ? [rank(n, i, true)] : has(n, s => s.includes(want)) ? [rank(n, i, false)] : [])).sort(order)
@@ -590,7 +596,8 @@ export class AxBackend implements CapabilityBackend {
    * or not: a `Close` button further down the window is what `Close` means, and not the window's own. What is found
    * there is ranked together with them, since a read that was cut may not list them, and takes their place by the
    * rule above, where it has that very name. A link below the fold that only holds the word does not, and neither
-   * does a text of that name.
+   * does a text of that name beside the button of that very name. Where the button itself only holds the words, a
+   * text or a heading of that name there is what they mean.
    *
    * A read that was cut at its byte budget, or ran out of time, lists some of what matches: the count of several
    * alike says `or more`, and `truncated` is set.

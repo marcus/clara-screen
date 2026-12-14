@@ -513,6 +513,32 @@ test("a press on a name goes to the title bar's own button of that very name, an
   assert.equal((await older.router.click(MAIL, 'Close')).detail?.ref, 'e3')
 })
 
+test("letters inside a title bar label press what has them in the window, and never the window's own button", async () => {
+  const titleBar = ['e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14']
+  const sent = (desktop: Desktop) => desktop.of('act').map(f => [f.act, f.target.ref])
+  // A fares table: a column for the lowest fare and one for the highest, and a column that says what a kiosk runs.
+  // `Min` is in `minimize` and `OS` in `close`. The press goes to the text and to the cell, and the window is
+  // neither minimized nor closed.
+  const fares = setup()
+  fares.desktop.tree = ['e1 AXStaticText "Min" @40,80 60×18', 'e2 AXStaticText "Max" @120,80 60×18', 'e6 AXCell "OS" @200,80 60×18', ...titleBar].join('\n')
+  const min = await fares.router.click(MAIL, 'Min'), os = await fares.router.click(MAIL, 'OS')
+  assert.deepEqual([min.ok, min.backendUsed, min.detail?.ref, os.ok, os.detail?.ref], [true, 'ax', 'e1', true, 'e6'])
+  assert.deepEqual(sent(fares.desktop), [['press', 'e1'], ['press', 'e6']])
+  // Two rows that hold the letters of `full screen` are two: neither is pressed, and nothing of the title bar's is.
+  const boards = setup()
+  const rows = ['e1 AXRow "Departures screen"', 'e2 AXRow "Arrivals screen"']
+  boards.desktop.tree = [...rows, 'e6 AXButton "full screen" press titlebar @68,8 14×14'].join('\n')
+  const two = await boards.router.click(MAIL, 'Screen')
+  assert.deepEqual([two.ok, two.error?.code, two.error?.message, two.error?.detail?.candidates, sent(boards.desktop)], [false, 'not_found', '2 AXRow elements match "Screen". Aim at one by its ref.', rows, []])
+  // Where nothing else in the window holds the letters, the button is still what they fit, as a part of any label is.
+  boards.desktop.tree = ['e1 AXStaticText "Sailings today"', 'e6 AXButton "full screen" press titlebar @68,8 14×14'].join('\n')
+  assert.deepEqual([(await boards.router.click(MAIL, 'Screen')).detail?.ref, sent(boards.desktop)], ['e6', [['press', 'e6']]])
+  // The whole label is the button's name, as it was, beside a text that holds it.
+  fares.desktop.calls = []
+  fares.desktop.tree = ['e1 AXStaticText "Minimize delays" @40,80 160×18', ...titleBar].join('\n')
+  assert.deepEqual([(await fares.router.click(MAIL, 'Minimize')).detail?.ref, sent(fares.desktop)], ['e4', [['press', 'e4']]])
+})
+
 test('a scroll aimed at the scroll area goes to the biggest pane, and two panes of one size are refused', async () => {
   const { desktop, router } = setup()
   // A sidebar and the content beside it, sidebar first: the order is not what decides.

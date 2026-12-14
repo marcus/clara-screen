@@ -3987,6 +3987,47 @@ test("a name that only the title bar's button has in view is looked for past it,
   assert.deepEqual([await e.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(e.port)], [{ ref: 'e3', line: own }, [false, true]])
 })
 
+test("letters inside a title bar button's label are no name for it: it gives way to whatever else matches", async () => {
+  const close = 'e7 AXButton "close" press titlebar @8,8 14×14', minimize = 'e8 AXButton "minimize" press titlebar @28,8 14×14', zoom = 'e9 AXButton "zoom" press titlebar @48,8 14×14'
+  const full = 'e6 AXButton "full screen" press titlebar @68,8 14×14', bar = [close, minimize, zoom].join('\n')
+  // A fares table with a column for the lowest fare and one for the highest. `Min` is in `minimize`, and a button
+  // is a control where a text is none: by the order alone the press would minimize the window.
+  assert.deepEqual(best(`e1 AXStaticText "Min"\ne2 AXStaticText "Max"\n${bar}`, { name: 'Min' }), ['e1'])
+  assert.deepEqual(best(`${bar}\ne1 AXCell "Min"`, { name: 'min' }), ['e1'], 'wherever the read lists the title bar')
+  // `OS` is in `close`: a column in a table of check-in kiosks, and the window stays open.
+  assert.deepEqual(best(`e1 AXCell "OS"\n${bar}`, { name: 'OS' }), ['e1'])
+  // What only holds the letters sets the button aside as well, a text or a heading: it is no less of a name for them.
+  assert.deepEqual(best(`e1 AXStaticText "Harbour zoo"\n${bar}`, { name: 'zoo' }), ['e1'])
+  assert.deepEqual(best(`e1 AXHeading "Full"\n${full}`, { name: 'full' }), ['e1'])
+  // Two rows that hold them are two, and the window does not go to full screen in their place.
+  assert.deepEqual(best(`e1 AXRow "Departures screen"\ne2 AXRow "Arrivals screen"\n${full}`, { name: 'Screen' }), ['e1', 'e2'])
+  // The order itself lists no title bar button among such matches.
+  assert.deepEqual(matchAxNodes(parseAxText(`e1 AXStaticText "Min"\n${bar}`), { name: 'Min' }).map(n => n.ref), ['e1'])
+  // Where nothing else holds the letters the button is still the match: a part of a label fits it as it fits any label.
+  assert.deepEqual(best(`e1 AXStaticText "Sailings today"\n${bar}`, { name: 'Min' }), ['e8'])
+  // The whole label is the button's name, and there nothing changes: it is the window's own button beside a text of
+  // that name, beside a row or a cell of that name, which are structure as a text is, and beside what holds the word.
+  assert.deepEqual(best(`e1 AXStaticText "Minimize"\n${bar}`, { name: 'Minimize' }), ['e8'])
+  assert.deepEqual([best(`e1 AXRow "Zoom"\n${bar}`, { name: 'Zoom' }), best(`e1 AXCell "Close"\n${bar}`, { name: 'Close' })], [['e9'], ['e7']])
+  assert.deepEqual(best(`e1 AXStaticText "Zoom level"\n${bar}`, { name: 'Zoom' }), ['e9'])
+  // The cell is reached by its role, as by its ref or its exact name.
+  assert.deepEqual(best(`e1 AXCell "Close"\n${bar}`, { name: 'Close', role: 'AXCell' }), ['e1'])
+  // Only the helper's mark makes a title bar button. Without it a button that holds the letters is matched as any is.
+  assert.deepEqual(best(`e1 AXStaticText "Min"\n${bar}`.replaceAll(' titlebar', ''), { name: 'Min' }), ['e8'])
+
+  // Below the fold it is the same as for any element in view that only holds the words: an element of that very
+  // name there is what they mean, a heading too, and one that only holds them stays where it is.
+  const rig = (view: string[], past: string[]) => {
+    const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...view] : view
+    const port = new MemoryHelper((op, f) => op !== 'ax_tree' ? { method_used: 'ax' } : { text: lines(f).join('\n'), refs: lines(f).length, truncated: false, window: 11, ...(f.offscreen ? {} : { offscreen: past.length }) })
+    port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    return new AxBackend(new HelperClient(port))
+  }
+  const heading = 'e1 AXHeading "Full" offscreen @20,1650 200×24', notice = 'e1 AXStaticText "Full on Sundays" offscreen @20,1650 200×18'
+  assert.deepEqual(await rig([full], [heading]).only(11, { name: 'full' }, { offscreen: true }), { ref: 'e1', line: heading, offscreen: true })
+  assert.deepEqual(await rig([full], [notice]).only(11, { name: 'full' }, { offscreen: true }), { ref: 'e6', line: full })
+})
+
 test('scroll areas asked for by role alone are panes, and the biggest of them is the one, when one is', () => {
   // A list and detail window: the content and the sidebar beside it.
   const split = 'e1 AXScrollArea "" @220,60 680×640\ne2 AXScrollArea "" @0,60 220×640'
