@@ -45,6 +45,64 @@ export class ScreenRefusal extends Error {
   }
 }
 
+/** How many letters are added, dropped, changed or swapped with a neighbour to turn one word into the other. */
+function edits(a: string, b: string): number {
+  let before: number[] = [], row = Array.from({ length: b.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i]
+    for (let j = 1; j <= b.length; j++) {
+      next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1))
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) next[j] = Math.min(next[j]!, before[j - 2]! + 1)
+    }
+    before = row
+    row = next
+  }
+  return row[b.length]!
+}
+
+/**
+ * The accepted key a caller plainly meant by one that is not accepted: the same letters whatever the case and
+ * separators (`exact_name`, `exactname` for `exactName`), else one edit away, or two for six letters and more
+ * (`apps` for `app`). Nothing for a key too short or too far off to guess at.
+ */
+export function nearestKey(key: string, accepted: readonly string[]): string | undefined {
+  const fold = (k: string): string => k.replace(/[-_\s]/g, '').toLowerCase()
+  const given = fold(key)
+  // A snake_case alias comes last, so the suggestion is the spelling the schema documents.
+  const keys = [...accepted].sort((a, b) => Number(a.includes('_')) - Number(b.includes('_')))
+  const same = keys.find(k => fold(k) === given)
+  // A key far longer than any accepted one is no slip of the hand, and measuring it costs its length.
+  if (same || given.length < 3 || given.length > Math.max(0, ...keys.map(k => k.length)) + 2) return same
+  let best: string | undefined, least = given.length < 6 ? 2 : 3
+  for (const k of keys) { const d = edits(given, fold(k)); if (d < least) { best = k; least = d } }
+  return best
+}
+
+/**
+ * The given keys that are not accepted, each with the accepted key plainly meant: `meant` for what spelling cannot
+ * tell, then the nearest of `near`. A caller's keys are echoed back, and there can be thousands of any length, so
+ * eight are kept, each cut to forty letters, with a count of the rest.
+ */
+export function strayKeys(given: readonly string[], accepted: readonly string[], meant: Readonly<Record<string, string>> = {}, near: readonly string[] = accepted): { stray: (readonly [key: string, meant: string | undefined])[]; more: number } {
+  const unknown = given.filter(key => !accepted.includes(key))
+  const stray = unknown.slice(0, 8).map(key => [key.length > 40 ? `${key.slice(0, 40)}...` : key, Object.hasOwn(meant, key) ? meant[key] : nearestKey(key, near)] as const)
+  return { stray, more: unknown.length - stray.length }
+}
+
+/**
+ * Refuses a request that carries a key it does not take: names the key, the accepted one plainly meant and the
+ * keys it does take. `detail` has the keys and the suggestions as data. `near` keeps a suggestion to the keys
+ * that would make sense beside what the request already has.
+ */
+export function refuseUnknownKeys(what: string, value: Record<string, unknown>, accepted: readonly string[], meant: Readonly<Record<string, string>> = {}, near: readonly string[] = accepted): void {
+  const { stray, more } = strayKeys(Object.keys(value), accepted, meant, near)
+  if (!stray.length) return
+  const named = stray.map(([key, suggestion]) => suggestion ? `${key} (did you mean ${suggestion}?)` : key).join(', ')
+  throw new ScreenRefusal('bad_request', `${what} does not take ${named}${more ? ` and ${more} more` : ''}. It takes ${accepted.join(', ')}`, {
+    detail: { unknown: stray.map(([key]) => key), ...(more ? { more } : {}), suggestions: Object.fromEntries(stray.filter(([, suggestion]) => suggestion)) },
+  })
+}
+
 /** A rectangle in global points, origin at the top left of the main display. */
 export interface Frame { x: number; y: number; width: number; height: number }
 export interface Size { width: number; height: number }
