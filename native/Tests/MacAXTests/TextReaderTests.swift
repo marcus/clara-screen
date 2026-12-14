@@ -158,6 +158,55 @@ final class TextReaderTests: XCTestCase {
     XCTAssertEqual(alone.map { $0[0] as? String }, ["harbour", "office summer"])
   }
 
+  /// A boxed table in the middle of a page at two pixels a point, with white above and below it: a row of headings,
+  /// a row of fares and a row of totals, 60 pixels each from 60 pixels down. The rule between fare and boat starts
+  /// at the table's top border and ends at its bottom one.
+  private func ledger() throws -> CGImage {
+    let width = Self.width, height = 300
+    let made = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    let ctx = try XCTUnwrap(made)
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    ctx.setFillColor(CGColor(gray: 0.82, alpha: 1))
+    // The context counts up from the bottom: the table is 180 pixels tall and ends 60 above it.
+    for y in [60, 120, 180, 240] { ctx.fill(CGRect(x: 10, y: height - y - 2, width: 620, height: 2)) }
+    for x in [10, Self.rule, 628] { ctx.fill(CGRect(x: x, y: 58, width: 2, height: 182)) }
+    let font = CTFontCreateWithName("Helvetica" as CFString, 26, nil)
+    let attributes = [NSAttributedString.Key(kCTFontAttributeName as String): font as Any, NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1) as Any]
+    for (row, cells) in [["Route", "Fare", "Boat"], ["North pier", "38.25", "Barge"], ["Both piers", "81.00", "Ferry"]].enumerated() {
+      for (column, text) in cells.enumerated() {
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+        let x = [20, CGFloat(Self.fareEnd) - CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)), CGFloat(Self.boatStart)][column]
+        ctx.textPosition = CGPoint(x: x, y: CGFloat(height - 60 - 60 * row - 40))
+        CTLineDraw(line, ctx)
+      }
+    }
+    return try XCTUnwrap(ctx.makeImage())
+  }
+
+  func testTheHeadingsAndTheTotalsOfATableAreCutLikeTheRowsBetween() throws {
+    try requireRecognizer()
+    let image = try ledger()
+    let rows = try TextReader.read(image, region: CGRect(x: 0, y: 0, width: 320, height: 150))
+    XCTAssertEqual(rows.map { $0[0] as? String }, ["Route", "Fare", "Boat", "North pier", "38.25", "Barge", "Both piers", "81.00", "Ferry"])
+    // The recognizer joins a number and the text past the rule at some sizes and not at others. Joined, as it
+    // returns them (its two words meet in the gap), the first and the last row are cut at the rule that starts
+    // or ends there, as the row between them is at the rule that goes through.
+    let pixels = try XCTUnwrap(TextReader.picture(image))
+    let found = try TextReader.lines(in: image)
+    for (fare, boat) in [("Fare", "Boat"), ("38.25", "Barge"), ("81.00", "Ferry")] {
+      let left = try XCTUnwrap(found.flatMap(\.words).first { $0.text == fare }, "\(fare) is read as a word").box
+      let right = try XCTUnwrap(found.flatMap(\.words).first { $0.text == boat }, "\(boat) is read as a word").box
+      let box = left.union(right), meet = (left.maxX + right.minX) / 2
+      let joined = TextLines.Line("\(fare) \(boat)", box, words: [
+        TextLines.Word(fare, CGRect(x: box.minX, y: box.minY, width: meet - box.minX, height: box.height)),
+        TextLines.Word(boat, CGRect(x: meet, y: box.minY, width: box.maxX - meet, height: box.height)),
+      ])
+      XCTAssertEqual(TextLines.cells(joined, in: pixels).map(\.text), [fare, boat])
+    }
+  }
+
   func testAPictureWithoutTextHasNoLines() throws {
     try requireRecognizer()
     let made = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)

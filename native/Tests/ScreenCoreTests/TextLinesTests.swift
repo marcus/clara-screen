@@ -130,6 +130,30 @@ final class TextLinesTests: XCTestCase {
     XCTAssertEqual(TextLines.cells(fareAndCode, in: TextLines.Picture(width: 200, height: 60, gray: dark)!).map(\.text), ["12.50", "QF-204"])
   }
 
+  func testTheFirstAndTheLastRowOfATableAreCutLikeTheRowsBetween() {
+    // The rule of a table starts at its row of headings and ends at its row of totals. Above the first row there
+    // is the table's top border, six pixels over the text, and then the page; below the last row the same.
+    let headings = sheet { g in self.paint(&g, x: 0..<200, y: 12..<14, 208); self.paint(&g, x: 80..<82, y: 12..<60, 208) }
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: headings).map(\.text), ["12.50", "QF-204"])
+    let totals = sheet { g in self.paint(&g, x: 0..<200, y: 46..<48, 208); self.paint(&g, x: 80..<82, y: 0..<48, 208) }
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: totals).map(\.text), ["12.50", "QF-204"])
+    XCTAssertEqual(TextLines.rule(in: fareCode, picture: totals), .joined(left: 20..<70, right: 90..<151), "and one word across the rule is two cells there as well")
+    // A box drawn a little tall reaches past the table's last border, which lies right under the letters: the rule
+    // then stops inside the box, a tenth of it short of the bottom.
+    let tight = sheet { g in self.paint(&g, x: 0..<200, y: 36..<38, 208); self.paint(&g, x: 80..<82, y: 0..<38, 208) }
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: tight).map(\.text), ["12.50", "QF-204"])
+    let under = sheet { g in self.paint(&g, x: 0..<200, y: 22..<24, 208); self.paint(&g, x: 80..<82, y: 22..<60, 208) }
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: under).map(\.text), ["12.50", "QF-204"], "and the same at the top of a first row")
+    // A cursor is a little taller than the line it stands in, on both sides: still no rule.
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: sheet { self.paint(&$0, x: 80..<82, y: 14..<46, 20) }), [fareAndCode])
+    // Nor is a row boxed on its own: its rule ends a few pixels above and below the text, as a cursor does.
+    let boxed = sheet { g in self.paint(&g, x: 0..<200, y: 12..<14, 208); self.paint(&g, x: 0..<200, y: 46..<48, 208); self.paint(&g, x: 80..<82, y: 12..<48, 208) }
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: boxed), [fareAndCode])
+    // Bars drawn as text, one in each line with a gap between them, are not a rule that goes on below the first line.
+    let bars = sheet { g in self.paint(&g, x: 80..<82, y: 18..<42, 30); self.paint(&g, x: 80..<82, y: 46..<60, 30) }
+    XCTAssertEqual(TextLines.cells(fareAndCode, in: bars), [fareAndCode])
+  }
+
   func testTheStemOfALetterIsNotAGridLine() {
     // The fare ends in a letter that is one solid stroke down the whole line, and the code starts with one. Both
     // are as even as a rule from top to bottom of the line, and neither goes on above or below it.

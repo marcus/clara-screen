@@ -88,7 +88,9 @@ public enum TextLines {
   static let flatness = 16
   /// How far a rule's brightness must be from the paper beside it. The palest grid lines in use differ by about 25.
   static let contrast = 10
-  /// The share of the rows above, in and below the line that a rule must cross. A text cursor crosses a third.
+  /// The share of rows a rule must cross: of those above, in and below the line taken together, or of one side and
+  /// of the line as far as its letters go, each on its own, since the rule of a table's first row starts there and
+  /// that of its last row ends there. A text cursor crosses the line and little more.
   static let crossed = 0.85
   /// How wide the blank around a rule must be, as a share of the line's height, before one word of the recognizer
   /// is taken for the texts of two cells. Two letters of a word are closer than this, also in a typewriter face.
@@ -290,18 +292,36 @@ public enum TextLines {
     guard !blank.isEmpty, !marks.isEmpty else { return [] }
     // A mark is a rule when it stands out from the paper in nearly every row around the line as well. The paper of
     // a row is the middle brightness of its blank columns, so a shaded row above does not hide the rule in it.
-    var hits = [Int](repeating: 0, count: marks.count)
+    // Counted in all the rows, in those above the line and below it, and in the line from its top down to where
+    // its letters end (`head`) and from where they start down to its bottom (`foot`).
+    var all = [Int](repeating: 0, count: marks.count), above = all, below = all, head = all, foot = all
     var row = [Int](repeating: 0, count: blank.count)
     for y in around {
       for (i, x) in blank.enumerated() { row[i] = p.at(x, y) }
       row.sort()
       let here = row[row.count / 2]
-      for (i, x) in marks.enumerated() where abs(p.at(x, y) - here) > contrast { hits[i] += 1 }
+      for (i, x) in marks.enumerated() where abs(p.at(x, y) - here) > contrast {
+        all[i] += 1
+        if y < band.box.lowerBound { above[i] += 1 } else if y >= band.box.upperBound { below[i] += 1 } else {
+          if y < line.upperBound { head[i] += 1 }
+          if y >= line.lowerBound { foot[i] += 1 }
+        }
+      }
     }
-    let needed = Int((Double(around.count) * crossed).rounded(.up))
+    func most(_ hits: Int, of rows: Int) -> Bool { hits >= Int((Double(rows) * crossed).rounded(.up)) }
+    let tall = band.box.count, up = band.box.lowerBound - around.lowerBound, down = around.upperBound - band.box.upperBound
     var open = [Bool](repeating: false, count: last - first), rule = open
     for x in blank { open[x - first] = true }
-    for (i, x) in marks.enumerated() where hits[i] >= needed { open[x - first] = true; rule[x - first] = true }
+    for (i, x) in marks.enumerated() {
+      // Through the line and on, above it and below it. Or on one side only, where a table starts or ends: then
+      // through nearly all of that side, with half a line of picture there at least, and through the line as far
+      // as its letters go, each on its own. No further: a box drawn a little tall reaches past the table's last
+      // border. Bars stacked line over line have a gap between them and fall short on the side.
+      let through = most(all[i], of: around.count)
+      let over = up * 2 >= tall && most(above[i], of: up) && most(head[i], of: line.upperBound - band.box.lowerBound)
+      let under = down * 2 >= tall && most(below[i], of: down) && most(foot[i], of: band.box.upperBound - line.lowerBound)
+      if through || over || under { open[x - first] = true; rule[x - first] = true }
+    }
     // A run of blank and ruled columns that holds a rule. A sliver between two letters holds none, and neither
     // does the margin of a box drawn a little wide.
     var out: [Ruled] = [], start: Int?
