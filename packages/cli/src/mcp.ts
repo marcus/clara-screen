@@ -314,7 +314,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, or inconclusive). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, or inconclusive). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
@@ -502,7 +502,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   const keyboardNext = new Set<number | '$new'>()
   // The clicks and presses that keys naming no target follow in their window. One of them that had nothing to do
   // meets its requirement, this rule's or the caller's, only when what it found is the keyboard where those keys
-  // go (effectMissed).
+  // go, and one that left its control closed does not meet it, whatever else was seen to change (effectMissed).
   const beforeKeys = new Set<object>()
   for (const call of calls.toReversed()) {
     if (call.tool !== 'desktop_act' && call.tool !== 'desktop_intent') continue
@@ -584,7 +584,9 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
             : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, beforeKeys.has(call)) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
-          else if (!verified && (state ? !state.reached : effectOf(result) !== 'changed' && !saidAlready(result))) unverified.push(i)
+          // A click that left its control closed is listed whatever else was seen to change: that does not show
+          // that the click did what it was sent for.
+          else if (!verified && (state ? !state.reached : leftClosed(result) || (effectOf(result) !== 'changed' && !saidAlready(result)))) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
             entry.result = saidOnce(receipt)
@@ -692,6 +694,12 @@ export function effectOf(result: unknown): string | undefined {
 const saidAlready = (result: unknown): boolean => isObject(result) && (result.already === true || (isObject(result.detail) && result.detail.already === true))
 /** What such a step read was a text field that has the keyboard: `focused` beside `already`. Keys that name no target go there. */
 const hasKeyboard = (result: unknown): boolean => isObject(result) && (result.focused === true || (isObject(result.detail) && result.detail.focused === true))
+/**
+ * The click was delivered and its control still reads closed: `stillClosed` on an act result, `detail.stillClosed`
+ * on an intent's. The helper says it beside any effect: `changed` when something else in the window was seen to
+ * change during its watch, which can be anything that painted there, and `unknown` when nothing was.
+ */
+const leftClosed = (result: unknown): boolean => isObject(result) && (result.stillClosed === true || (isObject(result.detail) && result.detail.stillClosed === true))
 /** The state each state verb is for, under the name its reply reads it back by. `clear` reads none back. */
 const VERB_STATE: Record<string, readonly [field: string, want: boolean]> = {
   check: ['checked', true], uncheck: ['checked', false], expand: ['expanded', true], collapse: ['expanded', false],
@@ -709,7 +717,8 @@ function stateRead(tool: string, args: Args, result: unknown): StateRead | undef
 }
 /**
  * Why a step that was delivered does not meet its requirement, or nothing when it does. `keysNext`: the step is a
- * click or a press, and keys that name no target follow it in its window.
+ * click or a press, and keys that name no target follow it in its window. Two things are a miss there that are none
+ * elsewhere: a step that only found its target selected, and a click that left its control closed.
  */
 function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext = false): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
@@ -721,12 +730,16 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   // not do what the step was for, whatever moved: that is a miss under either form.
   if (state?.reached) return undefined
   const other = state?.reached === false
+  // The click was delivered and its control still reads closed. Whatever else was seen to change meanwhile does not
+  // show that it opened, and keys that name no target are sent for what it was to open: a list that did not come
+  // up leaves them to whatever has the keyboard. So before such keys the effect beside it does not count.
+  const closed = !other && keysNext && leftClosed(result)
   if (!other) {
     // Nothing needed doing, and the helper read the state to know it: that is not a miss. Before keys that name no
     // target it is one all the same, unless what was read is that the field has the keyboard: a tab that was
     // selected already says nothing of where the keys will go.
     if (saidAlready(result) && (!keysNext || hasKeyboard(result))) return undefined
-    if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
+    if (!closed && (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed'))) return undefined
   }
   const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
@@ -735,13 +748,16 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
     ? `steps[${step}] ran ${state.verb} and read back ${state.field}: ${state.got}. It did not reach the state it is for: look before sending it again.`
     : blind
     ? `steps[${step}] changed nothing because its target was already selected, and the keys after it name no target: nothing that was read says where the keyboard is, so they were not sent. Give those keys a target, or set requireEffect false on this step to send them as they are.`
+    : closed
+    ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and its control still reads closed${effect === 'changed' ? ': what else was seen to change does not show that it opened' : ''}. The keys after it name no target and would go wherever the keyboard is. Look at the window first, or set requireEffect false on this step to let them follow.`
     : effect === 'no_effect'
     ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with ${typeof r.backendUsed === 'string' ? 'strategy' : 'method'} foreground. Set requireEffect false for an already selected target.`
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
-  // The step was delivered: nothing was seen to change, nothing shows what changed, or a state verb read back the
-  // other state. The same call again would send its input a second time, so it is never retryable. Nor is a press
-  // that found its target selected before keys with no target: the same batch would stop at the same step.
-  return new ScreenRefusal('no_effect', message, { retryable: false, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
+  // The step was delivered: nothing was seen to change, nothing shows what changed, its control still reads closed,
+  // or a state verb read back the other state. The same call again would send its input a second time, so it is
+  // never retryable. Nor is a press that found its target selected before keys with no target: the same batch would
+  // stop at the same step.
+  return new ScreenRefusal('no_effect', message, { retryable: false, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(closed ? { stillClosed: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
 
 /**
