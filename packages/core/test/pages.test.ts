@@ -1012,7 +1012,7 @@ function dialogPage(dialog: Record<string, unknown> = { type: 'confirm', message
     if (m.method === 'Runtime.evaluate') {
       const asked = String(m.params.expression)
       return { result: { value: asked.includes('"selector"') ? { x: 60, y: 22, frame: { x: 0, y: 12, width: 120, height: 20 } }
-        : asked.includes('innerWidth') ? [800, 600, 1] : asked.includes('location.href') ? ['Ferry booking', 'https://ferry.example/book'] : 'button "Cancel booking" 10,10 120x24' } }
+        : asked.startsWith('[innerWidth,') ? [800, 600, 1] : asked.includes('location.href') ? ['Ferry booking', 'https://ferry.example/book'] : 'button "Cancel booking" 10,10 120x24' } }
     }
     if (m.method === 'Page.captureScreenshot') return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64') }
     return {}
@@ -1252,7 +1252,7 @@ const onePage = (call: PageCall): unknown => {
   if (call.method !== 'Runtime.evaluate') return {}
   const asked = String(call.params.expression)
   return { result: { value: asked.includes('"selector"') ? { x: 60, y: 22, frame: { x: 0, y: 12, width: 120, height: 20 } }
-    : asked.includes('innerWidth') ? [800, 600, 1] : asked.includes('location.href') ? ['Ferry booking', 'https://ferry.example/book'] : 'button "Book" 10,10 120x24' } }
+    : asked.startsWith('[innerWidth,') ? [800, 600, 1] : asked.includes('location.href') ? ['Ferry booking', 'https://ferry.example/book'] : 'button "Book" 10,10 120x24' } }
 }
 
 test('a cancelled direct page input stops after connection and before writing', async () => {
@@ -1512,7 +1512,7 @@ test('an act that a dialog ends says how far it got: whole beside the dialog, in
   const socket = new DialogSocket()
   socket.respond = m => {
     // The page says its title and its size, and a dialog opens while its outline is being read.
-    if (m.method !== 'Runtime.evaluate' || /innerWidth|location\.href/.test(String(m.params.expression))) return onePage(m)
+    if (m.method !== 'Runtime.evaluate' || /^\[innerWidth,|location\.href/.test(String(m.params.expression))) return onePage(m)
     queueMicrotask(() => socket.event('Page.javascriptDialogOpening', SAVED))
     return undefined
   }
