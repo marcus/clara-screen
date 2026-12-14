@@ -147,6 +147,13 @@ export interface ActRequest {
 
 export interface BlockedBy { window?: number; title?: string; app?: string; bundle?: string }
 
+/**
+ * Something an act brought up. A `sheet`, `dialog`, `alert`, `popover` or `menu` over the window acted in comes
+ * with a `ref` in that window, to read it or to act in it, and its `label`. Another window of the app (`window`)
+ * or an Open or Save panel (`panel`) comes with its own `window` number and `title`.
+ */
+export interface OpenedSurface { kind: string; ref?: string; window?: number; label?: string; title?: string }
+
 export type ActEffect = 'changed' | 'no_effect' | 'unknown'
 export const ACT_EFFECTS: readonly ActEffect[] = ['changed', 'no_effect', 'unknown']
 
@@ -188,6 +195,12 @@ export interface ActResult {
    * `window_closed`, `window_minimized`, `window_frame`, `title` and `sort`.
    */
   basis?: string[]
+  /**
+   * What a click, a press or a state verb brought up, so the next step can go there without a read in between.
+   * At most four; `openedMore` counts the rest. Absent when no window of the app came with the act.
+   */
+  opened?: OpenedSurface[]
+  openedMore?: number
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }

@@ -66,11 +66,15 @@ An act's reply names what its verdict rests on in `basis`. For `changed` it list
 | `pixels`, `window_pixels` | The picture around the point, and the picture of the window away from it |
 | `focus` | The app's focused element, or the window coming forward |
 | `chrome`, `menu` | A window above the app layer that opened or closed, and a menu |
-| `windows` | Another window of the app that opened or closed, such as a sheet, a dialog or a document |
+| `windows` | Another window of the app that opened or closed, such as a sheet, a dialog, a menu or a document, or an Open or Save panel shown for it |
 | `window_closed`, `window_minimized`, `window_frame`, `title` | The window itself |
 | `sort` | A table's sort order after a column header press |
 
-A click sent as pointer events, by point or by ref, is judged by the picture, by keyboard focus, by windows above the app layer and by the app's other windows. A picture that reads the same is looked at twice more before it counts as `no_effect`. An accessibility press takes no capture. It is judged by the element it pressed, that element's window and the app's other windows, and it is `no_effect` only where the element's own state was the target, as on a checkbox, and no window came or went. A focus act is `no_effect` only when the element had the focus already.
+A click sent as pointer events, by point or by ref, is judged by the picture, by keyboard focus, by windows above the app layer and by the app's other windows. A picture that reads the same is looked at twice more before it counts as `no_effect`. An accessibility press takes no capture. It is judged by the element it pressed, that element's window and the app's other windows, and it is `no_effect` only where the element's own state was the target, as on a checkbox, and no window came or went. A state verb is judged by the state it was aimed at and by the app's other windows. A focus act is `no_effect` only when the element had the focus already.
+
+A click, a press or a state verb says what it brought up in `opened`, so the next step can go there without a read in between. The helper reads the app's windows before and after the act. When one came, it reads what is open over the target window once. A `sheet`, `dialog`, `alert`, `popover` or `menu` that sits in a window that came is listed with a `ref` in the target window and its `label`. A window that came and that no such surface accounts for is listed as a `window`, or as a `panel` for an Open or Save panel, with its own `window` number and `title`. At most four are listed, and `opened_more` counts the rest. A window that went is `changed` with `windows` and lists nothing. An act on system chrome reports `chrome_opened` instead.
+
+AppKit can answer an accessibility press with an error, or not at all for two seconds, while the alert or the sheet that press raised is up. The helper then looks at the app's windows for up to half a second. If one came, the press ran: the reply is a normal one, with `opened` and with `ax_error` holding what accessibility answered. If none came, the act fails as before with "it may have happened", and nothing is pressed again.
 
 A drag with the real pointer is judged by the picture. A drag sent as window events is `changed` only when the window itself moved. Its release may never reach the view, and a drag that started and is still held changes the picture too, so a picture that changed is `unknown` there, with `basis: ["pixels"]`.
 

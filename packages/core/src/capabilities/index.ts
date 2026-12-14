@@ -1,6 +1,6 @@
 export type {
   ActKind, ActMethod, ActRequest, ActResult, ActTarget, BackendHealth, BackendId, BlockedBy, BlockerInfo, BlockerKind, CapabilityBackend,
-  CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface,
+  CaptureRect, MouseButton, MouseState, OpenedSurface, SurfaceTarget, VlaSurface,
 } from './types.ts'
 export {
   ACT_KINDS, ACT_METHODS, BACKEND_IDS, BLOCKER_KINDS, SURFACE_TARGETS, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, blockerMessage,

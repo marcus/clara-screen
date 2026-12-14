@@ -352,12 +352,24 @@ enum Windows {
                             displays: displayFrames())
   }
 
-  /// One app's own windows on screen: ordinary ones, sheets, floating panels and dialogs (isAppWindow). An action
-  /// that opened or closed one did something. One window-server read.
-  static func appWindows(pid: pid_t) -> Set<UInt32> {
-    let displays = displayFrames()
-    return Set(raw([.optionOnScreenOnly, .excludeDesktopElements]).filter {
-      $0.pid == pid && $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40 && isAppWindow($0, displays: displays)
+  /// The windows on screen whose coming or going is the doing of `w`'s app (Opened.counts): its own ordinary
+  /// windows, sheets, floating panels and dialogs (isAppWindow); what it shows above them up to pop-up menus, told
+  /// from a status item in the menu bar as chromeWindows tells them; and an Open or Save panel shown for it, which
+  /// belongs to AppKit's service. An action that opened or closed one did something. One window-server read.
+  static func appWindows(of w: WindowInfo) -> Set<UInt32> {
+    let displays = displayFrames(), reads = Reads()
+    let shown = raw([.optionOnScreenOnly, .excludeDesktopElements]).filter { $0.pid != selfPid && $0.alpha > 0 }
+    let above = shown.filter {
+      $0.layer > Stacking.maxAppLayer && $0.frame.width >= Stacking.minChromeSide && $0.frame.height >= Stacking.minChromeSide
+    }
+    let menus = StatusBar.chrome(above.map { WindowInfo(id: $0.id, pid: $0.pid, bundle: "", app: $0.app, title: $0.title, frame: $0.frame, systemChrome: true) },
+                                 displays: displays)
+    return Set(shown.filter { r in
+      let appWindow = r.layer <= Stacking.maxAppLayer && r.frame.width >= 40 && r.frame.height >= 40
+        && isAppWindow(r, displays: displays, bundle: reads.bundle)
+      let panel = appWindow && r.pid != w.pid && reads.bundle(r.pid) == Stacking.openSavePanelBundle
+        && Opened.panelIsFor(app: w.app, host: reads.panelHost(r.pid), overTarget: r.frame.intersects(w.frame))
+      return Opened.counts(layer: r.layer, owner: r.pid, pid: w.pid, appWindow: appWindow, status: !menus.contains(r.id), panelForApp: panel)
     }.map(\.id))
   }
 

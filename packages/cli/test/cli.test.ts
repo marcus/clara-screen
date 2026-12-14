@@ -1403,6 +1403,22 @@ test('a click the helper saw change at its target carries a batch on, whatever e
   await rt.session.close()
 })
 
+test('an act says what it brought up, through the tool, in a compact batch and in an intent', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const opened = [{ kind: 'sheet', ref: 'e41', label: 'Renew 3 loans?' }, { kind: 'window', window: 31, title: 'Late fees' }]
+  helper.act = () => ({ method_used: 'ax', effect: 'changed', basis: ['windows'], opened, ax_error: 'AXError -25205' })
+  const press = { act: 'press', window: 11, target: { ref: 'e3' } }
+  const direct = await callTool(rt, 'desktop_act', press) as any
+  assert.deepEqual([direct.effect, direct.opened, direct.raw.ax_error], ['changed', opened, 'AXError -25205'])
+  // A compact receipt drops the helper's raw reply and keeps what opened: the next step needs the ref.
+  const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: press }] }) as any
+  assert.deepEqual([batch.ok, batch.results[0].result.opened, batch.results[0].result.raw], [true, opened, undefined])
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: { ref: 'e3' } }) as any
+  assert.deepEqual([intent.ok, intent.detail.opened], [true, opened])
+  await rt.session.close()
+})
+
 test('batch AX snake case filters, waits and byte limits reach the helper and timeouts stop the batch', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

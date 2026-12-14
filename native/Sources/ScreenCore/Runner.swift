@@ -197,9 +197,14 @@ public protocol Platform: AnyObject {
   func sheetHost(_ e: Element) -> UInt32?
   /// The app's focused element, for telling whether a click by point moved the keyboard focus; nil when unknown.
   func focusedElement(pid: Int32) -> Element?
-  /// The app's own windows on screen (ordinary ones, sheets, floating panels and dialogs), for telling whether an
-  /// action opened or closed one. One window-server read.
-  func appWindows(pid: Int32) -> Set<UInt32>
+  /// The windows on screen whose coming or going is the doing of `w`'s app (Opened.counts): its own (ordinary ones,
+  /// sheets, floating panels and dialogs), what it shows above them up to pop-up menus, and an Open or Save panel
+  /// shown for it. For telling whether an action opened or closed one. One window-server read.
+  func appWindows(of w: WindowInfo) -> Set<UInt32>
+  /// What is open over `window` and belongs to it: attached sheets, the dialogs and alerts it owns, popovers in its
+  /// tree and its open menu, each with the number of the window it is drawn in where it names one. Read once, after
+  /// an action that brought up a window of the app's, for saying what opened. A bounded walk of accessibility.
+  func openSurfaces(window: WindowInfo) -> [(element: Element, window: UInt32?)]
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
@@ -299,7 +304,8 @@ public extension Platform {
   func focusedElement(pid: Int32) -> Element? { nil }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
-  func appWindows(pid: Int32) -> Set<UInt32> { [] }
+  func appWindows(of w: WindowInfo) -> Set<UInt32> { [] }
+  func openSurfaces(window: WindowInfo) -> [(element: Element, window: UInt32?)] { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
   /// With nobody to ask (a test, a platform with no screen of its own), the request stands.
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision { .allowOnce }
@@ -653,9 +659,32 @@ public final class Runner<P: Platform> {
     // ended up.
     let pressedByRef = element != nil && semantic == nil && [.axPress, .axShowMenu, .axAction, .webClick].contains(plan)
     var focusedBefore: P.Element? = pointerClick || pressedByRef || plan == .axFocus ? platform.focusedElement(pid: w.pid) : nil
-    // Another window of the app that opens or closes (a sheet, a dialog, a document a double click opened) shows a
-    // click or a press did something where the picture near the point and the pressed element's state do not.
-    let othersBefore: Set<UInt32>? = pointerClick || pressedByRef ? platform.appWindows(pid: w.pid).subtracting([w.id]) : nil
+    // A window of the app's that comes or goes (a sheet, a dialog, a menu, a document a double click opened) shows a
+    // click, a press or a state verb did something where the picture near the point and the element's own state do
+    // not. One that came is where the next step is, so the reply names it (Opened). System chrome is left out: a
+    // panel of its own that opened is in chrome_opened already.
+    let watchesWindows = (pointerClick || pressedByRef || semantic != nil) && !w.systemChrome
+    let othersBefore: Set<UInt32>? = watchesWindows ? platform.appWindows(of: w).subtracting([w.id]) : nil
+    // An accessibility action that came back with an error, or with no answer in time, may have run all the same:
+    // AppKit answers a press that way while the alert or the sheet the press itself raised is up. A window of the
+    // app's that was not there before says it ran, and the reply then says what opened instead of "press failed".
+    // With nothing new it stays uncertain, as before.
+    func ranAnyway(_ r: AXOutcome) -> Bool {
+      guard let othersBefore, let answer = Opened.unclear(r) else { return false }
+      for look in 0...Opened.looks {
+        if look > 0 { platform.pause(Opened.lookGap) }
+        if !platform.appWindows(of: w).subtracting(othersBefore).subtracting([w.id]).isEmpty {
+          extra["ax_error"] = answer
+          return true
+        }
+      }
+      return false
+    }
+    func delivered(_ r: AXOutcome, _ action: String) throws {
+      do { try check(r, action) } catch let e as ScreenError {
+        guard ranAnyway(r) else { throw e }
+      }
+    }
     // A click that becomes a pointer event only after accessibility refused it is watched from then on, as any
     // pointer click is from the start.
     func watchPointer() {
@@ -727,10 +756,11 @@ public final class Runner<P: Platform> {
             try check(r, raw)
           }
         } else {
-          try check(r, raw)
+          try delivered(r, raw)
         }
       } else {
-        try perform(element!, raw, d)
+        d.left = true
+        try delivered(platform.perform(element!, action: raw, timeout: raw == "AXShowMenu" ? 0.5 : 2), raw)
       }
       targeted = plan == .axPress && Self.toggles(elementInfo!)
     case .axSetValue:
@@ -855,7 +885,7 @@ public final class Runner<P: Platform> {
       }
       if c.rungs.first == .press { try checkHeader(c.control, c.info) }
       ladderBefore = platform.state(c.control)
-      let answer = try climb(c, a, w, ref: element!, at: globalPoint, before: ladderBefore, start: start, d, beforePointer: watchPointer)
+      let answer = try climb(c, a, w, ref: element!, at: globalPoint, before: ladderBefore, start: start, d, beforePointer: watchPointer, ranAnyway: ranAnyway)
       methodUsed = answer.rung.rawValue
       if !answer.outcome.earlier.isEmpty { extra["tried"] = answer.outcome.earlier.map(\.json) }
       if answer.outcome.pointerIsFallback { extra["fallback"] = "event" }
@@ -886,10 +916,10 @@ public final class Runner<P: Platform> {
           try checkHeader(e, cands[i].info)
           d.left = true
           let r = platform.perform(e, action: "AXPress", timeout: 2)
-          if case .unsupported = r, a.method != .ax { handled = false } else { try check(r, "AXPress") }
+          if case .unsupported = r, a.method != .ax { handled = false } else { try delivered(r, "AXPress") }
         case .showMenu:
           if platform.isInsideWebArea(e) { handled = false; webMenu = true }
-          else { try perform(e, "AXShowMenu", d) }
+          else { d.left = true; try delivered(platform.perform(e, action: "AXShowMenu", timeout: 0.5), "AXShowMenu") }
         case .select: d.left = true; guard platform.setSelected(e) else { throw ScreenError(.failed, "row refused selection") }
         case .focus: d.left = true; guard platform.setFocused(e) else { throw ScreenError(.failed, "field refused focus") }
         }
@@ -1188,11 +1218,15 @@ public final class Runner<P: Platform> {
       if let focusedBefore, let focusedAfter { if focusedBefore != focusedAfter { evidence.changed(.focus) } }
       else if evidence.effect == .noEffect, (focusedBefore == nil) != (focusedAfter == nil) { evidence.changed(.focus) }
     }
-    // Another window of the app came or went while the target stayed on screen. That counts against a state or a
-    // picture that stayed the same, too.
-    if !evidence.changedAtTarget, let othersBefore {
-      let now = platform.appWindows(pid: w.pid)
+    // A window of the app's came or went while the target stayed on screen: a change, also against a state or a
+    // picture that stayed the same. The ones that came are named, with what is open over the target now. An act
+    // that sent nothing (a state verb whose state was there already) brought nothing up.
+    var opened: [Opened.Entry] = []
+    if let othersBefore, d.left {
+      let now = platform.appWindows(of: w)
       if now.contains(w.id), now.subtracting([w.id]) != othersBefore { evidence.changed(.windows) }
+      let came = now.subtracting(othersBefore).subtracting([w.id])
+      if !came.isEmpty { opened = whatOpened(came, over: w, read: platform.window(w.id) != nil) }
     }
     // An accessibility press or action says it was delivered, not what it did. Where the state of what it pressed
     // says nothing, that element and its window are read once more: an element that is gone or renamed, a window
@@ -1221,6 +1255,9 @@ public final class Runner<P: Platform> {
         evidence.changed(.focus)
       }
     }
+    // What came up is a change wherever the target is: on another Space, where its own place on the list says
+    // nothing, a window of the app's that came here still does.
+    if !opened.isEmpty, evidence.effect != .changed { evidence.changed(.windows) }
     var effect = evidence.effect, basis = evidence.basis
     if let header, methodUsed == "ax" {
       reply["column_header"] = true
@@ -1233,6 +1270,12 @@ public final class Runner<P: Platform> {
     reply["effect"] = effect.rawValue
     // What the verdict rests on, when it rests on anything.
     if !basis.isEmpty { reply["basis"] = basis.map(\.rawValue) }
+    // What the act brought up: a surface over the target with a ref, a window with its number.
+    if !opened.isEmpty {
+      let listed = Opened.listed(opened)
+      reply["opened"] = listed.opened
+      if listed.more > 0 { reply["opened_more"] = listed.more }
+    }
     if !blockersBefore.isEmpty {
       // Where the input went: keys to the keyboard's owner; a pointer event to whatever is under its point. An
       // accessibility press reaches its element through any window in front, so only a modal one can block it.
@@ -1843,11 +1886,40 @@ public final class Runner<P: Platform> {
     return false
   }
 
+  /// What came up with an act, for the reply (Opened). `came` are the app's windows that were not there before it.
+  /// With `read`, what is open over the target is read once: a surface drawn in a window that came is listed with
+  /// a ref in the target window, so the next step can read it or act in it. A window that came and that no surface
+  /// stands for is listed by its number and title.
+  private func whatOpened(_ came: Set<UInt32>, over w: WindowInfo, read: Bool) -> [Opened.Entry] {
+    var entries: [Opened.Entry] = []
+    var windows = came.sorted()
+    if read {
+      let open = platform.openSurfaces(window: w).compactMap { s -> (element: P.Element, info: NodeInfo, kind: Opened.Kind, window: UInt32?)? in
+        guard let info = platform.info(s.element), let kind = Opened.kind(role: info.role, subrole: info.subrole) else { return nil }
+        // One that names the target's own window has none of its own to go by.
+        return (s.element, info, kind, s.window == w.id ? nil : s.window)
+      }
+      let picked = Opened.pick(surfaces: open.map(\.window), appeared: came)
+      for s in picked.surfaces.map({ open[$0] }) {
+        entries.append(Opened.Entry(kind: s.kind, ref: refs.ref(for: s.element, window: w.id, info: s.info),
+                                    name: AXTree.clean(AXTree.displayLabel(s.info), 60)))
+      }
+      windows = picked.windows
+    }
+    for id in windows {
+      guard let info = platform.window(id) else { continue }
+      entries.append(Opened.Entry(kind: info.bundle == Stacking.openSavePanelBundle ? .panel : .window, window: id,
+                                  name: AXTree.clean(info.title, 60)))
+    }
+    return entries
+  }
+
   /// Walks the ladder for one click and returns the rung that answered. Throws when none did. A rung that may have
   /// acted ends it as an uncertain press always has, so nothing is pressed twice. A control that still says it is
   /// closed after the last rung says so, and a click that nothing could send says why. Every rung tried is named.
   private func climb(_ c: WebClick, _ a: ActRequest, _ w: WindowInfo, ref element: P.Element, at point: CGPoint?,
-                     before: AXState?, start: Date, _ d: Delivery, beforePointer: () -> Void) throws -> (rung: ClickLadder.Rung, seen: ClickLadder.Seen, outcome: ClickLadder.Outcome) {
+                     before: AXState?, start: Date, _ d: Delivery, beforePointer: () -> Void,
+                     ranAnyway: (AXOutcome) -> Bool) throws -> (rung: ClickLadder.Rung, seen: ClickLadder.Seen, outcome: ClickLadder.Outcome) {
     // Only a control that lists AXExpanded and reads closed says afterwards whether the click opened it, and only
     // where opening is what a click is for.
     let saysClosed = ClickLadder.opens(role: c.info.role, expanded: before?.expanded, takesCaret: c.caret,
@@ -1877,7 +1949,9 @@ public final class Runner<P: Platform> {
         switch pressed {
         case .ok: return .delivered(look())
         case .unsupported: return .refused
-        case .failed, .stillRunning: return .uncertain
+        // An unclear answer while a window of the app's came up: the press ran. It ends the ladder as delivered,
+        // unjudged, since whatever came up takes the next key or click. Otherwise it is uncertain, as before.
+        case .failed, .stillRunning: return ranAnyway(pressed) ? .delivered(.unjudged) : .uncertain
         }
       case .focusKey:
         // Keys go to the app's key window. Checked before focusing, so a rung that cannot go moves nothing.

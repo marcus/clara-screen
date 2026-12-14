@@ -104,6 +104,8 @@ final class FakeMac: Platform {
   }
   var openMenuElement: String?
   func openMenu(window: WindowInfo) -> String? { log.append("open-menu?"); return openMenuElement }
+  var surfaces: [(element: String, window: UInt32?)] = []   // what is open over the target window
+  func openSurfaces(window: WindowInfo) -> [(element: String, window: UInt32?)] { log.append("open-surfaces?"); return surfaces }
   var onFocus: ((String) -> Void)?
   func setFocused(_ e: String) -> Bool { log.append("focus \(e)"); onFocus?(e); if stealFocusOnFocus { front = 200 }; return true }
   func setSelected(_ e: String) -> Bool { log.append("select \(e)"); return true }

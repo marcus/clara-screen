@@ -51,7 +51,11 @@ final class MacPlatform: Platform {
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }
   func blockers(_ w: WindowInfo) -> [Blocker] { Windows.blockers(w) }
   func chromeWindows() -> Set<UInt32> { Windows.chromeWindows() }
-  func appWindows(pid: Int32) -> Set<UInt32> { Windows.appWindows(pid: pid) }
+  func appWindows(of w: WindowInfo) -> Set<UInt32> { Windows.appWindows(of: w) }
+  /// Each surface with the window the accessibility element itself reports: a sheet's own, a popover's own.
+  func openSurfaces(window: WindowInfo) -> [(element: El, window: UInt32?)] {
+    AX.openSurfaces(window: window).map { (element: El(e: $0), window: AX.windowID($0)) }
+  }
   func keyboardFocusPid() -> Int32? { Focus.keyboardPid() }
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision {
     overlay.requestForegroundApproval(agent: agent, reason: reason, timeout: timeout)

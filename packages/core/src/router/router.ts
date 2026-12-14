@@ -289,6 +289,8 @@ export class IntentRouter {
       ...(result.tookFocus && result.methodUsed !== 'foreground' && result.focusRestored !== undefined ? { focusRestored: result.focusRestored } : {}),
       ...(result.effect ? { effect: result.effect } : {}),
       ...(result.basis ? { basis: result.basis } : {}),
+      ...(result.opened ? { opened: result.opened } : {}),
+      ...(result.openedMore ? { openedMore: result.openedMore } : {}),
       ...(result.chromeOpened ? { chromeOpened: result.chromeOpened } : {}),
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
       ...extra,

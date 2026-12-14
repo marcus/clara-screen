@@ -216,6 +216,18 @@ test('a changed title or a window above the app only unsettles a click whose ver
   assert.deepEqual([elsewhere.detail?.effect, elsewhere.detail?.basis, elsewhere.detail?.incidentalChange], ['unknown', ['chrome'], true])
 })
 
+test('an intent says what its press brought up', async () => {
+  const { desktop, router } = setup()
+  const sheet = { kind: 'sheet', ref: 'e41', label: 'Renew 3 loans?' }
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', basis: ['windows'], opened: [sheet], opened_more: 1 })
+  const pressed = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([pressed.ok, pressed.detail?.effect, pressed.detail?.opened, pressed.detail?.openedMore], [true, 'changed', [sheet], 1])
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'unknown' })
+  const plain = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.equal('opened' in (plain.detail ?? {}), false)
+  assert.equal('openedMore' in (plain.detail ?? {}), false)
+})
+
 test('a click that tried more than one way says which, and one that left the control closed goes on to the next route', async () => {
   const { desktop, router } = setup()
   // The helper pressed the control, saw it still closed, and opened it with focus plus its key.

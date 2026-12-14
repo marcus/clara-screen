@@ -257,6 +257,29 @@ test('an act says what its effect verdict rests on, when the helper names it', a
   assert.equal('basis' in await click(), false, 'and so is one that holds anything but names')
 })
 
+test('an act says what it brought up, when the helper lists it', async () => {
+  const replies: HelperReply[] = [
+    { method_used: 'ax', effect: 'changed', basis: ['windows'], opened: [{ kind: 'sheet', ref: 'e41', label: 'Renew 3 loans?' }, { kind: 'window', window: 31, title: 'Late fees' }], opened_more: 2 },
+    { method_used: 'ax', effect: 'unknown' },
+    { method_used: 'ax', effect: 'changed', opened: [] },
+    { method_used: 'ax', effect: 'changed', opened: 'sheet' },
+    { method_used: 'ax', effect: 'changed', opened: [{ ref: 'e41' }, 7, { kind: 'menu', ref: 9, window: 'x' }], opened_more: 'two' },
+    { method_used: 'ax', effect: 'changed', opened_more: 3 },
+  ]
+  const client = new HelperClient(new MemoryHelper(() => replies.shift()!))
+  const press = () => client.act({ act: 'press', window: 11, lease: 'L1', target: { ref: 'e7' } })
+  const first = await press()
+  assert.deepEqual(first.opened, [{ kind: 'sheet', ref: 'e41', label: 'Renew 3 loans?' }, { kind: 'window', window: 31, title: 'Late fees' }])
+  assert.equal(first.openedMore, 2)
+  assert.equal('opened' in await press(), false, 'an older helper, or nothing came up')
+  assert.equal('opened' in await press(), false, 'an empty list is left out')
+  assert.equal('opened' in await press(), false, 'a list that is not one is left out')
+  const odd = await press()
+  assert.deepEqual(odd.opened, [{ kind: 'menu' }], 'an entry with no kind is dropped, and a field of the wrong type with it')
+  assert.equal('openedMore' in odd, false)
+  assert.equal('openedMore' in await press(), false, 'a count with no list says nothing')
+})
+
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
   let seq = 0
   const port = new MemoryHelper((op, fields) => {

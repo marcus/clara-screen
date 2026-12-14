@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
 import { ACT_EFFECTS, clamp, RoiPressGuard } from './types.ts'
-import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
+import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, OpenedSurface, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -72,6 +72,24 @@ const blockedByOf = (raw: unknown): BlockedBy | undefined => {
     ...(typeof b.bundle === 'string' ? { bundle: b.bundle } : {}),
   }
   return Object.keys(out).length ? out : undefined
+}
+
+/** What an act brought up, as the helper lists it. An entry without a kind is dropped. */
+const openedOf = (raw: unknown): OpenedSurface[] | undefined => {
+  if (!Array.isArray(raw)) return undefined
+  const out = raw.flatMap((o: unknown): OpenedSurface[] => {
+    if (!o || typeof o !== 'object') return []
+    const s = o as Record<string, unknown>
+    if (typeof s.kind !== 'string') return []
+    return [{
+      kind: s.kind,
+      ...(typeof s.ref === 'string' ? { ref: s.ref } : {}),
+      ...(typeof s.window === 'number' ? { window: s.window } : {}),
+      ...(typeof s.label === 'string' ? { label: s.label } : {}),
+      ...(typeof s.title === 'string' ? { title: s.title } : {}),
+    }]
+  })
+  return out.length ? out : undefined
 }
 
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
@@ -453,6 +471,7 @@ export class HelperClient {
     const chromeClosed = nums(reply.chrome_closed)
     const tried = triedOf(reply.tried)
     const basis = Array.isArray(reply.basis) && reply.basis.length && reply.basis.every((b: unknown) => typeof b === 'string') ? reply.basis as string[] : undefined
+    const opened = openedOf(reply.opened)
     return {
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
@@ -468,6 +487,8 @@ export class HelperClient {
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
       ...(tried ? { tried } : {}),
       ...(basis ? { basis } : {}),
+      ...(opened ? { opened } : {}),
+      ...(opened && typeof reply.opened_more === 'number' && reply.opened_more > 0 ? { openedMore: reply.opened_more } : {}),
       raw: reply,
     }
   }

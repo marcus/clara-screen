@@ -139,8 +139,13 @@ final class EffectEvidenceTests: XCTestCase {
 }
 
 extension FakeMac {
-  /// The app's windows on screen: every window the fake holds for that process.
-  func appWindows(pid: Int32) -> Set<UInt32> { Set(windows.values.filter { $0.pid == pid }.map(\.id)) }
+  /// The app's windows on screen: every window the fake holds for that process that is on screen, and an Open or
+  /// Save panel over the target.
+  func appWindows(of w: WindowInfo) -> Set<UInt32> {
+    Set(windows.values.filter {
+      $0.onscreen && ($0.pid == w.pid || ($0.bundle == Stacking.openSavePanelBundle && $0.frame.intersects(w.frame)))
+    }.map(\.id))
+  }
 }
 
 /// The runner gathering that evidence, on a Mac in memory: a bakery's order window.
@@ -473,11 +478,11 @@ final class EffectEvidenceRunnerTests: XCTestCase {
     XCTAssertEqual(verdict(try act(.click, ref("bake"))), "unknown")
   }
 
-  func testAChangeAtTheTargetIsNotLookedPastForOtherWindows() throws {
-    // The picture near the point changed: that settles it, and the app's windows are not read again.
+  func testAChangeAtTheTargetDoesNotHideAWindowThatCame() throws {
+    // The picture near the point changed, and a window of the app's came: the verdict rests on both.
     mac.probes = [still, painted]
     onUp { [unowned self] in mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.bakery", app: "Bakery", frame: CGRect(x: 200, y: 160, width: 300, height: 200)) }
-    XCTAssertEqual(verdict(try act(.click, at)), "changed pixels")
+    XCTAssertEqual(verdict(try act(.click, at)), "changed pixels windows")
   }
 
   // MARK: focus
