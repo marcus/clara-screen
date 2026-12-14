@@ -68,13 +68,15 @@ export class CapabilityRegistry {
    * Pages with no real window, as windows: number below zero, the page title, and the bundle id of the browser that
    * serves the page when that is known. `govern` lets policy say which bundle id a page goes by instead, and keep
    * a page it hides unread: listed with no size and no title. A page that goes by a bundle id while its browser is
-   * not known says so in `detail`: it is held to that app's rule, and is not known to be that app.
+   * not known says so in `detail`: it is held to that app's rule, and is not known to be that app. Each page's
+   * browser lookup is waited for as long as a call waits (see CdpBackend.browserNow), all of them together.
    */
   async virtualWindows(govern: PageGovernor = browser => ({ ...(browser.bundle ? { bundle: browser.bundle } : {}) })): Promise<WindowInfo[]> {
     const out: WindowInfo[] = []
-    for (const [window, cdp] of this.pages) {
-      if (window >= 0) continue
-      const browser = await cdp.browser()
+    const pages = [...this.pages].filter(([window]) => window < 0)
+    const browsers = pages.map(([, cdp]) => cdp.browserNow())
+    for (const [index, [window, cdp]] of pages.entries()) {
+      const browser = await browsers[index]!
       const { bundle, unread } = govern(browser)
       let width = 0, height = 0
       if (!unread) {
@@ -84,7 +86,7 @@ export class CapabilityRegistry {
           if (info.title) cdp.title = info.title
         } catch { /* an unreachable page is still listed, with no size */ }
       }
-      const held = bundle && !browser.bundle ? { detail: { heldAs: bundle, unidentified: browser.reason ?? 'unknown' } } : {}
+      const held = bundle && !browser.bundle ? { detail: { heldAs: bundle, unidentified: browser.reason ?? 'unknown', ...(browser.undecided ? { undecided: true as const } : {}) } } : {}
       out.push({ window, frame: { x: 0, y: 0, width, height }, ...(bundle ? { bundle } : {}), app: 'CDP page', ...(unread ? {} : { title: cdp.title }), onScreen: true, ...held })
     }
     return out

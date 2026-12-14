@@ -350,6 +350,8 @@ test('a page attached with --cdp and no window answers to the browser rules in t
     const file = bundles ? join(scratch, `browser-${Object.values(bundles).join('-')}.json`) : POLICY
     if (bundles) writeFileSync(file, JSON.stringify({ version: 1, bundles }))
     const rt = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: file, caller: 'tester' })
+    // The lookup of the browser has its answer before the first call, which would wait for it only so long.
+    await rt.registry.cdpFor(-1)!.browser()
     const code = (call: Promise<unknown>): Promise<string> => call.then(
       result => { const r = result as { ok?: boolean; error?: { code: string } }; return r?.ok === false ? r.error!.code : 'ok' },
       error => error instanceof ScreenRefusal ? error.code : `threw ${String(error)}`)

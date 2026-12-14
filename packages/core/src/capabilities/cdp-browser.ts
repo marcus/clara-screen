@@ -42,33 +42,37 @@ export interface BrowserProbe {
 
 /**
  * Runs a tool and gives what it printed. Exit status 1 is how each tool here says there is none (nobody listens,
- * no such process, no such key), and that is an answer: nothing. A tool that is missing, slow, or ends any other
- * way has not answered, and that is an error: it must never read as "none".
+ * no such process, no such key), and that is an answer: nothing. A tool that is missing, slow, stopped, or ends
+ * any other way has not answered, and that is an error: it must never read as "none".
  */
-const run = (file: string, args: string[], timeout: number): Promise<string> => new Promise((resolve, reject) => {
-  execFile(file, args, { timeout, encoding: 'utf8' }, (error, stdout) => {
+const run = (file: string, args: string[], timeout: number, stop?: AbortSignal): Promise<string> => new Promise((resolve, reject) => {
+  execFile(file, args, { timeout, encoding: 'utf8', ...(stop ? { signal: stop } : {}) }, (error, stdout) => {
     if (!error) resolve(String(stdout))
     else if (error.code === 1) resolve('')
-    else reject(new Error(error.code === 'ENOENT' ? `${file} is missing` : error.killed ? `${file} did not answer in time` : `${file} failed with status ${error.code ?? error.signal}`))
+    else reject(new Error(error.code === 'ENOENT' ? `${file} is missing` : error.name === 'AbortError' ? `${file} was stopped` : error.killed ? `${file} did not answer in time` : `${file} failed with status ${error.code ?? error.signal}`))
   })
 })
 
 /**
  * What this machine says of its processes, ports and apps. The tools are named by full path, so a shell alias or
  * a PATH entry never answers. `tools` and `timeoutMs` are there for a test, to put a stand-in in a tool's place.
+ * `stop` ends whatever is still running when it fires: a tool is killed, and a name is no longer waited for.
  */
-export function machineProbe(tools: { lsof: string; ps: string; plutil: string } = { lsof: '/usr/sbin/lsof', ps: '/bin/ps', plutil: '/usr/bin/plutil' }, timeoutMs = 3_000): BrowserProbe {
+export function machineProbe(tools: { lsof: string; ps: string; plutil: string } = { lsof: '/usr/sbin/lsof', ps: '/bin/ps', plutil: '/usr/bin/plutil' }, timeoutMs = 3_000, stop?: AbortSignal): BrowserProbe {
   return {
     listeners: async (port, pid) => {
-      const found = await run(tools.lsof, ['-nP', ...(pid === undefined ? [] : ['-a', '-p', String(pid)]), `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp'], timeoutMs)
+      const found = await run(tools.lsof, ['-nP', ...(pid === undefined ? [] : ['-a', '-p', String(pid)]), `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp'], timeoutMs, stop)
       return [...new Set(found.split('\n').filter(line => /^p\d+$/.test(line)).map(line => Number(line.slice(1))))]
     },
-    executable: async pid => (await run(tools.ps, ['-ww', '-o', 'comm=', '-p', String(pid)], timeoutMs)).trim() || undefined,
-    bundleId: async app => (await run(tools.plutil, ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${app}/Contents/Info.plist`], timeoutMs)).trim() || undefined,
+    executable: async pid => (await run(tools.ps, ['-ww', '-o', 'comm=', '-p', String(pid)], timeoutMs, stop)).trim() || undefined,
+    bundleId: async app => (await run(tools.plutil, ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${app}/Contents/Info.plist`], timeoutMs, stop)).trim() || undefined,
     addresses: () => Object.values(networkInterfaces()).flatMap(entries => (entries ?? []).map(entry => entry.address)),
     resolve: name => new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`${name} did not resolve in time`)), 2_000)
-      lookup(name, { all: true }).then(found => resolve(found.map(entry => entry.address)), reject).finally(() => clearTimeout(timer))
+      const stopped = (): void => { clearTimeout(timer); reject(new Error(`resolving ${name} was stopped`)) }
+      if (stop?.aborted) stopped()
+      else stop?.addEventListener('abort', stopped, { once: true })
+      lookup(name, { all: true }).then(found => resolve(found.map(entry => entry.address)), reject).finally(() => { clearTimeout(timer); stop?.removeEventListener('abort', stopped) })
     }),
   }
 }

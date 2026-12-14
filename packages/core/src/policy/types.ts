@@ -87,6 +87,12 @@ export interface PolicyRequest {
    * whose rule the page is held to, and a decision that goes by that rule says so instead of calling the page that app.
    */
   unidentified?: string
+  /**
+   * Set with `unidentified` while the lookup of the page's browser has not told: it failed, or is still running.
+   * The answer may yet be an app outside the Chromium family, so a call that a rule the user wrote for such an app
+   * would decide more strictly is refused until the lookup has told (see PolicyEngine.missableRule).
+   */
+  undecided?: true
   /** True for macOS's own chrome (Window Server Menubar, Dock, Control Center): allowed without a bundle id when systemChrome is on. */
   systemChrome?: boolean
   /** True when the helper will run the live foreground handoff prompt if the person is active. */
@@ -116,4 +122,10 @@ export interface PolicyDecision {
    */
   heldAs?: string
   unidentified?: string
+  /**
+   * Set when the decision rests on a browser lookup that has not told: the page was held to a rule in the meantime,
+   * or the call was refused because a rule that may be the page's own could not be ruled out. The next lookup may
+   * decide otherwise, so a refusal that carries this can be sent again.
+   */
+  undecided?: true
 }

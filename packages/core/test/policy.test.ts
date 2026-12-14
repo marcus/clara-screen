@@ -463,3 +463,59 @@ test('a page whose browser could not be identified is refused as itself, with wh
   const known = look.evaluate({ caller: agent, bundle: 'com.google.Chrome', actionClass: 'act.background', userActive: false })
   assert.deepEqual([known.reason, known.heldAs, refusalFor(known).detail], ['com.google.Chrome is look-only', undefined, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look' }])
 })
+
+test('a page whose browser lookup has not told is refused, to be sent again, where a rule the user wrote for an app outside the family could decide the call more strictly', async () => {
+  const why = 'the listening process could not be read: /usr/sbin/lsof did not answer in time'
+  const page = { caller: agent, bundle: UNIDENTIFIED_BROWSER, unidentified: why, undecided: true as const, userActive: false }
+  const again = (app: string) => `the browser that serves this page is not identified yet (${why}), and the rule for ${app} may be the page's own. The call was not made: send it again`
+  const verdict = (engine: PolicyEngine, actionClass: ActionClass, request: object = {}) => { const d = engine.evaluate({ ...page, ...request, actionClass }); return d.effect === 'allow' ? 'allow' : d.code }
+
+  // No rule, a rule on a browser of the family, a rule that restricts nothing: the missing answer could defeat none of them.
+  for (const config of [{}, { bundles: { 'com.google.Chrome': 'drive', 'com.example.notes': 'drive' } }] as PolicyConfig[]) {
+    assert.deepEqual((['observe.ax', 'act.background'] as ActionClass[]).map(c => verdict(new PolicyEngine(config), c)), ['allow', 'allow'])
+  }
+
+  // A rule that hides an app outside the family could be the page's own: nothing is decided for the page until the lookup has told.
+  const hides = new PolicyEngine({ bundles: { 'com.example.notes': 'hidden' } })
+  const refused = hides.evaluate({ ...page, actionClass: 'observe.ax' })
+  assert.deepEqual([refused.effect, refused.code, refused.retryable, refused.matchedRule, refused.reason], ['deny', 'unavailable', true, 'undecided:com.example.notes:hidden', again('com.example.notes')])
+  assert.deepEqual([refused.heldAs, refused.unidentified, refused.undecided], [undefined, why, true])
+  const error = refusalFor(refused)
+  assert.deepEqual([error.code, error.retryable, error.detail], ['unavailable', true, { profile: 'concurrent', matchedRule: 'undecided:com.example.notes:hidden', unidentified: why, undecided: true }])
+  assert.equal(verdict(hides, 'act.background'), 'unavailable')
+  // look and prompt let a page be read whoever serves it, so only an act waits for the answer.
+  for (const access of ['look', 'prompt'] as const) {
+    const engine = new PolicyEngine({ bundles: { 'com.example.notes': access } })
+    assert.deepEqual(ACTION_CLASSES.map(c => verdict(engine, c)), ['allow', 'allow', 'allow', 'unavailable', 'unavailable', 'unavailable', 'unavailable'], access)
+  }
+
+  // The strictest such rule is the one named, and a rule no stricter than the one the page is held to is none.
+  const two = new PolicyEngine({ bundles: { 'com.example.notes': 'prompt', 'com.example.ledger': 'look' } })
+  assert.equal(two.evaluate({ ...page, actionClass: 'act.background' }).matchedRule, 'undecided:com.example.ledger:look')
+  const held = new PolicyEngine({ bundles: { 'com.google.Chrome': 'look', 'com.example.notes': 'look', 'com.example.ledger': 'prompt' } })
+  // The rule the page is held to decides, as it does for any unidentified page. It says the lookup may yet tell otherwise.
+  const byHold = held.evaluate({ ...page, bundle: 'com.google.Chrome', actionClass: 'act.background' })
+  assert.deepEqual([byHold.code, byHold.matchedRule, byHold.heldAs, byHold.undecided, byHold.retryable], ['look_only', 'bundle:com.google.Chrome:look', 'com.google.Chrome', true, true])
+  assert.deepEqual(refusalFor(byHold).detail, { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look', heldAs: 'com.google.Chrome', unidentified: why, undecided: true })
+  assert.equal(verdict(held, 'observe.ax', { bundle: 'com.google.Chrome' }), 'allow')
+
+  // What the profile denies whoever serves the page stays a plain no.
+  const readonly = withProfile('readonly', { bundles: { 'com.example.notes': 'hidden' } })
+  assert.deepEqual([verdict(readonly, 'act.background'), verdict(readonly, 'observe.ax')], ['policy_denied', 'unavailable'])
+
+  // Nobody is asked to approve an act that the rule may forbid, and the audit trail says what was waited for.
+  const asked: ApprovalRequest[] = []
+  const trail: AuditEntry[] = []
+  const prompting = new PolicyEngine({ bundles: { 'com.google.Chrome': 'prompt', 'com.example.notes': 'look' } }, { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } }, audit: { record: entry => { trail.push(entry) } } })
+  const answer = await prompting.authorize({ ...page, bundle: 'com.google.Chrome', actionClass: 'act.background' })
+  assert.deepEqual([answer.effect, answer.code, asked.length], ['deny', 'unavailable', 0])
+  assert.deepEqual([trail[0]!.effect, trail[0]!.detail?.code, trail[0]!.detail?.matchedRule, trail[0]!.detail?.unidentified, trail[0]!.detail?.undecided], ['deny', 'unavailable', 'undecided:com.example.notes:look', why, true])
+
+  // The apps hidden by default are not such a rule, or no page could be used on a host whose lookup never answers. Named in the policy, one is.
+  assert.deepEqual(ACTION_CLASSES.map(c => verdict(withProfile('unattended'), c)), ACTION_CLASSES.map(() => 'allow'))
+  assert.equal(new PolicyEngine({ bundles: { 'com.1password.1password': 'hidden' } }).evaluate({ ...page, actionClass: 'observe.ax' }).reason, again('1Password'))
+
+  // A lookup that has told is not waited for: with an answer, the same rules decide as they always did.
+  const { undecided: _open, ...told } = page
+  assert.deepEqual([hides.evaluate({ ...told, actionClass: 'act.background' }).effect, byHold.reason, held.evaluate({ ...told, bundle: 'com.google.Chrome', actionClass: 'act.background' }).retryable], ['allow', `the browser that serves this page could not be identified (${why}), so the page is held to the rule for com.google.Chrome, which is look-only`, undefined])
+})

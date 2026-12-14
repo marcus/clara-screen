@@ -92,6 +92,22 @@ export class PolicyEngine {
       .reduce((a, b) => STRICTEST_LAST.indexOf(this.access(b)) > STRICTEST_LAST.indexOf(this.access(a)) ? b : a)
   }
 
+  /**
+   * For a page whose browser lookup has not told, held meanwhile to the rule of `heldAs`: the strictest rule the
+   * user wrote for an app outside the Chromium family that is stricter than that one and would decide this kind of
+   * call differently, if there is one. The lookup may yet find that app behind the page, so the call cannot be
+   * decided without it. A rule that hides an app turns every call away. One that makes it look-only, or asks
+   * first, matters to an act alone: a page may be read under either. The apps hidden by default are not counted,
+   * or no page could be used on a host whose lookup never answers. One that the policy names is counted.
+   */
+  missableRule(heldAs: string, act: boolean): { bundle: string; access: BundleAccess } | undefined {
+    const strictness = (access: BundleAccess): number => STRICTEST_LAST.indexOf(access)
+    const held = strictness(this.access(heldAs))
+    return [...this.bundles.values()]
+      .filter(rule => !isChromiumBundle(rule.bundle) && strictness(rule.access) > held && (act || rule.access === 'hidden'))
+      .reduce<{ bundle: string; access: BundleAccess } | undefined>((a, b) => a && strictness(a.access) >= strictness(b.access) ? a : b, undefined)
+  }
+
   /** Bundles the capability layer must exclude from capture, including shots of a whole display. */
   hiddenBundles(): string[] { return this.bundleRules().filter(r => r.access === 'hidden').map(r => r.bundle) }
 
@@ -122,10 +138,12 @@ export class PolicyEngine {
     const app = rule.label ?? bundle ?? (allowedChrome ? 'system chrome' : 'an app without a bundle id')
     const ruleName = bundle ? `${rule.source === 'default' ? 'default' : 'bundle'}:${rule.bundle}:${rule.access}` : 'bundle:unidentified:look'
     // A page whose browser nobody could identify is held to an app's rule without being known to be that app. What
-    // the rule decides is said of the page, with whose rule it is and why, and never of the app.
-    const held = bundle && request.unidentified ? { heldAs: bundle, unidentified: request.unidentified } : undefined
+    // the rule decides is said of the page, with whose rule it is and why, and never of the app. While the lookup
+    // has not told, the next one may find another app: a refusal says so, and can be sent again.
+    const undecided = bundle && request.unidentified && request.undecided ? { undecided: true as const } : undefined
+    const held = bundle && request.unidentified ? { heldAs: bundle, unidentified: request.unidentified, ...undecided } : undefined
     const byRule = (effect: PolicyDecision['effect'], verdict: string, code?: ScreenErrorCode): PolicyDecision => ({
-      ...decide(effect, ruleName, held ? `the browser that serves this page could not be identified (${held.unidentified}), so the page is held to the rule for ${app}, which ${verdict}` : `${app} ${verdict}`, code),
+      ...decide(effect, ruleName, held ? `the browser that serves this page could not be identified (${held.unidentified}), so the page is held to the rule for ${app}, which ${verdict}` : `${app} ${verdict}`, code, undecided && effect === 'deny' ? true : undefined),
       ...held,
     })
     if (bundle && rule.access === 'hidden') return byRule('deny', 'is hidden from agents', 'hidden_app')
@@ -135,6 +153,15 @@ export class PolicyEngine {
     const profileRule = `profile:${profile.name}:${actionClass}`
     const bound = source === 'default' ? 'the default profile' : `the profile bound to this ${source === 'caller' ? 'caller' : 'trust tier'}`
     if (effect === 'deny') return decide('deny', profileRule, `${bound} (${profile.name}) denies ${actionClass}`, 'policy_denied')
+    // The rule the page is held to would let this call through, or ask a person. A rule the user wrote for an app
+    // outside the family may be the page's own and would not: nothing is decided for the page until the lookup tells.
+    const missable = undecided ? this.missableRule(bundle!, act) : undefined
+    if (missable) {
+      return {
+        ...decide('deny', `undecided:${missable.bundle}:${missable.access}`, `the browser that serves this page is not identified yet (${request.unidentified}), and the rule for ${this.rule(missable.bundle).label ?? missable.bundle} may be the page's own. The call was not made: send it again`, 'unavailable', true),
+        unidentified: request.unidentified!, undecided: true,
+      }
+    }
     if (actionClass === 'act.foreground' && profile.idleOnlyForeground && !request.foregroundHandoff && request.userActive !== false) {
       return decide('deny', `profile:${profile.name}:idleOnlyForeground`, request.userActive ? 'the user is active; the foreground is only available while they are idle' : 'user activity is unknown; the foreground is only available while they are idle', 'user_active', true)
     }
@@ -214,7 +241,7 @@ export class PolicyEngine {
         detail: {
           profile: decision.profile, matchedRule: decision.matchedRule, requireApproval: decision.requireApproval,
           ...(decision.code ? { code: decision.code } : {}),
-          ...(decision.heldAs ? { heldAs: decision.heldAs, unidentified: decision.unidentified } : {}),
+          ...pageFacts(decision),
           ...(!request.facts && request.targetDescription ? { targetDescription: request.targetDescription } : {}),
           ...(response ? { approval: request.facts ? { approved: response.approved === true } : response } : {}),
         },
@@ -227,9 +254,16 @@ export class PolicyEngine {
 /** A decision that is not `allow`, as the error a capability call throws. */
 export function refusalFor(decision: PolicyDecision): ScreenRefusal {
   return new ScreenRefusal(decision.code ?? (decision.effect === 'prompt' ? 'approval_unavailable' : 'policy_denied'), decision.reason, {
-    detail: { profile: decision.profile, matchedRule: decision.matchedRule, ...(decision.heldAs ? { heldAs: decision.heldAs, unidentified: decision.unidentified } : {}) },
+    detail: { profile: decision.profile, matchedRule: decision.matchedRule, ...pageFacts(decision) },
     ...(decision.retryable !== undefined ? { retryable: decision.retryable } : {}),
   })
 }
+
+/** What a decision about a page whose browser is not known says of that, for a refusal and for the audit trail. */
+const pageFacts = (decision: PolicyDecision): { heldAs?: string; unidentified?: string; undecided?: true } => ({
+  ...(decision.heldAs ? { heldAs: decision.heldAs } : {}),
+  ...(decision.unidentified ? { unidentified: decision.unidentified } : {}),
+  ...(decision.undecided ? { undecided: true } : {}),
+})
 
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_config', message)

@@ -831,6 +831,77 @@ test('a page whose browser cannot be named is held to the strictest rule a Chrom
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+test('a page whose browser lookup has not told is held as before, unless a rule the owner wrote for an app outside the family may be its own: then a call that rule could decide is refused, to be sent again', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-shots-'))
+  const why = 'the listening process could not be read: /usr/sbin/lsof did not answer in time'
+  const unknown: BrowserIdentity = { reason: why, undecided: true }
+  const all = (answer: string) => ({ intent: answer, act: answer, ax: answer, look: answer, cdp: answer })
+  const acts = (answer: string) => ({ intent: answer, act: answer, ax: 'ok', look: 'ok', cdp: answer })
+  const sent = ['locate #save', 'click 100,50', 'click 5,5', 'send Runtime.evaluate']
+  const listed = async (page: ReturnType<typeof unboundPage>) => (await page.session.windows(alice)).map(w => [w.window, w.bundle, w.title, w.frame.width, w.detail])
+  const held = (heldAs: string) => ({ heldAs, unidentified: why, undecided: true })
+  const again = (app: string) => `the browser that serves this page is not identified yet (${why}), and the rule for ${app} may be the page's own. The call was not made: send it again`
+  const refusedAs = async (call: Promise<unknown>) => call.then(() => undefined, (e: ScreenRefusal) => [e.code, e.retryable, e.message, e.detail])
+  try {
+    // No rule that the missing answer could defeat: the page is held as any unidentified page is, and the listing says the lookup may yet tell.
+    // The apps hidden by default are not such a rule, so a host whose lookup never answers keeps its pages.
+    for (const config of [{}, { bundles: { 'com.example.notes': 'drive', 'com.google.Chrome': 'drive' } }] as PolicyConfig[]) {
+      const open = unboundPage(config, unknown)
+      assert.deepEqual(await listed(open), [[-1, 'org.chromium.Chromium', 'Board', 1280, held('org.chromium.Chromium')]])
+      assert.deepEqual(await pageTools(open.session, open.window, dir), all('ok'))
+      assert.deepEqual(open.log, sent)
+    }
+
+    // A rule that hides an app outside the family: that app may be the one that serves the page. The page is listed
+    // unread, and nothing is asked of it or sent to it, its blocker included.
+    const trail: AuditEntry[] = []
+    const hides = unboundPage({ bundles: { 'com.example.notes': 'hidden' } }, unknown, { audit: { record: entry => { trail.push(entry) } } })
+    assert.deepEqual(await listed(hides), [[-1, 'org.chromium.Chromium', undefined, 0, held('org.chromium.Chromium')]])
+    assert.deepEqual(await pageTools(hides.session, hides.window, dir), all('unavailable'))
+    const waiting = { profile: 'concurrent', matchedRule: 'undecided:com.example.notes:hidden', unidentified: why, undecided: true }
+    assert.deepEqual(await refusedAs(hides.session.ax(alice, { window: hides.window })), ['unavailable', true, again('com.example.notes'), waiting])
+    assert.deepEqual(await refusedAs(hides.session.cdp(alice, { window: hides.window, method: 'Runtime.evaluate', params: { expression: '1' } })), ['unavailable', true, again('com.example.notes'), waiting])
+    const routed = await hides.session.intent(alice, { verb: 'click', window: hides.window, target: { selector: '#save' } })
+    assert.deepEqual([routed.error?.code, routed.error?.retryable, routed.error?.message, routed.error?.detail, routed.blocker, routed.attempts], ['unavailable', true, again('com.example.notes'), waiting, undefined, []])
+    assert.equal(await hides.session.blocker(hides.window), undefined)
+    assert.deepEqual([hides.reads, hides.log], [[], []])
+    assert.ok(trail.some(entry => entry.event === 'policy.decision' && entry.effect === 'deny' && entry.detail?.code === 'unavailable' && entry.detail?.undecided === true), 'the audit trail says what was waited for')
+
+    // A rule that makes such an app look-only, or asks first: a page may be read whoever serves it, and an act waits for the answer.
+    const looks = unboundPage({ bundles: { 'com.example.notes': 'look' } }, unknown)
+    assert.deepEqual(await listed(looks), [[-1, 'org.chromium.Chromium', 'Board', 1280, held('org.chromium.Chromium')]])
+    assert.deepEqual(await pageTools(looks.session, looks.window, dir), acts('unavailable'))
+    assert.deepEqual(looks.log, [])
+    const asked: ApprovalRequest[] = []
+    const asks = unboundPage({ bundles: { 'com.example.notes': 'prompt' } }, unknown, { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    assert.deepEqual(await pageTools(asks.session, asks.window, dir), acts('unavailable'))
+    assert.deepEqual([asks.log, asked], [[], []])
+
+    // A rule no stricter than the one the page is held to cannot be missed. The held rule decides, and says the lookup may yet tell otherwise.
+    const strict = unboundPage({ bundles: { 'com.google.Chrome': 'look', 'com.example.notes': 'look' } }, unknown)
+    assert.deepEqual(await pageTools(strict.session, strict.window, dir), acts('look_only'))
+    assert.deepEqual(await refusedAs(strict.session.cdp(alice, { window: strict.window, method: 'Page.reload' })), ['look_only', true,
+      `the browser that serves this page could not be identified (${why}), so the page is held to the rule for com.google.Chrome, which is look-only`,
+      { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look', ...held('com.google.Chrome') }])
+    // The app that listens on the port is held against the page already, whatever else the lookup could not find out.
+    const forwarded = unboundPage({ bundles: { 'com.example.tunnel': 'look', 'com.example.notes': 'prompt' } }, { listener: 'com.example.tunnel', reason: why, undecided: true })
+    assert.deepEqual(await listed(forwarded), [[-1, 'com.example.tunnel', 'Board', 1280, held('com.example.tunnel')]])
+    assert.deepEqual(await pageTools(forwarded.session, forwarded.window, dir), acts('look_only'))
+
+    // A lookup that answers inside the time a call waits for it is waited for, and the rule it finds applies.
+    const found = (browser: BrowserIdentity) => { const answer = new Promise<BrowserIdentity>(r => setTimeout(() => r(browser), 30)); return () => answer }
+    const notes = unboundPage({ bundles: { 'com.example.notes': 'hidden' } })
+    Object.assign(notes.cdp, { browser: found({ bundle: 'com.example.notes' }) })
+    assert.deepEqual(await notes.session.windows(alice), [])
+    assert.deepEqual(await pageTools(notes.session, notes.window, dir), all('hidden_app'))
+    assert.deepEqual([notes.reads, notes.log], [[], []])
+    const harbor = unboundPage({ bundles: { 'com.example.notes': 'hidden' } })
+    Object.assign(harbor.cdp, { browser: found({ bundle: HARBOR }) })
+    assert.deepEqual(await listed(harbor), [[-1, HARBOR, 'Board', 1280, undefined]])
+    assert.deepEqual(await pageTools(harbor.session, harbor.window, dir), all('ok'))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 test('a page bound to a native window keeps that window\'s rules, whichever browser serves it', async () => {
   const served = () => Object.assign(fakePage().cdp, { browser: async () => ({ bundle: HARBOR }) })
   const strict = sessionFor({ page: served(), config: { bundles: { 'com.apple.Mail': 'look' } } })

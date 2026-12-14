@@ -5,7 +5,7 @@
  */
 import { ScreenRefusal } from '../types.ts'
 import type { Frame, Point } from '../types.ts'
-import { identifyBrowser } from './cdp-browser.ts'
+import { identifyBrowser, localProbe, machineProbe } from './cdp-browser.ts'
 import type { BrowserIdentity } from './cdp-browser.ts'
 import { blockerFromPageText, clamp } from './types.ts'
 import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
@@ -25,8 +25,11 @@ export interface CdpOptions {
   surface?: SurfaceTarget
   /** The bundle id policy sees for this target. Leave it out and the browser that serves the endpoint is identified instead. */
   bundle?: string
-  /** For tests: how the browser is identified, instead of asking this machine (see identifyBrowser). */
-  identify?: (wsUrl: string, browserPid: () => Promise<number | undefined>) => Promise<BrowserIdentity>
+  /**
+   * For tests: how the browser is identified, instead of asking this machine (see identifyBrowser). `stop` fires
+   * when the backend is closed while the lookup is still running.
+   */
+  identify?: (wsUrl: string, browserPid: () => Promise<number | undefined>, stop?: AbortSignal) => Promise<BrowserIdentity>
   title?: string
   webSocket?: WebSocketFactory
   timeoutMs?: number
@@ -39,6 +42,11 @@ interface Pending { resolve(value: any): void; reject(error: Error): void; timer
 
 /** How long a browser lookup that could not tell stands before a call makes it again. */
 const ASK_AGAIN_MS = 3_000
+/**
+ * How long a call that policy has to decide waits for a browser lookup that is still running. A lookup whose tools
+ * answer takes some tens of milliseconds. Past this the call goes on without its answer.
+ */
+const LOOKUP_WAIT_MS = 500
 
 const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
 
@@ -145,6 +153,12 @@ export class CdpBackend implements CapabilityBackend {
   private identity?: Promise<BrowserIdentity>
   /** Set once a lookup has come back unable to tell: from when the next call makes it again. */
   private askAgainAt?: number
+  /** What the last lookup to come back found. */
+  private found?: BrowserIdentity
+  /** The lookup calls are waiting on, and since when. */
+  private awaited?: { lookup: Promise<BrowserIdentity>; since: number }
+  /** Ends the lookup that is running, if one is. */
+  private lookupStop?: AbortController
   private socket?: WebSocketLike
   private opening?: Promise<void>
   private next = 0
@@ -158,7 +172,7 @@ export class CdpBackend implements CapabilityBackend {
     this.wsUrl = options.wsUrl
     this.surface = options.surface ?? 'headless-cdp'
     if (options.bundle) this.bundle = options.bundle
-    this.identify = options.identify ?? identifyBrowser
+    this.identify = options.identify ?? ((wsUrl, browserPid, stop) => identifyBrowser(wsUrl, browserPid, stop ? machineProbe(undefined, undefined, stop) : localProbe))
     this.title = options.title ?? ''
     this.factory = options.webSocket ?? defaultFactory
     this.timeoutMs = options.timeoutMs ?? 10_000
@@ -199,7 +213,8 @@ export class CdpBackend implements CapabilityBackend {
     })
   }
 
-  close(): void { const s = this.socket; this.socket = undefined; try { s?.close() } catch { /* already gone */ } }
+  /** Closes the connection, and ends a browser lookup that is still running: nothing is left behind a host that has finished. */
+  close(): void { this.lookupStop?.abort(); const s = this.socket; this.socket = undefined; try { s?.close() } catch { /* already gone */ } }
 
   private receive(data: unknown): void {
     let message: any
@@ -227,28 +242,53 @@ export class CdpBackend implements CapabilityBackend {
    * Which app serves this page, for policy: the bundle id the host gave, else what identifyBrowser() finds on this
    * machine. Never asked of the page itself. An answer is kept for the life of this backend. A lookup that could
    * not tell (`undecided`) is not an answer: it stands for a few seconds, so that a burst of calls does not repeat
-   * a lookup that is failing slowly, and the first call after that makes it again.
+   * a lookup that is failing slowly, and the first call after that makes it again. This waits for the lookup
+   * however long it takes: a call that policy decides asks browserNow().
    */
   browser(): Promise<BrowserIdentity> {
     if (this.identity && (this.askAgainAt === undefined || Date.now() < this.askAgainAt)) return this.identity
     this.askAgainAt = undefined
+    const stop = this.lookupStop = new AbortController()
     const asked = this.identity = (async (): Promise<BrowserIdentity> => {
       if (this.bundle) return { bundle: this.bundle }
-      try { return await this.identify(this.wsUrl, () => this.browserPid()) } catch (error) { return { reason: error instanceof Error ? error.message : String(error), undecided: true } }
+      try { return await this.identify(this.wsUrl, () => this.browserPid(stop.signal), stop.signal) } catch (error) { return { reason: error instanceof Error ? error.message : String(error), undecided: true } }
     })()
-    void asked.then(found => { if (found.undecided && this.identity === asked) this.askAgainAt = Date.now() + ASK_AGAIN_MS })
+    void asked.then(found => {
+      if (this.lookupStop === stop) this.lookupStop = undefined
+      if (this.identity !== asked) return
+      this.found = found
+      if (found.undecided) this.askAgainAt = Date.now() + ASK_AGAIN_MS
+    })
     return asked
   }
 
   /**
-   * The browser's own process id, from the browser target next to this page. Undefined when the browser answers
-   * and does not say. Throws when it could not be asked, which says nothing about it either way.
+   * browser(), for a call that policy has to decide now. A lookup that is still running is waited for, but only
+   * until it has had LOOKUP_WAIT_MS from the first call that waited on it. Past that the call goes on with what the
+   * last lookup found, or with no more than `undecided` when this is the first, and the lookup runs on: its answer
+   * is there for the next call. So no call hangs on a slow lookup, and none takes a missing answer for one.
    */
-  private async browserPid(): Promise<number | undefined> {
+  async browserNow(): Promise<BrowserIdentity> {
+    const lookup = this.browser()
+    if (this.awaited?.lookup !== lookup) this.awaited = { lookup, since: Date.now() }
+    const left = this.awaited.since + LOOKUP_WAIT_MS - Date.now()
+    const soFar = (): BrowserIdentity => this.found ?? { reason: 'the browser lookup has not answered yet', undecided: true }
+    // An answer that is already there comes first, since it was asked for first.
+    if (left <= 0) return Promise.race([lookup, Promise.resolve().then(soFar)])
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try { return await Promise.race([lookup, new Promise<BrowserIdentity>(resolve => { timer = setTimeout(() => resolve(soFar()), left) })]) } finally { clearTimeout(timer) }
+  }
+
+  /**
+   * The browser's own process id, from the browser target next to this page. Undefined when the browser answers
+   * and does not say. Throws when it could not be asked, which says nothing about it either way. `stop` ends the
+   * asking.
+   */
+  private async browserPid(stop?: AbortSignal): Promise<number | undefined> {
     const at = new URL(this.wsUrl)
     let version: { webSocketDebuggerUrl?: unknown } | undefined
     try {
-      const response = await fetch(`${at.protocol === 'wss:' ? 'https:' : 'http:'}//${at.host}/json/version`, { signal: AbortSignal.timeout(2_000) })
+      const response = await fetch(`${at.protocol === 'wss:' ? 'https:' : 'http:'}//${at.host}/json/version`, { signal: AbortSignal.any([AbortSignal.timeout(2_000), ...(stop ? [stop] : [])]) })
       const text = await response.text()
       try { version = response.ok ? JSON.parse(text) : undefined } catch { /* an answer, and not one that names a browser target */ }
     } catch (error) {
@@ -259,6 +299,8 @@ export class CdpBackend implements CapabilityBackend {
     try { path = new URL(String(version?.webSocketDebuggerUrl ?? '')).pathname } catch { return undefined }
     // Its path on our own host: a reply never chooses where this connects.
     const browser = new CdpBackend({ wsUrl: `${at.protocol}//${at.host}${path}`, webSocket: this.factory, timeoutMs: 2_000, connectTimeoutMs: 2_000 })
+    const stopped = (): void => browser.close()
+    stop?.addEventListener('abort', stopped, { once: true })
     try {
       const reply = await browser.send<{ processInfo?: { type?: string; id?: number }[] }>('SystemInfo.getProcessInfo')
       const pid = Array.isArray(reply.processInfo) ? reply.processInfo.find(p => p?.type === 'browser')?.id : undefined
@@ -267,7 +309,7 @@ export class CdpBackend implements CapabilityBackend {
       // A browser that has no such method has answered.
       if (error instanceof ScreenRefusal && error.code === 'bad_request') return undefined
       throw error
-    } finally { browser.close() }
+    } finally { stop?.removeEventListener('abort', stopped); browser.close() }
   }
 
   async health(): Promise<BackendHealth> {

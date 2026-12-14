@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
+import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -288,6 +289,9 @@ const WINDOW_CACHE_MS = 1_500
 const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
 
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
+/** What a policy request says of a page whose browser is not known: why not, and whether the lookup may yet tell. */
+const unidentified = (info?: WindowInfo): { unidentified?: string; undecided?: true } =>
+  info?.detail ? { unidentified: info.detail.unidentified, ...(info.detail.undecided ? { undecided: true } : {}) } : {}
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 
 const run = (file: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => new Promise(resolve => {
@@ -440,7 +444,7 @@ export class DesktopSession {
     const decision = await this.policy.authorize({
       caller, actionClass,
       ...(info?.bundle ? { bundle: info.bundle } : {}),
-      ...(info?.detail ? { unidentified: info.detail.unidentified } : {}),
+      ...unidentified(info),
       ...(info?.systemChrome ? { systemChrome: true } : {}),
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
@@ -458,7 +462,7 @@ export class DesktopSession {
   private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
     const classes = new Set<ActionClass>([foreground ? 'act.foreground' : 'act.background', this.actClass(info, foreground, sensitive)])
     for (const actionClass of classes) {
-      const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...(info.detail ? { unidentified: info.detail.unidentified } : {}), systemChrome: info.systemChrome, userActive: false })
+      const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...unidentified(info), systemChrome: info.systemChrome, userActive: false })
       if (decision.effect === 'deny') throw refusalFor(decision)
     }
   }
@@ -482,16 +486,22 @@ export class DesktopSession {
    * what policy holds an unknown browser to, which the page's `detail` then says. A page policy hides is listed unread.
    */
   private pageWindows(): Promise<WindowInfo[]> {
-    return this.registry.virtualWindows(browser => {
-      const bundle = this.policy.pageBundle(browser)
-      return { bundle, unread: this.policy.access(bundle) === 'hidden' }
-    })
+    return this.registry.virtualWindows(browser => ({ bundle: this.policy.pageBundle(browser), unread: this.unread(browser) }))
   }
 
-  /** The window to ask about a blocker: none when it is a page policy hides, which nothing may read. */
+  /**
+   * Whether nothing may be asked of a page: policy hides it, or its browser lookup has not told and a rule that
+   * hides an app may be the page's own.
+   */
+  private unread(browser: BrowserIdentity): boolean {
+    const bundle = this.policy.pageBundle(browser)
+    return this.policy.access(bundle) === 'hidden' || (browser.undecided === true && this.policy.missableRule(bundle, false) !== undefined)
+  }
+
+  /** The window to ask about a blocker: none when it is a page nothing may read. */
   private async unhidden(window?: number): Promise<number | undefined> {
     const page = window !== undefined && window < 0 ? this.registry.cdpFor(window) : undefined
-    return page && this.policy.access(this.policy.pageBundle(await page.browser())) === 'hidden' ? undefined : window
+    return page && this.unread(await page.browserNow()) ? undefined : window
   }
 
   private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }): Promise<WindowInfo[]> {
@@ -514,12 +524,18 @@ export class DesktopSession {
   private async windowInfo(window: number): Promise<WindowInfo> {
     if (!Number.isInteger(window)) throw new ScreenRefusal('bad_request', 'window must be a window number')
     const cached = this.windowCache.get(window)
-    if (cached && this.now() - cached.at < WINDOW_CACHE_MS) return cached.info
+    // What was listed of a page before its browser lookup had told stands only until it has.
+    if (cached && this.now() - cached.at < WINDOW_CACHE_MS && !(cached.info.detail?.undecided && await this.browserTold(window))) return cached.info
     const one = await this.helperWindow(window)
     if (one) return one
     const info = (await this.listWindows()).find(w => w.window === window)
     if (!info) throw new ScreenRefusal('no_window', `there is no window ${window}`)
     return info
+  }
+
+  private async browserTold(window: number): Promise<boolean> {
+    const page = this.registry.cdpFor(window)
+    return page !== undefined && (await page.browserNow()).undecided !== true
   }
 
   /**
@@ -1423,7 +1439,7 @@ export class DesktopSession {
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
-      const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }))
+      const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }))
       if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
       routed = this.withPoints(intent, info)
       lease = await this.lease(caller, intent.window)
