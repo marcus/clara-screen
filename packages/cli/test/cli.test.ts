@@ -2298,10 +2298,12 @@ test('a value of the wrong type is refused by name, never coerced, dropped or le
 
 test('keys given as one string is a list of one on both routes: never pressed letter by letter, and never split here', async () => {
   const { helper, rt } = await runtime(noApps)
-  // A page that writes down the keys it is asked for. The methods are replaced on a real CdpBackend, as in the router's tests.
+  // A page that writes down the keys it is asked for: one at a time, as the session asks today, or as the list it
+  // was handed, if the session comes to hand over the whole of it. The methods are replaced on a real CdpBackend, as in the router's tests.
   const pressed: string[] = []
   const page = rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.browser', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
-    key: async (key: string) => { pressed.push(key) }, pageInfo: async () => ({ title: 'Timetable', url: 'https://timetable.example/' }), blocker: async () => undefined,
+    key: async (key: string) => { pressed.push(key) }, keys: async (keys: string | readonly string[]) => { pressed.push(...[keys].flat()) },
+    pageInfo: async () => ({ title: 'Timetable', url: 'https://timetable.example/' }), blocker: async () => undefined, viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
   }))
   const written = ['cmd+s', 'cmd+,', 'cmd+a,delete', 'Enter']
   for (const keys of written) {
@@ -2336,7 +2338,8 @@ test('keys given as one string is a list of one on both routes: never pressed le
   for (const [keys, message] of [['', 'keys needs keys'], [['Enter', ''], empty(1)]] as const) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, method: 'cdp', keys }))).message, message)
   // A batch knows before its first step, so the keys before the empty one are not pressed either.
   assert.equal((await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: page, keys: 'Enter' } }, { tool: 'desktop_act', args: { act: 'keys', window: page, keys: ['Tab', ''] } }] }))).message, `steps[1]: ${empty(1)}`)
-  // Blank is nothing to the helper, which divides what is written at its spaces. To a page it names the space bar.
+  // Blank is nothing to the helper, which divides what is written at its spaces. To a page it names the space bar,
+  // for as long as a page is sent each item as the name of one key (the last two lines).
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: '  ' }))).message, 'keys needs keys')
   // What goes beside keys is the same for a string.
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: 's', mods: ['cmd'] }))).message, 'mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
