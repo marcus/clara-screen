@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { FOREGROUND_MAX_MS, LEASE_IDLE_MS, LEASE_MAX_MS, Leases } from '../src/leases.ts'
 import type { EndReason, Lease } from '../src/leases.ts'
@@ -265,6 +268,24 @@ test('a scroll marks the window shots of its window as showing content that has 
   assert.equal(shots.get('after').scrolled, undefined)
   shots.noteScroll(7, 'b')
   assert.deepEqual([shots.get('mine').scrolled, shots.get('after').scrolled], ['a', 'b'])
+})
+
+test('a scroll mark reaches the shots file from the process that holds the picture, and from one that does not', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shots-'))
+  const store = () => new Shots({ path: join(dir, 'shots.json'), now: () => 1_000 })
+  try {
+    // The process that took the picture scrolls: the mark is on its copy, and in the file for the next process.
+    const taker = store()
+    taker.add(shot({ id: 'mine' }))
+    assert.deepEqual(taker.noteScroll(7, 'a'), ['mine'])
+    assert.deepEqual([taker.get('mine').scrolled, store().get('mine').scrolled], ['a', 'a'])
+    // A process that never held the picture scrolls: it says which pictures its scroll marked, once.
+    taker.add(shot({ id: 'next' }))
+    const other = store()
+    assert.deepEqual(other.noteScroll(7, 'b'), ['next'])
+    assert.deepEqual(other.noteScroll(7, 'b'), [])
+    assert.deepEqual(['mine', 'next'].map(id => store().get(id).scrolled), ['a', 'b'])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('a window shot maps pixels to window points and survives a move', () => {

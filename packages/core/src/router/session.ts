@@ -1218,11 +1218,14 @@ export class DesktopSession {
    * A pixel of an earlier look as a point in the window as it is now, for input that will be sent there. Refused as
    * stale when the window changed since the picture, when its owner used it since as far as the helper said, and when
    * a scroll sent through this tool moved its content since. That last one is certain: it waits for no report.
+   * `own` holds the pictures that the intent asking has marked by its own scrolling. It took its aims from them when
+   * it began, as the content was then, and goes on by them: scrolling is what it was asked to do. They are stale for
+   * every call after it.
    */
-  private pixel(p: ShotPoint, info: WindowInfo, caller: Caller): Point {
+  private pixel(p: ShotPoint, info: WindowInfo, caller: Caller, own?: ReadonlySet<string>): Point {
     const shot = this.shots.get(p.shot)
     const point = windowPoint(shot, p, info, this.usedAt.get(info.window), info.generation)
-    if (shot.scrolled !== undefined) {
+    if (shot.scrolled !== undefined && !own?.has(shot.id)) {
       const whose = shot.scrolled === caller.id ? 'your own scroll' : 'a scroll by another caller'
       throw new ScreenRefusal('stale_shot', `${whose} moved the content of window ${info.window} after shot ${shot.id}; look again`, { retryable: true, detail: { window: info.window, reason: 'scrolled' } })
     }
@@ -1237,7 +1240,7 @@ export class DesktopSession {
     return input
   }
 
-  private spec(input: TargetInput, info: WindowInfo, caller: Caller): TargetInput {
+  private spec(input: TargetInput, info: WindowInfo, caller: Caller, own?: ReadonlySet<string>): TargetInput {
     if (typeof input !== 'object' || input === null) return input
     if (!input.shotPoint) {
       // A point that is all the target says is judged. One given beside a name or a ref is only what a route falls back on.
@@ -1245,7 +1248,7 @@ export class DesktopSession {
       return input
     }
     const { shotPoint, ...rest } = input
-    return { ...rest, point: this.pixel(shotPoint, info, caller) } satisfies TargetSpec
+    return { ...rest, point: this.pixel(shotPoint, info, caller, own) } satisfies TargetSpec
   }
 
   /**
@@ -1541,10 +1544,12 @@ export class DesktopSession {
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     // The pictures this intent aims by are checked again each time a route waited for a person: what the owner did
     // to the window meanwhile makes them stale. The points were made from them once, above, and stay as they are.
-    const stillGood = (): void => { this.withPoints(intent, info, caller) }
+    // Its own scrolling does not end it: the pictures that marks are stale for the calls after this one.
+    const own = new Set<string>()
+    const stillGood = (): void => { this.withPoints(intent, info, caller, own) }
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
-      scrolled: () => { this.shots.noteScroll(intent.window, caller.id) },
+      scrolled: () => { for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
       gate: async step => {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
@@ -1610,11 +1615,11 @@ export class DesktopSession {
     return result
   }
 
-  private withPoints(intent: Intent, info: WindowInfo, caller: Caller): Intent {
+  private withPoints(intent: Intent, info: WindowInfo, caller: Caller, own?: ReadonlySet<string>): Intent {
     switch (intent.verb) {
-      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info, caller) }
-      case 'drag': return { ...intent, from: this.spec(intent.from, info, caller), to: this.spec(intent.to, info, caller) }
-      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info, caller) } : intent
+      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info, caller, own) }
+      case 'drag': return { ...intent, from: this.spec(intent.from, info, caller, own), to: this.spec(intent.to, info, caller, own) }
+      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info, caller, own) } : intent
       default: return intent
     }
   }

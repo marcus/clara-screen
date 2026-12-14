@@ -149,17 +149,20 @@ export class Shots {
   /**
    * `by` scrolled `window` through this tool: every picture of it taken until now shows content that has moved. The
    * mark is on the pictures, in the file too, so it holds in a later process and needs no clock. A picture of a
-   * display or a region is not marked: it does not say which windows it shows.
+   * display or a region is not marked: it does not say which windows it shows. Returns the ids of the pictures this
+   * scroll marked, which are those that showed the window as it was until now.
    */
-  noteScroll(window: number, by: string): void {
+  noteScroll(window: number, by: string): string[] {
+    const marked = new Set<string>()
     const mark = (shots: Iterable<Shot>): boolean => {
-      let marked = false
-      for (const s of shots) if (s.kind === 'window' && s.window === window && s.scrolled === undefined) { s.scrolled = by; marked = true }
-      return marked
+      let any = false
+      for (const s of shots) if (s.kind === 'window' && s.window === window && s.scrolled === undefined) { s.scrolled = by; marked.add(s.id); any = true }
+      return any
     }
     mark(this.shots.values())
     // A run of scroll steps finds nothing new to mark after the first: the file is read each time and written once.
     this.write(all => mark(all.values()))
+    return [...marked]
   }
 
   prune(now: number): void { for (const [id, s] of this.shots) if (!this.live(s, now)) this.shots.delete(id) }

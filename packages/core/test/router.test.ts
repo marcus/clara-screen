@@ -1064,6 +1064,52 @@ test('scroll_until makes the pictures of its window stale when it scrolled, and 
   assert.deepEqual([led[0], led[1], led[4]], [true, 'vla', 'stale_shot'])
 })
 
+test('scroll_until goes on by the container it took from a picture: its own scroll steps end no route of it, and the picture is stale for the call after', async () => {
+  // "Message 40" comes into view after four scroll steps. `refuse` decides each step before it is delivered.
+  const run = async (o: { refuse?: (f: Record<string, any>, delivered: number) => void; page?: ReturnType<typeof fakePage> } = {}) => {
+    const { desktop, registry } = setup(o.page ? { page: o.page.cdp } : {})
+    const session = new DesktopSession({ registry, router: new IntentRouter(registry, { scrollSettleMs: 0 }), userActive: () => false })
+    const delivered: string[] = []
+    desktop.tree = () => ['e1 AXWindow "Inbox"', `  e8 AXStaticText "Message ${delivered.length + 1}"`, ...(delivered.length >= 4 ? ['  e9 AXStaticText "Message 40"'] : [])].join('\n')
+    desktop.onAct = f => {
+      if (f.act === 'scroll') { o.refuse?.(f, delivered.length); delivered.push(`${f.method} ${f.target.point.x},${f.target.point.y}`) }
+      return { method_used: f.method ?? 'auto' }
+    }
+    // The picture is 1600 by 1200 pixels of the 800 by 600 point window: its pixel 400,300 is the window point 200,150.
+    const picture = await session.look(alice, { window: MAIL })
+    const container = { shotPoint: { shot: picture.shot, x: 400, y: 300 } }
+    const result = await session.intent(alice, { verb: 'scroll_until', window: MAIL, targetText: 'Message 40', container })
+    // The call after it: the same picture, as a click and as the container of another scroll.
+    const said = (e: unknown) => `${(e as ScreenRefusal).code}: ${(e as Error).message.replace(/shot_[\w-]+/, 'N')}`
+    const click = await session.act(alice, { act: 'click', window: MAIL, target: { shot: picture.shot, x: 400, y: 300 }, method: 'event' }).then(() => 'sent', said)
+    const sent = desktop.of('act').length
+    const again = await session.intent(alice, { verb: 'scroll_until', window: MAIL, targetText: 'Message 99', container })
+    assert.deepEqual([again.ok, again.error?.code, again.error?.detail?.reason, again.attempts.length, desktop.of('act').length], [false, 'stale_shot', 'scrolled', 0, sent])
+    await session.close()
+    return { ok: result.ok, used: result.backendUsed, steps: result.detail?.steps, attempts: result.attempts.map(a => `${a.backend}:${a.ok ? 'ok' : a.code}`), delivered, click }
+  }
+  const stale = 'stale_shot: your own scroll moved the content of window 11 after shot N; look again'
+  const background = (f: Record<string, any>) => f.method !== 'foreground'
+
+  // Nothing in the way: the background route scrolls four times by the one point.
+  assert.deepEqual(await run(), { ok: true, used: 'window_event', steps: 4, attempts: ['ax:not_found', 'window_event:ok'], delivered: Array(4).fill('event 200,150'), click: stale })
+  // The background route scrolled once and was then refused: the foreground route goes on from there, by the same point.
+  const covered = await run({ refuse: (f, n) => { if (n === 1 && background(f)) throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }) } })
+  assert.deepEqual(covered, { ok: true, used: 'foreground', steps: 3, attempts: ['ax:not_found', 'window_event:needs_foreground', 'foreground:ok'], delivered: ['event 200,150', ...Array(3).fill('foreground 200,150')], click: stale })
+  // The same when the reply to its second step was lost.
+  const lost = await run({ refuse: (f, n) => { if (n === 1 && background(f)) throw new ScreenRefusal('timeout', 'the helper did not answer') } })
+  assert.deepEqual(lost, { ...covered, attempts: ['ax:not_found', 'window_event:timeout', 'foreground:ok'] })
+  // Refused before it scrolled at all: the same, and nothing was stale in between.
+  const first = await run({ refuse: (f, n) => { if (n === 0 && background(f)) throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }) } })
+  assert.deepEqual(first, { ok: true, used: 'foreground', steps: 4, attempts: ['ax:not_found', 'window_event:needs_foreground', 'foreground:ok'], delivered: Array(4).fill('foreground 200,150'), click: stale })
+  // A page in the window: its route wheels once and then fails. The event route goes on by the point from the picture.
+  const page = fakePage()
+  let wheels = 0
+  Object.assign(page.cdp, { wheel: async () => { if (++wheels > 1) throw new Error('the page went away') } })
+  assert.deepEqual(await run({ page }), { ok: true, used: 'window_event', steps: 4, attempts: ['ax:not_found', 'cdp:failed', 'window_event:ok'], delivered: Array(4).fill('event 200,150'), click: stale })
+  assert.equal(wheels, 2)
+})
+
 test('a stale picture is refused before anyone is asked to approve its click, and a rule that denies still answers first', async () => {
   let clock = 10_000
   const asked: ApprovalRequest[] = []
