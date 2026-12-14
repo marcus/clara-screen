@@ -509,8 +509,11 @@ function effectMissed(step: number, result: unknown, required: true | 'changed')
   return new ScreenRefusal('no_effect', message, { retryable: true, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
 
-/** The blocker each session was last told of in full, by what tells one from another, and when. */
-const BLOCKER_TOLD = new WeakMap<DesktopSession, { key: string; at: number }>()
+/**
+ * The blocker each caller was last told of in full, by what tells one from another, and when. A session may serve
+ * several callers (a host that embeds the tool table), and what one of them has read the others have not.
+ */
+const BLOCKER_TOLD = new WeakMap<DesktopSession, Map<string, { key: string; at: number }>>()
 /** How long a telling lasts. A prompt can stay up for hours, and by then the reader may not be the one who was told. */
 const BLOCKER_TOLD_MS = 5 * 60_000
 /** What finds the blockers desktop_health reports too: the lock screen and the prompts among the windows, not a page's wall. */
@@ -520,23 +523,24 @@ const BLOCKER_LEFT_OUT = new WeakMap<object, BlockerInfo>()
 
 const blockerKey = (blocker: BlockerInfo): string => JSON.stringify([blocker.kind, blocker.surface, blocker.bundle, blocker.app, blocker.window, blocker.title])
 
-/** A session is being told of this blocker in full, or that there is none, which forgets the last one. */
-function tellBlocker(session: DesktopSession, blocker: BlockerInfo | undefined): void {
-  if (blocker) BLOCKER_TOLD.set(session, { key: blockerKey(blocker), at: Date.now() })
-  else BLOCKER_TOLD.delete(session)
+/** A caller is being told of this blocker in full, or that there is none, which forgets the last one. */
+function tellBlocker({ session, caller }: Runtime, blocker: BlockerInfo | undefined): void {
+  const told = BLOCKER_TOLD.get(session) ?? new Map<string, { key: string; at: number }>()
+  if (blocker) BLOCKER_TOLD.set(session, told.set(caller.id, { key: blockerKey(blocker), at: Date.now() }))
+  else told.delete(caller.id)
 }
 
 /**
  * An intent result as a caller reads it. A prompt only a person can clear is named on every intent result while it
- * is up, and a result that succeeded repeated all of it: some 260 bytes on each step of a batch. Once a session has
+ * is up, and a result that succeeded repeated all of it: some 260 bytes on each step of a batch. Once a caller has
  * been told, a result that succeeded keeps its `kind` alone, so the signal to stop is still on every result and
  * desktop_health has the rest. All of it is said again on a failed result, when another blocker takes its place or it
  * comes back, after five minutes, and every time for one that desktop_health cannot see.
  */
-function blockerOnce<T extends { ok: boolean; blocker?: BlockerInfo }>(session: DesktopSession, result: T): T | Omit<T, 'blocker'> & { blocker: { kind: BlockerInfo['kind'] } } {
-  const { blocker } = result, last = BLOCKER_TOLD.get(session)
+function blockerOnce<T extends { ok: boolean; blocker?: BlockerInfo }>(runtime: Runtime, result: T): T | Omit<T, 'blocker'> & { blocker: { kind: BlockerInfo['kind'] } } {
+  const { blocker } = result, last = BLOCKER_TOLD.get(runtime.session)?.get(runtime.caller.id)
   const told = blocker && last?.key === blockerKey(blocker) && Date.now() - last.at < BLOCKER_TOLD_MS && HEALTH_SEES.includes(blocker.detectedBy)
-  if (!blocker || !told || !result.ok) { tellBlocker(session, blocker); return result }
+  if (!blocker || !told || !result.ok) { tellBlocker(runtime, blocker); return result }
   const brief = { ...result, blocker: { kind: blocker.kind } }
   BLOCKER_LEFT_OUT.set(brief, blocker)
   return brief
@@ -547,11 +551,11 @@ const namesBlocker = (error: unknown): boolean => isObject(error) && isObject(er
 /** An error with a blocker in its detail, where a refused act has it. */
 const naming = (error: Failure, blocker: BlockerInfo | undefined): Failure => blocker ? { ...error, detail: { ...error.detail, blocker } } : error
 
-/** What is in the way right now, for a failure that does not say. The session is being told all of it, or that there is none. */
+/** What is in the way right now, for a failure that does not say. The caller is being told all of it, or that there is none. */
 async function lookForBlocker(runtime: Runtime, window: unknown): Promise<BlockerInfo | undefined> {
   let blocker: BlockerInfo | undefined
   try { blocker = await runtime.session.blocker(Number.isInteger(window) ? window as number : undefined) } catch { /* nothing to add */ }
-  tellBlocker(runtime.session, blocker)
+  tellBlocker(runtime, blocker)
   return blocker
 }
 
@@ -566,7 +570,7 @@ async function lookForBlocker(runtime: Runtime, window: unknown): Promise<Blocke
 async function blockerOnFailedStep(runtime: Runtime, entry: BatchStepResult, window: unknown): Promise<BatchStepResult> {
   const result = isObject(entry.result) ? entry.result : undefined
   const whole = result && BLOCKER_LEFT_OUT.get(result)
-  if (whole) { result.blocker = whole; tellBlocker(runtime.session, whole) }
+  if (whole) { result.blocker = whole; tellBlocker(runtime, whole) }
   if (isObject(result?.blocker) || namesBlocker(result?.error) || namesBlocker(entry.error)) return entry
   if (result && (entry.tool === 'desktop_intent' || (entry.tool === 'desktop_act' && result.ok === false))) return entry
   const blocker = await lookForBlocker(runtime, entry.window ?? window)
@@ -782,7 +786,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split('>').map(part => part.trim())
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
-      return blockerOnce(session, await session.intent(caller, intent))
+      return blockerOnce(runtime, await session.intent(caller, intent))
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
@@ -838,7 +842,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     case 'desktop_health': {
       const health = await session.health({ force: args.force === true })
-      tellBlocker(session, health.blocker)
+      tellBlocker(runtime, health.blocker)
       return { ...health, vla: registry.vla?.status() ?? { configured: false, queued: 0, endpoints: [] }, ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     case 'desktop_policy': {

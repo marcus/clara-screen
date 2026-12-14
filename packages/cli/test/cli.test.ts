@@ -1269,6 +1269,24 @@ test('a blocker is on every intent result: whole the first time, on a failure an
   asked.helper.extraWindows = [prompt]
   assert.deepEqual((await callTool(asked.rt, 'desktop_health') as Result).blocker, whole)
   assert.deepEqual(await (callTool(asked.rt, 'desktop_intent', step.args) as Promise<Result>).then(r => [r.ok, r.blocker]), [true, { kind: 'tcc_modal' }])
+
+  // Told is told to one caller. A host may serve several on one session, and what the first has read, in a result
+  // or from desktop_health, the next has not: it reads all of it on its own first result, and then it is told too.
+  const second = { ...asked.rt, caller: { id: 'second', name: 'second' } }
+  const as = async (who: typeof asked.rt) => {
+    const result = await callTool(who, 'desktop_intent', step.args) as Result
+    await callTool(who, 'desktop_lease', { action: 'release', window: 11 })
+    return [result.ok, result.blocker]
+  }
+  await callTool(asked.rt, 'desktop_lease', { action: 'release', window: 11 })
+  assert.deepEqual(await as(second), [true, whole])
+  assert.deepEqual(await as(second), [true, { kind: 'tcc_modal' }])
+  assert.deepEqual(await as(asked.rt), [true, { kind: 'tcc_modal' }])
+  // What one caller saw go, the other did not: the first is told again when it is back, the second was never told otherwise.
+  asked.helper.extraWindows = []
+  assert.deepEqual(await as(asked.rt), [true, undefined])
+  asked.helper.extraWindows = [prompt]
+  assert.deepEqual([await as(asked.rt), await as(second)], [[true, whole], [true, { kind: 'tcc_modal' }]])
   await rt.session.close(); await again.rt.session.close(); await asked.rt.session.close()
 })
 
