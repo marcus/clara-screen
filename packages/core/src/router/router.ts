@@ -11,7 +11,7 @@ import { AX_CHOICE_ROLES, choiceTarget, parseAxText } from '../capabilities/ax-b
 import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
-import { HelperVlaSurface, replyLost } from '../capabilities/helper-port.ts'
+import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { fieldHolds } from '../capabilities/ax-backend.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
@@ -198,6 +198,8 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // A point that could not be placed was never sent.
   if (outcome.code === 'bad_point') return false
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
+  // A request the helper's port never wrote did nothing: the helper is not running, or went away before the line went out.
+  if (neverWritten(outcome)) return false
   // choose names the refusals after which no option was sent and another route may still choose.
   if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false

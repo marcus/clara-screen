@@ -84,6 +84,8 @@ function landedInOf(raw: unknown): { role: string; label: string } | undefined {
 
 const CONNECTION_CLOSED = 'the helper connection was closed'
 const WENT_AWAY = 'Clara Screen went away'
+const NOT_RUNNING = 'Clara Screen is not running'
+const NOT_CONNECTED = 'Clara Screen is not connected'
 
 /**
  * Whether a request reached the helper and its answer never came: the helper did not answer in time, or the
@@ -93,6 +95,16 @@ const WENT_AWAY = 'Clara Screen went away'
 export function replyLost(error: unknown): boolean {
   if (!(error instanceof ScreenRefusal) || error.detail?.helper === true) return false
   return error.code === 'timeout' || error.message === CONNECTION_CLOSED || error.message.startsWith(`${WENT_AWAY}:`)
+}
+
+/**
+ * Whether a request was never written to the helper: the helper is not running, or it went away before the line went
+ * out. The port says so itself, in these words, and calls it retryable: nothing was done, whatever was asked. A reply
+ * that was lost is not this (see `replyLost`), and neither is anything the helper answered.
+ */
+export function neverWritten(refusal: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> }): boolean {
+  if (refusal.code !== 'unavailable' || refusal.retryable !== true || refusal.detail?.helper === true) return false
+  return refusal.message === NOT_CONNECTED || refusal.message.startsWith(`${NOT_RUNNING} (`) || refusal.message.startsWith(`${WENT_AWAY} before `)
 }
 
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
@@ -259,7 +271,7 @@ export class SocketHelperPort implements HelperPort {
   async request(op: string, fields: Record<string, unknown> = {}, timeoutMs = REQUEST_MS): Promise<HelperReply> {
     // Nothing has been written yet, so connecting first cannot send this call twice.
     if (!this.ready && !(await this.connect())) {
-      throw new ScreenRefusal('unavailable', `Clara Screen is not running (${this.error ?? 'no connection'}) at ${this.path}`, { retryable: true })
+      throw new ScreenRefusal('unavailable', `${NOT_RUNNING} (${this.error ?? 'no connection'}) at ${this.path}`, { retryable: true })
     }
     return this.send(op, fields, timeoutMs)
   }
@@ -312,7 +324,7 @@ export class SocketHelperPort implements HelperPort {
 
   private send(op: string, fields: Record<string, unknown>, timeoutMs: number): Promise<HelperReply> {
     const socket = this.socket
-    if (!socket) return Promise.reject(new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }))
+    if (!socket) return Promise.reject(new ScreenRefusal('unavailable', NOT_CONNECTED, { retryable: true }))
     const id = ++this.next
     const line = JSON.stringify({ ...fields, id, op }) + '\n'
     // Match the native socket's request limit before an oversized write can drop the connection.
@@ -337,7 +349,7 @@ export class SocketHelperPort implements HelperPort {
       // neighbours, and that write's error does not say which of them arrived whole: it is left to `failAll()`.
       const alone = socket.writableLength === 0
       socket.write(line, error => {
-        if (error && alone) this.pending.get(id)?.reject(new ScreenRefusal('unavailable', `Clara Screen went away before ${name} was sent (${(error as NodeJS.ErrnoException).code ?? error.message})`, { retryable: true }))
+        if (error && alone) this.pending.get(id)?.reject(new ScreenRefusal('unavailable', `${WENT_AWAY} before ${name} was sent (${(error as NodeJS.ErrnoException).code ?? error.message})`, { retryable: true }))
       })
     })
   }
