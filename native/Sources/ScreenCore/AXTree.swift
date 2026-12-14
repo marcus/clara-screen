@@ -407,6 +407,10 @@ public enum AXTree {
     /// The query of a read that asked for excerpts, folded and on one line. A text the line cut is then followed by
     /// the part around the match, when that lies past the cut.
     var query: String?
+    /// Measure a text against the line's room by the bytes the line shows, the text on one line. A line is first
+    /// printed by the text's own bytes, as the released helper measures it. One printed again from the bytes a
+    /// listing left over is given those bytes as the listing counts them, which is as shown (`widen`).
+    var asShown = false
   }
 
   /// A text a line shows only in part. `now` and `whole` are bytes on the line: the part shown with its ellipsis, and
@@ -462,9 +466,10 @@ public enum AXTree {
         guard flat.count > width else { return (flat, nil) }
         part = String(flat.prefix(width))
       case .bytes(let bytes):
-        if s.utf8.count > room, room <= bytes {
+        if (text.asShown ? flat : s).utf8.count > room, room <= bytes {
           // Where the line's room ends, measured as the released helper measures the value of the element a ref
-          // read asked for: in the text's own bytes.
+          // read asked for: in the text's own bytes. A text with line breaks takes fewer bytes on its line than
+          // that, so a line printed again is measured as shown, or it would cut what it has the bytes for.
           part = flattened(bounded(s, bytes: room - ellipsis))
           byRoom = true
         } else if flat.utf8.count > bytes {
@@ -514,6 +519,9 @@ public enum AXTree {
     var freeValue = false
     /// Static text in a sheet, dialog or alert: such text has a limit of its own.
     var dialog = false
+    /// The query of a read that asked for excerpts (`LineText.query`): the line was printed without the part around
+    /// its match, and gets it when the listing leaves the bytes.
+    var query: String?
     /// Prints the line again.
     var write: (LineText) -> Line
     var cuts: Int { (label == nil ? 0 : 1) + (value == nil ? 0 : 1) }
@@ -526,6 +534,10 @@ public enum AXTree {
   /// element a ref read asked for, the label an exact-name read was given, and static text in a sheet, dialog or
   /// alert while such text stays within `dialogBytes`.
   ///
+  /// Then, on a read that asked for excerpts, each line whose cut hid the query's match gets the part around it
+  /// (`match="…"`), in listing order, each only when it fits. So a search lists the same elements with excerpts as
+  /// without, and a text shown whole is never given up for one.
+  ///
   /// With `full` every other cut text then shares what is left. The shortest come first and are whole, so that as
   /// many as possible are; one too long for an equal share of what is then left is cut at that share and followed
   /// by its size.
@@ -535,6 +547,9 @@ public enum AXTree {
       if let c = l.label, !c.byRoom { texts.append((i, false, c)) }
       if let c = l.value, !c.byRoom { texts.append((i, true, c)) }
     }
+    // A line printed again is measured as shown. One the listing cut where its room ended is not: that cut stands,
+    // and the read has said so (`truncated`).
+    for i in lines.indices where lines[i].label?.byRoom != true && lines[i].value?.byRoom != true { lines[i].text.asShown = true }
     var left = max(0, spare)
     var changed: [Int] = []   // the lines to print again, the first to be given bytes first
     func show(_ t: (line: Int, value: Bool, cut: Cut), _ how: Shown) {
@@ -550,6 +565,18 @@ public enum AXTree {
       show(t, .bytes(.max))
       left -= t.cut.more
       if message { dialog += t.cut.whole }
+    }
+    for i in lines.indices {
+      guard let query = lines[i].query else { continue }
+      // What the part costs is the line with it less the line without, both as the free texts above left it.
+      var text = lines[i].text
+      let without = lines[i].write(text).text.utf8.count
+      text.query = query
+      let more = lines[i].write(text).text.utf8.count - without
+      guard more > 0, more <= left else { continue }
+      lines[i].text.query = query
+      left -= more
+      if !changed.contains(i) { changed.append(i) }
     }
     if full {
       var count = rest.count
@@ -1003,7 +1030,8 @@ public enum AXTree {
         }
         // Every line is the released helper's: a label and a value from their start, cut at the listing width. The
         // element a ref read asked for shows its value whole within the bytes, as it always did.
-        var text = LineText(room: requested ? limit - out.utf8.count : .max, requested: requested, query: needle)
+        // Printed without the part around a query's match: that comes from the bytes the listing leaves (`widen`).
+        var text = LineText(room: requested ? limit - out.utf8.count : .max, requested: requested)
         if requested { text.value = .bytes(.max) }
         var l = write(text)
         if requested, out.utf8.count + l.text.utf8.count > limit {
@@ -1025,7 +1053,7 @@ public enum AXTree {
             let message = inDialog && info.role == "AXStaticText"
             cuts.append(CutLine(start: start, length: l.text.utf8.count, text: text, label: l.label, value: l.value,
                                 freeLabel: requested || options.exactName != nil || message, freeValue: message, dialog: message,
-                                write: write))
+                                query: needle, write: write))
           }
           if options.exactName != nil { matchRef = r }
           if let f = info.frame { marks.append((r, f)) }
