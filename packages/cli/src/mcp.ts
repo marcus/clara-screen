@@ -460,7 +460,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
           else if (!verified && effectOf(result) !== 'changed') unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
-            entry.result = receipt
+            entry.result = saidOnce(receipt)
           }
         }
       } catch (error) {
@@ -879,6 +879,27 @@ function actReceipt<T extends { raw: Record<string, unknown> }>(result: T): Omit
   const said: Record<string, unknown> = named
   const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[camel(key)], value))
   return left.length ? { ...named, raw: Object.fromEntries(left) } : named
+}
+
+/**
+ * A compact step with what the helper says twice said once. The element a click by point was pressed on comes as
+ * `picked`, a line of its role and label, and as `acted`, which holds both: `picked` goes when it is that line. The
+ * menu item one key combination was pressed through comes as `menuItem` and as `matchedMenu`: `menuItem` goes when
+ * they are the same. Anything else either of them says stays.
+ */
+function saidOnce(receipt: Record<string, unknown>): Record<string, unknown> {
+  const { acted, picked, menuItem, matchedMenu } = receipt
+  if (typeof picked === 'string' && isObject(acted) && typeof acted.role === 'string' && typeof acted.label === 'string' && isLineOf(picked, acted.role, acted.label)) delete receipt.picked
+  if (menuItem !== undefined && menuItem === matchedMenu) delete receipt.menuItem
+  return receipt
+}
+
+/** Whether a line is the one the helper writes for an element: its role, then its label on one line in plain quotes, cut at forty characters. */
+function isLineOf(line: string, role: string, label: string): boolean {
+  const whole = `${role} "${label.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/g, ' ').replaceAll('"', "'")}"`
+  // A label that was cut ends in an ellipsis where the rest would be. A window button with no label of its own has only its role.
+  const kept = line.slice(0, -2)
+  return line === role || line === whole || (line.endsWith('…"') && whole.startsWith(kept) && [...kept].length >= [...role].length + 2 + 40)
 }
 
 // JSON-RPC

@@ -2136,7 +2136,7 @@ test('clipboard changes survive compact acts and native refusals', async t => {
   assert.equal(refusalFromHelper({ error: 'failed', clipboard_changed: true }).detail?.clipboardChanged, true)
 })
 
-test('an act says each thing once: raw keeps only what no field says, and a compact step loses nothing a field names', async t => {
+test('an act says each thing once: raw keeps only what no field says, and a compact step leaves out only what another field says', async t => {
   const { helper, rt } = await runtime()
   t.after(() => rt.session.close())
   const original = helper.request.bind(helper)
@@ -2173,6 +2173,36 @@ test('an act says each thing once: raw keeps only what no field says, and a comp
   assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', menuItem: 'Edit > Undo', matchedMenu: 'Edit > Undo' })
   said = { method_used: 'event', menu_item: 'Edit > Copy', menu_items: ['Edit > Copy', null] }
   assert.deepEqual(await callTool(rt, 'desktop_act', { window: 11, act: 'keys', keys: ['cmd+c', 'tab'] }), { methodUsed: 'event', menuItem: 'Edit > Copy', menuItems: ['Edit > Copy', null] })
+
+  // A compact step says once what the helper says twice. A click by point that was pressed through accessibility
+  // names its element as picked, a line, and as acted: acted stays. A picked that is not that element's line is kept.
+  const brief = async (args: object) => (await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args }] }) as any).results[0].result
+  const click = { window: 11, act: 'click', target: 'point:200,120' }
+  const long = 'Add the 07:40 tram to Harbour Island from the depot'
+  for (const [acted, picked, again] of [
+    [{ role: 'button', label: 'Add tram' }, 'button "Add tram"', true],
+    // A window button with no label of its own: acted says what it does. A label the helper cut, and one it wrote on a line.
+    [{ role: 'button', label: 'close' }, 'button', true],
+    [{ role: 'link', label: long }, `link "${long.slice(0, 40)}…"`, true],
+    [{ role: 'cell', label: 'Platform "B"\nnorth' }, `cell "Platform 'B' north"`, true],
+    // Another label, another role, and an ellipsis that is the label's own: forty characters come before a cut.
+    [{ role: 'button', label: 'Add tram' }, 'button "Add bus"', false],
+    [{ role: 'button', label: 'Add tram' }, 'row "Add tram"', false],
+    [{ role: 'button', label: 'Add tram' }, 'button "Add…"', false],
+  ] as const) {
+    said = { method_used: 'ax', effect: 'changed', acted, picked }
+    const whole = { methodUsed: 'ax', effect: 'changed', acted, picked }
+    assert.deepEqual(await callTool(rt, 'desktop_act', click), whole, picked)
+    assert.deepEqual((await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: click }] }) as any).results[0].result, whole, picked)
+    assert.deepEqual(await brief(click), { methodUsed: 'ax', effect: 'changed', acted, ...(again ? {} : { picked }) }, picked)
+  }
+  // One key combination names its menu item as menuItem and as matchedMenu: matchedMenu stays. Several do not.
+  said = { method_used: 'ax_menu', menu_item: 'Edit > Undo', matched_menu: 'Edit > Undo' }
+  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', matchedMenu: 'Edit > Undo' })
+  said = { method_used: 'ax_menu', menu_item: 'Edit > Undo; Edit > Redo', matched_menu: 'Edit > Undo' }
+  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z'] }), { methodUsed: 'ax_menu', menuItem: 'Edit > Undo; Edit > Redo', matchedMenu: 'Edit > Undo' })
+  said = { method_used: 'event', menu_item: 'Edit > Undo', menu_items: ['Edit > Undo', null] }
+  assert.deepEqual(await brief({ window: 11, act: 'keys', keys: ['cmd+z', 'tab'] }), { methodUsed: 'event', menuItem: 'Edit > Undo', menuItems: ['Edit > Undo', null] })
 
   // An element asked to scroll itself into view: whether it is in the window now, also when it is not.
   const scrollTo = { window: 11, act: 'action', name: 'scroll_to', target: 'ref:e3' }
