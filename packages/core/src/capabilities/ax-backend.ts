@@ -455,10 +455,11 @@ class MenuStop {
  * The menus are the dialog's until it is answered, with the app in front or not, so this is no `disabled` to get
  * around by bringing the window forward. The refusal has the shape of the helper's own for a command it holds back
  * for a dialog: `needs_foreground`, not retryable, detail.reason `blocked` and the dialog in detail.blockedBy. Its
- * words name the way that works.
+ * words name the way that works, with the dialog's title as the helper writes one into its own refusal: on one line
+ * (a line break is a space) and with double quotes as single ones. The detail keeps the title as it came.
  */
 function underDialog(window: number, dialog: BlockedBy, item: string, base: Record<string, unknown>): MenuStop {
-  const title = dialog.title?.replaceAll('"', "'") ?? ''
+  const title = dialog.title?.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/g, ' ').replaceAll('"', "'") ?? ''
   const named = `${dialog.window !== undefined ? `window ${dialog.window}` : 'a window'}${title ? ` "${title.length > 60 ? `${title.slice(0, 59)}…` : title}"` : ''}${dialog.app ? ` (${dialog.app})` : ''}`
   return new MenuStop('needs_foreground', `menu item "${item}" is disabled while a dialog of the app is open: ${named} is in front of window ${window}; act in ${dialog.window !== undefined ? `window ${dialog.window}` : 'that window'} instead`,
     { reason: 'blocked', ...base, blockedBy: dialog }, false)

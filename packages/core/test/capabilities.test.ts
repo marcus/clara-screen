@@ -1654,6 +1654,12 @@ test('a menu path that stops at a disabled item under a dialog of the app names 
   const middle = under(dialog, BAR.replace('m33 AXMenuItem "Column" cancel,press,pick', 'm33 AXMenuItem "Column" cancel,press,pick disabled'))
   await assert.rejects(walker(middle).menu(11, path), stopped('needs_foreground', { ...detail, index: 1, found: ['Format'], item: 'Column' }, /^menu item "Format > Column" is disabled while a dialog of the app is open: window 17 /))
 
+  // A title that runs over several lines is given on one, as the helper writes it into its own refusal: a line
+  // break is a space. The detail keeps the title as it came.
+  const broken = { window: 17, title: 'Keep the changes\nto "Sailings"\r\nbefore closing?', app: 'Timetable' }
+  await assert.rejects(walker(under(broken)).menu(11, path), stopped('needs_foreground', { ...detail, blockedBy: broken },
+    /: window 17 "Keep the changes to 'Sailings' before closing\?" \(Timetable\) is in front of window 11; act in window 17 instead\. Nothing was pressed\.$/))
+
   // A command the dialog left enabled is pressed as ever: whether it may run is the helper's to say, at the press.
   const enabled = under(dialog, BAR)
   assert.equal((await walker(enabled).menu(11, path)).methodUsed, 'ax')

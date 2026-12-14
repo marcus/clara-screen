@@ -2836,44 +2836,88 @@ test('a refusal that names a window after input went out is not taken for a dial
   // What a helper up to 0.2.0 says of a dialog is told from its other refusals that name a window by the flag:
   // nothing had left the helper. One that is not retryable and names no reason says that input went out first (a
   // click that went for the keyboard). Ending the intent on it with "nothing was pressed" would say what is not known.
-  const s = sessionFor()
-  s.desktop.windows.find(w => w.window === NOTES)!.front = true
-  s.desktop.menubar = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Close" [cmd+w] press'
-  s.desktop.onAct = f => {
-    if (f.act !== 'press') return { method_used: f.method, took_focus: true }
-    throw refusalFromHelper({ ok: false, error: 'needs_foreground', retryable: false, focus_click: true, blocked_by: { window: 17, title: 'Fares', app: 'Mail' },
-      detail: 'window 17 "Fares" (Mail) kept the keyboard after one click; read the window before sending anything again' })
+  // One that gives the dialog's reason and names input it sent is read the same way: the reason does not unsay the click.
+  const went = { ok: false, error: 'needs_foreground', retryable: false, focus_click: true, blocked_by: { window: 17, title: 'Fares', app: 'Mail' },
+    detail: 'window 17 "Fares" (Mail) kept the keyboard after one click; read the window before sending anything again' }
+  for (const reason of [undefined, 'blocked']) {
+    const s = sessionFor()
+    s.desktop.windows.find(w => w.window === NOTES)!.front = true
+    s.desktop.menubar = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Close" [cmd+w] press'
+    s.desktop.onAct = f => {
+      if (f.act !== 'press') return { method_used: f.method, took_focus: true }
+      throw refusalFromHelper({ ...went, ...(reason ? { reason } : {}) })
+    }
+    const ended = await s.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Close'] })
+    assert.deepEqual([ended.ok, ended.error?.code, ended.error?.retryable, ended.error?.detail?.reason, ended.error?.detail?.pressed], [false, 'needs_foreground', false, reason, undefined], `reason ${reason}`)
+    assert.equal(ended.error?.detail?.focusClick, true, `reason ${reason}: the refusal is passed on as the helper gave it`)
   }
-  const ended = await s.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Close'] })
-  assert.deepEqual([ended.ok, ended.error?.code, ended.error?.retryable, ended.error?.detail?.reason, ended.error?.detail?.pressed], [false, 'needs_foreground', false, undefined, undefined])
-  assert.equal(ended.error?.detail?.focusClick, true, 'the refusal is passed on as the helper gave it')
 })
 
-test('a click on the ref of a menu command that a dialog holds back reads no postcondition for the press that was not sent', async () => {
-  // The helper refuses the press before anything is sent, and says so with its reason. A check read at that point
-  // would be read as the result of input that never went out, and would end the intent on it.
-  const sentence = `window 17 "Save changes?" (Mail) is in front of window ${MAIL} and has its keyboard; act in window 17 instead`
-  const c = setup()
-  const log: string[] = []
-  c.desktop.onAct = f => {
-    log.push(`${f.act}:${f.method}`)
-    if (f.method === 'ax') throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: sentence, retryable: false, reason: 'blocked', blocked_by: { window: 17, title: 'Save changes?', app: 'Mail' } })
-    return { method_used: f.method }
+test('a click on the ref of a menu command that a dialog holds back ends at the dialog, and no other route is tried', async () => {
+  // The helper refuses the press before anything is sent, names the dialog and gives its reason. No other route does
+  // better. A click by events on the ref is held back the same way, and a click in front is not checked for the
+  // dialog: the app would be brought forward for an item of a closed menu, which has no place in the window. So the
+  // intent ends at the first refusal, as a menu path does: the dialog is in its error, nobody is asked for the
+  // foreground, and no postcondition is read for a press that was not sent.
+  const DIALOG = 17, click = { verb: 'click' as const, window: MAIL, target: { ref: 'm5' } }
+  const sentence = `window ${DIALOG} "Save changes?" (Mail) is in front of window ${MAIL} and has its keyboard; act in window ${DIALOG} instead`
+  const blockedBy = { window: DIALOG, title: 'Save changes?', app: 'Mail' }
+  const held = (fields: Record<string, unknown> = {}) => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: sentence, retryable: false, reason: 'blocked', blocked_by: blockedBy, ...fields })
+  // Each method as the helper answers it for the ref of a command under a dialog of its app.
+  const script = (desktop: Desktop, refusal: () => ScreenRefusal = held) => {
+    desktop.windows.find(w => w.window === NOTES)!.front = true
+    desktop.onAct = f => {
+      if (f.act === 'focus') return { method_used: f.method, took_focus: true }
+      if (f.method === 'foreground') throw refusalFromHelper({ ok: false, error: 'bad_request', detail: 'target point is outside the window; scroll it into view first', retryable: false })
+      throw refusal()
+    }
+    return () => desktop.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
   }
-  const verify = async () => { log.push('check'); return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
-  const clicked = await c.router.run({ verb: 'click', window: MAIL, target: { ref: 'm5' } }, { verify })
-  assert.deepEqual(log, ['press:ax', 'click:event', 'check'], 'the one check follows the click that was sent')
-  assert.deepEqual([clicked.ok, clicked.backendUsed, clicked.triedBackends], [true, 'window_event', ['ax', 'window_event']])
+  const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+  for (const expect of [undefined, { ax: { exists: true }, waitMs: 0 }]) {
+    const said = expect ? 'with expect' : 'without expect'
+    const s = sessionFor()
+    const acts = script(s.desktop)
+    const ended = await s.session.intent(alice, { ...click, ...(expect ? { expect } : {}) })
+    await s.session.close()
+    assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.message], [false, ['ax'], 'blocked', false, sentence], said)
+    assert.deepEqual([ended.error?.detail?.reason, ended.error?.detail?.blockedBy], ['blocked', blockedBy], said)
+    assert.deepEqual([acts(), foreground(s.desktop)], [['press:ax:m5'], 0], `${said}: the press the helper refused, no click after it and no foreground lease`)
+    assert.equal(ended.verification, undefined, `${said}: nothing was pressed, so no postcondition is read`)
+  }
 
-  // A refusal with the same reason that names input it sent first is not one of these: what it did is to be read.
+  // Pinned to events, and with the right button, the helper's answer is the same and so is the ending.
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  const e = setup()
+  const eventActs = script(e.desktop)
+  const byEvents = await e.router.run({ ...click, strategy: 'event' }, { verify })
+  assert.deepEqual([byEvents.ok, byEvents.triedBackends, byEvents.error?.code, byEvents.error?.detail?.blockedBy], [false, ['window_event'], 'blocked', blockedBy])
+  assert.deepEqual(eventActs(), ['click:event:m5'])
+  const r = setup()
+  const rightActs = script(r.desktop)
+  const right = await r.router.run({ ...click, button: 'right' }, { verify })
+  assert.deepEqual([right.ok, right.triedBackends, right.error?.code, right.error?.detail?.blockedBy], [false, ['ax'], 'blocked', blockedBy])
+  assert.deepEqual(rightActs(), ['action:ax:m5'])
+  assert.deepEqual([byEvents.verification, right.verification, checks], [undefined, undefined, 0], 'neither reads a postcondition')
+
+  // A refusal with the same reason that names input it sent first is not one of these: what it did is to be read,
+  // and the intent ends under the refusal's own code.
   const d = setup()
   const order: string[] = []
-  d.desktop.onAct = f => {
-    order.push(`${f.act}:${f.method}`)
-    throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: sentence, retryable: false, reason: 'blocked', focus_click: true, blocked_by: { window: 17, title: 'Save changes?', app: 'Mail' } })
-  }
-  const after = await d.router.run({ verb: 'click', window: MAIL, target: { ref: 'm5' } }, { verify: async () => { order.push('check'); return { outcome: 'failed' as const, reads: 1, waitedMs: 0, checks: {} } } })
-  assert.deepEqual([order, after.ok, after.triedBackends], [['press:ax', 'check'], false, ['ax']])
+  d.desktop.onAct = f => { order.push(`${f.act}:${f.method}`); throw held({ focus_click: true }) }
+  const after = await d.router.run(click, { verify: async () => { order.push('check'); return { outcome: 'failed' as const, reads: 1, waitedMs: 0, checks: {} } } })
+  assert.deepEqual([order, after.ok, after.triedBackends, after.error?.code, after.error?.detail?.focusClick], [['press:ax', 'check'], false, ['ax'], 'needs_foreground', true])
+
+  // An older helper names the dialog and no reason, and says that the same call may be sent again. That refusal
+  // goes on as it did: to the click by events, which is refused the same way, and into the foreground.
+  const o = sessionFor()
+  const olderActs = script(o.desktop, () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: sentence, retryable: true, blocked_by: blockedBy }))
+  const older = await o.session.intent(alice, click)
+  await o.session.close()
+  assert.deepEqual([older.ok, older.triedBackends, older.error?.code], [false, ['ax', 'window_event', 'foreground'], 'bad_request'])
+  assert.deepEqual(olderActs().slice(0, 2), ['press:ax:m5', 'click:event:m5'])
+  assert.equal(foreground(o.desktop) > 0, true, 'an older helper is still followed into the foreground')
 })
 
 test('scroll_until scrolls a step, checks for the text itself, and stops at the end of the content', async () => {
