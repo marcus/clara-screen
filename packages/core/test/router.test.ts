@@ -1170,7 +1170,7 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
     await assert.rejects(session.act(alice, { act: 'click', window: page, target: { ref: 'e3' } }), refusal('bad_request'))
     assert.match((await session.ax(alice, { window: page, query: 'save' })).text, /^button "Save"/)
     assert.equal((await session.ax(alice, { window: page, query: 'save', waitMs: 0 })).reads, 1)
-    await assert.rejects(session.ax(alice, { window: page, role: 'button', waitMs: 0 }), refusal('bad_request'))
+    await assert.rejects(session.ax(alice, { window: page, query: 'save', ref: 'e3', waitMs: 0 }), refusal('bad_request'))
     await assert.rejects(session.ax(alice, { window: page, query: 'missing', waitMs: 0 }), refusal('timeout'))
     assert.deepEqual(await session.cdp(alice, { window: page, method: 'Page.reload' }), { ok: true })
 

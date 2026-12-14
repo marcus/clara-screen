@@ -683,3 +683,95 @@ test('a real page: a dialog nobody answered goes with its connection, and one fr
     } finally { second.close() }
   } finally { await chrome.stop() }
 })
+
+// How much of a page a read lists
+
+/** A link or a button as the page scripts see it, in the list a fake page hands them. */
+const control = (tag: 'a' | 'button', text: string) => Object.assign(field({}), {
+  tagName: tag.toUpperCase(), type: '', innerText: text,
+  matches: (selector: string) => selector.split(',').includes(tag),
+})
+/** A timetable of 401 sailings, each a link, and one button after them. */
+const timetable = () => [...Array.from({ length: 401 }, (_, i) => control('a', `Sailing ${i + 1}`)), control('button', 'Book')]
+const NOT_LISTED = /^… (\d+) more elements? not listed; use query, role or exactName, or raise maxBytes$/
+
+test('a page read says how many elements it left out, and its filters reach every element', async () => {
+  const registry = new CapabilityRegistry()
+  const window = registry.attachCdp(formPage(timetable()))
+  const session = new DesktopSession({ registry })
+  const read = async (options: object = {}) => {
+    const result = await session.ax(agent, { window, ...options })
+    const lines = result.text ? result.text.split('\n') : []
+    const left = NOT_LISTED.exec(lines.at(-1) ?? '')
+    return { truncated: result.truncated, refs: result.refs, bytes: Buffer.byteLength(result.text), listed: left ? lines.length - 1 : lines.length, left: left ? Number(left[1]) : 0, first: lines[0], lines }
+  }
+
+  // The budget of every other read: 8192 bytes unless told otherwise. What did not fit is counted, and said.
+  const usual = await read()
+  assert.deepEqual([usual.truncated, usual.listed + usual.left, usual.first, usual.refs], [true, 402, 'a "Sailing 1" 10,10 200x24', 0])
+  assert.ok(usual.bytes <= 8192 && usual.bytes > 8000 && usual.listed > 100 && usual.left > 100, `${usual.bytes} bytes, ${usual.listed} listed, ${usual.left} left`)
+  const small = await read({ maxBytes: 600 })
+  assert.deepEqual([small.truncated, small.listed + small.left, small.bytes <= 600, small.listed > 5], [true, 402, true, true])
+  const tiny = await read({ maxBytes: 1 })
+  assert.deepEqual([tiny.truncated, tiny.bytes <= 512, tiny.listed > 5], [true, true, true], 'the smallest budget is 512 bytes')
+  // With room for all of it there is no cut and no notice.
+  const whole = await read({ maxBytes: 65536 })
+  assert.deepEqual([whole.truncated, whole.listed, whole.left, whole.lines.at(-1)], [false, 402, 0, 'button "Book" 10,12040 200x24'])
+
+  // A filter is applied before the cut, so it finds what an unfiltered read left out.
+  assert.deepEqual((await read({ query: 'sailing 401' })).lines, ['a "Sailing 401" 10,12010 200x24'])
+  for (const role of ['button', 'AXButton']) assert.deepEqual([(await read({ role })).lines, (await read({ role })).truncated], [['button "Book" 10,12040 200x24'], false], role)
+  const links = await read({ role: 'link' })
+  assert.deepEqual([links.truncated, links.listed + links.left], [true, 401])
+  assert.deepEqual((await read({ role: 'a', query: 'sailing 40', maxBytes: 65536 })).lines.map(l => l.split('"')[1]), ['Sailing 40', 'Sailing 400', 'Sailing 401'])
+  assert.deepEqual((await read({ exactName: 'Sailing 4' })).lines, ['a "Sailing 4" 10,100 200x24'], 'the whole name, not a part of it')
+  assert.deepEqual((await read({ exactName: 'Book', role: 'link' })).lines, [])
+  assert.deepEqual((await read({ role: 'a],[x' })).lines, [], 'a role is a word, never a piece of a selector')
+
+  // What a page has none of is refused, not passed over.
+  for (const none of [{ ref: 'e12' }, { menubar: true }, { skeleton: true }]) {
+    await assert.rejects(session.ax(agent, { window, ...none }), (error: unknown) => refusal('bad_request')(error) && /^a page read does not take (ref|menubar|skeleton): .*Narrow it with query, role or exactName, and size it with maxBytes$/.test((error as Error).message), JSON.stringify(none))
+  }
+
+  // Waiting takes the same filters.
+  const waited = await session.ax(agent, { window, role: 'button', exactName: 'Book', waitMs: 300 })
+  assert.deepEqual([waited.text, waited.reads], ['button "Book" 10,12040 200x24', 1])
+  await assert.rejects(session.ax(agent, { window, exactName: 'Sailing 402', waitMs: 100 }), refusal('timeout'))
+  await assert.rejects(session.ax(agent, { window, query: 'book', ref: 'e12', waitMs: 100 }), refusal('bad_request'))
+})
+
+test('a real page of 401 links and a button: the read is cut where it says, and a filter finds the rest', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry timetable</title><style>a { display: block; height: 20px }</style>
+      ${Array.from({ length: 401 }, (_, i) => `<a href="#s${i + 1}">Sailing ${i + 1}</a>`).join('')}
+      <button id="book">Book</button><div role="tab
+        list"><span role="tab">Morning</span></div>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const read = async (options: object = {}) => {
+      const result = await session.ax(agent, { window, ...options })
+      const lines = result.text ? result.text.split('\n') : []
+      const left = NOT_LISTED.exec(lines.at(-1) ?? '')
+      return { truncated: result.truncated, bytes: Buffer.byteLength(result.text), listed: left ? lines.length - 1 : lines.length, left: left ? Number(left[1]) : 0, names: lines.map(l => l.split('"')[1]), lines }
+    }
+    const usual = await read()
+    assert.deepEqual([usual.truncated, usual.listed + usual.left, usual.names[0], usual.bytes <= 8192], [true, 404, 'Sailing 1', true])
+    assert.ok(usual.listed > 100 && usual.left > 100, `${usual.listed} listed, ${usual.left} left`)
+    const whole = await read({ maxBytes: 65536 })
+    assert.deepEqual([whole.truncated, whole.listed, whole.left, whole.names.slice(-3)], [false, 404, 0, ['Book', 'Morning', 'Morning']])
+    // One element is one line, whatever its role attribute holds.
+    assert.match(whole.lines.at(-2)!, /^tab list "Morning" /)
+
+    assert.deepEqual((await read({ query: 'sailing 401' })).names, ['Sailing 401'])
+    assert.deepEqual([(await read({ role: 'button' })).names, (await read({ role: 'AXButton' })).names, (await read({ role: 'tab' })).names], [['Book'], ['Book'], ['Morning']])
+    const links = await read({ role: 'link' })
+    assert.deepEqual([links.truncated, links.listed + links.left], [true, 401])
+    assert.deepEqual((await read({ exactName: 'Sailing 4' })).names, ['Sailing 4'])
+    assert.deepEqual((await read({ role: 'link', query: 'sailing 39', maxBytes: 65536 })).names, ['Sailing 39', ...Array.from({ length: 10 }, (_, i) => `Sailing ${390 + i}`)])
+    await assert.rejects(session.ax(agent, { window, ref: 'e12' }), refusal('bad_request'))
+    const waited = await session.ax(agent, { window, role: 'button', waitMs: 500 })
+    assert.deepEqual([waited.text.split('"')[1], waited.truncated], ['Book', false])
+  } finally { await chrome.stop() }
+})
