@@ -2,6 +2,9 @@
  * Every screenshot gets a shot id, and points come back in that image's pixels. Core maps them to the window's own
  * points from the scale and frame it recorded, so the agent never does arithmetic. A window shot stays valid when
  * the window moves; one taken before a resize, or before the user touched the window, is refused as stale.
+ * A caller who sends a bare point after a look whose pixels are not window points is told so once for that window
+ * (`hinted`).
+ * A scroll sent through this tool marks the pictures of its window (`scrolled`): their content has moved.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -33,6 +36,13 @@ export interface Shot {
   size: Size
   at: number
   path?: string
+  /**
+   * The caller has been told that a bare point may be a pixel of its picture of this window. Said once for a caller
+   * and window: the next picture of the window inherits it, also in a later process.
+   */
+  hinted?: true
+  /** The id of a caller whose scroll, sent through this tool, moved the window's content after this picture was taken. */
+  scrolled?: string
 }
 
 export const SHOT_KEEP_MS = 30 * 60_000
@@ -55,7 +65,7 @@ const isFrame = (v: unknown): v is Frame => !!v && typeof v === 'object' && (['x
 function stored(shot: Shot): Record<string, unknown> {
   return {
     id: shot.id, caller: shot.caller, kind: shot.kind, window: shot.window, display: shot.display, frame: shot.frame, windowFrame: shot.windowFrame,
-    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, page: shot.page,
+    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, page: shot.page, hinted: shot.hinted, scrolled: shot.scrolled,
   }
 }
 function revived(raw: unknown): Shot | undefined {
@@ -69,6 +79,7 @@ function revived(raw: unknown): Shot | undefined {
     ...(typeof r.window === 'number' ? { window: r.window } : {}), ...(typeof r.display === 'number' ? { display: r.display } : {}),
     ...(typeof r.generation === 'number' ? { generation: r.generation } : {}), ...(isFrame(r.windowFrame) ? { windowFrame: r.windowFrame } : {}),
     ...(r.page === true ? { page: true as const } : {}),
+    ...(r.hinted === true ? { hinted: true } : {}), ...(typeof r.scrolled === 'string' ? { scrolled: r.scrolled } : {}),
   }
 }
 
@@ -89,7 +100,14 @@ export class Shots {
   /** Where shots are kept between processes, if anywhere. */
   get file(): string | undefined { return this.path }
 
+  /** How long a picture can be used: one rule, by its id, as the newest of its window, and from the file. */
+  private live(shot: Shot, now = this.clock()): boolean { return now - shot.at <= this.keepMs }
+
   add(shot: Shot): Shot {
+    // Each new picture sweeps the ones that expired, so a process that lives long does not collect them.
+    this.prune(this.clock())
+    // What a caller was told about its pictures of a window goes on to its next picture of it.
+    if (shot.kind === 'window' && shot.window !== undefined && this.newest(shot.caller, shot.window)?.hinted) shot.hinted = true
     this.shots.delete(shot.id)
     this.shots.set(shot.id, shot)
     while (this.shots.size > this.max) this.shots.delete(this.shots.keys().next().value!)
@@ -99,6 +117,7 @@ export class Shots {
 
   get(id: unknown): Shot {
     let shot = typeof id === 'string' ? this.shots.get(id) : undefined
+    if (shot && !this.live(shot)) { this.shots.delete(shot.id); shot = undefined }
     // Not taken by this process: another one may have, and left it in the file.
     if (!shot && typeof id === 'string' && this.path) {
       shot = this.load().get(id)
@@ -111,7 +130,45 @@ export class Shots {
     return shot
   }
 
-  prune(now: number): void { for (const [id, s] of this.shots) if (now - s.at > this.keepMs) this.shots.delete(id) }
+  /** The newest picture `caller` took of `window` that has not expired: one this process took, else one in the file. */
+  newest(caller: string, window: number): Shot | undefined {
+    const now = this.clock()
+    const pick = (shots: Iterable<Shot>): Shot | undefined => {
+      let found: Shot | undefined
+      for (const s of shots) if (s.kind === 'window' && s.window === window && s.caller === caller && this.live(s, now) && (!found || s.at >= found.at)) found = s
+      return found
+    }
+    let shot = pick(this.shots.values())
+    if (!shot && this.path) {
+      shot = pick(this.load().values())
+      if (shot) this.shots.set(shot.id, shot)
+    }
+    return shot
+  }
+
+  /** The caller was given the hint about its pictures of this window. Kept in the file too, so the next process does not repeat it. */
+  noteHint(shot: Shot): void {
+    shot.hinted = true
+    this.save(shot)
+  }
+
+  /**
+   * `by` scrolled `window` through this tool: every picture of it taken until now shows content that has moved. The
+   * mark is on the pictures, in the file too, so it holds in a later process and needs no clock. A picture of a
+   * display or a region is not marked: it does not say which windows it shows.
+   */
+  noteScroll(window: number, by: string): void {
+    const mark = (shots: Iterable<Shot>): boolean => {
+      let marked = false
+      for (const s of shots) if (s.kind === 'window' && s.window === window && s.scrolled === undefined) { s.scrolled = by; marked = true }
+      return marked
+    }
+    mark(this.shots.values())
+    // A run of scroll steps finds nothing new to mark after the first: the file is read each time and written once.
+    this.write(all => mark(all.values()))
+  }
+
+  prune(now: number): void { for (const [id, s] of this.shots) if (!this.live(s, now)) this.shots.delete(id) }
 
   /** The file's shots that have not expired, oldest first. A missing or damaged file is no shots. */
   private load(): Map<string, Shot> {
@@ -122,22 +179,27 @@ export class Shots {
     const now = this.clock()
     for (const raw of Array.isArray(list) ? list : []) {
       const shot = revived(raw)
-      if (shot && now - shot.at <= this.keepMs) found.set(shot.id, shot)
+      if (shot && this.live(shot, now)) found.set(shot.id, shot)
     }
     return found
   }
 
-  /**
-   * Adds one shot to the file: read, drop what expired, write whole to a temp file and rename, so a reader never
-   * sees half a file. Two processes writing at once can lose one of the two shots, never the file. A file that
-   * cannot be written costs only the next process its shot, so it never fails a look.
-   */
+  /** Adds one shot to the file, or puts its newer state there. */
   private save(shot: Shot): void {
+    this.write(all => { all.delete(shot.id); all.set(shot.id, shot); return true })
+  }
+
+  /**
+   * Changes the file: read, drop what expired, apply the change, write whole to a temp file and rename, so a reader
+   * never sees half a file. A change that says it changed nothing writes nothing. Two processes writing at once can
+   * lose one of the two changes, never the file. A file that cannot be written costs only the next process what was
+   * changed, so it never fails a look.
+   */
+  private write(change: (all: Map<string, Shot>) => boolean): void {
     if (!this.path) return
     try {
       const all = this.load()
-      all.delete(shot.id)
-      all.set(shot.id, shot)
+      if (!change(all)) return
       const kept = [...all.values()].slice(-this.max)
       mkdirSync(dirname(this.path), { recursive: true })
       const temp = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
@@ -155,9 +217,10 @@ export function windowPoint(shot: Shot, p: ShotPoint, window: { window: number; 
   if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.y < 0 || p.x > shot.size.width || p.y > shot.size.height) {
     throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} is outside shot ${shot.id} (${shot.size.width}x${shot.size.height})`)
   }
+  // A picture of another window is that, whatever the user did in this one.
+  if (shot.kind === 'window' && shot.window !== window.window) throw new ScreenRefusal('bad_point', `shot ${shot.id} is of window ${shot.window}, not ${window.window}`)
   if (touched > shot.at) throw new ScreenRefusal('stale_shot', `the user used window ${window.window} after shot ${shot.id}; look again`, { retryable: true, detail: { window: window.window } })
   if (shot.kind === 'window') {
-    if (shot.window !== window.window) throw new ScreenRefusal('bad_point', `shot ${shot.id} is of window ${shot.window}, not ${window.window}`)
     // Page pixels are not the pixels of a real window: the page starts below its toolbar. Never read one as the other.
     if (shot.page && window.window >= 0) throw new ScreenRefusal('bad_point', `shot ${shot.id} is of the page in window ${window.window}, not of the window itself; look at the window again`)
     // A shot of only part of the window starts that far into it.

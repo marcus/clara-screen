@@ -27,6 +27,8 @@ An `unavailable` error that carries `error.detail.reason` comes from a running h
 - Move or resize with `desktop_window` in global points. A display to the left can have negative X. Set `display` (CLI `--display main|secondary|id`) to center omitted axes and clamp placement to the visible work area.
 - For unlabeled controls, use `desktop_look` with a `crop` in window points. Target pixels in that returned image with `shot:<id>:x,y`. Never guess window coordinates. If `occluded: true`, macOS may have frozen the pixels. Use a fresh `desktop_ax` read instead.
 
+A `stale_shot` refusal means that after that look the window changed, you scrolled it, or its owner was seen using it. Look again and aim at the new image. No refusal does not mean the picture is current: the owner is seen only in a window you hold, for under a minute after your last act there, and never between two CLI commands. A picture is a moment: after a pause, or on content that moves by itself such as a live table or a feed, look again or target by name or ref. A bare `point:x,y` is in window points, never image pixels. One that fits only the image is refused as `bad_point` with the `shot:` spelling to send. When a result carries a `hint`, read it before the next act.
+
 ## Find a menu or status item
 
 On an app window, `desktop_ax` with `menubar: true` (CLI `--menubar`) reads the left-side main menu bar, including File and Edit.

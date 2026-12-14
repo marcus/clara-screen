@@ -182,6 +182,8 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   expect?: Expectation
 }
 export interface SessionActResult extends ActResult {
+  /** Advice, not a refusal: the act was sent as asked. Set when a bare point may have been read off a picture whose pixels are not window points. */
+  hint?: string
   matchedMenu?: string
   incidentalChange?: true
   verification?: Verification
@@ -304,6 +306,7 @@ const APP_NAME_BYTES = 255, APP_PATH_BYTES = 1024
 const SUGGESTION_LOOKUPS = 6
 const HELPER_LEASE_MS = 60_000
 const WINDOW_CACHE_MS = 1_500
+const USED_WINDOWS_MAX = 256
 
 /** Interactive elements of a page, one per line, in the shape of an AX read. */
 const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
@@ -525,7 +528,8 @@ function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
 }
 
 type LeaveForeground = () => Promise<boolean | undefined>
-interface ForegroundHold { depth: number; owned?: Lease }
+/** One batch of a caller: the foreground lease it took, and the pictures taken while it runs. */
+interface ForegroundHold { depth: number; looks: Set<string>; owned?: Lease }
 
 /** The helper answered the initial focus act but could not focus the target. */
 export class InitialFocusRefusal extends ScreenRefusal {
@@ -563,11 +567,19 @@ export class DesktopSession {
   private entered = new WeakMap<LeaveForeground, Lease>()
   private windowCache = new Map<number, { info: WindowInfo; at: number }>()
   private lastUserInput?: number
+  /**
+   * When the owner last used a window, as far as the helper said: a click, a scroll, a key, or the pointer over it
+   * while an agent holds the foreground. A picture from before then is stale. The helper reports this only for a
+   * window some agent holds, and only while this session is connected.
+   */
+  private usedAt = new Map<number, number>()
   private watchingSince?: number
   private unsubscribe?: () => void
   private sensitive: Set<string>
-  /** Callers inside `withForegroundHold`: how deep, and whether the hold took the foreground lease and so gives it back. */
+  /** Callers inside `withForegroundHold`: how deep, the pictures taken meanwhile, and whether the hold took the foreground lease and so gives it back. */
   private foregroundHolds = new Map<string, ForegroundHold>()
+  /** Caller and window pairs that were told a bare point may be a pixel of a picture. Said once each. */
+  private hintedFor = new Set<string>()
 
   constructor(options: SessionOptions) {
     this.options = options
@@ -592,7 +604,14 @@ export class DesktopSession {
       if (options.systemChrome !== undefined) helper.systemChrome = options.systemChrome
       else if (!this.policy.systemChrome) helper.systemChrome = false
       this.unsubscribe = helper.port.onEvent(event => {
-        if (event.event === 'user_input') this.lastUserInput = this.now()
+        if (event.event === 'user_input') {
+          this.lastUserInput = this.now()
+          if (typeof event.window === 'number') {
+            this.usedAt.delete(event.window)
+            this.usedAt.set(event.window, this.lastUserInput)
+            if (this.usedAt.size > USED_WINDOWS_MAX) this.usedAt.delete(this.usedAt.keys().next().value!)
+          }
+        }
         if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
         // The person's stop. The helper has dropped these leases. Kept here, they would be announced again.
         if (event.event === 'agent_stop' && typeof event.agent === 'string') { this.stoppedCallers.add(event.agent); this.leases.endCaller(event.agent, 'stopped') }
@@ -636,7 +655,7 @@ export class DesktopSession {
   }
 
   /** Policy says yes, or this throws the refusal. `approvedEarlier` is one intent's memory of what a person said yes to, so each class is asked about once. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>): Promise<void> {
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>, beforeAsking?: () => void): Promise<void> {
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
@@ -645,7 +664,7 @@ export class DesktopSession {
       await sleep(Math.max(0, this.idleMs - (this.now() - this.watchingSince!)))
     }
     const userActive = this.userActive()
-    const decision = await this.policy.authorize({
+    const request = {
       caller, actionClass,
       ...(approvedEarlier ? { approvedEarlier } : {}),
       ...(info?.bundle ? { bundle: info.bundle } : {}),
@@ -654,7 +673,9 @@ export class DesktopSession {
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
-    })
+    }
+    if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
+    const decision = await this.policy.authorize(request)
     if (decision.effect === 'allow') return
     const refusal = refusalFor(decision)
     // An act refused on one of the system's own prompts names it: the prompt is why the act was sensitive, and it is a person's to answer.
@@ -1299,7 +1320,7 @@ export class DesktopSession {
    */
   async withForegroundHold<T>(caller: Caller, fn: (beforeStep: () => Promise<void>, tookFocus: boolean | null) => Promise<T>,
                               onHandback?: (restored: boolean) => void, focusWindow?: number): Promise<T> {
-    const hold: ForegroundHold = this.foregroundHolds.get(caller.id) ?? { depth: 0 }
+    const hold: ForegroundHold = this.foregroundHolds.get(caller.id) ?? { depth: 0, looks: new Set() }
     this.foregroundHolds.set(caller.id, hold)
     hold.depth += 1
     try {
@@ -1357,6 +1378,8 @@ export class DesktopSession {
     const page = this.registry.cdpFor(options.window)
     let result: LookResult, shot: Shot
     let edgeMax: number | undefined, clamped: boolean | undefined, cropped: Frame | undefined
+    // The picture is as old as the request for it: input that arrives while it is taken counts as after it.
+    const at = this.now()
     if (page && (options.window < 0 || !this.registry.helper)) {
       const [jpeg, view] = await Promise.all([page.screenshot({ format: 'jpeg', quality: Math.round((options.quality ?? 0.85) * 100) }), page.viewport()])
       const dir = this.options.shotDir ?? join(tmpdir(), 'clara-screen-shots')
@@ -1365,7 +1388,7 @@ export class DesktopSession {
       await writeFile(path, jpeg)
       const size = { width: Math.round(view.width * view.scale), height: Math.round(view.height * view.scale) }
       const frame = { x: 0, y: 0, width: view.width, height: view.height }
-      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at: this.now(), path, page: true }
+      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at, path, page: true }
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
@@ -1374,7 +1397,7 @@ export class DesktopSession {
       if (reply.clamped !== undefined) clamped = reply.clamped
       if (reply.rect) cropped = reply.rect
       shot = {
-        id, caller: caller.id, kind: 'window', window: options.window, frame: reply.frame, scale: reply.scale, size: reply.size, at: this.now(), path: reply.path,
+        id, caller: caller.id, kind: 'window', window: options.window, frame: reply.frame, scale: reply.scale, size: reply.size, at, path: reply.path,
         ...(reply.windowFrame ? { windowFrame: reply.windowFrame } : {}), ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
       }
       result = { shot: id, path: reply.path, size: reply.size, scale: reply.scale, window: options.window, ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.ax ? { ax: reply.ax } : {}) }
@@ -1390,6 +1413,7 @@ export class DesktopSession {
     }
     if (options.crop) result.crop = { requested: options.crop, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
     this.shots.add(shot)
+    this.foregroundHolds.get(caller.id)?.looks.add(id)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
     return result
   }
@@ -1651,17 +1675,87 @@ export class DesktopSession {
     return helper
   }
 
-  /** A shot pixel as a point in the window; refs and window points pass through. */
-  private target(input: PointInput, info: WindowInfo): ActTarget {
-    if (!isObject(input) || !('ref' in input || 'point' in input || 'shot' in input)) throw new ScreenRefusal('bad_request', 'a target is {ref}, {point: {x, y}} or {shot, x, y}')
-    if (!isShotPoint(input)) return input
-    return { point: windowPoint(this.shots.get(input.shot), input, info, 0, info.generation) }
+  /**
+   * A pixel of an earlier look as a point in the window as it is now, for input that will be sent there. Refused as
+   * stale when the window changed since the picture, when its owner used it since as far as the helper said, and when
+   * a scroll sent through this tool moved its content since. That last one is certain: it waits for no report.
+   */
+  private pixel(p: ShotPoint, info: WindowInfo, caller: Caller): Point {
+    const shot = this.shots.get(p.shot)
+    const point = windowPoint(shot, p, info, this.usedAt.get(info.window), info.generation)
+    if (shot.scrolled !== undefined) {
+      const whose = shot.scrolled === caller.id ? 'your own scroll' : 'a scroll by another caller'
+      throw new ScreenRefusal('stale_shot', `${whose} moved the content of window ${info.window} after shot ${shot.id}; look again`, { retryable: true, detail: { window: info.window, reason: 'scrolled' } })
+    }
+    return point
   }
 
-  private spec(input: TargetInput, info: WindowInfo): TargetInput {
-    if (typeof input !== 'object' || input === null || !input.shotPoint) return input
+  /** A shot pixel as a point in the window; refs and window points pass through. */
+  private target(input: PointInput, info: WindowInfo, caller: Caller): ActTarget {
+    if (!isObject(input) || !('ref' in input || 'point' in input || 'shot' in input)) throw new ScreenRefusal('bad_request', 'a target is {ref}, {point: {x, y}} or {shot, x, y}')
+    if (isShotPoint(input)) return { point: this.pixel(input, info, caller) }
+    if ('point' in input) this.notAPixel(input.point, info, caller)
+    return input
+  }
+
+  private spec(input: TargetInput, info: WindowInfo, caller: Caller): TargetInput {
+    if (typeof input !== 'object' || input === null) return input
+    if (!input.shotPoint) {
+      // A point that is all the target says is judged. One given beside a name or a ref is only what a route falls back on.
+      if (input.point && Object.keys(input).every(k => k === 'point')) this.notAPixel(input.point, info, caller)
+      return input
+    }
     const { shotPoint, ...rest } = input
-    return { ...rest, point: windowPoint(this.shots.get(shotPoint.shot), shotPoint, info, 0, info.generation) } satisfies TargetSpec
+    return { ...rest, point: this.pixel(shotPoint, info, caller) } satisfies TargetSpec
+  }
+
+  /**
+   * The picture a bare point may have been read off: the caller's newest of the window, when its pixels are not
+   * window points (it is scaled, or a crop) and the point is inside it. Not a picture taken inside the batch that is
+   * running: a point planned in one batch with the look was written before the picture existed.
+   */
+  private readOff(caller: Caller, info: WindowInfo, point: Point): { shot: Shot; how: string } | undefined {
+    const shot = this.shots.newest(caller.id, info.window)
+    if (!shot || !(point.x >= 0 && point.y >= 0 && point.x <= shot.size.width && point.y <= shot.size.height)) return undefined
+    const whole = shot.windowFrame ?? shot.frame, short = (n: number): number => Math.round(n * 100) / 100
+    const x = short(shot.frame.x - whole.x), y = short(shot.frame.y - whole.y), scale = short(shot.scale)
+    if (scale === 1 && !x && !y) return undefined
+    if (this.foregroundHolds.get(caller.id)?.looks.has(shot.id)) return undefined
+    return { shot, how: [x || y ? `starts ${x},${y} into the window` : '', scale !== 1 ? `has ${scale} pixels a point` : ''].filter(Boolean).join(' and ') }
+  }
+
+  /**
+   * A bare point is in window points. One that lies outside the window and inside the caller's last picture of it
+   * can only have been read off that picture, so it is refused with the way to send a pixel, every time. Any other
+   * point outside the window is left to the helper, as before.
+   */
+  private notAPixel(point: unknown, info: WindowInfo, caller: Caller): void {
+    if (!isObject(point) || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return
+    const p = point as unknown as Point
+    if (p.x <= info.frame.width && p.y <= info.frame.height) return
+    const read = this.readOff(caller, info, p)
+    if (!read) return
+    const { id, size } = read.shot
+    throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} is outside window ${info.window}, which is ${info.frame.width}x${info.frame.height} points. The numbers fit your last look at it, ${id} (${size.width}x${size.height} pixels): for a pixel of that picture write shot:${id}:${p.x},${p.y}`, { detail: { window: info.window, shot: id } })
+  }
+
+  /**
+   * A bare point inside both the window and the caller's last picture of it may be either: a window point, as it was
+   * sent, or a pixel read off the picture. Say both readings once for that caller and window, on a result of input
+   * that was delivered. A point that came out of an element's frame is in window points and looks the same from
+   * here, so once is the bound.
+   */
+  private pointHint(caller: Caller, info: WindowInfo, inputs: unknown[]): string | undefined {
+    const key = `${caller.id}\n${info.window}`
+    if (this.hintedFor.has(key)) return undefined
+    const point = inputs.map(t => isObject(t) && !('shot' in t) && !('shotPoint' in t) ? t.point : undefined).find((p): p is Point => isObject(p) && Number.isFinite(p.x) && Number.isFinite(p.y))
+    const read = point && this.readOff(caller, info, point)
+    // `hinted` is the same fact carried from picture to picture, for a caller whose every command is a new process.
+    if (!read || read.shot.hinted) return undefined
+    this.hintedFor.add(key)
+    if (this.hintedFor.size > USED_WINDOWS_MAX) this.hintedFor.delete(this.hintedFor.values().next().value!)
+    this.shots.noteHint(read.shot)
+    return `point ${point.x},${point.y} was sent as window points. If the numbers were read off your last look at this window, they are pixels of that picture, which ${read.how}: write shot:${read.shot.id}:${point.x},${point.y} for that`
   }
 
   /**
@@ -1676,11 +1770,26 @@ export class DesktopSession {
     const actionClass = this.actClass(info, foreground, sensitive)
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
     const guarded = this.policy.requiresFacts
+    // What this act aims by is settled before a person is asked, and the pictures among it are checked again each
+    // time something was waited for: the answer, the window's lease, the foreground. What the owner did to the
+    // window meanwhile makes them stale.
+    const aims = [target, to, ...(path ?? [])].filter((t): t is PointInput => isObject(t) && ('shot' in t || 'point' in t))
+    const stillGood = (): void => { for (const aim of aims) this.target(aim, info, caller) }
     if (guarded) {
       this.preflight(caller, info, foreground, sensitive)
       if (method === 'cdp' || info.window < 0) this.unsupportedTarget()
       await this.authorize(caller, 'observe.ax', info)
-    } else await this.authorize(caller, actionClass, info, describe)
+    } else {
+      // A picture that went stale, or a point that is a pixel of one, is refused before a person is asked to approve the click.
+      await this.authorize(caller, actionClass, info, describe, undefined, undefined, () => {
+        try {
+          stillGood()
+        } catch (error) {
+          this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
+          throw error
+        }
+      })
+    }
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
@@ -1701,29 +1810,37 @@ export class DesktopSession {
         }
         resolved = { ref: tree.uniqueRef }
         rest.generation ??= tree.generation
-      } else if (target) resolved = this.target(target, info)
+      } else if (target) resolved = this.target(target, info, caller)
       const points = {
         ...(resolved ? { target: resolved } : {}),
-        ...(to ? { to: this.target(to, info) } : {}),
-        ...(path ? { path: path.map(p => this.target(p, info)) } : {}),
+        ...(to ? { to: this.target(to, info, caller) } : {}),
+        ...(path ? { path: path.map(p => this.target(p, info, caller)) } : {}),
       }
       const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
       if (foreground && !guarded) leave = await this.enterForeground(caller, describe)
+      // The helper may have asked the owner for the foreground, and a postcondition may have read the window first.
+      if (!guarded) stillGood()
       const checked = guarded ? guardedHelper(this.requireHelper(), info, async facts => {
         await this.authorizeTarget(caller, info, facts, foreground, sensitive)
         await this.announce(lease)
         if (foreground) leave = await this.enterForeground(caller, facts.act)
+        stillGood()
       }) : undefined
       const page = this.registry.cdpFor(request.window)
+      // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.
+      const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       try {
         result = method === 'cdp' || (page && request.window < 0)
           ? await this.actOnPage(caller, info, { ...rest, ...points })
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
-        if (!verify || !(error instanceof ScreenRefusal) || !['timeout', 'unavailable'].includes(error.code)) throw error
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
+        const lost = error instanceof ScreenRefusal && ['timeout', 'unavailable'].includes(error.code)
+        if (lost && scrolls) this.shots.noteScroll(request.window, caller.id)
+        if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
       }
+      if (scrolls && !result.error && !result.blockedBy) this.shots.noteScroll(request.window, caller.id)
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }
@@ -1739,6 +1856,8 @@ export class DesktopSession {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
         if (typeof menu === 'string') result.matchedMenu = menu
       }
+      const hint = this.pointHint(caller, info, [target, to, ...(path ?? [])])
+      if (hint) result.hint = hint
       this.leases.touch(request.window)
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: actAudit(request, guarded, result) })
       return result
@@ -1888,7 +2007,7 @@ export class DesktopSession {
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
       const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }))
       if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
-      routed = this.withPoints(intent, info)
+      routed = this.withPoints(intent, info, caller)
       lease = await this.lease(caller, intent.window)
       if (intent.expect !== undefined) verify = await this.prepareVerification(caller, info, intent.expect, 'target' in intent ? intent.target : undefined, approved)
     } catch (error) {
@@ -1907,21 +2026,26 @@ export class DesktopSession {
     // What a person is asked about a route that takes the front. The rule that asks and the class can be the same as
     // for the background routes, so the words say what is new. A menu path is walked through accessibility there too.
     const describeInFront = `${describe}, brought to the front${intent.verb === 'menu' ? '' : ', with the real pointer or keyboard'}`
+    const stillGood = (): void => { this.withPoints(intent, info, caller) }
     const allow = (actionClass: ActionClass) => this.authorize(caller, actionClass, info, undefined, undefined, approved)
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       pageFrame: () => this.pageFrame(caller, info),
+      scrolled: () => { this.shots.noteScroll(intent.window, caller.id) },
       gate: async step => {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
         if (guarded) this.preflight(caller, info, foreground)
         if (step.startsWith('vla')) await allow('observe.pixels')
         else if (step !== 'cdp') await allow('observe.ax')
-        if (!guarded) await this.authorize(caller, this.actClass(info, foreground), info, foreground ? describeInFront : describe, undefined, foreground ? approvedInFront : approved)
+        if (!guarded) await this.authorize(caller, this.actClass(info, foreground), info, foreground ? describeInFront : describe, undefined, foreground ? approvedInFront : approved, stillGood)
+        if (!guarded) stillGood()
         await this.announce(lease)
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
         const leave = guarded ? undefined : await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
+        // The helper may have asked the owner for the foreground. A picture that went stale meanwhile gives it back.
+        try { stillGood() } catch (error) { ctx.foregroundLease = undefined; await leave?.(); throw error }
         return async receipt => {
           ctx.foregroundLease = undefined
           foregroundUsed = this.foregroundOf(leave ?? guardedLeave) ?? foregroundUsed
@@ -1949,9 +2073,14 @@ export class DesktopSession {
         if (routeForeground && !guardedLeave) {
           guardedLeave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
         }
+        stillGood()
       }),
     }), { now: this.options.now }) : this.router
     const result = await router.run(routed, ctx)
+    // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
+    const aims = intent as { target?: unknown; from?: unknown; to?: unknown; container?: unknown }
+    const hint = result.ok ? this.pointHint(caller, info, [aims.target, aims.from, aims.to, aims.container]) : undefined
+    if (hint) result.hint = hint
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
       const blocker = await this.blockerNow(intent.window)
@@ -1971,11 +2100,11 @@ export class DesktopSession {
     return result
   }
 
-  private withPoints(intent: Intent, info: WindowInfo): Intent {
+  private withPoints(intent: Intent, info: WindowInfo, caller: Caller): Intent {
     switch (intent.verb) {
-      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info) }
-      case 'drag': return { ...intent, from: this.spec(intent.from, info), to: this.spec(intent.to, info) }
-      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info) } : intent
+      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info, caller) }
+      case 'drag': return { ...intent, from: this.spec(intent.from, info, caller), to: this.spec(intent.to, info, caller) }
+      case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info, caller) } : intent
       default: return intent
     }
   }

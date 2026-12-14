@@ -245,7 +245,8 @@ const shot = (over: Partial<Shot> = {}): Shot => ({ id: 's1', caller: 'a', kind:
 const win = { window: 7, frame: { x: 100, y: 50, width: 400, height: 300 } }
 
 test('Shots stores, refuses unknown ids, caps its size and prunes by age', () => {
-  const shots = new Shots({ max: 2, keepMs: 100 })
+  let now = 95
+  const shots = new Shots({ max: 2, keepMs: 100, now: () => now })
   shots.add(shot({ id: 'a', at: 0 }))
   shots.add(shot({ id: 'b', at: 50 }))
   shots.add(shot({ id: 'c', at: 90 }))
@@ -256,6 +257,57 @@ test('Shots stores, refuses unknown ids, caps its size and prunes by age', () =>
   shots.prune(151)
   assert.throws(() => shots.get('b'), refused('no_shot'))
   assert.equal(shots.get('c').id, 'c')
+})
+
+test('a picture past its age is gone by its id as it is for newest, and the next look sweeps it, with nobody calling prune', () => {
+  let now = 1_000
+  const shots = new Shots({ keepMs: 100, now: () => now })
+  shots.add(shot({ id: 'early', at: 1_000 }))
+  shots.add(shot({ id: 'late', at: 1_060 }))
+  now = 1_100
+  assert.deepEqual([shots.get('early').id, shots.newest('a', 7)?.id, shots.size], ['early', 'late', 2])
+  // One rule for both: at 101 ms the early one cannot be aimed by, and it is not kept for later.
+  now = 1_101
+  assert.throws(() => shots.get('early'), refused('no_shot'))
+  assert.deepEqual([shots.newest('a', 7)?.id, shots.get('late').id, shots.size], ['late', 'late', 1])
+  // A long-lived process does not collect them: each new picture drops the ones that expired.
+  now = 5_000
+  assert.equal(shots.size, 1)
+  shots.add(shot({ id: 'now', at: 5_000 }))
+  assert.equal(shots.size, 1)
+  assert.throws(() => shots.get('late'), refused('no_shot'))
+})
+
+test('the newest picture a caller took of a window is found by time, among live window shots of that caller', () => {
+  let now = 1_000
+  const shots = new Shots({ keepMs: 100, now: () => now })
+  assert.equal(shots.newest('a', 7), undefined)
+  shots.add(shot({ id: 'newer', at: 960 }))
+  shots.add(shot({ id: 'older', at: 950 }))
+  shots.add(shot({ id: 'theirs', caller: 'b', at: 990 }))
+  shots.add(shot({ id: 'elsewhere', window: 8, at: 990 }))
+  shots.add(shot({ id: 'screen', kind: 'display', display: 1, at: 990 }))
+  assert.deepEqual([shots.newest('a', 7)?.id, shots.newest('b', 7)?.id, shots.newest('a', 8)?.id, shots.newest('a', 9)], ['newer', 'theirs', 'elsewhere', undefined])
+  // What the caller was told about a picture stays on it.
+  shots.noteHint(shots.get('newer'))
+  assert.equal(shots.newest('a', 7)?.hinted, true)
+  // A picture that has expired is nobody's newest.
+  now = 1_055
+  assert.deepEqual([shots.newest('a', 7)?.id, shots.newest('b', 7)?.id], ['newer', 'theirs'])
+  now = 1_061
+  assert.deepEqual([shots.newest('a', 7), shots.newest('b', 7)?.id], [undefined, 'theirs'])
+})
+
+test('a scroll marks the window shots of its window as showing content that has moved, and no other picture', () => {
+  const shots = new Shots({ now: () => 1_000 })
+  for (const s of [shot({ id: 'mine' }), shot({ id: 'theirs', caller: 'b' }), shot({ id: 'elsewhere', window: 8 }), shot({ id: 'screen', kind: 'display', display: 1, window: undefined })]) shots.add(s)
+  shots.noteScroll(7, 'a')
+  assert.deepEqual(['mine', 'theirs', 'elsewhere', 'screen'].map(id => shots.get(id).scrolled), ['a', 'a', undefined, undefined])
+  // The first scroll after a picture is the one it names, and a picture taken after a scroll is not marked by it.
+  shots.add(shot({ id: 'after' }))
+  assert.equal(shots.get('after').scrolled, undefined)
+  shots.noteScroll(7, 'b')
+  assert.deepEqual([shots.get('mine').scrolled, shots.get('after').scrolled], ['a', 'b'])
 })
 
 test('a window shot maps pixels to window points and survives a move', () => {
@@ -275,6 +327,8 @@ test('stale and mismatched shots are refused', () => {
   assert.throws(() => windowPoint(shot({ generation: 1 }), p, win, 0, 2), refused('stale_shot'))
   assert.throws(() => windowPoint(shot(), p, win, 1_001), refused('stale_shot'))
   assert.throws(() => windowPoint(shot(), p, { ...win, window: 8 }), refused('bad_point'))
+  // A picture of another window is the wrong picture, not a stale one, even when this window was used since.
+  assert.throws(() => windowPoint(shot(), p, { ...win, window: 8 }, 1_001), refused('bad_point'))
   assert.deepEqual(windowPoint(shot({ generation: 1 }), p, win, 1_000, 1), { x: 5, y: 5 })
 })
 

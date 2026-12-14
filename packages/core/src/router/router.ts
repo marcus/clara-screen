@@ -57,8 +57,9 @@ interface Route {
 /**
  * Refusals that no other route gets around. `bad_request` is the request itself being wrong, and `user_denied` is a
  * person saying no to the foreground: neither is a reason to try harder, least of all with the real pointer.
+ * `stale_shot` is a picture no route can aim by any more, and another route would only ask a person about it again.
  */
-const TERMINAL: ReadonlySet<string> = new Set(['hidden_app', 'look_only', 'locked', 'stopped', 'no_window', 'minimized', 'bad_request', 'user_denied'])
+const TERMINAL: ReadonlySet<string> = new Set(['hidden_app', 'look_only', 'locked', 'stopped', 'no_window', 'minimized', 'bad_request', 'user_denied', 'stale_shot'])
 const STRATEGY_STEPS: Readonly<Record<Exclude<Strategy, 'auto'>, readonly RouteStep[]>> = {
   ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], event: ['window_event'], foreground: ['foreground'],
 }
@@ -632,6 +633,7 @@ export class IntentRouter {
           if (steps === maxSteps) break
           const result = await backend!.scroll(window, point, 0, sign * (intent.step ?? 5), lease)
           if (result.blockedBy) return this.acted(result)
+          ctx.scrolled?.()
           await this.sleep(settle)
           const after = (await r.ax!.tree({ window, fresh: true, maxBytes: 8 * 1024 })).text
           still = after === before ? still + 1 : 0
@@ -651,6 +653,7 @@ export class IntentRouter {
         if (state.visible) return ok({ found: true, steps })
         if (steps === maxSteps || !wheel) break
         await cdp.wheel(state.x, state.y, 0, px)
+        ctx.scrolled?.()
         await this.sleep(settle)
         const after = await cdp.textState(targetText, container?.selector)
         still = after.scrollTop === state.scrollTop ? still + 1 : 0
@@ -671,7 +674,9 @@ export class IntentRouter {
         run: async () => {
           const node = await r.ax!.find(window, { text: targetText })
           if (!node) return notFound(`"${targetText}" in the accessibility tree`)
-          return this.acted(await r.ax!.scrollTo(window, node.ref, ctx.lease), { found: true, steps: 0, ref: node.ref })
+          const shown = await r.ax!.scrollTo(window, node.ref, ctx.lease)
+          if (!shown.blockedBy) ctx.scrolled?.()
+          return this.acted(shown, { found: true, steps: 0, ref: node.ref })
         },
       },
       cdp: { step: 'cdp', skip: () => this.noCdp(window), run: () => cdpLoop(r.cdpFor(window)!, true) },
@@ -683,6 +688,8 @@ export class IntentRouter {
         run: async () => {
           const cdp = r.cdpFor(window)
           const run = await this.vlaRun(await this.surfaceFor(intent, cdp ? 'cdp' : 'event', ctx), [intent.hint ?? `Scroll ${intent.direction ?? 'down'} until "${targetText}" is visible`], intent, 'status')
+          // The model was asked to scroll: whatever it reports, the content may be somewhere else now.
+          ctx.scrolled?.()
           if (run.results.some(r => r.partialDelivery)) return this.vlaOutcome(run)
           const seen = cdp ? (await cdpLoop(cdp, false)).ok : await visibleInAx()
           return seen ? ok({ found: true, vla: run.results }) : fail('not_found', `the pointer model stopped (${run.results.at(-1)?.outcome ?? 'no result'}) and "${targetText}" is not visible`, { detail: { vla: run.results } })

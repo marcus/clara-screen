@@ -105,6 +105,8 @@ export interface IntentResult {
   /** Why it failed: the last attempt's refusal, or why there was nothing to attempt. */
   error?: RouteError
   detail?: RouteDetail
+  /** Advice on an intent that was carried out as asked: a bare point may have been read off a picture whose pixels are not window points. */
+  hint?: string
 }
 
 /** What a host wraps around each attempt. DesktopSession supplies policy and leases here. */
@@ -123,4 +125,6 @@ export interface RouteContext {
    * a host that guards reads of the tree checks the caller here.
    */
   pageFrame?(): Promise<PageFrame | undefined>
+  /** Told each time a scroll_until route has scrolled the window, so a host can retire what it knew about where things were. */
+  scrolled?(): void
 }

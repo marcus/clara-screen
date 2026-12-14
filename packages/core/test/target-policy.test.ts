@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { CapabilityRegistry } from '../src/capabilities/registry.ts'
 import { DesktopSession } from '../src/router/session.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
-import type { ApprovalRequest, AuditEntry, Effect, HelperPort, TargetFacts, PolicyConfig } from '../src/index.ts'
+import type { ApprovalRequest, AuditEntry, Effect, HelperEvent, HelperPort, TargetFacts, PolicyConfig } from '../src/index.ts'
 
 const caller = { id: 'fixture', name: 'Test' }
 const press = { window: 1, act: 'press', target: { ref: 'e1' } } as const
@@ -13,10 +13,11 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     ref: 'e1', label: 'Send', generation: 1, missing: false, secure: false, host: 'example.test', approvals: [] as ApprovalRequest[],
     classified: [] as TargetFacts[], audit: [] as AuditEntry[], trail: [] as AuditEntry[], change: () => {},
     reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[],
+    emit: (_event: HelperEvent): void => {},
   }
   const helper: HelperPort = {
     state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true } }),
-    onEvent: () => () => {},
+    onEvent: listener => { state.emit = listener; return () => {} },
     async request(op, fields = {}) {
       const window = { window: 1, pid: 2, bundle, frame: { x: 0, y: 0, width: 100, height: 80 } }
       if (op === 'window_info') return { window }
@@ -235,6 +236,38 @@ test('point labels and a sensitive classification reach the approval handler', a
   assert.equal(f.approvals[0]?.actionClass, 'act.sensitive')
   assert.deepEqual(f.approvals[0]?.facts?.pointLabels, ['Envelope', 'Send'])
   assert.equal(f.acts.length, 1)
+  await f.session.close()
+})
+
+test('a click in picture pixels is described, approved and sent at one window point, and a stale picture is refused before describe', async () => {
+  const f = fixture('act.sensitive')
+  // A picture of the 100 by 80 point window at 2 pixels a point, as a look would have recorded it a second ago.
+  f.session.shots.add({ id: 'shot_a', caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 1_000 })
+  const click = { window: 1, act: 'click', target: { shot: 'shot_a', x: 50, y: 40 } } as const
+  await f.session.act(caller, click)
+  // The pixel became a window point once, before the facts were read: the facts, the approval and the click are about that point.
+  const point = { point: { x: 25, y: 20 } }
+  assert.deepEqual(f.reads.map(r => r.target), [point, point])
+  assert.deepEqual([f.approvals.length, f.approvals[0]?.facts?.pointLabels, f.acts.map(a => a.target)], [1, ['Envelope', 'Send'], [point]])
+  // The owner uses the window. The picture is refused before anything is described, so nobody is asked about a click that cannot be sent.
+  f.emit({ event: 'user_input', kind: 'scroll', window: 1, pid: 2 })
+  await assert.rejects(f.session.act(caller, click), { code: 'stale_shot' })
+  assert.deepEqual([f.reads.length, f.approvals.length, f.acts.length], [2, 1, 1])
+  // A window point is not the picture's, and goes through as before.
+  await f.session.act(caller, { window: 1, act: 'click', target: point })
+  assert.deepEqual([f.reads.length, f.approvals.length, f.acts.length], [4, 2, 2])
+  // The owner uses the window while the approval is up. The yes was for a picture that no longer holds: nothing is sent.
+  // A new picture, taken after his earlier input and a moment before the next.
+  await new Promise(r => setTimeout(r, 5))
+  f.session.shots.add({ id: 'shot_b', caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 2 })
+  f.change = () => f.emit({ event: 'user_input', kind: 'scroll', window: 1, pid: 2 })
+  await assert.rejects(f.session.act(caller, { ...click, target: { shot: 'shot_b', x: 50, y: 40 } }), { code: 'stale_shot' })
+  assert.deepEqual([f.approvals.length, f.acts.length], [3, 2])
+  // An intent is held to the same, and tries no other route with that picture.
+  await new Promise(r => setTimeout(r, 5))
+  f.session.shots.add({ id: 'shot_c', caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 2 })
+  const intent = await f.session.intent(caller, { verb: 'click', window: 1, target: { shotPoint: { shot: 'shot_c', x: 50, y: 40 } } })
+  assert.deepEqual([intent.ok, intent.error?.code, intent.attempts.length, f.approvals.length, f.acts.length], [false, 'stale_shot', 1, 4, 2])
   await f.session.close()
 })
 

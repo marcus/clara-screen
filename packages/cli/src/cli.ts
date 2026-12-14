@@ -100,6 +100,10 @@ Commands
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
 For a unique fresh AX match use --target "name:Go Back" or --target '{"exactName":"Go Back","role":"button"}'.
+point:x,y is in window points and shot:<id>:x,y in the pixels of that look: they differ on a retina display and in a
+crop. A shot is refused as stale_shot once its window changed, you scrolled it, or its owner was seen using it: look
+again. No refusal does not prove the picture is current. The owner is seen only in a window you hold, for 20 to 60 s
+after your last act there, and never between two commands.
 
 Options
   --socket <path|off>     helper socket (CLARA_SCREEN_SOCKET); off for a host with no helper
