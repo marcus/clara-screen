@@ -2,7 +2,8 @@
  * Every screenshot gets a shot id, and points come back in that image's pixels. Core maps them to the window's own
  * points from the scale and frame it recorded, so the agent never does arithmetic. A window shot stays valid when
  * the window moves; one taken before a resize, or before the user touched the window, is refused as stale.
- * A caller who sends a bare point after a look whose pixels are not window points is told so once (`hinted`).
+ * A caller who sends a bare point after a look whose pixels are not window points is told so once for that window
+ * (`hinted`).
  * A scroll sent through this tool marks the pictures of its window (`scrolled`): their content has moved.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -30,7 +31,10 @@ export interface Shot {
   size: Size
   at: number
   path?: string
-  /** The caller has been told that a bare point is not a pixel of this picture. Said once, also across processes. */
+  /**
+   * The caller has been told that a bare point may be a pixel of its picture of this window. Said once for a caller
+   * and window: the next picture of the window inherits it, also in a later process.
+   */
   hinted?: true
   /** The id of a caller whose scroll, sent through this tool, moved the window's content after this picture was taken. */
   scrolled?: string
@@ -96,6 +100,8 @@ export class Shots {
   add(shot: Shot): Shot {
     // Each new picture sweeps the ones that expired, so a process that lives long does not collect them.
     this.prune(this.clock())
+    // What a caller was told about its pictures of a window goes on to its next picture of it.
+    if (shot.kind === 'window' && shot.window !== undefined && this.newest(shot.caller, shot.window)?.hinted) shot.hinted = true
     this.shots.delete(shot.id)
     this.shots.set(shot.id, shot)
     while (this.shots.size > this.max) this.shots.delete(this.shots.keys().next().value!)
@@ -134,7 +140,7 @@ export class Shots {
     return shot
   }
 
-  /** The caller was given the hint about this picture. Kept in the file too, so the next process does not repeat it. */
+  /** The caller was given the hint about its pictures of this window. Kept in the file too, so the next process does not repeat it. */
   noteHint(shot: Shot): void {
     shot.hinted = true
     this.save(shot)

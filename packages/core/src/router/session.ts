@@ -336,7 +336,8 @@ function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined,
 }
 
 type LeaveForeground = () => Promise<boolean | undefined>
-interface ForegroundHold { depth: number; owned?: Lease }
+/** One batch of a caller: the foreground lease it took, and the pictures taken while it runs. */
+interface ForegroundHold { depth: number; looks: Set<string>; owned?: Lease }
 
 /** The helper answered the initial focus act but could not focus the target. */
 export class InitialFocusRefusal extends ScreenRefusal {
@@ -373,8 +374,10 @@ export class DesktopSession {
   private watchingSince?: number
   private unsubscribe?: () => void
   private sensitive: Set<string>
-  /** Callers inside `withForegroundHold`: how deep, and whether the hold took the foreground lease and so gives it back. */
+  /** Callers inside `withForegroundHold`: how deep, the pictures taken meanwhile, and whether the hold took the foreground lease and so gives it back. */
   private foregroundHolds = new Map<string, ForegroundHold>()
+  /** Caller and window pairs that were told a bare point may be a pixel of a picture. Said once each. */
+  private hintedFor = new Set<string>()
 
   constructor(options: SessionOptions) {
     this.options = options
@@ -859,7 +862,7 @@ export class DesktopSession {
    */
   async withForegroundHold<T>(caller: Caller, fn: (beforeStep: () => Promise<void>, tookFocus: boolean | null) => Promise<T>,
                               onHandback?: (restored: boolean) => void, focusWindow?: number): Promise<T> {
-    const hold: ForegroundHold = this.foregroundHolds.get(caller.id) ?? { depth: 0 }
+    const hold: ForegroundHold = this.foregroundHolds.get(caller.id) ?? { depth: 0, looks: new Set() }
     this.foregroundHolds.set(caller.id, hold)
     hold.depth += 1
     try {
@@ -949,6 +952,7 @@ export class DesktopSession {
     }
     if (options.crop) result.crop = { requested: options.crop, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
     this.shots.add(shot)
+    this.foregroundHolds.get(caller.id)?.looks.add(id)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
     return result
   }
@@ -1228,31 +1232,69 @@ export class DesktopSession {
   /** A shot pixel as a point in the window; refs and window points pass through. */
   private target(input: PointInput, info: WindowInfo, caller: Caller): ActTarget {
     if (!isObject(input) || !('ref' in input || 'point' in input || 'shot' in input)) throw new ScreenRefusal('bad_request', 'a target is {ref}, {point: {x, y}} or {shot, x, y}')
-    if (!isShotPoint(input)) return input
-    return { point: this.pixel(input, info, caller) }
+    if (isShotPoint(input)) return { point: this.pixel(input, info, caller) }
+    if ('point' in input) this.notAPixel(input.point, info, caller)
+    return input
   }
 
   private spec(input: TargetInput, info: WindowInfo, caller: Caller): TargetInput {
-    if (typeof input !== 'object' || input === null || !input.shotPoint) return input
+    if (typeof input !== 'object' || input === null) return input
+    if (!input.shotPoint) {
+      // A point that is all the target says is judged. One given beside a name or a ref is only what a route falls back on.
+      if (input.point && Object.keys(input).every(k => k === 'point')) this.notAPixel(input.point, info, caller)
+      return input
+    }
     const { shotPoint, ...rest } = input
     return { ...rest, point: this.pixel(shotPoint, info, caller) } satisfies TargetSpec
   }
 
   /**
-   * A bare point is in window points. When the caller's newest picture of the window has pixels that are not (it is
-   * scaled, or a crop), the numbers may have been read off it: say so once for that picture, on the result of an
-   * act that was sent as asked. A point past the picture's last pixel was not read off it.
+   * The picture a bare point may have been read off: the caller's newest of the window, when its pixels are not
+   * window points (it is scaled, or a crop) and the point is inside it. Not a picture taken inside the batch that is
+   * running: a point planned in one batch with the look was written before the picture existed.
    */
-  private pointHint(caller: Caller, info: WindowInfo, inputs: unknown[]): string | undefined {
-    const point = inputs.map(t => isObject(t) && !('shot' in t) && !('shotPoint' in t) ? t.point : undefined).find((p): p is Point => isObject(p) && Number.isFinite(p.x) && Number.isFinite(p.y))
-    const shot = point && this.shots.newest(caller.id, info.window)
-    if (!shot || shot.hinted) return undefined
+  private readOff(caller: Caller, info: WindowInfo, point: Point): { shot: Shot; how: string } | undefined {
+    const shot = this.shots.newest(caller.id, info.window)
+    if (!shot || !(point.x >= 0 && point.y >= 0 && point.x <= shot.size.width && point.y <= shot.size.height)) return undefined
     const whole = shot.windowFrame ?? shot.frame, short = (n: number): number => Math.round(n * 100) / 100
     const x = short(shot.frame.x - whole.x), y = short(shot.frame.y - whole.y), scale = short(shot.scale)
-    if ((scale === 1 && !x && !y) || point.x < 0 || point.y < 0 || point.x > shot.size.width || point.y > shot.size.height) return undefined
-    this.shots.noteHint(shot)
-    const how = [x || y ? `starts ${x},${y} into the window` : '', scale !== 1 ? `has ${scale} pixels a point` : ''].filter(Boolean).join(' and ')
-    return `point ${point.x},${point.y} was read as window points. The last look at this window, ${shot.id}, ${how}: for a pixel of that image use shot:${shot.id}:${point.x},${point.y}`
+    if (scale === 1 && !x && !y) return undefined
+    if (this.foregroundHolds.get(caller.id)?.looks.has(shot.id)) return undefined
+    return { shot, how: [x || y ? `starts ${x},${y} into the window` : '', scale !== 1 ? `has ${scale} pixels a point` : ''].filter(Boolean).join(' and ') }
+  }
+
+  /**
+   * A bare point is in window points. One that lies outside the window and inside the caller's last picture of it
+   * can only have been read off that picture, so it is refused with the way to send a pixel, every time. Any other
+   * point outside the window is left to the helper, as before.
+   */
+  private notAPixel(point: unknown, info: WindowInfo, caller: Caller): void {
+    if (!isObject(point) || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return
+    const p = point as unknown as Point
+    if (p.x <= info.frame.width && p.y <= info.frame.height) return
+    const read = this.readOff(caller, info, p)
+    if (!read) return
+    const { id, size } = read.shot
+    throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} is outside window ${info.window}, which is ${info.frame.width}x${info.frame.height} points. The numbers fit your last look at it, ${id} (${size.width}x${size.height} pixels): for a pixel of that picture write shot:${id}:${p.x},${p.y}`, { detail: { window: info.window, shot: id } })
+  }
+
+  /**
+   * A bare point inside both the window and the caller's last picture of it may be either: a window point, as it was
+   * sent, or a pixel read off the picture. Say both readings once for that caller and window, on a result of input
+   * that was delivered. A point that came out of an element's frame is in window points and looks the same from
+   * here, so once is the bound.
+   */
+  private pointHint(caller: Caller, info: WindowInfo, inputs: unknown[]): string | undefined {
+    const key = `${caller.id}\n${info.window}`
+    if (this.hintedFor.has(key)) return undefined
+    const point = inputs.map(t => isObject(t) && !('shot' in t) && !('shotPoint' in t) ? t.point : undefined).find((p): p is Point => isObject(p) && Number.isFinite(p.x) && Number.isFinite(p.y))
+    const read = point && this.readOff(caller, info, point)
+    // `hinted` is the same fact carried from picture to picture, for a caller whose every command is a new process.
+    if (!read || read.shot.hinted) return undefined
+    this.hintedFor.add(key)
+    if (this.hintedFor.size > USED_WINDOWS_MAX) this.hintedFor.delete(this.hintedFor.values().next().value!)
+    this.shots.noteHint(read.shot)
+    return `point ${point.x},${point.y} was sent as window points. If the numbers were read off your last look at this window, they are pixels of that picture, which ${read.how}: write shot:${read.shot.id}:${point.x},${point.y} for that`
   }
 
   /**
@@ -1267,16 +1309,17 @@ export class DesktopSession {
     const actionClass = this.actClass(info, foreground, sensitive)
     const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
     const guarded = this.policy.requiresFacts
-    // The pictures this act aims by are checked each time something was waited for: a person's answer, the window's
-    // lease, the foreground. What the owner did to the window meanwhile makes them stale.
-    const pictures = [target, to, ...(path ?? [])].filter((t): t is ShotPoint => isObject(t) && 'shot' in t)
-    const stillGood = (): void => { for (const aim of pictures) this.pixel(aim, info, caller) }
+    // What this act aims by is settled before a person is asked, and the pictures among it are checked again each
+    // time something was waited for: the answer, the window's lease, the foreground. What the owner did to the
+    // window meanwhile makes them stale.
+    const aims = [target, to, ...(path ?? [])].filter((t): t is PointInput => isObject(t) && ('shot' in t || 'point' in t))
+    const stillGood = (): void => { for (const aim of aims) this.target(aim, info, caller) }
     if (guarded) {
       this.preflight(caller, info, foreground, sensitive)
       if (method === 'cdp' || info.window < 0) this.unsupportedTarget()
       await this.authorize(caller, 'observe.ax', info)
     } else {
-      // A picture that went stale is refused before a person is asked to approve the click it aims.
+      // A picture that went stale, or a point that is a pixel of one, is refused before a person is asked to approve the click.
       await this.authorize(caller, actionClass, info, describe, undefined, () => {
         try {
           stillGood()
