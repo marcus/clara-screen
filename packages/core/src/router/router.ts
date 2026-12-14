@@ -542,6 +542,12 @@ export class IntentRouter {
         : { ok: false, code: 'unavailable', terminal: true, retryable: false, detail: { reason: 'value_mismatch', methodUsed: how, ref, expectedLength, actualLength },
             message: `${went}, and the field changed without holding it (${actualLength} characters now, ${expectedLength} sent). Input was dropped or the field altered it. Read the field before sending more input.` }
     }
+    /**
+     * With submit, the field holds the text after all and nothing was submitted: the helper refused to submit a
+     * field that did not hold it yet. Nothing is typed, and the same call again submits what the field holds.
+     */
+    const unsubmitted = (ref: string): Outcome => ({ ok: false, code: 'unavailable', terminal: true, retryable: true, detail: { reason: 'not_submitted', methodUsed: 'ax', ref },
+      message: 'The field holds the text now, later than its write was checked, and nothing was submitted. Send this set_field again: it submits what the field holds.' })
     // An act that carries the text, and the two refusals of it that end the intent. A repair inside the helper that
     // left other text in the field is refused as a mismatch, and typing on top of that text by another route would
     // make it worse. And text that may have been delivered would be in the field twice if another route typed it.
@@ -581,8 +587,8 @@ export class IntentRouter {
         // field is looked at once more, and typed into only if it still reads empty.
         if (ignored !== undefined && 'ref' in target) {
           const now = await r.ax?.fieldValue(window, target.ref)
-          // The write showed after all, so there is nothing to type.
-          if (now !== undefined && plain(now) === plain(text)) return ok({ ref: target.ref, effect: 'changed' })
+          // The write showed after all, so there is nothing to type. With submit that is not the whole intent.
+          if (now !== undefined && plain(now) === plain(text)) return intent.submit ? unsubmitted(target.ref) : ok({ ref: target.ref, effect: 'changed' })
           if (now === undefined) return unwritten('ax', target.ref, ignored, 'The field ignored the write and could not be read again before typing, so nothing was typed. Read the window, then send this set_field again.', true)
           // The write showed late and in another form, or somebody else is in the field. Nothing is typed.
           if (now !== '') return spent('ax', target.ref, ignored, now)
@@ -637,7 +643,8 @@ export class IntentRouter {
           return write.catch(async thrown => {
             if (thrown instanceof ScreenRefusal && thrown.detail?.helper === true && /did not accept the text/.test(thrown.message)) {
               const seen = await look(ref)
-              if (seen) ignored = seen.holds ? text : seen.value
+              if (seen?.holds) return unsubmitted(ref)
+              if (seen) ignored = seen.value
             }
             throw thrown
           })

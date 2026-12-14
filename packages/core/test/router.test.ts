@@ -453,8 +453,8 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
 
   // An approval can lie between the miss and the route that types, so that route looks at the field once more. `at`
   // is what the field shows from the fourth read on, after the three that found it empty.
-  const by = (at: (field: { value: string }) => void) => {
-    const made = wire(setup(), '', ignoresWrites)
+  const by = (at: (field: { value: string }) => void, on = ignoresWrites) => {
+    const made = wire(setup(), '', on)
     const read = made.desktop.request.bind(made.desktop)
     made.desktop.request = async (op, fields) => { if (op === 'ax_tree' && fields?.ref && made.reads() === 3) at(made.field); return read(op, fields) }
     return made
@@ -493,6 +493,19 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   const went = await blank.router.setField(MAIL, 'Subject', 'ferry times', { submit: true })
   assert.deepEqual([went.ok, went.backendUsed, blank.desktop.acts(), blank.desktop.of('act').at(-1)?.confirm, blank.field.value, blank.reads()],
     [true, 'window_event', ['set_value:ax', 'type:event'], true, 'ferry times', 4])
+  // The write shows after all, before the route that types: nothing is typed. Nothing was submitted either, so that
+  // is not ok. The same call again submits what the field holds.
+  const tardy = by(field => { field.value = 'ferry times' }, refusesToSubmit)
+  const held = await tardy.router.setField(MAIL, 'Subject', 'ferry times', { submit: true })
+  assert.deepEqual([held.ok, held.error?.code, held.error?.retryable, held.error?.detail, held.triedBackends, tardy.desktop.acts(), tardy.field.value],
+    [false, 'unavailable', true, { reason: 'not_submitted', methodUsed: 'ax', ref: 'e5' }, ['ax', 'window_event'], ['set_value:ax'], 'ferry times'])
+  assert.equal(held.error!.message, 'The field holds the text now, later than its write was checked, and nothing was submitted. Send this set_field again: it submits what the field holds.')
+  // The same when it shows at one of the looks that follow the helper's refusal: no route is asked to type.
+  const dawdles = wire(setup(), '', refusesToSubmit)
+  dawdles.router = new IntentRouter(dawdles.registry, { sleep: async ms => { dawdles.waits.push(ms); dawdles.field.value = 'ferry times' } })
+  const pending = await dawdles.router.setField(MAIL, 'Subject', 'ferry times', { submit: true })
+  assert.deepEqual([pending.ok, pending.error?.code, pending.error?.retryable, pending.error?.detail, pending.error?.message, pending.triedBackends, dawdles.desktop.acts()],
+    [false, 'unavailable', true, held.error?.detail, held.error?.message, ['ax'], ['set_value:ax']])
 
   // Text that went out and is not in the field ends the intent: no other route types on top of it. The code does not
   // say that nothing happened, and the same call is not to be sent again, since what it sent would land on top. The
