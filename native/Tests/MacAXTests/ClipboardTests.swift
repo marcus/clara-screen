@@ -217,6 +217,29 @@ final class ClipboardTests: XCTestCase {
     }
   }
 
+  // The count AppKit reports moves when a restore clears the board, and the items go back after that. A read of
+  // the board in between (another request's thread can make one) leaves AppKit holding the part that was back by
+  // then, at the new count. When restore returns on the count alone, the next paste saves that part as the owner's
+  // and the owner loses the rest for good: this fails in the first rounds.
+  func testAReadInsideARestoreDoesNotCostTheOwnerAnItem() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      seed(board)
+      var puts = 0
+      let clipboard = Clipboard(on: board, afterPut: {
+        puts += 1
+        if puts == 1 { _ = board.types }
+      })
+      for round in 0..<60 {
+        puts = 0
+        let paste = try clipboard.paste("staged \(round)") { nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+        XCTAssertEqual(board.pasteboardItems?.map(\.types), [[.rtf, .html], [.png]], "round \(round)")
+      }
+      try checkSeed(board)
+    }
+  }
+
   func testThrowIsRedactedAndNestedAccessFailsWithoutBlocking() throws {
     enum Synthetic: Error { case refused(String) }
     try withBoard { board in
