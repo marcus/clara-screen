@@ -358,7 +358,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     // The wait for a new window may ride in the arguments of the step that waits: it is the batch's, not the tool's.
     const { waitMs, ...own } = input
     strictArgs(s.tool, isOpened(input.window) ? own : input, `steps[${i}]: `)
-    if (s.waitMs !== undefined && !isOpened(input.window)) throw bad(`steps[${i}]: waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for${s.tool === 'desktop_ax' ? '. A wait for a match goes in args' : ''}`)
+    if (s.waitMs !== undefined && !isOpened(input.window)) throw bad(`steps[${i}]: waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for${Object.hasOwn(TOOLS.find(t => t.name === s.tool)?.inputSchema.properties ?? {}, 'waitMs') ? '. A wait for a match or a listing goes in args' : ''}`)
     const expectations = [input.expect, s.expect, i === lastAct ? args.expect : undefined].filter(v => v !== undefined)
     if (expectations.length) {
       if (!isMutation(s.tool) || expectations.length > 1) throw bad(`steps[${i}]: use one expect on an act or intent`)

@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
-import { CdpBackend, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
+import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
@@ -2071,6 +2071,8 @@ for (const [tool, { by, always, base, value, idle, calls }] of Object.entries(KI
   // Every key of the tool is placed: one that is in neither list would be taken for every kind without a decision.
   assert.deepEqual(accepted.filter(key => !always.includes(key) && !(key in value)), [], `a new key of ${tool} goes in always or in the calls of the kinds that read it`)
   assert.deepEqual(Object.keys(value).filter(key => !Object.values(calls).some(list => list.some(call => key in call))), [], 'and no kind reads these')
+  // Every kind the schema offers has its calls here, so a new one is held to the table like the rest.
+  assert.deepEqual(Object.keys(calls).sort(), [...(TOOLS.find(t => t.name === tool)!.inputSchema.properties[by] as { enum: string[] }).enum].sort(), `a new ${by} of ${tool} goes in this table with calls that work, and in KINDS in packages/cli/src/mcp.ts with the keys it reads`)
   for (const [kind, list] of Object.entries(calls)) {
     for (const call of list) {
       const heard = helper.calls.length
@@ -2096,6 +2098,20 @@ for (const [tool, { by, always, base, value, idle, calls }] of Object.entries(KI
     const steps = filled.map(extra => ({ tool, args: { ...base, [by]: kind, ...list[0], ...extra } }))
     assert.equal((await refusal(callTool(rt, 'desktop_batch', { steps: [...steps, { tool: 'desktop_act', args: { act: 'type', window: 11 } }] }))).message, `steps[${steps.length}]: type needs text`, `${by} ${kind}`)
     assert.deepEqual([helper.calls.length, rt.session.leases.all()], [heard, []])
+  }
+  await rt.session.close()
+})
+
+test('every kind of act, verb and clipboard action has its row in the table of kinds: without one a real call is refused as no kind at all', async () => {
+  const { rt } = await runtime(noApps)
+  const kinds: [tool: string, by: string, kinds: readonly string[]][] = [['desktop_act', 'act', ACT_KINDS], ['desktop_intent', 'verb', INTENT_VERBS], ['desktop_clipboard', 'action', ['read', 'write', 'copy']]]
+  for (const [tool, by, list] of kinds) {
+    assert.deepEqual([...(TOOLS.find(t => t.name === tool)!.inputSchema.properties[by] as { enum: string[] }).enum], [...list], `the schema of ${tool} offers the kinds there are`)
+    for (const kind of list) {
+      // Whatever a bare call of the kind comes to, it is not the refusal for a kind there is none of.
+      const said = await callTool(rt, tool, { [by]: kind, ...(tool === 'desktop_clipboard' ? {} : { window: 11 }) }).then(result => (result as { error?: { message?: string } } | undefined)?.error?.message ?? '', (e: unknown) => (e as Error).message)
+      assert.ok(!said.startsWith(`${by} is one of`), `${by} ${kind} has no row in KINDS in packages/cli/src/mcp.ts. Add the keys it reads there, what it cannot run without to actNeeds or intentNeeds, and calls that work to the table in this file`)
+    }
   }
   await rt.session.close()
 })
@@ -2384,7 +2400,7 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
     [{ tool: 'desktop_clipboard', args: { action: 'copy' } }, /^steps\[1\]: action copy needs window$/],
     // The step's own wait is for a window that is not there yet: on any other step it was dropped.
     [{ ...act({ act: 'press', target: 'ref:e3' }), waitMs: 500 }, /^steps\[1\]: waitMs on a step is the wait for window "\$new" or "\$opened", which this step does not ask for$/],
-    [{ tool: 'desktop_ax', args: { window: 11, query: 'Save' }, waitMs: 500 }, /^steps\[1\]: waitMs on a step is the wait for window "\$new" or "\$opened", which this step does not ask for\. A wait for a match goes in args$/],
+    [{ tool: 'desktop_ax', args: { window: 11, query: 'Save' }, waitMs: 500 }, /^steps\[1\]: waitMs on a step is the wait for window "\$new" or "\$opened", which this step does not ask for\. A wait for a match or a listing goes in args$/],
   ]
   for (const [step, message] of later) {
     for (const continueOnError of [false, true]) {
@@ -2530,6 +2546,16 @@ test('the server refuses a command line it cannot read: a misspelt option would 
   const shown = JSON.parse(await line).result.structuredContent
   child.stdin.end()
   assert.deepEqual([shown.caller, shown.profile.name, shown.source, await exited], ['tester', 'readonly', 'default', 0])
+})
+
+test('every option the runtime reads is one the server and the commands take: a new one goes in RUNTIME_OPTIONS', () => {
+  // The names are read off the source of the one function that reads them: an option added there and not to the
+  // list would be read by nothing, because the server and every command refuse an option the list does not have.
+  const source = readFileSync(MCP, 'utf8')
+  const reads = source.slice(source.indexOf('export function runtimeOptionsFromArgv('), source.indexOf('export function serverOptionsFromArgv('))
+  const names = [...reads.matchAll(/case '([a-z-]+)':/g)].map(match => match[1]!).filter(name => name !== 'text')
+  assert.ok(names.length >= 10, 'the function is where it was')
+  assert.deepEqual(names.sort(), [...RUNTIME_OPTIONS].sort(), 'an option runtimeOptionsFromArgv reads goes in RUNTIME_OPTIONS, and in the Options of the help')
 })
 
 test('a policy file with a key it does not take stops the command and the server, naming the key', async () => {
