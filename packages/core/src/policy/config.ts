@@ -60,6 +60,9 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     const builtin = Object.hasOwn(BUILTIN_PROFILES, name)
     if (builtin || !NAME.test(name) || !isObject(value)) { warnings.push(`profile ${name} dropped: ${builtin ? 'built-in profiles cannot be redefined' : 'not a usable profile'}`); continue }
     fileKeys(`profile ${name}`, value, PROFILE_KEYS)
+    // A restriction that is there and cannot be read is kept.
+    const idle = value.idleOnlyForeground ?? false
+    if (typeof idle !== 'boolean') warnings.push(`profile ${name}: idleOnlyForeground is true or false, not ${JSON.stringify(idle)}; keeping the foreground for when the user is idle`)
     const effects = {} as Record<ActionClass, Effect>
     for (const c of ACTION_CLASSES) {
       const effect = isObject(value.effects) ? value.effects[c] : undefined
@@ -70,7 +73,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     profiles[name] = {
       name, effects,
       ...(typeof value.description === 'string' ? { description: value.description } : {}),
-      ...(value.idleOnlyForeground === true ? { idleOnlyForeground: true } : {}),
+      ...(idle !== false ? { idleOnlyForeground: true } : {}),
     }
   }
   const known = (name: unknown): name is string => typeof name === 'string' && (Object.hasOwn(BUILTIN_PROFILES, name) || Object.hasOwn(profiles, name))
