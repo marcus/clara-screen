@@ -2454,7 +2454,7 @@ export class DesktopSession {
                 // The helper refuses a window that has gone, asked for the window or for its tree. It refuses one
                 // that has no tree with the same code, so the owner's list decides. A window still listed may be on
                 // its way out: the next read says.
-                if (await this.windowGone(info)) evidence.closed = true
+                if (await this.goneFromOwner(info)) evidence.closed = true
                 else look = { unread: 'no_window' }
               }
             }
@@ -2502,7 +2502,7 @@ export class DesktopSession {
   }
 
   /** Whether the window an act went to has gone: the list of its owner's windows, read now, does not have it. */
-  private async windowGone(info: WindowInfo): Promise<boolean> {
+  private async goneFromOwner(info: WindowInfo): Promise<boolean> {
     return !(await this.ownerWindows(info)).some(w => w.window === info.window)
   }
 

@@ -468,16 +468,16 @@ export class IntentRouter {
   private helperWindow(window: number): boolean { return window >= 0 && this.registry.helper !== undefined }
 
   /**
-   * What an accessibility route that reported `no_effect` had nothing to do for, marked on its receipt: a click on
-   * the tab that is already selected or the field that already has the keyboard, a write of the text a field already
-   * holds. The route was let read the tree before it acted. A read that fails leaves the receipt as it is.
+   * What a click by the accessibility route that reported `no_effect` had nothing to do for, marked on its receipt:
+   * the tab that is already selected, the field that already has the keyboard. The route was let read the tree
+   * before it acted. A read that fails leaves the receipt as it is. A write is not looked at: what a field holds
+   * after one is the business of the route that wrote it.
    */
   private async markAlready(intent: Intent, detail: Record<string, unknown> | undefined): Promise<void> {
-    if (!detail || detail.already === true || detail.effect !== 'no_effect' || typeof detail.ref !== 'string') return
-    const press = intent.verb === 'click' && intent.button !== 'right'
-    if (!press && !(intent.verb === 'set_field' && !intent.submit)) return
+    if (!detail || detail.effect !== 'no_effect' || typeof detail.ref !== 'string') return
+    if (intent.verb !== 'click' || intent.button === 'right') return
     try {
-      const so = await this.registry.ax?.alreadySo(intent.window, detail.ref, press ? undefined : (intent as SetFieldIntent).text)
+      const so = await this.registry.ax?.alreadySo(intent.window, detail.ref)
       if (so) Object.assign(detail, { already: true }, so)
     } catch { /* the act was delivered, and its receipt stands */ }
   }
