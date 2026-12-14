@@ -427,8 +427,8 @@ export class DesktopSession {
     } catch { /* the audit trail never breaks a call */ }
   }
 
-  /** Policy says yes, or this throws the refusal. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts): Promise<void> {
+  /** Policy says yes, or this throws the refusal. `approvedEarlier` is one intent's memory of what a person said yes to, so each class is asked about once. */
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>): Promise<void> {
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
@@ -439,6 +439,7 @@ export class DesktopSession {
     const userActive = this.userActive()
     const decision = await this.policy.authorize({
       caller, actionClass,
+      ...(approvedEarlier ? { approvedEarlier } : {}),
       ...(info?.bundle ? { bundle: info.bundle } : {}),
       ...(info?.systemChrome ? { systemChrome: true } : {}),
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
@@ -1117,7 +1118,7 @@ export class DesktopSession {
     return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected }
   }
 
-  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown): Promise<() => Promise<Verification>> {
+  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, approvedEarlier?: Set<ActionClass>): Promise<() => Promise<Verification>> {
     validateExpectation(expect)
     const win = expect.window
     let ax = expect.ax
@@ -1129,8 +1130,8 @@ export class DesktopSession {
       else if (typeof name === 'string' && name.trim()) ax = { ...ax, exactName: name, ...(typeof spec.role === 'string' ? { role: spec.role } : {}) }
       else throw new ScreenRefusal('bad_request', 'expect.ax needs an exactName or role when the action has no named or ref target.')
     }
-    if (ax) await this.authorize(caller, 'observe.ax', info)
-    if (win) await this.authorize(caller, 'observe.metadata', info)
+    if (ax) await this.authorize(caller, 'observe.ax', info, undefined, undefined, approvedEarlier)
+    if (win) await this.authorize(caller, 'observe.metadata', info, undefined, undefined, approvedEarlier)
     const before = win ? await this.snapshot(info) : undefined
     const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref) : undefined
     return async () => {
@@ -1398,6 +1399,13 @@ export class DesktopSession {
     let lease: Lease
     let routed: Intent
     let verify: (() => Promise<Verification>) | undefined
+    // Policy decides every route and every read again, but a person answers once per kind of thing in one intent:
+    // a yes covers the later routes of the same kind, and a no ends the intent. Input that takes the front or the
+    // real pointer is a kind of its own with its own memory, because one class can stand for both kinds: every act
+    // on a sensitive app is act.sensitive. An act that is approved against its own target facts is asked about
+    // every time.
+    const approved = new Set<ActionClass>()
+    const approvedInFront = new Set<ActionClass>()
     try {
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.
@@ -1406,7 +1414,7 @@ export class DesktopSession {
       if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
       routed = this.withPoints(intent, info)
       lease = await this.lease(caller, intent.window)
-      if (intent.expect !== undefined) verify = await this.prepareVerification(caller, info, intent.expect, 'target' in intent ? intent.target : undefined)
+      if (intent.expect !== undefined) verify = await this.prepareVerification(caller, info, intent.expect, 'target' in intent ? intent.target : undefined, approved)
     } catch (error) {
       const result = refused(error)
       // A prompt only a person can clear is named even when nothing was attempted.
@@ -1419,15 +1427,19 @@ export class DesktopSession {
     let routeForeground = false
     let guardedLeave: LeaveForeground | undefined
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
+    // What a person is asked about a route that takes the front. The rule that asks and the class can be the same as
+    // for the background routes, so the words say what is new. A menu path is walked through accessibility there too.
+    const describeInFront = `${describe}, brought to the front${intent.verb === 'menu' ? '' : ', with the real pointer or keyboard'}`
+    const allow = (actionClass: ActionClass) => this.authorize(caller, actionClass, info, undefined, undefined, approved)
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       gate: async step => {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
         if (guarded) this.preflight(caller, info, foreground)
-        if (step.startsWith('vla')) await this.authorize(caller, 'observe.pixels', info)
-        else if (step !== 'cdp') await this.authorize(caller, 'observe.ax', info)
-        if (!guarded) await this.authorize(caller, this.actClass(info, foreground), info, describe)
+        if (step.startsWith('vla')) await allow('observe.pixels')
+        else if (step !== 'cdp') await allow('observe.ax')
+        if (!guarded) await this.authorize(caller, this.actClass(info, foreground), info, foreground ? describeInFront : describe, undefined, foreground ? approvedInFront : approved)
         await this.announce(lease)
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.

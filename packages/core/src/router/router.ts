@@ -226,6 +226,9 @@ export class IntentRouter {
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
       if (ctx.guarded && ['policy_denied', 'approval_denied', 'approval_unavailable', 'stale_ref', 'stale_generation', 'no_grant', 'timeout'].includes(outcome.code)) break
+      // A person said no to a policy prompt, or nobody is there to ask. That ends the intent, also when a later route
+      // would need no approval: a no to one way of doing it is not a yes to another.
+      if (outcome.code === 'approval_denied' || outcome.code === 'approval_unavailable') break
       if (blocker || outcome.terminal || TERMINAL.has(outcome.code)) break
     }
 

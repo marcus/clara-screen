@@ -242,6 +242,51 @@ test('authorize ids default to a counter', async () => {
   assert.deepEqual(ids, ['approval_1', 'approval_2'])
 })
 
+test('authorize does not ask again for a class a person approved in the same piece of work, and a remembered yes never outranks a rule', async () => {
+  const asked: ApprovalRequest[] = []
+  let approve = true
+  const engine = new PolicyEngine({ bundles: { [MAIL]: 'prompt' } }, { approvals: { requestApproval: async r => { asked.push(r); return { approved: approve } } } })
+  const approvedEarlier = new Set<ActionClass>()
+  const idle = { ...request, userActive: false, approvedEarlier }
+
+  const first = await engine.authorize(idle)
+  assert.deepEqual([first.effect, first.reason, first.requireApproval, [...approvedEarlier]], ['allow', 'approved', true, ['act.foreground']])
+  const again = await engine.authorize(idle)
+  assert.deepEqual([again.effect, again.reason, again.requireApproval, again.matchedRule], ['allow', 'approved earlier in the same intent', true, `bundle:${MAIL}:prompt`])
+  assert.equal(asked.length, 1)
+  assert.equal('approvedEarlier' in asked[0]!, false, 'the handler is shown the question, not the memory')
+
+  // Another class is another question, and without the set every call asks.
+  await engine.authorize({ ...idle, actionClass: 'act.background' })
+  await engine.authorize({ ...request, userActive: false })
+  assert.deepEqual(asked.map(r => r.actionClass), ['act.foreground', 'act.background', 'act.foreground'])
+
+  // The set answers a prompt and nothing else: the idle-only rule and a hidden app still refuse, and evaluate() still says prompt.
+  const busy = await engine.authorize({ ...idle, userActive: true })
+  assert.deepEqual([busy.effect, busy.code], ['deny', 'user_active'])
+  const hidden = await engine.authorize({ ...idle, bundle: 'com.apple.Passwords' })
+  assert.deepEqual([hidden.effect, hidden.code], ['deny', 'hidden_app'])
+  assert.equal(engine.evaluate(idle).effect, 'prompt')
+  assert.equal(asked.length, 3)
+
+  // A no is not remembered: the class is asked about again.
+  approve = false
+  const fresh = new Set<ActionClass>()
+  assert.equal((await engine.authorize({ ...idle, approvedEarlier: fresh })).code, 'approval_denied')
+  assert.equal(fresh.size, 0)
+  approve = true
+  assert.equal((await engine.authorize({ ...idle, approvedEarlier: fresh })).effect, 'allow')
+  assert.equal(asked.length, 5)
+
+  // An approval of one target is for that target: a request with facts is asked about whatever the set holds, and its yes adds nothing.
+  const facts = { act: 'press', method: 'ax', bundle: MAIL, window: 11, generation: 1, title: 'Compose', role: 'AXButton', label: 'Send', secure: false, ref: 'e3' } as const
+  const bound = await engine.authorize({ ...idle, facts })
+  assert.deepEqual([bound.effect, asked.length, asked.at(-1)?.facts?.label, approvedEarlier.has('act.foreground')], ['allow', 6, 'Send', true])
+  const empty = new Set<ActionClass>()
+  await engine.authorize({ ...idle, approvedEarlier: empty, facts })
+  assert.deepEqual([asked.length, empty.size], [7, 0])
+})
+
 test('authorize records every outcome, and a broken sink cannot break a decision', async () => {
   const entries: AuditEntry[] = []
   const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { now: () => 42, audit: { record: e => { entries.push(e) } }, approvals: { requestApproval: async () => ({ approved: true, by: 'reviewer' }) } })

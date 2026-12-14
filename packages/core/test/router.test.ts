@@ -640,7 +640,7 @@ test('the supervised profile asks before the foreground, and the answer decides'
   const approved = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' })
   assert.deepEqual([approved.ok, approved.backendUsed], [true, 'foreground'])
   assert.equal(asked.length, 1)
-  assert.deepEqual([asked[0]!.actionClass, asked[0]!.bundle, asked[0]!.caller.id, asked[0]!.profile, asked[0]!.targetDescription], ['act.foreground', 'com.apple.Mail', 'agent-a', 'supervised', 'click in Mail'])
+  assert.deepEqual([asked[0]!.actionClass, asked[0]!.bundle, asked[0]!.caller.id, asked[0]!.profile, asked[0]!.targetDescription], ['act.foreground', 'com.apple.Mail', 'agent-a', 'supervised', 'click in Mail, brought to the front, with the real pointer or keyboard'])
 
   approve = false
   const refused = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' })
@@ -652,6 +652,137 @@ test('the supervised profile asks before the foreground, and the answer decides'
   const alone = sessionFor({ config: { defaultProfile: 'supervised' } })
   await assert.rejects(alone.session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, method: 'foreground' }), refusal('approval_unavailable'))
   assert.equal(alone.desktop.of('act').length, 0)
+})
+
+test('an intent asks a person once per kind of action, and a no ends it', async () => {
+  const asked: ApprovalRequest[] = []
+  let approve = false
+  const prompting = () => sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async request => { asked.push(request); return { approved: approve, by: 'reviewer' } } } })
+
+  // No: one question and one attempt. The routes that are left do not ask again, and nothing is sent.
+  const denied = prompting()
+  const refused = await denied.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends], [false, 'approval_denied', ['ax']])
+  assert.deepEqual(asked.map(r => r.actionClass), ['act.background'])
+  assert.equal(denied.desktop.of('act').length, 0)
+
+  // Yes: the answer holds for every background route of this intent, so a route that fails does not ask again.
+  approve = true
+  asked.length = 0
+  const { desktop, session, audit } = prompting()
+  desktop.only('event')
+  const clicked = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([clicked.ok, clicked.backendUsed, clicked.triedBackends], [true, 'window_event', ['ax', 'window_event']])
+  assert.deepEqual(asked.map(r => [r.actionClass, r.targetDescription]), [['act.background', 'click in Mail']])
+  // Policy still decided each route, and the trail says which answer was a person's and which was remembered.
+  const decided = audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'act.background')
+  assert.deepEqual(decided.map(e => [e.effect, e.reason, e.detail?.requireApproval]), [['allow', 'approved by reviewer', true], ['allow', 'approved earlier in the same intent', true]])
+
+  // The foreground is another question, and the next intent starts over: a yes is for one intent, not for the session.
+  asked.length = 0
+  desktop.only('foreground')
+  const front = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([front.ok, front.backendUsed, front.triedBackends], [true, 'foreground', ['ax', 'window_event', 'foreground']])
+  // The rule that asks is the same for both, so the second question names what is new in it.
+  assert.deepEqual(asked.map(r => [r.actionClass, r.reason, r.targetDescription]), [
+    ['act.background', 'com.apple.Mail needs approval before it is driven', 'click in Mail'],
+    ['act.foreground', 'com.apple.Mail needs approval before it is driven', 'click in Mail, brought to the front, with the real pointer or keyboard'],
+  ])
+  // A menu path is walked through accessibility in the foreground too, so that question names the front alone.
+  asked.length = 0
+  const bar = prompting()
+  bar.desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'disabled in the background', { retryable: true }) }
+  await bar.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Export', 'PNG'] })
+  assert.deepEqual(asked.map(r => r.targetDescription), ['menu File > Export > PNG in Mail', 'menu File > Export > PNG in Mail, brought to the front'])
+
+  // On a sensitive app every act is act.sensitive, by whatever route. A yes to the routes that stay in the background
+  // is still not a yes to the real pointer: that is asked on its own, and the trail shows two answers of a person.
+  const passwordPrompt = { window: 16, pid: 6, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true }
+  asked.length = 0
+  const guard = sessionFor({ approvals: { requestApproval: async request => { asked.push(request); return { approved: true, by: 'reviewer' } } } })
+  guard.desktop.windows.push(passwordPrompt)
+  guard.desktop.only('foreground')
+  const unlocked = await guard.session.intent(alice, { verb: 'click', window: 16, target: 'Save' })
+  assert.deepEqual([unlocked.ok, unlocked.backendUsed, guard.desktop.acts()], [true, 'foreground', ['press:ax', 'click:event', 'click:foreground']])
+  assert.deepEqual(asked.map(r => [r.actionClass, r.targetDescription]), [
+    ['act.sensitive', 'click in SecurityAgent'],
+    ['act.sensitive', 'click in SecurityAgent, brought to the front, with the real pointer or keyboard'],
+  ])
+  assert.deepEqual(guard.audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'act.sensitive').map(e => e.reason),
+    ['approved by reviewer', 'approved earlier in the same intent', 'approved by reviewer'])
+  // A no to that second question leaves the pointer where it is.
+  asked.length = 0
+  const wary = sessionFor({ approvals: { requestApproval: async request => { asked.push(request); return { approved: asked.length === 1 } } } })
+  wary.desktop.windows.push(passwordPrompt)
+  wary.desktop.only('foreground')
+  const stayed = await wary.session.intent(alice, { verb: 'click', window: 16, target: 'Save' })
+  assert.deepEqual([stayed.ok, stayed.error?.code, stayed.triedBackends, asked.length, wary.desktop.acts()], [false, 'approval_denied', ['ax', 'window_event', 'foreground'], 2, ['press:ax', 'click:event']])
+
+  // A no to the foreground after the background routes failed ends it the same way.
+  approve = false
+  asked.length = 0
+  const supervised = sessionFor({ config: { defaultProfile: 'supervised' }, approvals: { requestApproval: async request => { asked.push(request); return { approved: approve } } } })
+  supervised.desktop.only('foreground')
+  const kept = await supervised.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([kept.ok, kept.error?.code, kept.triedBackends, asked.map(r => r.actionClass)], [false, 'approval_denied', ['ax', 'window_event', 'foreground'], ['act.foreground']])
+  assert.equal(supervised.desktop.of('act').filter(a => a.method === 'foreground').length, 0)
+
+  // Nobody to ask: said once, not once per route.
+  const alone = sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } } })
+  const unasked = await alone.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([unasked.ok, unasked.error?.code, unasked.triedBackends], [false, 'approval_unavailable', ['ax']])
+  assert.equal(alone.desktop.of('act').length, 0)
+
+  // A handler that fails is nobody to ask either: it is called once, and the answer says what went wrong.
+  let calls = 0
+  const broken = sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async () => { calls++; throw new Error('the prompt timed out after 60 s') } } })
+  const failed = await broken.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([failed.ok, failed.error?.code, failed.triedBackends, calls, broken.desktop.of('act').length], [false, 'approval_unavailable', ['ax'], 1, 0])
+  assert.match(failed.error!.message, /asking for approval failed: the prompt timed out after 60 s$/)
+
+  // It ends the intent also when a later route would need no approval, as in a profile that asks for background input
+  // and allows the foreground: nobody could be asked about the first way, and that is not a yes to the second.
+  const asksFirst = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'prompt', 'act.foreground': 'allow', 'act.sensitive': 'prompt' } as const
+  const lopsided = sessionFor({ config: { defaultProfile: 'lopsided', profiles: { lopsided: { name: 'lopsided', effects: asksFirst } } } })
+  lopsided.desktop.only('foreground')
+  const stopped = await lopsided.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([stopped.ok, stopped.error?.code, stopped.triedBackends, lopsided.desktop.of('act').length], [false, 'approval_unavailable', ['ax'], 0])
+
+  // A profile that asks before the tree is read asks once for the whole intent: the check prepared before the first route and the routes share the answer.
+  approve = true
+  asked.length = 0
+  const effects = { 'observe.metadata': 'allow', 'observe.ax': 'prompt', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt' } as const
+  const careful = sessionFor({ config: { defaultProfile: 'careful', profiles: { careful: { name: 'careful', effects } } }, approvals: { requestApproval: async request => { asked.push(request); return { approved: approve } } } })
+  const checked = await careful.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: { ax: { exists: true }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.backendUsed, checked.verification?.outcome, asked.map(r => r.actionClass)], [true, 'ax', 'verified', ['observe.ax']])
+
+  // A host with target policy approves each delivery against the facts of its own target. Those differ from route
+  // to route (a press by accessibility, then a click by events), so nothing is remembered there: the next route
+  // asks again, and a no still ends the intent.
+  asked.length = 0
+  const pinned = sessionFor({ policy: new PolicyEngine({}, { classify: () => 'prompt', approvals: { requestApproval: async request => { asked.push(request); return { approved: approve } } } }) })
+  const answer = pinned.desktop.request.bind(pinned.desktop)
+  pinned.desktop.request = async (op, fields) => op === 'describe'
+    ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXButton', label: 'Save', secure: false, ref: 'e3' }
+    : answer(op, fields)
+  pinned.desktop.only('event')
+  const twice = await pinned.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([twice.ok, twice.backendUsed, asked.map(r => [r.facts?.act, r.facts?.method, r.facts?.label])], [true, 'window_event', [['press', 'ax', 'Save'], ['click', 'event', 'Save']]])
+  approve = false
+  asked.length = 0
+  const ended = await pinned.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([ended.ok, ended.error?.code, ended.triedBackends, asked.length], [false, 'approval_denied', ['ax'], 1])
+
+  // One delivery can be asked about twice there (a secure target under a prompt rule: the delivery, then the sensitive act). A no to either ends the intent.
+  asked.length = 0
+  const twoChecks = sessionFor({ policy: new PolicyEngine({ bundles: { 'com.apple.Mail': 'prompt' } }, { classify: () => 'allow', approvals: { requestApproval: async request => { asked.push(request); return { approved: request.actionClass !== 'act.sensitive' } } } }) })
+  const reply = twoChecks.desktop.request.bind(twoChecks.desktop)
+  twoChecks.desktop.request = async (op, fields) => op === 'describe'
+    ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXSecureTextField', label: '', secure: true, ref: 'e3' }
+    : reply(op, fields)
+  const secure = await twoChecks.session.intent(alice, { verb: 'click', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual([secure.ok, secure.error?.code, secure.triedBackends, asked.map(r => r.actionClass)], [false, 'approval_denied', ['ax'], ['act.background', 'act.sensitive']])
+  assert.equal(twoChecks.desktop.of('act').length, 0)
 })
 
 test('sensitive apps, look-only apps and profile bindings are honoured per call', async () => {
