@@ -696,6 +696,8 @@ test('an act reports its effect at the top level, and a batch step that requires
   helper.act = f => ({ method_used: f.method ?? 'auto', effect: 'no_effect' })
   const intent = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' }, requireEffect: true }, type] }) as Batch
   assert.deepEqual([intent.ok, intent.results[0]!.result.ok, intent.results[0]!.error!.code, intent.results[0]!.error!.detail.methodUsed, intent.results.length], [false, true, 'no_effect', 'ax', 1])
+  // An intent picks its route by strategy, so that is the word it is told; an act is told method, as above.
+  assert.match(intent.results[0]!.error!.message, /^steps\[0\] was delivered by ax and changed nothing visible\. Check the target before retrying with strategy foreground\./)
 
   // The flag is checked with the rest of the list, before anything runs.
   const before = helper.of('act').length
