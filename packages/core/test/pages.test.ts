@@ -2,10 +2,14 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { CapabilityRegistry, CdpBackend } from '../src/capabilities/index.ts'
+import { keyEvents, modifierFlags, parseKeyCombo, parseKeys, typingSteps } from '../src/capabilities/cdp-keys.ts'
+import type { PageKeyEvent } from '../src/capabilities/cdp-keys.ts'
 import { DesktopSession } from '../src/router/index.ts'
+import { ScreenRefusal } from '../src/types.ts'
 import { headlessChrome, needsChrome } from './headless-chrome.ts'
 
 const agent = { id: 'agent-a', name: 'Agent A' }
+const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
 
 // What a page read may copy out
 
@@ -112,6 +116,218 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
     // Showing the passphrase as text on screen does not make it readable here: the page still marks the field.
     await page.evaluate('(() => { const e = document.getElementById("pass"); e.autocomplete = "current-password"; e.type = "text" })()')
     assert.match((await session.ax(agent, { window, query: 'Passphrase' })).text, /^input "Passphrase" secure filled /)
+  } finally {
+    await chrome.stop()
+  }
+})
+
+// Keys and typed text
+
+/** One event as a line: what kind, the key, its code and key code, the flags held, and what it types or commands. */
+const line = (e: PageKeyEvent) => [e.type === 'keyUp' ? 'up' : e.type === 'keyDown' ? 'char' : 'down', e.key, e.code, e.windowsVirtualKeyCode, e.modifiers,
+  ...(e.text === undefined ? [] : [JSON.stringify(e.text)]), ...(e.commands ?? [])].join(' ')
+const events = (combo: string) => keyEvents(parseKeyCombo(combo)).map(line)
+
+test('the page key grammar is the native one: the same names, spellings, separators and refusals', () => {
+  const names = (sequence: string | string[]) => parseKeys(sequence).map(c => [...c.mods, c.key.name].join('+'))
+  assert.deepEqual(names('cmd+a delete'), ['cmd+a', 'delete'])
+  assert.deepEqual(names(['cmd+a,2,period,5,return']), ['cmd+a', '2', '.', '5', 'return'])
+  assert.deepEqual(names('Enter,Tab,ArrowRight,F2,Escape,PageDown,Backspace'), ['return', 'tab', 'right', 'f2', 'escape', 'pagedown', 'delete'], 'the names a page uses are spellings of the same keys')
+  assert.deepEqual(names('command+s meta+s super+s ⌘+s option+left alt+left ⌥+left control+a ⌃+a ⇧+tab'), ['cmd+s', 'cmd+s', 'cmd+s', 'cmd+s', 'opt+left', 'opt+left', 'opt+left', 'ctrl+a', 'ctrl+a', 'shift+tab'])
+  assert.deepEqual(names('cmd+,,return'), ['cmd+,', 'return'], 'a comma straight after a plus is the key')
+  assert.deepEqual(names(','), [','])
+  assert.deepEqual(names('cmd+plus spacebar esc ret del fwddelete pgup pgdn uparrow slash backtick'), ['cmd+=', 'space', 'escape', 'return', 'delete', 'forwarddelete', 'pageup', 'pagedown', 'up', '/', '`'])
+  assert.deepEqual(names('cmd+shift+cmd+s'), ['cmd+shift+s'], 'a modifier named twice is held once')
+
+  const refused = (sequence: string | string[]) => { try { parseKeys(sequence) } catch (error) { return error as ScreenRefusal } throw new Error(`${sequence} was accepted`) }
+  const unknown = refused('cmd+a,return,frobnicate')
+  assert.deepEqual([unknown.code, unknown.message], ['bad_request', 'unknown key "frobnicate" in "frobnicate" (key 3 of 3); nothing was sent'])
+  assert.deepEqual([unknown.detail?.reason, unknown.detail?.index, unknown.detail?.count, unknown.detail?.sent], ['unknown_key', 2, 3, 0])
+  assert.match(String(unknown.detail?.grammar), /^keys are combinations separated by spaces or commas/)
+  assert.equal(refused('hyper+a').message, 'unknown modifier "hyper" in "hyper+a"')
+  assert.equal(refused('tab,cmd+').message, 'empty key in "cmd+" (key 2 of 2); nothing was sent')
+  assert.equal(refused('').message, 'between 1 and 32 key combinations')
+  assert.equal(refused(Array(33).fill('tab')).message, 'between 1 and 32 key combinations')
+  // Session shortcuts are refused as on the native route: by key whatever its spelling, and with any extra modifier.
+  assert.deepEqual([refused('cmd+shift+q').message, refused('cmd+shift+q').detail?.reason], ['cmd+shift+q would log out; session shortcuts are never sent', 'blocked_shortcut'])
+  assert.equal(refused('cmd+opt+esc').message, 'cmd+opt+escape would Force Quit; session shortcuts are never sent')
+  assert.equal(refused('ctrl+cmd+q').message, 'cmd+ctrl+q would lock the screen; session shortcuts are never sent')
+  assert.equal(refused('tab,cmd+opt+shift+backspace').message, 'cmd+shift+opt+delete would Empty Trash; session shortcuts are never sent (key 2 of 2); nothing was sent')
+  assert.deepEqual(names('cmd+q'), ['cmd+q'], 'quitting the page\'s own app is not one of them')
+
+  assert.deepEqual([modifierFlags(), modifierFlags(['cmd', 'shift']), modifierFlags(['Alt']), modifierFlags(['control', 'fn'])], [0, 12, 1, 2])
+  assert.throws(() => modifierFlags(['hyper']), refusal('bad_request'))
+})
+
+test('a combination is the events a keyboard sends: modifiers down, the key with its name, code and key code, modifiers up', () => {
+  assert.deepEqual(events('return'), ['char Enter Enter 13 0 "\\r"', 'up Enter Enter 13 0'])
+  assert.deepEqual(events('tab'), ['down Tab Tab 9 0', 'up Tab Tab 9 0'])
+  assert.deepEqual(events('escape'), ['down Escape Escape 27 0', 'up Escape Escape 27 0'])
+  assert.deepEqual(events('f2'), ['down F2 F2 113 0', 'up F2 F2 113 0'])
+  assert.deepEqual(events('space'), ['char   Space 32 0 " "', 'up   Space 32 0'])
+  assert.deepEqual(events('period'), ['char . Period 190 0 "."', 'up . Period 190 0'])
+  assert.deepEqual(events('a'), ['char a KeyA 65 0 "a"', 'up a KeyA 65 0'])
+  assert.deepEqual(events('shift+a'), ['down Shift ShiftLeft 16 8', 'char A KeyA 65 8 "A"', 'up A KeyA 65 8', 'up Shift ShiftLeft 16 0'])
+  assert.deepEqual(events('shift+plus'), ['down Shift ShiftLeft 16 8', 'char + Equal 187 8 "+"', 'up + Equal 187 8', 'up Shift ShiftLeft 16 0'])
+  assert.deepEqual(events('shift+right'), ['down Shift ShiftLeft 16 8', 'down ArrowRight ArrowRight 39 8', 'up ArrowRight ArrowRight 39 8', 'up Shift ShiftLeft 16 0'])
+  assert.deepEqual(events('shift+tab'), ['down Shift ShiftLeft 16 8', 'down Tab Tab 9 8', 'up Tab Tab 9 8', 'up Shift ShiftLeft 16 0'])
+  // Command makes a shortcut of a key: it types nothing, and the edit the browser would have named travels with it.
+  assert.deepEqual(events('cmd+a'), ['down Meta MetaLeft 91 4', 'down a KeyA 65 4 selectAll', 'up a KeyA 65 4', 'up Meta MetaLeft 91 0'])
+  assert.deepEqual(events('shift+cmd+z'), ['down Shift ShiftLeft 16 8', 'down Meta MetaLeft 91 12', 'down z KeyZ 90 12 redo', 'up z KeyZ 90 12', 'up Meta MetaLeft 91 8', 'up Shift ShiftLeft 16 0'])
+  assert.deepEqual(events('cmd+s'), ['down Meta MetaLeft 91 4', 'down s KeyS 83 4', 'up s KeyS 83 4', 'up Meta MetaLeft 91 0'], 'a shortcut the page handles itself carries no edit')
+  assert.deepEqual(events('cmd+shift+left')[2], 'down ArrowLeft ArrowLeft 37 12 moveToLeftEndOfLineAndModifySelection')
+  assert.deepEqual(events('cmd+backspace')[1], 'down Backspace Backspace 8 4 deleteToBeginningOfLine')
+  assert.deepEqual(events('opt+left'), ['down Alt AltLeft 18 1', 'down ArrowLeft ArrowLeft 37 1', 'up ArrowLeft ArrowLeft 37 1', 'up Alt AltLeft 18 0'], 'the page\'s own editor knows option combinations')
+  assert.deepEqual(events('ctrl+opt+f5'), ['down Control ControlLeft 17 2', 'down Alt AltLeft 18 3', 'down F5 F5 116 3', 'up F5 F5 116 3', 'up Alt AltLeft 18 2', 'up Control ControlLeft 17 0'])
+  // fn is not a key a page ever sees: a Mac keyboard sends the other key.
+  assert.deepEqual([events('fn+left'), events('fn+down')[0], events('fn+delete')[0], events('fn+shift+up')[1], events('fn+f5')],
+    [['down Home Home 36 0', 'up Home Home 36 0'], 'down PageDown PageDown 34 0', 'down Delete Delete 46 0', 'down PageUp PageUp 33 8', ['down F5 F5 116 0', 'up F5 F5 116 0']])
+})
+
+test('typed text is key presses for what a keyboard has, Return and Tab as their keys, and the rest inserted whole', () => {
+  const steps = typingSteps('Ab 1!\tx\r\ny\nnaïve \u{1F6A2}\u{1F469}‍\u{1F680}z').map(step => 'insert' in step ? `insert ${step.insert}` : step.events.map(line).join(' | '))
+  assert.deepEqual(steps, [
+    'char A KeyA 65 8 "A" | up A KeyA 65 8', 'char b KeyB 66 0 "b" | up b KeyB 66 0', 'char   Space 32 0 " " | up   Space 32 0',
+    'char 1 Digit1 49 0 "1" | up 1 Digit1 49 0', 'char ! Digit1 49 8 "!" | up ! Digit1 49 8', 'down Tab Tab 9 0 | up Tab Tab 9 0', 'char x KeyX 88 0 "x" | up x KeyX 88 0',
+    'char Enter Enter 13 0 "\\r" | up Enter Enter 13 0', 'char y KeyY 89 0 "y" | up y KeyY 89 0', 'char Enter Enter 13 0 "\\r" | up Enter Enter 13 0',
+    'char n KeyN 78 0 "n" | up n KeyN 78 0', 'char a KeyA 65 0 "a" | up a KeyA 65 0', 'insert ï', 'char v KeyV 86 0 "v" | up v KeyV 86 0', 'char e KeyE 69 0 "e" | up e KeyE 69 0',
+    'char   Space 32 0 " " | up   Space 32 0', 'insert \u{1F6A2}\u{1F469}‍\u{1F680}', 'char z KeyZ 90 0 "z" | up z KeyZ 90 0',
+  ], 'a line ending is one Return however it is written, and an emoji sequence is never split')
+  assert.deepEqual(typingSteps(''), [])
+})
+
+/** A page that is not there and remembers every DevTools call made of it. */
+function recordingPage() {
+  const sent: string[] = []
+  const page = Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', webSocket: () => { throw new Error('this page has no socket') } }), {
+    send: async (method: string, params: Record<string, any> = {}) => {
+      sent.push(method === 'Input.dispatchKeyEvent' ? `key ${line(params as PageKeyEvent)}` : method === 'Input.dispatchMouseEvent' ? `${params.type} ${params.x},${params.y} ${params.modifiers ?? 0}` : method === 'Input.insertText' ? `insert ${params.text}` : method)
+      return {}
+    },
+    viewport: async () => ({ width: 800, height: 600, scale: 1 }),
+    pageInfo: async () => ({ title: 'Ferry manifest', url: 'https://ferry.example/manifest' }),
+    blocker: async () => undefined,
+  })
+  const registry = new CapabilityRegistry()
+  const window = registry.attachCdp(page)
+  return { page, sent, window, session: new DesktopSession({ registry }) }
+}
+
+test('keys, typed text and held modifiers reach a page as a keyboard and mouse would send them, and a bad key sends nothing', async () => {
+  const { sent, window, session } = recordingPage()
+  await session.act(agent, { act: 'keys', window, keys: ['shift+right', 'return'] })
+  assert.deepEqual(sent.splice(0), ['key down Shift ShiftLeft 16 8', 'key down ArrowRight ArrowRight 39 8', 'key up ArrowRight ArrowRight 39 8', 'key up Shift ShiftLeft 16 0', 'key char Enter Enter 13 0 "\\r"', 'key up Enter Enter 13 0'])
+  // The helper's other form: one key in text, with mods.
+  await session.act(agent, { act: 'keys', window, text: 's', mods: ['cmd'] })
+  assert.deepEqual(sent.splice(0), ['key down Meta MetaLeft 91 4', 'key down s KeyS 83 4', 'key up s KeyS 83 4', 'key up Meta MetaLeft 91 0'])
+  await session.act(agent, { act: 'keys', window, text: '+', mods: ['cmd'] })
+  assert.equal(sent.splice(0)[1], 'key down = Equal 187 4')
+  // With a point, the keys go where a click put the focus.
+  await session.act(agent, { act: 'keys', window, keys: ['escape'], target: { point: { x: 40, y: 30 } } })
+  assert.deepEqual(sent.splice(0), ['mouseMoved 40,30 0', 'mousePressed 40,30 0', 'mouseReleased 40,30 0', 'key down Escape Escape 27 0', 'key up Escape Escape 27 0'])
+
+  await session.act(agent, { act: 'type', window, text: '4.5\né' })
+  assert.deepEqual(sent.splice(0), ['key char 4 Digit4 52 0 "4"', 'key up 4 Digit4 52 0', 'key char . Period 190 0 "."', 'key up . Period 190 0', 'key char 5 Digit5 53 0 "5"', 'key up 5 Digit5 53 0',
+    'key char Enter Enter 13 0 "\\r"', 'key up Enter Enter 13 0', 'insert é'])
+
+  await session.act(agent, { act: 'click', window, target: { point: { x: 40, y: 30 } }, mods: ['shift'] })
+  await session.act(agent, { act: 'drag', window, target: { point: { x: 10, y: 10 } }, to: { point: { x: 22, y: 10 } }, mods: ['opt', 'cmd'] })
+  await session.act(agent, { act: 'scroll', window, target: { point: { x: 40, y: 30 } }, dy: 1, mods: ['ctrl'] })
+  assert.deepEqual(sent.splice(0, 3), ['mouseMoved 40,30 8', 'mousePressed 40,30 8', 'mouseReleased 40,30 8'])
+  assert.ok(sent.slice(0, -1).every(s => s.endsWith(' 5')) && sent.length === 16, 'every event of the drag holds option and command')
+  assert.equal(sent.pop(), 'mouseWheel 40,30 2')
+  sent.length = 0
+
+  // Nothing of a sequence is sent when any of it is wrong, the click that would have aimed it included.
+  await assert.rejects(session.act(agent, { act: 'keys', window, keys: ['cmd+a', 'frobnicate'], target: { point: { x: 40, y: 30 } } }), (error: unknown) => refusal('bad_request')(error) && (error as ScreenRefusal).detail?.sent === 0)
+  await assert.rejects(session.act(agent, { act: 'keys', window, keys: ['cmd+shift+q'] }), refusal('bad_request'))
+  await assert.rejects(session.act(agent, { act: 'click', window, target: { point: { x: 40, y: 30 } }, mods: ['hyper'] }), refusal('bad_request'))
+  assert.deepEqual(sent, [])
+})
+
+test('a real page gets real keys: Return submits, arrows move a list, shortcuts edit, listeners see key and code, and typing fires input events', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry manifest</title><style>*{font:14px sans-serif}input,select,textarea,#deck{display:block;margin:6px;width:300px}#deck{height:30px;background:#dde}</style>
+      <form id="form"><input id="who" placeholder="Passenger"><input id="bikes" placeholder="Bikes"><button>Add</button></form>
+      <select id="sailing" size="4"><option>7:10</option><option>9:40</option><option>12:05</option><option>15:30</option></select>
+      <div id="deck" tabindex="0">Deck plan</div><textarea id="note" rows="3"></textarea>
+      <script>
+        window.heard = []; window.added = 0; window.clicks = []
+        const held = e => (e.shiftKey ? '+shift' : '') + (e.metaKey ? '+cmd' : '') + (e.altKey ? '+opt' : '') + (e.ctrlKey ? '+ctrl' : '')
+        for (const type of ['keydown', 'keypress', 'keyup', 'beforeinput', 'input']) document.addEventListener(type, e => heard.push(type + ' ' + (e.key ?? e.data) + ' ' + (e.code ?? e.inputType) + ' ' + (e.keyCode ?? '') + held(e)), true)
+        document.getElementById('form').addEventListener('submit', e => { e.preventDefault(); added += 1 })
+        document.getElementById('deck').addEventListener('click', e => clicks.push('deck' + held(e)))
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const centre = async (id: string) => { const [x, y] = await page.evaluate<[number, number]>(`(() => { const r = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2] })()`); return { point: { x, y } } }
+    const heard = async () => { const all = await page.evaluate<string[]>('window.heard.splice(0)'); return all }
+    const field = (id: string) => page.evaluate<[string, number, number]>(`(() => { const e = document.getElementById(${JSON.stringify(id)}); return [e.value, e.selectionStart, e.selectionEnd] })()`)
+    const keys = (...list: string[]) => session.act(agent, { act: 'keys', window, keys: list })
+    const type = (text: string) => session.act(agent, { act: 'type', window, text })
+
+    // Typing: every character a keyboard has is a key the page hears, with the input events a framework listens for.
+    await session.act(agent, { act: 'type', window, text: 'Ada', target: await centre('who') })
+    assert.deepEqual(await field('who'), ['Ada', 3, 3])
+    assert.deepEqual(await heard(), [
+      'keydown A KeyA 65+shift', 'keypress A KeyA 65+shift', 'beforeinput A insertText ', 'input A insertText ', 'keyup A KeyA 65+shift',
+      'keydown d KeyD 68', 'keypress d KeyD 100', 'beforeinput d insertText ', 'input d insertText ', 'keyup d KeyD 68',
+      'keydown a KeyA 65', 'keypress a KeyA 97', 'beforeinput a insertText ', 'input a insertText ', 'keyup a KeyA 65',
+    ])
+    // Tab moves on, and a newline in typed text is the Return key: the form submits, and no newline is left in the field.
+    await type('\t2\n')
+    assert.deepEqual([await page.evaluate('document.activeElement.id'), await field('bikes'), await page.evaluate('window.added')], ['bikes', ['2', 1, 1], 1])
+    await keys('shift+tab')
+    assert.equal(await page.evaluate('document.activeElement.id'), 'who')
+
+    // Shortcuts edit as they do under a hand: select all and replace, extend a selection, delete to the start, undo.
+    await keys('cmd+a'); await type('Bo Reed')
+    assert.deepEqual(await field('who'), ['Bo Reed', 7, 7])
+    await keys('left', 'shift+left', 'shift+left')
+    assert.deepEqual(await field('who'), ['Bo Reed', 4, 6])
+    await keys('opt+left')
+    assert.deepEqual(await field('who'), ['Bo Reed', 3, 3], 'a word back')
+    await keys('cmd+shift+right')
+    assert.deepEqual(await field('who'), ['Bo Reed', 3, 7])
+    await keys('delete', 'cmd+left'); await type('Mr ')
+    assert.deepEqual(await field('who'), ['Mr Bo ', 3, 3])
+    await keys('cmd+right', 'cmd+backspace')
+    assert.deepEqual(await field('who'), ['', 0, 0])
+    await keys('cmd+z')
+    assert.equal((await field('who'))[0], 'Mr Bo ', 'undone')
+    await keys('home', 'forwarddelete', 'fn+right', 'backspace')
+    assert.equal((await field('who'))[0], 'r Bo')
+
+    // A list moves on arrows.
+    await session.act(agent, { act: 'click', window, target: await centre('sailing') })
+    await page.evaluate('document.getElementById("sailing").selectedIndex = 0')
+    await keys('down', 'down', 'up', 'end')
+    assert.equal(await page.evaluate('document.getElementById("sailing").selectedIndex'), 3)
+
+    // A widget that reads keys itself hears names, codes, key codes and what is held, modifiers as keys of their own.
+    await heard()
+    await session.act(agent, { act: 'keys', window, keys: ['shift+right', 'cmd+b', 'escape', 'f2', 'enter'], target: await centre('deck') })
+    assert.deepEqual((await heard()).filter(h => h.startsWith('keydown')), [
+      'keydown Shift ShiftLeft 16+shift', 'keydown ArrowRight ArrowRight 39+shift', 'keydown Meta MetaLeft 91+cmd', 'keydown b KeyB 66+cmd',
+      'keydown Escape Escape 27', 'keydown F2 F2 113', 'keydown Enter Enter 13',
+    ])
+    assert.deepEqual(await page.evaluate('window.clicks'), ['deck'])
+    await session.act(agent, { act: 'click', window, target: await centre('deck'), mods: ['shift', 'cmd'] })
+    assert.deepEqual(await page.evaluate('window.clicks'), ['deck', 'deck+shift+cmd'], 'a shift-command-click is one')
+
+    // Text a US keyboard has no key for is inserted whole, with its input events and no key events; Return is still a key.
+    await session.act(agent, { act: 'type', window, text: 'tide\nnaïve \u{1F6A2} ok', target: await centre('note') })
+    assert.equal(await page.evaluate('document.getElementById("note").value'), 'tide\nnaïve \u{1F6A2} ok')
+    const typed = await heard()
+    assert.deepEqual(typed.filter(h => /ï|\u{1F6A2}/u.test(h)), ['beforeinput ï insertText ', 'input ï insertText ', 'beforeinput \u{1F6A2} insertText ', 'input \u{1F6A2} insertText '])
+    assert.ok(typed.includes('keydown Enter Enter 13'))
+
+    // A name the grammar does not have is refused whole.
+    await heard()
+    await assert.rejects(keys('return', 'frobnicate'), refusal('bad_request'))
+    assert.deepEqual(await heard(), [])
   } finally {
     await chrome.stop()
   }

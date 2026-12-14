@@ -120,7 +120,9 @@ function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; vi
     drag: async (from: { x: number; y: number }, to: { x: number; y: number }) => { log.push(`drag ${from.x},${from.y}>${to.x},${to.y}`) },
     focus: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : at(1, 1); log.push(`focus ${q.selector ?? q.name ?? q.text ?? (q.point ? `${q.point.x},${q.point.y}` : undefined)}${found ? '' : ' (none)'}`); return Boolean(found) },
     insertText: async (text: string) => { log.push(`insert ${text}`) },
+    type: async (text: string) => { log.push(`type ${text}`) },
     key: async (key: string) => { log.push(`key ${key}`) },
+    keys: async (keys: string | readonly string[]) => { log.push(`keys ${keys}`) },
     wheel: async (_x: number, _y: number, _dx: number, dy: number) => { wheels += 1; log.push(`wheel ${dy}`) },
     textState: async () => ({ present: script.present ?? false, visible: script.visibleAfter !== undefined && wheels >= script.visibleAfter, scrollTop: script.stuck ? 0 : wheels * 400, scrollLeft: 0, x: 640, y: 400 }),
     viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
@@ -1164,7 +1166,7 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
     await session.act(alice, { act: 'click', window: page, target: { shot: look.shot, x: 300, y: 200 } })
     await session.act(alice, { act: 'type', window: page, text: 'hello', confirm: true })
     await session.act(alice, { act: 'scroll', window: page, target: { point: { x: 5, y: 5 } }, dy: 3 })
-    assert.deepEqual(log.slice(5), ['click 300,200', 'insert hello', 'key Enter', 'wheel 120'])
+    assert.deepEqual(log.slice(5), ['click 300,200', 'type hello', 'key Enter', 'wheel 120'])
     await assert.rejects(session.act(alice, { act: 'click', window: page, target: { ref: 'e3' } }), refusal('bad_request'))
     assert.match((await session.ax(alice, { window: page, query: 'save' })).text, /^button "Save"/)
     assert.equal((await session.ax(alice, { window: page, query: 'save', waitMs: 0 })).reads, 1)
@@ -1203,7 +1205,7 @@ test('a window point reaches the same place over DevTools as by window events: c
   await session.act(alice, { act: 'drag', window: MAIL, target: at, path: [{ point: { x: 400, y: 300 } }, { point: { x: 500, y: 400 } }], method: 'cdp' })
   await session.act(alice, { act: 'scroll', window: MAIL, target: at, dy: 3, method: 'cdp' })
   await session.act(alice, { act: 'type', window: MAIL, target: at, text: 'rye', method: 'cdp' })
-  assert.deepEqual(page.log.slice(1), ['click 300,120 x2', 'click 300,120 right', 'click 300,120', 'drag 300,120>500,320', 'drag 300,120>500,320', 'click 300,120', 'insert rye'])
+  assert.deepEqual(page.log.slice(1), ['click 300,120 x2', 'click 300,120 right', 'click 300,120', 'drag 300,120>500,320', 'drag 300,120>500,320', 'click 300,120', 'type rye'])
   assert.deepEqual(wheels, ['300,120 120'])
   // Typing and keys with no point ask nothing about where the page is.
   const reads = desktop.of('ax_tree').length

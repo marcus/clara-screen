@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
+import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
@@ -1335,17 +1336,26 @@ export class DesktopSession {
       if (!t || !('point' in t)) throw new ScreenRefusal('bad_request', `a page ${request.act} needs ${what} as a point; refs belong to the accessibility tree`)
       return pagePoint(await (frame ??= this.pageFrame(caller, info)), t.point, window)
     }
+    // Keys held through a click, a drag or a scroll, as the native route holds them. A name it does not know is refused here.
+    const held = modifierFlags(request.mods), modifiers = held ? { modifiers: held } : {}
     switch (request.act) {
-      case 'click': case 'press': { const p = await point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}) }); break }
-      case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); await page.drag(from, to); break }
-      case 'scroll': { const p = await point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k); break }
+      case 'click': case 'press': { const p = await point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}), ...modifiers }); break }
+      case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); await page.drag(from, to, modifiers); break }
+      case 'scroll': { const p = await point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k, held); break }
       case 'type': {
         if (request.target) { const p = await point(request.target, 'target'); await page.click(p.x, p.y) }
-        await page.insertText(request.text ?? '')
+        await page.type(request.text ?? '')
         if (request.confirm) await page.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
         break
       }
-      case 'keys': for (const key of request.keys ?? (request.text ? [request.text] : [])) await page.key(key); break
+      case 'keys': {
+        // The helper's two forms: a sequence in `keys`, or one key name in `text` with `mods`. Parsed before the click, so a bad name does nothing.
+        const sequence = request.keys ?? (request.text ? [[...(request.mods ?? []), request.text === '+' ? 'plus' : request.text].join('+')] : [])
+        parseKeys(sequence)
+        if (request.target) { const p = await point(request.target, 'target'); await page.click(p.x, p.y) }
+        await page.keys(sequence)
+        break
+      }
       default: throw new ScreenRefusal('bad_request', `${request.act} has no page form; use cdp for anything else`)
     }
     return { methodUsed: 'cdp', raw: {} }

@@ -6,6 +6,7 @@
 import { ScreenRefusal } from '../types.ts'
 import type { Frame, Point } from '../types.ts'
 import { identifyBrowser } from './cdp-browser.ts'
+import { keyEvents, parseKeys, typingSteps } from './cdp-keys.ts'
 import type { BrowserIdentity } from './cdp-browser.ts'
 import { blockerFromPageText, clamp } from './types.ts'
 import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
@@ -372,36 +373,56 @@ export class CdpBackend implements CapabilityBackend {
     return this.send('Input.dispatchMouseEvent', { type, x, y, ...extra })
   }
 
-  async click(x: number, y: number, options: { button?: MouseButton; count?: number } = {}): Promise<void> {
+  /** `modifiers` are DevTools flags for keys held through the click (modifierFlags): a shift-click, a command-click. */
+  async click(x: number, y: number, options: { button?: MouseButton; count?: number; modifiers?: number } = {}): Promise<void> {
     const button = options.button ?? 'left', buttons = button === 'left' ? 1 : 2, count = options.count ?? 1
-    await this.mouse('mouseMoved', x, y, { buttons: 0 })
+    const held = options.modifiers ? { modifiers: options.modifiers } : {}
+    await this.mouse('mouseMoved', x, y, { buttons: 0, ...held })
     for (let n = 1; n <= count; n++) {
-      await this.mouse('mousePressed', x, y, { button, buttons, clickCount: n })
-      await this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n })
+      await this.mouse('mousePressed', x, y, { button, buttons, clickCount: n, ...held })
+      await this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n, ...held })
     }
   }
 
   /** Press at `from`, move through `steps` points, release at `to`. Works in the background, sliders included. */
-  async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number } = {}): Promise<void> {
+  async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number; modifiers?: number } = {}): Promise<void> {
     const steps = Math.max(2, options.steps ?? 12)
-    await this.mouse('mouseMoved', from.x, from.y, { buttons: 0 })
-    await this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1 })
+    const held = options.modifiers ? { modifiers: options.modifiers } : {}
+    await this.mouse('mouseMoved', from.x, from.y, { buttons: 0, ...held })
+    await this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1, ...held })
     for (let i = 1; i <= steps; i++) {
-      await this.mouse('mouseMoved', from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps, { button: 'left', buttons: 1 })
+      await this.mouse('mouseMoved', from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps, { button: 'left', buttons: 1, ...held })
     }
     if (options.holdMs) await new Promise(r => setTimeout(r, options.holdMs))
-    await this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1 })
+    await this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1, ...held })
   }
 
   /** Positive deltaY scrolls the content up, showing what is further down. */
-  wheel(x: number, y: number, deltaX: number, deltaY: number): Promise<unknown> { return this.mouse('mouseWheel', x, y, { deltaX, deltaY }) }
+  wheel(x: number, y: number, deltaX: number, deltaY: number, modifiers = 0): Promise<unknown> { return this.mouse('mouseWheel', x, y, { deltaX, deltaY, ...(modifiers ? { modifiers } : {}) }) }
 
   insertText(text: string): Promise<unknown> { return this.send('Input.insertText', { text }) }
 
+  /** One key event pair exactly as given. `keys()` and `type()` are the ones that know what a keyboard sends. */
   async key(key: string, options: { code?: string; keyCode?: number; modifiers?: number; text?: string } = {}): Promise<void> {
     const base = { key, ...(options.code ? { code: options.code } : {}), ...(options.keyCode ? { windowsVirtualKeyCode: options.keyCode } : {}), ...(options.modifiers ? { modifiers: options.modifiers } : {}) }
     await this.send('Input.dispatchKeyEvent', { type: options.text ? 'keyDown' : 'rawKeyDown', ...base, ...(options.text ? { text: options.text } : {}) })
     await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+  }
+
+  /**
+   * Key combinations in the native route's grammar ("cmd+a", "shift+right,return"), as the events a keyboard sends.
+   * The whole sequence is parsed first: a name it does not know is refused before any key is sent.
+   */
+  async keys(sequence: string | readonly string[]): Promise<void> {
+    for (const combo of parseKeys(sequence)) for (const event of keyEvents(combo)) await this.send('Input.dispatchKeyEvent', { ...event })
+  }
+
+  /** Typed text as a keyboard gives it: a key press for each character it has a key for, Return and Tab as their keys, and anything else inserted whole. */
+  async type(text: string): Promise<void> {
+    for (const step of typingSteps(text)) {
+      if ('insert' in step) await this.insertText(step.insert)
+      else for (const event of step.events) await this.send('Input.dispatchKeyEvent', { ...event })
+    }
   }
 
   /** Focuses an element and selects what it holds, so inserted text replaces it. False when there is no such element. */
