@@ -69,6 +69,8 @@ class Desktop implements HelperPort {
   /** Decides each lease the helper is told about: return a reply, or throw a refusal (a person saying no to the foreground). */
   onLease: (fields: Record<string, any>) => HelperReply = () => ({})
   actDelayMs = 0
+  /** How long each act was to be waited for, as the port was told. None: the wait every request has. */
+  waits: (number | undefined)[] = []
   running = new Map<number, number>()
   maxTogether = 0
   maxPerWindow = 0
@@ -77,8 +79,9 @@ class Desktop implements HelperPort {
   private listeners = new Set<(e: HelperEvent) => void>()
   private seq = 0
 
-  async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+  async request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
     this.calls.push({ op, fields })
+    if (op === 'act') this.waits.push(timeoutMs)
     const f = fields as Record<string, any>
     switch (op) {
       case 'hello': return this.hello
@@ -5441,6 +5444,59 @@ test('what the helper was told of a lease is told again once the connection to i
   await session.act(alice, { ...press, method: 'foreground' })
   assert.deepEqual(told().slice(5), ['lease_set foreground', `lease_set ${MAIL}`, 'lease_set foreground', 'act'])
   await session.close()
+})
+
+test('the helper is told a lease that lasts the keys of a text typed under it, and the act is waited for as long: a long text is cut short at neither end', async () => {
+  const field = { window: MAIL, target: { ref: 'e5' } } as const
+  // Each time the helper was told of a lease: which one, and for how long from then.
+  const made = () => {
+    const clock = { now: 1_000_000 }
+    const built = sessionFor({ now: () => clock.now })
+    const told: [unknown, number][] = []
+    built.desktop.onLease = f => { told.push([f.foreground ? 'foreground' : f.window, f.expires - clock.now]); return {} }
+    return { ...built, clock, told }
+  }
+  const { desktop, session, registry, clock, told } = made()
+  await session.act(alice, { ...field, act: 'type', text: 'Hello' })
+  assert.deepEqual([told, desktop.waits], [[[MAIL, 60_000]], [30_060]])
+  // 21 s of that minute are left. A short text fits in them beside the 20 s every act is sure of: nothing is told again.
+  clock.now += 39_000
+  await session.act(alice, { ...field, act: 'type', text: 'Hello' })
+  assert.equal(told.length, 1)
+  // 6,000 characters may take 72 s, and the helper stops at the next key once its copy of a lease has run out. So
+  // it is told again before the act goes, for its minute and the keys, and the act is waited for 30 s and the keys.
+  desktop.onAct = f => { assert.equal(told.length, 2, 'told before the act went'); return { method_used: f.method ?? 'auto' } }
+  await session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000) })
+  assert.deepEqual([told.slice(1), desktop.waits.at(-1)], [[[MAIL, 132_000]], 102_000])
+  // What it was told then stands for what comes after.
+  clock.now += 30_000
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual([told.length, desktop.waits.at(-1)], [2, undefined])
+  // The client asks the session that is there. One that has closed is asked nothing.
+  assert.equal(typeof registry.helper!.keepLease, 'function')
+  await session.close()
+  assert.equal(registry.helper!.keepLease, undefined)
+
+  // A value: its repair by keys is not known of before it is sent, so its lease and its wait are for the keys too.
+  // An intent's routes go through the same client.
+  const value = made()
+  value.desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'changed' })
+  const set = await value.session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'x'.repeat(4_000) })
+  assert.deepEqual([set.ok, value.desktop.acts(), value.told, value.desktop.waits], [true, ['set_value:auto'], [[MAIL, 60_000], [MAIL, 108_000]], [78_000]])
+  await value.session.close()
+
+  // In front the act needs the foreground lease as well, so the helper is told about both. In the background it
+  // needs the window's alone, and a foreground the caller holds is left as it is.
+  const front = made()
+  await front.session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000), method: 'foreground' })
+  assert.deepEqual(front.told, [[MAIL, 60_000], ['foreground', 60_000], [MAIL, 132_000], ['foreground', 132_000]])
+  await front.session.close()
+  const behind = made()
+  await behind.session.hold(alice, 'foreground')
+  await behind.session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000), method: 'event' })
+  assert.deepEqual(behind.told, [['foreground', 60_000], [MAIL, 60_000], [MAIL, 132_000]])
+  await behind.session.close()
 })
 
 test('a holder is named to another caller as data: one short line in quotation marks, and never a sentence of its own', async () => {

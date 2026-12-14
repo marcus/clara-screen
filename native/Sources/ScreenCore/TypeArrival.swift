@@ -237,13 +237,15 @@ public enum TypedReadback: Equatable {
   /// What is wrong with a field that changed after `typed` went into it; nil when nothing is known to be. An empty
   /// field must hold exactly the text. One that had text must not have grown by more than the text, since that is
   /// a replacement expanding as it was typed, and, when its role is a one-line field, the text must account for
-  /// the change (`accounts`): if it does not, keys were dropped or the field rewrote them.
-  public static func mismatch(before: String, typed: String, after: String, role: String) -> Mismatch? {
+  /// the change (`accounts`): if it does not, keys were dropped or the field rewrote them. `whole` asks that of a
+  /// field of any role. It is for a text the keys carried only because a paste was held back: a paste puts it in
+  /// whole or not at all, so a text area that changed and does not hold it is not taken for one that got it.
+  public static func mismatch(before: String, typed: String, after: String, role: String, whole: Bool = false) -> Mismatch? {
     let was = lines(before), text = lines(typed), now = lines(after)
     if was.isEmpty { return now == text ? nil : .differs }
     let most = was.count + text.count
     if now.count > most { return .grew(atMost: most) }
-    return lineRoles.contains(role) && !accounts(before: was, typed: text, after: now) ? .lost(atMost: most) : nil
+    return (whole || lineRoles.contains(role)) && !accounts(before: was, typed: text, after: now) ? .lost(atMost: most) : nil
   }
 }
 
