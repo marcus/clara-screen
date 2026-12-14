@@ -15,6 +15,7 @@ import { PolicyEngine } from '../src/policy/index.ts'
 import { SENSITIVE_BUNDLES } from '../src/router/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
 import { refusalFromHelper } from '../src/capabilities/index.ts'
+import { readsLikeAddressOrPath } from '../src/router/act-audit.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
 import type { CheckedRoute } from '../src/router/router.ts'
@@ -4477,6 +4478,83 @@ test('an intent says when its type clicked the field, went unconfirmed or left t
   reply = { method_used: 'event', effect: 'changed' }
   const plain = await router.setField(MAIL, { ref: 'e5' }, 'Hello')
   assert.deepEqual([plain.ok, 'focusClick' in plain.detail!, 'focusConfirmed' in plain.detail!, 'caretAtEnd' in plain.detail!], [true, false, false, false])
+})
+
+test('a label of any length costs an act no more than a short one', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const acted = () => audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.acted
+  const long = 100_000, within = 1000
+  // The helper sends a label whole, and a window or a page can show one unbroken word of any length. The tests for
+  // a path three names deep and for a host with a path once tried such a word every way it can be split, and one
+  // act held the process for seconds.
+  const labels: [what: string, label: string, kept: string][] = [
+    ['a word', 'a'.repeat(long), 'a'.repeat(64)],
+    ['a dotted word', 'a.'.repeat(long / 2), 'a.'.repeat(32)],
+    ['a slashed one', `Clients/${'a'.repeat(long)}`, `Clients/${'a'.repeat(56)}`],
+    ['a word before a slash', `${'a'.repeat(long)}/`, 'a'.repeat(64)],
+    ['dots', '.'.repeat(long), '.'.repeat(64)],
+  ]
+  for (const [what, label, kept] of labels) {
+    desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'staticText', label } })
+    const started = performance.now()
+    await session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e8' } })
+    const took = performance.now() - started
+    assert.ok(took < within, `${what} of ${long} characters took ${Math.round(took)} ms`)
+    assert.deepEqual(acted(), { role: 'staticText', label: `${kept}…` }, what)
+  }
+  // The same for the act's own text, which is looked for in the label: a search for one long text in another can
+  // take the product of their lengths.
+  desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'textField', label: 'a'.repeat(4 * long) } })
+  const started = performance.now()
+  await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: `${'a'.repeat(long)}b${'a'.repeat(long)}` })
+  const took = performance.now() - started
+  assert.ok(took < within, `a text of ${2 * long} characters looked for in a label of ${4 * long} took ${Math.round(took)} ms`)
+  assert.deepEqual(acted(), { role: 'textField' }, 'the start of the text is in the label')
+
+  // A label is read as far as its first 256 characters. An address within them leaves the label out. One past
+  // them is not looked for, and the line keeps the start of the label as it does of any other.
+  const notes = (times: number) => 'Order notes '.repeat(times), address = 'see https://bakery.example/reset?token=abc123'
+  const clicked = async (label: string) => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'staticText', label } })
+    await session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e8' } })
+    return acted()
+  }
+  const start = { role: 'staticText', label: `${notes(6).slice(0, 64)}…` }
+  assert.deepEqual(await clicked(notes(20) + address), { role: 'staticText' }, 'the address starts at 240')
+  assert.deepEqual(await clicked(notes(22) + address), start, 'the address starts at 264')
+  assert.deepEqual(await clicked(notes(2).replaceAll(' ', '\n'.repeat(200)) + address), { role: 'staticText' }, 'the characters are counted on one line')
+
+  // The act's own text is looked for in the same part. A text too long to fit there is found by its start, so no
+  // line keeps the beginning of one.
+  const text = 'sesame42 '.repeat(40).trim()
+  const typed = async (label: string) => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'textField', label } })
+    await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text })
+    return acted()
+  }
+  assert.deepEqual(await typed(text), { role: 'textField' }, 'the label is the text')
+  assert.deepEqual(await typed(`Find: ${text}`), { role: 'textField' })
+  assert.deepEqual(await typed(notes(5) + text), { role: 'textField' }, 'the text starts at 60, inside what a line keeps')
+  assert.deepEqual(await typed(notes(22) + text), { role: 'textField', label: `${notes(6).slice(0, 64)}…` }, 'past what is read, where nothing is kept either')
+  assert.doesNotMatch(JSON.stringify(audit), /sesame|token=|bakery/)
+})
+
+test('the test for an address or a path reads a long text in time that grows in step with its length', () => {
+  const long = 50_000, within = 1000
+  const of = (unit: string) => unit.repeat(Math.ceil(long / unit.length))
+  // The label of an act is read as far as 256 characters, which would hide a slow pattern from a test of a line.
+  // So each shape goes to the test itself, whole: runs of every character a pattern here names, alone and mixed.
+  const shapes = [
+    of('a'), of('1'), of('a.'), `${of('a.')}/`, `${of('a')}/`, of('a/'), of('1/'), `a/${of('1/')}`, `x/${of('a')}`, `x/${of('a.')}!`,
+    of('x/a. '), of('a:'), of('a+'), of('~'), of('~a'), of('.'), of('www.'), of('='), of('a='), of('\\'), of('a\\'), of('a '), of('a/ '),
+    of('a/b '), of(' /'), of('1a/1'), of('a/a/1 '), `${of('1a')}/`, of('/'), of(':'), of(' '), `${of('a')}://`,
+  ]
+  for (const text of shapes) {
+    const started = performance.now()
+    readsLikeAddressOrPath(text)
+    const took = performance.now() - started
+    assert.ok(took < within, `${JSON.stringify(text.slice(0, 8))} and on for ${text.length} characters took ${Math.round(took)} ms`)
+  }
 })
 
 test('health names what works, what is in the way and who holds what', async () => {

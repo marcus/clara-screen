@@ -8,9 +8,9 @@
  *   could not read is kept as its code (actRefusal), and a label that holds the act's own text is left out. That is
  *   the whole of the claim: a label is whatever the screen shows, so a later act on text that shows what was typed
  *   records it as a label.
- * - A label is on-screen text. It is cut to AUDIT_LABEL_LIMIT characters. It is left out when it reads like an
- *   address or a path (ADDRESS_OR_PATH), when the element is a password field, and when the act typed into
- *   something that its own content may name.
+ * - A label is on-screen text. It is read as far as AUDIT_LABEL_READ characters and cut to AUDIT_LABEL_LIMIT. It
+ *   is left out when it reads like an address or a path (ADDRESS_OR_PATH), when the element is a password field,
+ *   and when the act typed into something that its own content may name.
  * - A guarded session (one with a target classifier, docs/target-policy.md) keeps screen metadata out of its
  *   audit. There the line holds no label, role or name: only refs, points, lengths and key names.
  */
@@ -21,12 +21,30 @@ import { URL_LIKE } from './target-facts.ts'
 
 /** The most of a label, a name or an id that one line keeps. */
 const AUDIT_LABEL_LIMIT = 64
+/**
+ * How much of a label is read at all. A window or a page can show text of any length, the helper sends a label
+ * whole, and every act of an ordinary session comes through here, audit sink or not. What is past this many
+ * characters is not judged, not compared and not kept, so no label can hold the process up.
+ */
+const AUDIT_LABEL_READ = 256
+/** A run with no white space in it, as far as it can count towards what is read. */
+const WORD = new RegExp(`\\S{1,${AUDIT_LABEL_READ}}`, 'g')
 /** The helper takes at most this many key combinations in one act. */
 const MOST_KEYS = 32
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
-/** Text on one line, as a label is compared and kept. */
-const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim()
+/**
+ * The part of a text that is read, as a label is judged, compared and kept: its first AUDIT_LABEL_READ characters
+ * on one line. It stops reading once it has them.
+ */
+function lead(text: string): string {
+  let line = ''
+  for (const [word] of text.matchAll(WORD)) {
+    line += (line ? ' ' : '') + word
+    if (line.length >= AUDIT_LABEL_READ) break
+  }
+  return line.slice(0, AUDIT_LABEL_READ)
+}
 const clip = (text: string): string => {
   const chars = [...text]
   return chars.length > AUDIT_LABEL_LIMIT ? `${chars.slice(0, AUDIT_LABEL_LIMIT).join('')}…` : text
@@ -37,6 +55,10 @@ const clip = (text: string): string => {
  * such a label out. The test starts from the one target facts apply (URL_LIKE: a scheme with `//`, a path from the
  * root, a host with a path) and adds what that one lets through, since a log keeps what it is given. One slash
  * between two words stays (`Q3/Q4 plan`, `and/or`), and so do a date and a file name on its own.
+ *
+ * Each of these is written to read a text in time that grows in step with its length, and the test holds each to
+ * it. A pattern that tries a long word every way it can be split takes the square of the word's length, and one
+ * label did hold the process for seconds that way.
  */
 const ADDRESS_OR_PATH: readonly RegExp[] = [
   URL_LIKE,
@@ -45,15 +67,21 @@ const ADDRESS_OR_PATH: readonly RegExp[] = [
   /[^\s=]=[^\s=]/,                                           // a query, with or without what it follows: `token=abc123`
   /(?:^|\s)(?:~[^\s/]*|\.\.?)\//,                            // from home or from here: `~/a`, `./a`, `../a`
   /\S\\\S/,                                                  // names joined by backslashes
-  /(?:^|\s)(?:[^\s/]*[A-Za-z][^\s/]*\/){2}[^\s/]*[A-Za-z]/,  // three names down or more: `Projects/Clients/Harbour`
+  // Three names down or more: `Projects/Clients/Harbour`. A name is a run with a letter in it, read as what comes
+  // before its first letter, that letter, and the rest. That is one way to split it. "Anything, a letter, anything"
+  // says the same and has a way for every letter in the name.
+  /(?:^|\s)(?:[^\s/A-Za-z]*[A-Za-z][^\s/]*\/){2}[^\s/A-Za-z]*[A-Za-z]/,
   /\S\/[^/]*\.[A-Za-z][A-Za-z0-9]{0,7}(?=\s|$)/,             // a folder and a file: `Desktop/Tax Return 2025.pdf`
 ]
+
+/** Whether a text reads like an address or a path. It takes a text of any length, which is how its test times it. */
+export const readsLikeAddressOrPath = (text: string): boolean => ADDRESS_OR_PATH.some(test => test.test(text))
 
 /** On-screen text short enough for a log line, or nothing when it should not be kept at all. */
 function shortLabel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
-  const text = oneLine(value)
-  return text && !ADDRESS_OR_PATH.some(test => test.test(text)) ? clip(text) : undefined
+  const text = lead(value)
+  return text && !readsLikeAddressOrPath(text) ? clip(text) : undefined
 }
 
 // Keys, read the way the helper reads them (native/Sources/ScreenCore/Keys.swift). A name this list lacks is
@@ -168,8 +196,12 @@ function elementOf(acted: unknown, typing: boolean, text?: string): { role?: str
   if (!isObject(acted)) return undefined
   const role = shortLabel(acted.role)
   const secure = acted.secure === true || /secure/i.test(role ?? '')
-  const typed = oneLine(text ?? '')
-  const showsText = typed !== '' && typeof acted.label === 'string' && oneLine(acted.label).includes(typed)
+  // The text is looked for in the part of the label that is read. A long text is looked for by its start. A line
+  // keeps the label's first AUDIT_LABEL_LIMIT characters, which take up to twice as many places in the string, and
+  // from any of those places this much of the text is still within the part read. So a text that begins anywhere
+  // in what a line keeps is found, however long it is.
+  const typed = lead(text ?? '').slice(0, AUDIT_LABEL_READ - 2 * AUDIT_LABEL_LIMIT)
+  const showsText = typed !== '' && typeof acted.label === 'string' && lead(acted.label).includes(typed)
   const named = !secure && !showsText && (!typing || (role !== undefined && NAMED_APART_FROM_VALUE.has(role)))
   const label = named ? shortLabel(acted.label) : undefined
   return role || label || secure ? { ...(role ? { role } : {}), ...(label ? { label } : {}), ...(secure ? { secure: true } : {}) } : undefined
