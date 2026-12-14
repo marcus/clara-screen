@@ -199,20 +199,25 @@ public enum AXTree {
     /// Every label and value whole instead of cut at `labelWidth` and `valueWidth` characters. The byte limit still
     /// bounds the read: a text is cut only where that limit falls.
     public var full = false
+    /// On a `query` read, follow a label or value the line cut with the part of it around the match, when the match
+    /// lies past the cut: `value="Line 1 of the log…" match="…see the deck notes for berth…"`. For a caller that
+    /// reads the lines itself. Never for one that takes a name from them: without it each text is listed from its
+    /// start, as the released helper lists it, so a document that mentions a name deep inside is not taken for it.
+    public var excerpt = false
     /// The walk stops when `now()` reaches this, with what it read so far.
     public var deadline: Date?
     public var now: () -> Date = Date.init
     public init(allowZeroFrame: Bool = false, query: String? = nil, role: String? = nil, exactName: String? = nil, includeRoot: Bool = false,
                 capCollections: Bool = true, inline: Bool = false, windowFrame: CGRect? = nil, skeleton: Bool = false,
-                breadcrumbs: Bool = false, collapseAppleMenu: Bool = false, full: Bool = false, deadline: Date? = nil,
-                now: @escaping () -> Date = Date.init) {
+                breadcrumbs: Bool = false, collapseAppleMenu: Bool = false, full: Bool = false, excerpt: Bool = false,
+                deadline: Date? = nil, now: @escaping () -> Date = Date.init) {
       self.allowZeroFrame = allowZeroFrame; self.query = query; self.role = role; self.includeRoot = includeRoot
       self.exactName = exactName
       self.capCollections = capCollections
       self.inline = inline
       self.windowFrame = windowFrame; self.skeleton = skeleton; self.breadcrumbs = breadcrumbs
       self.collapseAppleMenu = collapseAppleMenu
-      self.full = full
+      self.full = full; self.excerpt = excerpt
       self.deadline = deadline; self.now = now
     }
     var filtering: Bool { exactName != nil || !(query ?? "").isEmpty || !(role ?? "").isEmpty }
@@ -339,6 +344,8 @@ public enum AXTree {
   /// in `Result.clipped`; a ref read of the element, or `Options.full`, shows it whole.
   public static let labelWidth = 80
   public static let valueWidth = 60
+  /// The most characters of a cut text an excerpt shows around a match (`Options.excerpt`).
+  public static let matchWidth = 48
 
   /// How a line shows its element's label and value.
   struct LineText {
@@ -349,8 +356,8 @@ public enum AXTree {
     var room = Int.max
     /// The element a ref read asked for: its value is shown even when it repeats the label.
     var requested = false
-    /// The read's query, folded and on one line. A text cut at its width shows the part that matched when that lies
-    /// past the cut.
+    /// The query of a read that asked for excerpts, folded and on one line. A text cut at its width is then followed
+    /// by the part around the match, when that lies past the cut.
     var query: String?
   }
 
@@ -372,10 +379,12 @@ public enum AXTree {
     let value = info.value.flatMap { $0.isEmpty || ($0 == info.label && !text.requested) ? nil : $0 }
     let ellipsis = "…".utf8.count
     var short = 0, over = 0
+    var match: String?   // the part of a cut text around the query's match, on a read that asked for excerpts
     if let width = text.label {
       let shown = excerpt(displayLabel(info), width, query: text.query)
       head += shown.text
       if shown.cut { short += 1 }
+      match = shown.match
     } else {
       // Reserve the closing quote, all actions, state and bounds, and room for a value to say that it was cut.
       let flat = flattened(displayLabel(info))
@@ -391,9 +400,10 @@ public enum AXTree {
     if let v = value {
       head += " value=\""
       if let width = text.value {
-        let shown = excerpt(v, width, query: text.query)
+        let shown = excerpt(v, width, query: match == nil ? text.query : nil)
         head += shown.text
         if shown.cut { short += 1 }
+        match = match ?? shown.match
       } else {
         // Reserve the closing quote and all actions, state and bounds before spending bytes on the value.
         let room = text.room - head.utf8.count - tail.utf8.count - 1
@@ -404,31 +414,31 @@ public enum AXTree {
       }
       head += "\""
     }
+    // In a part of its own, after the value: `value` stays the value's start, whatever reads it.
+    if let match { head += " match=\"" + match + "\"" }
     return (head + tail, short, over)
   }
 
-  /// A text on one line in at most `width` characters: its start and an ellipsis. When `query` (folded) matched past
-  /// that cut, a shorter start, an ellipsis and the part around the match instead, so the line shows why it is listed.
-  static func excerpt(_ s: String, _ width: Int, query: String? = nil) -> (text: String, cut: Bool) {
+  /// How a line shows a text: on one line in at most `width` characters, its start and an ellipsis when it is longer,
+  /// which is what the released helper prints. `match` is the part around the first match of `query` (folded, on
+  /// one line), given when the text was cut and the match does not lie wholly in what is shown: at most `matchWidth`
+  /// characters, with an ellipsis on each side that is not the text's own end.
+  static func excerpt(_ s: String, _ width: Int, query: String? = nil) -> (text: String, cut: Bool, match: String?) {
     let flat = flattened(s)
-    guard flat.count > width else { return (flat, false) }
-    if let query, !query.isEmpty {
-      // Compared as the needle is: folded, then on one line (a curly quote folds to the straight one a line cannot hold).
-      let folded = flattened(fold(flat))
-      // A position carries back only while folding keeps the character count, which it does outside a few scripts.
-      if folded.count == flat.count, let hit = folded.range(of: query) {
-        let at = folded.distance(from: folded.startIndex, to: hit.lowerBound)
-        let lead = width / 4, window = width - lead
-        // The part shown starts a few characters before the match and never runs past the end of the text.
-        let start = min(at - 8, flat.count - window)
-        if at + query.count > width, start > lead {
-          let chars = Array(flat)
-          let end = min(chars.count, start + window)
-          return (String(chars[..<lead]) + "…" + String(chars[start..<end]) + (end < chars.count ? "…" : ""), true)
-        }
-      }
-    }
-    return (String(flat.prefix(width)) + "…", true)
+    let count = flat.count
+    guard count > width else { return (flat, false, nil) }
+    let text = String(flat.prefix(width)) + "…"
+    guard let query, !query.isEmpty else { return (text, true, nil) }
+    // Compared as the needle is: folded, then on one line (a curly quote folds to the straight one a line cannot hold).
+    let folded = flattened(fold(flat))
+    // A position carries back only while folding keeps the character count, which it does outside a few scripts.
+    guard folded.count == count, let hit = folded.range(of: query) else { return (text, true, nil) }
+    let at = folded.distance(from: folded.startIndex, to: hit.lowerBound)
+    guard at + query.count > width else { return (text, true, nil) }
+    // From a few characters before the match, and never past the end of the text.
+    let start = max(0, min(at - 8, count - matchWidth)), end = min(count, start + matchWidth)
+    let from = flat.index(flat.startIndex, offsetBy: start), to = flat.index(from, offsetBy: end - start)
+    return (text, true, (start > 0 ? "…" : "") + String(flat[from..<to]) + (end < count ? "…" : ""))
   }
 
   /// Window-local bounds in whole points: `@x,y w×h`.
@@ -610,7 +620,8 @@ public enum AXTree {
     let filtering = options.filtering
     // Texts the lines show only in part: `clipped` counts them all, `shortened` those cut at the listing width.
     var clipped = headShort + headOver, shortened = headShort
-    let needle = options.query.map { flattened(fold($0)) }
+    // The query as it is compared, for the excerpts of a read that asked for them.
+    let needle = options.excerpt ? options.query.map { flattened(fold($0)) } : nil
     var inDialog = false   // under a sheet, dialog or alert
     var dialogText = 0     // bytes of dialog text listed whole
     /// How an element's line shows its label and value. Whole, within the bytes left: the element a ref read asked

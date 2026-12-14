@@ -53,6 +53,7 @@ Commands
                                         The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
                                         --max-bytes is the budget for the text (512 to 65536)
                                         a line cuts a label at 80 characters and a value at 60; clipped counts those.
+                                        --query follows a cut text with the part that matched: match="…the words…"
                                         --ref e12 adds element: that label and value whole, line breaks and quotes kept
                                         --full lists every label and value whole, within --max-bytes
   intent <click|drag|set_field|menu|scroll_until> --window N

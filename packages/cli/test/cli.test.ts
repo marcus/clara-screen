@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
-import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
+import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla, parseAxText } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
@@ -1814,6 +1814,58 @@ test('an older helper has its cuts counted for it, and its ref read still names 
   helper.tree = () => ({ text: `e2 AXTextArea "" value="${NOTE.replace(/\n/g, ' ').replace(/"/g, "'")}" menu\n`, refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', subrole: '', label: '', actions: ['menu'], enabled: true, focused: false, value: NOTE, valueTruncated: false } })
   const read = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2' }) as Record<string, any>
   assert.deepEqual([read.element, 'clipped' in read], [{ ref: 'e2', role: 'AXTextArea', label: '', value: NOTE }, false])
+  rt.session.close()
+})
+
+test('a name is taken from the start of a text, and only an agent\'s own search asks for the part that matched', async () => {
+  // What the helper prints for a search of a sailing log held in one text area, above a field named "Deck notes:".
+  // Unasked, each text is listed from its start, as the released helper lists it. Asked (excerpt), a line whose text
+  // was cut is followed by the part around the match, in a part of its own.
+  const area = (match: string, height: number) => `e2 AXTextArea "" value="Line 1 of the sailing log: the ferry left pier 4 on time. Li…"${match} menu @0,40 800×${height}`
+  const note = '… 1 text cut short; read one whole by ref, or all with full'
+  const printed = (words: string, excerpt: boolean): string => words === 'deck notes'
+    ? [area(excerpt ? ' match="…see the deck notes for berth six. Line 201 of th…"' : '', 400), 'e5 AXTextField "Deck notes:" @20,460 400×22', note, ''].join('\n')
+    : [area(excerpt ? ' match="…Line 3000: gangway closed for repair. Line 3001 …"' : '', 500), ''].join('\n')
+  const lookup = async (unasked: boolean) => {
+    const helper = new WholeTextHelper()
+    // `unasked` is a helper that sent the part without being asked: the name still comes from the value's start.
+    helper.tree = f => f.query ? { text: printed(f.query, unasked || f.excerpt === true), refs: f.query === 'deck notes' ? 2 : 1, truncated: false, clipped: 1, window: 11, generation: 1 }
+      : { text: 'e1 AXWindow "Sailing log"\n', refs: 1, truncated: false, window: 11, generation: 1 }
+    helper.act = f => ({ method_used: f.method ?? 'ax', effect: f.act === 'scroll' ? 'unknown' : 'changed' })
+    return { helper, rt: await createRuntime({ helper, policyPath: POLICY }) }
+  }
+  for (const unasked of [false, true]) {
+    const { helper, rt } = await lookup(unasked)
+    // A field by name: the write goes to the field named for the words, not to the document that mentions them.
+    const set = await callTool(rt, 'desktop_intent', { verb: 'set_field', window: 11, target: { text: 'deck notes' }, text: 'Stow the gangway' }) as Record<string, any>
+    assert.deepEqual([set.ok, helper.of('act').map(a => `${a.act} ${a.target?.ref}`)], [true, ['set_value e5']], `unasked ${unasked}`)
+    // Words on line 3000 of a document are not on screen: scroll_until scrolls for them and does not claim to have found them.
+    const before = helper.of('act').length
+    const scroll = await callTool(rt, 'desktop_intent', { verb: 'scroll_until', window: 11, targetText: 'gangway closed', maxSteps: 6 }) as Record<string, any>
+    assert.deepEqual([scroll.ok, scroll.error?.code, helper.of('act').slice(before).every(a => a.act === 'scroll')], [false, 'not_found', true], `unasked ${unasked}`)
+    // A click by those words finds nothing to press.
+    const acts = helper.of('act').length
+    const click = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: { text: 'gangway closed' }, strategy: 'ax' }) as Record<string, any>
+    assert.deepEqual([click.ok, click.error?.code, helper.of('act').length - acts], [false, 'not_found', 0], `unasked ${unasked}`)
+    // None of these lookups asked for the part that matched: they send what the released host sends.
+    assert.ok(helper.of('ax_tree').length > 0 && helper.of('ax_tree').every(f => !('excerpt' in f)), 'no lookup asks for an excerpt')
+    rt.session.close()
+  }
+
+  // An agent's own search asks, and reads the part beside the value's start.
+  const { helper, rt } = await lookup(false)
+  const read = await callTool(rt, 'desktop_ax', { window: 11, query: 'deck notes' }) as Record<string, any>
+  assert.equal(helper.of('ax_tree').at(-1)!.excerpt, true)
+  assert.ok(read.text.includes('Li…" match="…see the deck notes for berth six. Line 201 of th…" menu'), read.text)
+  assert.deepEqual(parseAxText(read.text).map(n => [n.ref, n.value]), [['e2', 'Line 1 of the sailing log: the ferry left pier 4 on time. Li…'], ['e5', undefined]], 'the part is not the value')
+  // So does a wait and a batch step; a read with no query has nothing to excerpt and asks for nothing.
+  await callTool(rt, 'desktop_ax', { window: 11, query: 'deck notes', waitMs: 0 })
+  await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, query: 'deck notes' } }] })
+  assert.deepEqual(helper.of('ax_tree').slice(-2).map(f => f.excerpt), [true, true])
+  for (const args of [{}, { role: 'textArea' }, { exactName: 'Deck notes:' }, { ref: 'e2' }, { query: '  ' }]) {
+    await callTool(rt, 'desktop_ax', { window: 11, ...args }).catch(() => undefined)
+    assert.equal('excerpt' in helper.of('ax_tree').at(-1)!, false, JSON.stringify(args))
+  }
   rt.session.close()
 })
 

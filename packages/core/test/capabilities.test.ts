@@ -539,13 +539,24 @@ test('cut texts are counted from the text of a helper that did not count them', 
   assert.equal(countCutTexts(`e6 AXStaticText "${'🍊'.repeat(80)}…"\n`), 1, 'the width is in characters as a person counts them')
 })
 
-test('a line that shows the part of a long label a query matched still parses and matches', () => {
-  const text = 'e9 AXStaticText "Sailing times for th…ask the deckhand for a \'late return\' stamp before six…"\n… 1 text cut short; read one whole by ref, or all with full\n'
+test('the part of a cut text a search matched is a part of its own, never the label or the value', async () => {
+  const start = 'Sailing times for this week. '.repeat(3).slice(0, 80)
+  const text = `e9 AXStaticText "${start}…" match="…ask the deckhand for a 'late return' stamp before six…"\ne5 AXTextField "Late return:" value="${'pier/'.repeat(12)}…" match="…stamp the late return here…" confirm\n… 2 texts cut short; read one whole by ref, or all with full\n`
   const nodes = parseAxText(text)
-  assert.deepEqual(nodes.map(n => n.ref), ['e9'], 'the note is no element')
-  assert.deepEqual(matchAxNodes(nodes, { text: 'late return' }).map(n => n.ref), ['e9'])
-  assert.equal(countCutTexts(text), 0, 'a helper that writes this line counts its own cuts')
+  assert.deepEqual(nodes.map(n => [n.ref, n.label, n.value]), [['e9', `${start}…`, undefined], ['e5', 'Late return:', `${'pier/'.repeat(12)}…`]], 'the note is no element, and the part is neither text')
+  // A name is matched against the start a line shows, as it was before a line could carry the part.
+  assert.deepEqual(matchAxNodes(nodes, { text: 'late return' }).map(n => n.ref), ['e5'])
+  assert.deepEqual(matchAxNodes(nodes, { text: 'deckhand' }).map(n => n.ref), [])
+  assert.equal(countCutTexts(text), 2)
+  // On the wire only when a read asks for it.
+  const port = new MemoryHelper(op => op === 'ax_tree' ? { text, refs: 2, truncated: false, window: 11, clipped: 2 } : {})
+  const client = new HelperClient(port)
+  await client.axTree({ window: 11, query: 'late return', excerpt: true })
+  await client.axTree({ window: 11, query: 'late return', excerpt: false })
+  await new AxBackend(client).findAll(11, { text: 'late return' })
+  assert.deepEqual(port.of('ax_tree').map(f => f.excerpt), [true, undefined, undefined])
 })
+
 
 test('ax acts go through accessibility and the menu bar is walked one level at a time', async () => {
   const bars = ['m1 AXMenuBarItem "File"\nm2 AXMenuBarItem "Edit"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n  m6 AXMenuItem "Print…"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']

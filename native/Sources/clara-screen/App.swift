@@ -196,7 +196,7 @@ final class Helper {
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "watch_launch": true, "ax_full_text": true]]
+                             "watch_launch": true, "ax_full_text": true, "ax_excerpt": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -298,12 +298,15 @@ final class Helper {
     let skeleton = r.bool("skeleton") ?? false
     // Labels and values whole instead of cut at the listing width (hello says `ax_full_text` for a helper that reads this).
     let wholeText = r.bool("full") ?? false
+    // On a query read, the part of a cut text around the match, in a part of its own (`match="…"`). Asked for by a
+    // caller that reads the lines itself; one that takes a name from them never asks, and gets the lines it always got.
+    let excerpt = (r.bool("excerpt") ?? false) && query != nil
     if r.raw["exact_name"] != nil, exactName == nil || ref != nil || query != nil || wantsMenubar {
       throw ScreenError(.badRequest, "exact_name needs a name, with or without role, for a whole-window read: not with ref, query or menubar")
     }
     let gen = refs.observe(wid, size: w.frame.size).generation
     // Filtered and scoped reads are cached apart from full ones. The window number leads, for invalidate.
-    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", "\(wholeText)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
+    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", "\(wholeText)", "\(excerpt)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
     // Even a three-second cached tree can miss a newly launched status item or its open menu.
     let cacheTree = exactName == nil && !statusBar
     if cacheTree, r.bool("fresh") != true, let c = cacheLock.withLock({ axCache[key] }), Date().timeIntervalSince(c.at) < 3 {
@@ -359,7 +362,7 @@ final class Helper {
     // Frames on lines are window-local; menu bar frames are on the screen, so they carry none. A read gets 6 seconds.
     let options = AXTree.Options(allowZeroFrame: menubar, query: query, role: role, exactName: exactName, includeRoot: ref != nil,
                                  inline: inline, windowFrame: menubar ? nil : w.frame, skeleton: skeleton, breadcrumbs: true,
-                                 collapseAppleMenu: menubar, full: wholeText, deadline: Date().addingTimeInterval(6))
+                                 collapseAppleMenu: menubar, full: wholeText, excerpt: excerpt, deadline: Date().addingTimeInterval(6))
     // What is open over a whole window (sheets, dialogs, popovers, a menu) leads the text. A context or pop-up menu is
     // not in the window's tree, so it is also read in full after the window.
     let windowRoot = w.systemChrome ? nil : root

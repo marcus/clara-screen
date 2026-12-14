@@ -435,44 +435,89 @@ final class AXTextTests: XCTestCase {
     XCTAssertNil(res.soleRef)
   }
 
-  // MARK: a query shows what matched
+  // MARK: a query shows what matched, when the read asks
+
+  /// A sailing log of 250 lines in one text area, with the words on line 200, above a field named for them.
+  func log() -> FakeAX {
+    let text = (1...250).map { $0 == 200 ? "Line 200: see the deck notes for berth six." : "Line \($0) of the sailing log: the ferry left pier 4 on time." }
+      .joined(separator: " ")
+    return FakeAX(nodes: [
+      "w": (NodeInfo(role: "AXWindow", label: "Sailing log", frame: win), ["e2", "e5"]),
+      "e2": (NodeInfo(role: "AXTextArea", value: text, actions: ["AXShowMenu"], frame: CGRect(x: 0, y: 40, width: 800, height: 400)), []),
+      "e5": (NodeInfo(role: "AXTextField", label: "Deck notes:", value: "", frame: CGRect(x: 20, y: 460, width: 400, height: 22)), []),
+    ])
+  }
+  /// The part of `text` a `match` shows for `word`: from eight characters before it, `AXTree.matchWidth` in all.
+  func around(_ word: String, in text: String) -> String {
+    let chars = Array(text), at = text.distance(from: text.startIndex, to: text.range(of: word)!.lowerBound)
+    let start = max(0, min(at - 8, chars.count - AXTree.matchWidth)), end = min(chars.count, start + AXTree.matchWidth)
+    return (start > 0 ? "…" : "") + String(chars[start..<end]) + (end < chars.count ? "…" : "")
+  }
+
+  /// What a search prints unasked is what the released helper prints: each text from its start, cut at the width.
+  /// A caller that takes a name from these lines (a click or a set_field by name) then sees a value's start as it
+  /// always did, and never words from deep inside a document.
+  func testASearchListsEachTextFromItsStartUnlessAskedForTheMatch() {
+    let opts = AXTree.Options(query: "deck notes", windowFrame: win)
+    XCTAssertEqual(lines(read(log(), opts)), [
+      "e2 AXTextArea \"\" value=\"Line 1 of the sailing log: the ferry left pier 4 on time. Li…\" menu @0,40 800×400",
+      "e5 AXTextField \"Deck notes:\" @20,460 400×22",
+      "… 1 text \(hint)",
+    ])
+    let far = AXTree.Options(query: "line 249", windowFrame: win)
+    XCTAssertEqual(read(log(), far).text,
+                   "e2 AXTextArea \"\" value=\"Line 1 of the sailing log: the ferry left pier 4 on time. Li…\" menu @0,40 800×400\n")
+  }
+
+  /// Asked for (`excerpt`), the line keeps the value's start as it was and adds the part around the match after it,
+  /// in a part of its own: nothing that reads `value` can take the excerpt for the head of the value.
+  func testAnExcerptIsAPartOfItsOwnAfterTheValue() {
+    let res = read(log(), AXTree.Options(query: "deck notes", windowFrame: win, excerpt: true))
+    XCTAssertEqual(lines(res), [
+      "e2 AXTextArea \"\" value=\"Line 1 of the sailing log: the ferry left pier 4 on time. Li…\" match=\"…see the deck notes for berth six. Line 201 of th…\" menu @0,40 800×400",
+      "e5 AXTextField \"Deck notes:\" @20,460 400×22",
+      "… 1 text \(hint)",
+    ])
+    XCTAssertEqual(res.clipped, 1, "the value is cut once, however much of it the line shows")
+    XCTAssertEqual(AXTree.matchWidth, 48)
+  }
 
   func testAQueryShowsThePartThatMatchedPastTheCut() {
     var src = app()
-    // 300 characters with the word at 150: the line shows the start, then the part around the word.
+    // 300 characters with the word at 150: the line shows the start as ever, then the part around the word.
     let before = words(150, "berth"), after = words(143, "quay")
     let label = before + "gangway" + after
     XCTAssertEqual(label.count, 300)
     src.nodes["caption"]!.0.label = label
     src.nodes["w"]!.1 = ["caption", "save"]
-    let res = read(src, AXTree.Options(query: "GANGWAY"))
-    let chars = Array(label)
-    let start: String = String(chars[0..<20]), part: String = String(chars[142..<202])
-    XCTAssertEqual(res.text, "caption AXStaticText \"\(start)…\(part)…\"\n")
-    XCTAssertTrue(part.contains("gangway"))
+    let plain = "caption AXStaticText \"\(String(label.prefix(80)))…\"\n"
+    let res = read(src, AXTree.Options(query: "GANGWAY", excerpt: true))
+    XCTAssertEqual(res.text, "caption AXStaticText \"\(String(label.prefix(80)))…\" match=\"\(around("gangway", in: label))\"\n")
+    XCTAssertTrue(around("gangway", in: label).hasPrefix("…") && around("gangway", in: label).hasSuffix("…"))
     XCTAssertEqual(res.clipped, 1)
     XCTAssertEqual(res.soleRef, "caption")
-    // The same label listed without the query, or matched by its role alone, is cut at the width as ever.
-    let plain = "caption AXStaticText \"\(String(label.prefix(80)))…\"\n"
+    // Unasked, or matched by its role alone, the label is cut at the width and that is all.
+    XCTAssertEqual(read(src, AXTree.Options(query: "GANGWAY")).text, plain)
     XCTAssertTrue(read(src).text.hasPrefix(plain))
-    XCTAssertEqual(read(src, AXTree.Options(role: "staticText")).text, plain)
-    XCTAssertEqual(read(src, AXTree.Options(query: "statictext")).text, plain)
+    XCTAssertEqual(read(src, AXTree.Options(role: "staticText", excerpt: true)).text, plain)
+    XCTAssertEqual(read(src, AXTree.Options(query: "statictext", excerpt: true)).text, plain)
   }
 
-  func testAMatchBeforeTheCutKeepsThePlainForm() {
+  func testAMatchBeforeTheCutNeedsNoExcerpt() {
     var src = app()
     let label = "gangway " + words(292, "berth")
     src.nodes["caption"]!.0.label = label
     src.nodes["w"]!.1 = ["caption"]
-    let res = read(src, AXTree.Options(query: "gangway"))
+    let res = read(src, AXTree.Options(query: "gangway", excerpt: true))
     XCTAssertEqual(res.text, "caption AXStaticText \"\(String(label.prefix(80)))…\"\n")
     XCTAssertEqual(res.clipped, 1)
   }
 
   func testAMatchAtTheEndOrAcrossTheCutIsShown() {
-    // The note's last words: the value shows its start, then its end, with no ellipsis after the end.
-    let last = read(app(), AXTree.Options(query: "six sharp"))
-    XCTAssertEqual(last.text, "note AXTextArea \"\" value=\"The harbor ferr…nd for a 'late return' stamp before six sharp\"\n")
+    // The note's last words: the value's start, then its end, with no ellipsis after the end.
+    let last = read(app(), AXTree.Options(query: "six sharp", excerpt: true))
+    XCTAssertEqual(last.text, "note AXTextArea \"\" value=\"\(String(flatNote.prefix(60)))…\" match=\"\(around("six sharp", in: flatNote))\"\n")
+    XCTAssertEqual(around("six sharp", in: flatNote), "…khand for a 'late return' stamp before six sharp")
     XCTAssertEqual(last.clipped, 1)
     XCTAssertEqual(last.soleRef, "note")
     // A match that starts before the cut and ends after it.
@@ -480,28 +525,31 @@ final class AXTextTests: XCTestCase {
     let label = words(76, "berth") + "gangway" + words(117, "quay")
     src.nodes["caption"]!.0.label = label
     src.nodes["w"]!.1 = ["caption"]
-    let across = read(src, AXTree.Options(query: "gangway"))
-    let chars = Array(label)
-    let start: String = String(chars[0..<20]), part: String = String(chars[68..<128])
-    XCTAssertEqual(across.text, "caption AXStaticText \"\(start)…\(part)…\"\n")
+    let across = read(src, AXTree.Options(query: "gangway", excerpt: true))
+    XCTAssertEqual(across.text, "caption AXStaticText \"\(String(label.prefix(80)))…\" match=\"\(around("gangway", in: label))\"\n")
   }
 
   func testAQueryIsFoundAsItIsCompared() {
-    // Curly quotes and case fold for the comparison; the line shows the text's own characters.
+    // Curly quotes and case fold for the comparison; the excerpt shows the text's own characters.
     var src = app()
     let label = words(150, "berth") + "the “Tern” Gangway" + words(132, "quay")
     src.nodes["caption"]!.0.label = label
     src.nodes["w"]!.1 = ["caption"]
-    let res = read(src, AXTree.Options(query: "\"tern\" gangway"))
+    let res = read(src, AXTree.Options(query: "\"tern\" gangway", excerpt: true))
     XCTAssertEqual(res.refs, 1)
-    XCTAssertTrue(res.text.contains("the “Tern” Gangway"), res.text)
+    XCTAssertTrue(res.text.contains(" match=\"…") && res.text.contains("the “Tern” Gangway"), res.text)
     XCTAssertEqual(res.clipped, 1)
     // A value's line break is a space on the line, and a query that spans it in the app's text is still shown.
     src.nodes["path"]!.0.value = words(100, "pier") + "\nlast\ncall " + words(60, "dock")
     src.nodes["w"]!.1 = ["path"]
-    let value = read(src, AXTree.Options(query: "last\ncall"))
+    let value = read(src, AXTree.Options(query: "last\ncall", excerpt: true))
     XCTAssertEqual(value.refs, 1)
     XCTAssertTrue(value.text.contains(" last call "), value.text)
+    // A double quote in the app's text is a single one on the line, in an excerpt as in a value.
+    src.nodes["path"]!.0.value = words(100, "pier") + " say \"when\" twice " + words(60, "dock")
+    let quoted = read(src, AXTree.Options(query: "\"when\"", excerpt: true))
+    XCTAssertTrue(quoted.text.contains("say 'when' twice"), quoted.text)
+    XCTAssertEqual(quoted.text.components(separatedBy: "\"").count - 1, 6, "the label, the value and the excerpt, each in its own quotes")
   }
 
   // MARK: the only match

@@ -278,6 +278,12 @@ export interface AxTreeOptions {
   skeleton?: boolean
   /** Every label and value whole instead of cut at the listing width. Refused for a helper whose hello lacks `capabilities.ax_full_text`. */
   full?: boolean
+  /**
+   * On a `query` read, follow a text the line cut with the part of it around the match (`match="…"`). For a read an
+   * agent makes to look at the lines. Never set by a lookup that takes a name from them: unasked, the helper lists
+   * each text from its start, as it always has. A helper from before it lists the same lines without the part.
+   */
+  excerpt?: boolean
   inline?: boolean
   fresh?: boolean
   maxBytes?: number
@@ -440,7 +446,7 @@ export class HelperClient {
     }
     const reply = await this.request('ax_tree', defined({
       window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
-      skeleton: options.skeleton, full: options.full, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
+      skeleton: options.skeleton, full: options.full, excerpt: options.excerpt || undefined, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
     }))
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0

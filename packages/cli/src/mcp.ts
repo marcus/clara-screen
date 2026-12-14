@@ -697,7 +697,12 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
     }
-    case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'full', 'fresh', 'waitMs', 'maxBytes']) })
+    case 'desktop_ax': {
+      args = axArgs(args)
+      // The caller reads these lines itself, so a search shows the part of a cut text that matched. Lookups inside the session never ask.
+      const excerpt = typeof args.query === 'string' && args.query.trim() !== ''
+      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'full', 'fresh', 'waitMs', 'maxBytes']), ...(excerpt ? { excerpt } : {}) })
+    }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
       const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
