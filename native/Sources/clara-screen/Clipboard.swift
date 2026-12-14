@@ -104,8 +104,9 @@ struct Clipboard {
   /// Copy of a selection in one of this app's own windows, from the menu or by its shortcut. AppKit writes the
   /// general pasteboard for it on the main thread, so it takes the board as every other use in this process does.
   /// False when an agent's operation holds the board: nothing was copied then, and the main thread did not wait.
-  @MainActor static func copySelection(from sender: Any?) -> Bool {
-    copySelection { NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: sender) }
+  /// `responder` is the one that takes the copy, as the caller found it and asked whether it has something to copy.
+  @MainActor static func copySelection(to responder: Any?, from sender: Any?) -> Bool {
+    copySelection { NSApp.sendAction(#selector(NSText.copy(_:)), to: responder, from: sender) }
   }
 
   /// The copy itself is `send`, so that a test can stand in for AppKit.
