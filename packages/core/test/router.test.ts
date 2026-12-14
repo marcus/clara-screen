@@ -42,7 +42,8 @@ class Desktop implements HelperPort {
     { window: NAMELESS, pid: 5, bundle: '', app: 'tool', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
   ]
   tree: string | ((window: number) => string) = TREE
-  /** Whether a read of a window is cut short before the end of the tree. */
+  /** What a read of a window reports open over it, and whether the read was cut short before the end of the tree. */
+  surfaces: unknown[] = []
   cutShort = false
   menubar: string[] | (() => string) = ['m1 AXMenuBarItem "File"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']
   private menuReads = 0
@@ -69,7 +70,7 @@ class Desktop implements HelperPort {
         const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar[Math.min(this.menuReads++, this.menubar.length - 1)]!) : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
-        return { text: lines.join('\n'), refs: lines.length, truncated: this.cutShort, window: f.window, generation: 1 }
+        return { text: lines.join('\n'), refs: lines.length, truncated: this.cutShort, window: f.window, generation: 1, ...(this.surfaces.length && !f.menubar ? { surfaces: this.surfaces } : {}) }
       }
       case 'capture': return { path: `/tmp/shot-${f.target.window}.jpg`, size: { width: 1600, height: 1200 }, scale: 2, frame: this.windows.find(w => w.window === f.target.window)!.frame, window: f.target.window, generation: 1 }
       case 'stream_start': return { roi: f.roi, stream: `S${f.window}`, window: f.window, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600, fps: 15 }
@@ -1148,6 +1149,31 @@ test('an intent with a point goes through the page to the same place, and a poin
   const b = setup({ page: bare.cdp })
   b.desktop.tree = `${TREE}\n${WEB_AREA}`
   assert.deepEqual((await b.router.click(MAIL, at)).detail?.point, { x: 300, y: 120 })
+})
+
+test('a point under something the window has open over the page is not sent to the page beneath', async () => {
+  const page = fakePage()
+  const { desktop, session } = sessionFor({ page: page.cdp })
+  desktop.tree = `${TREE}\n${WEB_AREA}`
+  // The window has a menu open over part of the page. DevTools input would go to the page beneath it.
+  desktop.surfaces = [{ ref: 'e30', role: 'AXMenu', label: 'Bookmarks', localFrame: { x: 250, y: 150, width: 200, height: 200 } }]
+  const under = { point: { x: 300, y: 200 } }, clear = { point: { x: 600, y: 200 } }
+  const covered = (error: unknown) => error instanceof ScreenRefusal && error.code === 'bad_point' && error.detail?.reason === 'under_surface' && /open menu "Bookmarks"/.test(error.message) && /method event/.test(error.message)
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: under, method: 'cdp' }), covered)
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: clear, to: under, method: 'cdp' }), covered)
+  assert.deepEqual(page.log, [], 'neither the click nor the drag that would end there was started')
+  await session.act(alice, { act: 'click', window: MAIL, target: clear, method: 'cdp' })
+  assert.deepEqual(page.log, ['click 600,120'], 'a point clear of the menu still goes to the page')
+  // An intent goes on to window events, which reach what is on top, as a person's click would.
+  const routed = await session.intent(alice, { verb: 'click', window: MAIL, target: under })
+  assert.deepEqual([routed.ok, routed.backendUsed, routed.attempts.map(a => [a.backend, a.code ?? 'ok'])], [true, 'window_event', [['cdp', 'bad_point'], ['window_event', 'ok']]])
+  assert.deepEqual(desktop.of('act').at(-1)!.target, under)
+  const pinned = await session.intent(alice, { verb: 'click', window: MAIL, target: under, strategy: 'cdp' })
+  assert.deepEqual([pinned.ok, pinned.error?.code, pinned.error?.detail?.reason], [false, 'bad_point', 'under_surface'])
+  // The menu closes: the same point goes to the page again.
+  desktop.surfaces = []
+  assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: under })).backendUsed, 'cdp')
+  await session.close()
 })
 
 test('in a window whose tree was cut short before this page was listed, a point goes by window events and never to the page', async () => {

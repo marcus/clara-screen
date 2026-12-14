@@ -7,7 +7,7 @@
 import { ScreenRefusal } from '../types.ts'
 import type { Frame, WindowInfo } from '../types.ts'
 import { AxBackend, axBounds, normaliseRole, parseAxText } from './ax-backend.ts'
-import type { CdpBackend, PageFrame, PageLayout } from './cdp-backend.ts'
+import type { CdpBackend, PageCover, PageFrame, PageLayout } from './cdp-backend.ts'
 import { EventBackend } from './event-backend.ts'
 import { HelperClient, windowFromHelper } from './helper-port.ts'
 import type { HelperPort, HelperReply } from './helper-port.ts'
@@ -37,6 +37,20 @@ const AREA_DEPTHS: readonly number[] = [2, 3, 4]
 /** How long the tree is given to catch up with the page: a new title, or a page just loaded, reaches it a moment late. */
 const AREA_SETTLE_MS = 200
 
+/** What the helper says is open over a window (a sheet, a dialog, a popover, a menu), each with its place when it has one. */
+function covers(surfaces: unknown): PageCover[] {
+  if (!Array.isArray(surfaces)) return []
+  return surfaces.flatMap(raw => {
+    if (!raw || typeof raw !== 'object') return []
+    const { role, subrole, label, localFrame: f } = raw as Record<string, any>
+    const kind = `${role ?? ''} ${subrole ?? ''}`
+    const frame = f && [f.x, f.y, f.width, f.height].every(n => Number.isFinite(n)) && f.width > 0 && f.height > 0 ? { x: f.x, y: f.y, width: f.width, height: f.height } : undefined
+    return [{
+      surface: /menu/i.test(kind) ? 'menu' as const : /popover/i.test(kind) ? 'popover' as const : /sheet|drawer/i.test(kind) ? 'sheet' as const : 'dialog' as const,
+      label: String(label ?? '').slice(0, 80), ...(frame ? { frame } : {}),
+    }]
+  })
+}
 
 export class CapabilityRegistry {
   readonly surface: SurfaceTarget
@@ -95,9 +109,9 @@ export class CapabilityRegistry {
   }
 
   /**
-   * Where the page attached to a real window shows inside it, in window points, and its zoom: what turns a point
-   * of the window into the page's own (see pagePoint). Undefined for a virtual window, whose points are the page's
-   * already, and for a window with no page.
+   * Where the page attached to a real window shows inside it, in window points, its zoom, and what is open over the
+   * window: what turns a point of the window into the page's own (see pagePoint). Undefined for a virtual window,
+   * whose points are the page's already, and for a window with no page.
    *
    * The place is measured each time, not assumed: it is the web area in the window's accessibility tree that has
    * the size the page gives for its own viewport at its own zoom, and the page's title. So it stays right when the
@@ -139,13 +153,13 @@ export class CapabilityRegistry {
     // Whole points on one side, whole CSS pixels on the other: they differ by less than one zoomed pixel.
     const width = view.width * view.zoom, height = view.height * view.zoom, slack = view.zoom + 1
     const fits = (f: Frame): boolean => Math.abs(f.width - width) <= slack && Math.abs(f.height - height) <= slack
-    const at = (area: WebArea): PageFrame => ({ ...area.frame, zoom: view.zoom })
+    const at = (area: WebArea, over: PageCover[]): PageFrame => ({ ...area.frame, zoom: view.zoom, ...(over.length ? { over } : {}) })
 
     const held = this.areas.get(window)
     if (held) {
       const read = await this.webAreas(window, held.depth)
       const area = read.areas.find(a => a.ref === held.ref)
-      if (area && fits(area.frame)) return at(area)
+      if (area && fits(area.frame)) return at(area, read.over)
       this.areas.delete(window)
     }
 
@@ -167,7 +181,7 @@ export class CapabilityRegistry {
       shallow ??= depth
       if ((depth === undefined && !read.truncated) || !await this.roomBeside(window, first.frame, slack, size)) {
         this.areas.set(window, { ref: first.ref, ...(shallow ? { depth: shallow } : {}) })
-        return at(first)
+        return at(first, read.over)
       }
       // Another page of that size would fit beside this one, and only the whole tree says whether one is there.
       if (depth === undefined) break
@@ -179,14 +193,14 @@ export class CapabilityRegistry {
     return { reason: 'page_not_found', why: `no web area of the window is ${wanted}, the size of the page`, ...(any ? {} : { settle: true }) }
   }
 
-  /** The web areas one read of a window's tree lists, down to `depth` (all of it with none). */
-  private async webAreas(window: number, depth?: number): Promise<{ areas: WebArea[]; truncated: boolean }> {
+  /** The web areas one read of a window's tree lists, down to `depth` (all of it with none), and what is open over the window. */
+  private async webAreas(window: number, depth?: number): Promise<{ areas: WebArea[]; over: PageCover[]; truncated: boolean }> {
     const reply = await this.ax!.tree({ window, role: 'AXWebArea', fresh: true, maxBytes: 64 * 1024, ...(depth ? { maxDepth: depth } : {}) })
     const areas = parseAxText(reply.text).flatMap(node => {
       const frame = normaliseRole(node.role) === 'webarea' ? axBounds(node) : undefined
       return frame ? [{ ref: node.ref, label: node.label, frame }] : []
     })
-    return { areas, truncated: reply.truncated }
+    return { areas, over: covers(reply.raw.surfaces), truncated: reply.truncated }
   }
 
   /**

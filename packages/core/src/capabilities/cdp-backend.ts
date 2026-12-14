@@ -5,6 +5,7 @@
  */
 import { ScreenRefusal } from '../types.ts'
 import type { Frame, Point } from '../types.ts'
+import type { AxSurface } from './ax-backend.ts'
 import { blockerFromPageText, clamp } from './types.ts'
 import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
 
@@ -41,8 +42,10 @@ export interface PageLayout {
   visible: boolean
   title: string
 }
-/** Where a page shows inside a real window, in window points from the window's top left, and its zoom. */
-export interface PageFrame extends Frame { zoom: number }
+/** Something of the window that is open over its page: a menu, a popover, a sheet or a dialog, with its place in window points when it has one. */
+export interface PageCover { surface: AxSurface; label: string; frame?: Frame }
+/** Where a page shows inside a real window, in window points from the window's top left, its zoom, and what is open over the window. */
+export interface PageFrame extends Frame { zoom: number; over?: PageCover[] }
 
 /**
  * A window point as the page's own point, in the CSS pixels of its viewport, which is what DevTools input takes.
@@ -53,10 +56,20 @@ export interface PageFrame extends Frame { zoom: number }
 export function pagePoint(frame: PageFrame | undefined, p: Point, window: number): Point {
   if (!frame) return p
   const x = p.x - frame.x, y = p.y - frame.y
-  if (x >= 0 && y >= 0 && x < frame.width && y < frame.height) return { x: Math.round(x / frame.zoom * 100) / 100, y: Math.round(y / frame.zoom * 100) / 100 }
-  throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} of window ${window} is outside its page, which shows at ${frame.x},${frame.y} ${frame.width}x${frame.height}; DevTools input reaches only the page, so use method event for this point`, {
-    detail: { reason: 'outside_page', window, page: { x: frame.x, y: frame.y, width: frame.width, height: frame.height } },
-  })
+  if (!(x >= 0 && y >= 0 && x < frame.width && y < frame.height)) {
+    throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} of window ${window} is outside its page, which shows at ${frame.x},${frame.y} ${frame.width}x${frame.height}; DevTools input reaches only the page, so use method event for this point`, {
+      detail: { reason: 'outside_page', window, page: { x: frame.x, y: frame.y, width: frame.width, height: frame.height } },
+    })
+  }
+  // What is open over the window is in front of the page there. One that does not say where it is may be anywhere.
+  const cover = frame.over?.find(c => !c.frame || (p.x >= c.frame.x && p.y >= c.frame.y && p.x < c.frame.x + c.frame.width && p.y < c.frame.y + c.frame.height))
+  if (cover) {
+    const what = `the window's open ${cover.surface}${cover.label ? ` "${cover.label}"` : ''}`
+    throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} of window ${window} is ${cover.frame ? `under ${what}` : `not known to be clear of ${what}, which does not say where it is`}; DevTools input would go to the page beneath, so use method event for this point`, {
+      detail: { reason: 'under_surface', window, surface: cover },
+    })
+  }
+  return { x: Math.round(x / frame.zoom * 100) / 100, y: Math.round(y / frame.zoom * 100) / 100 }
 }
 
 interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }

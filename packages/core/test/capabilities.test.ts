@@ -1158,13 +1158,13 @@ test('a page says how its viewport is shown: size with scroll bars, zoom, pinch 
 /**
  * A window 1240 by 590 whose tree lists these web areas, with a page attached that says this of its own viewport.
  * `areas` may be a function of the read, for a tree that changes or one a depth limit shows less of. `tree` is the
- * rest of what the helper answers: whether the read was cut short, and the window's size (`size: null` for a helper
- * that cannot say).
+ * rest of what the helper answers: whether the read was cut short, what is open over the window, and the window's
+ * size (`size: null` for a helper that cannot say).
  */
 function windowWithPage(
   areas: string[] | ((read: { max_depth?: number }, nth: number) => string[]),
   view: { inner?: [number, number]; zoom?: number; scale?: number; visibility?: string; title?: string | (() => string) } = {},
-  tree: { truncated?: boolean | ((read: { max_depth?: number }) => boolean); size?: [number, number] | null } = {},
+  tree: { truncated?: boolean | ((read: { max_depth?: number }) => boolean); surfaces?: unknown[]; size?: [number, number] | null } = {},
 ) {
   const socket = new FakeSocket()
   socket.respond = m => m.method === 'Page.getLayoutMetrics' ? { cssVisualViewport: { scale: view.scale ?? 1, zoom: view.zoom ?? 1 } }
@@ -1174,7 +1174,7 @@ function windowWithPage(
     if (op === 'window_info') return tree.size === null ? {} : { window: { window: 42, frame: { x: 100, y: 50, width: tree.size?.[0] ?? 1240, height: tree.size?.[1] ?? 590 } } }
     if (op !== 'ax_tree') return {}
     const lines = typeof areas === 'function' ? areas(fields, reads++) : areas
-    return { text: lines.join('\n'), refs: lines.length, truncated: typeof tree.truncated === 'function' ? tree.truncated(fields) : tree.truncated ?? false, window: 42 }
+    return { text: lines.join('\n'), refs: lines.length, truncated: typeof tree.truncated === 'function' ? tree.truncated(fields) : tree.truncated ?? false, window: 42, ...(tree.surfaces ? { surfaces: tree.surfaces } : {}) }
   })
   const registry = new CapabilityRegistry({ helper })
   registry.attachCdp(page(socket), { window: 42 })
@@ -1322,6 +1322,47 @@ test('a tree that is a moment behind the page is read once more before the page 
   const other = windowWithPage(['e1 AXWebArea "Ferry timetable" menu @0,121 1240×469'], { inner: [390, 844] })
   await assert.rejects(other.registry.pageFrame(42), lostAs('page_not_found'))
   assert.deepEqual(other.depths(), [2, 3, 4, 'whole'])
+})
+
+test('what is open over the window is in front of the page: a point under it is not sent to the page beneath', async () => {
+  const line = 'e1 AXWebArea "Ferry timetable" menu @0,121 1240×469 in Group "Ferry timetable - Browser"'
+  const surface = (role: string, label: string, local?: { x: number; y: number; width: number; height: number }, subrole?: string) =>
+    ({ ref: 'e40', role, label, ...(subrole ? { subrole } : {}), ...(local ? { frame: { ...local, x: local.x + 100, y: local.y + 50 }, localFrame: local } : {}) })
+  const under = (what: RegExp) => (error: unknown) => lostAs('under_surface')(error) && what.test((error as Error).message) && /method event/.test((error as Error).message)
+  // A menu the window has open, as the same read of the tree reports it, with its place in window points.
+  const menu = windowWithPage([line], {}, { surfaces: [surface('AXMenu', 'Bookmarks', { x: 300, y: 130, width: 200, height: 240 })] })
+  const frame = await menu.registry.pageFrame(42)
+  assert.deepEqual(frame, { x: 0, y: 121, width: 1240, height: 469, zoom: 1, over: [{ surface: 'menu', label: 'Bookmarks', frame: { x: 300, y: 130, width: 200, height: 240 } }] })
+  assert.deepEqual(pagePoint(frame, { x: 100, y: 200 }, 42), { x: 100, y: 79 }, 'a point clear of the menu goes to the page')
+  assert.throws(() => pagePoint(frame, { x: 350, y: 200 }, 42), under(/under the window's open menu "Bookmarks"/))
+  assert.deepEqual((() => { try { pagePoint(frame, { x: 350, y: 200 }, 42) } catch (error) { return (error as ScreenRefusal).detail } })(),
+    { reason: 'under_surface', window: 42, surface: { surface: 'menu', label: 'Bookmarks', frame: { x: 300, y: 130, width: 200, height: 240 } } })
+  // The edges of the menu, and a point over the toolbar, which is outside the page whatever is open.
+  assert.deepEqual(pagePoint(frame, { x: 299.5, y: 200 }, 42), { x: 299.5, y: 79 })
+  assert.throws(() => pagePoint(frame, { x: 300, y: 130 }, 42), under(/menu/))
+  assert.deepEqual(pagePoint(frame, { x: 500, y: 370 }, 42), { x: 500, y: 249 })
+  assert.throws(() => pagePoint(frame, { x: 350, y: 60 }, 42), lostAs('outside_page'))
+  // It is read with the page every time, so a menu that opens later is seen by the next act, and one that closed is gone.
+  const later = { surfaces: undefined as unknown[] | undefined }
+  const opened = windowWithPage([line], {}, later)
+  assert.equal((await opened.registry.pageFrame(42))?.over, undefined)
+  later.surfaces = [surface('AXMenu', '', { x: 300, y: 130, width: 200, height: 240 })]
+  assert.deepEqual((await opened.registry.pageFrame(42))?.over, [{ surface: 'menu', label: '', frame: { x: 300, y: 130, width: 200, height: 240 } }])
+  later.surfaces = undefined
+  assert.equal((await opened.registry.pageFrame(42))?.over, undefined)
+  // A dialog, a sheet and a popover are named for what they are.
+  const kinds = await windowWithPage([line], {}, { surfaces: [
+    surface('AXWindow', 'Leave site?', { x: 400, y: 200, width: 440, height: 160 }, 'AXDialog'), surface('AXSheet', 'Save', { x: 320, y: 121, width: 600, height: 300 }), surface('AXPopover', '', { x: 10, y: 130, width: 100, height: 60 }),
+  ] }).registry.pageFrame(42)
+  assert.deepEqual(kinds?.over?.map(c => c.surface), ['dialog', 'sheet', 'popover'])
+  assert.throws(() => pagePoint(kinds, { x: 500, y: 250 }, 42), under(/under the window's open dialog "Leave site\?"/))
+  assert.throws(() => pagePoint(kinds, { x: 50, y: 150 }, 42), under(/under the window's open popover;/))
+  // One that does not say where it is may be over any point of the page, so none is sent.
+  const placeless = await windowWithPage([line], {}, { surfaces: [surface('AXMenu', 'Edit'), { ref: 'e41', role: 'AXMenu', label: 'View', localFrame: { x: 0, y: 0, width: 0, height: 0 } }] }).registry.pageFrame(42)
+  assert.deepEqual(placeless?.over, [{ surface: 'menu', label: 'Edit' }, { surface: 'menu', label: 'View' }])
+  assert.throws(() => pagePoint(placeless, { x: 900, y: 500 }, 42), under(/not known to be clear of the window's open menu "Edit", which does not say where it is/))
+  // Junk in that part of the reply is nothing open.
+  assert.equal((await windowWithPage([line], {}, { surfaces: [null, 'menu'] }).registry.pageFrame(42))?.over, undefined)
 })
 
 // Registry

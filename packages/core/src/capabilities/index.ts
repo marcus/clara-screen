@@ -14,7 +14,7 @@ export type { AxMatchOptions, AxNode, AxQuery, AxSurface } from './ax-backend.ts
 export { AX_CONTAINER_ROLES, AX_INTERACTIVE_ROLES, AxBackend, axBounds, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
 export type { EventMode, EventOptions } from './event-backend.ts'
 export { EventBackend } from './event-backend.ts'
-export type { CdpLocated, CdpOptions, CdpQuery, CdpTarget, PageFrame, PageLayout, WebSocketFactory, WebSocketLike } from './cdp-backend.ts'
+export type { CdpLocated, CdpOptions, CdpQuery, CdpTarget, PageCover, PageFrame, PageLayout, WebSocketFactory, WebSocketLike } from './cdp-backend.ts'
 export { CdpBackend, CdpVlaSurface, listCdpTargets, pagePoint } from './cdp-backend.ts'
 export type {
   VlaActions, VlaBackendOptions, VlaConfig, VlaConnector, VlaEndRule, VlaEndpointStatus, VlaInstruction, VlaMessage, VlaObs, VlaObsAck, VlaPlatform, VlaRect, VlaRow,
