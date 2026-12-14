@@ -9,7 +9,7 @@
  */
 import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, ApprovalResponse, AuditSink, Caller, ScreenErrorCode } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, isActClass } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, CHROMIUM_BUNDLES, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, UNIDENTIFIED_BROWSER, isActClass, isChromiumBundle } from './profiles.ts'
 import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
 
 export interface PolicyPorts {
@@ -25,6 +25,7 @@ export interface BundleRule { bundle: string; access: BundleAccess; source: 'def
 export interface ProfileBinding { profile: RiskProfile; source: 'caller' | 'trustTier' | 'default' }
 
 const HIDDEN = new Map(Object.entries(HIDDEN_DEFAULTS).map(([bundle, label]) => [bundle.toLowerCase(), { bundle, label }]))
+const STRICTEST_LAST: readonly BundleAccess[] = ['drive', 'prompt', 'look', 'hidden']
 
 export class PolicyEngine {
   private profileMap = new Map<string, RiskProfile>(Object.entries(BUILTIN_PROFILES))
@@ -76,6 +77,20 @@ export class PolicyEngine {
 
   /** An app without a bundle id can be seen but never driven: there is no identity to allow or check it by. */
   access(bundle: string | undefined): BundleAccess { return this.rule(bundle).access }
+
+  /**
+   * The bundle id whose rule governs a page served over DevTools that has no native window: the browser's own when
+   * it is known. Otherwise the strictest rule wins among the Chromium-family browsers, the builds of them the policy
+   * names, and the app that listens on the endpoint if there is one, so a browser nobody can name is never driven
+   * more freely than one the user restricted. With no such rule it is the generic Chromium id, as it was for every
+   * page before. Each candidate is asked through access(), so whatever makes a rule apply to an app counts here too.
+   */
+  pageBundle(browser: { bundle?: string; listener?: string }): string {
+    if (browser.bundle) return browser.bundle
+    const named = [...this.bundles.values()].map(rule => rule.bundle).filter(isChromiumBundle)
+    return [UNIDENTIFIED_BROWSER, ...(browser.listener ? [browser.listener] : []), ...CHROMIUM_BUNDLES, ...named]
+      .reduce((a, b) => STRICTEST_LAST.indexOf(this.access(b)) > STRICTEST_LAST.indexOf(this.access(a)) ? b : a)
+  }
 
   /** Bundles the capability layer must exclude from capture, including shots of a whole display. */
   hiddenBundles(): string[] { return this.bundleRules().filter(r => r.access === 'hidden').map(r => r.bundle) }

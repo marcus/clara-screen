@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
-import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
+import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, PageLayout } from '../src/capabilities/index.ts'
 import { pointerModel } from './pointer-model.ts'
 import { Leases } from '../src/leases.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
@@ -14,6 +14,7 @@ import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarg
 import type { SessionOptions } from '../src/router/index.ts'
 import { ScreenRefusal, nearestKey, refuseUnknownKeys } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
+import type { BrowserIdentity } from '../src/capabilities/cdp-browser.ts'
 
 const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -105,21 +106,26 @@ class Desktop implements HelperPort {
   }
 }
 
+/** Where a page shows in Mail's 800 by 600 window, as the helper's tree lists it: below a toolbar 80 points high. */
+const WEB_AREA = 'e9 AXWebArea "Board" menu @0,80 800×520 in Group "Board"'
+
 /** A page whose answers are scripted. Methods are replaced on a real CdpBackend, so the router sees the real type. */
-function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; visibleAfter?: number; stuck?: boolean; present?: boolean; bundle?: string } = {}) {
+function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; visibleAfter?: number; stuck?: boolean; present?: boolean; bundle?: string; layout?: Partial<PageLayout> } = {}) {
   const log: string[] = []
   let wheels = 0
   const at = (x: number, y: number): CdpLocated => ({ x, y, frame: { x, y, width: 0, height: 0 } })
   const cdp = Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: script.bundle ?? 'com.google.Chrome', title: 'Board', webSocket: () => { throw new Error('the fake page has no socket') } }), {
     locate: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : q.point ? at(q.point.x, q.point.y) : at(100, 50); log.push(`locate ${q.selector ?? q.name ?? q.text ?? 'point'}${found ? '' : ' (none)'}`); return found },
-    click: async (x: number, y: number) => { log.push(`click ${x},${y}`) },
+    click: async (x: number, y: number, options: { button?: string; count?: number } = {}) => { log.push(`click ${x},${y}${options.button === 'right' ? ' right' : ''}${(options.count ?? 1) > 1 ? ` x${options.count}` : ''}`) },
     drag: async (from: { x: number; y: number }, to: { x: number; y: number }) => { log.push(`drag ${from.x},${from.y}>${to.x},${to.y}`) },
-    focus: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : at(1, 1); log.push(`focus ${q.selector ?? q.name ?? q.text}${found ? '' : ' (none)'}`); return Boolean(found) },
+    focus: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : at(1, 1); log.push(`focus ${q.selector ?? q.name ?? q.text ?? (q.point ? `${q.point.x},${q.point.y}` : undefined)}${found ? '' : ' (none)'}`); return Boolean(found) },
     insertText: async (text: string) => { log.push(`insert ${text}`) },
     key: async (key: string) => { log.push(`key ${key}`) },
     wheel: async (_x: number, _y: number, _dx: number, dy: number) => { wheels += 1; log.push(`wheel ${dy}`) },
     textState: async () => ({ present: script.present ?? false, visible: script.visibleAfter !== undefined && wheels >= script.visibleAfter, scrollTop: script.stuck ? 0 : wheels * 400, scrollLeft: 0, x: 640, y: 400 }),
     viewport: async () => ({ width: 1280, height: 800, scale: 1 }),
+    // In a real window: what WEB_AREA below says of it, unless the script says otherwise.
+    layout: async () => ({ width: 800, height: 520, zoom: 1, scale: 1, visible: true, title: 'Board', ...script.layout }),
     pageInfo: async () => ({ title: 'Board', url: 'https://kanban.example/' }),
     screenshot: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
     evaluate: async () => 'button "Save" 10,10 80x24\nlink "Help" 10,40 40x16',
@@ -683,6 +689,157 @@ test('sensitive apps, look-only apps and profile bindings are honoured per call'
   assert.equal(desktop.of('act').length, 3)
 })
 
+// A page with no native window answers to the rules of the browser that serves it
+
+const HARBOR = 'com.example.harbor'
+
+/** A page with no native window, served by `browser`, in a session under `config`. `reads` is everything asked of the page. */
+function unboundPage(config: PolicyConfig, browser: BrowserIdentity = { bundle: HARBOR }, options: Partial<SessionOptions> = {}) {
+  const { cdp, log } = fakePage()
+  const reads: string[] = []
+  for (const name of ['viewport', 'pageInfo', 'screenshot', 'evaluate', 'blocker'] as const) {
+    const real = (cdp[name] as unknown as (...args: unknown[]) => Promise<unknown>).bind(cdp)
+    Object.assign(cdp, { [name]: (...args: unknown[]) => { reads.push(name); return real(...args) } })
+  }
+  // Nobody gave this page a bundle id: who serves it is what was found out about its endpoint.
+  Object.assign(cdp, { browser: async () => browser })
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const window = registry.attachCdp(cdp)
+  return { session: new DesktopSession({ registry, policy: config, ...options }), cdp, window, log, reads }
+}
+
+/** What each tool that reaches a page answers: `ok`, or the code it was refused with. */
+async function pageTools(session: DesktopSession, window: number, dir: string): Promise<Record<string, string>> {
+  const code = (call: Promise<unknown>): Promise<string> => call.then(() => 'ok', error => error instanceof ScreenRefusal ? error.code : `threw ${String(error)}`)
+  const intent = await session.intent(alice, { verb: 'click', window, target: { selector: '#save' } })
+  return {
+    intent: intent.ok ? 'ok' : intent.error?.code ?? 'failed',
+    act: await code(session.act(alice, { act: 'click', window, target: { point: { x: 5, y: 5 } } })),
+    ax: await code(session.ax(alice, { window })),
+    look: await code(session.look(alice, { window, out: join(dir, 'page.jpg') })),
+    cdp: await code(session.cdp(alice, { window, method: 'Runtime.evaluate', params: { expression: 'document.title' } })),
+  }
+}
+
+test('a page with no native window answers to the rule on the browser that serves it, through every tool that reaches the page', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-shots-'))
+  const all = (answer: string) => ({ intent: answer, act: answer, ax: answer, look: answer, cdp: answer })
+  const sent = ['locate #save', 'click 100,50', 'click 5,5', 'send Runtime.evaluate']
+  try {
+    // No rule, and drive: everything works, as it always did.
+    for (const config of [{}, { bundles: { [HARBOR]: 'drive' } }] as PolicyConfig[]) {
+      const open = unboundPage(config)
+      assert.deepEqual((await open.session.windows(alice)).map(w => [w.window, w.bundle, w.title]), [[-1, HARBOR, 'Board']])
+      assert.deepEqual(await pageTools(open.session, open.window, dir), all('ok'))
+      assert.deepEqual(open.log, sent)
+    }
+
+    // look: the page can be seen and read, and nothing is sent to it. A raw DevTools call is input, whatever its method.
+    const look = unboundPage({ bundles: { [HARBOR]: 'look' } })
+    assert.deepEqual((await look.session.windows(alice)).map(w => [w.window, w.bundle]), [[-1, HARBOR]])
+    assert.deepEqual(await pageTools(look.session, look.window, dir), { intent: 'look_only', act: 'look_only', ax: 'ok', look: 'ok', cdp: 'look_only' })
+    assert.deepEqual(look.log, [])
+    await assert.rejects(look.session.cdp(alice, { window: look.window, method: 'Page.captureScreenshot' }), (e: unknown) => refusal('look_only')(e) && (e as ScreenRefusal).detail?.matchedRule === `bundle:${HARBOR}:look`)
+
+    // hidden: not listed, every tool refused, and the page is never asked for anything, its title and blocker included.
+    const hidden = unboundPage({ bundles: { [HARBOR]: 'hidden' } })
+    Object.assign(hidden.cdp, { blocker: async () => { hidden.reads.push('blocker'); return { kind: 'verification_gate', message: 'Board wants a person', surface: 'headless-cdp', detectedBy: 'page_text', title: 'Board' } } })
+    assert.deepEqual(await hidden.session.windows(alice), [])
+    assert.deepEqual(await pageTools(hidden.session, hidden.window, dir), all('hidden_app'))
+    const refused = await hidden.session.intent(alice, { verb: 'click', window: hidden.window, target: { selector: '#save' } })
+    assert.deepEqual([refused.error?.code, refused.blocker], ['hidden_app', undefined])
+    assert.equal(await hidden.session.blocker(hidden.window), undefined)
+    assert.deepEqual([hidden.reads, hidden.log], [[], []])
+
+    // prompt: seen freely, driven only with a yes. With nobody to ask, that is a no.
+    const nobody = unboundPage({ bundles: { [HARBOR]: 'prompt' } })
+    assert.deepEqual(await pageTools(nobody.session, nobody.window, dir), { intent: 'approval_unavailable', act: 'approval_unavailable', ax: 'ok', look: 'ok', cdp: 'approval_unavailable' })
+    assert.deepEqual(nobody.log, [])
+    const asked: ApprovalRequest[] = []
+    const approved = unboundPage({ bundles: { [HARBOR]: 'prompt' } }, { bundle: HARBOR }, { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    assert.deepEqual(await pageTools(approved.session, approved.window, dir), all('ok'))
+    assert.deepEqual(approved.log, sent)
+    assert.deepEqual(asked.map(r => [r.actionClass, r.bundle]), [['act.background', HARBOR], ['act.background', HARBOR], ['act.background', HARBOR]])
+
+    // A rule on some other browser is not this page's rule.
+    const other = unboundPage({ bundles: { 'com.google.Chrome': 'hidden', 'com.microsoft.edgemac': 'look' } })
+    assert.deepEqual(await pageTools(other.session, other.window, dir), all('ok'))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a page whose browser cannot be named is held to the strictest rule a Chromium-family browser has, and to nothing new when there is none', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-shots-'))
+  const remote: BrowserIdentity = { reason: 'the endpoint is on another machine' }
+  const all = (answer: string) => ({ intent: answer, act: answer, ax: answer, look: answer, cdp: answer })
+  const acts = (answer: string) => ({ intent: answer, act: answer, ax: 'ok', look: 'ok', cdp: answer })
+  const listed = async (page: ReturnType<typeof unboundPage>) => (await page.session.windows(alice)).map(w => w.bundle)
+  try {
+    // A default policy behaves exactly as before: the generic Chromium id, which nothing restricts.
+    const before = unboundPage({}, remote)
+    assert.deepEqual(await listed(before), ['org.chromium.Chromium'])
+    assert.deepEqual(await pageTools(before.session, before.window, dir), all('ok'))
+    // Rules on apps that are not browsers do not reach it, and a browser left on drive relaxes nothing.
+    const unrelated = unboundPage({ bundles: { 'com.apple.Mail': 'hidden', 'com.google.Chrome': 'drive' } }, remote)
+    assert.deepEqual(await listed(unrelated), ['org.chromium.Chromium'])
+    assert.deepEqual(await pageTools(unrelated.session, unrelated.window, dir), all('ok'))
+
+    // One browser is driven and another is look-only: an unknown one may be the look-only one.
+    const mixed = unboundPage({ bundles: { 'com.google.Chrome': 'drive', 'com.microsoft.edgemac': 'look' } }, remote)
+    assert.deepEqual(await listed(mixed), ['com.microsoft.edgemac'])
+    assert.deepEqual(await pageTools(mixed.session, mixed.window, dir), acts('look_only'))
+    assert.deepEqual(mixed.log, [])
+    // prompt is stricter than drive, look than prompt, hidden than all of them.
+    const prompting = unboundPage({ bundles: { 'com.google.Chrome': 'prompt', 'com.brave.Browser': 'drive' } }, remote)
+    assert.deepEqual(await pageTools(prompting.session, prompting.window, dir), acts('approval_unavailable'))
+    const hidden = unboundPage({ bundles: { 'com.google.Chrome': 'look', 'com.brave.Browser.nightly': 'hidden', 'com.microsoft.edgemac': 'prompt' } }, remote)
+    assert.deepEqual(await listed(hidden), [])
+    assert.deepEqual(await pageTools(hidden.session, hidden.window, dir), all('hidden_app'))
+    assert.deepEqual([hidden.reads, hidden.log], [[], []])
+    // The generic id can carry a rule of its own.
+    const generic = unboundPage({ bundles: { 'org.chromium.Chromium': 'look' } }, remote)
+    assert.deepEqual(await pageTools(generic.session, generic.window, dir), acts('look_only'))
+
+    // An app that listens on the port without being known as the browser counts against the page, never for it.
+    const tunnel: BrowserIdentity = { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' }
+    const forwarded = unboundPage({ bundles: { 'com.example.tunnel': 'look' } }, tunnel)
+    assert.deepEqual(await listed(forwarded), ['com.example.tunnel'])
+    assert.deepEqual(await pageTools(forwarded.session, forwarded.window, dir), acts('look_only'))
+    const stillStrict = unboundPage({ bundles: { 'com.example.tunnel': 'drive', 'com.google.Chrome': 'look' } }, tunnel)
+    assert.deepEqual(await pageTools(stillStrict.session, stillStrict.window, dir), acts('look_only'))
+    const vault = unboundPage({}, { listener: 'com.1password.1password', reason: 'the browser did not say which process it is' })
+    assert.deepEqual(await pageTools(vault.session, vault.window, dir), all('hidden_app'))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a page bound to a native window keeps that window\'s rules, whichever browser serves it', async () => {
+  const served = () => Object.assign(fakePage().cdp, { browser: async () => ({ bundle: HARBOR }) })
+  const strict = sessionFor({ page: served(), config: { bundles: { 'com.apple.Mail': 'look' } } })
+  await assert.rejects(strict.session.cdp(alice, { window: MAIL, method: 'Page.reload' }), refusal('look_only'))
+  await assert.rejects(strict.session.act(alice, { act: 'click', window: MAIL, method: 'cdp', target: { point: { x: 5, y: 5 } } }), refusal('look_only'))
+  const open = sessionFor({ page: served() })
+  assert.deepEqual(await open.session.cdp(alice, { window: MAIL, method: 'Page.reload' }), { ok: true })
+  assert.deepEqual((await open.session.windows(alice)).filter(w => w.window === MAIL).map(w => w.bundle), ['com.apple.Mail'])
+})
+
+test('a page is not one of the windows its browser shows, so open and quit still go by native windows', async () => {
+  const app = { running: true }
+  const { desktop, registry, session } = sessionFor({
+    openSettleMs: 0,
+    launcher: {
+      bundleOf: async () => HARBOR, launch: async () => {}, isRunning: async () => app.running,
+      quit: async () => { setTimeout(() => { app.running = false; desktop.windows = desktop.windows.filter(w => w.window !== 90) }, 20) },
+    },
+  })
+  desktop.windows.push({ window: 90, pid: 9, bundle: HARBOR, app: 'Harbor Browser', title: 'Timetable', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true })
+  const page = registry.attachCdp(Object.assign(fakePage().cdp, { browser: async () => ({ bundle: HARBOR }) }))
+  assert.deepEqual((await session.windows(alice)).filter(w => w.bundle === HARBOR).map(w => w.window), [90, page])
+  assert.deepEqual((await session.open(alice, { app: 'Harbor Browser' })).windows.map(w => w.window), [90])
+  // The page stays attached when the browser has gone, and is not what quit waits for.
+  const done = await session.quit(alice, { app: 'Harbor Browser', timeoutMs: 2_000 })
+  assert.deepEqual([done.quit, done.running, done.windows, done.timedOut], [true, false, [], undefined])
+  assert.deepEqual((await session.windows(alice)).filter(w => w.bundle === HARBOR).map(w => w.window), [page])
+})
+
 test('System Settings opens and is driven under the default profile with nobody to ask; password managers stay hidden and marked acts still prompt', async () => {
   const launches: string[] = []
   const ids: Record<string, string> = { 'System Settings': 'com.apple.systempreferences', '1Password': 'com.1password.1password', SecurityAgent: 'com.apple.SecurityAgent' }
@@ -1003,6 +1160,7 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
     const look = await session.look(alice, { window: page })
     assert.ok(look.path.startsWith(dir) && existsSync(look.path))
     assert.deepEqual([look.size, look.scale], [{ width: 1280, height: 800 }, 1])
+    assert.equal(session.shots.get(look.shot).page, true, 'the shot index knows these are the page\'s own pixels')
     await session.act(alice, { act: 'click', window: page, target: { shot: look.shot, x: 300, y: 200 } })
     await session.act(alice, { act: 'type', window: page, text: 'hello', confirm: true })
     await session.act(alice, { act: 'scroll', window: page, target: { point: { x: 5, y: 5 } }, dy: 3 })
@@ -1020,6 +1178,143 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
     await assert.rejects(strict.cdp(bob, { window: page, method: 'Page.reload' }), refusal('look_only'))
     await assert.rejects(session.cdp(alice, { window: MAIL, method: 'Page.reload' }), refusal('no_window'))
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+// Session: a page in a real window, where a point is the window's and the page starts below the toolbar
+
+test('a window point reaches the same place over DevTools as by window events: click, double and right click, drag, scroll, type', async () => {
+  const page = fakePage()
+  const wheels: string[] = []
+  Object.assign(page.cdp, { wheel: async (x: number, y: number, _dx: number, dy: number) => { wheels.push(`${x},${y} ${dy}`) } })
+  const { desktop, session } = sessionFor({ page: page.cdp })
+  desktop.tree = `${TREE}\n${WEB_AREA}`
+  const at = { point: { x: 300, y: 200 } }
+  // By window events the helper gets the window's point. Over DevTools the page gets its own: 80 points up, past the toolbar.
+  await session.act(alice, { act: 'click', window: MAIL, target: at, method: 'event' })
+  await session.act(alice, { act: 'click', window: MAIL, target: at, method: 'cdp' })
+  assert.deepEqual(desktop.of('act')[0]!.target, at)
+  assert.deepEqual(page.log, ['click 300,120'])
+  assert.deepEqual(desktop.of('ax_tree').map(q => [q.window, q.role, q.fresh]), [[MAIL, 'AXWebArea', true]], 'where the page is comes from the tree, read fresh')
+
+  await session.act(alice, { act: 'click', window: MAIL, target: at, method: 'cdp', count: 2 })
+  await session.act(alice, { act: 'click', window: MAIL, target: at, method: 'cdp', button: 'right' })
+  await session.act(alice, { act: 'press', window: MAIL, target: at, method: 'cdp' })
+  await session.act(alice, { act: 'drag', window: MAIL, target: at, to: { point: { x: 500, y: 400 } }, method: 'cdp' })
+  await session.act(alice, { act: 'drag', window: MAIL, target: at, path: [{ point: { x: 400, y: 300 } }, { point: { x: 500, y: 400 } }], method: 'cdp' })
+  await session.act(alice, { act: 'scroll', window: MAIL, target: at, dy: 3, method: 'cdp' })
+  await session.act(alice, { act: 'type', window: MAIL, target: at, text: 'rye', method: 'cdp' })
+  assert.deepEqual(page.log.slice(1), ['click 300,120 x2', 'click 300,120 right', 'click 300,120', 'drag 300,120>500,320', 'drag 300,120>500,320', 'click 300,120', 'insert rye'])
+  assert.deepEqual(wheels, ['300,120 120'])
+  // Typing and keys with no point ask nothing about where the page is.
+  const reads = desktop.of('ax_tree').length
+  await session.act(alice, { act: 'type', window: MAIL, text: 'loaf', method: 'cdp' })
+  assert.equal(desktop.of('ax_tree').length, reads)
+
+  // A pixel of a look at the window is a window point first (two pixels to the point here), then the page's.
+  const look = await session.look(alice, { window: MAIL })
+  assert.equal(session.shots.get(look.shot).page, undefined, 'the helper\'s shot is of the window')
+  await session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 600, y: 400 }, method: 'cdp' })
+  await session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 600, y: 400 }, method: 'event' })
+  assert.equal(page.log.at(-1), 'click 300,120')
+  assert.deepEqual(desktop.of('act').at(-1)!.target, at)
+
+  // The toolbar is not the page. Nothing goes to the page, and the refusal says which way does reach it.
+  const sent = page.log.length
+  const outside = (error: unknown) => error instanceof ScreenRefusal && error.code === 'bad_point' && error.detail?.reason === 'outside_page' && /method event/.test(error.message)
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 300, y: 40 } }, method: 'cdp' }), outside)
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: at, to: { point: { x: 300, y: 40 } }, method: 'cdp' }), outside)
+  assert.equal(page.log.length, sent, 'a drag that would end outside the page is not started')
+  await session.close()
+})
+
+test('a page is placed by what is measured: its zoom, a taller toolbar, and nothing at all when it cannot be found', async () => {
+  const click = async (layout: Partial<PageLayout>, tree: string, point = { x: 300, y: 200 }) => {
+    const page = fakePage({ layout })
+    const { desktop, session } = sessionFor({ page: page.cdp })
+    desktop.tree = `${TREE}\n${tree}`
+    try { await session.act(alice, { act: 'click', window: MAIL, target: { point }, method: 'cdp' }); return page.log } catch (error) {
+      assert.deepEqual(page.log, [], 'a refused point sends nothing')
+      return error instanceof ScreenRefusal ? `${error.code}:${String(error.detail?.reason)}` : String(error)
+    } finally { await session.close() }
+  }
+  // At a page zoom of 125 % one of the page's pixels is 1.25 points of the window.
+  assert.deepEqual(await click({ width: 640, height: 416, zoom: 1.25 }, WEB_AREA), ['click 240,96'])
+  // A bookmarks bar or an infobar pushes the page down, and the tree says by how much.
+  assert.deepEqual(await click({ height: 490 }, 'e9 AXWebArea "Board" menu @0,110 800×490 in Group "Board"'), ['click 300,90'])
+  // A side panel takes width, and is a web area of its own that is not the page's size.
+  assert.deepEqual(await click({ width: 500 }, 'e8 AXWebArea "Reading list" menu @500,80 300×520\ne9 AXWebArea "Board" menu @0,80 500×520'), ['click 300,120'])
+  // The page's own frames come after it and are not mistaken for it, even one that fills it.
+  assert.deepEqual(await click({}, `${WEB_AREA}\n  e10 AXWebArea "Map" menu @0,80 800×520\n  e11 AXWebArea "Advert" menu @20,300 300×100`), ['click 300,120'])
+  // Two pages side by side, the same size: the title says which is this one, and without that nothing is sent.
+  const split = (left: string) => `e8 AXWebArea "${left}" menu @0,80 400×520\ne9 AXWebArea "Board" menu @400,80 400×520`
+  assert.deepEqual(await click({ width: 400 }, split('Ferry timetable'), { x: 500, y: 200 }), ['click 100,120'])
+  assert.equal(await click({ width: 400 }, split('Board'), { x: 500, y: 200 }), 'bad_point:ambiguous')
+  // A background tab, a pinch zoom, a page whose size is nowhere in the tree (device emulation), a tree with no web area.
+  assert.equal(await click({ visible: false }, WEB_AREA), 'bad_point:page_hidden')
+  assert.equal(await click({ scale: 2 }, WEB_AREA), 'bad_point:pinch_zoom')
+  assert.equal(await click({ width: 390, height: 844 }, WEB_AREA), 'bad_point:page_not_found')
+  assert.equal(await click({}, 'e9 AXGroup "Board"'), 'bad_point:page_not_found')
+})
+
+test('an intent with a point goes through the page to the same place, and a point on the toolbar goes by window events', async () => {
+  const page = fakePage()
+  const { desktop, session } = sessionFor({ page: page.cdp })
+  desktop.tree = `${TREE}\n${WEB_AREA}`
+  const at = { point: { x: 300, y: 200 } }
+  const click = await session.intent(alice, { verb: 'click', window: MAIL, target: at, count: 2 })
+  assert.deepEqual([click.ok, click.backendUsed, click.detail?.point], [true, 'cdp', { x: 300, y: 120 }])
+  const drag = await session.intent(alice, { verb: 'drag', window: MAIL, from: at, to: { point: { x: 500, y: 400 } } })
+  assert.deepEqual([drag.ok, drag.backendUsed, drag.detail], [true, 'cdp', { from: { x: 300, y: 120 }, to: { x: 500, y: 320 } }])
+  const field = await session.intent(alice, { verb: 'set_field', window: MAIL, target: at, text: 'rye' })
+  assert.deepEqual([field.ok, field.backendUsed], [true, 'cdp'])
+  assert.deepEqual(page.log, ['locate point', 'click 300,120 x2', 'locate point', 'locate point', 'drag 300,120>500,320', 'focus 300,120', 'insert rye'])
+  // The same point by window events is the window's own, untouched.
+  await session.intent(alice, { verb: 'click', window: MAIL, target: at, strategy: 'event' })
+  assert.deepEqual(desktop.of('act').at(-1)!.target, at)
+  // A pixel of a look at the window lands where the point does.
+  const look = await session.look(alice, { window: MAIL })
+  const viaShot = await session.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: { shot: look.shot, x: 600, y: 400 } } })
+  assert.deepEqual([viaShot.backendUsed, viaShot.detail?.point], ['cdp', { x: 300, y: 120 }])
+
+  // The toolbar: the page route refuses before sending anything, and window events take the window's point.
+  const sent = page.log.length, toolbar = { point: { x: 300, y: 40 } }
+  const back = await session.intent(alice, { verb: 'click', window: MAIL, target: toolbar })
+  assert.deepEqual([back.ok, back.backendUsed, back.attempts.map(a => [a.backend, a.code ?? 'ok'])], [true, 'window_event', [['cdp', 'bad_point'], ['window_event', 'ok']]])
+  assert.deepEqual(desktop.of('act').at(-1)!.target, toolbar)
+  // With a postcondition too: a point that was never sent is no reason to stop.
+  const checked = await session.intent(alice, { verb: 'click', window: MAIL, target: toolbar, expect: { ax: { exactName: 'Save' }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.backendUsed, checked.verification?.outcome], [true, 'window_event', 'verified'])
+  // Pinned to the page, the refusal is the answer.
+  const pinned = await session.intent(alice, { verb: 'click', window: MAIL, target: toolbar, strategy: 'cdp' })
+  assert.deepEqual([pinned.ok, pinned.error?.code, pinned.error?.detail?.reason], [false, 'bad_point', 'outside_page'])
+  // A target with words as well keeps them: only the point to fall back on is gone.
+  const named = await session.intent(alice, { verb: 'click', window: MAIL, target: { selector: '#save', ...toolbar } })
+  assert.deepEqual([named.ok, named.backendUsed], [true, 'cdp'])
+  assert.deepEqual(page.log.slice(sent), ['locate #save', 'click 100,50'])
+  await session.close()
+
+  // The router alone, with no session to ask: the registry says where the page is.
+  const bare = fakePage()
+  const b = setup({ page: bare.cdp })
+  b.desktop.tree = `${TREE}\n${WEB_AREA}`
+  assert.deepEqual((await b.router.click(MAIL, at)).detail?.point, { x: 300, y: 120 })
+})
+
+test('where the page is comes from the window\'s tree, so a caller that may not read the tree has no point placed for it', async () => {
+  const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'deny' as const }
+  const page = fakePage()
+  const { desktop, session } = sessionFor({ page: page.cdp, config: { profiles: { blind: { name: 'blind', description: 'No AX', effects } }, defaultProfile: 'blind' } })
+  desktop.tree = `${TREE}\n${WEB_AREA}`
+  const at = { point: { x: 300, y: 200 } }
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: at, method: 'cdp' }), refusal('policy_denied'))
+  const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: at })
+  assert.deepEqual([intent.ok, intent.error?.code], [false, 'policy_denied'])
+  assert.equal(desktop.of('ax_tree').length, 0)
+  assert.deepEqual(page.log, [])
+  // What the page finds by itself needs no tree.
+  const named = await session.intent(alice, { verb: 'click', window: MAIL, target: { selector: '#save', ...at } })
+  assert.deepEqual([named.ok, named.backendUsed, desktop.of('ax_tree').length], [true, 'cdp', 0])
+  await session.close()
 })
 
 // Refusals that end an intent, the foreground handoff, and blockers that are always named

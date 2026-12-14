@@ -12,7 +12,8 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
+import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -476,9 +477,26 @@ export class DesktopSession {
 
   // Windows
 
+  /**
+   * Pages with no native window, each under the bundle id whose rules govern it: the browser that serves it, or
+   * what policy holds an unknown browser to. A page policy hides is listed unread.
+   */
+  private pageWindows(): Promise<WindowInfo[]> {
+    return this.registry.virtualWindows(browser => {
+      const bundle = this.policy.pageBundle(browser)
+      return { bundle, unread: this.policy.access(bundle) === 'hidden' }
+    })
+  }
+
+  /** The window to ask about a blocker: none when it is a page policy hides, which nothing may read. */
+  private async unhidden(window?: number): Promise<number | undefined> {
+    const page = window !== undefined && window < 0 ? this.registry.cdpFor(window) : undefined
+    return page && this.policy.access(this.policy.pageBundle(await page.browser())) === 'hidden' ? undefined : window
+  }
+
   private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }): Promise<WindowInfo[]> {
     const helper = this.registry.helper
-    const pages = await this.registry.virtualWindows()
+    const pages = await this.pageWindows()
     let real: WindowInfo[] = []
     if (helper) {
       // A host with pages still lists them when the helper is away.
@@ -522,12 +540,13 @@ export class DesktopSession {
   /**
    * The windows an app shows: its own that are not minimized, and the Open and Save panels macOS runs for it in
    * another process. Those are listed under the panel service's bundle id and name; the helper says whose each one
-   * is (`panelFor`). A listing without it falls back to the window's app name.
+   * is (`panelFor`). A listing without it falls back to the window's app name. A page attached over DevTools is not
+   * one of them, whichever app serves it: it stays listed after the app has gone.
    */
   private async appWindows(bundle: string, app: string): Promise<WindowInfo[]> {
     const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase()
     return (await this.listWindows({ ownerBundle: bundle })).filter(w => {
-      if (w.minimized) return false
+      if (w.minimized || w.window < 0) return false
       const owner = w.bundle?.toLowerCase()
       return owner === key || (owner === PANEL_SERVICE_BUNDLE && (w.panelFor ?? w.app)?.toLowerCase() === name)
     })
@@ -874,7 +893,7 @@ export class DesktopSession {
 
   /** What the OS has put in the way right now, if anything. Never throws. */
   private async blockerNow(window?: number): Promise<BlockerInfo | undefined> {
-    try { return await this.registry.detectBlocker(window) } catch { return undefined }
+    try { return await this.registry.detectBlocker(await this.unhidden(window)) } catch { return undefined }
   }
 
   /** A refusal with the blocker on the desktop named in its detail, so a failed act says what a person must clear. */
@@ -903,7 +922,7 @@ export class DesktopSession {
       await writeFile(path, jpeg)
       const size = { width: Math.round(view.width * view.scale), height: Math.round(view.height * view.scale) }
       const frame = { x: 0, y: 0, width: view.width, height: view.height }
-      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at: this.now(), path }
+      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at: this.now(), path, page: true }
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
@@ -999,7 +1018,7 @@ export class DesktopSession {
   // Postconditions use fresh observations under the caller's policy. Never infer absence from a cached,
   // incomplete or failed read, or from a helper failure hidden by a still-connected CDP page.
   private async ownerWindows(info: WindowInfo): Promise<WindowInfo[]> {
-    if (info.window < 0) return this.registry.virtualWindows()
+    if (info.window < 0) return this.pageWindows()
     const reply = await this.requireHelper().request('windows', info.bundle ? { owner_bundle: info.bundle } : {})
     if (!Array.isArray(reply.windows)) throw new ScreenRefusal('unavailable', 'Missing window list')
     return reply.windows.map(windowFromHelper).filter((w: WindowInfo) =>
@@ -1255,7 +1274,7 @@ export class DesktopSession {
       const page = this.registry.cdpFor(request.window)
       try {
         result = method === 'cdp' || (page && request.window < 0)
-          ? await this.actOnPage(request.window, { ...rest, ...points })
+          ? await this.actOnPage(caller, info, { ...rest, ...points })
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
         if (!verify || !(error instanceof ScreenRefusal) || !['timeout', 'unavailable'].includes(error.code)) throw error
@@ -1299,19 +1318,32 @@ export class DesktopSession {
     }
   }
 
-  private async actOnPage(window: number, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
+  /**
+   * Where a window's page shows inside it (CapabilityRegistry.pageFrame). In a real window that comes from the
+   * window's accessibility tree, so the caller must be allowed to read that, as for any other read of it.
+   */
+  private async pageFrame(caller: Caller, info: WindowInfo): Promise<PageFrame | undefined> {
+    if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info)
+    return this.registry.pageFrame(info.window)
+  }
+
+  private async actOnPage(caller: Caller, info: WindowInfo, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
+    const window = info.window
     const page = this.registry.cdpFor(window)
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${window}`)
-    const point = (t: ActTarget | undefined, what: string): Point => {
-      if (t && 'point' in t) return t.point
-      throw new ScreenRefusal('bad_request', `a page ${request.act} needs ${what} as a point; refs belong to the accessibility tree`)
+    // A point is the window's, as on every other route. The page takes its own, so where the page shows in the window
+    // is found first, once for an act, and every point is placed before any of them is sent.
+    let frame: Promise<PageFrame | undefined> | undefined
+    const point = async (t: ActTarget | undefined, what: string): Promise<Point> => {
+      if (!t || !('point' in t)) throw new ScreenRefusal('bad_request', `a page ${request.act} needs ${what} as a point; refs belong to the accessibility tree`)
+      return pagePoint(await (frame ??= this.pageFrame(caller, info)), t.point, window)
     }
     switch (request.act) {
-      case 'click': case 'press': { const p = point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}) }); break }
-      case 'drag': await page.drag(point(request.target, 'target'), point(request.path?.at(-1) ?? request.to, 'to')); break
-      case 'scroll': { const p = point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k); break }
+      case 'click': case 'press': { const p = await point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}) }); break }
+      case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); await page.drag(from, to); break }
+      case 'scroll': { const p = await point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k); break }
       case 'type': {
-        if (request.target) { const p = point(request.target, 'target'); await page.click(p.x, p.y) }
+        if (request.target) { const p = await point(request.target, 'target'); await page.click(p.x, p.y) }
         await page.insertText(request.text ?? '')
         if (request.confirm) await page.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
         break
@@ -1421,6 +1453,7 @@ export class DesktopSession {
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
+      pageFrame: () => this.pageFrame(caller, info),
       gate: async step => {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
@@ -1498,6 +1531,6 @@ export class DesktopSession {
     }
   }
 
-  /** A blocker on the desktop or on one window's page, if there is one. */
-  blocker(window?: number): Promise<BlockerInfo | undefined> { return this.registry.detectBlocker(window) }
+  /** A blocker on the desktop or on one window's page, if there is one. A page policy hides is not asked. */
+  async blocker(window?: number): Promise<BlockerInfo | undefined> { return this.registry.detectBlocker(await this.unhidden(window)) }
 }

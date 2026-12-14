@@ -11,15 +11,17 @@ export type {
 } from './helper-port.ts'
 export { FOREGROUND_LEASE_MS, HELPER_PROTOCOL_VERSION, HELPER_SOCKET, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, refusalFromHelper, windowFromHelper } from './helper-port.ts'
 export type { AxMatchOptions, AxNode, AxQuery, AxSurface } from './ax-backend.ts'
-export { AX_CONTAINER_ROLES, AX_INTERACTIVE_ROLES, AxBackend, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
+export { AX_CONTAINER_ROLES, AX_INTERACTIVE_ROLES, AxBackend, axBounds, matchAxNodes, normaliseRole, parseAxText } from './ax-backend.ts'
 export type { EventMode, EventOptions } from './event-backend.ts'
 export { EventBackend } from './event-backend.ts'
-export type { CdpLocated, CdpOptions, CdpQuery, CdpTarget, WebSocketFactory, WebSocketLike } from './cdp-backend.ts'
-export { CdpBackend, CdpVlaSurface, listCdpTargets } from './cdp-backend.ts'
+export type { CdpLocated, CdpOptions, CdpQuery, CdpTarget, PageFrame, PageLayout, WebSocketFactory, WebSocketLike } from './cdp-backend.ts'
+export { CdpBackend, CdpVlaSurface, listCdpTargets, pagePoint } from './cdp-backend.ts'
 export type {
   VlaActions, VlaBackendOptions, VlaConfig, VlaConnector, VlaEndRule, VlaEndpointStatus, VlaInstruction, VlaMessage, VlaObs, VlaObsAck, VlaPlatform, VlaRect, VlaRow,
   VlaRunOptions, VlaRunResult, VlaServerConfig, VlaSession, VlaSignal, VlaStep, VlaStepStatus, VlaTransport, VlaView, VlaViewRefused, VlaViewSet, VlaWarmup,
 } from './vla-backend.ts'
 export { VLA_CLOSE_REFUSED, VLA_PACKAGE_VERSION, VLA_PROTOCOL_VERSION, VlaBackend, VlaClosed, VlaStepPlayer, connectVlaWebSocket, decodeVla, encodeVla, pressesTwice, validateVla } from './vla-backend.ts'
-export type { HealthReport, RegistryOptions } from './registry.ts'
+export type { HealthReport, PageGovernor, RegistryOptions } from './registry.ts'
 export { CapabilityRegistry } from './registry.ts'
+export type { BrowserIdentity, BrowserProbe } from './cdp-browser.ts'
+export { identifyBrowser, localProbe } from './cdp-browser.ts'
