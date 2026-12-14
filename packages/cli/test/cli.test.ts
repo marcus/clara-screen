@@ -1424,6 +1424,9 @@ test('a state verb that found nothing to do says already with the state it read,
   assert.match(help, /already: true means it was so: nothing needed doing/)
   assert.match(help, /scroll_to always asks the app to scroll, so it never says already/)
   assert.match(help, /a state verb that says already: true passes both/)
+  // And where a batch is written: the step's own requireEffect says what passes it.
+  const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
+  assert.match(gate, /A state verb that says already: true passes both/)
   assert.deepEqual(toolCall(['act', 'action'], { window: '11', target: 'e3', name: 'check' }).args, { act: 'action', window: 11, target: { ref: 'e3' }, name: 'check' })
 })
 
