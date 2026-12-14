@@ -80,6 +80,9 @@ Commands
          action of act action, never an aim. --confirm needs a ref or a name as its target
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
+         --keys takes combinations separated by commas or spaces. A comma straight after a plus is the comma key: "cmd+,"
+         scroll with no --target scrolls at the middle of the window
+         --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a page that is slow to show it
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
   act and intent accept --expect '{"ax":{"exactName":"Subject","focused":true},"waitMs":1500}'
@@ -159,7 +162,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'fresh', 'max-bytes', 'wait-ms'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
-  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect'],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
   lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
@@ -274,6 +277,28 @@ function actTarget(value: string | undefined, name: string): unknown {
 
 const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
 
+/**
+ * `--keys` as the helper splits a sequence (Keys.splitSequence): commas and spaces separate the combinations, and a
+ * comma straight after a plus, or alone, is the comma key. `cmd+,` is one combination and `cmd+a,cmd+c` is two.
+ */
+function keySequence(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined
+  if (value.trim() === ',') return [',']
+  const keys: string[] = []
+  let key = ''
+  for (const ch of value) {
+    if (' \t\n'.includes(ch) || (ch === ',' && !key.endsWith('+'))) { if (key) keys.push(key); key = '' } else key += ch
+  }
+  if (key) keys.push(key)
+  return keys
+}
+
+/** `--settle-ms`. An empty value is refused: read as the 0 that Number makes of it, it would turn the wait off. */
+function settleFlag(flags: Parsed['flags']): number | undefined {
+  if (text(flags, 'settle-ms')?.trim() === '') throw new UsageError('--settle-ms must be a number')
+  return number(flags, 'settle-ms')
+}
+
 function vlaFlags(flags: Parsed['flags']) {
   const roi = text(flags, 'roi')?.trim()
   const windowMs = number(flags, 'no-progress-ms'), minCalls = number(flags, 'no-progress-calls')
@@ -316,7 +341,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         name: 'desktop_intent',
         args: defined({
           ...vlaFlags(flags), verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
-          text: text(flags, 'text'), path: path?.startsWith('[') ? json(path, 'path') : path?.split('>').map(s => s.trim()).filter(Boolean),
+          text: text(flags, 'text'), path: path?.startsWith('[') ? json(path, 'path') : path?.split(/[>›]/).map(s => s.trim()).filter(Boolean),
           targetText: text(flags, 'target-text'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
           button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'),
         }),
@@ -331,9 +356,10 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         args: defined({
           // `--from` is what intent drag calls the start, so act takes it too.
           act: sub.replace(/-/g, '_'), window, expect, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
-          text: text(flags, 'text'), keys: text(flags, 'keys')?.split(',').map(s => s.trim()).filter(Boolean), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
+          text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
           unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
+          settleMs: settleFlag(flags),
         }),
       }
     }

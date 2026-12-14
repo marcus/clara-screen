@@ -1349,6 +1349,14 @@ export class DesktopSession {
         resolved = { ref: tree.uniqueRef }
         rest.generation ??= tree.generation
       } else if (target) resolved = this.target(target, info)
+      else if (request.act === 'scroll') {
+        // A point given as `to` or `path` is a place the caller named under the wrong key, and nothing reads it there.
+        if (to || path) throw new ScreenRefusal('bad_request', `scroll takes its point as target, not ${to ? 'to' : 'path'}`)
+        // The helper's words. A page would send a wheel of nothing and call it done.
+        if (!rest.dx && !rest.dy) throw new ScreenRefusal('bad_request', 'scroll needs dx or dy')
+        // A scroll that names no place is the wheel over the middle of the window, where its main content usually is.
+        resolved = { point: { x: Math.round(info.frame.width / 2), y: Math.round(info.frame.height / 2) } }
+      }
       const points = {
         ...(resolved ? { target: resolved } : {}),
         ...(to ? { to: this.target(to, info) } : {}),
