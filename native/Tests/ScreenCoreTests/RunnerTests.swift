@@ -704,6 +704,20 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(e?.detail, "drags only work in the foreground; retry with method foreground")
   }
 
+  func testScrollTableRefUsesItsVisibleViewport() throws {
+    mac.nodes["table"] = NodeInfo(role: "AXTable", frame: CGRect(x: 120, y: 150, width: 300, height: 600))
+    mac.nodes["viewport"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 120, y: 150, width: 300, height: 100))
+    mac.parents["table"] = "viewport"
+    for method in [InputMethod.auto, .foreground] {
+      if method == .foreground { try foregroundLease() }
+      _ = try act(.scroll, ref("table")) { $0.dy = 1; $0.method = method }
+      guard case let .scroll(_, dy, _, global, _)? = mac.posted.last else { return XCTFail("missing wheel") }
+      XCTAssertEqual(global, CGPoint(x: 270, y: 200))
+      XCTAssertEqual(dy, -1)
+      mac.posted.removeAll()
+    }
+  }
+
   func testScrollDirectionAndTicks() throws {
     _ = try act(.scroll, .point(CGPoint(x: 10, y: 10))) { $0.dy = 3 }
     let ticks = mac.posted.compactMap { e -> Int32? in if case let .scroll(_, dy, _, _, _) = e { return dy }; return nil }
@@ -1159,9 +1173,41 @@ final class RunnerTests: XCTestCase {
     return a
   }
 
+  func testPanelSiblingCannotTakeFirstKeyOrShortType() throws {
+    var a = try openPanelLease()
+    mac.keyboardPid = 30442
+    mac.keyWindow = 57774
+    mac.raiseTakesKey = false
+    mac.activateWorks = false
+    a.keys = try Keys.parseSequence("return")
+    XCTAssertEqual(error { try self.runner.act(a) }?.code, .failed)
+    a.op = .type
+    a.keys = []
+    a.text = "sample"
+    XCTAssertEqual(error { try self.runner.act(a) }?.code, .failed)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testPanelConfirmAcknowledgementAloneLeavesSubmissionUnknown() throws {
+    var a = try openPanelLease()
+    a.op = .setValue
+    a.method = .auto
+    a.keys = []
+    a.text = "sample"
+    a.confirm = true
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    runner.refs.observe(a.window, size: mac.windows[a.window]!.frame.size)
+    a.target = .ref(runner.refs.ref(for: "field", window: a.window))
+    let reply = try runner.act(a)
+    XCTAssertEqual(reply["confirmed"] as? String, "ax_confirm")
+    XCTAssertEqual(reply["effect"] as? String, "unknown")
+    XCTAssertEqual(mac.log.filter { $0 == "perform field AXConfirm" }.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   func testForegroundKeysToAnOpenPanelThatHasTheKeyboard() throws {
     let a = try openPanelLease()
-    mac.front = 18016; mac.keyboardPid = 30442; mac.activateWorks = false
+    mac.front = 18016; mac.keyboardPid = 30442; mac.keyWindow = a.window; mac.activateWorks = false
     let r = try runner.act(a)
     XCTAssertEqual(r["method_used"] as? String, "foreground")
     XCTAssertFalse(mac.log.contains("activate 30442"), "on top already: nothing to bring forward")
