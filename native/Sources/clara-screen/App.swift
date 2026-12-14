@@ -204,7 +204,8 @@ final class Helper {
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "set_value_keys": true, "watch_launch": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true]]
+                             "set_value_keys": true, "watch_launch": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
+                             "ax_menubar_dialog": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -354,9 +355,9 @@ final class Helper {
     // Filtered and scoped reads are cached apart from full ones. The window number leads, for invalidate.
     let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", "\(wholeText)", "\(excerpt)", "\(offscreen)", "\(webOnly)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
     // A read of the app's menu bar names the dialog of the app for which a press on one of its commands would be
-    // held back (dialogHoldingMenuCommands): the menus are the dialog's until it is answered, so a caller that finds
-    // its command disabled there knows where to act instead. Asked as things stand now, cached text or not.
-    func dialog() -> JSON? { menubar && ref == nil ? runner.dialogHoldingMenuCommands(w)?.json : nil }
+    // held back (menuBarReadFields): the menus are the dialog's until it is answered, so a caller that finds its
+    // command disabled there knows where to act instead. Asked as things stand now, cached text or not.
+    func beside() -> JSON { runner.menuBarReadFields(w, menubar: menubar, ref: ref) }
     // Even a three-second cached tree can miss a newly launched status item or its open menu.
     let cacheTree = exactName == nil && !statusBar
     if cacheTree, r.bool("fresh") != true, let c = cacheLock.withLock({ axCache[key] }), Date().timeIntervalSince(c.at) < 3 {
@@ -365,7 +366,7 @@ final class Helper {
       if let e = c.element { reply["element"] = e }
       if c.omitted > 0 { reply["omitted"] = c.omitted }
       if c.offscreen > 0 { reply["offscreen"] = c.offscreen }
-      if let d = dialog() { reply["blocked_by"] = d }
+      reply.merge(beside()) { _, said in said }
       return reply
     }
     let t0 = Date()
@@ -483,7 +484,7 @@ final class Helper {
     if res.offscreen > 0 { reply["offscreen"] = res.offscreen }
     if res.unanswered > 0 { reply["unanswered"] = res.unanswered }
     if res.timedOut { reply["timed_out"] = true }
-    if let d = dialog() { reply["blocked_by"] = d }
+    reply.merge(beside()) { _, said in said }
     if let status, let statusShift {
       reply["status_items"] = status.items.count
       reply["status_ms"] = status.ms

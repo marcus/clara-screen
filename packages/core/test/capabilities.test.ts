@@ -1519,12 +1519,6 @@ test('a disabled item on a menu path is not pressed, and the refusal names that 
   await assert.rejects(walker(middle).menu(11, path), stopped('needs_foreground', { reason: 'disabled', path, index: 1, found: ['Format'], item: 'Column', pressed: false }, /^menu item "Format > Column" is disabled/))
   assert.equal(middle.of('ax_tree').some(t => t.ref === 'm33'), false)
   assert.deepEqual(acts(middle), [])
-
-  // Walked with the app in front, a disabled item is the app's own state: bringing it forward again changes nothing.
-  await assert.rejects(walker(leaf).menu(11, path, { front: true }), (error: unknown) => stopped('unavailable', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', front: true, pressed: false },
-    /^menu item "Format > Column > Width…" is disabled with the app in front, so that is the app's own state/)(error)
-    && (error as ScreenRefusal).retryable === false)
-  assert.deepEqual(acts(leaf), [])
 })
 
 test('a menu path that stops at a disabled item under a dialog of the app names the dialog as the way on, in front or not', async () => {
@@ -1556,7 +1550,7 @@ test('a menu path that stops at a disabled item under a dialog of the app names 
   assert.equal((await walker(enabled).menu(11, path)).methodUsed, 'ax')
   assert.deepEqual(acts(enabled), ['press:m35'])
 
-  // With no dialog named (none is there, or the helper is one up to 0.2.2), a disabled item is what it was.
+  // With no dialog named (none is there, or the helper is one up to 0.2.3), a disabled item is what it was.
   await assert.rejects(walker(under(null)).menu(11, path), stopped('needs_foreground', { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…', pressed: false }))
   await walker(under(null)).checkMenuPath(11, path)
 
@@ -1651,6 +1645,195 @@ test('a menu that lists nothing until it opens is opened to be read, and closed 
   const slow = menuPort(() => ['m1 AXMenuBarItem "File"', '  m2 AXMenu "File"', '    m3 AXMenuItem "Open Recent"', '      m4 AXMenu "Open Recent"', ...(reads++ >= 3 ? ['        m5 AXMenuItem "timetable.txt"'] : [])].join('\n'))
   await walker(slow).menu(11, ['File', 'Open Recent', 'timetable.txt'])
   assert.deepEqual(acts(slow), ['press:m5'])
+})
+
+test('in front a disabled item is believed only once its menu has been open, and the command is pressed with every menu shut', async () => {
+  // An app decides which items of a menu it enables as the menu opens, so a closed menu shows what it decided the
+  // last time: for an app that has just come forward, while it was behind. `stale` names, by the menu that holds
+  // them, the items that read disabled until that menu has been open, and `own` those the app disables in any case.
+  interface Script {
+    own?: string[]
+    /** Items that read enabled until the menu that holds them has been open, and disabled from then on. */
+    turned?: Record<string, string[]>
+    /** Items that read disabled only while a menu is open. */
+    shy?: string[]
+    /** Menus that are open as the walk begins. */
+    up?: string[]
+    /** Whether the helper's hello says that its read of the menu bar looks for a dialog of the app. */
+    capable?: boolean
+    opens?: (ref: string) => boolean
+    closes?: boolean
+    refused?: (ref: string) => ScreenRefusal | undefined
+    late?: (ref: string) => ScreenRefusal | undefined
+  }
+  const scene = (stale: Record<string, string[]>, script: Script = {}) => {
+    const decided = new Set<string>(script.up), open = new Set<string>(script.up), shut: boolean[] = []
+    const held = (by: Record<string, string[]> | undefined, ref: string, once: boolean) => Object.entries(by ?? {}).some(([menu, items]) => items.includes(ref) && decided.has(menu) === once)
+    const off = (ref: string) => script.own?.includes(ref) === true || held(stale, ref, false) || held(script.turned, ref, true) || (script.shy?.includes(ref) === true && open.size > 0)
+    const bar = () => BAR.split('\n').map(line => off(line.trim().split(' ')[0]!) ? `${line} disabled` : line).join('\n')
+    // What a press brings up: Format from the menu bar, and Column in it.
+    const menus: Record<string, string[]> = { m30: ['m31'], m33: ['m31', 'm34'] }
+    const port = menuPort(bar, f => {
+      const ref: string = f.target.ref, under = f.act === 'press' ? menus[ref] : undefined
+      // A press that is refused does nothing, and the helper refuses one on a disabled element itself.
+      const refused = f.act === 'press' ? script.refused?.(ref) : undefined
+      if (refused) throw refused
+      if (f.act === 'press' && off(ref)) throw refusalFromHelper({ ok: false, error: 'failed', detail: `${ref} is disabled; nothing was done`, retryable: false, reason: 'disabled' })
+      // A press on the menu bar item of a menu that is up closes it, as a click on its title does.
+      if (ref === 'm30' && f.act === 'press' && open.has('m31')) open.clear()
+      else if (under && script.opens?.(ref) !== false) for (const menu of under) { open.add(menu); decided.add(menu) }
+      // A press on anything else is a command: `shut` keeps whether every menu was closed when it came.
+      if (f.act === 'press' && !under) shut.push(open.size === 0)
+      if (f.act === 'action' && f.name === 'cancel' && ref === 'm31' && script.closes !== false) open.clear()
+      // A press that fails late has done what it does.
+      const late = f.act === 'press' ? script.late?.(ref) : undefined
+      if (late) throw late
+      return { method_used: 'ax' }
+    }, open)
+    if (script.capable !== false) port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_menubar_dialog: true } }
+    return { port, ax: walker(port), open, shut }
+  }
+  const path = ['Format', 'Column', 'Width…'], base = { reason: 'disabled', path, index: 2, found: ['Format', 'Column'], item: 'Width…' }
+  const denied = () => new ScreenRefusal('policy_denied', 'not allowed here')
+
+  // The command's own menu was last decided behind. Format and then Column in it are opened as a person opens them,
+  // the cancel on the menu under Format closes both, and the path is read again from the menu bar.
+  const leaf = scene({ m34: ['m35'] })
+  await leaf.ax.menu(11, path, { front: true, lease: 'L1' })
+  assert.deepEqual(leaf.port.of('act').map(a => [a.act, a.target.ref, a.name ?? null, a.lease]),
+    [['press', 'm30', null, 'L1'], ['press', 'm33', null, 'L1'], ['action', 'm31', 'cancel', 'L1'], ['press', 'm35', null, 'L1']])
+  assert.deepEqual([leaf.shut, leaf.open.size], [[true], 0], 'the command is pressed once, with every menu shut again')
+
+  // Only a walk that is told the app is in front does this. In the background the item is a reason to come forward,
+  // and the check of a path that is made before the app comes forward opens nothing either.
+  const behind = scene({ m34: ['m35'] })
+  await assert.rejects(behind.ax.menu(11, path, { lease: 'L1' }), stopped('needs_foreground', { ...base, pressed: false }))
+  await behind.ax.checkMenuPath(11, path)
+  assert.deepEqual(acts(behind.port), [])
+
+  // Still disabled once its menu has been open: that is the app's own state, and only then do the words and the
+  // detail say so.
+  const own = scene({}, { own: ['m35'] })
+  await assert.rejects(own.ax.menu(11, path, { front: true }), (error: unknown) => stopped('unavailable', { ...base, front: true, validated: true, pressed: false, opened: ['Format', 'Format > Column'], closed: true },
+    /^menu item "Format > Column > Width…" is disabled with the app in front, and was still disabled after Format > Column had been open, so that is the app's own state \(nothing selected, nothing to undo\)\. No command was pressed\. Format, Format > Column was opened to be read and is closed again\.$/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual([acts(own.port), own.open.size], [['press:m30', 'press:m33', 'action:m31'], 0], 'each menu is opened once, and nothing is pressed after the cancel')
+
+  // One menu a pass. Column itself reads disabled until Format has been open, and the command until Column has.
+  const both = scene({ m31: ['m33'], m34: ['m35'] })
+  await both.ax.menu(11, path, { front: true })
+  assert.deepEqual(acts(both.port), ['press:m30', 'action:m31', 'press:m30', 'press:m33', 'action:m31', 'press:m35'])
+  assert.deepEqual([both.shut, both.open.size], [[true], 0])
+  // A submenu that stays disabled is the app's state as well, and nothing under it is opened.
+  const middle = scene({}, { own: ['m33'] })
+  await assert.rejects(middle.ax.menu(11, path, { front: true }), stopped('unavailable', { reason: 'disabled', path, index: 1, found: ['Format'], item: 'Column', front: true, validated: true, pressed: false, opened: ['Format'], closed: true },
+    /^menu item "Format > Column" is disabled with the app in front, and was still disabled after Format had been open, so that is the app's own state/))
+  assert.deepEqual(acts(middle.port), ['press:m30', 'action:m31'])
+  // A submenu that read enabled while its menu was shut and reads disabled in the open one was decided just now. It
+  // is not pressed, and the path stops at it as it does at any item that stays disabled.
+  const turned = scene({ m34: ['m35'] }, { turned: { m31: ['m33'] } })
+  await assert.rejects(turned.ax.menu(11, path, { front: true }), stopped('unavailable', { reason: 'disabled', path, index: 1, found: ['Format'], item: 'Column', front: true, validated: true, pressed: false, opened: ['Format'], closed: true },
+    /^menu item "Format > Column" is disabled with the app in front, and was still disabled after Format had been open, so that is the app's own state/))
+  assert.deepEqual([acts(turned.port), turned.open.size], [['press:m30', 'action:m31'], 0])
+
+  // Where the app was not seen to decide again, the refusal says why and does not say whose state it is.
+  // An item of the menu bar is held by no menu: there is nothing to open.
+  const top = scene({}, { own: ['m30'] })
+  await assert.rejects(top.ax.menu(11, path, { front: true }), stopped('unavailable', { reason: 'disabled', path, index: 0, found: [], item: 'Format', front: true, pressed: false },
+    /^menu item "Format" is disabled with the app in front, and it stands in the menu bar itself, where no menu holds it that could be opened for the app to decide again\. Nothing was pressed\.$/))
+  assert.deepEqual(acts(top.port), [])
+  // A menu that does not read open decided nothing that was seen. Column is not pressed under a menu that is not
+  // up: with every menu shut, a press there is a command.
+  const dead = scene({ m34: ['m35'] }, { opens: () => false })
+  await assert.rejects(dead.ax.menu(11, path, { front: true }), stopped('unavailable', { ...base, front: true, pressed: false, opened: ['Format'], closed: true },
+    /^menu item "Format > Column > Width…" is disabled with the app in front, and Format did not read open after the press that opens it, so the app was not seen to decide it again\. No command was pressed\. Format was opened to be read and is closed again\.$/))
+  assert.deepEqual(acts(dead.port), ['press:m30'])
+  // A submenu that reads disabled only while the menu above it is open is not pressed either, and the menu is
+  // not opened a second time to look again.
+  const shy = scene({ m34: ['m35'] }, { shy: ['m33'] })
+  await assert.rejects(shy.ax.menu(11, path, { front: true }), stopped('unavailable', { ...base, front: true, pressed: false, opened: ['Format'], closed: true },
+    /^menu item "Format > Column > Width…" is disabled with the app in front, and Format > Column was not opened, since "Column" read disabled in the open Format, so the app was not seen to decide it again\. No command was pressed\. Format was opened to be read and is closed again\.$/))
+  assert.deepEqual([acts(shy.port), shy.open.size], [['press:m30', 'action:m31'], 0])
+  // A helper that does not look for a dialog of the app on its read of the menu bar names none, so a walk cannot
+  // know that the menus are not a dialog's. No menu is opened for it.
+  const old = scene({ m34: ['m35'] }, { capable: false })
+  await assert.rejects(old.ax.menu(11, path, { front: true }), (error: unknown) => stopped('unavailable', { ...base, front: true, pressed: false },
+    /^menu item "Format > Column > Width…" is disabled with the app in front, and Format > Column was not opened for the app to decide it again: the running Clara Screen helper \(1\.0\.0\) does not say that its read of the menu bar looks for a dialog of the app, so update the app\. Nothing was pressed\.$/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual(acts(old.port), [])
+
+  // A dialog of the app that the read of the menu bar names ends the path before any of this: no menu is opened
+  // over a dialog, by a walk in front either.
+  const dialog = { window: 17, title: 'Save changes?', app: 'Timetable' }
+  const under = new MemoryHelper((op, fields) => op !== 'ax_tree' ? { method_used: 'ax' }
+    : { ...readMenuBar(BAR.replace('"Width…" cancel,press,pick', '"Width…" cancel,press,pick disabled'), fields), ...(fields.ref === undefined ? { blocked_by: dialog } : {}) })
+  under.hello = { ...under.hello, capabilities: { skylight_post: true, ax_menubar_dialog: true } }
+  await assert.rejects(walker(under).menu(11, path, { front: true }), stopped('needs_foreground', { ...base, reason: 'blocked', blockedBy: dialog, pressed: false }))
+  assert.deepEqual(acts(under), [])
+  // Nor is the Apple menu ever opened for it: a path into it is refused before anything under it is read, in front
+  // as well, whatever its items read as.
+  const apple = scene({}, { own: ['m3'] })
+  await assert.rejects(apple.ax.menu(11, ['Apple', 'Restart…'], { front: true }), stopped('bad_request', { reason: 'apple_menu', path: ['Apple', 'Restart…'], index: 0, found: [], pressed: false }))
+  assert.deepEqual([acts(apple.port), apple.port.of('ax_tree').some(t => t.ref !== undefined)], [[], false])
+
+  // A menu that is up already is not pressed: that would close it. It is read as it stands, and cancelled with
+  // the rest.
+  const already = scene({ m34: ['m35'] }, { up: ['m31'] })
+  await already.ax.menu(11, path, { front: true })
+  assert.deepEqual([acts(already.port), already.shut, already.open.size], [['press:m33', 'action:m31', 'press:m35'], [true], 0])
+
+  // The cancel is not seen to close the menu. The path ends there, and the command is not pressed over an open menu.
+  const stays = scene({ m34: ['m35'] }, { closes: false })
+  await assert.rejects(stays.ax.menu(11, path, { front: true }), (error: unknown) => stopped('unavailable', { ...base, reason: 'unclosed', front: true, pressed: false, opened: ['Format', 'Format > Column'], closed: false },
+    /^Format > Column was opened for the app to decide which of its items it enables, and the cancel that closes it was not confirmed, so "Format > Column > Width…" was not pressed\. No command was pressed\. Format, Format > Column was opened to be read and may still be open\.$/)(error)
+    && (error as ScreenRefusal).retryable === false)
+  assert.deepEqual([acts(stays.port), stays.shut], [['press:m30', 'press:m33', 'action:m31', 'action:m31'], []], 'it is cancelled once more on the way out, and no command follows')
+
+  // A press that opens a menu and is refused opened nothing, and its refusal is passed on as it came. Under a menu
+  // that is up already, that menu is cancelled first and the refusal says so.
+  const refused = scene({ m34: ['m35'] }, { refused: denied })
+  await assert.rejects(refused.ax.menu(11, path, { front: true }), (error: unknown) => refusal('policy_denied')(error) && (error as ScreenRefusal).message === 'not allowed here' && (error as ScreenRefusal).detail === undefined)
+  assert.deepEqual(acts(refused.port), ['press:m30'])
+  const lower = scene({ m34: ['m35'] }, { refused: ref => ref === 'm33' ? denied() : undefined })
+  await assert.rejects(lower.ax.menu(11, path, { front: true }), stopped('policy_denied', { opened: ['Format'], closed: true }, /^not allowed here \(Format was opened to be read and is closed again\)$/))
+  assert.deepEqual([acts(lower.port), lower.open.size], [['press:m30', 'press:m33', 'action:m31'], 0])
+
+  // The helper's own failure of such a press, or its timeout, comes after the press went out, and a press can be
+  // held until the menu it opened closes again. With the menu up it did what it was for, and the walk goes on. With
+  // none up, the path may be chosen again: that press is not the command.
+  for (const reply of [ERRORED, HUNG, { ...HUNG, reason: 'delivery_unknown' }]) {
+    const helper = { helper: true, helperCode: reply.error }, code = reply.error === 'timeout' ? 'timeout' : 'unavailable'
+    const came = scene({ m34: ['m35'] }, { late: ref => ref === 'm30' || ref === 'm33' ? refusalFromHelper(reply) : undefined })
+    await came.ax.menu(11, path, { front: true })
+    assert.deepEqual([acts(came.port), came.shut, came.open.size], [['press:m30', 'press:m33', 'action:m31', 'press:m35'], [true], 0], reply.detail)
+    const stayed = scene({ m34: ['m35'] }, { opens: () => false, late: () => refusalFromHelper(reply) })
+    await assert.rejects(stayed.ax.menu(11, path, { front: true }), (error: unknown) => stopped(code, { ...helper, reason: 'opening', path, pressed: false })(error)
+      && (error as ScreenRefusal).message === `Format was being opened so that the app would decide which of its items it enables, and the press that opens it was not confirmed (${reply.detail}). No command was pressed.`
+      && (error as ScreenRefusal).retryable === true, reply.detail)
+    assert.deepEqual(acts(stayed.port), ['press:m30'])
+    // The same one menu down, where the menu above is up and is cancelled.
+    const half = scene({ m34: ['m35'] }, { opens: ref => ref === 'm30', late: ref => ref === 'm33' ? refusalFromHelper(reply) : undefined })
+    await assert.rejects(half.ax.menu(11, path, { front: true }), (error: unknown) => stopped(code, { ...helper, reason: 'opening', path, pressed: false, opened: ['Format'], closed: true })(error)
+      && (error as ScreenRefusal).message === `Format > Column was being opened so that the app would decide which of its items it enables, and the press that opens it was not confirmed (${reply.detail}). No command was pressed. Format was opened to be read and is closed again.`
+      && (error as ScreenRefusal).retryable === true, reply.detail)
+    assert.deepEqual([acts(half.port), half.open.size], [['press:m30', 'press:m33', 'action:m31'], 0])
+  }
+
+  // A menu that lists nothing until it opens was opened to be read, and what it lists then was decided as it opened:
+  // it is not opened a second time for an item that is disabled in it, whatever the helper is.
+  const state = { filled: false }, up = new Set<string>()
+  const recent = menuPort(() => [
+    'm1 AXMenuBarItem "File" cancel,press,pick', '  m2 AXMenu "File" cancel', '    m3 AXMenuItem "Open Recent" cancel,press,pick', '      m4 AXMenu "Open Recent" cancel',
+    ...(state.filled ? ['        m6 AXMenuItem "Clear Menu" cancel,press,pick disabled'] : []),
+  ].join('\n'), f => {
+    if (f.act === 'press' && f.target.ref === 'm3') { state.filled = true; up.add('m2').add('m4') }
+    if (f.act === 'action' && f.name === 'cancel' && f.target.ref === 'm2') up.clear()
+    return { method_used: 'ax' }
+  }, up)
+  const clear = ['File', 'Open Recent', 'Clear Menu']
+  await assert.rejects(walker(recent).menu(11, clear, { front: true }), stopped('unavailable', { reason: 'disabled', path: clear, index: 2, found: ['File', 'Open Recent'], item: 'Clear Menu', front: true, validated: true, pressed: false, opened: ['File > Open Recent'], closed: true },
+    /^menu item "File > Open Recent > Clear Menu" is disabled with the app in front, and was still disabled after File > Open Recent had been open, so that is the app's own state/))
+  assert.deepEqual([acts(recent), up.size], [['press:m3', 'action:m2'], 0])
 })
 
 test('a command whose press may have happened says so, and a refusal that says what happened is passed on as it came', async () => {

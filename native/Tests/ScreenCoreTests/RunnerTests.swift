@@ -2466,6 +2466,7 @@ final class AuditActionTests: XCTestCase {
     // The window has the keyboard, so a command acts on it, whatever stands in front of it.
     mac.blockerList = [Blocker(window: dialog, modal: true)]
     XCTAssertNil(runner.dialogHoldingMenuCommands(target), "a window at the modal level that does not have the keyboard holds no command back")
+    XCTAssertTrue(runner.menuBarReadFields(target, menubar: true, ref: nil).isEmpty, "and the read's reply names none")
     _ = error { try self.act(.press, self.ref("close")) }
     XCTAssertTrue(mac.log.contains("perform close AXPress"), "and the press is not held back")
     // Another document has the keyboard: the window in front is all that is missing, and no dialog is named.
@@ -2476,6 +2477,15 @@ final class AuditActionTests: XCTestCase {
     mac.keyWindow = 9
     mac.blockerList = [Blocker(window: dialog, modal: true), Blocker(window: other, modal: false)]
     XCTAssertEqual(runner.dialogHoldingMenuCommands(target), Blocker(window: dialog, modal: true))
+    // The reply to a read of the menu bar carries it as `blocked_by`, in the shape a refused press has it in. A read
+    // under a ref is of one menu, and a read of the window is not of its menu bar: neither says it.
+    let fields = runner.menuBarReadFields(target, menubar: true, ref: nil)
+    XCTAssertEqual(Array(fields.keys), ["blocked_by"])
+    let named = try XCTUnwrap(fields["blocked_by"] as? JSON)
+    XCTAssertEqual([named["window"] as? Int, named.count], [9, 3])
+    XCTAssertEqual([named["title"] as? String, named["app"] as? String], ["Save changes?", "Target"])
+    XCTAssertTrue(runner.menuBarReadFields(target, menubar: true, ref: "e3").isEmpty)
+    XCTAssertTrue(runner.menuBarReadFields(target, menubar: false, ref: nil).isEmpty)
     XCTAssertEqual((error { try self.act(.press, self.ref("close")) }?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
     // The same for an app that does not say which window is key, unless the window is the frontmost one of the app
     // in front: there a command acts on it.

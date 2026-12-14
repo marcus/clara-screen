@@ -61,6 +61,8 @@ class Desktop implements HelperPort {
   menubar: string | (() => string) = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Export"\n      m6 AXMenu "Export"\n        m8 AXMenuItem "PNG"'
   /** The dialog of the app that holds the menu bar's commands back, as the helper names it on a read of the bar. */
   dialog: Record<string, unknown> | undefined
+  /** The refs of the menus that are open: an open menu has a size, and a closed one has none. */
+  menusOpen = new Set<string>()
   /** Decides each act: return a reply, or throw a refusal. */
   onAct: (fields: Record<string, any>) => HelperReply = fields => ({ method_used: fields.method ?? 'auto' })
   /** Decides each lease the helper is told about: return a reply, or throw a refusal (a person saying no to the foreground). */
@@ -83,7 +85,7 @@ class Desktop implements HelperPort {
       case 'ax_tree': {
         const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar) : typeof this.tree === 'function' ? this.tree(f.window, f) : this.tree
         // A menu path reads the bar a level at a time: its own items, then what is under one of them.
-        if (f.menubar && (f.ref !== undefined || f.max_depth !== undefined)) return { ...readMenuBar(text, f), generation: 1, ...(this.dialog && f.ref === undefined ? { blocked_by: this.dialog } : {}) }
+        if (f.menubar && (f.ref !== undefined || f.max_depth !== undefined)) return { ...readMenuBar(text, f, this.menusOpen), generation: 1, ...(this.dialog && f.ref === undefined ? { blocked_by: this.dialog } : {}) }
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
         // What a read of the visible part left outside it, as the helper counts it.
@@ -2364,12 +2366,13 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   assert.deepEqual([denied.ok, denied.error?.code], [false, 'user_active'])
   assert.ok(waiting.desktop.of('act').every(a => a.act !== 'focus'))
 
-  // An item that stays disabled in front as well (nothing is selected): that is the app's own state, so the answer is
-  // no longer that it needs the foreground. Nothing is pressed, and focus still goes back.
+  // An item that reads disabled in front as well is no longer answered with "it needs the foreground". This helper
+  // does not say that its read of the menu bar looks for a dialog, so File is not opened to ask the app again (the
+  // next test has a helper that does). Nothing is pressed, and focus still goes back.
   const stuck = scene(true, false)
   const still = await stuck.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Duplicate'] })
   assert.deepEqual([still.ok, still.error?.code, still.error?.retryable, still.triedBackends], [false, 'unavailable', false, ['ax', 'foreground']])
-  assert.match(still.error!.message, /^menu item "File > Duplicate" is disabled with the app in front/)
+  assert.match(still.error!.message, /^menu item "File > Duplicate" is disabled with the app in front, and File was not opened for the app to decide it again: /)
   assert.deepEqual(still.error?.detail, { reason: 'disabled', path: ['File', 'Duplicate'], index: 1, found: ['File'], item: 'Duplicate', front: true, pressed: false })
   assert.deepEqual(stuck.acts(), [`focus:foreground:${MAIL}`, `focus:foreground:${NOTES}`])
   assert.equal(stuck.state.active, false)
@@ -2382,6 +2385,85 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   assert.equal(same.ok, true)
   assert.deepEqual(front.acts().filter(a => a.startsWith('focus')), [`focus:foreground:${MAIL}`])
   assert.equal(same.detail?.focusRestored, undefined)
+})
+
+test('in front a menu item that reads disabled is asked for again with its menu open, and no menu is opened over a dialog of the app', async () => {
+  // An app decides which items of a menu it enables as the menu opens, so the closed File menu of an app that has
+  // just come forward still says what it decided while it was behind. `own` is an item the app disables in front
+  // as well. The helper's hello says that its read of the menu bar looks for a dialog of the app, unless `capable`
+  // is false.
+  const path = ['File', 'Duplicate']
+  const scene = (script: { own?: boolean; capable?: boolean } = {}) => {
+    const s = sessionFor()
+    const d = s.desktop
+    s.registry.ax!.menuSettleMs = 0
+    // Notes is in front; Mail, the target, is behind it.
+    d.windows.find(w => w.window === NOTES)!.front = true
+    if (script.capable !== false) d.hello = { ...d.hello, capabilities: { skylight_post: true, ax_menubar_dialog: true } }
+    // `decided`: File has been open with Mail in front.
+    const state = { active: false, decided: false }
+    const off = () => script.own === true || !(state.active && state.decided)
+    d.menubar = () => `m1 AXMenuBarItem "File" cancel,press,pick\n  m2 AXMenu "File" cancel\n    m5 AXMenuItem "Duplicate" [cmd+d] cancel,press,pick${off() ? ' disabled' : ''}`
+    d.onAct = f => {
+      if (f.act === 'focus' && f.method === 'foreground') { state.active = f.window === MAIL; return { method_used: 'foreground', took_focus: true } }
+      if (f.act === 'press' && f.target.ref === 'm1') { d.menusOpen.add('m2'); state.decided = state.active }
+      if (f.act === 'action' && f.name === 'cancel' && f.target.ref === 'm2') d.menusOpen.clear()
+      if (f.act === 'press' && f.target.ref === 'm5' && off()) throw new ScreenRefusal('unavailable', 'm5 (MenuItem "Duplicate") is disabled; nothing was done', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'disabled' } })
+      return { method_used: f.method }
+    }
+    const acts = () => d.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
+    return { ...s, state, acts }
+  }
+  const walk = [`focus:foreground:${MAIL}`, 'press:ax:m1', 'action:ax:m2', 'press:ax:m5', `focus:foreground:${NOTES}`]
+
+  // The item was last decided behind. In front File is opened once and cancelled, the path is read again, and the
+  // command is pressed with the menu shut. Then the app that was in front gets its place back.
+  const stale = scene()
+  const chosen = await stale.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.equal(chosen.error, undefined)
+  assert.deepEqual([chosen.ok, chosen.backendUsed, chosen.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+  assert.deepEqual(stale.acts(), walk)
+  assert.deepEqual(chosen.detail, { methodUsed: 'ax', path, focused: true, focusRestored: true })
+  assert.deepEqual([stale.desktop.menusOpen.size, stale.state.active], [0, false], 'no menu is left open, and Mail is behind Notes again')
+
+  // Asked for by name the foreground route is the same walk, and its check of the path before the app comes
+  // forward opens nothing.
+  const asked = scene()
+  const named = await asked.session.intent(alice, { verb: 'menu', window: MAIL, path, strategy: 'foreground' })
+  assert.deepEqual([named.ok, named.triedBackends], [true, ['foreground']])
+  assert.deepEqual(asked.acts(), walk)
+
+  // Pinned to accessibility nothing is opened: only a walk in front asks again.
+  const pinned = scene()
+  const refused = await pinned.session.intent(alice, { verb: 'menu', window: MAIL, path, strategy: 'ax' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.error?.detail?.reason, pinned.acts()], [false, 'needs_foreground', 'disabled', []])
+
+  // Still disabled once File has been open in front: that is the app's own state, and only then does the refusal
+  // say so, in its words and in detail.validated.
+  const own = scene({ own: true })
+  const still = await own.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([still.ok, still.error?.code, still.error?.retryable, still.triedBackends], [false, 'unavailable', false, ['ax', 'foreground']])
+  assert.match(still.error!.message, /^menu item "File > Duplicate" is disabled with the app in front, and was still disabled after File had been open, so that is the app's own state \(nothing selected, nothing to undo\)\. No command was pressed\. File was opened to be read and is closed again\.$/)
+  assert.deepEqual(still.error?.detail, { reason: 'disabled', path, index: 1, found: ['File'], item: 'Duplicate', front: true, validated: true, pressed: false, opened: ['File'], closed: true })
+  assert.deepEqual(own.acts(), [`focus:foreground:${MAIL}`, 'press:ax:m1', 'action:ax:m2', `focus:foreground:${NOTES}`], 'File is opened once, nothing is pressed after the cancel, and focus goes back')
+  assert.equal(own.desktop.menusOpen.size, 0)
+
+  // A dialog of the app that the read in front names ends the path there: no menu is opened over it.
+  const modal = scene()
+  const dialog = { window: 31, title: 'Save changes?', app: 'Mail' }
+  const act = modal.desktop.onAct
+  modal.desktop.onAct = f => { const reply = act(f); if (f.act === 'focus') modal.desktop.dialog = modal.state.active ? dialog : undefined; return reply }
+  const held = await modal.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([held.ok, held.error?.code, held.error?.retryable, held.error?.detail?.reason, held.error?.detail?.blockedBy], [false, 'blocked', false, 'blocked', dialog])
+  assert.deepEqual(modal.acts(), [`focus:foreground:${MAIL}`, `focus:foreground:${NOTES}`], 'the dialog is named by the read in front, and neither File nor the command is pressed')
+
+  // A helper whose read does not look for a dialog names none, so no menu is opened for it, and the refusal makes
+  // no claim about the app's state.
+  const old = scene({ capable: false })
+  const unasked = await old.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([unasked.ok, unasked.error?.code, unasked.error?.detail?.validated], [false, 'unavailable', undefined])
+  assert.match(unasked.error!.message, /^menu item "File > Duplicate" is disabled with the app in front, and File was not opened for the app to decide it again: the running Clara Screen helper \(1\.0\.0\) does not say that its read of the menu bar looks for a dialog of the app, so update the app\. Nothing was pressed\.$/)
+  assert.deepEqual(old.acts(), [`focus:foreground:${MAIL}`, `focus:foreground:${NOTES}`])
 })
 
 test('a menu command whose press may have happened ends the intent, and no other route presses it again', async () => {
@@ -2619,7 +2701,7 @@ test('a menu path that stops at an item a dialog of the app has disabled ends th
   const checked = await c.router.run({ verb: 'menu', window: MAIL, path }, { verify })
   assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.code, checked.verification, checks], [false, ['ax'], 'blocked', undefined, 0])
 
-  // With no dialog about, or a helper that names none (up to 0.2.2), a disabled item is what it was: a reason to
+  // With no dialog about, or a helper that names none (up to 0.2.3), a disabled item is what it was: a reason to
   // walk the path again with the window in front.
   const n = sessionFor()
   const plainActs = script(n.desktop, null)

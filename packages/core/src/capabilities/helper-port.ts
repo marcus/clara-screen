@@ -499,7 +499,12 @@ export interface AxTreeReply {
   clipped?: number
   /** Elements and rows outside the visible part of the window that the read did not go into, when there are any and the helper counts them. A floor: each may hold more. */
   offscreen?: number
-  /** On a read of the menu bar: the dialog of the app that a press on one of its commands would be held back for, as things stand. A helper up to 0.2.2 names none. */
+  /**
+   * On a read of the menu bar: the dialog of the app that a press on one of its commands would be held back for, as
+   * things stand. A helper up to 0.2.3 names none. One whose hello says `capabilities.ax_menubar_dialog` looks for
+   * one on every such read, so none named is none there. The helpers from 0.2.4 on that do not say it look as
+   * well, and a reply of theirs that names no dialog cannot be told from one of 0.2.3.
+   */
   blockedBy?: BlockedBy
   raw: HelperReply
 }

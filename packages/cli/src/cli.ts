@@ -111,7 +111,9 @@ Commands
          each verb reads its own options, and one of another verb is refused, not dropped
          --hint is the instruction for a pointer model, and can stand in for the target of a click or a drag
          menu takes --path as whole item titles from the menu bar down to a command; > or › separates them and
-         a trailing … may be left out. A path that cannot be followed is refused with nothing pressed
+         a trailing … may be left out. A path that cannot be followed is refused with nothing pressed. In front,
+         the menu that holds a disabled item is opened once and cancelled before the item is taken for disabled:
+         error.detail.validated says it still was
          intent choose --target "Deck" --text "Upper deck" brings a dropdown to that option: a pop-up button,
          a page's select, a combo box or a list. set_field does not set one. Give one line of at most
          200 characters and 800 bytes. The text is matched exactly,

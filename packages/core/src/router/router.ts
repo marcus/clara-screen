@@ -1419,7 +1419,8 @@ export class IntentRouter {
           let focusRestored: boolean | undefined
           try {
             await this.sleep(this.options.focusSettleMs ?? 150)
-            // The same walk as the ax route, told that the app is in front: an item still disabled is then the app's own state.
+            // The same walk as the ax route, told that the app is in front. There an item that reads disabled is asked
+            // for again with its menu open before it is taken for the app's own state (AxBackend.menu).
             try { outcome = this.acted(await r.ax!.menu(window, path, { ...lease, front: true }), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
             catch (thrown) { outcome = unconfirmed(thrown) ?? held(thrown) ?? missing(thrown) }
           } finally {
