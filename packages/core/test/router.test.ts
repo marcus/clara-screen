@@ -5123,7 +5123,8 @@ test('a window another client holds is busy here too: the holder and when its ho
   await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), told)
   assert.equal(desktop.of('act').length, 2)
 
-  // A refusal that names no holder is passed on as the helper gave it.
+  // A refusal that names no holder is passed on as the helper gave it. An older helper says this of the
+  // foreground that another client holds.
   desktop.onLease = () => { throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by "Agent Z"' }) }
   await assert.rejects(session.lease(alice, 'foreground'), refusal('not_leased'))
   await session.close()
@@ -5148,6 +5149,32 @@ test('a window another client holds is busy here too: the holder and when its ho
     assert.deepEqual([asked, made.desktop.of('lease_set').slice(before.sets).map(l => l.foreground ? 'foreground' : l.window), made.desktop.of('act').length - before.acts], [[], [MAIL], 0], profile)
     await made.session.close()
   }
+})
+
+test('the foreground another client holds is busy as a window is: the holder and when its hold lapses are named, nothing is sent, and it is not held here', async () => {
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'unattended' } })
+  // What the helper answers while another client (a second MCP server, another CLI process) holds the foreground.
+  const taken = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by "Agent Z" through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 })
+  const told = (e: unknown): boolean => {
+    const r = e as ScreenRefusal
+    return refusal('busy')(e) && r.retryable === true && /foreground lease held by "Agent Z" through another client\. The hold lapses in 42 s unless it is renewed/.test(r.message)
+      && r.detail?.reason === 'other_client' && r.detail?.holder === 'Agent Z' && r.detail?.holderId === 'agent-z' && r.detail?.expiresInMs === 42_000
+  }
+  desktop.onLease = f => { if (f.foreground) throw taken(); return {} }
+  // A hold on the foreground, an act in front and an intent that is to go in front are each told so.
+  await assert.rejects(session.lease(alice, 'foreground'), told)
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, method: 'foreground' }), told)
+  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' })
+  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.error?.retryable, viaIntent.error?.detail?.reason, viaIntent.error?.detail?.holder, viaIntent.error?.detail?.expiresInMs],
+    [false, 'busy', true, 'other_client', 'Agent Z', 42_000])
+  assert.deepEqual([desktop.of('act').length, session.leases.holds('foreground', alice.id)], [0, false], 'nothing was sent, and the foreground is not held here either')
+  // The next caller in this process is told about the same holder.
+  await assert.rejects(session.lease(bob, 'foreground'), told)
+  // Once the other client lets go, the foreground is hers for the asking.
+  desktop.onLease = () => ({})
+  await session.lease(alice, 'foreground')
+  assert.equal(session.leases.holds('foreground', alice.id), true)
+  await session.close()
 })
 
 test('a hold is for a caller that could act in the window: one that policy lets do nothing there is refused, and keeps nobody out', async () => {
@@ -5342,6 +5369,13 @@ test('a call that is refused before any of its input went out leaves no lease be
       desktop.onLease = f => { if (f.foreground) throw refusalFromHelper({ ok: false, error: 'user_denied', detail: 'The user declined foreground control', retryable: false }); return {} }
       await session.act(alice, { ...press, method: 'foreground' })
     }, 'user_denied'],
+    ['the foreground that another client holds', async ({ desktop, session }) => {
+      desktop.onLease = f => {
+        if (f.foreground) throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by "Agent Z" through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 })
+        return {}
+      }
+      await session.act(alice, { ...press, method: 'foreground' })
+    }, 'busy'],
     ['a window move the helper has no room for', async ({ desktop, session }) => {
       const request = desktop.request.bind(desktop)
       desktop.request = async (op, fields = {}) => {
@@ -6469,6 +6503,50 @@ test('the helper\'s own refusal while everything is stopped is said as that stop
   }
   await assert.rejects(clip.session.clipboard(alice, { action: 'read' }), stoppedAs('all_stopped'))
   await clip.session.close()
+})
+
+test('an intent whose input the helper refused while everything is stopped is told that stop as an act is: with its reason, with what had been delivered, and not as a call to make again', async () => {
+  // What the helper says of input that was in flight at the stop key: `stopped` in its own words, with no reason,
+  // and `retryable` from whether any of that input had left it.
+  const unsent = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stopped', detail: 'Screen control is stopped. The user can re-arm it', retryable: true })
+  const partWay = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stopped', detail: 'Screen control is stopped. The user can re-arm it', retryable: false, typed_chars: 3 })
+  const click = { verb: 'click', window: MAIL, target: 'Save' } as const
+  const field = { verb: 'set_field', window: MAIL, target: 'Subject', text: 'north pier' } as const
+  const said = (r: Awaited<ReturnType<DesktopSession['intent']>>) => [r.ok, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.typedChars]
+  // The helper tells its clients of the stop key before it ends their leases, so the stop is read before the
+  // refusal of a route's input. The router ends at that refusal and passes it on, and the intent says the stop.
+  for (const [intent, refused, typed] of [[click, unsent, undefined], [field, partWay, 3]] as const) {
+    const told = sessionFor({ config: { defaultProfile: 'unattended' } })
+    told.desktop.onAct = () => { told.desktop.hello = { ...told.desktop.hello, armed: false }; told.desktop.emit({ event: 'stop_key', reason: 'key' }); throw refused() }
+    const result = await told.session.intent(alice, intent)
+    assert.deepEqual([...said(result), told.desktop.of('act').length], [false, 'stopped', false, 'all_stopped', typed, 1], intent.verb)
+    // The same intent again is refused as that stop before any route is asked for.
+    const again = await told.session.intent(alice, intent)
+    assert.deepEqual([...said(again), told.desktop.of('act').length], [false, 'stopped', false, 'all_stopped', undefined, 1], intent.verb)
+    await told.session.close()
+  }
+  // A client that has not heard of a stop passes on what the helper said: it does not know which stop it was.
+  const unheard = sessionFor({ config: { defaultProfile: 'unattended' } })
+  unheard.desktop.onAct = () => { throw partWay() }
+  assert.deepEqual([...said(await unheard.session.intent(alice, field)), unheard.desktop.of('act').length], [false, 'stopped', false, undefined, 3, 1])
+  await unheard.session.close()
+  // The foreground limit is not what the helper said: a refusal that is a stop is explained by a stop only.
+  const clock = { now: 1_000_000 }
+  const limited = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })
+  const ended: string[] = []
+  limited.session.leases.onEnd((lease, reason) => { ended.push(`${lease.key} ${reason}`) })
+  limited.desktop.onAct = f => {
+    if (f.method !== 'foreground') return { method_used: 'auto' }
+    // The route's input is in use to the end, so no lease is idle: the foreground runs into its limit of two minutes.
+    clock.now += 121_000
+    limited.session.leases.touch('foreground')
+    limited.session.leases.touch(MAIL)
+    limited.session.sweep()
+    throw unsent()
+  }
+  const front = await limited.session.intent(alice, { ...click, strategy: 'foreground' })
+  assert.deepEqual([said(front), ended.slice(0, 1)], [[false, 'stopped', true, undefined, undefined], ['foreground expired']])
+  await limited.session.close()
 })
 
 test('a stop that comes while a person is asked about the read that looks a name up ahead of an intent\'s routes: no route asks anybody or sends anything', async () => {

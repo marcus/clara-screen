@@ -1601,7 +1601,7 @@ public final class Runner<P: Platform> {
     // Refusals that need no answer from the user come first, so the user is never asked about a request that cannot stand.
     guard leases.armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
     if let client, !connected(client) { throw LeaseTable.clientGone }
-    if let other = leases.foregroundHolder(against: l.id, now: now(), connected: connected) { throw LeaseTable.foregroundHeld(by: other) }
+    if let held = leases.foregroundRefusal(against: l.id, client: client, now: now(), connected: connected) { throw held }
     let grant = try foregroundGrant(l.agent, renewing: leases.foregroundLease?.id == l.id, prompt: prompt, reason: why)
     if grant == .allowOnce || grant == .allowTimed { leases.forgiveForegroundInput(now: now(), grace: foregroundApprovalGrace) }
     // An act of this agent may just have made an app come forward by the app's own doing, or may yet, with the
