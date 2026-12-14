@@ -188,6 +188,15 @@ final class MacPlatform: Platform {
     return FocusReading.read(code: code, element: AX.element(value).map(El.init))
   }
 
+  /// The option an element names as its active one (AXActiveElement, as WebKit has it for a field with an active
+  /// descendant) and what it owns (AXOwns: in Chromium the list that holds a text field's active option).
+  func ownedElements(_ e: El) -> [El] {
+    var out: [El] = []
+    if let active = AX.element(AX.attr(e.e, "AXActiveElement")) { out.append(El(e: active)) }
+    if let owns = AX.attr(e.e, "AXOwns") as? [AnyObject] { out += owns.compactMap { AX.element($0).map(El.init) } }
+    return out
+  }
+
   func setFocused(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success }
   func setSelected(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success }
   func value(_ e: El) -> String? { AX.isSecure(e.e) ? nil : AX.string(AX.attr(e.e, kAXValueAttribute)) }

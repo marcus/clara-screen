@@ -200,6 +200,10 @@ public protocol Platform: AnyObject {
   /// The app's answer for its focused element, with a read that failed kept apart from an app that says it has
   /// none (FocusReading.read): typing into a named field is decided on it.
   func focusReading(pid: Int32) -> FocusReading<Element>
+  /// What an element says is its own although it is not inside it: the option it names as its active one, and what
+  /// it owns, such as the list that holds that option. A browser names the option as the app's focused element
+  /// while the keyboard stays in the field (FieldFocus.judge). Empty when it names nothing of the kind.
+  func ownedElements(_ e: Element) -> [Element]
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
@@ -298,6 +302,7 @@ public extension Platform {
   func sheetHost(_ e: Element) -> UInt32? { nil }
   func focusedElement(pid: Int32) -> Element? { nil }
   func focusReading(pid: Int32) -> FocusReading<Element> { focusedElement(pid: pid).map(FocusReading.named) ?? .nothing }
+  func ownedElements(_ e: Element) -> [Element] { [] }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }

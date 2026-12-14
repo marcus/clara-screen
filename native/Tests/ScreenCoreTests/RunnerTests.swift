@@ -208,6 +208,9 @@ final class FakeMac: Platform {
   var focusUnread = false
   func focusedElement(pid: Int32) -> String? { focusUnread ? nil : focused }
   func focusReading(pid: Int32) -> FocusReading<String> { focusUnread ? .unread : focused.map(FocusReading.named) ?? .nothing }
+  /// What an element says is its own although it is not inside it: a combo box's active option, the list that holds it.
+  var owned: [String: [String]] = [:]
+  func ownedElements(_ e: String) -> [String] { owned[e] ?? [] }
   /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
   var blockerList: [Blocker] = []
   func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); return blockerList }

@@ -203,6 +203,14 @@ final class TypeArrivesTests: XCTestCase {
     // The page or the window the field is in: the app has not said where in it the keyboard is.
     XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("web"), above: ["window"], under: under), .around)
     XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("window"), above: [], under: under), .around)
+    // What the field owns although it is not inside it: a combo box's active option, or the list that holds it.
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("option"), above: ["list", "popup"], under: under, owned: ["list"]), .onField, "inside the list the box owns")
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("list"), above: ["popup"], under: under, owned: ["list"]), .onField)
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("option"), above: ["list", "popup"], under: under, owned: ["option"]), .onField, "the active option itself")
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("option"), above: ["list", "popup"], under: under, owned: ["menu"]), .elsewhere, "another list is another element")
+    // A walk that stopped at its bound has not shown that the focus is off the field's branch.
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("other"), above: ["toolbar"], under: under, cut: true), .around)
+    XCTAssertEqual(FieldFocus.judge(field: "field", focused: .named("field"), above: [], under: under, cut: true), .onField)
     // An app that says it has no focused element, and one that did not answer, are two different things.
     XCTAssertEqual(FieldFocus.judge(field: "field", focused: FocusReading<String>.nothing, above: [], under: under), .nothing)
     XCTAssertEqual(FieldFocus.judge(field: "field", focused: FocusReading<String>.unread, above: [], under: under), .unread)
@@ -426,6 +434,72 @@ final class TypeArrivesTests: XCTestCase {
     let r = try act(.type, ref("field")) { $0.text = "hi" }
     XCTAssertEqual(r["focus_click"] as? Bool, true)
     XCTAssertNil(r["focus_confirmed"])
+    XCTAssertEqual(mac.values["field"], "hi")
+  }
+
+  /// A browser names the highlighted option of an open list as the focused element while the keyboard stays in the
+  /// combo box. The box says which option, or which list, is its own, and focus there is focus on the box.
+  func testFocusOnWhatAComboBoxOwnsIsFocusOnTheBox() throws {
+    func berth(owning: [String]) {
+      setUp()
+      mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Port", value: "", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+      mac.nodes["list"] = NodeInfo(role: "AXList", label: "Ports")
+      mac.nodes["option"] = NodeInfo(role: "AXStaticText", label: "Fennick Harbour")
+      mac.parents["option"] = "list"   // the list is not inside the box: it hangs off the page
+      mac.values["combo"] = "fen"
+      mac.focused = "option"
+      mac.owned["combo"] = owning
+      mac.candidates = [("combo", mac.nodes["combo"]!, false, true, 7)]
+      keysLand { "combo" }   // the box does have the keyboard
+    }
+    for owning in [["list"], ["option"]] {   // the list that holds the option, or the option itself
+      berth(owning: owning)
+      let r = try act(.type, ref("combo")) { $0.text = "n" }
+      XCTAssertEqual(r["effect"] as? String, "changed", "\(owning)")
+      XCTAssertNil(r["focus_confirmed"], "the app named what the box owns")
+      XCTAssertNil(r["focus_click"])
+      XCTAssertEqual(mac.values["combo"], "fenn")
+      XCTAssertEqual(clicks, 0)
+      XCTAssertFalse(mac.log.contains("focus combo"), "nothing is written to a box that has the keyboard")
+    }
+    // An option the box does not own is another element, as before: one click, and no key.
+    berth(owning: [])
+    let e = error { try self.act(.type, self.ref("combo")) { $0.text = "n" } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertEqual(keysPosted, "")
+    XCTAssertEqual(mac.values["combo"], "fen")
+  }
+
+  /// No depth refuses typing. A field far down a page whose app names only the page is typed into as any field of
+  /// that page is, and a walk that stops at its bound is "cannot tell", not "another element".
+  func testAFieldFarDownThePageIsNotRefusedForItsDepth() throws {
+    for levels in [70, 200, 600] {   // 600 is past the bound of the walk
+      setUp()
+      mac.nodes["web"] = NodeInfo(role: "AXWebArea", label: "Bookings")
+      var child = "field"
+      for i in 0..<levels { let group = "g\(i)"; mac.nodes[group] = NodeInfo(role: "AXGroup"); mac.parents[child] = group; child = group }
+      mac.parents[child] = "web"
+      mac.values["field"] = ""
+      mac.focused = "web"
+      mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+      keysLand { "field" }
+      let r = try act(.type, ref("field")) { $0.text = "hi" }
+      XCTAssertEqual(r["focus_confirmed"] as? Bool, false, "\(levels) levels: the app named the page, not the field")
+      XCTAssertEqual(mac.values["field"], "hi")
+      XCTAssertEqual(clicks, 0, "\(levels) levels")
+    }
+    // The other way round: the app names something far inside the field.
+    setUp()
+    var child = "inner"
+    mac.nodes["inner"] = NodeInfo(role: "AXStaticText")
+    for i in 0..<40 { let group = "g\(i)"; mac.nodes[group] = NodeInfo(role: "AXGroup"); mac.parents[child] = group; child = group }
+    mac.parents[child] = "field"
+    mac.values["field"] = ""
+    mac.focused = "inner"
+    keysLand { "field" }
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertNil(r["focus_confirmed"], "focus 41 levels inside the field is focus on the field")
+    XCTAssertFalse(mac.log.contains("focus field"))
     XCTAssertEqual(mac.values["field"], "hi")
   }
 

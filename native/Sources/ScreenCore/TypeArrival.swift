@@ -113,22 +113,32 @@ public enum FieldFocus: Equatable {
   /// anything finer. A read that failed is not an answer of any kind. A field's own AXFocused is not asked: a web
   /// field reports the page's focus while the address bar has the keyboard, and an Open panel reports it on dozens
   /// of cells.
-  public static func judge<E: Equatable>(field: E, focused: FocusReading<E>, above: [E], under: [E]) -> FieldFocus {
+  ///
+  /// `owned` is what the field says is its own although it is not inside it: the option a combo box names as its
+  /// active one, the list that holds it. A browser names that option as the focused element while the keyboard
+  /// stays in the box, so focus on it, or inside it, is focus on the field. `cut` says that a walk up the tree
+  /// stopped at its bound before it reached the top: then nothing shows that the focus is off the field's branch,
+  /// and the answer is `around`, never `elsewhere`. No depth may refuse typing.
+  public static func judge<E: Equatable>(field: E, focused: FocusReading<E>, above: [E], under: [E], owned: [E] = [], cut: Bool = false) -> FieldFocus {
     switch focused {
     case .unread: return .unread
     case .nothing: return .nothing
     case .named(let focused):
       if focused == field || above.contains(field) { return .onField }
-      return under.contains(focused) ? .around : .elsewhere
+      if owned.contains(focused) || above.contains(where: { owned.contains($0) }) { return .onField }
+      return under.contains(focused) || cut ? .around : .elsewhere
     }
   }
 }
 
 /// What the looks of one act have learned about a field and the app's focus.
 struct FieldWatch<E> {
-  /// What the field is inside, nearest first. Read once, and only when the app names something that is neither the
-  /// field nor inside it.
-  var under: [E]?
+  /// What the field is inside, nearest first, up to the top of the tree, and whether that walk stopped at its
+  /// bound. Read once, and only when the app names something that is neither the field nor inside it.
+  var under: (elements: [E], cut: Bool)?
+  /// What the field says is its own although it is not inside it (Platform.ownedElements). Read once, at the same
+  /// moment.
+  var owned: [E]?
   /// The other element the app named as its focus at some look, if it named one.
   var other: E?
 }
@@ -226,25 +236,38 @@ extension Runner {
     }
   }
 
-  /// The elements an element is inside, nearest first, at most `most` of them.
-  func holders(of e: P.Element, upTo most: Int) -> [P.Element] {
+  /// How far a walk up the tree goes. The tree reader stops at 128 levels, so no ref is deeper than that; the bound
+  /// is only there for a tree whose parents loop.
+  static var walkBound: Int { 512 }
+
+  /// The elements an element is inside, nearest first, up to the top of the tree or until `stop` says one of them
+  /// ends the walk (that one is kept). `cut` is true when the walk stopped at its bound with more above it.
+  func holders(of e: P.Element, until stop: (P.Element) -> Bool = { _ in false }) -> (elements: [P.Element], cut: Bool) {
     var out: [P.Element] = [], current = e
-    while out.count < most, let parent = platform.parent(current) {
+    while let parent = platform.parent(current) {
+      if out.count == Self.walkBound { return (out, true) }
       out.append(parent)
+      if stop(parent) { break }
       current = parent
     }
-    return out
+    return (out, false)
   }
 
   /// Where the app's keyboard focus is, set against `field`: one look. What the looks of an act learn is kept in
   /// `watch`, so that a later look knows the app named another element at an earlier one.
+  ///
+  /// The walk goes up from the element the app names, and ends at the field, at something the field owns, or at
+  /// the first element the field is inside too: what is above that is above both, and says nothing more.
   func fieldFocus(_ field: P.Element, pid: Int32, _ watch: inout FieldWatch<P.Element>) -> FieldFocus {
     let reading = platform.focusReading(pid: pid)
     guard case .named(let focused) = reading else { return FieldFocus.judge(field: field, focused: reading, above: [], under: []) }
     if focused == field { return .onField }
-    let above = holders(of: focused, upTo: 8)
-    if !above.contains(field), watch.under == nil { watch.under = holders(of: field, upTo: 64) }
-    let focus = FieldFocus.judge(field: field, focused: reading, above: above, under: watch.under ?? [])
+    let under = watch.under ?? holders(of: field)
+    let owned = watch.owned ?? platform.ownedElements(field)
+    watch.under = under; watch.owned = owned
+    let above: (elements: [P.Element], cut: Bool) = under.elements.contains(focused) ? ([], false)
+      : holders(of: focused) { $0 == field || owned.contains($0) || under.elements.contains($0) }
+    let focus = FieldFocus.judge(field: field, focused: reading, above: above.elements, under: under.elements, owned: owned, cut: under.cut || above.cut)
     if focus == .elsewhere { watch.other = focused }
     return focus
   }
