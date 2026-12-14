@@ -1678,7 +1678,7 @@ public final class Runner<P: Platform> {
     case .ok, .stillRunning: return
     // A read-only attribute: the write was never sent, so the same call is safe to send again. `left` was set before
     // asking, and at most a focus for a confirm came first, which the same call repeats.
-    case .unsupported(let why) where r.isNotSettable:
+    case .unsupported(let why) where r.isNotSettable("AXValue"):
       throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written", retryable: true, extra: ["reason": "not_settable"])
     case .unsupported(let why): throw ScreenError(.failed, "the element refused \(what) (\(why))")
     case .failed(let why): throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying")
@@ -1929,7 +1929,7 @@ public final class Runner<P: Platform> {
       if !info.secure, before?.value == "" { return (.noEffect, [:]) }
       d.left = true
       let r = platform.setAttribute(e, "AXValue", .string(""))
-      if r.isNotSettable { try write(r, "the value") }   // a read-only value says so, with its reason
+      if r.isNotSettable("AXValue") { try write(r, "the value") }   // a read-only value says so, with its reason
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
       guard try settle(r, { self.platform.state(e)?.value == "" }) else { throw ScreenError(.failed, "the element refused the value") }
       return (effect(), [:])

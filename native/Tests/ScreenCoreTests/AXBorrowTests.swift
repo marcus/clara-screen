@@ -297,6 +297,14 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(other?.detail, "the element refused the value (AXError -25205)")
     XCTAssertNil(other?.extra["reason"])
     XCTAssertEqual(other?.retryable, false)
+    // So does one whose words only end the same way: the outcome is compared whole, for the attribute that was written.
+    mac.setResult = .unsupported("the selection is not settable")
+    let alike = error { try self.act(.setValue, "field") { $0.text = "x" } }
+    XCTAssertEqual(alike?.detail, "the element refused the value (the selection is not settable)")
+    XCTAssertNil(alike?.extra["reason"])
+    XCTAssertEqual(alike?.retryable, false)
+    XCTAssertTrue(AXOutcome.notSettable("AXValue").isNotSettable("AXValue"))
+    XCTAssertFalse(AXOutcome.notSettable("AXSelected").isNotSettable("AXValue"))
   }
 
   func testSetValueReadsBackItsEffect() throws {

@@ -33,14 +33,11 @@ public extension AXOutcome {
   static let denied = AXOutcome.failed(deniedReason)
   var isDenied: Bool { self == .denied }
 
-  /// The element says the attribute cannot be written, so the write was never sent. Carried as a certain refusal,
-  /// so every caller that does not ask `isNotSettable` still falls back as before; the runner gives it a reason.
-  static let notSettableEnding = " is not settable"
-  static func notSettable(_ attribute: String) -> AXOutcome { .unsupported(attribute + notSettableEnding) }
-  var isNotSettable: Bool {
-    if case .unsupported(let why) = self { return why.hasSuffix(Self.notSettableEnding) }
-    return false
-  }
+  /// macOS says the attribute cannot be written, so the write was never sent. Carried as a certain refusal, the way
+  /// `denied` is carried as a failure: a caller that does not ask still falls back as before, and one that asks
+  /// compares the whole outcome with the one built here for the attribute it wrote. The runner gives it a reason.
+  static func notSettable(_ attribute: String) -> AXOutcome { .unsupported("\(attribute) is not settable") }
+  func isNotSettable(_ attribute: String) -> Bool { self == .notSettable(attribute) }
 }
 
 /// A typed attribute value for a write.
