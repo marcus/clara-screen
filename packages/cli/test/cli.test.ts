@@ -699,6 +699,9 @@ test('a crop is also given in the pixels of an earlier look: look at the whole w
   assert.equal((await call({ window: 40, crop: 'shot:shot_nope:0,0,10,10' })).structuredContent.error.code, 'no_shot')
   assert.equal((await call({ window: 40, crop: { shot: whole.shot, x: 1280, y: 0, width: 10, height: 10 } })).structuredContent.error.code, 'bad_point')
   assert.equal((await call({ window: 11, crop: `shot:${whole.shot}:0,0,10,10` })).structuredContent.error.code, 'bad_point')
+  // Two pixels of the first zoom are half a point: too small a crop, and the refusal says how small and how many pixels a point is.
+  const sliver = (await call({ window: 40, crop: `shot:${zoom.shot}:10,10,2,2` })).structuredContent.error
+  assert.deepEqual([sliver.code, sliver.message], ['bad_request', `crop is 0.5x0.5 points inside window 40: it needs at least 1 point each way, which is 4 px in shot ${zoom.shot}`])
   assert.equal(helper.of('capture').length, taken)
   await rt.session.close()
 })

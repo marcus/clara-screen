@@ -854,6 +854,28 @@ test('a crop given in the pixels of an earlier look reaches the helper in window
   await session.close()
 })
 
+test('a crop with less than a point inside the window is refused with its size, before the helper is asked', async () => {
+  const { session, desktop } = sessionFor()
+  // 800 by 600 points at 2 pixels a point: one pixel of this picture is half a point.
+  const whole = await session.look(alice, { window: MAIL })
+  const taken = desktop.of('capture').length
+  const small = (text: RegExp) => (error: unknown) => error instanceof ScreenRefusal && error.code === 'bad_request' && text.test(error.message)
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 10, y: 10, width: 1, height: 1 } }), small(new RegExp(`^crop is 0\\.5x0\\.5 points inside window ${MAIL}: it needs at least 1 point each way, which is 2 px in shot ${whole.shot}$`)))
+  // What the picture's edge left of it counts, not what was asked for.
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 1599, y: 0, width: 400, height: 400 } }), small(/^crop is 0\.5x200 points inside window/))
+  // In window points too, also when the window's edge is what left less than a point.
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 10, y: 10, width: 40, height: 0.5 } }), small(new RegExp(`^crop is 40x0\\.5 points inside window ${MAIL}: it needs at least 1 point each way$`)))
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 799.5, y: 10, width: 40, height: 40 } }), small(/^crop is 0\.5x40 points inside window/))
+  assert.equal(desktop.of('capture').length, taken)
+
+  // One point is enough. A crop that misses the window altogether is the helper's to answer, as before.
+  await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 10, y: 10, width: 2, height: 2 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 5, y: 5, width: 1, height: 1 })
+  await session.look(alice, { window: MAIL, crop: { x: 900, y: 10, width: 40, height: 40 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 900, y: 10, width: 40, height: 40 })
+  await session.close()
+})
+
 // Session: many agents
 
 test('two agents drive two windows at the same time without waiting for each other', async () => {
