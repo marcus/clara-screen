@@ -111,9 +111,21 @@ interface Pending { input?: SentInput; moves?: boolean; resolve(value: any): voi
  */
 function dialogOpen(dialog: PageDialog, raised = false): ScreenRefusal {
   const said = dialog.message ? `: "${dialog.message.length > 200 ? `${dialog.message.slice(0, 200)}…` : dialog.message}"` : ''
-  return new ScreenRefusal('dialog_open', `the page is showing a JavaScript ${dialog.type}${said}. Nothing else reaches the page until it is answered: act dialog with name accept or dismiss${dialog.type === 'prompt' ? ', and text to fill it in' : ''}`, {
+  const answers = dialog.type === 'beforeunload' ? 'accept to leave the page or dismiss to stay on it' : `accept or dismiss${dialog.type === 'prompt' ? ', and text to fill it in' : ''}`
+  return new ScreenRefusal('dialog_open', `the page is showing a JavaScript ${dialog.type}${said}. Nothing else reaches the page until it is answered: act dialog with name ${answers}`, {
     retryable: false, detail: { reason: raised ? 'delivery_unknown' : 'not_sent', dialog, ...(raised ? { raised: true } : {}) },
   })
+}
+
+/**
+ * The most characters of a dialog's message, and of what a prompt came filled with, that a reply, a window list or
+ * a refusal carries. They are the page's words, and a page writes as many as it likes.
+ */
+const MOST_DIALOG_TEXT = 1_024
+/** A dialog's words as they are reported: whole up to the limit, and cut there with a mark. */
+function shown(text: string): string {
+  const chars = Array.from(text.slice(0, MOST_DIALOG_TEXT * 2 + 2))
+  return chars.length > MOST_DIALOG_TEXT ? `${chars.slice(0, MOST_DIALOG_TEXT).join('')}…` : text
 }
 
 /** True for the refusal of input that was written and waiting when a dialog opened (see dialogOpen). */
@@ -528,6 +540,8 @@ export class CdpBackend implements CapabilityBackend {
   private goingOn = false
   /** The dialog that an answer was last written for (see dialogAnswerUnseen). */
   private answerOut?: PageDialog
+  /** What the open prompt came filled with, whole: an accept that gives no text returns it, however much of it is reported. */
+  private promptDefault?: string
   private dialogClosed: (() => void)[] = []
   /** Settles when the page has answered Page.enable: until then nothing says its own thread is running. */
   private answering?: Promise<void>
@@ -642,7 +656,8 @@ export class CdpBackend implements CapabilityBackend {
   private event(method: string, params: Record<string, any>): void {
     if (method === 'Page.javascriptDialogOpening') {
       const type = ['alert', 'confirm', 'prompt', 'beforeunload'].includes(params.type) ? params.type as PageDialog['type'] : 'alert'
-      const dialog: PageDialog = { type, message: String(params.message ?? ''), ...(type === 'prompt' ? { defaultPrompt: String(params.defaultPrompt ?? '') } : {}) }
+      this.promptDefault = type === 'prompt' ? String(params.defaultPrompt ?? '') : undefined
+      const dialog: PageDialog = { type, message: shown(String(params.message ?? '')), ...(this.promptDefault !== undefined ? { defaultPrompt: shown(this.promptDefault) } : {}) }
       const waiting = [...this.pending.values()].filter(p => !p.own)
       this.openDialog = dialog
       this.raisedHere = this.goingOn || waiting.some(p => p.moves)
@@ -665,8 +680,16 @@ export class CdpBackend implements CapabilityBackend {
     if (typeof message?.method === 'string' && message.id === undefined) { this.event(message.method, message.params ?? {}); return }
     const pending = typeof message?.id === 'number' ? this.pending.get(message.id) : undefined
     if (!pending) return
-    if (message.error) pending.reject(new ScreenRefusal('bad_request', `CDP ${message.error.message ?? JSON.stringify(message.error)}`, { detail: { cdp: message.error } }))
-    else pending.resolve(message.result ?? {})
+    if (message.error) {
+      // The browser had no dialog to give an answer to. The one this connection held is gone: an answer whose reply
+      // was lost had landed, or a person answered it in the window. Held on to, it would refuse every later call.
+      if (pending.own && /no dialog is showing/i.test(String(message.error.message ?? ''))) {
+        this.openDialog = undefined
+        this.answerOut = undefined
+        for (const done of this.dialogClosed.splice(0)) done()
+      }
+      pending.reject(new ScreenRefusal('bad_request', `CDP ${message.error.message ?? JSON.stringify(message.error)}`, { detail: { cdp: message.error } }))
+    } else pending.resolve(message.result ?? {})
   }
 
   /**
@@ -1098,12 +1121,18 @@ export class CdpBackend implements CapabilityBackend {
   async answerDialog(accept: boolean, text?: string): Promise<PageDialog> {
     await this.connect()
     const dialog = this.openDialog
-    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened. A single command ends with its connection, and dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch')
+    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened: one that was open before this connection is answered in the browser window, or cleared by reloading the page (cdp Page.reload). A single command ends with its connection, and dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch', { retryable: false, detail: { reason: 'no_dialog' } })
     const closed = new Promise<void>(resolve => { this.dialogClosed.push(resolve) })
-    const promptText = dialog.type === 'prompt' && accept ? text ?? dialog.defaultPrompt : undefined
+    const promptText = dialog.type === 'prompt' && accept ? text ?? this.promptDefault ?? dialog.defaultPrompt : undefined
     this.goingOn = true
     try {
-      await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) })
+      await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) }).catch((error: unknown) => {
+        // The browser had no dialog for it (receive): this answer answered nothing, and the page is not held by one.
+        if (error instanceof ScreenRefusal && error.code === 'bad_request' && this.openDialog !== dialog) {
+          throw new ScreenRefusal('bad_request', 'the dialog is no longer open: it was answered before this answer arrived, by an earlier answer whose reply was lost or by a person in the browser window. Nothing was answered now, and the page is not held by it. Read the page', { retryable: false, detail: { reason: 'no_dialog', dialog } })
+        }
+        throw error
+      })
       await Promise.race([closed, pause(1_000)])
       if (this.openDialog === dialog) this.openDialog = undefined
       // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.

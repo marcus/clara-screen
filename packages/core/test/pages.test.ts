@@ -971,7 +971,7 @@ type Sent = { id: number; method: string; params: Record<string, any> }
 /** A DevTools socket that is not there: replies are scripted, events are pushed, and everything sent is remembered. */
 class DialogSocket implements WebSocketLike {
   sent: Sent[] = []
-  /** What to answer a call with. Undefined leaves it unanswered, as a page held by a dialog does. */
+  /** What to answer a call with. Undefined leaves it unanswered, as a page held by a dialog does. `{ error }` is the browser refusing the call. */
   respond: (message: Sent) => unknown = () => ({})
   private listeners: Record<string, ((event: any) => void)[]> = {}
   addEventListener(type: string, listener: (event: any) => void): void {
@@ -985,7 +985,7 @@ class DialogSocket implements WebSocketLike {
     this.sent.push(message)
     const result = this.respond(message)
     if (result === undefined) this.unanswered.push(message.id)
-    else queueMicrotask(() => this.emit('message', { data: JSON.stringify({ id: message.id, result }) }))
+    else queueMicrotask(() => this.emit('message', { data: JSON.stringify({ id: message.id, ...(result !== null && typeof result === 'object' && 'error' in result ? { error: result.error } : { result }) }) }))
   }
   /** The page is let go: what was waiting on it is answered. */
   release(): void { for (const id of this.unanswered.splice(0)) this.emit('message', { data: JSON.stringify({ id, result: {} }) }) }
@@ -1734,6 +1734,106 @@ test('an answer to a dialog whose reply is lost is not one to send again, says w
   const gone = await lost(socket => { socket.close(); return undefined })
   assert.deepEqual([gone.refused?.code, gone.refused?.retryable, gone.refused?.detail], ['unavailable', false, detail])
   assert.match(gone.refused!.message, words)
+})
+
+test('an answer that the browser has no dialog for clears the dialog this connection held, and says that nothing was answered', async () => {
+  const dialog = { type: 'confirm', message: 'Cancel the booking?' }
+  const socket = new DialogSocket()
+  // The dialog went before the answer came: an earlier answer had landed, or a person answered it in the window.
+  socket.respond = m => m.method === 'Page.handleJavaScriptDialog' ? { error: { code: -32602, message: 'No dialog is showing' } } : onePage(m)
+  const made = watched({ socket, page: new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', title: 'Ferry booking', webSocket: () => socket }) })
+  await made.session.ax(agent, { window: made.window })
+  socket.event('Page.javascriptDialogOpening', dialog)
+  const gone = await made.session.act(agent, { act: 'dialog', window: made.window, name: 'accept' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([gone?.code, gone?.retryable, gone?.detail], ['bad_request', false, { reason: 'no_dialog', dialog }])
+  assert.match(gone!.message, /^the dialog is no longer open: .* Nothing was answered now, and the page is not held by it\. Read the page$/)
+  // The page is not held on this connection any more: it is read, and lists no dialog.
+  assert.deepEqual([made.page.dialog, await code(made.session.ax(agent, { window: made.window })), (await made.session.windows(agent))[0]?.dialog], [undefined, 'ok', undefined])
+  // An answer sent by its method name clears it the same way, and is refused in the browser's own words.
+  socket.event('Page.javascriptDialogOpening', dialog)
+  assert.equal(await code(made.session.cdp(agent, { window: made.window, method: 'Page.handleJavaScriptDialog', params: { accept: true } })), 'bad_request')
+  assert.equal(made.page.dialog, undefined)
+  // With no dialog known, the refusal says where one from before the connection is answered.
+  const none = await made.session.act(agent, { act: 'dialog', window: made.window, name: 'dismiss' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([none?.code, none?.retryable, none?.detail], ['bad_request', false, { reason: 'no_dialog' }])
+  assert.match(none!.message, /one that was open before this connection is answered in the browser window, or cleared by reloading the page \(cdp Page\.reload\)\./)
+})
+
+test('the audit line of an answer to a dialog says accept or dismiss and the kind of dialog, and nothing the dialog said', async () => {
+  const prompt = { type: 'prompt', message: 'Your code is 481516. Type the passphrase for the 9:40 sailing', defaultPrompt: 'tide-4-kelp' }
+  const { socket, session, window, trail } = watched(dialogPage(prompt, { then: { type: 'beforeunload', message: '' } }))
+  await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } } })
+  await session.act(agent, { act: 'dialog', window, name: 'accept', text: 'reef-7-wren' })
+  // Text given with an answer that does not use it has no length on the line: it did not go to the page.
+  await session.act(agent, { act: 'dialog', window, name: 'dismiss', text: 'reef-7-wren' })
+  assert.deepEqual(acts(trail).slice(1), [
+    ['ok', undefined, { window, act: 'dialog', methodUsed: 'cdp', answer: 'accept', dialog: 'prompt', textLength: 11 }],
+    ['ok', undefined, { window, act: 'dialog', methodUsed: 'cdp', answer: 'dismiss', dialog: 'beforeunload' }],
+  ])
+  // An answer sent by its method name says the same two words on its own line.
+  socket.event('Page.javascriptDialogOpening', { type: 'confirm', message: 'Send the code 481516 again?' })
+  await session.cdp(agent, { window, method: 'Page.handleJavaScriptDialog', params: { accept: false } })
+  assert.deepEqual(trail.filter(e => e.event === 'screen.cdp').map(e => e.detail), [{ window, method: 'Page.handleJavaScriptDialog', answer: 'dismiss', dialog: 'confirm' }])
+  const kept = JSON.stringify(trail)
+  for (const said of ['481516', 'passphrase', 'tide-4-kelp', 'reef-7-wren']) assert.equal(kept.includes(said), false, said)
+})
+
+test('a person asked to approve an answer is told which answer and what kind of dialog, and the answer goes to that dialog only', async () => {
+  const dialog = { type: 'confirm', message: 'Cancel the booking?' }
+  const asking = (answersInWindow = false) => {
+    const made = dialogPage()
+    const asked: string[] = []
+    const approvals = { requestApproval: async (request: { targetDescription?: string }) => {
+      asked.push((request.targetDescription ?? '').replace(/ in .*$/, ''))
+      // The person answers the dialog in the window before saying yes, and the page opens its next one.
+      if (answersInWindow) { made.socket.event('Page.javascriptDialogClosed', { result: true }); made.socket.event('Page.javascriptDialogOpening', SIGN_OUT) }
+      return { approved: true }
+    } }
+    return { ...watched(made, { policy: { bundles: { 'com.example.harbor': 'prompt' } }, approvals }), asked }
+  }
+  const first = asking()
+  await first.session.ax(agent, { window: first.window })
+  first.socket.event('Page.javascriptDialogOpening', dialog)
+  assert.deepEqual([(await first.session.act(agent, { act: 'dialog', window: first.window, name: 'dismiss' })).answered, first.asked], [{ ...dialog, accepted: false }, ['dismiss confirm']])
+  const filled = asking()
+  await filled.session.ax(agent, { window: filled.window })
+  filled.socket.event('Page.javascriptDialogOpening', { type: 'prompt', message: 'Passenger name', defaultPrompt: 'Ada' })
+  await filled.session.act(agent, { act: 'dialog', window: filled.window, name: 'accept' })
+  assert.deepEqual(filled.asked, ['accept prompt'])
+
+  // The dialog the yes was for is gone when the yes comes, and the page shows another: that one is not answered.
+  const moved = asking(true)
+  await moved.session.ax(agent, { window: moved.window })
+  moved.socket.event('Page.javascriptDialogOpening', dialog)
+  moved.socket.calls()
+  const changed = await moved.session.act(agent, { act: 'dialog', window: moved.window, name: 'accept' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([changed?.code, changed?.retryable, changed?.detail, moved.asked, moved.socket.calls().includes('Page.handleJavaScriptDialog'), moved.page.dialog],
+    ['bad_request', false, { reason: 'dialog_changed', dialog: SIGN_OUT }, ['accept confirm'], false, SIGN_OUT])
+})
+
+test('a dialog says its words up to a limit, a prompt accepted with no text still returns all of what it held, and the question before leaving a page says which answer leaves', async () => {
+  const long = 'Sailing '.repeat(12_500)
+  const { socket, page } = dialogPage()
+  await page.viewport()
+  socket.event('Page.javascriptDialogOpening', { type: 'prompt', message: long, defaultPrompt: long })
+  assert.deepEqual([page.dialog?.message.length, page.dialog?.defaultPrompt?.length, page.dialog?.message.endsWith('Sailing Sailing …')], [1025, 1025, true])
+  // Every refusal while it is open carries the dialog: some two thousand characters, not two hundred thousand.
+  const refused = await page.evaluate('1').then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([refused?.code, JSON.stringify(refused?.detail).length < 2_500, refused!.message.length < 400], ['dialog_open', true, true])
+  socket.calls()
+  await page.answerDialog(true)
+  assert.equal(socket.sent.find(m => m.method === 'Page.handleJavaScriptDialog')?.params.promptText, long)
+  // The limit counts characters, not halves of one.
+  socket.event('Page.javascriptDialogOpening', { type: 'alert', message: '\u{1F6A2}'.repeat(2_000) })
+  assert.deepEqual([Array.from(page.dialog!.message).length, page.dialog!.message.endsWith('\u{1F6A2}…')], [1025, true])
+  await page.answerDialog(true)
+  // A short message is whole.
+  socket.event('Page.javascriptDialogOpening', SAVED)
+  assert.deepEqual(page.dialog, SAVED)
+  await page.answerDialog(true)
+
+  socket.event('Page.javascriptDialogOpening', { type: 'beforeunload', message: '' })
+  await assert.rejects(page.evaluate('1'), (error: unknown) => error instanceof ScreenRefusal && /until it is answered: act dialog with name accept to leave the page or dismiss to stay on it$/.test(error.message))
 })
 
 test('an act that went to a window says the dialog it raised on the page that shows there, where the page\'s connection heard it open', async () => {

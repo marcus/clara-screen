@@ -3277,7 +3277,11 @@ export class DesktopSession {
     const wanted = afterShot === true || this.options.afterShot === true
     let approvedAct = false
     const actionClass = this.actClass(info, foreground, sensitive)
-    const describe = targetDescription ?? `${request.act} in ${info.app ?? info.title ?? `window ${request.window}`}`
+    // The dialog an answer is for: the one the page shows as the answer is asked for. A person who is asked is told
+    // which answer it is and what kind of dialog, and the answer goes to that dialog and no other (below).
+    const answering = request.act === 'dialog' ? this.registry.cdpFor(request.window)?.dialog : undefined
+    const what = request.act === 'dialog' && (rest.name === 'accept' || rest.name === 'dismiss') ? `${rest.name} ${answering?.type ?? 'dialog'}` : request.act
+    const describe = targetDescription ?? `${what} in ${info.app ?? info.title ?? `window ${request.window}`}`
     const guarded = this.policy.requiresFacts
     // What this act aims by is settled before a person is asked, and the pictures among it are checked again each
     // time something was waited for: the answer, the window's lease, the foreground. What the owner did to the
@@ -3397,6 +3401,12 @@ export class DesktopSession {
       const page = this.registry.cdpFor(request.window)
       // What the page was showing before the act. A dialog that is open after it and is not this one opened under it.
       const openBefore = page?.dialog
+      // An answer goes to the dialog it was asked for. While a person was asked, or the window was waited for, the
+      // page may have been answered in its window and have opened another: that one is not answered unseen.
+      if (request.act === 'dialog' && page && page.dialog !== answering) {
+        const was = answering ? 'the dialog this answer was for is no longer the one the page shows' : 'the page showed no dialog when this answer was asked for'
+        throw new ScreenRefusal('bad_request', `${was}${page.dialog ? `: it shows a JavaScript ${page.dialog.type} now` : ''}. Nothing was answered. Read what the page shows (windows lists a dialog), then answer that`, { retryable: false, detail: { reason: 'dialog_changed', ...(page.dialog ? { dialog: page.dialog } : {}) } })
+      }
       // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.
       const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       handed = true
@@ -3595,6 +3605,8 @@ export class DesktopSession {
     const actionClass = this.actClass(info, false)
     await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
     const lease = await this.lease(caller, request.window)
+    // An answer to a dialog that is sent by its method name leaves the words a dialog act leaves: which answer, to what kind.
+    const answer = request.method === 'Page.handleJavaScriptDialog' ? { answer: request.params?.accept === true ? 'accept' : 'dismiss', ...(page.dialog ? { dialog: page.dialog.type } : {}) } : {}
     // The result is the page's own, so what the watch on the front found is told beside it (`took`).
     const result = await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {})).catch(error => {
       if (!replyTaken(error) || !page.dialog) throw error
@@ -3602,7 +3614,7 @@ export class DesktopSession {
       return undefined
     }), (_, taken) => { took?.(taken) })
     this.leases.touch(request.window)
-    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method } })
+    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method, ...answer } })
     return result
   }
 

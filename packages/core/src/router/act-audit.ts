@@ -252,6 +252,19 @@ function namedInRefusal(refused: unknown, typed: string | undefined): { landedIn
 }
 
 /**
+ * What a `dialog` act asked for, and the kind of dialog it answered: `accept` or `dismiss`, and `alert`, `confirm`,
+ * `prompt` or `beforeunload`. Two words, so that the trail tells an OK from a Cancel and leaving a page from
+ * staying on it. Nothing of what the dialog said is kept.
+ */
+function answerOf(request: SessionActRequest, result?: ActResult): { answer?: 'accept' | 'dismiss'; dialog?: string } {
+  if (request.act !== 'dialog') return {}
+  const { name } = request as { name?: unknown }
+  const answered = (result as { answered?: unknown } | undefined)?.answered
+  const kind = isObject(answered) ? codeWord(answered.type) : undefined
+  return { ...(name === 'accept' || name === 'dismiss' ? { answer: name } : {}), ...(kind ? { dialog: kind } : {}) }
+}
+
+/**
  * The `detail` of a `screen.act` audit line. `result` is the reply of an act that went through. `refused` is what
  * an act that did not go through threw. Never throws.
  */
@@ -266,13 +279,16 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
     const typing = act === 'type' || act === 'set_value' || act === 'keys'
     const element = guarded ? undefined : elementOf(result?.acted, typing, typed)
     const keys = act === 'keys' ? keyNames(request) : undefined
+    const answer = answerOf(request, result)
     return {
       ...base,
       ...(at ? { target: at } : {}),
       ...(end ? { to: end } : {}),
       ...(element ? { acted: element } : {}),
       ...(guarded ? {} : namedInRefusal(refused, typed)),
-      ...(typed !== undefined ? { textLength: typed.length } : {}),
+      ...answer,
+      // Text given with an answer goes to the page only when a prompt is accepted: no other answer has a length.
+      ...(typed !== undefined && (act !== 'dialog' || (answer.answer === 'accept' && answer.dialog === 'prompt')) ? { textLength: typed.length } : {}),
       ...(keys ? { keys } : {}),
     }
   } catch { return base }
