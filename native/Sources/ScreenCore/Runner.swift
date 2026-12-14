@@ -401,6 +401,16 @@ public final class Runner<P: Platform> {
     case action(WindowInfo, Int32?, Lease)
     // A background launch has no lease, PID or window yet.
     case launch(bundle: String, token: String, agent: Agent)
+    // An act that reaches an app past this helper, as a page act over DevTools does: armed by the client before
+    // the act and read by it before it replies.
+    case front(bundle: String, token: String, agent: Agent)
+
+    var agent: Agent {
+      switch self {
+      case .action(_, _, let lease): return lease.agent
+      case .launch(_, _, let agent), .front(_, _, let agent): return agent
+      }
+    }
   }
 
   private struct FocusWatch {
@@ -408,6 +418,15 @@ public final class Runner<P: Platform> {
     let source: FocusSource
     var front: Int32
     let start: Date
+    /// How many more looks the watch has. A front watch gets `lateFocusWatch` worth of them once it has been read.
+    var left: Int
+    /// A front watch whose client has read it: what it finds from then on is told by the event alone.
+    var read = false
+
+    var token: String? {
+      if case .front(_, let token, _) = source { return token }
+      return nil
+    }
 
     var unknownOwner: Bool {
       if case .action(_, nil, _) = source { return true }
@@ -417,11 +436,25 @@ public final class Runner<P: Platform> {
     func matches(_ pid: Int32, platform: P) -> Bool {
       switch source {
       case .action(_, let watchPid, _): return watchPid.map { $0 == pid } ?? (pid != front)
-      case .launch(let bundle, _, _):
+      case .launch(let bundle, _, _), .front(let bundle, _, _):
         return pid != front && platform.appIdentity(pid: pid)?.bundle.caseInsensitiveCompare(bundle) == .orderedSame
       }
     }
   }
+  /// The longest a front watch waits to be read: a page act that is still running after this is no longer watched.
+  public var frontWatchLimit: TimeInterval = 120
+  /// How long a hand-back by a front watch is given to arrive before it is called not restored.
+  public var handbackWait: TimeInterval = 1
+  /// What front watches found before they were read, by token: whether the front was handed back.
+  private var frontOutcomes: [String: Bool] = [:]
+  /// The front an act of an agent took and could not hand back, for the foreground hold that follows it at once.
+  private var unrestored: [String: (back: Int32, brought: Int32, at: Date)] = [:]
+  /// How long after such an act a foreground hold of the same agent still takes the hand-back over.
+  public var unrestoredFor: TimeInterval = 5
+  /// A hand-back that an act of an agent still owed when a foreground hold of that agent began: to `back`, should
+  /// an app that `matches` be in front by `until` with nothing the person did since `since` to explain it. The hold
+  /// ends every watch, so it takes over what they owed (`setForegroundLease`).
+  private struct Owed { let back: Int32; let since: Date; let until: Date; let window: UInt32?; let matches: (Int32) -> Bool }
   private let watchLock = NSLock()
   private var watches: [Int: FocusWatch] = [:]   // one per recent action; actions on other windows run concurrently
   private var watchSeq = 0
@@ -442,7 +475,14 @@ public final class Runner<P: Platform> {
     case renewed, noPrompt = "no_prompt", idle, timedGrant = "timed_grant", allowOnce = "allow_once", allowTimed = "allow_timed"
   }
   /// One held foreground lease: whether the user approved it at the prompt, and what it brought forward over which app.
-  private struct ForegroundHold { let agent: Agent; var reason: String?; var approved: Bool; var took = false; var back: Int32?; var brought: Int32?; var tookAt: Date?; var keyBack: KeyBack? }
+  private struct ForegroundHold {
+    let agent: Agent; var reason: String?; var approved: Bool; var took = false; var back: Int32?; var brought: Int32?; var tookAt: Date?; var keyBack: KeyBack?
+    /// What the acts of this agent just before the hold still owed. Looked at until the hold has taken the front.
+    var owed: [Owed] = []
+    /// The hold found `brought` in front by the doing of such an act and took the hand-back over. Until an act in
+    /// front under the hold has said so.
+    var inherited = false
+  }
   /// A window raised over the key window of its own app, in the app where the user was: `over` is that key window,
   /// `raised` the window the agent raised last, `at` when the first one came up.
   private struct KeyBack { let pid: Int32; var raised: UInt32; let over: UInt32; let at: Date }
@@ -684,6 +724,9 @@ public final class Runner<P: Platform> {
         if !checked { restoreFocus() }
         if let focusBefore, !focusReport.took || focusReport.restored {
           watchFocus(.action(w, watchPid, lease), before: focusBefore, start: start)
+        } else if let focusBefore, let brought = platform.focusedPid(), brought != focusBefore {
+          // Taken and not handed back: a foreground hold of this agent that begins now takes the hand-back over.
+          watchLock.withLock { unrestored[lease.agent.id] = (focusBefore, brought, now()) }
         }
       }
     }
@@ -1443,7 +1486,7 @@ public final class Runner<P: Platform> {
     }
     // A menu holds the whole desktop's keyboard while it is up, whichever app stays in front: that is focus taken
     // too, and given back only once the menu is closed.
-    let tookFocus = focusReport.took || menuReleased != nil
+    let tookFocus = focusReport.took || menuReleased != nil || (foreground && saysInherited(agent: lease.agent.id))
     reply["took_focus"] = tookFocus
     // Foreground focus belongs to the lease. Only foregroundEnded can report its handback.
     if !foreground && tookFocus {
@@ -1488,6 +1531,8 @@ public final class Runner<P: Platform> {
   /// that does not say which window is key is taken at its pid: foreground is the way into apps with little
   /// accessibility.
   private func bringForward(_ w: WindowInfo, keyboard: Bool, _ d: Delivery, agent: String, since start: Date) throws -> Bool {
+    // An app that came forward by its own doing since the hold began is not where the person was (claimOwedFront).
+    claimOwedFront(agent: agent)
     if isFront(w, keyboard: keyboard) { return false }
     let panel = w.bundle == Stacking.openSavePanelBundle
     let before = platform.focusedPid()
@@ -1561,6 +1606,11 @@ public final class Runner<P: Platform> {
     if let other = leases.foregroundHolder(against: l.id, now: now(), connected: connected) { throw LeaseTable.foregroundHeld(by: other) }
     let grant = try foregroundGrant(l.agent, renewing: leases.foregroundLease?.id == l.id, prompt: prompt, reason: why)
     if grant == .allowOnce || grant == .allowTimed { leases.forgiveForegroundInput(now: now(), grace: foregroundApprovalGrace) }
+    // An act of this agent may just have made an app come forward by the app's own doing, or may yet, with the
+    // watch that would hand the front back still running. This hold ends that watch, so it takes over what the
+    // watch owed: it gives the front back to where the person was when it ends, as if its own raise had taken it.
+    // Read before the lease is set, which is what ends a watch at its next look.
+    let owed = watchLock.withLock { owedHandbacks(of: l.agent.id) }
     // The table decides again, under its lock: the person may have taken a while to answer.
     let displaced = try leases.set(l, client: client, now: now(), connected: connected)
     foregroundLock.withLock {
@@ -1569,9 +1619,17 @@ public final class Runner<P: Platform> {
         if let why { h.reason = why }
         foregroundHolds[l.id] = h
       } else {
-        foregroundHolds[l.id] = ForegroundHold(agent: l.agent, reason: why, approved: approved)
+        var h = ForegroundHold(agent: l.agent, reason: why, approved: approved, owed: owed)
+        // A hold that gave way to this one hands nothing back: by the time it is ended this hold has the foreground
+        // (foregroundHandback). The front it took from the person passes to this hold, which hands back there.
+        if let gone = displaced.first(where: \.foreground).flatMap({ foregroundHolds[$0.id] }) {
+          h.took = gone.took; h.back = gone.back; h.brought = gone.brought; h.tookAt = gone.tookAt; h.inherited = gone.took
+        }
+        foregroundHolds[l.id] = h
       }
     }
+    // The app may be in front already: looked at now, while the watch's time has not run out.
+    claimOwedFront(agent: l.agent.id)
     // What comes forward under the foreground lease is on purpose (screen_open with foreground: true launches under it).
     endWatches()
     return (displaced, grant)
@@ -1622,7 +1680,8 @@ public final class Runner<P: Platform> {
     foregroundLock.withLock {
       for (id, var h) in foregroundHolds where h.agent.id == agent {
         if !h.took { h.back = over; h.tookAt = start }
-        h.took = true; h.brought = brought
+        // The act that raised this says `took_focus`, which covers a front the hold took over from a watch.
+        h.took = true; h.brought = brought; h.inherited = false
         foregroundHolds[id] = h
       }
     }
@@ -1681,6 +1740,8 @@ public final class Runner<P: Platform> {
   public func foregroundHandback(_ l: Lease) -> ForegroundHandback {
     // Before anything else: a dropped or expired lease never leaves a button held down.
     if l.foreground { releasePointer(forLease: l.id) }
+    // A hold that sent nothing in front still hands back what it took over from a watch as it began.
+    if l.foreground { claimOwedFront(agent: l.agent.id) }
     guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return ForegroundHandback() }
     guard h.took || h.keyBack != nil || h.approved else { return ForegroundHandback() }
     defer { platform.notifyForegroundDone(agent: h.agent, reason: h.reason) }
@@ -1787,7 +1848,7 @@ public final class Runner<P: Platform> {
       let shouldBringForward = session.broughtWindowId != id || (needsRefresh && !session.leftDown && !session.rightDown && !isFront(w, keyboard: false))
       if shouldBringForward {
         pointerSessions[lease.id] = session   // from here a failure still leaves the session to release
-        tookFocus = try bringForward(w, keyboard: false, Delivery(), agent: lease.agent.id, since: stamp)
+        tookFocus = try bringForward(w, keyboard: false, Delivery(), agent: lease.agent.id, since: stamp) || saysInherited(agent: lease.agent.id)
         session.broughtWindowId = id
       }
       if pressingNow, !w.systemChrome, let top = platform.topWindow(at: global), top.pid != w.pid {
@@ -1870,20 +1931,121 @@ public final class Runner<P: Platform> {
     else { _ = checkWatch(id) }
   }
 
-  private func watchFocus(_ source: FocusSource, before: Int32, start: Date) {
+  /// How many looks a watch of `seconds` has.
+  private func looks(_ seconds: TimeInterval) -> Int { max(1, Int((seconds / lateFocusPoll).rounded())) }
+
+  private func watchFocus(_ source: FocusSource, before: Int32, start: Date, for seconds: TimeInterval? = nil) {
     let watch: FocusWatch = watchLock.withLock {
       watchSeq += 1
-      let fw = FocusWatch(id: watchSeq, source: source, front: before, start: start)
+      let fw = FocusWatch(id: watchSeq, source: source, front: before, start: start, left: looks(seconds ?? lateFocusWatch))
       watches[fw.id] = fw
       return fw
     }
-    let polls = max(1, Int((lateFocusWatch / lateFocusPoll).rounded()))
     spawn { [self] in
-      for i in 0..<polls {
+      while true {
         platform.pause(lateFocusPoll)
-        if checkWatch(watch.id, last: i == polls - 1) { return }
+        // A watch that was read has its looks set again, so they are counted where the watch is kept.
+        let left: Int? = watchLock.withLock {
+          guard watches[watch.id] != nil else { return nil }
+          watches[watch.id]!.left -= 1
+          return watches[watch.id]!.left
+        }
+        guard let left else { return }
+        if checkWatch(watch.id, last: left <= 0) { return }
+        if left <= 0 { watchLock.withLock { watches[watch.id] = nil }; return }
       }
-      watchLock.withLock { watches[watch.id] = nil }
+    }
+  }
+
+  /// Arm before an act that reaches `bundle` past this helper: a page act over DevTools goes to the browser, which
+  /// may come forward by its own doing (a dialog, a window it opens). The watch looks as the act runs, hands the
+  /// front back to where the person was, and is read before the act's reply (`readFront`). Nothing is armed under a
+  /// foreground lease: what comes forward under it is on purpose.
+  public func watchFront(bundle: String, token: String, agent: Agent) {
+    guard leases.armed, leases.foregroundLease == nil, !platform.isLocked(), !platform.isHidden(bundle: bundle),
+          let before = platform.focusedPid() else { return }
+    watchFocus(.front(bundle: bundle, token: token, agent: agent), before: before, start: now(), for: frontWatchLimit)
+  }
+
+  /// What a front watch has found, for the reply of the act it was armed for: `took_focus` with `focus_restored`
+  /// when the app came forward and the person's input does not explain it, else nothing. One look is taken now, so
+  /// an act that ends before the first poll is still judged. The watch then goes on for `lateFocusWatch`, as the
+  /// watch after an act of the helper's own does: an app can come forward a second after the input that made it.
+  /// What it finds then is the `took_focus` event with this token.
+  public func readFront(token: String) -> JSON {
+    let id = watchLock.withLock {
+      watches.values.first {
+        if case .front(_, let key, _) = $0.source { return key == token }
+        return false
+      }?.id
+    }
+    if let id, !checkWatch(id) { watchLock.withLock { watches[id]?.left = looks(lateFocusWatch); watches[id]?.read = true } }
+    guard let restored = watchLock.withLock({ frontOutcomes.removeValue(forKey: token) }) else { return [:] }
+    return ["took_focus": true, "focus_restored": restored]
+  }
+
+  /// Puts `back` in front again and says whether it got there: looked at after 0.15 s, as every hand-back is, and
+  /// then at each poll until `handbackWait` has passed. An app can take longer than one look to come forward.
+  private func handBack(to back: Int32) -> Bool {
+    _ = platform.activate(pid: back)
+    platform.pause(0.15)
+    var waited = 0.15
+    while platform.focusedPid() != back {
+      guard waited + lateFocusPoll <= handbackWait else { return false }
+      platform.pause(lateFocusPoll)
+      waited += lateFocusPoll
+    }
+    return true
+  }
+
+  /// What the acts of `agent` still owe the person as a foreground hold of that agent begins: a hand-back for each
+  /// watch that is armed for it, for as long as that watch had left, and one for an app its last act left in front
+  /// without being able to hand back. Under `watchLock`.
+  private func owedHandbacks(of agent: String) -> [Owed] {
+    let t = now()
+    var owed = watches.values.filter { $0.source.agent.id == agent }.sorted { $0.start < $1.start }.map { fw -> Owed in
+      var window: UInt32?
+      if case .action(let w, _, _) = fw.source { window = w.id }
+      return Owed(back: fw.front, since: fw.start, until: t.addingTimeInterval(Double(fw.left) * lateFocusPoll), window: window,
+                  matches: { [platform] in fw.matches($0, platform: platform) })
+    }
+    if let u = unrestored[agent] {
+      owed.append(Owed(back: u.back, since: u.at, until: u.at.addingTimeInterval(unrestoredFor), window: nil, matches: { $0 == u.brought }))
+    }
+    return owed
+  }
+
+  /// A foreground hold of `agent` that has not taken the front looks at it: when an app is in front that one of the
+  /// hand-backs it took over is owed for, in that watch's time, and nothing the person did explains it, the hold
+  /// has taken the front from where the person was, as if its own raise had. It hands back there when it ends, and
+  /// the next act in front under it says `took_focus`. The person's own doing is left alone, as a watch leaves it.
+  private func claimOwedFront(agent: String) {
+    let open = foregroundLock.withLock { foregroundHolds.filter { $0.value.agent.id == agent && !$0.value.took && !$0.value.owed.isEmpty }.mapValues(\.owed) }
+    guard !open.isEmpty, let f = platform.focusedPid() else { return }
+    let t = now()
+    for (id, owed) in open {
+      guard let o = owed.first(where: { $0.back != f && $0.until >= t && $0.matches(f) }),
+            leases.switchInput(since: o.since, front: o.back, target: f) == .none,
+            !(o.window.map { leases.userClickedSince(o.since, window: $0) } ?? false) else { continue }
+      foregroundLock.withLock {
+        guard var h = foregroundHolds[id], !h.took else { return }
+        h.took = true; h.back = o.back; h.brought = f; h.tookAt = o.since; h.inherited = true
+        foregroundHolds[id] = h
+      }
+    }
+  }
+
+  /// Whether a hold of `agent` took a hand-back over from a watch (claimOwedFront) and no act has said so yet. True
+  /// once: the first act in front under the hold says `took_focus`, as the act whose raise takes the front does. An
+  /// act that raises an app itself says it by that raise (noteForegroundTook).
+  private func saysInherited(agent: String) -> Bool {
+    foregroundLock.withLock {
+      for (id, var h) in foregroundHolds where h.agent.id == agent && h.inherited {
+        h.inherited = false
+        foregroundHolds[id] = h
+        return true
+      }
+      return false
     }
   }
 
@@ -1920,10 +2082,24 @@ public final class Runner<P: Platform> {
       if case .action(let w, _, _) = named.source, leases.userClickedSince(named.start, window: w.id) { return true }
       let possibleUserSwitch = userInput == .could
       var restored = false
+      var goesOn = false
       if !possibleUserSwitch {
-        _ = platform.activate(pid: back)
-        platform.pause(0.15)
-        restored = platform.focusedPid() == back
+        // Every front watch for this app is answered by this hand-back, whichever watch is named in the event.
+        let fronts = same.filter { $0.token != nil }
+        if fronts.isEmpty {
+          _ = platform.activate(pid: back)
+          platform.pause(0.15)
+          restored = platform.focusedPid() == back
+        } else {
+          restored = handBack(to: back)
+          if frontOutcomes.count >= 64 { frontOutcomes = [:] }   // tokens nobody came back to read
+          for w in fronts where !w.read { frontOutcomes[w.token!] = restored }
+          // The act a front watch was armed for may still be running, and the app can come forward again: after a
+          // hand-back that worked the watch goes on for the looks it has left.
+          if restored { for w in fronts { watches[w.id] = w; if w.id == id { goesOn = true } } }
+        }
+        // Left in front: a foreground hold of the same agent that begins now takes the hand-back over.
+        if !restored { for w in same { unrestored[w.source.agent.id] = (back, f, now()) } }
       }
       var e: JSON = ["event": "took_focus", "late": true, "pid": Int(f), "restored": restored,
                      "after_ms": Int(now().timeIntervalSince(named.start) * 1000)]
@@ -1936,11 +2112,17 @@ public final class Runner<P: Platform> {
       case .launch(_, let token, let agent):
         identity = platform.appIdentity(pid: f)
         e["launch"] = token; e["agent"] = agent.id; e["name"] = agent.name
+      case .front(_, _, let agent):
+        identity = platform.appIdentity(pid: f)
+        e["agent"] = agent.id; e["name"] = agent.name
       }
+      // Each front watch this answers, whichever watch is named: its client knows it by the token.
+      let tokens = same.compactMap(\.token)
+      if !tokens.isEmpty { e["watches"] = tokens }
       e["app"] = identity?.app ?? ""; e["bundle"] = identity?.bundle ?? ""
       if possibleUserSwitch { e["user_input"] = true }
       onLateFocus(e)
-      return true
+      return !goesOn
     }
   }
 

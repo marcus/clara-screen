@@ -2222,6 +2222,30 @@ test('an event backend can ask for a field\'s text to be replaced, and a refusal
   assert.deepEqual([odd.detail?.landedIn, odd.detail?.focusPress], [undefined, undefined])
 })
 
+// The watch on the front for an act that goes past the helper
+
+test('a front watch that was read holds nothing up: it hears what the helper finds afterwards on a timer no process waits for, and stops hearing then', async () => {
+  const port = new MemoryHelper()
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true } }
+  let listening = 0
+  const listen = port.onEvent.bind(port)
+  port.onEvent = listener => { listening += 1; const stop = listen(listener); return () => { listening -= 1; stop() } }
+  const client = new HelperClient(port)
+  const timers = (): number => process.getActiveResourcesInfo().filter(resource => resource === 'Timeout').length
+  const watch = await client.watchFront('com.example.browser', { id: 'agent-a', name: 'Agent A' }, () => {})
+  assert.ok(watch)
+  assert.deepEqual(port.of('watch_front').map(f => [typeof f.watch, f.bundle, f.agent]), [['string', 'com.example.browser', { id: 'agent-a', name: 'Agent A' }]])
+  const before = timers()
+  assert.equal(await watch.read(), undefined)
+  // It hears the helper's event for two and a half seconds. A one-shot command that has replied does not wait for that.
+  assert.deepEqual([listening, timers() - before], [1, 0])
+  // Then it stops hearing: a server that runs for days does not keep a listener for every page act it made.
+  const began = Date.now()
+  while (listening > 0 && Date.now() - began < 10_000) await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(listening, 0)
+  assert.ok(Date.now() - began >= 2_000, 'not before the helper has stopped looking')
+})
+
 // CDP
 
 class FakeSocket implements WebSocketLike {

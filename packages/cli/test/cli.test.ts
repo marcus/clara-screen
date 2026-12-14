@@ -1155,6 +1155,53 @@ test('each step of a batch places its own point in a bound page, and a step whos
   rt.session.close()
 })
 
+test('desktop_cdp and a page act say when the browser took the front, beside what they said before', async () => {
+  // A page over DevTools that answers what the registry asks of it.
+  const listeners: Record<string, ((event: any) => void)[]> = {}
+  const emit = (type: string, event: unknown) => { for (const l of listeners[type] ?? []) l(event) }
+  const socket = {
+    addEventListener(type: string, listener: (event: any) => void) { (listeners[type] ??= []).push(listener); if (type === 'open') queueMicrotask(() => emit('open', {})) },
+    send(data: string) {
+      const m = JSON.parse(data) as { id: number; method: string; params: Record<string, any> }
+      const result = m.method === 'Page.getLayoutMetrics' ? { cssVisualViewport: { scale: 1, zoom: 1 } }
+        : m.method === 'Runtime.evaluate' ? { result: { value: [800, 479, 'visible', 'Tide table'] } } : {}
+      queueMicrotask(() => emit('message', { data: JSON.stringify({ id: m.id, result }) }))
+    },
+    close() { queueMicrotask(() => emit('close', {})) },
+  }
+  /** A helper that keeps a watch on the front and answers each read of one with `found`. */
+  class WatchingHelper extends ScriptedHelper {
+    found: HelperReply = {}
+    override state(): HelperState { return { connected: true, socket: 'memory', hello: { helper_version: '1.0.0', armed: true, capabilities: { watch_front: true } } } }
+    override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+      const reply = await super.request(op, fields)
+      return op === 'watch_front' && fields.bundle === undefined ? this.found : reply
+    }
+  }
+  const helper = new WatchingHelper()
+  helper.extraWindows = [{ window: 40, bundle: 'org.chromium.Chromium', app: 'Chromium', title: 'Tide table', frame: { x: 50, y: 60, width: 800, height: 600 }, onscreen: true, generation: 1 }]
+  helper.tree = fields => ({ text: 'e1 AXWebArea "Tide table" menu @0,121 800×479 in Group "Tide table - Chromium"', refs: 1, truncated: false, window: fields.window, generation: 1 })
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', shotsPath: 'off' })
+  rt.registry.attachCdp(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'org.chromium.Chromium', webSocket: () => socket }), { window: 40 })
+  const raw = () => callTool(rt, 'desktop_cdp', { window: 40, method: 'Runtime.evaluate', params: { expression: 'document.title' } }) as Promise<Record<string, unknown>>
+  const click = () => callTool(rt, 'desktop_act', { act: 'click', window: 40, target: 'point:300,300', method: 'cdp' }) as Promise<Record<string, unknown>>
+
+  // The browser stayed behind: each reply is what it was.
+  const before = await raw()
+  assert.deepEqual([Object.keys(before), 'tookFocus' in await click()], [['result'], false])
+  // It came forward for the call and the helper put the person's app back: both replies say so.
+  helper.found = { took_focus: true, focus_restored: true }
+  const taken = await raw()
+  assert.deepEqual([taken.result, taken.tookFocus, taken.focusRestored], [before.result, true, true])
+  const clicked = await click()
+  assert.deepEqual([clicked.tookFocus, clicked.focusRestored], [true, true])
+  // Or could not put it back.
+  helper.found = { took_focus: true, focus_restored: false }
+  assert.deepEqual([(await raw()).focusRestored, (await click()).focusRestored], [false, false])
+  assert.deepEqual(helper.of('watch_front').filter(w => w.bundle !== undefined).map(w => [w.bundle, typeof w.agent?.id, typeof w.watch]).slice(0, 1), [['org.chromium.Chromium', 'string', 'string']])
+  rt.session.close()
+})
+
 test('a shot taken by one invocation resolves in the next through the shots file, and expired or stale ones are refused', async () => {
   const dir = mkdtempSync(join(scratch, 'shots-'))
   const file = join(dir, 'nested', 'shots.json')

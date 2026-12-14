@@ -327,7 +327,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_cdp',
-    description: 'Send any Chrome DevTools Protocol method to the page attached to a window. A call that raises a JavaScript dialog returns dialog and no result: answer it with desktop_act dialog.',
+    description: 'Send any Chrome DevTools Protocol method to the page attached to a window. A call that raises a JavaScript dialog returns dialog and no result: answer it with desktop_act dialog. When the browser came to the front for the call, the reply has tookFocus and focusRestored.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window', 'method'], properties: { window: WINDOW, method: { type: 'string' }, params: { type: 'object' } } },
   },
   {
@@ -1435,10 +1435,12 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       const window = windowOf(args)
-      const result = await session.cdp(caller, { window, method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) })
+      // The browser may come forward for what the call did (a dialog, a window): the helper hands the front back and says so.
+      let front: { tookFocus: true; focusRestored: boolean } | undefined
+      const result = await session.cdp(caller, { window, method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }, taken => { front = taken })
       // A call whose reply a JavaScript dialog took has none to give: the dialog is what there is to say.
       const dialog = registry.cdpFor(window)?.dialog
-      return { ...(result !== undefined ? { result } : {}), ...(dialog ? { dialog } : {}) }
+      return { ...(result !== undefined ? { result } : {}), ...(dialog ? { dialog } : {}), ...front }
     }
     case 'desktop_lease': {
       const action = args.action ?? 'list'
