@@ -952,7 +952,7 @@ test('open and quit take a bundle id, and refuse an app that is not installed wi
   assert.deepEqual([quit.bundle, quit.quit, app.quits], ['com.apple.iWork.Numbers', true, ['com.apple.iWork.Numbers']])
 
   // An app that is not installed: the same refusal from either tool, as a failed step in a batch, and over MCP.
-  const refused = { code: 'unavailable', message: 'there is no app named Calculater on this Mac. Did you mean Calculator?', detail: { reason: 'no_such_app', closest: ['Calculator'] } }
+  const refused = { code: 'unavailable', message: 'no app named Calculater was found on this Mac. Did you mean Calculator? An app outside the Applications folders may be found only by the full path of its bundle', detail: { reason: 'no_such_app', closest: ['Calculator'] } }
   for (const tool of ['desktop_open', 'desktop_quit']) {
     await assert.rejects(callTool(rt, tool, { app: 'Calculater' }), (e: unknown) => { assert.deepEqual((e as ScreenRefusal).toJSON(), refused); return true }, tool)
   }

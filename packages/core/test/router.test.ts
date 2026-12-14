@@ -3961,6 +3961,69 @@ test('a stop covers the clipboard and starting or quitting an app: refused befor
   await session.close()
 })
 
+/** The refusal of a start or a quit under a locked screen: the helper's words, and the flag its refusal of an act has. Nothing was sent, and the same call works once a person has unlocked the screen. */
+const lockedOut = (error: unknown): true => {
+  assert.ok(error instanceof ScreenRefusal, String(error))
+  assert.deepEqual(error.toJSON(), { code: 'locked', message: 'the screen is locked or asleep', retryable: true, detail: { reason: 'locked' } })
+  return true
+}
+
+test('a locked screen stops starting and quitting an app, which do not pass through the helper: refused before anything is looked up or anyone is asked', async () => {
+  // Never the real launcher: this one writes down what it is asked and does nothing. Like the Mac's own it can say
+  // whether the app runs, so a quit lists no window before it asks the app, and no refused list stands in its way.
+  const launched: string[] = []
+  let running = false
+  const launcher = {
+    bundleOf: async (app: string) => { launched.push(`lookup ${app}`); return 'com.example.Ledger' },
+    launch: async (app: string) => { launched.push(`launch ${app}`); running = true },
+    quit: async (bundle: string) => { launched.push(`quit ${bundle}`); running = false },
+    isRunning: async () => { launched.push('runs?'); return running },
+  }
+  const asked: string[] = []
+  let onAsk = (): void => {}
+  const { desktop, session } = sessionFor({
+    launcher, openSettleMs: 0, config: { defaultProfile: 'supervised', bundles: { 'com.example.Ledger': 'prompt' } },
+    approvals: { requestApproval: async request => { asked.push(request.actionClass); onAsk(); return { approved: true } } },
+  })
+  // The helper says it in the hello a connection opens with, and with an event when it changes.
+  const lock = (locked: boolean): void => { desktop.hello = { ...desktop.hello, locked }; desktop.emit({ event: locked ? 'locked' : 'unlocked' }) }
+  const open = (activate = false) => session.open(alice, { app: 'Ledger', timeoutMs: 0, ...(activate ? { activate } : {}) })
+  const quit = () => session.quit(alice, { app: 'Ledger', timeoutMs: 0 })
+  const sent = (): string[] => launched.filter(l => l.startsWith('launch') || l.startsWith('quit'))
+  const touched = (): number[] => [asked.length, launched.length, desktop.calls.length]
+
+  // Unlocked, both go through, and the person is asked where the profile says so.
+  await open()
+  await quit()
+  assert.deepEqual([asked, sent()], [['act.background', 'act.background'], ['launch Ledger', 'quit com.example.Ledger']])
+
+  // Locked, with the app running, so that a quit has an app to ask. Before, that quit went out: a launcher that
+  // says whether the app runs lists no window first, and the list was all that a locked screen refused. An open
+  // was refused by that list, after the app was looked up and the person was asked.
+  running = true
+  lock(true)
+  const before = touched()
+  for (const attempt of [open, () => open(true), quit]) await assert.rejects(attempt(), lockedOut)
+  assert.deepEqual(touched(), before, 'nobody was asked, nothing was looked up, and the helper was asked for nothing')
+
+  // Unlocked again, both go through.
+  lock(false)
+  await quit()
+  await open()
+  assert.deepEqual(sent().slice(2), ['quit com.example.Ledger', 'launch Ledger'])
+
+  // A lock that comes while the person is asked: a yes afterwards starts nothing and quits nothing. An open is
+  // refused by the helper, whose list it reads first. A quit lists nothing, and is refused here.
+  onAsk = () => lock(true)
+  for (const attempt of [open, () => open(true), quit]) {
+    lock(false)
+    const [questions, effects] = [asked.length, sent().length]
+    await assert.rejects(attempt(), (error: unknown) => refusal('locked')(error) && (error as ScreenRefusal).message === 'the screen is locked or asleep')
+    assert.deepEqual([asked.length, sent().length], [questions + 1, effects])
+  }
+  await session.close()
+})
+
 // A stop is checked first: nobody is asked to approve for a caller that is stopped
 
 /** A session in which a person is asked before Mail or the Ledger app is driven and before the clipboard is used. Mail's window has a page, and there is a pointer model. */
@@ -4249,6 +4312,56 @@ test('starting or quitting an app asks a helper it has not connected to yet whet
   }
   // Armed, a helper that says nothing of it, and one that cannot be reached have no stop to keep.
   for (const reach of [() => ({ helper_version: '1.0.0', armed: true }), () => ({ helper_version: '1.0.0' }), () => undefined]) {
+    const free = unconnected(reach)
+    await open(free.session)
+    await quit(free.session)
+    assert.deepEqual(launched.splice(0), ['launch Ledger', 'quit com.example.Ledger'])
+    await free.session.close()
+  }
+})
+
+test('starting or quitting an app asks a helper it has not connected to yet whether the screen is locked, and keeps the word of one that has gone', async () => {
+  const launched: string[] = []
+  // Never the real launcher: this one writes down what it is asked and does nothing.
+  const launcher = { bundleOf: async () => 'com.example.Ledger', launch: async (app: string) => { launched.push(`launch ${app}`) }, quit: async (bundle: string) => { launched.push(`quit ${bundle}`) }, isRunning: async () => true }
+  /**
+   * A session whose helper is not connected. `reach` is what connecting to it gives: its hello, or nothing when it
+   * cannot be reached. `heard` is the hello of a connection that has ended since.
+   */
+  const unconnected = (reach: () => Record<string, unknown> | undefined, heard?: Record<string, unknown>) => {
+    const made = sessionFor({ launcher, openSettleMs: 0, config: { defaultProfile: 'unattended' } })
+    let hello = heard, connected = false, connects = 0
+    Object.assign(made.desktop, {
+      state: () => ({ connected, socket: 'memory', ...(hello ? { hello } : {}) }),
+      connect: async () => { connects += 1; const now = reach(); if (now) { hello = now; connected = true }; return connected },
+    })
+    return { ...made, connects: () => connects }
+  }
+  const open = (session: DesktopSession) => session.open(alice, { app: 'Ledger', timeoutMs: 0 })
+  const quit = (session: DesktopSession) => session.quit(alice, { app: 'Ledger', timeoutMs: 0 })
+
+  // The screen is locked, and this process has not heard: it asks first, and starts and quits nothing.
+  for (const change of [open, quit]) {
+    const locked = unconnected(() => ({ helper_version: '1.0.0', armed: true, locked: true }))
+    await assert.rejects(change(locked.session), lockedOut)
+    assert.deepEqual([locked.connects(), launched], [1, []])
+    await locked.session.close()
+  }
+  // A helper that said the screen was locked and cannot be reached now: nothing says that it was unlocked since.
+  for (const change of [open, quit]) {
+    const gone = unconnected(() => undefined, { helper_version: '1.0.0', armed: true, locked: true })
+    await assert.rejects(change(gone.session), lockedOut)
+    assert.deepEqual([gone.connects(), launched], [1, []])
+    await gone.session.close()
+  }
+  // It is back, and the screen was unlocked while it was away: what it says now is what counts.
+  const back = unconnected(() => ({ helper_version: '1.0.0', armed: true, locked: false }), { helper_version: '1.0.0', armed: true, locked: true })
+  await open(back.session)
+  await quit(back.session)
+  assert.deepEqual([back.connects(), launched.splice(0)], [1, ['launch Ledger', 'quit com.example.Ledger']])
+  await back.session.close()
+  // Unlocked, a helper that says nothing of it, and one that was never reached say nothing against it.
+  for (const reach of [() => ({ helper_version: '1.0.0', armed: true, locked: false }), () => ({ helper_version: '1.0.0' }), () => undefined]) {
     const free = unconnected(reach)
     await open(free.session)
     await quit(free.session)
@@ -6564,6 +6677,65 @@ test('quit asks an app to stop, waits for it to go, and says what is left when i
   assert.equal(broken.audit.find(e => e.event === 'screen.quit')!.effect, 'refused')
 })
 
+test('a quit does not take a look that failed for an app that has gone: before the app is asked nothing is sent, and afterwards the reply says that it was asked', async () => {
+  const frame = { x: 0, y: 0, width: 600, height: 400 }
+  const doc = { window: 90, pid: 9, bundle: 'org.example.ledger', app: 'Ledger', title: 'Untitled', frame, onscreen: true }
+  const failure = new ScreenRefusal('unavailable', 'could not tell whether org.example.ledger is running: the check did not answer in time', { retryable: true, detail: { reason: 'lookup_failed' } })
+  /**
+   * An app that runs until it is asked to quit, and quits nothing real. `check` is what the launcher says of it at
+   * each look: it is given how many looks came after the app was asked, none before, and whether the app runs.
+   */
+  const scripted = (check: (after: number, running: boolean) => boolean, options: { probe?: boolean; onQuit?: (desktop: Desktop) => void } = {}) => {
+    const app = { running: true, quits: 0, after: 0, desktop: undefined as unknown as Desktop }
+    const made = sessionFor({ launcher: {
+      bundleOf: async () => 'org.example.ledger', launch: async () => {},
+      quit: async () => { app.quits += 1; app.running = false; options.onQuit?.(app.desktop) },
+      ...(options.probe === false ? {} : { isRunning: async () => check(app.quits ? ++app.after : 0, app.running) }),
+    } })
+    app.desktop = made.desktop
+    return { ...made, app }
+  }
+  const unchecked = (why: string) => (error: unknown): true => {
+    assert.ok(error instanceof ScreenRefusal, String(error))
+    assert.deepEqual(error.toJSON(), {
+      code: 'inconclusive', message: `Ledger was asked to quit, and whether it has gone could not be checked: ${why}. List its windows before asking it again`,
+      retryable: false, detail: { reason: 'quit_unchecked' },
+    })
+    return true
+  }
+
+  // Before the app is asked, a check that failed is passed on as that and the app is not asked: it may well run.
+  const early = scripted(() => { throw failure })
+  await assert.rejects(early.session.quit(alice, { app: 'Ledger', timeoutMs: 50 }), (error: unknown) => error === failure)
+  assert.deepEqual([early.app.quits, early.audit.filter(e => e.event === 'screen.quit')], [0, []])
+
+  // Once the app was asked, a check that fails is made again. Two fail and the third answers: that is the reply.
+  // Before, the first failure was thrown as if the call had done nothing.
+  const recovered = scripted((after, running) => { if (after === 1 || after === 2) throw failure; return running })
+  const done = await recovered.session.quit(alice, { app: 'Ledger', timeoutMs: 5_000 })
+  assert.deepEqual([recovered.app.quits, recovered.app.after, done.quit, done.running, done.windows, done.timedOut], [1, 3, true, false, [], undefined])
+
+  // A check that never answers again, and no window of the app in the list: whether it has gone is not known. The
+  // app was asked, so this is not the refusal of a call that sent nothing, and it is not "the app has gone".
+  const lost = scripted(after => { if (after > 0) throw failure; return true })
+  await assert.rejects(lost.session.quit(alice, { app: 'Ledger', timeoutMs: 50 }), unchecked('could not tell whether org.example.ledger is running: the check did not answer in time'))
+  assert.deepEqual([lost.app.quits, lost.audit.filter(e => e.event === 'screen.quit').map(e => [e.effect, e.reason])], [1, [['unknown', 'the app was asked to quit and could not be looked at afterwards']]])
+
+  // The same check failing while a window of the app is listed: the app is there, and the reply says so.
+  const shown = scripted(after => { if (after > 0) throw failure; return true })
+  shown.desktop.windows.push(doc)
+  const held = await shown.session.quit(alice, { app: 'Ledger', timeoutMs: 50 })
+  assert.deepEqual([shown.app.quits, held.quit, held.timedOut, 'running' in held, held.windows.map(w => w.window)], [1, false, true, false, [90]])
+
+  // A launcher that cannot say whether the app runs goes by the windows, and the helper stops listing them as the
+  // app is asked, as it does when the screen locks. Before, its refusal came back as if nothing had been done.
+  const blind = scripted(() => true, { probe: false, onQuit: desktop => { desktop.hello.locked = true } })
+  blind.desktop.windows.push(doc)
+  await assert.rejects(blind.session.quit(alice, { app: 'Ledger', timeoutMs: 50 }), unchecked('the screen is locked or asleep'))
+  assert.equal(blind.app.quits, 1)
+  for (const made of [early, recovered, lost, shown, blind]) await made.session.close()
+})
+
 /** A launcher over made-up installed apps, name to bundle id, that keeps what it was asked. */
 function launcherOf(apps: Record<string, string>) {
   const made = {
@@ -6578,6 +6750,8 @@ function launcherOf(apps: Record<string, string>) {
   }
   return made
 }
+/** What a name that found no app is told beside it: a name does not reach every app on the Mac, and a path does. */
+const BY_PATH = 'An app outside the Applications folders may be found only by the full path of its bundle'
 const noApp = (message: string, closest?: string[]) => (error: unknown): true => {
   assert.ok(error instanceof ScreenRefusal, String(error))
   assert.deepEqual([error.code, error.message, error.detail], ['unavailable', message, { reason: 'no_such_app', ...(closest ? { closest } : {}) }])
@@ -6592,31 +6766,31 @@ test('an app that is not installed is refused with the closest installed names, 
   })
   const { session, audit } = sessionFor({ launcher: made.launcher })
   // The name an app is known by is inside the one it is installed under.
-  await assert.rejects(session.open(alice, { app: 'Ledger' }), noApp('there is no app named Ledger on this Mac. Did you mean Harbor Ledger?', ['Harbor Ledger']))
-  await assert.rejects(session.quit(alice, { app: 'Ledger' }), noApp('there is no app named Ledger on this Mac. Did you mean Harbor Ledger?', ['Harbor Ledger']))
+  await assert.rejects(session.open(alice, { app: 'Ledger' }), noApp(`no app named Ledger was found on this Mac. Did you mean Harbor Ledger? ${BY_PATH}`, ['Harbor Ledger']))
+  await assert.rejects(session.quit(alice, { app: 'Ledger' }), noApp(`no app named Ledger was found on this Mac. Did you mean Harbor Ledger? ${BY_PATH}`, ['Harbor Ledger']))
   // A path that is not there is judged by the name at its end, and a longer name by the installed one inside it.
   await assert.rejects(session.open(alice, { app: '/Applications/Ledger.app' }), noApp('there is no app named /Applications/Ledger.app on this Mac. Did you mean Harbor Ledger?', ['Harbor Ledger']))
-  await assert.rejects(session.open(alice, { app: 'Calculator Pro' }), noApp('there is no app named Calculator Pro on this Mac. Did you mean Calculator?', ['Calculator']))
+  await assert.rejects(session.open(alice, { app: 'Calculator Pro' }), noApp(`no app named Calculator Pro was found on this Mac. Did you mean Calculator? ${BY_PATH}`, ['Calculator']))
   // The same letters with other spacing or case, and a slip of a letter or two.
-  await assert.rejects(session.open(alice, { app: 'text edit' }), noApp('there is no app named text edit on this Mac. Did you mean TextEdit?', ['TextEdit']))
-  await assert.rejects(session.open(alice, { app: 'Calculater' }), noApp('there is no app named Calculater on this Mac. Did you mean Calculator?', ['Calculator']))
-  await assert.rejects(session.quit(alice, { app: 'Numbres' }), noApp('there is no app named Numbres on this Mac. Did you mean Numbers?', ['Numbers']))
+  await assert.rejects(session.open(alice, { app: 'text edit' }), noApp(`no app named text edit was found on this Mac. Did you mean TextEdit? ${BY_PATH}`, ['TextEdit']))
+  await assert.rejects(session.open(alice, { app: 'Calculater' }), noApp(`no app named Calculater was found on this Mac. Did you mean Calculator? ${BY_PATH}`, ['Calculator']))
+  await assert.rejects(session.quit(alice, { app: 'Numbres' }), noApp(`no app named Numbres was found on this Mac. Did you mean Numbers? ${BY_PATH}`, ['Numbers']))
   // At most three, the nearest first.
-  await assert.rejects(session.open(alice, { app: 'Harbor' }), noApp('there is no app named Harbor on this Mac. Did you mean Harbor Log, Harbor Chart or Harbor Ledger?', ['Harbor Log', 'Harbor Chart', 'Harbor Ledger']))
+  await assert.rejects(session.open(alice, { app: 'Harbor' }), noApp(`no app named Harbor was found on this Mac. Did you mean Harbor Log, Harbor Chart or Harbor Ledger? ${BY_PATH}`, ['Harbor Log', 'Harbor Chart', 'Harbor Ledger']))
   // The same letters inside another word, or two slips in a name of four letters, are not a near miss.
-  await assert.rejects(session.open(alice, { app: 'Culator' }), noApp('there is no app named Culator on this Mac'))
-  await assert.rejects(session.open(alice, { app: 'Hoem' }), noApp('there is no app named Hoem on this Mac'))
+  await assert.rejects(session.open(alice, { app: 'Culator' }), noApp(`no app named Culator was found on this Mac. ${BY_PATH}`))
+  await assert.rejects(session.open(alice, { app: 'Hoem' }), noApp(`no app named Hoem was found on this Mac. ${BY_PATH}`))
   // Nothing close, or too little to guess from: the refusal alone.
-  await assert.rejects(session.open(alice, { app: 'Ferry Timetable Nine' }), noApp('there is no app named Ferry Timetable Nine on this Mac'))
-  await assert.rejects(session.quit(alice, { app: 'Ca' }), noApp('there is no app named Ca on this Mac'))
+  await assert.rejects(session.open(alice, { app: 'Ferry Timetable Nine' }), noApp(`no app named Ferry Timetable Nine was found on this Mac. ${BY_PATH}`))
+  await assert.rejects(session.quit(alice, { app: 'Ca' }), noApp(`no app named Ca was found on this Mac. ${BY_PATH}`))
   // Letters are only counted between names about as long as each other, and a slip in a long name is still found.
   const slip = lengthy.replace('Quay', 'Quai')
-  await assert.rejects(session.open(alice, { app: slip }), noApp(`there is no app named ${slip} on this Mac. Did you mean ${lengthy}?`, [lengthy]))
+  await assert.rejects(session.open(alice, { app: slip }), noApp(`no app named ${slip} was found on this Mac. Did you mean ${lengthy}? ${BY_PATH}`, [lengthy]))
   // A launcher that cannot list the installed apps, or fails to, refuses as plainly.
   const mute = sessionFor({ launcher: { bundleOf: async () => undefined, launch: async () => {} } })
-  await assert.rejects(mute.session.open(alice, { app: 'Ledger' }), noApp('there is no app named Ledger on this Mac'))
+  await assert.rejects(mute.session.open(alice, { app: 'Ledger' }), noApp(`no app named Ledger was found on this Mac. ${BY_PATH}`))
   const failing = sessionFor({ launcher: { bundleOf: async () => undefined, launch: async () => {}, installed: async () => { throw new Error('no such folder') } } })
-  await assert.rejects(failing.session.quit(alice, { app: 'Ledger' }), noApp('there is no app named Ledger on this Mac'))
+  await assert.rejects(failing.session.quit(alice, { app: 'Ledger' }), noApp(`no app named Ledger was found on this Mac. ${BY_PATH}`))
   // Nothing was started, asked to quit or put on the audit trail as an act.
   assert.deepEqual([made.started, audit.filter(e => e.event === 'screen.open' || e.event === 'screen.quit')], [[], []])
 })
@@ -6629,24 +6803,24 @@ test('a refusal never names an app that policy hides from agents', async () => {
   }
   // Hidden by default: Passwords is the nearest name to both of these, and is not said.
   const byDefault = sessionFor({ launcher: launcherOf(apps).launcher })
-  await assert.rejects(byDefault.session.open(alice, { app: 'Passw' }), noApp('there is no app named Passw on this Mac. Did you mean Password Notes?', ['Password Notes']))
-  await assert.rejects(byDefault.session.quit(alice, { app: 'Passwrods' }), noApp('there is no app named Passwrods on this Mac'))
+  await assert.rejects(byDefault.session.open(alice, { app: 'Passw' }), noApp(`no app named Passw was found on this Mac. Did you mean Password Notes? ${BY_PATH}`, ['Password Notes']))
+  await assert.rejects(byDefault.session.quit(alice, { app: 'Passwrods' }), noApp(`no app named Passwrods was found on this Mac. ${BY_PATH}`))
   // Hidden by the owner: the same. An app whose rule says anything else (drive it, look at it, ask first) is named,
   // and beside the owner's rules the one hidden by default still is not.
   const owned = sessionFor({ launcher: launcherOf(apps).launcher, config: { bundles: { 'org.example.ledger': 'hidden', 'org.example.ledger-lite': 'drive', 'org.example.reader': 'look', 'org.example.password-notes': 'prompt' } } })
-  await assert.rejects(owned.session.open(alice, { app: 'Ledgr' }), noApp('there is no app named Ledgr on this Mac'))
-  await assert.rejects(owned.session.quit(alice, { app: 'Ledg' }), noApp('there is no app named Ledg on this Mac. Did you mean Ledger Lite?', ['Ledger Lite']))
-  await assert.rejects(owned.session.open(alice, { app: 'Readr' }), noApp('there is no app named Readr on this Mac. Did you mean Reader?', ['Reader']))
-  await assert.rejects(owned.session.open(alice, { app: 'Passw' }), noApp('there is no app named Passw on this Mac. Did you mean Password Notes?', ['Password Notes']))
+  await assert.rejects(owned.session.open(alice, { app: 'Ledgr' }), noApp(`no app named Ledgr was found on this Mac. ${BY_PATH}`))
+  await assert.rejects(owned.session.quit(alice, { app: 'Ledg' }), noApp(`no app named Ledg was found on this Mac. Did you mean Ledger Lite? ${BY_PATH}`, ['Ledger Lite']))
+  await assert.rejects(owned.session.open(alice, { app: 'Readr' }), noApp(`no app named Readr was found on this Mac. Did you mean Reader? ${BY_PATH}`, ['Reader']))
+  await assert.rejects(owned.session.open(alice, { app: 'Passw' }), noApp(`no app named Passw was found on this Mac. Did you mean Password Notes? ${BY_PATH}`, ['Password Notes']))
 
   // The names said are the nearest three that may be, out of the six nearest: those are looked up, and no more.
   const hide = (...names: string[]) => ({ bundles: Object.fromEntries(names.map(name => [`org.example.ferry.${name}`, 'hidden' as const])) })
   const two = launcherOf(apps)
   await assert.rejects(sessionFor({ launcher: two.launcher, config: hide('dock', 'gate') }).session.open(alice, { app: 'Ferry' }),
-    noApp('there is no app named Ferry on this Mac. Did you mean Ferry Atlas, Ferry Board or Ferry Chart?', ['Ferry Atlas', 'Ferry Board', 'Ferry Chart']))
+    noApp(`no app named Ferry was found on this Mac. Did you mean Ferry Atlas, Ferry Board or Ferry Chart? ${BY_PATH}`, ['Ferry Atlas', 'Ferry Board', 'Ferry Chart']))
   assert.deepEqual(two.asked, ['Ferry', 'Ferry Dock', 'Ferry Gate', 'Ferry Atlas', 'Ferry Board', 'Ferry Chart', 'Ferry Fleet'])
   await assert.rejects(sessionFor({ launcher: launcherOf(apps).launcher, config: hide('dock', 'gate', 'atlas', 'board') }).session.quit(alice, { app: 'Ferry' }),
-    noApp('there is no app named Ferry on this Mac. Did you mean Ferry Chart or Ferry Fleet?', ['Ferry Chart', 'Ferry Fleet']))
+    noApp(`no app named Ferry was found on this Mac. Did you mean Ferry Chart or Ferry Fleet? ${BY_PATH}`, ['Ferry Chart', 'Ferry Fleet']))
   // A near name whose own lookup fails or finds nothing cannot be checked against policy, and is not said.
   const flaky = launcherOf(apps), known = flaky.launcher.bundleOf
   flaky.launcher.bundleOf = async app => {
@@ -6654,7 +6828,7 @@ test('a refusal never names an app that policy hides from agents', async () => {
     return app === 'Ferry Board' ? undefined : known(app)
   }
   await assert.rejects(sessionFor({ launcher: flaky.launcher, config: hide('dock', 'gate') }).session.open(alice, { app: 'Ferry' }),
-    noApp('there is no app named Ferry on this Mac. Did you mean Ferry Chart or Ferry Fleet?', ['Ferry Chart', 'Ferry Fleet']))
+    noApp(`no app named Ferry was found on this Mac. Did you mean Ferry Chart or Ferry Fleet? ${BY_PATH}`, ['Ferry Chart', 'Ferry Fleet']))
 })
 
 test('a caller whose profile lets it open nothing is refused before any app is looked up', async () => {
@@ -6687,7 +6861,7 @@ test('a caller whose profile lets it open nothing is refused before any app is l
   assert.deepEqual([made.asked, made.listed], [[], 0])
   const forward = denials().at(-1)!
   assert.deepEqual([forward.caller?.id, forward.actionClass, forward.bundle, forward.detail?.targetDescription], ['agent-c', 'act.foreground', undefined, 'open Calculater'])
-  await assert.rejects(session.open(carol, { app: 'Calculater' }), noApp('there is no app named Calculater on this Mac. Did you mean Calculator?', ['Calculator']))
+  await assert.rejects(session.open(carol, { app: 'Calculater' }), noApp(`no app named Calculater was found on this Mac. Did you mean Calculator? ${BY_PATH}`, ['Calculator']))
   // And the caller beside them, under the default profile, is answered as ever.
   await assert.rejects(session.quit(alice, { app: 'Passwords' }), refusal('hidden_app'))
   // A denial that waited for the lookup has the same words on its line, and the bundle id the lookup found.
@@ -6795,7 +6969,7 @@ test('with the Mac\'s own launcher an app that is not installed is refused at on
   const started = performance.now()
   await assert.rejects(session.open(alice, { app: 'Ferry Timetable Nine' }), (error: unknown) => {
     assert.ok(error instanceof ScreenRefusal)
-    assert.deepEqual([error.code, error.message, error.detail], ['unavailable', 'there is no app named Ferry Timetable Nine on this Mac', { reason: 'no_such_app' }])
+    assert.deepEqual([error.code, error.message, error.detail], ['unavailable', `no app named Ferry Timetable Nine was found on this Mac. ${BY_PATH}`, { reason: 'no_such_app' }])
     return true
   })
   // No panel asking where the app is to wait out: that held this call for 15 seconds.
@@ -8107,15 +8281,15 @@ test('once an app was started or asked to quit, a helper that stops listing does
   const { session, desktop, registry } = sessionFor({ launcher: {
     bundleOf: async () => 'test.nosuchapp.harbour',
     launch: async () => { asked.push('launch'); desktop.hello.locked = true },
-    quit: async () => { asked.push('quit'); running = false },
+    quit: async () => { asked.push('quit'); running = false; desktop.hello.locked = true },
     isRunning: async () => running,
   } })
   registry.attachCdp(fakePage().cdp)
 
   // A launcher that can say whether the app runs is asked to quit it with nothing listed first, as before. The
-  // helper cannot list afterwards: the reply is still that the app was asked and has gone, as it was when the pages'
-  // list stood in.
-  desktop.hello.locked = true
+  // screen locks as the app is asked, and the helper cannot list afterwards: the reply is still that the app was
+  // asked and has gone, as it was when the pages' list stood in. A screen that was locked before would have
+  // refused the call.
   const quit = await session.quit(alice, { app: 'NoSuchApp-Harbour', timeoutMs: 50 })
   assert.deepEqual([asked, quit.quit, quit.running, quit.windows, quit.timedOut], [['quit'], true, false, [], undefined])
 

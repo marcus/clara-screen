@@ -22,7 +22,7 @@ const launches = { skip: mac.skip || (on(process.env.CI) || on(process.env.CLARA
  * A way to run the launcher's commands that can only ask: the lookup and the question whether an app is running go
  * through, and any other command (`open`, or the one that asks an app to quit) fails the test that got that far.
  */
-const asking = (run: Run): Run => (file, args) => file === '/usr/bin/osascript' && (args[1] === 'JavaScript' || args.includes('return application id (item 1 of argv) is running'))
+const asking = (run: Run): Run => (file, args) => file === '/usr/bin/osascript' && args[1] === 'JavaScript'
   ? run(file, args)
   : Promise.reject(new Error(`a test that starts nothing was about to run ${file} ${args.filter(arg => arg.length < 200).join(' ')}`))
 const lookups = createMacLauncher(asking(commandRunner()))
@@ -55,6 +55,11 @@ test('an app that is not installed is undefined at once, by name, by bundle id a
     const took = performance.now() - started
     assert.ok(took < 5_000, `${app} took ${Math.round(took)} ms`)
   }
+})
+
+test('whether an app runs is answered for a bundle id that nothing is filed under: it does not run, and the check did not fail', mac, async () => {
+  // The check asks for the running apps with that bundle id and resolves no app, so an id no app has is an answer.
+  for (const bundle of ['org.example.ferry-timetable-nine', 'Ferry Timetable Nine']) assert.equal(await lookups.isRunning!(bundle), false, bundle)
 })
 
 test('TextEdit is found by its name in any letter case, by the path of its bundle and by its bundle id', mac, async t => {
@@ -183,6 +188,7 @@ test('an app that is running is found by the name and the bundle id it runs unde
   assert.equal(await macLauncher.bundleOf(name), undefined, 'not found by name before it runs')
   assert.equal(await macLauncher.bundleOf(id), undefined, 'nor by bundle id')
   assert.equal(await macLauncher.bundleOf(app), id)
+  assert.equal(await macLauncher.isRunning!(id), false, 'it does not run yet')
   await macLauncher.launch(app, { activate: false })
   for (const deadline = Date.now() + 15_000; !pid && Date.now() < deadline;) {
     pid = Number((await readFile(pidFile, 'utf8').catch(() => '')).trim()) || undefined
@@ -191,10 +197,12 @@ test('an app that is running is found by the name and the bundle id it runs unde
   assert.ok(pid, 'the scratch app started')
   // Running, it is found the way its windows would be listed: by name and by bundle id, in any letter case.
   for (const asked of [name, name.toUpperCase(), name.toLowerCase(), id, id.toUpperCase()]) assert.equal(await within(5_000, asked, id), id, asked)
+  assert.equal(await macLauncher.isRunning!(id), true, 'it runs, and the check says so')
   // Stopped, it is no app again.
   process.kill(pid)
   pid = undefined
   for (const asked of [name, id]) assert.equal(await within(5_000, asked, undefined), undefined, asked)
+  assert.equal(await macLauncher.isRunning!(id), false, 'it has stopped, and the check says so')
 })
 
 test('the apps a person opens are listed by the names they are opened by, without the system\'s own agents', mac, async () => {
@@ -234,6 +242,22 @@ test('what the lookup answers is an app, no app, or a lookup that failed', async
   // An app whose Info.plist is there and could not be read may have one: the lookup failed, and says on which file.
   await assert.rejects(answering({ stdout: '{"path":"/Applications/Ferry Timetable.app","unreadable":"/Applications/Ferry Timetable.app/Contents/Info.plist"}' }).bundleOf('Ferry Timetable'),
     lookupFailed('could not look up Ferry Timetable: /Applications/Ferry Timetable.app/Contents/Info.plist could not be read, so the app\'s bundle id is not known', false))
+})
+
+test('what the check of a running app answers is that it runs, that it does not, or a check that failed', async () => {
+  const BUNDLE = 'org.example.ferry-timetable'
+  assert.equal(await answering({ stdout: '{"running":true}\n' }).isRunning!(BUNDLE), true)
+  assert.equal(await answering({ stdout: '{"running":false}\n' }).isRunning!(BUNDLE), false)
+
+  // The command failed, was stopped for taking too long, or wrote something that is no answer. Before, each of
+  // these was read as an app that is not running, and a quit of it answered that the app had gone.
+  const failed = (why: string, retryable: boolean) => lookupFailed(`could not tell whether ${BUNDLE} is running: ${why}`, retryable)
+  await assert.rejects(answering({ ok: false, stderr: 'osascript: no such component "JavaScript".\nand more' }).isRunning!(BUNDLE), failed('osascript: no such component "JavaScript".', false))
+  await assert.rejects(answering({ ok: false }).isRunning!(BUNDLE), failed('the check could not be run', false))
+  await assert.rejects(answering({ ok: false, timedOut: true, stderr: 'Command failed' }).isRunning!(BUNDLE), failed('the check did not answer in time', true))
+  for (const stdout of ['', '\n', 'true', 'false', 'null', '{}', '{"running":"true"}', '{"running":']) {
+    await assert.rejects(answering({ stdout }).isRunning!(BUNDLE), failed('the check gave no answer', false), JSON.stringify(stdout))
+  }
 })
 
 test('a launch starts the bundle its lookup found, by path, and looks the app up again only when it has to', async () => {
