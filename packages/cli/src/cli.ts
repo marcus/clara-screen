@@ -420,6 +420,8 @@ export async function main(argv: readonly string[], out: (line: string) => void 
     } finally { await closeRuntime(runtime) }
   } catch (error) {
     if (error instanceof UsageError || error instanceof OptionError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
+    // Stdout is the protocol's channel: why the server did not start goes to stderr, as clara-screen-mcp says it.
+    if (command === 'mcp') { err(`clara-screen: ${error instanceof Error ? error.message : String(error)}`); err('The MCP server did not start.'); return 1 }
     print({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
     return 1
   }

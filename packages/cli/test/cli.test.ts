@@ -17,7 +17,7 @@ import { CdpBackend, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend
 import type { HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, RUNTIME_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -2492,6 +2492,10 @@ test('the server refuses a command line it cannot read: a misspelt option would 
   assert.equal(await refused('--profile'), 'clara-screen-mcp: --profile needs a value')
   assert.equal(await refused('--surface', 'desk'), 'clara-screen-mcp: --surface is one of local-macos, headless-cdp, tart-vm, linux-wayland')
   assert.equal(await refused('--cdp-window', '1.5'), 'clara-screen-mcp: --cdp-window is a window number')
+  // Asked for its help it prints it and stops, as a command does.
+  const help = await shell(MCP, ['--help'])
+  assert.deepEqual([help.code, help.stdout, help.stderr], [0, SERVER_USAGE + '\n', ''])
+  assert.ok(RUNTIME_OPTIONS.every(name => SERVER_USAGE.includes(`--${name}`)))
   // A profile there is none of was refused already, with exit 1.
   const unknown = await shell(MCP, ['--profile', 'readonli'])
   assert.deepEqual([unknown.code, unknown.stdout, unknown.stderr.trim()], [1, '', 'clara-screen-mcp: no profile named readonli'])
@@ -2517,8 +2521,10 @@ test('a policy file with a key it does not take stops the command and the server
   assert.deepEqual([listed.code, listed.json.error.code, listed.json.error.message], [1, 'bad_config', `the policy file does not take bundels (did you mean bundles?), caller (did you mean callers?). ${takes}`])
   const server = await shell(MCP, ['--policy', misspelt])
   assert.deepEqual([server.code, server.stdout, server.stderr.trim()], [1, '', `clara-screen-mcp: the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`])
+  // Started through the CLI it says the same, where a person or a client's log reads it: stdout is the protocol's.
   const viaCli = await shell(CLI, ['mcp', '--policy', misspelt])
-  assert.deepEqual([viaCli.code, JSON.parse(viaCli.stdout).error.code], [1, 'bad_config'])
+  assert.deepEqual([viaCli.code, viaCli.stdout, viaCli.stderr.trim().split('\n')], [1, '', [`clara-screen: the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`, 'The MCP server did not start.']])
+  assert.deepEqual(await run('mcp', '--policy', misspelt).then(r => [r.code, r.out, r.err.split('\n').length]), [1, '', 2])
   // Spelt right, the same file decides.
   const right = await run('--socket', 'off', '--policy', file('right-policy.json', { version: 1, defaultProfile: 'readonly', bundles: { 'com.example.ledger': 'hidden' } }), 'policy', 'show', '--compact')
   assert.deepEqual([right.code, right.json.profile.name, right.json.warnings], [0, 'readonly', undefined])

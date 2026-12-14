@@ -1124,9 +1124,17 @@ export function serverOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
   return runtimeOptionsFromArgv(argv)
 }
 
+/** What `clara-screen-mcp --help` prints. */
+export const SERVER_USAGE = `Usage: clara-screen-mcp [options]
+
+Serves the Clara Screen tools to an MCP client on stdio. Each option takes a value:
+${RUNTIME_OPTIONS.map(name => `--${name}`).join(', ')}
+Run clara-screen help for what each one is.`
+
 if (import.meta.main) {
   process.title = 'clara-screen-mcp'
-  Promise.resolve().then(() => createRuntime(serverOptionsFromArgv(process.argv.slice(2)))).then(runtime => serveStdio(runtime)).catch(error => {
+  if (process.argv.includes('--help')) process.stdout.write(SERVER_USAGE + '\n')
+  else Promise.resolve().then(() => createRuntime(serverOptionsFromArgv(process.argv.slice(2)))).then(runtime => serveStdio(runtime)).catch(error => {
     process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`)
     process.exitCode = error instanceof OptionError ? 2 : 1
   })
