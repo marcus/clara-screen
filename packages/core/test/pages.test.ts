@@ -733,32 +733,48 @@ test('input to a page ends at a stop: what would press, type or scroll next is n
     assert.deepEqual(none.heard, [])
   }
 
-  // The pointer: a press is not begun, and a button that is down comes up. A drag releases at its last position.
+  // The pointer: a press is not begun, and a button that is down comes up. With no press out, the refusal is the stop as it is.
   const unpressed = await run(1, page => page.click(40, 30))
   assert.ok(stoppedWith()(unpressed.ended))
   assert.deepEqual(unpressed.heard, ['mouseMoved'])
   const clicked = await run(2, page => page.click(40, 30))
   assert.deepEqual([clicked.ended, clicked.heard], [undefined, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+  // One click of two went out: the refusal says that the button went down and came up once.
   const twice = await run(2, page => page.click(40, 30, { count: 2 }))
-  assert.ok(stoppedWith()(twice.ended))
+  assert.ok(stoppedWith({ pressesSent: 1, releasesSent: 1 })(twice.ended))
   assert.deepEqual(twice.heard, ['mouseMoved', 'mousePressed', 'mouseReleased'])
+  // A drag lets go where the pointer last was, short of where it was going, and says that it pressed and let go.
   const dragged = await run(3, page => page.drag({ x: 10, y: 10 }, { x: 22, y: 10 }, { steps: 2 }))
-  assert.ok(stoppedWith()(dragged.ended))
+  assert.ok(stoppedWith({ pressesSent: 1, releasesSent: 1 })(dragged.ended))
   assert.deepEqual(dragged.heard, ['mouseMoved', 'mousePressed', 'mouseMoved', 'mouseReleased'])
   assert.equal(dragged.sent?.at(-1)?.params.x, 16)
+  // The page opens a dialog as the button comes up there. The stop is what ended the drag, and the refusal is the
+  // stop: this is not a drag that went out whole with a dialog after it.
+  const dropped = dialogAt(mouseEvent('mouseReleased'))
+  const pointed = () => dropped.socket.sent.filter(m => m.method === 'Input.dispatchMouseEvent').length
+  const cut = await untilStopped(() => pointed() >= 3 ? stop() : undefined, () => dropped.page.drag({ x: 10, y: 10 }, { x: 22, y: 10 }, { steps: 2 })).then(() => undefined, (error: unknown) => error)
+  assert.ok(stoppedWith({ pressesSent: 1, releasesSent: 1 })(cut))
+  assert.deepEqual([inputTo(dropped.socket), dropped.page.dialog], [['mouseMoved', 'mousePressed', 'mouseMoved', 'mouseReleased'], SAVED])
   // What reads the page, and what only moves the pointer or lets go, is never asked.
   const reads = await run(0, async page => { await page.send('Runtime.evaluate', { expression: '1' }); await page.mouse('mouseMoved', 1, 1); await page.mouse('mouseReleased', 1, 1); await page.send(KEY, { type: 'keyUp', key: 'a' }); await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }) })
   assert.deepEqual([reads.ended, reads.heard], [undefined, ['Runtime.evaluate', 'mouseMoved', 'mouseReleased', 'up a', 'Input.dispatchTouchEvent']])
 
-  // A cancel keeps what it says of itself too: the same call may be made again, and it knows what went out.
-  const { page, sockets, heard } = scriptedPage(() => ({}))
-  const cancelled = () => (sockets[0]?.sent.length ?? 0) >= 2 ? new ScreenRefusal('stopped', 'The client cancelled this call', { retryable: true, detail: { reason: 'cancelled' } }) : undefined
-  await assert.rejects(untilStopped(cancelled, () => page.type('north pier')), (error: unknown) => {
-    assert.ok(error instanceof ScreenRefusal)
-    assert.deepEqual([error.code, error.retryable, error.detail], ['stopped', true, { reason: 'cancelled', method: KEY, typedChars: 1 }])
-    return true
-  })
-  assert.deepEqual(heard(), [['down n', 'up n']])
+  // A cancel says of itself that the same call may be made again. That holds while nothing it counts has gone out:
+  // once a character, a combination or a press has, the call is not one to make again whole, and says what went out.
+  const cancelAfter = async (n: number, input: (page: CdpBackend) => Promise<unknown>) => {
+    const { page, sockets, heard } = scriptedPage(() => ({}))
+    const cancelled = () => (sockets[0]?.sent.length ?? 0) >= n ? new ScreenRefusal('stopped', 'The client cancelled this call', { retryable: true, detail: { reason: 'cancelled' } }) : undefined
+    const error = await untilStopped(cancelled, () => input(page)).then(() => undefined, (thrown: unknown) => thrown)
+    assert.ok(error instanceof ScreenRefusal, String(error))
+    return [error.code, error.retryable, error.detail, heard()[0] ?? []]
+  }
+  assert.deepEqual(await cancelAfter(2, page => page.type('north pier')), ['stopped', false, { reason: 'cancelled', method: KEY, typedChars: 1 }, ['down n', 'up n']])
+  assert.deepEqual(await cancelAfter(3, page => page.keys(['cmd+shift+s', 'tab'])), ['stopped', false, { reason: 'cancelled', method: KEY, combosSent: 1 }, ['down Meta', 'down Shift', 'down s', 'up s', 'up Shift', 'up Meta']])
+  assert.deepEqual(await cancelAfter(2, page => page.click(40, 30, { count: 2 })), ['stopped', false, { reason: 'cancelled', pressesSent: 1, releasesSent: 1 }, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+  assert.deepEqual(await cancelAfter(3, page => page.drag({ x: 10, y: 10 }, { x: 22, y: 10 }, { steps: 2 })), ['stopped', false, { reason: 'cancelled', pressesSent: 1, releasesSent: 1 }, ['mouseMoved', 'mousePressed', 'mouseMoved', 'mouseReleased']])
+  assert.deepEqual(await cancelAfter(1, page => page.keys(['cmd+shift+s', 'tab'])), ['stopped', true, { reason: 'cancelled', method: KEY, combosSent: 0 }, ['down Meta', 'up Meta']])
+  assert.deepEqual(await cancelAfter(1, page => page.click(40, 30)), ['stopped', true, { reason: 'cancelled' }, ['mouseMoved']])
+  assert.deepEqual(await cancelAfter(0, page => page.type('north pier')), ['stopped', true, { reason: 'cancelled' }, []])
   // With no stop to ask about, and outside such a call, everything goes out as before.
   const free = scriptedPage(() => ({}))
   await untilStopped(() => undefined, () => free.page.type('ok'))
@@ -1216,22 +1232,22 @@ test('a cancelled direct page input stops after connection and before writing', 
 
 test('a stop reaches input in flight on a page: text ends at its next character and a click before its press, for Stop on the agent, the stop key and a cancel', async () => {
   const kinds = [['Stop on the agent', 'agent_stopped', false], ['the stop key', 'all_stopped', false], ['a cancel', 'cancelled', true]] as const
-  for (const [how, reason, retryable] of kinds) {
+  for (const [how, reason] of kinds) {
     const desk = new OneWindow()
     const cancel = new AbortController()
     const stopNow = (): void => { if (how === 'Stop on the agent') desk.emit({ event: 'agent_stop', agent: agent.id, leases: [] }); else if (how === 'the stop key') desk.stopAll(); else cancel.abort() }
-    const stoppedAs = (error: unknown): error is ScreenRefusal => error instanceof ScreenRefusal && error.code === 'stopped' && error.retryable === retryable && error.detail?.reason === reason
     // A page with no window of its own, which the helper never hears of. Text is typed where a click put the
     // focus, and the stop comes as the page takes the third character: its key comes up, and the fourth is not
-    // sent. The refusal is the stop, with how much of the text went out.
+    // sent. The refusal is the stop, with the click and how much of the text went out. With that much out the act
+    // is not one to send again whole, and a cancel, which says of itself that its call may be made again, says so too.
     let keys = 0
     const { page, heard } = scriptedPage(call => { if (call.method === KEY && ++keys === 5) stopNow(); return onePage(call) })
     const registry = new CapabilityRegistry({ helper: desk })
     const window = registry.attachCdp(page)
     const session = new DesktopSession({ registry, userActive: () => false })
     await assert.rejects(session.during(() => session.act(agent, { act: 'type', window, text: 'north pier', target: { point: { x: 60, y: 22 } } }), cancel.signal), (error: unknown) => {
-      assert.ok(stoppedAs(error), `${how}: ${String(error)}`)
-      assert.deepEqual([error.detail?.typedChars, error.detail?.method], [3, KEY], how)
+      assert.ok(error instanceof ScreenRefusal, `${how}: ${String(error)}`)
+      assert.deepEqual([error.code, error.retryable, error.detail], ['stopped', false, { reason, method: KEY, typedChars: 3, pressesSent: 1, releasesSent: 1 }], how)
       assert.doesNotMatch(error.message, /may have reached the page/, how)
       return true
     })
@@ -1259,6 +1275,54 @@ test('a stop reaches input in flight on a page: text ends at its next character 
     assert.deepEqual([input(), heard().flat().includes('Page.navigate')], [['mouseMoved'], false], how)
     await session.close()
   }
+  // An intent's route that had clicked a field when the stop came: the text is not put in, and the refusal says that
+  // the click went out, which makes the intent one not to send again whole.
+  const desk = new OneWindow()
+  const { page, heard } = scriptedPage(call => { if (call.method === 'Input.dispatchMouseEvent' && call.params.type === 'mouseReleased') desk.emit({ event: 'agent_stop', agent: agent.id, leases: [] }); return onePage(call) })
+  const registry = new CapabilityRegistry({ helper: desk })
+  const window = registry.attachCdp(page)
+  const session = new DesktopSession({ registry, userActive: () => false })
+  const set = await session.intent(agent, { verb: 'set_field', window, target: { selector: '#name' }, text: 'Bo Reed', strategy: 'cdp' })
+  assert.deepEqual([set.ok, set.error?.code, set.error?.retryable, set.error?.detail, heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))],
+    [false, 'stopped', false, { reason: 'agent_stopped', pressesSent: 1, releasesSent: 1, typedChars: 0 }, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+  await session.close()
+  // A scroll that looks for text, stopped as the page takes its first step: the step moved the page, the next is not
+  // sent, and the refusal says how many went out.
+  const far = new OneWindow()
+  const list = scriptedPage(call => { if (call.method === 'Input.dispatchMouseEvent' && call.params.type === 'mouseWheel') far.emit({ event: 'agent_stop', agent: agent.id, leases: [] }); return onePage(call) })
+  const shelf = new CapabilityRegistry({ helper: far })
+  const looking = new DesktopSession({ registry: shelf, userActive: () => false })
+  const sought = await looking.intent(agent, { verb: 'scroll_until', window: shelf.attachCdp(list.page), targetText: 'Sailing 21:10', strategy: 'cdp' })
+  assert.deepEqual([sought.ok, sought.error?.code, sought.error?.retryable, sought.error?.detail, list.heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))],
+    [false, 'stopped', false, { reason: 'agent_stopped', steps: 1 }, ['mouseWheel']])
+  await looking.close()
+})
+
+test('a stop that ends a drag on a page once its button is down says that the button went down and came up, and the drag is not one to send again', async () => {
+  const drag = { act: 'drag', target: { point: { x: 10, y: 10 } }, to: { point: { x: 130, y: 10 } } } as const
+  const run = async (how: 'Stop on the agent' | 'a cancel', when: (call: PageCall) => boolean) => {
+    const desk = new OneWindow()
+    const cancel = new AbortController()
+    const { page, sockets } = scriptedPage(call => {
+      if (when(call)) { if (how === 'a cancel') cancel.abort(); else desk.emit({ event: 'agent_stop', agent: agent.id, leases: [] }) }
+      return onePage(call)
+    })
+    const registry = new CapabilityRegistry({ helper: desk })
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const error = await session.during(() => session.act(agent, { ...drag, window: registry.attachCdp(page) }), cancel.signal).then(() => undefined, (thrown: unknown) => thrown)
+    await session.close()
+    assert.ok(error instanceof ScreenRefusal, `${how}: ${String(error)}`)
+    return [error.code, error.retryable, error.detail, sockets[0]!.sent.filter(call => call.method === 'Input.dispatchMouseEvent').map(call => `${call.params.type} ${call.params.x}`)]
+  }
+  const mouse = (type: string, buttons: number, nth: number) => { let seen = 0; return (call: PageCall) => call.method === 'Input.dispatchMouseEvent' && call.params.type === type && call.params.buttons === buttons && ++seen === nth }
+  // The stop comes as the page takes the fourth move with the button down, at 50 of the way from 10 to 130. The
+  // button comes up there: a shorter drag than was asked for, which the refusal says went out.
+  const short = ['mouseMoved 10', 'mousePressed 10', 'mouseMoved 20', 'mouseMoved 30', 'mouseMoved 40', 'mouseMoved 50', 'mouseReleased 50']
+  assert.deepEqual(await run('Stop on the agent', mouse('mouseMoved', 1, 4)), ['stopped', false, { reason: 'agent_stopped', pressesSent: 1, releasesSent: 1 }, short])
+  // A cancel says of itself that its call may be made again. Not this one: the page has had a drag of it.
+  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 1, 4)), ['stopped', false, { reason: 'cancelled', pressesSent: 1, releasesSent: 1 }, short])
+  // One that comes as the pointer moves to where the drag starts, before the button goes down, wrote no press: it is the cancel as it is.
+  assert.deepEqual(await run('a cancel', mouse('mouseMoved', 0, 1)), ['stopped', true, { reason: 'cancelled' }, ['mouseMoved 10']])
 })
 
 test('the session reports a dialog on the act that raised it, lists it, refuses the page until it is answered, and counts the answer as input', async () => {

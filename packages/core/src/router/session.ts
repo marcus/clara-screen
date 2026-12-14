@@ -3181,13 +3181,14 @@ export class DesktopSession {
     let sent: PageSent = {}
     // Typing and keys go where a click at the target put the focus. That click is part of the act: once it has gone
     // out, a failure of what follows is not the act not having happened, so it is not one to send again whole. A
-    // dialog that keeps the text or the keys from going says that the click went out and how much of the rest did.
+    // dialog or a stop that keeps the text or the keys from going says that the click went out and how much of the
+    // rest did.
     const aimed = async (send: () => Promise<PageSent>, none: PageSent): Promise<void> => {
       if (!request.target) { sent = await send(); return }
       const p = await point(request.target, 'target')
       const click = await page.click(p.x, p.y)
       try { sent = { ...click, ...await send() } } catch (error) {
-        if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw sentPartWay(error)
+        if (!(error instanceof ScreenRefusal) || (error.code !== 'dialog_open' && error.code !== 'stopped')) throw sentPartWay(error)
         // Text or keys that went out in part say how much themselves. `none` is for those that did not start.
         const counted = typeof error.detail?.typedChars === 'number' || typeof error.detail?.combosSent === 'number'
         throw sentPartWay(error, counted ? click : { ...click, ...none })

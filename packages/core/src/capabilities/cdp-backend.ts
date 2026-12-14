@@ -151,7 +151,9 @@ const stopped = new WeakSet<ScreenRefusal>()
  * Runs `run` with `stop` asked before each piece of input it writes to a page that starts something: a button or a
  * key going down, text, a wheel, and each step of a pointer model's run. Once `stop` answers with a refusal, that
  * input is not written and the refusal is what the call ends with, with what went out before it (`combosSent`,
- * `typedChars`). Input that only lets go is never asked: a key or a button that went down before the stop comes up.
+ * `typedChars`, `pressesSent` and `releasesSent`). Once any of that has gone out the call is not one to make again
+ * whole, whatever the stop says of itself. Input that only lets go is never asked: a key or a button that went down
+ * before the stop comes up.
  *
  * Input to a page goes past the helper, which is what ends input in flight in a window when its lease ends. This is
  * how a person's stop, or a client's cancel, ends it on a page.
@@ -201,8 +203,12 @@ export interface PageSent { pressesSent?: number; releasesSent?: number; typedCh
 export function sentPartWay(error: unknown, sent: PageSent & { method?: string; steps?: number } = {}): ScreenRefusal {
   const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('unavailable', error instanceof Error ? error.message : String(error))
   // A stop came before the next input was written, so nothing is in doubt: it stays the stop it is, with what went out.
+  // Once a press, a character or a key combination has gone out, the same call is not one to make again whole, and
+  // that holds for a cancelled call too, which says of itself that it can be made again.
   if (stopped.has(refusal)) {
-    const kept = new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, ...sent } })
+    const detail: Record<string, unknown> = { ...refusal.detail, ...sent }
+    const retryable = [detail.pressesSent, detail.typedChars, detail.combosSent].some(n => typeof n === 'number' && n > 0) ? false : refusal.retryable
+    const kept = new ScreenRefusal(refusal.code, refusal.message, { ...(retryable !== undefined ? { retryable } : {}), detail })
     stopped.add(kept)
     return kept
   }
@@ -861,12 +867,16 @@ export class CdpBackend implements CapabilityBackend {
    * caller reads `dialog` to see what the page waits on. One that had written part of it is refused with what went
    * out (`sent`), and is not one to send again. One that had written none did not happen, and is refused as any
    * call is while a dialog is open. Which input raised the dialog, if any did, is not known and not said.
+   *
+   * A stop ends an act before its next press (untilStopped). It stays the stop it is, with what went out before it.
    */
   private async untilEnded(run: () => Promise<unknown>, whole: () => boolean, sent: () => PageSent | undefined): Promise<void> {
     try { await run() } catch (error) {
-      if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw error
-      if (whole()) return
+      if (!(error instanceof ScreenRefusal)) throw error
       const out = sent()
+      if (stopped.has(error)) throw out ? sentPartWay(error, out) : error
+      if (error.code !== 'dialog_open') throw error
+      if (whole()) return
       throw out ? sentPartWay(dialogOpen(error.detail?.dialog as PageDialog), out) : error
     }
   }
@@ -889,8 +899,8 @@ export class CdpBackend implements CapabilityBackend {
   /**
    * `modifiers` are DevTools flags for keys held through the click (modifierFlags): a shift-click, a command-click.
    * Resolves with how many times the button went down and came up. The pointer's move there presses nothing: a
-   * dialog that opens before the button goes down leaves the click unsent. A click of several that a dialog ends
-   * after its first is refused with those counts.
+   * dialog that opens before the button goes down leaves the click unsent. A click of several that a dialog or a
+   * stop ends after its first is refused with those counts.
    */
   async click(x: number, y: number, options: { button?: MouseButton; count?: number; modifiers?: number } = {}): Promise<PageSent> {
     const button = options.button ?? 'left', buttons = button === 'left' ? 1 : 2, count = options.count ?? 1
@@ -908,8 +918,10 @@ export class CdpBackend implements CapabilityBackend {
 
   /**
    * Press at `from`, move through `steps` points, release at `to`. Works in the background, sliders included.
-   * Resolves with the press and the release. A dialog that opens while the button is down leaves it down: the
-   * page takes no release until it is answered.
+   * Resolves with the press and the release. A stop that comes while the button is down lets it go where the
+   * pointer last was, which is a shorter drag than was asked for: the refusal says that the button went down and
+   * came up, and it is the stop also when the page opens a dialog as the button comes up. A dialog that opens while
+   * the button is down leaves it down: the page takes no release until it is answered.
    */
   async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number; modifiers?: number } = {}): Promise<PageSent> {
     const steps = Math.max(2, options.steps ?? 12)
@@ -927,7 +939,7 @@ export class CdpBackend implements CapabilityBackend {
         }
       } catch (error) {
         if (error instanceof ScreenRefusal && stopped.has(error)) {
-          await this.mouse('mouseReleased', last.x, last.y, { button: 'left', buttons: 0, clickCount: 1, ...held })
+          await this.input(() => this.written(this.mouse('mouseReleased', last.x, last.y, { button: 'left', buttons: 0, clickCount: 1, ...held }), () => { sent.releasesSent = 1 }))
         }
         throw error
       }

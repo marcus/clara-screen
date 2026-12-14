@@ -296,12 +296,12 @@ function deliveredWays(detail: Record<string, unknown> | undefined): string[] {
 }
 
 /**
- * What a route over DevTools throws when a dialog on the page ended it after some of its input had gone out. The
- * call that was refused wrote nothing and says so, which is not true of the route: it is thrown as input that
- * stopped part-way, with what went out before it (sentPartWay). Any other failure is thrown as it came.
+ * What a route over DevTools throws when a dialog on the page, or a stop, ended it after some of its input had gone
+ * out. The call that was refused wrote nothing and says so, which is not true of the route: it is thrown as input
+ * that stopped part-way, with what went out before it (sentPartWay). Any other failure is thrown as it came.
  */
 function afterInput(thrown: unknown, sent: Parameters<typeof sentPartWay>[1]): unknown {
-  return thrown instanceof ScreenRefusal && thrown.code === 'dialog_open' ? sentPartWay(thrown, sent) : thrown
+  return thrown instanceof ScreenRefusal && (thrown.code === 'dialog_open' || thrown.code === 'stopped') ? sentPartWay(thrown, sent) : thrown
 }
 
 export class IntentRouter {
@@ -1271,8 +1271,8 @@ export class IntentRouter {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
           if (!await cdp.focus({ ...query, ...(t.role ? {} : { role: 'textfield' }) }) && !await cdp.focus(query!)) return notFound(describeTarget(t) ?? 'the field')
-          // The click that took the keyboard to the field has gone out. A dialog that keeps the text or its Return
-          // from following does not leave the field as it was: the refusal says what went out.
+          // The click that took the keyboard to the field has gone out. A dialog, or a stop, that keeps the text or
+          // its Return from following does not leave the field as it was: the refusal says what went out.
           let typedChars = 0
           try {
             await cdp.insertText(text)
@@ -1513,7 +1513,7 @@ export class IntentRouter {
           }
         }
       } catch (thrown) {
-        // The steps that went out moved the page. A dialog that ended the looking after them says how many.
+        // The steps that went out moved the page. A dialog or a stop that ended the looking after them says how many.
         throw wheeled ? afterInput(thrown, { steps: wheeled }) : thrown
       }
       return fail('not_found', `"${targetText}" is not visible${wheel ? ` after ${maxSteps} scroll steps` : ''}`, { terminal: wheel, detail: { reason: wheel ? 'max_steps' : 'not_visible' } })
