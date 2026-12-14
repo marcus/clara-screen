@@ -49,6 +49,8 @@ node packages/cli/src/cli.ts --socket off --profile readonly policy check --clas
 
 The preview evaluates rules without requesting approval or acquiring a lease. Check warnings after edits. Restart long-running clients to reload configuration.
 
+A key the file or one of its profiles does not take, such as a misspelt `defaultProfile`, stops the CLI and the MCP server with `bad_config`. A misspelt rule has no stricter reading to fall to: left unread, it is the default instead of the rule that was meant. The error names the key and the one it plainly meant. A key that begins with `$` or `_`, such as `$schema`, `$comment` or `_comment`, is yours: the file and a profile in it may carry them, and they are passed over.
+
 The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.
 
 ## Input and leases

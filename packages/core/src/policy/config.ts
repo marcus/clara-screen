@@ -3,9 +3,13 @@
  * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
  * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`.
  *
+ * A key the file does not take stops it as `bad_config`: a misspelt rule has no stricter reading, only the
+ * default. Read loosely, `defaultProfle` is the default profile and `bundels` hides nothing. A key that begins
+ * with `$` or `_` is the writer's own, a note or an editor's schema, and is passed over.
+ *
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
-import { ScreenRefusal } from '../types.ts'
+import { ScreenRefusal, refuseUnknownKeys } from '../types.ts'
 import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS } from './profiles.ts'
 import type { ActionClass, BundleAccess, Effect, PolicyConfig, RiskProfile } from './types.ts'
 
@@ -23,6 +27,17 @@ const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const entries = (v: unknown): [string, unknown][] => isObject(v) ? Object.entries(v) : []
+const FILE_KEYS = ['version', 'defaultProfile', 'systemChrome', 'bundles', 'callers', 'trustTiers', 'profiles', 'apps']
+const PROFILE_KEYS = ['name', 'description', 'effects', 'idleOnlyForeground']
+/** A key of the writer's own, never a rule: a note such as `_comment` or `$comment`, or the `$schema` an editor reads. */
+const ownKey = (key: string): boolean => key.startsWith('$') || key.startsWith('_')
+/** Stops the file at a key it does not take, with the one plainly meant. A key of the writer's own is passed over. */
+function fileKeys(what: string, value: Record<string, unknown>, accepted: readonly string[]): void {
+  try { refuseUnknownKeys(what, Object.fromEntries(Object.entries(value).filter(([key]) => !ownKey(key))), accepted) } catch (error) {
+    if (!(error instanceof ScreenRefusal)) throw error
+    throw new ScreenRefusal('bad_config', error.message, error.detail ? { detail: error.detail } : {})
+  }
+}
 
 /** Accepts a parsed object or the file's text. Unreadable text throws `bad_config`: guessing would drop every rule. */
 export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
@@ -36,11 +51,13 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   const file = isObject(raw) ? raw : {}
   if (raw !== undefined && raw !== null && !isObject(raw)) warnings.push('the policy file is not an object; using defaults')
   const migrated = isObject(file.apps) && file.version === undefined
+  fileKeys('the policy file', file, FILE_KEYS)
 
   const profiles: Record<string, RiskProfile> = {}
   for (const [name, value] of entries(file.profiles)) {
     const builtin = Object.hasOwn(BUILTIN_PROFILES, name)
     if (builtin || !NAME.test(name) || !isObject(value)) { warnings.push(`profile ${name} dropped: ${builtin ? 'built-in profiles cannot be redefined' : 'not a usable profile'}`); continue }
+    fileKeys(`profile ${name}`, value, PROFILE_KEYS)
     const effects = {} as Record<ActionClass, Effect>
     for (const c of ACTION_CLASSES) {
       const effect = isObject(value.effects) ? value.effects[c] : undefined

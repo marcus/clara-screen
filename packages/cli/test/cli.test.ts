@@ -2684,6 +2684,40 @@ test('the mcp command says why the server did not start on stderr, and leaves st
   assert.deepEqual([shown.code, shown.json.error.code, shown.err], [1, 'bad_config', ''])
 })
 
+test('a policy file with a key it does not take stops the command and the server, naming the key', async () => {
+  const file = (name: string, policy: object): string => { const path = join(scratch, name); writeFileSync(path, JSON.stringify(policy)); return path }
+  const takes = 'It takes version, defaultProfile, systemChrome, bundles, callers, trustTiers, profiles, apps'
+  // Each of these loaded as the default profile with nothing hidden, and said nothing.
+  const misspelt = file('misspelt-policy.json', { defaultProfle: 'readonly' })
+  const shown = await run('--socket', 'off', '--policy', misspelt, 'policy', 'show', '--compact')
+  assert.deepEqual([shown.code, shown.json.error], [1, { code: 'bad_config', message: `the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`, detail: { unknown: ['defaultProfle'], suggestions: { defaultProfle: 'defaultProfile' } } }])
+  const rules = file('misspelt-rules.json', { bundels: { 'com.example.ledger': 'hidden' }, caller: { 'agent-7': 'readonly' } })
+  const listed = await run('--socket', 'off', '--policy', rules, 'windows', '--compact')
+  assert.deepEqual([listed.code, listed.json.error.code, listed.json.error.message], [1, 'bad_config', `the policy file does not take bundels (did you mean bundles?), caller (did you mean callers?). ${takes}`])
+  const server = await shell(MCP, ['--policy', misspelt])
+  assert.deepEqual([server.code, server.stdout, server.stderr.trim()], [1, '', `clara-screen-mcp: the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`])
+  // Started through the CLI it says the same, where a person or a client's log reads it: stdout is the protocol's.
+  const viaCli = await shell(CLI, ['mcp', '--policy', misspelt])
+  assert.deepEqual([viaCli.code, viaCli.stdout, viaCli.stderr.trim().split('\n')], [1, '', [`clara-screen: the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`, 'The MCP server did not start.']])
+  // A key of the writer's own stops nothing: a note and an editor's schema are passed over, and the rules are read.
+  const noted = file('noted-policy.json', { $schema: 'https://policy.example/schema.json', $comment: 'reviewed in spring', _comment: 'agents may not open the ledger', version: 1, defaultProfile: 'readonly', bundles: { 'com.example.ledger': 'hidden' } })
+  const kept = await run('--socket', 'off', '--policy', noted, 'policy', 'show', '--compact')
+  assert.deepEqual([kept.code, kept.json.profile.name, kept.json.warnings], [0, 'readonly', undefined])
+  assert.deepEqual([(await run('--socket', 'off', '--policy', noted, 'health', '--compact')).json.error, (await run('--socket', 'off', '--policy', misspelt, 'health', '--compact')).json.error?.code], [undefined, 'bad_config'])
+  for (const entry of [[MCP], [CLI, 'mcp']]) {
+    const child = spawn(process.execPath, [...entry, '--policy', noted], { env: ENV, stdio: ['pipe', 'pipe', 'pipe'] })
+    const exited = new Promise<number | null>(resolve => child.on('exit', resolve))
+    const line = new Promise<string>(resolve => createInterface({ input: child.stdout }).once('line', resolve))
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_policy', arguments: {} } }) + '\n')
+    const served = JSON.parse(await line).result.structuredContent
+    child.stdin.end()
+    assert.deepEqual([served.profile.name, await exited], ['readonly', 0], entry.join(' '))
+  }
+  // Spelt right, the same file decides.
+  const right = await run('--socket', 'off', '--policy', file('right-policy.json', { version: 1, defaultProfile: 'readonly', bundles: { 'com.example.ledger': 'hidden' } }), 'policy', 'show', '--compact')
+  assert.deepEqual([right.code, right.json.profile.name, right.json.warnings], [0, 'readonly', undefined])
+})
+
 test('the help names every option a command takes, and none that no command does', async () => {
   const help = (await run('help')).out
   const named = new Set([...help.matchAll(/--([a-z][a-z-]*)/g)].map(match => match[1]!))
