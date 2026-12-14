@@ -416,9 +416,9 @@ extension Runner {
 
   /// Text that went out and does not show in the one-line field it was meant for. It may have happened somewhere,
   /// so nothing sends it again by another path, and the caller reads the window first. After a paste the reply
-  /// names the one route that does not paste, for a field that takes keys and no paste. `selectedFirst`: a Select
-  /// All went before it, as for a value that replaces what the field holds (selectedFirst).
-  static func typedNowhere(pasted: Bool, selectedFirst: Bool = false) -> ScreenError {
+  /// names the one route that does not paste, for a field that takes keys and no paste. `selectedFirst`: what the
+  /// field held was selected before it, as for a value that replaces what the field holds, and how (selectedFirst).
+  static func typedNowhere(pasted: Bool, selectedFirst: FieldSelection? = nil) -> ScreenError {
     let what = pasted ? "Edit > Paste was pressed and the field reads as it did before: the text went somewhere else or was not taken"
                       : "the keys were sent and the field reads as it did before: the text went somewhere else or was dropped"
     let next = pasted ? "read the window, and send it again with method event only if the text is nowhere in it"
@@ -428,11 +428,16 @@ extension Runner {
     return ScreenError(.failed, "\(what); \(next)\(Self.selectedFirst(selectedFirst))", retryable: false, extra: extra)
   }
 
-  /// What a refusal for input that does not show adds when a Select All went before that input, so that it names
-  /// everything that was sent. What the Select All selected may still be selected, and the next key would replace
-  /// it.
-  static func selectedFirst(_ went: Bool) -> String {
-    went ? "; Select All was pressed first, and what it selected may still be selected" : ""
+  /// What a refusal for input that does not show adds when what the field held was selected before that input, so
+  /// that it names everything that was sent. A Select All goes to whatever has the keyboard. What it selected was
+  /// replaced by what followed, if that went there too, and is still selected if it did not, so that the next
+  /// key would replace it. A selection made through the field itself is in that field alone.
+  static func selectedFirst(_ how: FieldSelection?) -> String {
+    switch how {
+    case nil: return ""
+    case .selectAll?: return "; Select All was pressed first, so what it selected was replaced by what followed or is still selected"
+    case .ownRange?: return "; what the field holds was selected first through the field itself, and may still be selected"
+    }
   }
 
   /// The failure for a field that changed and does not hold what was typed. Lengths only, never the text. In the

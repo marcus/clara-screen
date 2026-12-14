@@ -140,6 +140,11 @@ public enum ValueLadder {
 
 // MARK: the runner's refusals
 
+/// How what a field held was selected before the keys of a set_value (Runner.selectField): by the app's Select
+/// All, which goes to whatever has the keyboard, or through the field's own selection, which reaches that field
+/// and nothing else.
+public enum FieldSelection: Equatable { case selectAll, ownRange }
+
 /// Why a Select All could not be shown to have selected the field it was meant for (Runner.selectField).
 public enum SelectionDoubt: Equatable {
   /// The field reports no text selection, so nothing it could report afterwards would show it. No Select All went.
@@ -178,7 +183,7 @@ extension Runner {
   /// The refusal for keys, or a paste, that went to a text view or a stepper's field which reads as it did before.
   /// Such a control need not show what goes into it, so the text may be there; nothing may send it again. It names
   /// what was sent: the paste where one was pressed (never keys after it), and a Select All that went first.
-  static func keysUnseen(_ info: NodeInfo, pasted: Bool = false, selectedFirst: Bool = false) -> ScreenError {
+  static func keysUnseen(_ info: NodeInfo, pasted: Bool = false, selectedFirst: FieldSelection? = nil) -> ScreenError {
     var extra: JSON = ["reason": "delivery_unknown"]
     if pasted { extra["fallback"] = "paste" }
     let what = pasted ? "Edit > Paste was pressed and \(called(info)) reads as it did before; not every control shows what is pasted into it"
@@ -219,10 +224,16 @@ extension Runner {
   /// nothing else (SelectionDoubt). What follows a Select All replaces everything in whatever has the keyboard,
   /// so nothing followed. The same call would end the same way, so it is not one to send again, and each case
   /// names what to do: the field's other actions, a click on it, or a read of the window once a Select All went.
-  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, _ doubt: SelectionDoubt) -> ScreenError {
+  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, _ doubt: SelectionDoubt, by how: FieldSelection = .selectAll) -> ScreenError {
     let field = called(info)
     let what: String
     switch doubt {
+    // The field's text was selected through the field itself, and the keyboard is not where it was. That selection
+    // is in the field alone, so nothing waits to be replaced anywhere else, and another way may still go.
+    case .unnamed where how == .ownRange:
+      what = "\(w.app) named \(field) as its keyboard focus before its text was selected and does not after it, so nothing was typed; click \(field) and send the value again, or send it with method foreground"
+    case .wentElsewhere(let other) where how == .ownRange:
+      what = "after the text in \(field) was selected \(w.app) has its keyboard focus on \(other), not on \(field), so nothing was typed; click \(field) and send the value again, or send it with method foreground"
     case .unreported where !AXTree.textRoles.contains(info.role):
       what = "\(field) reports no text selection, so what it holds could not be selected and typed over; nothing was typed; \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
     case .unreported:
@@ -237,6 +248,20 @@ extension Runner {
       what = "after Select All \(w.app) has its keyboard focus on \(other), not on \(field), so nothing was typed; read the window before sending anything more"
     }
     return ScreenError(.failed, what, retryable: false, extra: ["reason": "selection_unconfirmed"])
+  }
+
+  /// The refusal for a field whose text could not be selected because the app has no Select All to press: a
+  /// browser that is not in front disables it. Nothing was typed, and with the window in front the same call
+  /// works, so it is one to send again that way. `ownSelectionTried`: the field's own selection was tried first
+  /// (Runner.selectOwnText) and could not be shown to hold the whole of its text, which has changed a selection
+  /// at most.
+  static func noSelectAll(_ w: WindowInfo, _ info: NodeInfo, ownSelectionTried: Bool) -> ScreenError {
+    let field = called(info)
+    let what = ownSelectionTried
+      ? ", and the text in \(field) could not be shown to be selected through the field itself either, so it could not be replaced"
+      : ", so the text in \(field) could not be replaced"
+    return ScreenError(.needsForeground, "\(w.app) has no Select All to press in the background\(what); nothing was typed; retry with method foreground",
+                       retryable: true, extra: ["reason": "no_select_all"])
   }
 
   /// The refusal for a write that would reach a password field: the app names one as its focus, and a web page

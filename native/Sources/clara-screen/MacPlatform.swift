@@ -226,6 +226,18 @@ final class MacPlatform: Platform {
     return back.location == count && back.length == 0
   }
 
+  /// Sets AXSelectedTextRange to the whole of the field's text. The count is the value's, as in caretToEnd. False
+  /// for a password field, an empty field and a field that does not take the range. What the field reports
+  /// afterwards is read apart (selectionCovers), since an app can show it a moment later.
+  func selectWholeText(_ e: El) -> Bool {
+    guard !AX.isSecure(e.e), AX.settable(e.e, kAXSelectedTextRangeAttribute) else { return false }
+    let count = (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
+    guard count > 0 else { return false }
+    var range = CFRange(location: 0, length: count)
+    guard let rv = AXValueCreate(.cfRange, &range) else { return false }
+    return AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv) == .success
+  }
+
   /// The option an element names as its active one (AXActiveElement, as WebKit has it for a field with an active
   /// descendant) and what it owns (AXOwns: in Chromium the list that holds a text field's active option).
   func ownedElements(_ e: El) -> [El] {
