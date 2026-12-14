@@ -250,9 +250,9 @@ export class IntentRouter {
 
   private fromThrown(thrown: unknown): Outcome {
     if (thrown instanceof ScreenRefusal) {
-      // A different route cannot safely replay partial text or overrule a keyboard safety check.
+      // A different route cannot safely replay partial text, an act whose reply was lost, or overrule a keyboard safety check.
       const terminal = TERMINAL.has(thrown.code) || thrown.code === 'user_active' || thrown.code === 'not_leased'
-        || thrown.detail?.reason === 'secure_field' || thrown.detail?.reason === 'focus_changed'
+        || thrown.detail?.reason === 'secure_field' || thrown.detail?.reason === 'focus_changed' || thrown.detail?.reason === 'delivery_unknown'
         || (typeof thrown.detail?.combosSent === 'number' && thrown.detail.combosSent > 0)
         || (typeof thrown.detail?.typedChars === 'number' && thrown.detail.typedChars > 0)
       return { ok: false, code: thrown.code, message: thrown.message, ...(terminal ? { terminal: true } : {}), ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), ...(thrown.detail ? { detail: thrown.detail } : {}) }

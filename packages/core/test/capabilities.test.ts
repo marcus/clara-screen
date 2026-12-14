@@ -184,6 +184,85 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
 })
 
+test('a lost reply to an op that puts input on the desktop is not retryable and says to read the window again; a read still is', async () => {
+  const input = ['act', 'pointer_step', 'window_frame', 'window_manage']
+  const reads = ['windows', 'window_info', 'ax_tree', 'describe', 'capture', 'stream_frame', 'lease_set', 'lease_clear', 'pointer_release', 'watch_launch']
+  const shape = (e: unknown) => { const r = e as ScreenRefusal; return [r.code, r.retryable, r.detail?.reason, r.detail?.op] }
+  const seen: string[] = []
+  const helper = await socketHelper((message, socket) => {
+    seen.push(message.op)
+    if (message.op === 'hello') return { ok: true }
+    if (message.drop) socket.destroy()
+    return undefined
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  try {
+    // No answer in time. The helper may have typed the text before it went quiet, so sending it again could type it twice.
+    for (const op of input) {
+      const lost = await port.request(op, { window: 7 }, 40).then(() => undefined, e => e as ScreenRefusal)
+      assert.deepEqual(shape(lost), ['timeout', false, 'delivery_unknown', op])
+      assert.match(lost!.message, new RegExp(`did not answer ${op} within .* may have taken effect.* read the window again`))
+    }
+    for (const op of reads) assert.deepEqual(shape(await port.request(op, { window: 7 }, 40).catch(e => e)), ['timeout', true, undefined, undefined], op)
+    // A clipboard copy sends Command+C to a window and a write replaces what was copied, so neither is asked twice. A read changes nothing.
+    for (const action of ['copy', 'write']) {
+      const lost = await port.request('clipboard', { action, window: 7 }, 40).then(() => undefined, e => e as ScreenRefusal)
+      assert.deepEqual(shape(lost), ['timeout', false, 'delivery_unknown', 'clipboard'], action)
+      assert.match(lost!.message, /did not answer clipboard within .* clipboard request may have taken effect.* read the clipboard before sending it again/)
+    }
+    assert.deepEqual(shape(await port.request('clipboard', { action: 'read' }, 40).catch(e => e)), ['timeout', true, undefined, undefined])
+
+    // The connection dropped with both in flight: each is told its own truth.
+    const [act, tree, dropped] = await Promise.all([port.request('act', { act: 'type', text: 'Harbour' }), port.request('ax_tree', { window: 7 }), port.request('window_frame', { drop: true })].map(p => p.catch(e => e)))
+    assert.deepEqual([shape(act), shape(tree), shape(dropped)], [['unavailable', false, 'delivery_unknown', 'act'], ['unavailable', true, undefined, undefined], ['unavailable', false, 'delivery_unknown', 'window_frame']])
+    assert.match((act as ScreenRefusal).message, /went away: closed.* act may have taken effect.* read the window again/)
+    assert.equal(seen.filter(op => op === 'act').length, 2, 'the port sent neither act a second time')
+
+    // Closing the port with an act in flight says the same.
+    const pending = port.request('act', { act: 'press' }).catch(e => e)
+    await new Promise(r => setTimeout(r, 20))
+    port.close()
+    assert.deepEqual(shape(await pending), ['unavailable', false, 'delivery_unknown', 'act'])
+  } finally { port.close(); await helper.close() }
+
+  // A helper that was never reached was never sent the act: that is still safe to try again.
+  const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
+  assert.deepEqual(shape(await none.request('act', { act: 'type', text: 'Harbour' }).catch(e => e)), ['unavailable', true, undefined, undefined])
+  // And so is a refusal the helper itself sent: it says what happened.
+  assert.equal(refusalFromHelper({ error: 'needs_foreground', detail: 'the window is covered', retryable: true }).retryable, true)
+})
+
+test('an act whose reply is lost ends an intent: no other route sends the input again', async () => {
+  const seen: { op: string; method?: string }[] = []
+  const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
+  const helper = await socketHelper((message, socket) => {
+    seen.push({ op: message.op, ...(message.method ? { method: message.method } : {}) })
+    switch (message.op) {
+      case 'hello': return { ok: true, grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true } }
+      case 'windows': return { ok: true, windows: [window] }
+      case 'ax_tree': return { ok: true, text: 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24', refs: 2, truncated: false, window: 11, generation: 1 }
+      // The press is taken and the connection is lost before the reply.
+      case 'act': socket.destroy(); return undefined
+      default: return { ok: true }
+    }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: port }), userActive: () => false })
+  try {
+    const caller = { id: 'agent-a', name: 'Agent A' }
+    const click = await session.intent(caller, { verb: 'click', window: 11, target: 'Book' })
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.retryable, click.error?.detail?.reason], [false, ['ax'], 'unavailable', false, 'delivery_unknown'])
+    assert.deepEqual(seen.filter(m => m.op === 'act'), [{ op: 'act', method: 'ax' }], 'the press went out once')
+
+    // The plumbing says the same, as a refusal.
+    await assert.rejects(session.act(caller, { act: 'type', window: 11, text: 'Harbour Island' }), (e: unknown) => {
+      const r = e as ScreenRefusal
+      return refusal('unavailable')(e) && r.retryable === false && r.detail?.reason === 'delivery_unknown' && /read the window again/.test(r.message)
+    })
+    assert.equal(seen.filter(m => m.op === 'act').length, 2)
+  } finally { await session.close(); port.close(); await helper.close() }
+})
+
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {
   const port = new MemoryHelper(op => {
     if (op === 'windows') return { windows: [{ window: 11, pid: 90, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 1, y: 2, width: 800, height: 600 }, display: 1, front: true, minimized: false, onscreen: true, held_by: 'agent-1' }, { window: 12, bundle: '', app: 'Helper', title: '', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: false }] }

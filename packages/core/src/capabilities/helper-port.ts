@@ -2,7 +2,7 @@
  * The unix socket to Clara Screen.app: newline-delimited JSON, requests answered out of order by id, events pushed
  * unasked. `HelperPort` is the seam (tests and other hosts plug in their own), `SocketHelperPort` is the default
  * implementation, and `HelperClient` gives the ops names and types. A call already written to the socket is never
- * sent twice.
+ * sent twice, and one that puts input on the desktop is not called retryable once it is written: see `unanswered()`.
  */
 import { randomUUID } from 'node:crypto'
 import { createConnection } from 'node:net'
@@ -106,6 +106,25 @@ export interface SocketHelperOptions {
   connectTimeoutMs?: number
 }
 
+/** Ops that put input on the desktop or change a window. Asked twice, the text is typed twice. */
+const INPUT_OPS: ReadonlySet<string> = new Set(['act', 'pointer_step', 'window_frame', 'window_manage'])
+/** A clipboard copy sends Command+C to a window and a write replaces what the person had copied; a read changes nothing. */
+const deliversInput = (op: string, fields: Record<string, unknown>): boolean => INPUT_OPS.has(op) || (op === 'clipboard' && fields.action !== 'read')
+
+/** What the port keeps of a request in flight: its op, and whether it delivers input. */
+interface Sent { op: string; input: boolean }
+
+/**
+ * A request that was written to the socket and got no reply: it timed out, or the connection went. A read is safe to
+ * ask again. An op that delivers input is not: the helper may have acted before the reply was lost, so the refusal
+ * is not retryable and says what to do first. Nothing here applies to a request that was never written.
+ */
+function unanswered(sent: Sent, code: ScreenErrorCode, message: string): ScreenRefusal {
+  if (!sent.input) return new ScreenRefusal(code, message, { retryable: true })
+  const [what, check] = sent.op === 'clipboard' ? ['clipboard request', 'read the clipboard'] : [sent.op, 'read the window again']
+  return new ScreenRefusal(code, `${message}. The ${what} may have taken effect: ${check} before sending it again`, { retryable: false, detail: { reason: 'delivery_unknown', op: sent.op } })
+}
+
 export class SocketHelperPort implements HelperPort {
   readonly path: string
   private socket?: Socket
@@ -113,7 +132,7 @@ export class SocketHelperPort implements HelperPort {
   private hello?: HelperHello
   private error?: string
   private next = 0
-  private pending = new Map<number, Pending>()
+  private pending = new Map<number, Pending & Sent>()
   private events = new Set<(e: HelperEvent) => void>()
   private connecting?: Promise<boolean>
   private closed = false
@@ -205,8 +224,9 @@ export class SocketHelperPort implements HelperPort {
     return new Promise((resolve, reject) => {
       socket.ref()
       const settle = () => { this.pending.delete(id); clearTimeout(timer); if (!this.pending.size) socket.unref() }
-      const timer = setTimeout(() => { settle(); reject(new ScreenRefusal('timeout', `Clara Screen did not answer ${op} within ${Math.round(timeoutMs / 1000)} s`, { retryable: true })) }, timeoutMs)
-      this.pending.set(id, { resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
+      const sent: Sent = { op, input: deliversInput(op, fields) }
+      const timer = setTimeout(() => { settle(); reject(unanswered(sent, 'timeout', `Clara Screen did not answer ${op} within ${Math.round(timeoutMs / 1000)} s`)) }, timeoutMs)
+      this.pending.set(id, { ...sent, resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
       socket.write(line)
     })
   }
@@ -227,7 +247,7 @@ export class SocketHelperPort implements HelperPort {
   }
 
   private failAll(code: ScreenErrorCode, message: string): void {
-    for (const p of [...this.pending.values()]) p.reject(new ScreenRefusal(code, message, { retryable: true }))
+    for (const p of [...this.pending.values()]) p.reject(unanswered(p, code, message))
   }
 }
 
