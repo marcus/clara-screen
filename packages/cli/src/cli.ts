@@ -49,7 +49,7 @@ Commands
   read-text --window N [--crop x,y,w,h] [--languages ja-JP,ko-KR]
                                         text drawn in the window that ax cannot see (a canvas grid, a chart, a
                                         terminal), recognized on this Mac. lines come in reading order as
-                                        [text, x, y, width, height, confidence], boxes in window points. With
+                                        [text, x, y, width, height], boxes in window points. With
                                         --crop shot:<id>:x,y,w,h, a rectangle in an earlier look's pixels, the
                                         boxes are in that look's pixels too, and unit says which
                                         Latin and Cyrillic are read. --languages names what else to expect,

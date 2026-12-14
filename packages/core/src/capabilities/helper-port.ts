@@ -277,8 +277,8 @@ export interface HelperReadTextOptions {
   /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
   agent?: { id: string; name: string; colour?: string }
 }
-/** One line of recognized text: what it says, its box in window points from the window's top left, and how sure the recognizer is, from 0 to 1. */
-export type TextRow = [text: string, x: number, y: number, width: number, height: number, confidence: number]
+/** One line of recognized text: what it says and its box in window points from the window's top left. */
+export type TextRow = [text: string, x: number, y: number, width: number, height: number]
 export interface HelperReadTextReply {
   window: number
   /** The part of the window that was read, in window points. */
@@ -287,7 +287,7 @@ export interface HelperReadTextReply {
   scale: number
   /** In reading order: rows from the top, and from the left within a row. */
   lines: TextRow[]
-  /** How many rows the helper sent that were not a text and five numbers. They are left out of `lines`. */
+  /** How many rows the helper sent that were not a text and the four numbers of its box. They are left out of `lines`. */
   dropped: number
   generation?: number
   raw: HelperReply
@@ -454,8 +454,10 @@ export class HelperClient {
     const lines: TextRow[] = []
     let dropped = 0
     for (const row of Array.isArray(reply.lines) ? reply.lines : []) {
-      // A row that is not a text and five numbers is dropped, never guessed at, and counted so the caller hears of it.
-      if (Array.isArray(row) && row.length >= 6 && typeof row[0] === 'string' && row.slice(1, 6).every(n => typeof n === 'number' && Number.isFinite(n))) lines.push(row.slice(0, 6) as TextRow)
+      // A row that is not a text and the four numbers of its box is dropped, never guessed at, and counted so the
+      // caller hears of it. What the helper sends after the box (the recognizer's confidence) is not passed on: it is
+      // 1 for nearly every line, right or wrong.
+      if (Array.isArray(row) && row.length >= 5 && typeof row[0] === 'string' && row.slice(1, 5).every(n => typeof n === 'number' && Number.isFinite(n))) lines.push(row.slice(0, 5) as TextRow)
       else dropped++
     }
     return {

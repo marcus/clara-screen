@@ -216,7 +216,7 @@ export interface ReadTextOptions {
   languages?: string[]
 }
 /** What each entry of `lines` holds, in order. */
-export const TEXT_COLUMNS = ['text', 'x', 'y', 'width', 'height', 'confidence'] as const
+export const TEXT_COLUMNS = ['text', 'x', 'y', 'width', 'height'] as const
 export interface ReadTextResult {
   window: number
   /** Set when the crop was in a shot's pixels: `region` and the boxes are in that image's pixels, usable as `{shot, x, y}` targets. */
@@ -230,9 +230,9 @@ export interface ReadTextResult {
   /** Pixels per point: of the picture the text was read from, or of the shot when `region` and the boxes are in its pixels. */
   scale: number
   columns: typeof TEXT_COLUMNS
-  /** In reading order: rows from the top, and from the left within a row. Confidence is the recognizer's own, from 0 to 1. */
+  /** In reading order: rows from the top, and from the left within a row. */
   lines: TextRow[]
-  /** Set when the helper sent rows that were not a text and five numbers: how many were left out of `lines`. */
+  /** Set when the helper sent rows that were not a text and the four numbers of its box: how many were left out of `lines`. */
   dropped?: number
   generation?: number
   /** Other windows fully cover the region, so the text may be what was last drawn. */
@@ -1032,7 +1032,7 @@ export class DesktopSession {
     }
     const box = (r: Frame): Frame => shot ? shotRegion(shot, r, info) : r
     const lines = shot
-      ? reply.lines.map(([text, x, y, width, height, confidence]): TextRow => { const b = box({ x, y, width, height }); return [text, b.x, b.y, b.width, b.height, confidence] })
+      ? reply.lines.map(([text, x, y, width, height]): TextRow => { const b = box({ x, y, width, height }); return [text, b.x, b.y, b.width, b.height] })
       : reply.lines
     const result: ReadTextResult = {
       window: options.window, ...(shot ? { shot: shot.id } : {}), unit: shot ? 'shot pixels' : 'window points', region: box(reply.rect), ...(crop?.cut ? { cut: true } : {}),

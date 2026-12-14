@@ -709,7 +709,7 @@ test('a crop is also given in the pixels of an earlier look: look at the whole w
 
 // Reading drawn text
 
-const TIMETABLE = [['Harbour', 20, 30, 64, 16, 1], ['07:40', 120, 30, 40, 16, 0.5]]
+const TIMETABLE = [['Harbour', 20, 30, 64, 16], ['07:40', 120, 30, 40, 16]]
 
 test('read-text gives the CLI, MCP, the API and a batch step the same lines, and the audit trail never holds the text', async t => {
   assert.deepEqual(toolCall(['read-text'], { window: '11', crop: '10,20,300,40' }), { name: 'desktop_read_text', args: { window: 11, crop: { x: 10, y: 20, width: 300, height: 40 } } })
@@ -734,7 +734,7 @@ test('read-text gives the CLI, MCP, the API and a batch step the same lines, and
   const auditPath = join(scratch, 'read-text-audit')
   const { helper, rt } = await runtime({ auditPath })
   t.after(() => rt.session.close())
-  const whole = { window: 11, unit: 'window points', region: { x: 0, y: 0, width: 800, height: 600 }, scale: 2, columns: ['text', 'x', 'y', 'width', 'height', 'confidence'], lines: TIMETABLE, generation: 1, ms: 12 }
+  const whole = { window: 11, unit: 'window points', region: { x: 0, y: 0, width: 800, height: 600 }, scale: 2, columns: ['text', 'x', 'y', 'width', 'height'], lines: TIMETABLE, generation: 1, ms: 12 }
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_read_text', arguments: { window: 11 } } })
   assert.deepEqual((reply!.result as any).structuredContent, whole)
   assert.deepEqual((reply!.result as any).content.map((c: { type: string }) => c.type), ['text'], 'words, never the picture they were read from')
@@ -806,7 +806,7 @@ test('read-text takes a crop in the pixels of an earlier look, as a look does, a
   }
   const read = await callTool(rt, 'desktop_read_text', { window: 11, crop: { shot: look.shot, x: 10, y: 10, width: 200, height: 100 } }) as { shot: string; unit: string; region: unknown; scale: number; lines: unknown[][] }
   assert.deepEqual(helper.of('read_text').at(-1)!.rect, { x: 120, y: 70, width: 400, height: 200 })
-  assert.deepEqual([read.shot, read.region, read.lines], [look.shot, { x: 10, y: 10, width: 200, height: 100 }, [['Harbour', 20, 20, 32, 8, 1], ['07:40', 101, 21, 19, 7, 0.5]]])
+  assert.deepEqual([read.shot, read.region, read.lines], [look.shot, { x: 10, y: 10, width: 200, height: 100 }, [['Harbour', 20, 20, 32, 8], ['07:40', 101, 21, 19, 7]]])
   // The scale goes with the boxes: the look's half pixel a point, not the two of the picture the text was read from.
   assert.equal(read.scale, 0.5)
   assert.equal('cut' in read, false, 'the picture\'s edge cut nothing')
