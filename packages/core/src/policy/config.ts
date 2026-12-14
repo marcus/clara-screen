@@ -3,8 +3,9 @@
  * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
  * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`.
  *
- * A key the file does not take is the exception, and stops it as `bad_config`: a rule that was meant and cannot be
- * found has no stricter reading. Read loosely, `defaultProfle` is the default profile and `bundels` hides nothing.
+ * What has no stricter reading is the exception, and stops the file as `bad_config`: a key it does not take, a
+ * section that is not an object, a file that is not one. Read loosely, each is the default instead of the rule that
+ * was meant: `defaultProfle` is the default profile, and `bundels`, or a list of bundles, hides nothing.
  *
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
@@ -45,9 +46,13 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     }
   }
   const warnings: string[] = []
+  const shown = (value: unknown): string => { const text = JSON.stringify(value); return text.length > 40 ? `${text.slice(0, 40)}...` : text }
+  if (raw !== undefined && raw !== null && !isObject(raw)) throw new ScreenRefusal('bad_config', `the policy file is an object, not ${shown(raw)}`)
   const file = isObject(raw) ? raw : {}
-  if (raw !== undefined && raw !== null && !isObject(raw)) warnings.push('the policy file is not an object; using defaults')
   fileKeys('the policy file', file, FILE_KEYS)
+  for (const name of ['bundles', 'callers', 'trustTiers', 'profiles', 'apps']) {
+    if (file[name] !== undefined && file[name] !== null && !isObject(file[name])) throw new ScreenRefusal('bad_config', `${name} in the policy file is an object, not ${shown(file[name])}`)
+  }
   const migrated = isObject(file.apps) && file.version === undefined
 
   const profiles: Record<string, RiskProfile> = {}

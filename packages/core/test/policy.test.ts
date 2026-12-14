@@ -273,7 +273,8 @@ test('an empty or missing config parses to the defaults', () => {
   for (const input of [undefined, null, {}, '{}']) {
     assert.deepEqual(parsePolicyConfig(input), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
   }
-  assert.equal(parsePolicyConfig([1]).warnings.length, 1)
+  // A file that holds something else has no rules to fall back on.
+  assert.throws(() => parsePolicyConfig([1]), badConfig)
 })
 
 test('a full config round-trips through serialize and parse', () => {
@@ -313,7 +314,7 @@ test('a legacy screen-control.json migrates its app rules', () => {
 
 test('invalid legacy entries are dropped, and bundles win over apps', () => {
   assert.deepEqual(parsePolicyConfig({ apps: { 'not a bundle': 'look', 'com.example.A': 'look' } }).config.bundles, { 'com.example.A': 'look' })
-  assert.deepEqual(parsePolicyConfig({ apps: 'nope' }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
+  assert.throws(() => parsePolicyConfig({ apps: 'nope' }), badConfig)
   const both = parsePolicyConfig({ version: 1, apps: { 'com.example.A': 'look' }, bundles: { 'com.example.A': 'drive' } })
   assert.deepEqual(both.config.bundles, { 'com.example.A': 'drive' })
   assert.equal(both.migrated, false)
@@ -375,6 +376,20 @@ test('a key the file does not take stops it: a misspelt rule has no stricter rea
     warnings: [], migrated: false,
   })
   assert.deepEqual(parsePolicyConfig(JSON.parse(serializePolicyConfig(parsePolicyConfig(whole).config))).warnings, [])
+})
+
+test('a section that is not an object, or a file that is not one, stops it too: read as empty, a list of apps to hide hid none', () => {
+  const effects = BUILTIN_PROFILES.concurrent.effects
+  assert.equal(refused({ bundles: ['com.example.ledger'] }).message, 'bundles in the policy file is an object, not ["com.example.ledger"]')
+  assert.equal(refused('{"callers":"readonly"}').message, 'callers in the policy file is an object, not "readonly"')
+  assert.equal(refused({ trustTiers: 3 }).message, 'trustTiers in the policy file is an object, not 3')
+  assert.equal(refused({ profiles: [{ name: 'careful', effects }] }).message, 'profiles in the policy file is an object, not [{"name":"careful","effects":{"observe.m...')
+  assert.equal(refused({ apps: ['com.example.ledger'] }).message, 'apps in the policy file is an object, not ["com.example.ledger"]')
+  // And a file that is not an object at all: as text, or as what an embedder parsed from it.
+  for (const text of ['[]', '["readonly"]', '"readonly"', '7', 'true']) assert.equal(refused(text).message, `the policy file is an object, not ${text}`)
+  for (const parsed of [[], ['readonly'], 7, true]) assert.equal(refused(parsed).message, `the policy file is an object, not ${JSON.stringify(parsed)}`)
+  // Left out or null, a section has no rules, as before.
+  assert.deepEqual(parsePolicyConfig({ bundles: null, callers: null, trustTiers: null, profiles: null, apps: null }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
 })
 
 // Preferences
