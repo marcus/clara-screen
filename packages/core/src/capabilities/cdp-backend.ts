@@ -42,7 +42,10 @@ export interface CdpOptions {
 }
 export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
 export interface PageOutlineOptions { query?: string; role?: string; exactName?: string; maxBytes?: number }
-/** `shown` of `total` matching elements are in `text`. When some are not, `truncated` is true and the last line of `text` says how many. */
+/**
+ * `shown` of `total` matching elements are in `text`. When some are not, `truncated` is true and the last line of
+ * `text` says how many. `clipped` of the names shown are cut at 80 characters, and a line of `text` says that too.
+ */
 export interface PageOutline { clipped?: number; text: string; shown: number; total: number; truncated: boolean }
 export interface CdpLocated {
   x: number; y: number; frame: Frame; tag?: string; text?: string
@@ -297,21 +300,28 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
  * can add to it and cannot take from it. A box that was switched before the first read is not known to have been
  * one.
  *
- * A read keeps what it notes, and sets the watcher, only where the next read will find it: under a key the page
- * gives the same twice, in a property that held. On a document where it would not be found again (a page that
- * replaced what gives the key, or what stores it) every read would otherwise leave one more property and one more
- * watcher. There the read goes by what it finds itself and leaves nothing.
+ * A read keeps what it notes, and sets the watcher, only where the next read will find it: under a key that has the
+ * name for its description and that the page gives the same twice, in a property that held. On a document where it
+ * would not be found again (a page that replaced what gives the key, or what stores it) every read would otherwise
+ * leave one more property and one more watcher. There the read goes by what it finds itself and leaves nothing.
+ *
+ * What an earlier read kept is looked for by that name first, among the document's own symbols, and only then under
+ * the key this read is given. A page can give another key each time a read asks, and the same key while one read
+ * runs: what was kept is then under a key this read is not given, and it is found all the same. The document has
+ * one property and one watcher, and a box that was a password box is still known. A property is listed in the order
+ * it was made, so one that a page adds under that name after the first read is not taken for it.
  *
  * Evaluates to the test for one element. Run it once for each read, in the document that is read.
  */
 const SECRET_FIELD = `(() => {
   const name = 'clara-screen.credential-fields', key = Symbol.for(name);
-  let kept = document[key];
+  const left = Object.getOwnPropertySymbols(document).find(s => s.description === name);
+  let kept = left && document[left] || document[key];
   if (!kept) {
     const apply = Reflect.apply, has = WeakSet.prototype.has, add = WeakSet.prototype.add, seen = new WeakSet();
     kept = Object.freeze({ see: e => { apply(add, seen, [e]); }, has: e => apply(has, seen, [e]) });
     try {
-      if (Symbol.for(name) === key) Object.defineProperty(document, key, { value: kept });
+      if (key.description === name && Symbol.for(name) === key) Object.defineProperty(document, key, { value: kept });
       if (document[Symbol.for(name)] === kept) new MutationObserver(changes => { for (const c of changes) if (/^password$/i.test(c.oldValue || '') && /^input$/i.test(c.target.tagName)) kept.see(c.target); })
         .observe(document, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
     } catch (_) { /* a document that takes no new property, or has nothing to watch with, is read by what this read finds */ }
@@ -323,8 +333,32 @@ const SECRET_FIELD = `(() => {
 // A progress bar can have a numeric value, including zero. Never stringify arbitrary control objects.
 const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value === 'number' ? String(value) : ''`
 
-/** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
-const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
+/**
+ * Text as it is typed on a keyboard, which is how the helper compares a query and an exact name with what a window
+ * shows (AXTree.foldPunctuation): curly quotes straight, the typographic hyphens a plain "-", no-break and thin
+ * spaces a plain space, direction marks gone. A page writes "Don’t save" with a curly apostrophe and "Wi-Fi" with a
+ * hyphen that does not break, and no one types either. Case is kept: a query is lowered after, and an exact name
+ * stays exact. Each row: the characters, and what stands for them.
+ */
+const FOLDS: readonly (readonly [from: string, to: string])[] = [
+  ['\u2018\u2019\u201B\u2032', "'"], ['\u201C\u201D\u201F\u2033', '"'], ['\u2010\u2011\u2012\u2013\u2212', '-'], ['\u00A0\u2007\u2009\u202F', ' '], ['\u200E\u200F', ''],
+]
+const foldPunctuation = (text: string): string => FOLDS.reduce((t, [from, to]) => t.replace(new RegExp(`[${from}]`, 'g'), to), text)
+/** The same in a page script. Evaluates to the function. */
+const PAGE_FOLD = `s => s${FOLDS.map(([from, to]) => `.replace(/[${from}]/g, ${JSON.stringify(to)})`).join('')}`
+
+/** Where a line of a page read says its element is: its last words, with `offscreen` before them when it lies outside the viewport. */
+const PLACE_AND_SIZE = /(?: offscreen)? -?\d+,-?\d+ \d+x\d+$/
+
+/** A role as a caller writes it, as the helper reads one: in any case, with or without its AX prefix. */
+const PAGE_ROLE = `role => String(role).toLowerCase().replace(/^ax/, '')`
+
+/**
+ * What a role names in a page, as a selector, by the role in lower case without its AX prefix. A text field is an
+ * input that takes text. A checkbox, a radio button, a slider and a button are inputs of other kinds, each under its
+ * own role, and a file or a colour input is under none: `input`, the tag, names every input.
+ */
+const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit],input[type=reset],input[type=image]', link: 'a,[role=link]', textfield: 'input${['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].map(type => `:not([type=${type}])`).join('')},textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', radiobutton: 'input[type=radio],[role=radio]', radio: 'input[type=radio],[role=radio]', slider: 'input[type=range],[role=slider]', heading: 'h1,h2,h3,h4,h5,h6,[role=heading]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
 
 /** Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. */
 const LOCATE = `(q => {
@@ -332,13 +366,13 @@ const LOCATE = `(q => {
   const valueText = ${PAGE_VALUE};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
-  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : el.value, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
+  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : valueText(el.value), el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
   let el = null;
   if (q.selector) el = document.querySelector(q.selector);
   else {
     const want = norm(q.text || q.name);
     if (!want) return null;
-    const role = q.role ? q.role.replace(/^AX/, '').toLowerCase() : '';
+    const role = q.role ? (${PAGE_ROLE})(q.role) : '';
     const tags = ${ROLE_TAGS};
     const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
     const own = e => secret(e) ? '' : norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
@@ -357,8 +391,15 @@ const LOCATE = `(q => {
 /**
  * Interactive elements of a page, one per line, in the shape of an AX read. A credential field is `secure filled` or
  * `secure empty`, never its value. Its value cannot name it as another field's does, so when nothing else names it,
- * its label does. The filters are applied to every element before the cut: `query` is text a line contains, `role`
- * a role as LOCATE takes it or a tag name, `exactName` the whole name. `lines` are the first that fit in `maxBytes`,
+ * its label does. An element that lies outside the viewport says `offscreen` before its place, as a line of an AX
+ * read does: a target by its name is scrolled into view first. A role attribute is shown to 40 characters: a longer
+ * one would take the bytes of the elements after it.
+ *
+ * The filters are applied to every element before the cut, and they compare as the helper's do (PAGE_FOLD, PAGE_ROLE).
+ * `query` is text in what a line says of its element: the role, the name, whole even where the line cuts it, and
+ * the words for a credential field. Never in the place and size, which are numbers on every line: a wait for `24`
+ * would be answered by any element 24 points high. `role` is a role as LOCATE takes it or a tag name. `exactName`
+ * is the whole name in the same case, and an empty one names nothing. `lines` are the first that fit in `maxBytes`,
  * and `total` counts every element that passed the filters.
  *
  * This reads the top document's own tree: nothing inside a frame or a shadow root is listed, and LOCATE finds
@@ -370,11 +411,14 @@ const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
   const valueText = ${PAGE_VALUE};
   const tags = ${ROLE_TAGS};
+  const fold = ${PAGE_FOLD};
   const bytes = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; } else n += 3; } return n; };
-  const role = o.role ? String(o.role).replace(/^AX/, '').toLowerCase() : '';
+  const role = o.role ? (${PAGE_ROLE})(o.role) : '';
   if (role && !/^[a-z0-9_-]+$/.test(role)) return { lines: [], total: 0 };
   const kind = role ? tags[role] || role + ',[role=' + role + ']' : '';
-  const query = o.query ? String(o.query).toLowerCase() : '';
+  const query = o.query ? fold(String(o.query)).toLowerCase() : '';
+  const exact = typeof o.exactName === 'string' ? fold(o.exactName) : null;
+  const wide = globalThis.innerWidth, high = globalThis.innerHeight;
   const lines = [], cuts = []; let total = 0, used = 0;
   for (const e of document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')) {
     const r = e.getBoundingClientRect();
@@ -382,13 +426,16 @@ const OUTLINE = `(o => {
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
     const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
-    if (typeof o.exactName === 'string' && name !== o.exactName) continue;
+    if (exact !== null && (!exact || fold(name) !== exact)) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;
-    const line = (e.getAttribute('role') || e.tagName.toLowerCase()).replace(/\\s+/g, ' ') + ' "' + label.replace(/"/g, "'") + (cut ? '…' : '') + '" ' + (hidden ? e.value ? 'secure filled ' : 'secure empty ' : '') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
-    if (query && !line.toLowerCase().includes(query) && !name.toLowerCase().includes(query)) continue;
+    const kindOf = (e.getAttribute('role') || e.tagName.toLowerCase()).replace(/\\s+/g, ' ');
+    const said = (kindOf.length > 40 ? Array.from(kindOf.slice(0, 82)).slice(0, 40).join('') : kindOf) + ' "' + label.replace(/"/g, "'") + (cut ? '…' : '') + '"' + (hidden ? e.value ? ' secure filled' : ' secure empty' : '');
+    if (query && !fold(said).toLowerCase().includes(query) && !fold(name).toLowerCase().includes(query)) continue;
+    const away = r.top + r.height < 0 || r.top > high || r.left + r.width < 0 || r.left > wide;
+    const line = said + (away ? ' offscreen ' : ' ') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
     total += 1;
-    const size = bytes(line) + 1;
+    const size = bytes(line) + (lines.length ? 1 : 0);
     if (lines.length === total - 1 && used + size <= o.maxBytes) { if (cut) cuts.push(lines.length); lines.push(line); used += size; }
   }
   return { lines, total, cuts };
@@ -824,27 +871,39 @@ export class CdpBackend implements CapabilityBackend {
    * The page's interactive elements as text, one per line, within a byte budget that is the accessibility read's:
    * 8192 by default, 512 to 65536. `query`, `role` and `exactName` narrow it, and they are applied to the whole page
    * before the cut. When elements are left out the text ends with a line that says how many, and `truncated` is true.
+   * When names are cut, a line before that one says how many, in the words of an AX read.
    */
   async outline(options: PageOutlineOptions = {}): Promise<PageOutline> {
-    const budget = Math.min(64 * 1024, Math.max(512, Math.floor(options.maxBytes ?? 8192) || 8192))
+    const budget = Math.min(64 * 1024, Math.max(512, Number.isFinite(options.maxBytes) ? Math.floor(options.maxBytes!) : 8192))
     const filters = { ...(options.query ? { query: options.query } : {}), ...(options.role ? { role: options.role } : {}), ...(options.exactName !== undefined ? { exactName: options.exactName } : {}) }
     const read = await this.evaluate<{ lines: string[]; total: number; cuts?: number[] } | string>(`${OUTLINE}(${JSON.stringify({ ...filters, maxBytes: budget })})`)
-    // A page that answers with the text itself, as an embedder's own may: taken whole, and searched here.
+    // A page that answers with the text itself, as an embedder's own may: taken whole, and searched here as the page
+    // script searches, in what a line says before its place and size.
     if (typeof read === 'string' || !read) {
-      const all = String(read ?? '').split('\n').filter(line => !options.query || line.toLowerCase().includes(options.query.toLowerCase()))
-      return { text: all.join('\n'), shown: all.length, total: all.length, truncated: false }
+      const query = options.query ? foldPunctuation(options.query).toLowerCase() : ''
+      const all = String(read ?? '').split('\n').filter(line => !query || foldPunctuation(line.replace(PLACE_AND_SIZE, '')).toLowerCase().includes(query))
+      const shown = all.filter(line => line.trim()).length
+      return { text: all.join('\n'), shown, total: shown, truncated: false }
     }
-    // Leave out labels on rows removed to fit the truncation notice.
-    const clipping = (shown: number) => {
-      const clipped = read.cuts?.filter(i => i < shown).length
-      return clipped ? { clipped } : {}
+    // How many of the first `shown` lines have a cut name: none of a row that was removed to fit the closing lines.
+    const cutIn = (shown: number): number => read.cuts?.filter(i => i < shown).length ?? 0
+    const notice = (left: number): string => `… ${left} more element${left === 1 ? '' : 's'} not listed; use query, role or exactName, or raise maxBytes`
+    // What a reader of the text alone is told after the lines: how many names are cut, then how many elements are left out.
+    const text = (kept: string[], cutNote = true): string => {
+      const cut = cutNote ? cutIn(kept.length) : 0, left = read.total - kept.length
+      return [...kept, ...(cut ? [`… ${cut} text${cut === 1 ? '' : 's'} cut short`] : []), ...(left ? [notice(left)] : [])].join('\n')
     }
     let lines = read.lines
-    if (read.total <= lines.length) return { text: lines.join('\n'), shown: lines.length, total: read.total, ...clipping(lines.length), truncated: false }
-    const notice = (left: number): string => `… ${left} more element${left === 1 ? '' : 's'} not listed; use query, role or exactName, or raise maxBytes`
-    const size = (kept: string[]): number => Buffer.byteLength([...kept, notice(read.total - kept.length)].join('\n'))
-    while (lines.length && size(lines) > budget) lines = lines.slice(0, -1)
-    return { text: [...lines, notice(read.total - lines.length)].join('\n'), shown: lines.length, total: read.total, ...clipping(lines.length), truncated: true }
+    const whole = read.total <= lines.length
+    while (!whole && lines.length && Buffer.byteLength(text(lines)) > budget) lines = lines.slice(0, -1)
+    const clipped = cutIn(lines.length)
+    // A cut read makes room for both closing lines. A whole one drops no element for a note: it goes without where
+    // the listing fills its bytes, and `clipped` has the count either way.
+    const noted = text(lines)
+    return {
+      text: whole && Buffer.byteLength(noted) > budget ? text(lines, false) : noted,
+      shown: lines.length, total: read.total, ...(clipped ? { clipped } : {}), truncated: !whole,
+    }
   }
 
   textState(text: string, containerSelector?: string): Promise<{ present: boolean; visible: boolean; scrollTop: number; scrollLeft: number; x: number; y: number }> {

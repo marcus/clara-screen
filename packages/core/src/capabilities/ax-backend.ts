@@ -242,7 +242,7 @@ export function exactAxTarget(read: AxNamedRead, query: { window: number; exactN
   const message = here && read.refs > 1 ? `${read.refs}${read.truncated || read.timedOut ? ' or more' : ''} elements are ${named}. Aim at one by its ref${query.role ? '' : ', or narrow by role'}.`
     : whole && read.refs === 0 ? `No element is ${named}. An exact name is the whole label, in the same case. Read the window for what is there.`
     : `No unique AX target${here && (read.truncated || read.timedOut) ? `: the read ${read.truncated ? 'was cut short' : 'ran out of time'} and may not list every match` : ''}. Read the window and narrow by role or use a ref.`
-  // A read that counted nothing has no candidates, whatever its text is (a page's outline, where there is no tree).
+  // A read that counted nothing has no candidates, whatever its text is.
   return { message, detail: { matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) } }
 }
 

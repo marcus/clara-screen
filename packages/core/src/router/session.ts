@@ -2441,7 +2441,7 @@ export class DesktopSession {
     if (outline && (query.ref || query.menubar)) {
       throw new ScreenRefusal('bad_request', 'waiting for a CDP outline supports query, role and exactName')
     }
-    // A page's outline holds controls, headings and labels, 400 at most: text that is not in it was never there to go.
+    // A page's outline holds controls, headings and labels only: text that is not in it was never there to go.
     if (outline && gone) throw new ScreenRefusal('bad_request', 'a gone wait needs the accessibility tree: the outline of a CDP page cannot show that text has gone')
     if (signal?.aborted) throw cancelledWait({ window: query.window, reads: 0, waitedMs: 0 })
     const authorized = await this.windowInfo(query.window)
@@ -2539,7 +2539,10 @@ export class DesktopSession {
         : options.menubar ? 'menubar: a page has no menu bar' : options.skeleton ? 'skeleton: a page read has none' : undefined
       if (none) throw new ScreenRefusal('bad_request', `a page read does not take ${none}. Narrow it with query, role or exactName, and size it with maxBytes`)
       const read = await page.outline({ query: options.query, role: options.role, exactName: options.exactName, maxBytes: options.maxBytes })
-      return { window: options.window, text: read.text, refs: 0, truncated: read.truncated, ...(read.clipped ? { clipped: read.clipped } : {}) }
+      // What the text says, as the read of a window says it: how many elements are listed (`refs`: a line of a page
+      // has no ref to give, and is counted all the same) and how many matched and did not fit (`omitted`).
+      const left = read.total - read.shown
+      return { window: options.window, text: read.text, refs: read.shown, truncated: read.truncated, ...(read.clipped ? { clipped: read.clipped } : {}), ...(left > 0 ? { omitted: left } : {}) }
     }
     if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
     const reply = await this.registry.ax.tree(options)

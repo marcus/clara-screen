@@ -7055,8 +7055,9 @@ test('a page outline marks and counts a label it cut, and has no whole-text read
   const page = registry.attachCdp(cdp)
   const session = new DesktopSession({ registry })
   const outline = await session.ax(alice, { window: page })
-  assert.deepEqual(outline.text.split('\n'), ['button "Save" 10,10 300x20', `h1 "${long.slice(0, 80)}…" 10,40 300x20`, `h2 "${exact}" 10,70 300x20`, `label "Say 'when' twice" 10,100 300x20`])
-  assert.deepEqual([outline.clipped, outline.truncated], [1, false])
+  // The count is said to a reader of the text alone too, in a last line that is no element, as an AX read says it.
+  assert.deepEqual(outline.text.split('\n'), ['button "Save" 10,10 300x20', `h1 "${long.slice(0, 80)}…" 10,40 300x20`, `h2 "${exact}" 10,70 300x20`, `label "Say 'when' twice" 10,100 300x20`, '… 1 text cut short'])
+  assert.deepEqual([outline.clipped, outline.truncated, outline.refs], [1, false, 4])
   assert.equal('clipped' in await session.ax(alice, { window: page, query: 'save' }), false)
   assert.equal((await session.ax(alice, { window: page, query: 'quay' })).clipped, 1)
   assert.equal((await session.ax(alice, { window: page, query: 'quay .' })).clipped, 1)
