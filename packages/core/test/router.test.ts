@@ -356,17 +356,17 @@ test('a name that fits several elements of one kind stops the intent with their 
   const { desktop, router } = setup({ vla, page: page.cdp })
   desktop.tree = TIMETABLE
   const several = await router.click(MAIL, 'Close')
-  assert.deepEqual([several.ok, several.error?.code, several.triedBackends, several.backendUsed], [false, 'not_found', ['ax'], undefined])
+  assert.deepEqual([several.ok, several.error?.code, several.triedBackends, several.backendUsed], [false, 'not_found', [], undefined], 'no route was tried')
   assert.equal(several.error?.message, '2 AXButton elements match "Close". Aim at one by its ref.')
   assert.deepEqual(several.error?.detail, { matches: 2, candidates: CLOSERS.slice(0, 2) }, "the two tabs' buttons, and not the title bar's own")
   assert.equal(desktop.of('act').length, 0, 'the first of the two is not pressed')
   assert.deepEqual([model.instructions, page.log], [[], []], 'and neither the page nor the pointer model is asked to pick one')
-  // Every route that reads the tree answers the same way, whichever is pinned.
-  for (const strategy of ['ax', 'event', 'foreground'] as const) {
+  // Whichever route is pinned, the answer is the same: also the page and the pointer model, which would pick one.
+  for (const strategy of ['ax', 'cdp', 'vla', 'event', 'foreground'] as const) {
     const pinned = await router.click(MAIL, { name: 'Close', role: 'AXButton' }, { strategy })
-    assert.deepEqual([pinned.error?.code, pinned.triedBackends.length, pinned.error?.detail?.matches], ['not_found', 1, 2], strategy)
+    assert.deepEqual([pinned.error?.code, pinned.triedBackends, pinned.error?.detail?.matches], ['not_found', [], 2], strategy)
   }
-  assert.equal(desktop.of('act').length, 0)
+  assert.deepEqual([desktop.of('act').length, model.instructions, page.log], [0, [], []])
   // A candidate's ref can be used at once.
   const [second] = (several.error!.detail!.candidates as string[])[1]!.split(' ')
   assert.equal((await router.click(MAIL, { ref: second })).ok, true)
@@ -383,7 +383,7 @@ test('a name that fits several elements of one kind stops the intent with their 
   // The same for a field, for both ends of a drag and for what a scroll is aimed at.
   desktop.calls = []
   const fields = await router.setField(MAIL, { role: 'AXTextField' }, 'Quay 4')
-  assert.deepEqual([fields.ok, fields.error?.code, fields.triedBackends], [false, 'not_found', ['ax']])
+  assert.deepEqual([fields.ok, fields.error?.code, fields.triedBackends], [false, 'not_found', []])
   assert.equal(fields.error?.message, '2 elements have role AXTextField. Aim at one by its ref, or add a name.')
   assert.deepEqual(fields.error?.detail, { matches: 2, candidates: ['e40 AXTextField "From" value="" @20,60 200×24', 'e41 AXTextField "To" value="" @240,60 200×24'] })
   const drag = await router.drag(MAIL, 'Harbour line', 'Close', { strategy: 'foreground' })
@@ -412,11 +412,11 @@ test('an intent target takes exactName as a named act does: the whole label of o
   assert.deepEqual(desktop.of('act'), [{ act: 'press', window: MAIL, target: { ref: 'e12' }, method: 'ax' }])
   // The words alone are not enough: "Close all tabs" holds them, and is not named them.
   const two = await router.click(MAIL, { exactName: 'Close' })
-  assert.deepEqual([two.ok, two.error?.code, two.triedBackends], [false, 'not_found', ['ax']])
+  assert.deepEqual([two.ok, two.error?.code, two.triedBackends], [false, 'not_found', []])
   assert.equal(two.error?.message, '2 elements are named "Close". Aim at one by its ref, or narrow by role.')
   assert.deepEqual(two.error?.detail, { matches: 2, truncated: false, candidates: CLOSERS.slice(0, 2) })
   const none = await router.click(MAIL, { exactName: 'Clos', role: 'button' })
-  assert.deepEqual([none.ok, none.error?.code, none.triedBackends], [false, 'not_found', ['ax']], 'no other route reads the same tree again')
+  assert.deepEqual([none.ok, none.error?.code, none.triedBackends], [false, 'not_found', []], 'no route reads the same tree again')
   assert.equal(none.error?.message, 'No element is named "Clos" with role button. An exact name is the whole label, in the same case. Read the window for what is there.')
   assert.deepEqual(none.error?.detail, { matches: 0, truncated: false })
   assert.equal(desktop.of('act').length, 1)
@@ -435,6 +435,10 @@ test('an intent target takes exactName as a named act does: the whole label of o
   ])
   assert.ok(desktop.of('ax_tree').filter(f => f.exact_name).every(f => f.fresh === true))
 
+  // A double click on an exact name goes where the name is. No page and no pointer model can take one.
+  const twice = await router.click(MAIL, { exactName: 'close' }, { count: 2 })
+  assert.deepEqual([twice.backendUsed, twice.skipped.map(s => s.backend), desktop.of('act').at(-1)?.target, desktop.of('act').at(-1)?.count], ['window_event', ['ax', 'cdp', 'vla'], { ref: 'e12' }, 2])
+
   // An exact name is the whole aim. Beside another one, which of the two a route took would depend on the route.
   desktop.calls = []
   for (const target of [{ exactName: 'close', name: 'close' }, { exactName: 'close', ref: 'e12' }, { exactName: 'close', point: { x: 1, y: 2 } }, { exactName: 'close', description: 'the red dot' }, { exactName: ' ' }, { exactName: 7 }, { exactName: 'close', role: ' ' }, { exactName: 'close', role: 7 }] as never[]) {
@@ -444,6 +448,214 @@ test('an intent target takes exactName as a named act does: the whole label of o
   assert.equal((await router.drag(MAIL, 'Harbour line', { exactName: 'To', text: 'To' } as never)).error?.message, 'to: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree')
   assert.equal(desktop.calls.length, 0)
   assert.deepEqual([model.instructions, page.log], [[], []], 'a page and a pointer model are never asked for an exact name')
+})
+
+test('a name is looked up before the first route is asked for: a page, a pointer model and the foreground never see one that is not an element', async () => {
+  const { model, vla } = pointerModel()
+  const page = fakePage()
+  const { desktop, router } = setup({ vla, page: page.cdp })
+  desktop.tree = TIMETABLE
+  // A double click has no accessibility press and a drag has none at all: both went to the page first, and then to
+  // the pointer model. Each takes the first "Close" it finds. A pinned page or model did the same on every verb.
+  const asked: string[] = []
+  const ctx = { observe: async (step: string) => { asked.push(`read before ${step}`) }, gate: async (step: string) => { asked.push(step) } }
+  const refused = [
+    await router.click(MAIL, 'Close', { count: 2 }, ctx),
+    await router.drag(MAIL, 'Search', 'Close', {}, ctx),
+    await router.click(MAIL, 'Close', { strategy: 'cdp' }, ctx),
+    await router.scrollUntil(MAIL, 'Close', 'Sailing 40', { strategy: 'foreground' }, ctx),
+    await router.click(MAIL, 'Close', { strategy: 'vla' }, ctx),
+  ]
+  for (const r of refused) assert.deepEqual([r.ok, r.error?.code, r.error?.detail?.matches, r.triedBackends], [false, 'not_found', 2, []], r.verb)
+  assert.deepEqual(asked, ['cdp', 'cdp', 'cdp', 'foreground', 'vla'].map(step => `read before ${step}`), 'the read was asked for, ahead of the route that came first, and no route was')
+  assert.deepEqual([model.instructions, page.log, desktop.of('act').length], [[], [], 0])
+  assert.deepEqual(refused[0]!.skipped, [{ backend: 'ax', reason: 'a multiple click has no accessibility form' }], 'a route that could not apply is still named')
+  assert.deepEqual((refused[1]!.error!.detail!.candidates as string[]), CLOSERS.slice(0, 2), 'the end of the drag that is two things, with their lines')
+  // With no route to ask, nothing is read: what is missing is the answer, as it was.
+  const nowhere = await setup().router.click(MAIL, 'Close', { strategy: 'cdp' }, ctx)
+  assert.deepEqual([nowhere.error?.code, nowhere.error?.message, asked.length], ['unavailable', `no DevTools target is attached to window ${MAIL}`, refused.length])
+
+  // Where the caller may not read the tree, the routes go on as they did, and the page finds its own.
+  desktop.calls = []
+  const unread = await router.drag(MAIL, 'Search', 'Close', {}, { observe: async () => { throw new ScreenRefusal('policy_denied', 'This caller reads no tree.') } })
+  assert.deepEqual([unread.backendUsed, desktop.of('ax_tree').length, page.log], ['cdp', 0, ['locate Search', 'locate Close', 'drag 100,50>100,50']])
+  // A point or a selector beside the words is the aim, for the route that takes it. Nothing is looked up for it.
+  page.log.length = 0
+  const aimed = await router.drag(MAIL, { selector: '#card', role: 'AXButton' }, { selector: '#done', name: 'Close' })
+  assert.deepEqual([aimed.backendUsed, desktop.of('ax_tree').length, page.log.at(-1)], ['cdp', 0, 'drag 100,50>100,50'])
+  const pointed = await router.click(MAIL, { point: { x: 5, y: 5 }, name: 'Close' }, { strategy: 'event' })
+  assert.deepEqual([pointed.backendUsed, desktop.of('ax_tree').length, desktop.of('act').at(-1)?.target], ['window_event', 0, { point: { x: 5, y: 5 } }])
+  // A read that fails says nothing about the name: the routes go on, and the page takes its own match as it did.
+  desktop.tree = () => { throw new ScreenRefusal('timeout', 'The window did not answer.') }
+  page.log.length = 0
+  const unanswered = await router.click(MAIL, 'Close', { count: 2 })
+  assert.deepEqual([unanswered.backendUsed, unanswered.triedBackends, page.log], ['cdp', ['cdp'], ['locate Close', 'click 100,50 x2']])
+  // A page with no window of its own has no tree to look in: the helper is not asked about a window that is not its.
+  const headless = setup()
+  headless.desktop.tree = TIMETABLE
+  const tab = fakePage(), own = headless.registry.attachCdp(tab.cdp)
+  const there = await headless.router.click(own, 'Close')
+  assert.deepEqual([own < 0, there.backendUsed, headless.desktop.of('ax_tree').length, tab.log], [true, 'cdp', 0, ['locate Close', 'click 100,50']])
+
+  // One element is read once, and the route that comes first takes what was found.
+  const plain = setup()
+  plain.desktop.tree = TIMETABLE
+  const reads = () => { const n = plain.desktop.of('ax_tree').length; plain.desktop.calls = []; return n }
+  assert.deepEqual([(await plain.router.click(MAIL, 'Search')).backendUsed, reads()], ['ax', 1])
+  assert.deepEqual([(await plain.router.drag(MAIL, 'Search', 'From')).backendUsed, reads()], ['foreground', 2], 'each end once')
+  assert.deepEqual([(await plain.router.setField(MAIL, 'To', 'Quay 4')).backendUsed, reads()], ['ax', 1])
+  // A scroll is aimed at its container only where it is sent as an event. Text that is in the tree is shown by its
+  // own scroll area, and when it is not, the container is looked up before the event route is asked for.
+  assert.deepEqual([(await plain.router.scrollUntil(MAIL, 'Close', 'Harbour line')).backendUsed, reads()], ['ax', 1])
+  asked.length = 0
+  const later = await plain.router.scrollUntil(MAIL, 'Close', 'Sailing 40', {}, ctx)
+  assert.deepEqual([later.error?.detail?.matches, later.triedBackends, asked, plain.desktop.of('act').length, reads()], [2, ['ax'], ['ax', 'read before window_event'], 0, 2])
+  // A menu path is not a name in the window: nothing is looked up for it.
+  asked.length = 0
+  assert.deepEqual([(await plain.router.menu(MAIL, ['File', 'Export', 'PNG'], {}, ctx)).ok, asked], [true, ['ax']])
+  plain.desktop.calls = []
+  // A gate with no leave to read ahead of it is asked first, as it was. With one, the read comes before the gate.
+  const order: string[] = []
+  const gate = async (step: string) => { order.push(`${step} after ${plain.desktop.of('ax_tree').length}`) }
+  await plain.router.click(MAIL, 'Search', {}, { gate })
+  await plain.router.click(MAIL, 'Search', {}, { gate, observe: async () => { order.push('read') } })
+  assert.deepEqual([order, reads()], [['ax after 0', 'read', 'ax after 2'], 2])
+  // A person may take a while to answer a gate. What was read before the wait is read again after it.
+  let clock = 0
+  const slow = new IntentRouter(plain.registry, { now: () => clock })
+  assert.deepEqual([(await slow.click(MAIL, 'Search', {}, { observe: async () => {}, gate: async () => { clock += 1_000 } })).ok, reads()], [true, 1])
+  assert.deepEqual([(await slow.click(MAIL, 'Search', {}, { observe: async () => {}, gate: async () => { clock += 5_000 } })).ok, reads()], [true, 2])
+  // A route that fails hands over, and the next one reads the window as it is by then. Nothing is asked ahead of it:
+  // the name was one element when the intent began, and the routes after the first are what they were.
+  plain.desktop.only('event')
+  asked.length = 0
+  assert.deepEqual([(await plain.router.click(MAIL, 'Search', {}, ctx)).triedBackends, reads(), asked], [['ax', 'window_event'], 2, ['read before ax', 'ax', 'window_event']])
+})
+
+test('what was looked up ahead serves the first route that is asked for, and no route after it', async () => {
+  // A drag whose page does not find the ends: the names were read for it, and it took its own match. The route
+  // after it reads them again, in a window that has been rebuilt meanwhile, and drags what is there now.
+  let rebuilt = false
+  const page = fakePage({ locate: () => { rebuilt = true; return undefined } })
+  const { desktop, router } = setup({ page: page.cdp })
+  desktop.tree = () => rebuilt ? TIMETABLE.replace('e50 ', 'e150 ').replace('e40 ', 'e140 ') : TIMETABLE
+  const handed = await router.drag(MAIL, 'Search', 'From')
+  assert.deepEqual([handed.ok, handed.backendUsed, handed.triedBackends], [true, 'foreground', ['cdp', 'foreground']])
+  assert.deepEqual(desktop.of('ax_tree').map(f => f.query), ['Search', 'From', 'Search', 'From'], 'each end once ahead of the page, and once more for the route that aims by them')
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.method, f.target.ref, f.path?.[0]?.ref]), [['drag', 'foreground', 'e150', 'e140']], 'the elements of the window as it is, not the refs from before')
+  // The same when the gate of the first route says no: what was read for it is not kept for the next.
+  const b = setup()
+  b.desktop.tree = TIMETABLE
+  let gates = 0
+  const second = await b.router.click(MAIL, 'Search', {}, { observe: async () => {}, gate: async step => { if (gates++ === 0) throw new ScreenRefusal('policy_denied', `no ${step} here`) } })
+  assert.deepEqual([second.backendUsed, second.triedBackends, b.desktop.of('ax_tree').length], ['window_event', ['ax', 'window_event'], 2])
+})
+
+test('a name found out of view ahead of the routes is brought into view only by the route that takes it, after its gate', async () => {
+  const far = () => {
+    const rig = setup()
+    rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n  e9 AXButton "Send order" press offscreen @20,860 120×24` : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return rig
+  }
+  // Looking a name up is a read. The scroll that shows the element is an act, and it waits for the gate like one.
+  const a = far()
+  const seen: string[] = []
+  const pressed = await a.router.click(MAIL, 'Send order', {}, {
+    observe: async () => { seen.push('read') },
+    gate: async step => { seen.push(`${step}: ${a.desktop.of('ax_tree').length} reads, ${a.desktop.of('act').length} acts`) },
+  })
+  assert.deepEqual([pressed.ok, pressed.detail?.ref, pressed.detail?.offscreen, pressed.detail?.scrolledIntoView], [true, 'e9', true, true])
+  assert.deepEqual(seen, ['read', 'ax: 2 reads, 0 acts'])
+  assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.name, x.target.ref]), [['action', 'scroll_to', 'e9'], ['press', undefined, 'e9']])
+  assert.equal(a.desktop.of('ax_tree').length, 2, 'in view and past it, once each')
+  // A gate that says no leaves the window where it was: nothing was scrolled for an act that is not allowed.
+  const b = far()
+  const denied = await b.router.click(MAIL, 'Send order', { strategy: 'ax' }, { observe: async () => {}, gate: async () => { throw new ScreenRefusal('policy_denied', 'This caller may not act here.') } })
+  assert.deepEqual([denied.error?.code, b.desktop.of('act').length], ['policy_denied', 0])
+  // A scroll_until container out of view is looked up the same way, and scrolled to by the route that is sent as an event.
+  const c = far()
+  const scroll = await c.router.scrollUntil(MAIL, 'Send order', 'Sailing 40', { strategy: 'event', maxSteps: 1 }, { observe: async () => {}, gate: async () => { seen.push(`scroll: ${c.desktop.of('act').length} acts`) } })
+  assert.deepEqual([scroll.error?.detail?.reason, seen.at(-1), c.desktop.of('act').map(x => x.name ?? x.act)], ['max_steps', 'scroll: 0 acts', ['scroll_to', 'scroll']])
+})
+
+test('a drag by a name that is several elements asks nobody: not a person, and not for the foreground', async () => {
+  const asked: ApprovalRequest[] = []
+  const { desktop, session, audit } = sessionFor({ config: { defaultProfile: 'supervised' }, approvals: { requestApproval: async request => { asked.push(request); return { approved: true, by: 'reviewer' } } } })
+  desktop.tree = TIMETABLE
+  for (const strategy of ['auto', 'foreground'] as const) {
+    const drag = await session.intent(alice, { verb: 'drag', window: MAIL, from: 'Search', to: 'Close', strategy })
+    assert.deepEqual([drag.ok, drag.error?.code, drag.error?.message, drag.triedBackends], [false, 'not_found', '2 AXButton elements match "Close". Aim at one by its ref.', []], strategy)
+  }
+  assert.deepEqual([asked.length, desktop.of('lease_set').filter(l => l.foreground).length, desktop.acts()], [0, 0, []])
+  // Reading the tree is still the caller's to be allowed, and is decided once for each call.
+  assert.deepEqual(audit.filter(e => e.event === 'policy.decision').map(e => [e.actionClass, e.effect]), [['observe.ax', 'allow'], ['observe.ax', 'allow']])
+  // The same for a field typed into in front, and for a choice made there: the name is read before anyone is asked.
+  desktop.tree = `${TIMETABLE}\n  e60 AXPopUpButton "Deck" value="Main deck" press\n  e61 AXPopUpButton "Deck" value="Car deck" press`
+  const typed = await session.intent(alice, { verb: 'set_field', window: MAIL, target: { role: 'AXTextField' }, text: 'Quay 4', strategy: 'foreground' })
+  const chosen = await session.intent(alice, { verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck', strategy: 'foreground' })
+  assert.deepEqual([typed.error?.detail?.matches, chosen.error?.message, chosen.triedBackends], [2, '2 AXPopUpButton elements match "Deck". Aim at one by its ref.', []])
+  assert.deepEqual([asked.length, desktop.of('lease_set').filter(l => l.foreground).length, desktop.acts()], [0, 0, []])
+
+  // With one element at each end the person is asked, as before, and the decisions are the ones there were.
+  audit.length = 0
+  desktop.calls = []
+  desktop.tree = TIMETABLE
+  const one = await session.intent(alice, { verb: 'drag', window: MAIL, from: 'Search', to: 'From' })
+  assert.deepEqual([one.ok, one.backendUsed, asked.map(a => a.actionClass), desktop.of('ax_tree').length], [true, 'foreground', ['act.foreground'], 2])
+  assert.deepEqual(audit.filter(e => e.event === 'policy.decision').map(e => e.actionClass), ['observe.ax', 'act.foreground'])
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.method, f.target.ref, f.path?.[0]?.ref]), [['drag', 'foreground', 'e50', 'e40']])
+
+  // A caller that may not read the tree is told so by the first route that needs it, once, and not asked twice.
+  const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'deny' as const }
+  const blind = sessionFor({ config: { profiles: { blind: { name: 'blind', description: 'No AX', effects } }, defaultProfile: 'blind' } })
+  blind.desktop.tree = TIMETABLE
+  const click = await blind.session.intent(alice, { verb: 'click', window: MAIL, target: 'Close' })
+  assert.deepEqual([click.error?.code, click.triedBackends, blind.desktop.of('ax_tree').length], ['policy_denied', ['ax', 'window_event', 'foreground'], 0])
+  assert.equal(blind.audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax').length, 3, 'one decision for each route, as before')
+  await session.close()
+  await blind.session.close()
+})
+
+test('where reading the tree takes a person, the read is asked for once, by the route that would ask for it, and never for a route that reads no tree', async () => {
+  const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'prompt' as const }
+  const rig = (approve: boolean, page?: CdpBackend) => {
+    const asked: string[] = []
+    const made = sessionFor({
+      config: { profiles: { careful: { name: 'careful', description: 'Asks before a tree is read', effects } }, defaultProfile: 'careful' },
+      approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: approve, by: 'reviewer' } } },
+      ...(page ? { page } : {}),
+    })
+    made.desktop.tree = TIMETABLE
+    return { ...made, asked }
+  }
+  // A click goes by the tree first. The person is asked for the read once, and the name is two things: nothing more is asked.
+  const a = rig(true)
+  const several = await a.session.intent(alice, { verb: 'click', window: MAIL, target: 'Close' })
+  assert.deepEqual([several.error?.code, several.error?.detail?.matches, several.triedBackends, a.asked, a.desktop.acts()], ['not_found', 2, [], ['observe.ax'], []])
+  // One element: the same one question, and the route goes on the answer to it.
+  const one = await a.session.intent(alice, { verb: 'click', window: MAIL, target: 'Search' })
+  assert.deepEqual([one.ok, one.backendUsed, a.asked, a.desktop.of('ax_tree').length], [true, 'ax', ['observe.ax', 'observe.ax'], 2])
+  // A no to the read is the answer of the route that asked, and it ends the intent as it did. Nobody is asked twice.
+  const b = rig(false)
+  const refused = await b.session.intent(alice, { verb: 'click', window: MAIL, target: 'Search' })
+  assert.deepEqual([refused.error?.code, refused.triedBackends, b.asked, b.desktop.of('ax_tree').length, b.desktop.acts()], ['approval_denied', ['ax'], ['observe.ax'], 0, []])
+  // A double click on a page goes to the page, which reads no tree. Nobody is asked for a read it has no need of,
+  // so the name is not looked up there, and the page takes its own match as it did.
+  const page = fakePage()
+  const c = rig(true, page.cdp)
+  const twice = await c.session.intent(alice, { verb: 'click', window: MAIL, target: 'Close', count: 2 })
+  assert.deepEqual([twice.ok, twice.backendUsed, c.asked, c.desktop.of('ax_tree').length, page.log], [true, 'cdp', [], 0, ['locate Close', 'click 100,50 x2']])
+  // Where the tree is read without asking, it is read ahead of the page too, and the page never sees the two.
+  const board = fakePage()
+  const d = sessionFor({ config: { defaultProfile: 'supervised' }, page: board.cdp })
+  d.desktop.tree = TIMETABLE
+  const stopped = await d.session.intent(alice, { verb: 'click', window: MAIL, target: 'Close', count: 2 })
+  assert.deepEqual([stopped.error?.code, stopped.error?.detail?.matches, stopped.triedBackends, board.log], ['not_found', 2, [], []])
+  assert.equal(d.audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax').length, 1, 'the read was decided once')
+  for (const made of [a, b, c, d]) await made.session.close()
 })
 
 test('click with Dexter healthy falls back ax > cdp > vla, and past it to events and the foreground when the model fails too', async () => {
@@ -1080,13 +1292,13 @@ test('choose aims at a dropdown or at nothing: a name that fits no dropdown, or 
   // What the name used to be resolved to when no dropdown carried it: the first match, which was then pressed.
   for (const line of ['e9 AXCheckBox "Deck chair" press', 'e9 AXLink "Deck plan" press', 'e9 AXRadioButton "Main deck" press', 'e9 AXButton "Deck" press', 'e9 AXStaticText "Deck"', 'e9 AXTextField "Deck" value=""']) {
     const { result, acts } = await run([line])
-    assert.deepEqual([result.ok, result.error?.code, result.triedBackends, acts.length], [false, 'not_found', ['ax'], 0], line)
+    assert.deepEqual([result.ok, result.error?.code, result.triedBackends, acts.length], [false, 'not_found', [], 0], line)
     assert.match(result.error!.message, /^Nothing that matches "Deck" holds options: choose acts on a pop-up button, a menu button, a combo box or a list\./)
     assert.deepEqual(result.error?.detail, { matches: 1, candidates: [line] }, 'what the name fits comes back, each line starting with a ref')
   }
   // Two dropdowns of one kind that the name fits alike: the first is not taken for the one that was meant.
   const twins = await run(['e9 AXPopUpButton "Deck" value="Main deck" press', 'e10 AXStaticText "Deck"', 'e11 AXPopUpButton "Deck" value="Car deck" press'])
-  assert.deepEqual([twins.result.ok, twins.result.error?.code, twins.result.triedBackends, twins.acts.length], [false, 'not_found', ['ax'], 0])
+  assert.deepEqual([twins.result.ok, twins.result.error?.code, twins.result.triedBackends, twins.acts.length], [false, 'not_found', [], 0])
   assert.equal(twins.result.error?.message, '2 AXPopUpButton elements match "Deck". Aim at one by its ref.')
   assert.deepEqual(twins.result.error?.detail, { matches: 2, candidates: ['e9 AXPopUpButton "Deck" value="Main deck" press', 'e11 AXPopUpButton "Deck" value="Car deck" press'] })
   // By its ref either one is chosen in.
@@ -1824,7 +2036,7 @@ test('out of view a name stands for one element or none, as in view: several ali
   // By name. The first of the two would be a guess, below the fold as above it.
   const a = far(...twins)
   const several = await a.router.click(MAIL, 'Send order')
-  assert.deepEqual([several.ok, several.error?.code, several.triedBackends, several.backendUsed], [false, 'not_found', ['ax'], undefined])
+  assert.deepEqual([several.ok, several.error?.code, several.triedBackends, several.backendUsed], [false, 'not_found', [], undefined])
   assert.equal(several.error?.message, '2 AXButton elements match "Send order". Aim at one by its ref.')
   assert.deepEqual(several.error?.detail, { matches: 2, candidates, offscreen: true }, 'the lines say where they are, and so does the detail')
   assert.deepEqual(a.desktop.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
@@ -1832,7 +2044,7 @@ test('out of view a name stands for one element or none, as in view: several ali
   // Every route that reads the tree answers the same way.
   for (const strategy of ['ax', 'event', 'foreground'] as const) {
     const pinned = await a.router.click(MAIL, { name: 'Send order', role: 'button' }, { strategy })
-    assert.deepEqual([pinned.error?.code, pinned.triedBackends.length, pinned.error?.detail?.matches, pinned.error?.detail?.offscreen], ['not_found', 1, 2, true], strategy)
+    assert.deepEqual([pinned.error?.code, pinned.triedBackends, pinned.error?.detail?.matches, pinned.error?.detail?.offscreen], ['not_found', [], 2, true], strategy)
   }
   assert.equal(a.desktop.of('act').length, 0)
   // A candidate's ref is the way on.
@@ -1848,7 +2060,7 @@ test('out of view a name stands for one element or none, as in view: several ali
   // Two of that name are not one element.
   const c = far(...twins)
   const two = await c.router.click(MAIL, { exactName: 'Send order' })
-  assert.deepEqual([two.ok, two.error?.code, two.triedBackends], [false, 'not_found', ['ax']])
+  assert.deepEqual([two.ok, two.error?.code, two.triedBackends], [false, 'not_found', []])
   assert.equal(two.error?.message, '2 elements are named "Send order". Aim at one by its ref, or narrow by role.')
   assert.deepEqual(two.error?.detail, { matches: 2, truncated: false, candidates, offscreen: true })
   assert.equal(c.desktop.of('act').length, 0)
@@ -7203,10 +7415,24 @@ test('a name that is not one element was never sent, so its postcondition is not
   for (const target of ['Close', { exactName: 'Close' }, { exactName: 'Clos' }]) {
     const t0 = Date.now()
     const result = await session.intent(alice, { window: MAIL, verb: 'click', target, expect })
-    assert.deepEqual([result.ok, result.error?.code, result.triedBackends, 'verification' in result, desktop.acts()], [false, 'not_found', ['ax'], false, []], JSON.stringify(target))
+    assert.deepEqual([result.ok, result.error?.code, result.triedBackends, 'verification' in result, desktop.acts()], [false, 'not_found', [], false, []], JSON.stringify(target))
     assert.equal(result.error?.retryable, undefined)
     assert.ok(Date.now() - t0 < 2000, 'the wait budget of a postcondition is for an act that was sent')
   }
+  // Where a host's gate comes before any read, the name is resolved inside the route. It was still never sent, and
+  // the route says so itself: the check is not made, whatever the refusal carries besides.
+  const bare = setup()
+  bare.desktop.tree = TIMETABLE
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  for (const target of ['Close', { exactName: 'Close' }, { exactName: 'Clos' }]) {
+    const inside = await bare.router.run({ verb: 'click', window: MAIL, target }, { gate: async () => {}, verify })
+    assert.deepEqual([inside.ok, inside.error?.code, inside.triedBackends, 'verification' in inside, checks], [false, 'not_found', ['ax'], false, 0], JSON.stringify(target))
+  }
+  // A miss that a route reports after it looked, with what it found, may have been sent, and is checked as before.
+  bare.desktop.tree = TREE
+  const missed = await bare.router.run({ verb: 'scroll_until', window: MAIL, targetText: 'Sailing 40', strategy: 'event', maxSteps: 1 }, { gate: async () => {}, verify })
+  assert.deepEqual([missed.error?.detail?.reason, checks], ['max_steps', 1])
   // The same target, once it is one element, is checked as before: the exact name is also what expect looks for.
   const one = await session.intent(alice, { window: MAIL, verb: 'click', target: { exactName: 'close' }, expect: { ax: { exists: true }, waitMs: 0 } })
   assert.deepEqual([one.ok, one.verification?.outcome, one.verification?.ref, desktop.acts()], [true, 'verified', 'e12', ['press:ax']])
