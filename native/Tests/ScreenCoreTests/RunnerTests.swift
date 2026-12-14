@@ -126,7 +126,9 @@ final class FakeMac: Platform {
   func elementPid(_ e: String) -> Int32? { owners[e] }
   var apps: [Int32: (app: String, bundle: String)] = [:]
   func appIdentity(pid: Int32) -> (app: String, bundle: String)? { apps[pid] }
-  func focusedPid() -> Int32? { front }
+  /// The app in front cannot be read (a look that is not answered).
+  var frontUnread = false
+  func focusedPid() -> Int32? { frontUnread ? nil : front }
   var frontToBack: [UInt32] = []
   func frontmostWindow(pid: Int32) -> UInt32? {
     frontToBack.compactMap { windows[$0] }.first { $0.pid == pid && $0.onscreen && !$0.minimized }?.id

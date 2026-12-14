@@ -368,6 +368,15 @@ extension Runner {
                        retryable: !clicked, extra: extra)
   }
 
+  /// A look during input that was not answered: the app did not say where its keyboard is. That is not a keyboard
+  /// that moved, so the reply does not say it did. It says how far the input got, and nothing more is sent.
+  static func lookUnanswered(_ w: WindowInfo, _ d: Delivery) -> ScreenError {
+    func some(_ n: Int, _ what: String) -> String { "\(n) \(what)\(n == 1 ? "" : "s")" }
+    let sent = d.typed > 0 ? some(d.typed, "character") : some(d.combosSent, "key combination")
+    return ScreenError(.failed, "\(w.app) did not say which window has its keyboard after \(sent), so the remaining keys were not sent; the keyboard may not have moved, so read the window before sending the rest",
+                       retryable: false, extra: ["reason": "focus_unknown"])
+  }
+
   /// Text that went out and does not show in the one-line field it was meant for. It may have happened somewhere,
   /// so nothing sends it again by another path, and the caller reads the window first. After a paste the reply
   /// names the one route that does not paste, for a field that takes keys and no paste.

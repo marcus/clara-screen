@@ -2050,9 +2050,15 @@ public final class Runner<P: Platform> {
     // mid-sequence. Keep the same foreground allowance for apps that cannot identify their key window.
     func checkContinuation() throws {
       if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
-      if !foreground { try checkKeyWindow(w); return }
+      if !foreground {
+        // A look the app does not answer is not a keyboard that moved. It is told apart here, before the check
+        // that would report both as the window having lost the keyboard.
+        if platform.focusedWindow(pid: w.pid) == nil, keyWindowByLadder(w) == nil { throw Self.lookUnanswered(w, d) }
+        try checkKeyWindow(w); return
+      }
       if w.systemChrome { return }
       let owner = w.bundle == Stacking.openSavePanelBundle ? platform.keyboardFocusPid() : platform.focusedPid()
+      guard let owner else { throw Self.lookUnanswered(w, d) }
       guard owner == w.pid, otherKeyWindow(w) == nil else {
         throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so the remaining keys were not sent",
                           extra: ["reason": "focus_changed"])

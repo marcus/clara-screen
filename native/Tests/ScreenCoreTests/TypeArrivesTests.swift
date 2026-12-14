@@ -191,6 +191,44 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(front?.extra["typed_chars"] as? Int, 8)
   }
 
+  /// A look the app does not answer is not a keyboard that moved: the reply says it could not look, and how far
+  /// the text got.
+  func testALookThatIsNotAnsweredMidwayIsNotReportedAsTheKeyboardLeaving() throws {
+    mac.values["field"] = ""
+    mac.focused = "field"
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      self.mac.values["field", default: ""] += s
+      // From the tenth key on the app is busy: it names no focused window, and the reads behind that fail too.
+      if downs == 10 { self.mac.keyWindow = nil; self.mac.keyFocusReply = .unreadable }
+    }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = String(repeating: "x", count: 40) } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 16)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "Target did not say which window has its keyboard after 16 characters, so the remaining keys were not sent; the keyboard may not have moved, so read the window before sending the rest")
+    XCTAssertEqual(downs, 16)
+    XCTAssertEqual(mac.values["field"]?.count, 16, "the keyboard was where it had been all along")
+    // Between two key combinations.
+    setUp()
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { self.mac.keyWindow = nil } }
+    let keys = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("a b c") } }
+    XCTAssertEqual(keys?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(keys?.extra["combos_sent"] as? Int, 1)
+    XCTAssertTrue(keys?.detail.contains("after 1 key combination,") ?? false, keys?.detail ?? "")
+    // In the foreground, when the app in front cannot be read.
+    setUp()
+    try foregroundLease()
+    downs = 0
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { downs += 1; if downs == 3 { self.mac.frontUnread = true } } }
+    let front = error { try self.act(.type, nil) { $0.text = String(repeating: "x", count: 40); $0.method = .foreground } }
+    XCTAssertEqual(front?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(front?.extra["typed_chars"] as? Int, 8)
+  }
+
   // MARK: 3. focus on the field (pure)
 
   func testFocusIsOnTheFieldWhenTheAppNamesItOrSomethingInsideIt() {
