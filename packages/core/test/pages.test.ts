@@ -23,13 +23,17 @@ const field = (attrs: Record<string, string>, value = '') => ({
   scrollIntoView() { /* already in view */ },
 })
 
-/** A page that is not there: its scripts run here, against these fields. */
-function formPage(fields: ReturnType<typeof field>[]) {
+/** What a page's scripts run against when the page is not there: a document of these fields. */
+function formWorld(fields: ReturnType<typeof field>[]) {
   fields.forEach((f, row) => { f.row = row })
-  const world = {
+  return {
     document: { querySelectorAll: () => fields, querySelector: () => null },
     getComputedStyle: () => ({ visibility: 'visible', display: 'block' }), innerWidth: 800, innerHeight: 600,
   }
+}
+
+/** A connection to a page that is not there: its scripts run here, against that document. */
+function formPage(fields: ReturnType<typeof field>[], world: object = formWorld(fields)) {
   return Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', webSocket: () => { throw new Error('this page has no socket') } }), {
     evaluate: async (expression: string) => runInNewContext(expression, world),
     viewport: async () => ({ width: 800, height: 600, scale: 1 }),
@@ -81,6 +85,69 @@ test('a page read says a credential field holds a value and never copies the val
   assert.deepEqual([(await page.locate({ text: 'Ada Lark' }))?.text, (await page.locate({ text: '08/31' }))?.y], ['Ada Lark', 262])
 })
 
+test('a box that was a password box stays withheld when the page makes it a text box, for the life of its document', async () => {
+  const pass = field({ type: 'password', placeholder: 'Passphrase' }, 'harbour-9-gull')
+  const fields = [field({ placeholder: 'Passenger' }, 'Ada Lark'), pass]
+  // The document's watcher, as a browser gives one: it is told of every change of a type attribute, with the old value.
+  let told: ((changes: { target: object; oldValue: string | null }[]) => void) | undefined
+  const watched: unknown[] = []
+  const world = Object.assign(formWorld(fields), { MutationObserver: class { constructor(tell: typeof told) { told = tell } observe(...what: unknown[]): void { watched.push(...what) } } })
+  const page = formPage(fields, world)
+  const read = async (from = page) => (await from.outline()).text.split('\n')
+  assert.deepEqual(await read(), ['input "Ada Lark" 10,10 200x24', 'input "Passphrase" secure filled 10,40 200x24'])
+
+  // The switch that shows the password. Nothing in the markup marks the box now, and it was read as a password box.
+  pass.type = 'text'
+  assert.deepEqual(await read(), ['input "Ada Lark" 10,10 200x24', 'input "Passphrase" secure filled 10,40 200x24'])
+  // One watcher, on the document, for the type attribute and what it was. (Its options are made in the page's world.)
+  assert.equal(watched[0], world.document)
+  assert.deepEqual(JSON.parse(JSON.stringify(watched.slice(1))), [{ subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true }])
+  assert.equal(await page.locate({ text: 'harbour-9-gull' }), undefined)
+  assert.equal((await page.locate({ name: 'Passphrase' }))?.text, '')
+  assert.equal((await page.outline({ query: 'harbour' })).text, '')
+  // Emptied, it says so. A box that was a text box all along is read as before.
+  pass.value = ''
+  assert.equal((await read())[1], 'input "Passphrase" secure empty 10,40 200x24')
+  assert.equal((await page.locate({ text: 'Ada Lark' }))?.text, 'Ada Lark')
+
+  // A box the page adds, fills and switches between two reads was never read as a password box. The watcher was
+  // told of the switch, so it is withheld all the same. A change from any other type, or on another element, is not one.
+  const late = field({ placeholder: 'Desk word' }, 'quiet-7-tern'), berth = field({ placeholder: 'Berth' }, 'B12')
+  const note = Object.assign(field({}, ''), { tagName: 'DIV', innerText: 'north pier' })
+  fields.push(late, berth, note)
+  fields.forEach((f, row) => { f.row = row })
+  told!([{ target: late, oldValue: 'PassWord' }, { target: berth, oldValue: 'search' }, { target: berth, oldValue: null }, { target: note, oldValue: 'password' }])
+  assert.deepEqual((await read()).slice(2), ['input "Desk word" secure filled 10,70 200x24', 'input "B12" 10,100 200x24', 'div "north pier" 10,130 200x24'])
+  assert.equal(watched.length, 2, 'the watcher is set once for a document, however often it is read')
+
+  // What is kept is kept with the document: a second connection to the page, as the next one-shot command makes,
+  // withholds the same boxes, and adds no second watcher.
+  const second = formPage(fields, world)
+  assert.deepEqual((await read(second)).slice(1, 3), ['input "Passphrase" secure empty 10,40 200x24', 'input "Desk word" secure filled 10,70 200x24'])
+  assert.equal(await second.locate({ text: 'quiet-7-tern' }), undefined)
+  assert.equal(watched.length, 2)
+  // And it cannot be taken back: a page script that finds what is kept can neither drop it nor empty it.
+  const meddled = runInNewContext(`(() => {
+    const key = Symbol.for('clara-screen.credential-fields'), kept = document[key];
+    try { delete document[key] } catch (_) {}
+    try { document[key] = null } catch (_) {}
+    try { kept.has = () => false } catch (_) {}
+    return [document[key] === kept, Object.isFrozen(kept), Object.keys(kept).sort().join()];
+  })()`, world)
+  assert.deepEqual([...meddled], [true, true, 'has,see'], 'what is kept can be added to and asked, and nothing else')
+  assert.equal((await read())[2], 'input "Desk word" secure filled 10,70 200x24')
+
+  // Another document starts with nothing kept: a box that was switched before the first read is not known to have
+  // been a password box, and prints as the screen shows it. Read once as a password box, it is known from then on.
+  const shown = field({ placeholder: 'Passphrase' }, 'harbour-9-gull')
+  const other = formPage([shown])
+  assert.deepEqual((await other.outline()).text, 'input "harbour-9-gull" 10,10 200x24')
+  shown.type = 'password'
+  assert.deepEqual((await other.outline()).text, 'input "Passphrase" secure filled 10,10 200x24')
+  shown.type = 'text'
+  assert.deepEqual((await other.outline()).text, 'input "Passphrase" secure filled 10,10 200x24')
+})
+
 test('a real page keeps a typed passphrase, one-time code and card number out of the outline and out of a search by name', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
@@ -114,9 +181,41 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
       assert.equal((await session.intent(agent, { verb: 'click', window, target: secret, strategy: 'cdp' })).error?.code, 'not_found', `${secret} names no element`)
     }
     assert.equal((await page.locate({ selector: '#pass' }))?.text, '')
-    // Showing the passphrase as text on screen does not make it readable here: the page still marks the field.
-    await page.evaluate('(() => { const e = document.getElementById("pass"); e.autocomplete = "current-password"; e.type = "text" })()')
+
+    // A switch that shows the passphrase makes the box a text box, which this page marks in no way. It was a
+    // password box when the page was read, so it stays withheld: in the outline, from a search and from a click.
+    await page.evaluate('document.getElementById("pass").type = "text"')
+    assert.equal(await page.evaluate('document.getElementById("pass").type'), 'text')
     assert.match((await session.ax(agent, { window, query: 'Passphrase' })).text, /^input "Passphrase" secure filled /)
+    assert.equal((await session.ax(agent, { window, query: typed.pass })).text, '')
+    assert.equal(await page.locate({ text: typed.pass }), undefined)
+    assert.equal((await session.intent(agent, { verb: 'click', window, target: typed.pass, strategy: 'cdp' })).error?.code, 'not_found')
+    assert.equal((await page.locate({ selector: '#pass' }))?.text, '')
+    // A box the page adds, fills and switches between two reads was never read as a password box. The browser told
+    // the watcher of the switch, and it is withheld all the same. One that was a text box all along prints.
+    await page.evaluate(`(() => {
+      const add = (id, type, placeholder, value) => { const e = document.createElement('input'); Object.assign(e, { id, type, placeholder }); document.forms[0].append(e); e.value = value; return e }
+      add('late', 'password', 'Desk word', 'quiet-7-tern').type = 'text'
+      add('berth', 'text', 'Berth', 'B12')
+    })()`)
+    const later = (await session.ax(agent, { window })).text.split('\n').map(line => line.replace(/ \d+,\d+ \d+x\d+$/, ''))
+    assert.deepEqual([later[1], ...later.slice(-2)], ['input "Passphrase" secure filled', 'input "Desk word" secure filled', 'input "B12"'])
+    // A second connection to the same page, as the next one-shot command makes, withholds the same boxes, and
+    // the page cannot take back what is kept.
+    const second = new CdpBackend({ wsUrl: page.wsUrl })
+    try {
+      const again = (await second.outline()).text
+      assert.ok(!again.includes(typed.pass) && !again.includes('quiet-7-tern'), again)
+      assert.equal(await second.locate({ text: typed.pass }), undefined)
+    } finally { second.close() }
+    await page.evaluate(`(() => { const key = Symbol.for('clara-screen.credential-fields'); try { delete document[key] } catch (_) {} try { document[key] = null } catch (_) {} const e = document.getElementById('pass'); e.type = 'password'; e.type = 'search' })()`)
+    assert.match((await session.ax(agent, { window, query: 'Passphrase' })).text, /^input "Passphrase" secure filled /)
+
+    // A new document, which nobody has read: the owner types and shows the passphrase before the first read. Nothing
+    // says that this text box was a password box, so it prints as the screen shows it.
+    const unread = await chrome.open(`<!doctype html><title>Ferry booking</title><form><input id="pass" type="password" placeholder="Passphrase"></form>`)
+    await unread.send('Runtime.evaluate', { expression: `(() => { const e = document.getElementById('pass'); e.value = 'harbour-9-gull'; e.type = 'text' })()` })
+    assert.match((await unread.outline()).text, /^input "harbour-9-gull" /)
   } finally {
     await chrome.stop()
   }

@@ -205,8 +205,31 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
  * A field whose value is a credential: a password box, or a field the page marks (autocomplete) for a current or new
  * password, a one-time code, a card number or a card security code. A page script says that such a field holds a
  * value and never copies the value out, however the field is shown on screen.
+ *
+ * A switch that shows the password makes a password box a text box, and nothing in the markup then says what it
+ * holds. So a box that was a password box stays a credential field for the life of its document: each read notes the
+ * password boxes it finds, and from the first read on a watcher notes every box whose type stops being `password`.
+ * What is noted is kept with the document, under a key of this tool's own, and can be added to but not taken from:
+ * the next connection to the page finds it, and the page's own switch, or a redraw of the form, does not undo it. A
+ * box that was switched before the first read is not known to have been one.
+ *
+ * Evaluates to the test for one element. Run it once for each read, in the document that is read.
  */
-const SECRET_FIELD = `(e => e.type === 'password' || /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''))`
+const SECRET_FIELD = `(() => {
+  const key = Symbol.for('clara-screen.credential-fields');
+  let kept = document[key];
+  if (!kept) {
+    const apply = Reflect.apply, has = WeakSet.prototype.has, add = WeakSet.prototype.add, seen = new WeakSet();
+    kept = Object.freeze({ see: e => { apply(add, seen, [e]); }, has: e => apply(has, seen, [e]) });
+    try {
+      Object.defineProperty(document, key, { value: kept });
+      new MutationObserver(changes => { for (const c of changes) if (/^password$/i.test(c.oldValue || '') && /^input$/i.test(c.target.tagName)) kept.see(c.target); })
+        .observe(document, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
+    } catch (_) { /* a document that takes no new property, or has nothing to watch with, is read by what this read finds */ }
+  }
+  for (const e of document.querySelectorAll('input')) if (e.type === 'password') kept.see(e);
+  return e => kept.has(e) || e.type === 'password' || /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || '');
+})()`
 
 /** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
 const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit]', link: 'a,[role=link]', textfield: 'input,textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
