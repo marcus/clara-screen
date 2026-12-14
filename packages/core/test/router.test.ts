@@ -725,6 +725,9 @@ test('a page with no native window answers to the rule on the browser that serve
     for (const config of [{}, { bundles: { [HARBOR]: 'drive' } }] as PolicyConfig[]) {
       const open = unboundPage(config)
       assert.deepEqual((await open.session.windows(alice)).map(w => [w.window, w.bundle, w.title, w.detail]), [[-1, HARBOR, 'Board', undefined]])
+      // Found by the app that serves it, and by what every page is called. It is no longer found as "chromium", which it is not.
+      const found = async (app: string) => (await open.session.windows(alice, { app })).map(w => w.window)
+      assert.deepEqual([await found('harbor'), await found(HARBOR.toUpperCase()), await found('cdp page'), await found('chromium')], [[-1], [-1], [-1], []])
       assert.deepEqual(await pageTools(open.session, open.window, dir), all('ok'))
       assert.deepEqual(open.log, sent)
     }
@@ -778,6 +781,7 @@ test('a page whose browser cannot be named is held to the strictest rule a Chrom
     assert.deepEqual(await listed(before), ['org.chromium.Chromium'])
     assert.deepEqual(await pageTools(before.session, before.window, dir), all('ok'))
     assert.deepEqual((await before.session.windows(alice))[0]!.detail, { heldAs: 'org.chromium.Chromium', unidentified: 'the endpoint is on another machine' })
+    assert.deepEqual([(await before.session.windows(alice, { app: 'chromium' })).length, (await before.session.windows(alice, { app: 'cdp page' })).length], [1, 1], 'found by the id it is held as, and as a page')
     // Rules on apps that are not browsers do not reach it, and a browser left on drive relaxes nothing.
     const unrelated = unboundPage({ bundles: { 'com.apple.Mail': 'hidden', 'com.google.Chrome': 'drive' } }, remote)
     assert.deepEqual(await listed(unrelated), ['org.chromium.Chromium'])
