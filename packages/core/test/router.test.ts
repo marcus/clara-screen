@@ -876,6 +876,35 @@ test('a crop with less than a point inside the window is refused with its size, 
   await session.close()
 })
 
+test('a crop read off a picture that cannot be used is refused before anyone is asked to allow the look, and a rule that denies still answers first', async () => {
+  const effects = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'act.background': 'allow', 'act.foreground': 'deny', 'act.sensitive': 'deny' } as const
+  const asked: ApprovalRequest[] = []
+  const { session, desktop } = sessionFor({
+    config: { defaultProfile: 'asks', callers: { 'agent-b': 'blind' }, profiles: { asks: { name: 'asks', effects: { ...effects, 'observe.pixels': 'prompt' } }, blind: { name: 'blind', effects: { ...effects, 'observe.pixels': 'deny' } } } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } },
+  })
+  const whole = await session.look(alice, { window: MAIL })
+  const other = await session.look(alice, { window: NOTES })
+  assert.equal(asked.length, 2)
+  const crop = (who: Caller, shot: string, x = 0, width = 100) => session.look(who, { window: MAIL, crop: { shot, x, y: 0, width, height: 100 } })
+  await assert.rejects(crop(alice, 'shot_nope'), refusal('no_shot'))
+  await assert.rejects(crop(alice, whole.shot, 1600), refusal('bad_point'))
+  await assert.rejects(crop(alice, other.shot), refusal('bad_point'))
+  await assert.rejects(crop(alice, whole.shot, 0, 1), refusal('bad_request'))
+  desktop.windows[0] = { ...desktop.windows[0], frame: { x: 0, y: 0, width: 900, height: 600 } }
+  desktop.emit({ event: 'window_changed', window: MAIL, generation: 2 })
+  await assert.rejects(crop(alice, whole.shot), refusal('stale_shot'))
+  assert.equal(asked.length, 2, 'no question for a look that could not be taken')
+  // Whoever may not look is told that, whatever the crop says.
+  await assert.rejects(crop(bob, 'shot_nope'), refusal('policy_denied'))
+  await assert.rejects(crop(bob, whole.shot), refusal('policy_denied'))
+  // A crop that can be taken is asked about once, and taken.
+  const again = await session.look(alice, { window: MAIL })
+  const zoom = await crop(alice, again.shot)
+  assert.deepEqual([asked.length, zoom.crop?.requested], [4, { x: 0, y: 0, width: 50, height: 50 }])
+  await session.close()
+})
+
 // Session: many agents
 
 test('two agents drive two windows at the same time without waiting for each other', async () => {
