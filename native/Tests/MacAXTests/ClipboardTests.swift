@@ -365,6 +365,50 @@ final class ClipboardTests: XCTestCase {
     XCTAssertEqual(inside, 1)
   }
 
+  // Another process writes the board in two steps: it clears it, and then it puts what was copied. A paste that
+  // saved the board between the two took the empty board for the owner's and put that back over the copy. Here the
+  // second step comes while the paste waits for it, or at the latest while it pastes.
+  func testAPasteThatStartsWhileAnotherIsStillWritingKeepsWhatWasCopied() throws {
+    try withBoard { board in
+      var copied = 0, put = true
+      let finish = {
+        guard !put else { return }
+        put = true
+        XCTAssertTrue(board.setString("copied \(copied)", forType: .string))
+      }
+      let clipboard = Clipboard(on: board, whileEmpty: finish)
+      // Twice: on a board this process has not written, and on one that its own restore left a moment ago. That
+      // restore owns the board until the other's clear, and no longer.
+      for round in 1...2 {
+        board.clearContents()   // the other's first step
+        (copied, put) = (round, false)
+        let paste = try clipboard.paste("staged \(round)") { finish(); return nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+        XCTAssertEqual(board.string(forType: .string), "copied \(round)", "round \(round)")
+      }
+    }
+  }
+
+  // A board that holds nothing and gets nothing is empty, and is saved as that after a moment. The next paste does
+  // not wait again: the board is as this process's own restore left it, so nobody is in the middle of writing it.
+  func testABoardThatStaysEmptyIsWaitedForAMomentAndOnce() throws {
+    try withBoard { board in
+      var waits = 0
+      let clipboard = Clipboard(on: board, whileEmpty: {
+        waits += 1
+        Thread.sleep(forTimeInterval: Clipboard.moment / 5)
+      })
+      XCTAssertEqual(try clipboard.paste("staged") { nil }.get().restoration, .restored)
+      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
+      XCTAssertGreaterThanOrEqual(waits, 1, "a board with nothing on it gets a second look")
+      XCTAssertLessThanOrEqual(waits, 6, "and looks for a moment at most")
+      let first = waits
+      XCTAssertEqual(try clipboard.paste("again") { nil }.get().restoration, .restored)
+      XCTAssertEqual(waits, first, "nobody has cleared the board since this process restored it")
+      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
+    }
+  }
+
   // A Copy that this thread sent changed the board. When it is not put back (the board changed again), the act
   // still says so, also when the count cannot be read by then.
   func testAnActReportsItsOwnCopyWhenItCannotLookAtTheCount() throws {
