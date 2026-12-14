@@ -729,15 +729,26 @@ const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record<string
 
 const given = (args: Args, key: string): boolean => args[key] !== undefined && args[key] !== null
 
+/** What the helper and the router use for a key that is left out. */
+const DEFAULTS: Readonly<Record<string, unknown>> = { button: 'left', count: 1, unit: 'line', dx: 0, dy: 0, direction: 'down' }
+/**
+ * Whether a key is at a value that asks for nothing: false, a string or a list with nothing in it, or the default.
+ * A client that writes out every key of a tool sends these for the ones a call does not use.
+ */
+const idle = (args: Args, key: string): boolean => {
+  const value = args[key]
+  return value === false || value === '' || (Array.isArray(value) && !value.length) || value === DEFAULTS[key]
+}
+
 /**
  * Refuses a key the tool takes and this kind of call does not read, and says which kinds do. Dropped, it does
  * something else than was asked: `name` beside `act: "type"` aims at nothing, and the text goes to whatever has
- * the focus.
+ * the focus. One that asks for nothing is let through as it always was: nothing was lost by dropping it.
  */
 function kindKeys(tool: string, kind: string, args: Args): void {
   const { by, takes, meant } = KINDS[tool]!
   const reads = takes[kind]!, some = Object.values(takes).flat()
-  const stray = Object.keys(args).filter(key => given(args, key) && some.includes(key) && !reads.includes(key))
+  const stray = Object.keys(args).filter(key => given(args, key) && !idle(args, key) && some.includes(key) && !reads.includes(key))
   if (!stray.length) return
   const suggestions: Record<string, string> = {}
   const named = stray.map(key => {
@@ -758,11 +769,15 @@ function kindKeys(tool: string, kind: string, args: Args): void {
  */
 function actNeeds(args: Args): void {
   const kind = args.act as ActKind, has = (key: string): boolean => given(args, key)
-  // Beside keys the helper reads neither, so a modifier given apart was dropped and the bare key sent.
-  if (kind === 'keys' && has('keys') && has('text')) throw bad('keys takes keys, or one key as text, not both')
-  if (kind === 'keys' && has('keys') && has('mods')) throw bad('mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
-  // No keys at all is nothing to send, to the helper or to a page: a page was sent one key with no name.
-  if (kind === 'keys' && has('keys') && !(typeof args.keys === 'string' ? args.keys.trim() : (args.keys as unknown[]).length)) throw bad('keys needs keys')
+  if (kind === 'keys' && has('keys')) {
+    // Beside keys the helper reads neither, so a modifier given apart was dropped and the bare key sent.
+    if (has('text') && !idle(args, 'text')) throw bad('keys takes keys, or one key as text, not both')
+    if (has('mods') && !idle(args, 'mods')) throw bad('mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
+    // Nothing in keys, or in one of them, is no key, to the helper or to a page: the helper passed over an empty
+    // one and a page was sent a key with no name.
+    const keys = [args.keys].flat() as string[], empty = keys.indexOf('')
+    if (!keys.length || empty >= 0) throw bad(keys.length < 2 ? 'keys needs keys' : `keys[${empty}] is empty. Each is a key or a combination, as "return" or "cmd+s"`)
+  }
   if (args.method === 'cdp' || Number(args.window) < 0) return
   const needs = (met: boolean, message: string): void => { if (!met) throw bad(message) }
   switch (kind) {
@@ -875,7 +890,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
       // One string is a list of one, for the helper and a page alike. The helper reads a string itself and a page
       // pressed it letter by letter. It is not split here: how a written sequence divides is the helper's to say.
-      if (typeof picked.keys === 'string') picked.keys = [picked.keys]
+      if (args.act === 'keys' && typeof picked.keys === 'string') picked.keys = [picked.keys]
       for (const key of ['target', 'to']) if (picked[key] !== undefined) picked[key] = actTargetOf(picked[key], key)
       if (picked.path !== undefined) {
         if (!Array.isArray(picked.path)) throw bad('path is a list of targets')

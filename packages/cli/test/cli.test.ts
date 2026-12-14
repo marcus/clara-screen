@@ -2014,12 +2014,14 @@ test('a batch checks the keys of every step before step one: a typo in a later s
 /**
  * What each kind of act, verb of an intent and action of the clipboard reads, as calls that work. `always` is what
  * every kind takes, the `calls` of a kind use every key it reads between them, and `value` has one for each key that
- * only some kinds read. A key of the tool that a kind does not read is refused for it.
+ * only some kinds read. A key of the tool that a kind does not read is refused for it, unless it is at a value that
+ * asks for nothing: `idle` has those, as a client that writes every key out sends them.
  */
-const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; calls: Record<string, Record<string, unknown>[]> }> = {
+const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; idle: Record<string, unknown[]>; calls: Record<string, Record<string, unknown>[]> }> = {
   desktop_act: {
     by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation'], base: { window: 11, sensitive: false, generation: 1 },
-    value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 0, dy: 3, unit: 'line', confirm: true },
+    value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 2, dy: 3, unit: 'pixel', confirm: true },
+    idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false] },
     calls: {
       press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }],
       click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }],
@@ -2034,7 +2036,8 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
   },
   desktop_intent: {
     by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'roi', 'trace', 'noProgress', 'expect'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 } },
-    value: { target: 'Save', from: 'point:4,5', to: 'point:40,50', text: 'Hello', path: ['File', 'Export'], targetText: 'Sailing 9', container: 'ref:e3', button: 'right', count: 1, submit: true, direction: 'up', maxSteps: 1, step: 3 },
+    value: { target: 'Save', from: 'point:4,5', to: 'point:40,50', text: 'Hello', path: ['File', 'Export'], targetText: 'Sailing 9', container: 'ref:e3', button: 'right', count: 2, submit: true, direction: 'up', maxSteps: 1, step: 3 },
+    idle: { target: [''], from: [''], to: [''], container: [''], text: [''], path: [[], ''], targetText: [''], button: ['left'], count: [1], submit: [false], direction: ['down'] },
     calls: {
       click: [{ target: 'Save', button: 'right', count: 1 }, {}],
       drag: [{ from: 'point:4,5', to: 'point:40,50' }],
@@ -2046,11 +2049,12 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
   desktop_clipboard: {
     by: 'action', always: ['action'], base: {},
     value: { text: 'sample', window: 11, includeTypes: true },
+    idle: { text: [''], includeTypes: [false] },
     calls: { read: [{ includeTypes: true }, {}], write: [{ text: 'sample' }], copy: [{ window: 11, includeTypes: true }] },
   },
 }
 
-for (const [tool, { by, always, base, value, calls }] of Object.entries(KINDS)) test(`${tool} takes for each ${by} the keys that one reads, and refuses the tool's other keys instead of dropping them`, async () => {
+for (const [tool, { by, always, base, value, idle, calls }] of Object.entries(KINDS)) test(`${tool} takes for each ${by} the keys that one reads, and refuses the tool's other keys instead of dropping them`, async () => {
   const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
   const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties)
   // Every key of the tool is placed: one that is in neither list would be taken for every kind without a decision.
@@ -2073,6 +2077,13 @@ for (const [tool, { by, always, base, value, calls }] of Object.entries(KINDS)) 
       assert.deepEqual(refused.detail?.unknown, [key])
     }
     assert.deepEqual([helper.calls.length, rt.session.leases.all()], [heard, []], `${by} ${kind}: nothing was asked of the desktop`)
+    // At a value that asks for nothing the same key is not refused, alone or beside every other: a batch of such
+    // calls is checked through to its last step, the one that cannot run.
+    const unread = Object.entries(idle).filter(([key]) => !reads.has(key))
+    const filled = [...unread.flatMap(([key, values]) => values.map(v => ({ [key]: v }))), Object.fromEntries(unread.map(([key, values]) => [key, values[0]]))]
+    const steps = filled.map(extra => ({ tool, args: { ...base, [by]: kind, ...list[0], ...extra } }))
+    assert.equal((await refusal(callTool(rt, 'desktop_batch', { steps: [...steps, { tool: 'desktop_act', args: { act: 'type', window: 11 } }] }))).message, `steps[${steps.length}]: type needs text`, `${by} ${kind}`)
+    assert.deepEqual([helper.calls.length, rt.session.leases.all()], [heard, []])
   }
   await rt.session.close()
 })
@@ -2108,6 +2119,49 @@ test('the reported case is refused on every surface: a name beside a type is not
   // A key given as null or left undefined is not given, as everywhere else.
   await callTool(rt, 'desktop_act', { act: 'type', window: 11, text: 'Harbour', name: null, to: undefined })
   assert.deepEqual(helper.of('act').map(a => [a.act, a.text, 'name' in a]), [['type', 'Harbour', false]])
+  await rt.session.close()
+})
+
+test('a key of another kind at a value that asks for nothing is let through: a client that writes every key out is not refused', async () => {
+  const { helper, rt } = await runtime(noApps)
+  // False, nothing in a string or a list, and the default. Each ran before the kinds were checked, and the helper is
+  // sent what it was sent then.
+  const filled: Record<string, unknown>[] = [
+    { act: 'click', window: 11, target: 'ref:e3', confirm: false },
+    { act: 'type', window: 11, text: 'Harbour', button: 'left', count: 1 },
+    { act: 'keys', window: 11, keys: ['cmd+s'], mods: [], text: '' },
+    { act: 'press', window: 11, target: 'ref:e3', text: '', keys: [], name: '', path: [], dx: 0, dy: 0, unit: 'line', confirm: false },
+    { act: 'focus', window: 11, target: 'ref:e3', keys: '', mods: [], button: 'left', count: 1 },
+  ]
+  for (const call of filled) await callTool(rt, 'desktop_act', call)
+  assert.deepEqual(helper.of('act').map(({ lease, hidden_bundles, ...sent }) => sent), filled.map(call => ({ ...call, ...(call.target ? { target: { ref: 'e3' } } : {}) })))
+  const click = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', submit: false, text: '', path: [], targetText: '', direction: 'down' }) as { ok: boolean; backendUsed?: string }
+  assert.deepEqual([click.ok, click.backendUsed], [true, 'ax'])
+  // In a later step of a batch it no longer stops the batch before step one.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_act', args: { act: 'click', window: 11, target: 'ref:e3', confirm: false } }] }) as { ok: boolean; completed: number }
+  assert.deepEqual([batch.ok, batch.completed], [true, 2])
+  // From the command line the tool is asked, and only the missing helper stops it.
+  const cli = await run(...OFF, 'act', 'type', '--window', '11', '--text', 'Harbour', '--count', '1', '--button', 'left', '--compact')
+  assert.deepEqual([cli.code, cli.json.error.code], [1, 'unavailable'])
+  // What a kind reads is as it was: no text is still a text to set, and clears the field.
+  helper.calls = []
+  await callTool(rt, 'desktop_act', { act: 'set_value', window: 11, target: 'ref:e3', text: '' })
+  assert.deepEqual(helper.of('act').map(a => [a.act, a.text]), [['set_value', '']])
+  // One step from such a value the key asks for something, and is refused as before.
+  await rt.session.release(rt.caller, 11)
+  helper.calls = []
+  const asks: [tool: string, call: Record<string, unknown>, key: string][] = [
+    ['desktop_act', { act: 'click', target: 'ref:e3', confirm: true }, 'confirm'], ['desktop_act', { act: 'type', text: 'Harbour', button: 'right' }, 'button'],
+    ['desktop_act', { act: 'type', text: 'Harbour', count: 2 }, 'count'], ['desktop_act', { act: 'click', target: 'ref:e3', dx: 1 }, 'dx'],
+    ['desktop_act', { act: 'click', target: 'ref:e3', unit: 'pixel' }, 'unit'], ['desktop_act', { act: 'click', target: 'ref:e3', text: ' ' }, 'text'],
+    ['desktop_act', { act: 'click', target: 'ref:e3', keys: [''] }, 'keys'], ['desktop_intent', { verb: 'click', target: 'Save', submit: true }, 'submit'],
+    ['desktop_intent', { verb: 'click', target: 'Save', direction: 'up' }, 'direction'], ['desktop_intent', { verb: 'click', target: 'Save', maxSteps: 40 }, 'maxSteps'],
+    ['desktop_clipboard', { action: 'write', text: 'sample', includeTypes: true }, 'includeTypes'],
+  ]
+  for (const [tool, call, key] of asks) assert.deepEqual((await refusal(callTool(rt, tool, { ...(tool === 'desktop_clipboard' ? {} : { window: 11 }), ...call }))).detail?.unknown, [key], JSON.stringify(call))
+  assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
+  // The clipboard's own rule is still its own, in its own words.
+  assert.match((await refusal(callTool(rt, 'desktop_clipboard', { action: 'write', text: 'sample', includeTypes: false }))).message, /^Clipboard needs read, write with text, or copy with a native window\./)
   await rt.session.close()
 })
 
@@ -2236,13 +2290,27 @@ test('keys given as one string is a list of one on both routes: never pressed le
   helper.calls = []
   const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: 11, keys: 'cmd+s' } }, { tool: 'desktop_act', args: { act: 'keys', window: page, keys: 'Enter' } }] }) as { ok: boolean; completed: number }
   assert.deepEqual([batch.ok, batch.completed, helper.of('act').map(a => a.keys), pressed], [true, 2, [['cmd+s']], ['Enter']])
-  // No keys is no keys, however it is written and wherever it goes, and what goes beside keys is the same for a string.
+  // No keys is no keys, however it is written and wherever it goes. An item with nothing in it is no key either:
+  // the helper passed over it, and a page was sent a key with no name.
   helper.calls = []
-  for (const window of [11, page]) for (const keys of ['', '  ', []]) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window, keys }))).message, 'keys needs keys', `${window}: ${JSON.stringify(keys)}`)
-  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, method: 'cdp', keys: '' }))).message, 'keys needs keys')
+  pressed.length = 0
+  const empty = (at: number) => `keys[${at}] is empty. Each is a key or a combination, as "return" or "cmd+s"`
+  for (const window of [11, page]) {
+    for (const keys of ['', [], ['']]) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window, keys }))).message, 'keys needs keys', `${window}: ${JSON.stringify(keys)}`)
+    assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window, keys: ['cmd+s', ''] }))).message, empty(1))
+    assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window, keys: ['', 'Enter', ''] }))).message, empty(0))
+  }
+  for (const [keys, message] of [['', 'keys needs keys'], [['Enter', ''], empty(1)]] as const) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, method: 'cdp', keys }))).message, message)
+  // A batch knows before its first step, so the keys before the empty one are not pressed either.
+  assert.equal((await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: page, keys: 'Enter' } }, { tool: 'desktop_act', args: { act: 'keys', window: page, keys: ['Tab', ''] } }] }))).message, `steps[1]: ${empty(1)}`)
+  // Blank is nothing to the helper, which divides what is written at its spaces. To a page it names the space bar.
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: '  ' }))).message, 'keys needs keys')
+  // What goes beside keys is the same for a string.
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: 's', mods: ['cmd'] }))).message, 'mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, target: 'ref:e3', keys: 'cmd+s' }))).message.split('.')[0], 'act click does not take keys (keys takes it)')
-  assert.deepEqual([helper.of('act'), pressed], [[], ['Enter']])
+  assert.deepEqual([helper.of('act'), pressed], [[], []])
+  await callTool(rt, 'desktop_act', { act: 'keys', window: page, keys: ' ' })
+  assert.deepEqual(pressed, [' '])
   await rt.session.close()
 })
 
