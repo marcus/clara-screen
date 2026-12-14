@@ -3238,6 +3238,8 @@ export class DesktopSession {
     let ahead: { refused?: unknown } | undefined
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
+      // For the look after a submit: a closed window by the same list as an expect's, and the owner's own input.
+      windowGone: () => this.goneFromOwner(info), ownerActive: () => this.userActive(),
       pageFrame: () => this.pageFrame(caller, info),
       scrolled: () => { for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
       // A name is looked up before a route is asked for, so the tree is read before the first gate. A guarded
