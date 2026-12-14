@@ -196,7 +196,7 @@ final class Helper {
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "watch_launch": true]]
+                             "watch_launch": true, "set_value_keys": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a

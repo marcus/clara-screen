@@ -74,11 +74,19 @@ const blockedByOf = (raw: unknown): BlockedBy | undefined => {
   return Object.keys(out).length ? out : undefined
 }
 
+/** The field a written value went into instead of the one it was sent to: its role and label, never what is in it. */
+function landedInOf(raw: unknown): { role: string; label: string } | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const { role, label } = raw as Record<string, unknown>
+  return typeof role === 'string' && typeof label === 'string' ? { role, label } : undefined
+}
+
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
 export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const helperCode = String(message.error ?? 'failed')
   const code = (HELPER_CODES.has(helperCode) ? helperCode : 'unavailable') as ScreenErrorCode
   const blockedBy = blockedByOf(message.blocked_by)
+  const landedIn = landedInOf(message.landed_in)
   const text = typeof message.detail === 'string' ? message.detail : message.detail !== undefined ? JSON.stringify(message.detail) : `Clara Screen refused (${helperCode})`
   return new ScreenRefusal(code, text, {
     ...(typeof message.retryable === 'boolean' ? { retryable: message.retryable } : {}),
@@ -96,6 +104,8 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.actual_length === 'number' ? { actualLength: message.actual_length } : {}),
       ...(typeof message.typed_length === 'number' ? { typedLength: message.typed_length } : {}),
       ...(message.focus_click === true ? { focusClick: true } : {}),
+      ...(message.focus_press === true ? { focusPress: true } : {}),
+      ...(landedIn ? { landedIn } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(typeof message.window === 'number' ? { window: message.window } : {}),
       ...(message.frame && typeof message.frame === 'object' ? { frame: frameOf(message.frame) } : {}),

@@ -1,0 +1,763 @@
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+/// set_value: the ways a value goes into a field, and the read of the field that was aimed at, which decides the
+/// answer. All strings are synthetic.
+final class ValueWriteTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["field"] = NodeInfo(role: "AXTextField", label: "Cabin note", value: "", actions: ["AXPress"], frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+    mac.nodes["other"] = NodeInfo(role: "AXTextField", label: "Name", value: "", actions: ["AXPress"], frame: CGRect(x: 150, y: 120, width: 200, height: 24))
+    mac.nodes["area"] = NodeInfo(role: "AXTextArea", label: "Notes", value: "", frame: CGRect(x: 150, y: 260, width: 300, height: 120))
+    mac.nodes["pw"] = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Passphrase", actions: ["AXPress"], frame: CGRect(x: 150, y: 160, width: 200, height: 24))
+    mac.nodes["seats"] = NodeInfo(role: "AXIncrementor", label: "Seats", value: "", actions: ["AXIncrement", "AXDecrement"], frame: CGRect(x: 380, y: 200, width: 80, height: 24))
+    mac.nodes["volume"] = NodeInfo(role: "AXSlider", label: "Volume", value: "", actions: ["AXIncrement", "AXDecrement"], frame: CGRect(x: 380, y: 240, width: 160, height: 20))
+    mac.nodes["aisle"] = NodeInfo(role: "AXCheckBox", label: "Aisle", value: "", actions: ["AXPress"], frame: CGRect(x: 380, y: 280, width: 20, height: 20))
+    leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(60)))
+  }
+
+  private func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
+    return try runner.act(a)
+  }
+  private func set(_ e: String, _ text: String, _ method: InputMethod = .auto, confirm: Bool = false) throws -> JSON {
+    try act(.setValue, ref(e)) { $0.text = text; $0.method = method; $0.confirm = confirm }
+  }
+  private func ref(_ e: String) -> Target {
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    return .ref(runner.refs.ref(for: e, window: 7))
+  }
+  private func error(_ f: () throws -> Any) -> ScreenError? {
+    do { _ = try f(); return nil } catch { return error as? ScreenError }
+  }
+  private func foregroundLease() throws {
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+  }
+  private func selectAllInTheMenu() { mac.menu = [(MenuShortcut(char: "A"), "Edit > Select All")] }
+
+  /// An app that takes key events in whatever element `keyboard` names. A character is added to what that element
+  /// holds, or replaces all of it right after a Select All (the menu item, or the key itself); Delete empties a
+  /// selection.
+  private func keysLand(in keyboard: @escaping () -> String?) {
+    var seen = 0, selected = false
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let field = keyboard() else { return }
+      if self.mac.menuPresses > seen { selected = true; seen = self.mac.menuPresses }
+      if k.flags.contains(.maskCommand) { if k.keyCode == 0 { selected = true }; return }
+      if k.keyCode == 51 { if selected { self.mac.values[field] = "" }; selected = false; return }
+      guard let s = k.unicode else { return }
+      self.mac.values[field] = (selected ? "" : self.mac.values[field, default: ""]) + s
+      selected = false
+    }
+  }
+  private var keysPosted: String {
+    mac.posted.compactMap { e -> String? in if case .key(let k) = e, k.down { return k.unicode }; return nil }.joined()
+  }
+  private var writes: [String] {
+    mac.log.filter { $0.hasPrefix("set ") || $0.hasPrefix("set-other ") || $0.hasPrefix("replace-selection ") || $0.hasPrefix("paste ") || $0.hasSuffix(" AXPress") || $0.hasPrefix("menu ") }
+  }
+
+  /// A page in a WebKit window: its fields are in web content, a press moves the page's focus to a field, and a
+  /// value written to any field lands in the one that has that focus.
+  private func page(focus: String?, pressMoves: Bool = true) {
+    mac.webArea = ["field", "other", "pw", "seats", "area"]
+    mac.elementWindows = ["field": 7, "other": 7, "pw": 7, "seats": 7, "area": 7]
+    mac.focused = focus
+    if let focus { mac.states[focus] = AXState(focused: true) }
+    if pressMoves {
+      mac.onPress = { [unowned self] e in
+        if let was = self.mac.focused { self.mac.states[was] = AXState() }
+        self.mac.focused = e
+        self.mac.states[e] = AXState(focused: true)
+      }
+    }
+    mac.writesLandIn = { [unowned self] _ in self.mac.focused }
+  }
+
+  // MARK: 1. what the field says afterwards (pure)
+
+  func testAValueIsTheSameAsTextAsAStateOrAsANumberByRole() {
+    XCTAssertTrue(ValueMatch.same("one\r\ntwo", "one\ntwo", role: "AXTextArea"), "line ends are a field's own")
+    XCTAssertFalse(ValueMatch.same("Pier 9", "pier 9", role: "AXTextField"))
+    XCTAssertFalse(ValueMatch.same("5", "5.0", role: "AXTextField"), "text is compared as text")
+    XCTAssertTrue(ValueMatch.same("5", "5.0", role: "AXIncrementor"))
+    XCTAssertTrue(ValueMatch.same(" 0.50", "0.5", role: "AXSlider"))
+    XCTAssertFalse(ValueMatch.same("", "0", role: "AXSlider"), "an empty control is not at zero")
+    XCTAssertFalse(ValueMatch.same("5", "6", role: "AXIncrementor"))
+    XCTAssertTrue(ValueMatch.same("true", "1", role: "AXCheckBox"))
+    XCTAssertTrue(ValueMatch.same("off", "0", role: "AXButton", subrole: "AXSwitch"))
+    XCTAssertFalse(ValueMatch.same("on", "0", role: "AXCheckBox"))
+    XCTAssertFalse(ValueMatch.same("maybe", "1", role: "AXCheckBox"), "a text that is no state matches none")
+    XCTAssertFalse(ValueMatch.same("true", "1", role: "AXTextField"))
+  }
+
+  func testOnlyTextNumbersAndStatesAreReadBackAndNeverAPasswordField() {
+    for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSlider", "AXIncrementor", "AXCheckBox", "AXRadioButton"] {
+      XCTAssertTrue(ValueMatch.compares(role: role, secure: false), role)
+      XCTAssertFalse(ValueMatch.compares(role: role, secure: true), role)
+    }
+    XCTAssertTrue(ValueMatch.compares(role: "AXButton", subrole: "AXSwitch", secure: false))
+    XCTAssertFalse(ValueMatch.compares(role: "AXButton", secure: false))
+    XCTAssertFalse(ValueMatch.compares(role: "AXPopUpButton", secure: false))
+    XCTAssertFalse(ValueMatch.compares(role: "AXSecureTextField", secure: true))
+  }
+
+  func testTheVerdictIsReadFromTheFieldBeforeAndAfter() {
+    func verdict(_ before: String?, _ after: String?, _ wanted: String, _ role: String = "AXTextField") -> ValueVerdict {
+      ValueVerdict.judge(before: before, after: after, wanted: wanted, role: role)
+    }
+    XCTAssertEqual(verdict("old", "new", "new"), .holds)
+    XCTAssertEqual(verdict("new", "new", "new"), .holds, "it held the value already")
+    XCTAssertEqual(verdict("old", "old", "new"), .ignored)
+    XCTAssertEqual(verdict("", "", "new"), .ignored)
+    XCTAssertEqual(verdict("old", "oldnew", "new"), .other, "added to, not replaced")
+    XCTAssertEqual(verdict("3", "", "15", "AXIncrementor"), .other, "emptied")
+    XCTAssertEqual(verdict("old", nil, "new"), .unreadable)
+    XCTAssertEqual(verdict(nil, nil, "new"), .unreadable)
+    XCTAssertEqual(verdict(nil, "new", "new"), .holds)
+    XCTAssertEqual(verdict(nil, "old", "new"), .other, "nothing shows that it was left alone")
+    // A slider that shows its number another way was still left where it was.
+    XCTAssertEqual(verdict("0.5", "0.50", "0.8", "AXSlider"), .ignored)
+    XCTAssertEqual(verdict("0.5", "0.8", "0.80", "AXSlider"), .holds)
+    XCTAssertEqual(verdict("0", "1", "true", "AXCheckBox"), .holds)
+    XCTAssertEqual(verdict("0", "0", "true", "AXCheckBox"), .ignored)
+  }
+
+  func testAValueWentElsewhereOnlyWhenTheFocusedFieldGotItAndDidNotHaveIt() {
+    func landing(_ verdict: ValueVerdict, _ before: String?, _ after: String?) -> WriteLanding {
+      WriteLanding.judge(verdict: verdict, wanted: "Window seat", rivalBefore: before, rivalAfter: after, rivalRole: "AXTextField")
+    }
+    XCTAssertEqual(landing(.ignored, "Ada", "Window seat"), .elsewhere)
+    XCTAssertEqual(landing(.other, "", "Window seat"), .elsewhere)
+    XCTAssertEqual(landing(.ignored, "Window seat", "Window seat"), .unknown, "it held the same text before: nothing shows a move")
+    XCTAssertEqual(landing(.ignored, "Ada", "Ada"), .unknown, "the write went nowhere")
+    XCTAssertEqual(landing(.ignored, "Ada", "AdaWindow seat"), .unknown)
+    XCTAssertEqual(landing(.ignored, nil, "Window seat"), .unknown, "one that could not be read before proves nothing")
+    XCTAssertEqual(landing(.ignored, "Ada", nil), .unknown)
+    XCTAssertEqual(landing(.holds, "Ada", "Window seat"), .unknown, "the field that was aimed at holds it")
+    XCTAssertEqual(landing(.unreadable, "Ada", "Window seat"), .unknown)
+  }
+
+  // MARK: 2. which way a value goes (pure)
+
+  func testTheWaysAValueGoesByMethodAndRole() {
+    func ways(_ method: InputMethod, _ role: String, secure: Bool = false, web: Bool = false) -> [ValueWay] {
+      ValueLadder.ways(method: method, role: role, secure: secure, inWeb: web)
+    }
+    // A text field: the write alone under ax, its repairs under auto and foreground, the keyboard alone under event.
+    XCTAssertEqual(ways(.ax, "AXTextField"), [.value])
+    XCTAssertEqual(ways(.auto, "AXTextField"), [.value, .selection, .keys])
+    XCTAssertEqual(ways(.foreground, "AXTextField"), [.value, .selection, .keys])
+    XCTAssertEqual(ways(.event, "AXTextField"), [.keys])
+    XCTAssertEqual(ways(.auto, "AXComboBox"), [.value, .selection, .keys])
+    XCTAssertEqual(ways(.event, "AXSearchField", web: true), [.keys])
+    // A text view outside web content is replaced through its selection first, whatever the method but event.
+    XCTAssertEqual(ways(.ax, "AXTextArea"), [.selection, .value])
+    XCTAssertEqual(ways(.auto, "AXTextArea"), [.selection, .value, .keys])
+    XCTAssertEqual(ways(.event, "AXTextArea"), [.keys])
+    XCTAssertEqual(ways(.ax, "AXTextArea", web: true), [.value])
+    XCTAssertEqual(ways(.auto, "AXTextArea", web: true), [.value, .selection, .keys])
+    // A number control: both kinds of value; only a stepper's field also takes keys.
+    XCTAssertEqual(ways(.ax, "AXIncrementor"), [.value, .otherKind])
+    XCTAssertEqual(ways(.auto, "AXIncrementor"), [.value, .otherKind, .keys])
+    XCTAssertEqual(ways(.event, "AXIncrementor"), [.keys])
+    XCTAssertEqual(ways(.auto, "AXSlider"), [.value, .otherKind])
+    XCTAssertEqual(ways(.event, "AXSlider"), [.value, .otherKind], "nothing to type into: event is the write, as before")
+    // Anything else keeps the one write.
+    XCTAssertEqual(ways(.auto, "AXCheckBox"), [.value])
+    XCTAssertEqual(ways(.event, "AXPopUpButton"), [.value])
+    // A password field keeps the one write it has always had, whatever the method.
+    for method in [InputMethod.auto, .ax, .event, .foreground] {
+      XCTAssertEqual(ways(method, "AXTextField", secure: true), [.value], "\(method)")
+      XCTAssertEqual(ways(method, "AXSecureTextField", secure: true, web: true), [.value], "\(method)")
+    }
+    XCTAssertFalse(ValueLadder.takesKeys(role: "AXTextField", secure: true))
+    XCTAssertTrue(ValueLadder.takesKeys(role: "AXIncrementor", secure: false))
+    XCTAssertFalse(ValueLadder.takesKeys(role: "AXSlider", secure: false))
+  }
+
+  func testOnlyAPlainWebFieldThatDoesNotSayItHasTheFocusIsPressedFirst() {
+    func presses(_ role: String, secure: Bool = false, web: Bool = true, focused: Bool? = nil, actions: [String] = ["AXPress"]) -> Bool {
+      ValueLadder.pressesFirst(role: role, secure: secure, inWeb: web, focused: focused, actions: actions)
+    }
+    XCTAssertTrue(presses("AXTextField"))
+    XCTAssertTrue(presses("AXTextArea", focused: false))
+    XCTAssertTrue(presses("AXSearchField"))
+    XCTAssertFalse(presses("AXTextField", focused: true), "it has the page's focus already")
+    XCTAssertFalse(presses("AXTextField", web: false), "outside a page a write goes to its own element")
+    XCTAssertFalse(presses("AXTextField", actions: []), "no press on offer")
+    XCTAssertFalse(presses("AXTextField", secure: true), "a password field is not touched")
+    XCTAssertFalse(presses("AXComboBox"), "a press can open its list")
+    XCTAssertFalse(presses("AXIncrementor"))
+    XCTAssertFalse(presses("AXPopUpButton"))
+  }
+
+  func testTheHintNamesWhatCanStillBeTried() {
+    XCTAssertEqual(ValueLadder.hint(role: "AXCheckBox", actions: ["AXPress"], method: .auto), "use action check or uncheck")
+    XCTAssertEqual(ValueLadder.hint(role: "AXButton", subrole: "AXSwitch", actions: [], method: .ax), "use action check or uncheck")
+    XCTAssertTrue(ValueLadder.hint(role: "AXTextField", actions: [], method: .ax).contains("method auto or event"))
+    XCTAssertTrue(ValueLadder.hint(role: "AXTextField", actions: [], method: .auto).contains("act type"))
+    XCTAssertTrue(ValueLadder.hint(role: "AXSlider", actions: ["AXIncrement", "AXDecrement"], method: .auto).contains("increment and decrement"))
+    XCTAssertTrue(ValueLadder.hint(role: "AXIncrementor", actions: ["AXIncrement", "AXDecrement"], method: .auto).contains("increment and decrement"))
+    XCTAssertTrue(ValueLadder.hint(role: "AXIncrementor", actions: [], method: .auto).contains("act type"))
+    XCTAssertEqual(ValueLadder.hint(role: "AXSlider", actions: [], method: .auto), "read the element before trying another way")
+  }
+
+  func testANumberControlThatHoldsTextGetsItsNumberAsTextAndTheOtherKindOnRequest() {
+    // What it holds decides the first kind: a web number input holds text.
+    XCTAssertEqual(ValueCoercion.coerce("15", role: "AXIncrementor", current: .string), .string("15"))
+    XCTAssertEqual(ValueCoercion.coerce(" 15 ", role: "AXIncrementor", current: .string), .string("15"))
+    XCTAssertEqual(ValueCoercion.coerce("15", role: "AXIncrementor", current: .number), .double(15))
+    XCTAssertEqual(ValueCoercion.coerce("15", role: "AXIncrementor", current: .none), .double(15))
+    XCTAssertEqual(ValueCoercion.coerce("0.5", role: "AXSlider", current: .string), .string("0.5"))
+    // The other kind is the one that was not picked.
+    XCTAssertEqual(ValueCoercion.coerce("15", role: "AXIncrementor", current: .string, otherKind: true), .double(15))
+    XCTAssertEqual(ValueCoercion.coerce("15", role: "AXIncrementor", current: .number, otherKind: true), .string("15"))
+    XCTAssertEqual(ValueCoercion.coerce("15", role: "AXIncrementor", current: .none, otherKind: true), .string("15"))
+    // Still a number either way, and a text field or a checkbox has one kind only.
+    XCTAssertNil(ValueCoercion.coerce("many", role: "AXIncrementor", current: .string))
+    XCTAssertNil(ValueCoercion.coerce("many", role: "AXIncrementor", current: .number, otherKind: true))
+    XCTAssertNil(ValueCoercion.coerce("15", role: "AXTextField", current: .string, otherKind: true))
+    XCTAssertNil(ValueCoercion.coerce("true", role: "AXCheckBox", current: .number, otherKind: true))
+  }
+
+  // MARK: 3. a field in a web page
+
+  func testAWebFieldIsPressedBeforeItsValueIsWrittenSoTheValueLandsInIt() throws {
+    page(focus: "other")
+    mac.values = ["field": "", "other": "Ada"]
+    let r = try set("field", "Window seat", .ax)
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(r["focus_press"] as? Bool, true)
+    XCTAssertEqual(mac.values["field"], "Window seat")
+    XCTAssertEqual(mac.values["other"], "Ada", "the field that had the page's focus keeps what it held")
+    XCTAssertEqual(writes, ["perform field AXPress", "set field Window seat"])
+    XCTAssertTrue(mac.posted.isEmpty)
+    // One that says it has the page's focus is written to directly.
+    mac.log = []
+    let again = try set("field", "Aisle seat", .ax)
+    XCTAssertNil(again["focus_press"])
+    XCTAssertEqual(writes, ["set field Aisle seat"])
+    XCTAssertEqual(mac.values["field"], "Aisle seat")
+  }
+
+  func testAValueThatLandsInAnotherFieldIsNeverOkAndTheRefusalSaysWhere() {
+    for method in [InputMethod.ax, .auto, .foreground] {
+      setUp()
+      try? foregroundLease()
+      page(focus: "other", pressMoves: false)   // the press is acknowledged and the page's focus stays where it was
+      mac.values = ["field": "", "other": "Ada"]
+      mac.selectionResult = .ok
+      selectAllInTheMenu()
+      let e = error { try self.set("field", "Window seat", method) }
+      XCTAssertEqual(e?.code, .failed, "\(method)")
+      XCTAssertEqual(e?.retryable, false, "\(method)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "wrong_field", "\(method)")
+      XCTAssertEqual(e?.extra["focus_press"] as? Bool, true, "the refusal says the field was pressed")
+      let landed = e?.extra["landed_in"] as? JSON
+      XCTAssertEqual(landed?["label"] as? String, "Name")
+      XCTAssertEqual(landed?["role"] as? String, AXTree.shortRole("AXTextField"))
+      XCTAssertTrue(e?.detail.contains("\"Name\"") == true && e?.detail.contains("\"Cabin note\"") == true, e?.detail ?? "")
+      XCTAssertFalse(e?.detail.contains("Window seat") ?? true, "the text is not in the refusal")
+      XCTAssertFalse(e?.detail.contains("Ada") ?? true, "nor what the other field held")
+      XCTAssertEqual(mac.values["field"], "")
+      // Nothing is sent after it: no second write, no selection, no paste, no key.
+      XCTAssertEqual(writes, ["perform field AXPress", "set field Window seat"], "\(method)")
+      XCTAssertTrue(mac.posted.isEmpty, "\(method)")
+    }
+  }
+
+  func testAWriteAWebFieldDoesNotTakeIsARefusalAndNotNoEffect() {
+    page(focus: nil, pressMoves: false)
+    mac.writesLandIn = { _ in nil }   // acknowledged, and it lands nowhere
+    mac.values = ["field": "old", "other": "Ada"]
+    let e = error { try self.set("field", "Window seat", .ax) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, true, "nothing changed, so the same call or another way is safe")
+    XCTAssertEqual(e?.extra["reason"] as? String, "write_ignored")
+    XCTAssertTrue(e?.detail.contains("method auto or event") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.contains("read the page too") == true, "where it went in the page could not be told")
+    XCTAssertEqual(e?.extra["focus_press"] as? Bool, true)
+    XCTAssertFalse(e?.detail.contains("Window seat") ?? true)
+    XCTAssertEqual(mac.values, ["field": "old", "other": "Ada"])
+    XCTAssertEqual(writes, ["perform field AXPress", "set field Window seat"])
+  }
+
+  func testAWebFieldThatHoldsTheValueAlreadyIsNotWrittenTo() throws {
+    page(focus: "other")
+    mac.values = ["field": "Window seat", "other": "Ada"]
+    for method in [InputMethod.auto, .ax, .event] {
+      let r = try set("field", "Window seat", method)
+      XCTAssertEqual(r["effect"] as? String, "no_effect", "\(method)")
+      XCTAssertNil(r["focus_press"])
+    }
+    XCTAssertEqual(writes, [], "a write there could land in the other field")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.focused, "other")
+    // Outside a page a write reaches its own element, and is sent as before.
+    mac.webArea = []; mac.writesLandIn = nil
+    XCTAssertEqual(try set("field", "Window seat", .ax)["effect"] as? String, "no_effect")
+    XCTAssertEqual(writes, ["set field Window seat"])
+  }
+
+  func testAPasswordFieldWithThePagesFocusStopsTheWrite() throws {
+    page(focus: "pw", pressMoves: false)
+    mac.values = ["field": ""]
+    selectAllInTheMenu()
+    mac.onPaste = { _ in "Edit > Paste" }
+    let e = error { try self.set("field", "Window seat") }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertTrue(e?.detail.contains("a password field") == true, e?.detail ?? "")
+    XCTAssertFalse(e?.detail.contains("Window seat") ?? true)
+    XCTAssertFalse(e?.detail.contains("Passphrase") ?? true, "a password field is not named by its label either")
+    XCTAssertEqual(writes, ["perform field AXPress"], "the press went, and nothing was written, pasted or typed")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertNil(mac.values["pw"])
+    // With the window in front it is still not written.
+    try foregroundLease()
+    mac.log = []
+    let front = error { try self.set("field", "Window seat", .foreground) }
+    XCTAssertEqual(front?.code, .failed)
+    XCTAssertEqual(front?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertEqual(writes, ["perform field AXPress"])
+    // A password field in another window of the app is not this page's focus.
+    mac.elementWindows["pw"] = 8
+    mac.onPress = { [unowned self] e in self.mac.focused = e }
+    XCTAssertEqual(try set("field", "Window seat", .ax)["effect"] as? String, "changed")
+  }
+
+  // MARK: 4. a write that is ignored, by role
+
+  func testAnIgnoredWriteWithNothingElseSentIsARefusalThatCanBeSentAgain() {
+    mac.ignoreSetValue = true
+    mac.values = ["field": "old", "volume": "0.5", "aisle": "0"]
+    let field = error { try self.set("field", "new", .ax) }
+    XCTAssertEqual(field?.code, .failed)
+    XCTAssertEqual(field?.retryable, true)
+    XCTAssertEqual(field?.extra["reason"] as? String, "write_ignored")
+    XCTAssertTrue(field?.detail.hasPrefix("\(AXTree.shortRole("AXTextField")) \"Cabin note\" did not take the value") == true, field?.detail ?? "")
+    // A slider is given both kinds of value and says what else there is.
+    let slider = error { try self.set("volume", "0.8") }
+    XCTAssertEqual(slider?.code, .failed)
+    XCTAssertEqual(slider?.retryable, true)
+    XCTAssertEqual(slider?.extra["reason"] as? String, "write_ignored")
+    XCTAssertTrue(slider?.detail.contains("increment and decrement") == true, slider?.detail ?? "")
+    XCTAssertEqual(mac.log.filter { $0.contains("volume") && $0.hasPrefix("set") }, ["set volume 0.8", "set-other volume 0.8"])
+    // A checkbox that keeps its state names the verbs that press it.
+    let box = error { try self.set("aisle", "true") }
+    XCTAssertEqual(box?.extra["reason"] as? String, "write_ignored")
+    XCTAssertTrue(box?.detail.contains("check or uncheck") == true, box?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testASliderThatSnapsToAnotherValueIsAMismatchWithoutLengths() {
+    mac.values["volume"] = "0.5"
+    mac.firstKindLeaves["volume"] = "0.7"   // it keeps to its steps
+    mac.otherKindLeaves["volume"] = "0.7"
+    let e = error { try self.set("volume", "0.72") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false, "it moved: sending the same again changes nothing")
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertNil(e?.extra["expected_length"], "a number has no length worth naming")
+    XCTAssertTrue(e?.detail.contains("steps or limits") == true, e?.detail ?? "")
+    XCTAssertFalse(e?.detail.contains("0.7") ?? true)
+  }
+
+  func testAStateOrANumberReadBackAnotherWayStillHolds() throws {
+    mac.values = ["volume": "0.5", "aisle": "0"]
+    mac.onPause = { [unowned self] in
+      // The app shows what it was given in its own form.
+      if self.mac.values["volume"] == "0.8" { self.mac.values["volume"] = "0.80" }
+      if self.mac.values["aisle"] == "true" { self.mac.values["aisle"] = "1" }
+    }
+    XCTAssertEqual(try set("volume", "0.8")["effect"] as? String, "changed")
+    XCTAssertEqual(try set("aisle", "true")["effect"] as? String, "changed")
+    XCTAssertEqual(try set("aisle", "on")["effect"] as? String, "no_effect", "it is on already")
+  }
+
+  // MARK: 5. a number input
+
+  func testANumberInputEmptiedByItsFirstKindOfValueGetsTheOtherKind() throws {
+    mac.webArea = ["seats"]
+    mac.values["seats"] = "3"
+    mac.firstKindLeaves["seats"] = ""
+    let r = try set("seats", "15", .ax)
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.values["seats"], "15")
+    XCTAssertEqual(writes, ["set seats 15", "set-other seats 15"])
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testANumberInputLeftEmptyByBothKindsIsAMismatchUnderAxAndTypedUnderAuto() throws {
+    mac.webArea = ["seats"]
+    mac.values["seats"] = "3"
+    mac.firstKindLeaves["seats"] = ""
+    mac.otherKindLeaves["seats"] = ""
+    let e = error { try self.set("seats", "15", .ax) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false, "it was emptied: the caller has to see that")
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertTrue(e?.detail.contains("it is empty now") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty, "method ax sends no keys")
+    // Under auto the keys carry it into the field the writes emptied.
+    mac.values["seats"] = "3"
+    mac.focused = "seats"
+    keysLand { "seats" }
+    let r = try set("seats", "15")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(r["fallback"] as? String, "events")
+    XCTAssertEqual(mac.values["seats"], "15")
+    XCTAssertEqual(keysPosted, "15")
+  }
+
+  func testAStepperFieldIsNotTypedIntoWhileTheAppNamesAnotherElement() {
+    mac.values = ["seats": "3", "other": "Ada"]
+    mac.focused = "other"
+    selectAllInTheMenu()
+    keysLand { "other" }
+    let e = error { try self.set("seats", "15", .event) }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"), "nothing was selected where the keyboard is")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values["other"], "Ada")
+    // An empty one has nothing to select, and is still not typed into.
+    mac.values["seats"] = ""
+    let empty = error { try self.set("seats", "15", .event) }
+    XCTAssertEqual(empty?.extra["reason"] as? String, "focus_elsewhere")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values["other"], "Ada")
+  }
+
+  func testAStepperFieldIsGivenSelectAllOnlyWhenItReportsATextSelection() throws {
+    mac.values["seats"] = "3"
+    mac.focused = "seats"
+    selectAllInTheMenu()
+    keysLand { "seats" }
+    // A date's month is a stepper that does not edit text: Select All there would select the page around it.
+    mac.selectionCovered = { _ in nil }
+    let e = error { try self.set("seats", "15", .event) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertTrue(e?.detail.contains("increment and decrement") == true, e?.detail ?? "")
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values["seats"], "3")
+    // A number input edits text and says what is selected: it is replaced. That the app names it is not enough.
+    mac.selectionCovered = { _ in false }
+    XCTAssertEqual(error { try self.set("seats", "15", .event) }?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertTrue(mac.posted.isEmpty)
+    mac.selectionCovered = { _ in true }
+    let r = try set("seats", "15", .event)
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(mac.values["seats"], "15")
+  }
+
+  // MARK: 6. a text view
+
+  func testATextAreaOutsideWebContentIsReplacedThroughItsSelection() throws {
+    mac.values["area"] = "Draft"
+    mac.selectionResult = .ok
+    let r = try set("area", "Boarding at nine")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertNil(r["fallback"], "it is the first way there, not a repair")
+    XCTAssertEqual(writes, ["replace-selection area Boarding at nine"])
+    // One that refuses the selection write still gets the value write.
+    mac.selectionResult = .unsupported("no selection write")
+    mac.log = []
+    XCTAssertEqual(try set("area", "Gate B", .ax)["effect"] as? String, "changed")
+    XCTAssertEqual(writes, ["replace-selection area Gate B", "set area Gate B"])
+    XCTAssertEqual(mac.values["area"], "Gate B")
+    // It is emptied the same way, and one that holds the text already is left alone.
+    mac.selectionResult = .ok
+    mac.log = []
+    XCTAssertEqual(try set("area", "")["effect"] as? String, "changed")
+    XCTAssertEqual(mac.values["area"], "")
+    XCTAssertEqual(writes, ["replace-selection area "])
+    mac.log = []
+    XCTAssertEqual(try set("area", "")["effect"] as? String, "no_effect")
+    XCTAssertEqual(writes, [])
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testATextAreaInAWebPageKeepsTheValueWriteFirst() throws {
+    page(focus: "area")
+    mac.values["area"] = "Draft"
+    mac.selectionResult = .ok
+    XCTAssertEqual(try set("area", "Boarding at nine")["effect"] as? String, "changed")
+    XCTAssertEqual(writes, ["set area Boarding at nine"])
+  }
+
+  // MARK: 7. by keys
+
+  func testMethodEventReplacesWhatTheFieldHoldsByKeysAlone() throws {
+    mac.values["field"] = "Ferry ticket"
+    mac.focused = "field"
+    selectAllInTheMenu()
+    mac.selectionResult = .ok
+    mac.onPaste = { _ in "Edit > Paste" }
+    keysLand { "field" }
+    let r = try set("field", "Pier 9", .event)
+    XCTAssertEqual(mac.values["field"], "Pier 9", "replaced, not added to")
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["fallback"])
+    XCTAssertEqual(writes, ["menu Edit > Select All"], "no accessibility write and no paste: the keys alone")
+    XCTAssertEqual(keysPosted, "Pier 9")
+    // An empty field has nothing to select.
+    mac.values["field"] = ""
+    mac.log = []; mac.posted = []
+    XCTAssertEqual(try set("field", "Pier 9", .event)["effect"] as? String, "changed")
+    XCTAssertEqual(writes, [])
+    XCTAssertEqual(mac.values["field"], "Pier 9")
+    // Text that a type would paste (an address, an accented letter) is typed too: event never uses the pasteboard.
+    mac.log = []
+    XCTAssertEqual(try set("field", "zoë@example.test", .event)["effect"] as? String, "changed")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste") })
+    XCTAssertEqual(mac.values["field"], "zoë@example.test")
+  }
+
+  func testKeysThatDoNotShowInTheFieldAreAMissAndNothingSendsThemAgain() {
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.focused = "field"
+    selectAllInTheMenu()
+    mac.selectionResult = .ok
+    let e = error { try self.set("field", "Pier 9", .event) }   // the app takes no key
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 6)
+    XCTAssertFalse(e?.detail.contains("Pier 9") ?? true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection") || $0.hasPrefix("set ") }, "event sends nothing through accessibility")
+  }
+
+  func testKeysIntoATextViewThatReadsAsBeforeAreNotKnownToHaveMissed() {
+    mac.values["area"] = "Draft"
+    mac.focused = "area"
+    selectAllInTheMenu()
+    let e = error { try self.set("area", "Boarding at nine", .event) }   // a view that keeps typed text out of its value
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false, "the text may be there: nothing sends it again")
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 16)
+    XCTAssertTrue(e?.detail.contains("not every control shows what is typed into it") == true, e?.detail ?? "")
+    XCTAssertFalse(e?.detail.contains("Boarding") ?? true)
+  }
+
+  func testKeysThatLeaveOtherTextInTheFieldAreAMismatch() {
+    mac.values["field"] = "Ferry ticket"
+    mac.focused = "field"
+    selectAllInTheMenu()
+    mac.selectionResult = .ok
+    // The app drops the selection, so the keys are added to what was there.
+    mac.onPost = { [unowned self] e in
+      if case .key(let k) = e, k.down, let s = k.unicode { self.mac.values["field", default: ""] += s }
+    }
+    let e = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(e?.extra["expected_length"] as? Int, 6)
+    XCTAssertEqual(e?.extra["actual_length"] as? Int, 18)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection") }, "event does not repair through accessibility")
+  }
+
+  func testWithoutASelectAllToPressInTheBackgroundNothingIsTyped() {
+    mac.values["field"] = "Ferry ticket"
+    mac.focused = "field"
+    keysLand { "field" }
+    let e = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values["field"], "Ferry ticket")
+  }
+
+  func testSelectAllIsFollowedOnlyWhereItIsKnownToHaveSelectedTheField() throws {
+    selectAllInTheMenu()
+    keysLand { "other" }   // the keyboard is in another field, and the app does not say so
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.focused = nil
+    for answer in [Bool?.none, false] {
+      mac.selectionCovered = { _ in answer }
+      mac.log = []
+      let e = error { try self.set("field", "Pier 9", .event) }
+      XCTAssertEqual(e?.code, .failed)
+      XCTAssertEqual(e?.retryable, true)
+      XCTAssertEqual(e?.extra["reason"] as? String, "selection_unconfirmed")
+      XCTAssertFalse(e?.detail.contains("Pier 9") ?? true)
+      XCTAssertEqual(mac.log.filter { $0 == "menu Edit > Select All" }.count, 1)
+      XCTAssertTrue(mac.posted.isEmpty, "nothing followed the Select All")
+      XCTAssertEqual(mac.values["other"], "Ada", "what the keyboard was on is as it was")
+    }
+    // Emptying a field is Select All and Delete, under the same rule.
+    let cleared = error { try self.set("field", "", .event) }
+    XCTAssertEqual(cleared?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // A field that reports its text selected has the keyboard, whatever the app names.
+    keysLand { "field" }
+    mac.selectionCovered = { $0 == "field" }
+    XCTAssertEqual(try set("field", "Pier 9", .event)["effect"] as? String, "changed")
+    XCTAssertEqual(mac.values["field"], "Pier 9")
+    XCTAssertEqual(try set("field", "", .event)["effect"] as? String, "changed")
+    XCTAssertEqual(mac.values["field"], "")
+    // So does one the app names as its focus, and its selection is not asked for.
+    mac.values["field"] = "Ferry ticket"
+    mac.focused = "field"
+    mac.selectionCovered = { _ in nil }
+    mac.log = []
+    XCTAssertEqual(try set("field", "Pier 9", .event)["effect"] as? String, "changed")
+    XCTAssertFalse(mac.log.contains("selection? field"))
+  }
+
+  func testAnEmptyFieldAskedToBeEmptyGetsNoKey() throws {
+    mac.values["field"] = ""
+    mac.stateOmitsValue = ["field"]   // what it held could not be read before the act; at the keys it reads as empty
+    keysLand { "other" }
+    mac.values["other"] = "Ada"
+    let r = try set("field", "", .event)
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertTrue(mac.posted.isEmpty, "a Delete with nothing selected would land wherever the keyboard is")
+    XCTAssertEqual(mac.values["other"], "Ada")
+  }
+
+  func testInFrontAValueThatIsNotSettableGoesByKeys() throws {
+    try foregroundLease()
+    mac.values["field"] = "Ferry ticket"
+    mac.focused = "field"
+    mac.setResult = .unsupported("AXValue is not settable")
+    keysLand { "field" }
+    let r = try set("field", "Pier 9", .foreground)
+    XCTAssertEqual(r["method_used"] as? String, "foreground")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(mac.values["field"], "Pier 9", "Select All went as a key, since no menu lists it")
+    XCTAssertTrue(mac.log.contains("fg-event"))
+    XCTAssertFalse(mac.log.contains("event"), "nothing was posted to a background window")
+    // In the background the same refusal stands as before: nothing is typed behind it.
+    mac.values["field"] = "Ferry ticket"
+    mac.posted = []
+    let e = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testInFrontTheAccessibilityWriteStillGoesFirst() throws {
+    try foregroundLease()
+    mac.values["field"] = "Ferry ticket"
+    let r = try set("field", "Pier 9", .foreground)
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(writes, ["set field Pier 9"])
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") }, "a write that holds brings nothing forward")
+  }
+
+  func testAPasteThatDoesNotShowIsTypedOverOnlyAfterSelectingTheFieldAgain() {
+    mac.ignoreSetValue = true
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    selectAllInTheMenu()
+    mac.onPaste = { _ in "Edit > Paste" }   // pressed, and the field does not show it
+    keysLand { "other" }
+    // The first Select All shows in the field; by the second the keyboard has gone elsewhere and nothing says where.
+    var asked = 0
+    mac.selectionCovered = { _ in asked += 1; return asked == 1 }
+    let e = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.extra["fallback"] as? String, "paste")
+    XCTAssertTrue(mac.posted.isEmpty, "no key followed the paste")
+    XCTAssertEqual(mac.values["other"], "Ada")
+  }
+
+  func testARepairThatCannotStartSaysTheWriteWasIgnoredAndCanBeSentAgain() {
+    mac.ignoreSetValue = true
+    mac.values["field"] = "Ferry ticket"
+    // No Select All in the menu: the keys cannot replace what is there in the background.
+    let e = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.extra["reason"] as? String, "write_ignored")
+    XCTAssertTrue(e?.detail.contains("did not take the accessibility write, and it could not be typed instead") == true, e?.detail ?? "")
+    XCTAssertFalse(e?.detail.contains("Pier 9") ?? true)
+    XCTAssertTrue(mac.posted.isEmpty)
+    // The app's key window is another one: the keys are not tried, and nothing is clicked for a repair.
+    mac.keyWindow = 8
+    selectAllInTheMenu()
+    mac.log = []
+    let other = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(other?.code, .needsForeground)
+    XCTAssertEqual(other?.retryable, true)
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testWithConfirmAnIgnoredWriteSubmitsNothing() {
+    mac.ignoreSetValue = true
+    mac.values["field"] = "Ferry ticket"
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    let e = error { try self.set("field", "Pier 9", confirm: true) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertTrue(e?.detail.contains("nothing was submitted") == true, e?.detail ?? "")
+    XCTAssertFalse(mac.log.contains("perform field AXConfirm"))
+  }
+
+  func testMethodEventWithConfirmTypesThenSubmits() throws {
+    mac.values["field"] = "Ferry ticket"
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    mac.focused = "field"
+    selectAllInTheMenu()
+    keysLand { "field" }
+    let r = try set("field", "Pier 9", .event, confirm: true)
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(r["confirmed"] as? String, "ax_confirm")
+    XCTAssertEqual(mac.values["field"], "Pier 9")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("set ") })
+  }
+
+  // MARK: 8. a password field
+
+  func testAPasswordFieldKeepsItsOneWriteAndIsNeverReadPressedPastedOrTyped() throws {
+    mac.webArea = ["pw", "other"]
+    mac.elementWindows = ["pw": 7, "other": 7]
+    mac.focused = "other"
+    selectAllInTheMenu()
+    mac.selectionResult = .ok
+    mac.onPaste = { _ in "Edit > Paste" }
+    mac.selectionCovered = { _ in XCTFail("a password field's selection is not asked for"); return nil }
+    for method in [InputMethod.auto, .ax, .event] {
+      mac.log = []
+      let r = try set("pw", "synthetic-passphrase", method)
+      XCTAssertEqual(r["method_used"] as? String, "ax", "\(method)")
+      XCTAssertEqual(writes, ["set pw synthetic-passphrase"], "\(method)")
+      XCTAssertNil(r["focus_press"])
+      for (key, value) in r { XCTAssertFalse("\(value)".contains("synthetic-passphrase"), key) }
+    }
+    XCTAssertTrue(mac.posted.isEmpty)
+    // A refused write says so without the text.
+    mac.setResult = .unsupported("AXValue is not settable")
+    let e = error { try self.set("pw", "synthetic-passphrase") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertFalse(e?.detail.contains("synthetic-passphrase") ?? true)
+    for (key, value) in e?.extra ?? [:] { XCTAssertFalse("\(value)".contains("synthetic-passphrase"), key) }
+  }
+}

@@ -73,7 +73,10 @@ final class MacPlatform: Platform {
   /// AXValue typed for the control: its current value's type and its role decide between a number, a boolean and
   /// text, so "true" checks a checkbox and "0.5" moves a slider. Follows vercel-labs/agent-desktop (Apache-2.0),
   /// chain_value_write.rs.
-  func setValue(_ e: El, _ s: String) -> AXOutcome {
+  func setValue(_ e: El, _ s: String) -> AXOutcome { setValue(e, s, otherKind: false) }
+  /// `otherKind` writes a number control's value as the kind the first write did not: text for a number, or the
+  /// reverse. A web page's number input holds text and is emptied by a number.
+  func setValue(_ e: El, _ s: String, otherKind: Bool) -> AXOutcome {
     if Self.isFileName(e) { return Self.fileNameRefusal }
     let role = AX.attr(e.e, kAXRoleAttribute) as? String ?? "", subrole = AX.attr(e.e, kAXSubroleAttribute) as? String ?? ""
     // A secure field's current value is never read; it takes text.
@@ -86,8 +89,8 @@ final class MacPlatform: Platform {
       default: current = .none
       }
     }
-    guard let v = ValueCoercion.coerce(s, role: role, subrole: subrole, current: current) else {
-      return .unsupported("\"\(AXTree.clean(s, 20))\" is not a value for \(AXTree.shortRole(role))")
+    guard let v = ValueCoercion.coerce(s, role: role, subrole: subrole, current: current, otherKind: otherKind) else {
+      return .unsupported(otherKind ? "\(AXTree.shortRole(role)) takes one kind of value" : "\"\(AXTree.clean(s, 20))\" is not a value for \(AXTree.shortRole(role))")
     }
     return setAttribute(e, kAXValueAttribute, v)
   }
@@ -132,6 +135,17 @@ final class MacPlatform: Platform {
       return .unsupported("the selection did not cover the text")
     }
     return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
+  }
+
+  /// Whether a field reports the whole of its text as selected: its selected range starts at 0 and is as long as
+  /// its text, which is not empty. nil when it reports no selected range. A password field is never asked.
+  func selectionCovers(_ e: El) -> Bool? {
+    if AX.isSecure(e.e) { return nil }
+    var range = CFRange(location: -1, length: -1)
+    guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
+          AXValueGetValue(got as! AXValue, .cfRange, &range) else { return nil }
+    let count = (AX.attr(e.e, kAXNumberOfCharactersAttribute) as? Int) ?? (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
+    return count > 0 && range.location == 0 && range.length >= count
   }
 
   /// Where an element sits: the sheet, dialog or window above it, inside a menu or popover (whose own windows are

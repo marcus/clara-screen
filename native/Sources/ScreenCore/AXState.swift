@@ -57,15 +57,20 @@ public enum ValueCoercion {
 
   /// The value to write for `text` on an element with this role and current value kind: 1 or 0 for toggles, a number
   /// for sliders and steppers, the text otherwise. nil when the text cannot be that type ("abc" for a slider).
-  public static func coerce(_ text: String, role: String, subrole: String = "", current: ValueKind) -> AXAttrValue? {
+  /// A number control that holds text gets its number as text: a web page's number input is one, and a number
+  /// written to it empties it. `otherKind` asks for the kind this would not pick (text for a number, a number for
+  /// text), for a control that kept its value after the first; nil where a control has one kind only.
+  public static func coerce(_ text: String, role: String, subrole: String = "", current: ValueKind, otherKind: Bool = false) -> AXAttrValue? {
     if toggleRoles.contains(role) || subrole == "AXSwitch" || subrole == "AXToggle" {
-      guard let f = flag(text) else { return nil }
+      guard !otherKind, let f = flag(text) else { return nil }
       return current == .bool ? .bool(f) : .int(f ? 1 : 0)
     }
     if numberRoles.contains(role) || (current == .number && !AXTree.textRoles.contains(role)) {
-      guard let d = Double(text.trimmingCharacters(in: .whitespaces)), d.isFinite else { return nil }
-      return .double(d)
+      let number = text.trimmingCharacters(in: .whitespaces)
+      guard let d = Double(number), d.isFinite else { return nil }
+      return (current == .string) != otherKind ? .string(number) : .double(d)
     }
+    if otherKind { return nil }
     if current == .bool, let f = flag(text) { return .bool(f) }
     return .string(text)
   }

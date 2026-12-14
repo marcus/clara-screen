@@ -1,0 +1,222 @@
+// A value put into a field with set_value, and whether the field that was aimed at holds it afterwards. Pure
+// decisions: what a read-back says, which ways a value can go for a role and a method, and where a write went when
+// its own field did not get it. The runner's glue is `setValue` in Runner.swift.
+import Foundation
+
+// MARK: what the field says afterwards
+
+/// How a value read from a control compares with the text it was given.
+public enum ValueMatch {
+  static func isToggle(role: String, subrole: String) -> Bool {
+    ValueCoercion.toggleRoles.contains(role) || subrole == "AXSwitch" || subrole == "AXToggle"
+  }
+
+  /// Whether a control of this role has a value that can be set against a text: a field's text, a slider's or a
+  /// stepper's number, a checkbox's state. Never a password field, whose value is not read.
+  public static func compares(role: String, subrole: String = "", secure: Bool) -> Bool {
+    if secure { return false }
+    return AXTree.textRoles.contains(role) || ValueCoercion.numberRoles.contains(role) || isToggle(role: role, subrole: subrole)
+  }
+
+  /// The same value. Text is compared with its line ends made alike, since fields store them their own way. A
+  /// checkbox or a switch is compared as on or off, so "true" written and "1" read agree; a slider or a stepper as
+  /// a number, so "5" written and "5.0" read agree.
+  public static func same(_ a: String, _ b: String, role: String, subrole: String = "") -> Bool {
+    if TypedReadback.lines(a) == TypedReadback.lines(b) { return true }
+    if isToggle(role: role, subrole: subrole) {
+      guard let x = ValueCoercion.flag(a), let y = ValueCoercion.flag(b) else { return false }
+      return x == y
+    }
+    guard ValueCoercion.numberRoles.contains(role),
+          let x = Double(a.trimmingCharacters(in: .whitespaces)), let y = Double(b.trimmingCharacters(in: .whitespaces)) else { return false }
+    return x == y
+  }
+}
+
+/// What the field that was aimed at holds after a write, set against what was asked for.
+public enum ValueVerdict: Equatable {
+  /// It reads as the value that was asked for.
+  case holds
+  /// It reads as it did before, and that is not the value: the write changed nothing here.
+  case ignored
+  /// It holds something else now.
+  case other
+  /// Nothing to compare: a password field, a control whose value is neither text, a number nor a state, or a read
+  /// that gave nothing.
+  case unreadable
+
+  /// `before` is what the field read before anything was sent, nil when that is not known. A field that does not
+  /// hold the value and whose earlier value is not known is `other`: nothing shows that it was left alone.
+  public static func judge(before: String?, after: String?, wanted: String, role: String, subrole: String = "") -> ValueVerdict {
+    guard let after else { return .unreadable }
+    if ValueMatch.same(after, wanted, role: role, subrole: subrole) { return .holds }
+    guard let before else { return .other }
+    return ValueMatch.same(after, before, role: role, subrole: subrole) ? .ignored : .other
+  }
+}
+
+/// Where a value went when the field it was written to does not hold it. In a WebKit page a value written to one
+/// input goes to whichever input has the page's focus.
+public enum WriteLanding: Equatable {
+  /// Nothing that was read holds it.
+  case unknown
+  /// The field the app named as its focus holds it now and did not before.
+  case elsewhere
+
+  /// `rivalBefore` and `rivalAfter` are that other field's value before and after the write; nil is a field that
+  /// was not there or could not be read. One that could not be read before proves nothing: it may have held the
+  /// value all along.
+  public static func judge(verdict: ValueVerdict, wanted: String, rivalBefore: String?, rivalAfter: String?, rivalRole: String) -> WriteLanding {
+    guard verdict == .ignored || verdict == .other, let rivalBefore, let rivalAfter else { return .unknown }
+    let has = ValueMatch.same(rivalAfter, wanted, role: rivalRole), had = ValueMatch.same(rivalBefore, wanted, role: rivalRole)
+    return has && !had ? .elsewhere : .unknown
+  }
+}
+
+// MARK: which way a value goes
+
+/// A way a value is put into a field.
+public enum ValueWay: Equatable {
+  /// An AXValue write, typed for the control.
+  case value
+  /// The same write as the other kind of value a number input can take: its text for its number, or the reverse.
+  case otherKind
+  /// The field's whole text selected and replaced through accessibility. An app handles it as an edit.
+  case selection
+  /// The keyboard: Select All, then Edit > Paste or the keys.
+  case keys
+}
+
+public enum ValueLadder {
+  /// Whether text can be typed into a control of this role: a text field, a text area, a combo box or a stepper's field.
+  public static func takesKeys(role: String, secure: Bool) -> Bool { !secure && AXTree.confirmRoles.contains(role) }
+
+  /// The ways a set_value tries for a field, in order. Each is followed by a read of the field, and the first that
+  /// leaves the value there ends it.
+  ///
+  /// - A password field keeps the one write it has always had: it is never read back, pasted into or typed into here.
+  /// - `event` is the keyboard alone, for a control that takes typed text.
+  /// - A text area outside web content is a document's text view more often than not. A value write there is not
+  ///   an edit to the app (TextEdit closes such a document without asking to save), so its text is replaced
+  ///   through the selection first, which is one.
+  /// - A text field gets the value write, and under `auto` or `foreground` the repairs for one that acknowledges
+  ///   the write and keeps its text, as WebKit inputs do: the selection, then the keyboard.
+  /// - A number control gets the write as the kind of value it holds, then as the other kind: a web number input
+  ///   holds text and is emptied by a number.
+  public static func ways(method: InputMethod, role: String, secure: Bool, inWeb: Bool) -> [ValueWay] {
+    if secure { return [.value] }
+    let keys = takesKeys(role: role, secure: secure)
+    if method == .event, keys { return [.keys] }
+    let repairs = method == .auto || method == .foreground
+    var ways: [ValueWay]
+    if role == "AXTextArea", !inWeb { ways = [.selection, .value] }
+    else if AXTree.textRoles.contains(role) { ways = repairs ? [.value, .selection] : [.value] }
+    else if ValueCoercion.numberRoles.contains(role) { ways = [.value, .otherKind] }
+    else { ways = [.value] }
+    if keys, repairs { ways.append(.keys) }
+    return ways
+  }
+
+  /// Whether a field in web content is pressed before a value is written to it. WebKit sends a value written to an
+  /// input to whichever field has the page's focus, or nowhere, and a press moves that focus to the field without
+  /// bringing its app forward. Only a plain field that offers the press and does not say it has the focus: a combo
+  /// box's press can open its list, and a password field is not touched here.
+  public static func pressesFirst(role: String, secure: Bool, inWeb: Bool, focused: Bool?, actions: [String]) -> Bool {
+    inWeb && !secure && focused != true && ["AXTextField", "AXTextArea", "AXSearchField"].contains(role) && actions.contains("AXPress")
+  }
+
+  /// What to do about a control that kept its value, in a few words for the refusal.
+  public static func hint(role: String, subrole: String = "", actions: [String], method: InputMethod) -> String {
+    if ValueMatch.isToggle(role: role, subrole: subrole) { return "use action check or uncheck" }
+    if actions.contains("AXIncrement") || actions.contains("AXDecrement") {
+      return "use its increment and decrement actions, or arrow keys once it has the keyboard"
+    }
+    if takesKeys(role: role, secure: false) {
+      return method == .ax ? "send it with method auto or event, which can type it" : "type it with act type and this target"
+    }
+    return "read the element before trying another way"
+  }
+}
+
+// MARK: the runner's refusals
+
+extension Runner {
+  /// A control by role and label, never by what is in it.
+  static func called(_ i: NodeInfo) -> String {
+    if i.secure { return "a password field" }
+    let label = AXTree.displayLabel(i)
+    return AXTree.shortRole(i.role) + (label.isEmpty ? "" : " \"\(AXTree.clean(label, 40))\"")
+  }
+
+  /// The refusal for a control that reads as it did before a write, with nothing else sent. The same call is safe
+  /// to send again, and another way of sending the value is safe to try. In a web page the value may sit in a
+  /// field that could not be told (the one with the page's focus), and the refusal says so.
+  static func writeIgnored(_ info: NodeInfo, method: InputMethod, inWeb: Bool = false) -> ScreenError {
+    let hint = ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: method)
+    let page = inWeb && AXTree.textRoles.contains(info.role) ? "; a web page can put a written value in the field that has its focus, so read the page too" : ""
+    return ScreenError(.failed, "\(called(info)) did not take the value: it reads as it did before, and nothing else was sent; \(hint)\(page)",
+                       retryable: true, extra: ["reason": "write_ignored"])
+  }
+
+  /// The refusal for a slider, a stepper or a checkbox that changed and does not hold what was sent: it snapped to
+  /// a step or a limit, or the write emptied it (a web number input given the wrong kind of value). Sending it
+  /// again changes nothing. `empty` is the one thing said about what it holds now.
+  static func holdsAnother(_ info: NodeInfo, empty: Bool) -> ScreenError {
+    let how = empty ? "it is empty now" : "it may keep to steps or limits"
+    return ScreenError(.failed, "\(called(info)) changed and does not hold the value that was sent (\(how)); read it before sending another",
+                       retryable: false, extra: ["reason": "value_mismatch"])
+  }
+
+  /// The refusal for keys that went to a text view or a stepper's field which reads as it did before. Such a
+  /// control need not show what is typed into it, so the text may be there; nothing may send it again.
+  static func keysUnseen(_ info: NodeInfo) -> ScreenError {
+    ScreenError(.failed, "the keys were sent and \(called(info)) reads as it did before; not every control shows what is typed into it, so read the window before sending anything more",
+                retryable: false, extra: ["reason": "delivery_unknown"])
+  }
+
+  /// The refusal for a value that went into another field of a web page than the one it was written to. Nothing
+  /// more is sent: the other field has lost what it held, and the caller has to see that before going on.
+  static func wroteElsewhere(field: NodeInfo, other: NodeInfo) -> ScreenError {
+    let there = called(other), here = called(field)
+    return ScreenError(.failed, "the value went into \(there), which has the page's focus, and not into \(here): \(there) holds it now in place of what it had. Put \(there) right, then click \(here) and send the value again",
+                       retryable: false,
+                       extra: ["reason": "wrong_field", "landed_in": ["role": AXTree.shortRole(other.role), "label": AXTree.clean(AXTree.displayLabel(other), 40)]])
+  }
+
+  /// The refusal for a value an accessibility write did not leave in the field, when the keyboard could not take
+  /// over: `why` is what stopped the keys before any went. The same call is safe to send again. Lengths only.
+  static func notTyped(_ info: NodeInfo, verdict: ValueVerdict, expected: String, actual: String?, why: ScreenError) -> ScreenError {
+    var extra = why.extra
+    let what: String
+    if verdict == .other, let actual {
+      extra["expected_length"] = normalizeLineEnds(expected).count
+      extra["actual_length"] = normalizeLineEnds(actual).count
+      what = "does not hold the value after the accessibility write"
+    } else {
+      if extra["reason"] == nil { extra["reason"] = "write_ignored" }
+      what = "did not take the accessibility write"
+    }
+    return ScreenError(why.code, "\(called(info)) \(what), and it could not be typed instead: \(why.detail)", retryable: true, extra: extra)
+  }
+
+  /// The refusal for a field whose text could not be shown to be selected, so that keys would replace it and
+  /// nothing else. `pressed`: Select All went, the app does not name the field as its keyboard focus, and the field
+  /// does not report its text selected. Not pressed: a stepper's field that reports no text selection at all.
+  /// What follows a Select All replaces everything in whatever has the keyboard, so nothing followed, and the same
+  /// call is safe to send again.
+  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, pressed: Bool) -> ScreenError {
+    let field = called(info)
+    let what = pressed
+      ? "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; click \(field) and send the value again"
+      : "\(field) reports no text selection, so what it holds could not be selected and typed over; nothing was typed; \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
+    return ScreenError(.failed, what, retryable: true, extra: ["reason": "selection_unconfirmed"])
+  }
+
+  /// The refusal for a write that would reach a password field: the app names one as its focus, and a web page
+  /// sends a written value to the field with the focus. Nothing was written.
+  static func focusOnPassword(_ w: WindowInfo, _ info: NodeInfo, foreground: Bool) -> ScreenError {
+    ScreenError(foreground ? .failed : .needsForeground,
+                "\(w.app) has its keyboard focus in a password field, where a value written to \(called(info)) in a web page would go; nothing was written. Click \(called(info)) first" + (foreground ? "" : ", or retry with method foreground"),
+                retryable: true, extra: ["reason": "focus_elsewhere"])
+  }
+}

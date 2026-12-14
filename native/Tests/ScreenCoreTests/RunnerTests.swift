@@ -57,6 +57,35 @@ final class FakeMac: Platform {
     if setResult == .ok && !ignoreSetValue { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
     return setResult
   }
+  /// What a control holds after the first kind of value is written to it, where that is not the value: "" for a
+  /// web number input, which a number empties. Such a control takes the other kind as written, unless
+  /// `otherKindLeaves` says what that leaves instead.
+  var firstKindLeaves: [String: String] = [:]
+  var otherKindLeaves: [String: String] = [:]
+  /// Where an accepted value write lands instead of in its element: a WebKit page's focused field, or nil for nowhere.
+  var writesLandIn: ((String) -> String?)?
+  func setValue(_ e: String, _ s: String, otherKind: Bool) -> AXOutcome {
+    if let left = firstKindLeaves[e] {
+      log.append("\(otherKind ? "set-other" : "set") \(e) \(s)")
+      values[e] = otherKind ? (otherKindLeaves[e] ?? s) : left
+      return .ok
+    }
+    if otherKind {
+      log.append("set-other \(e) \(s)")
+      guard ValueCoercion.numberRoles.contains(nodes[e]?.role ?? "") else { return .unsupported("one kind of value") }
+      if setResult == .ok && !ignoreSetValue { values[e] = s }
+      return setResult
+    }
+    if let landing = writesLandIn {
+      log.append("set \(e) \(s)")
+      if setResult == .ok, let there = landing(e) { values[there] = s }
+      return setResult
+    }
+    return setValue(e, s)
+  }
+  /// Whether a field reports its whole text selected, asked after a Select All; nil is a field that does not say.
+  var selectionCovered: (String) -> Bool? = { _ in true }
+  func selectionCovers(_ e: String) -> Bool? { log.append("selection? \(e)"); return selectionCovered(e) }
   func insertText(_ e: String, _ s: String) -> AXOutcome {
     log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return insertResult
   }
@@ -86,11 +115,13 @@ final class FakeMac: Platform {
   var onHeaderRead: (() -> Void)?
   func columnHeader(_ e: String) -> ColumnHeaderState<String>? { onHeaderRead?(); return headers[e] }
   var states: [String: AXState] = [:]
+  /// Elements whose state comes back without a value, as when that one read fails.
+  var stateOmitsValue: Set<String> = []
   func state(_ e: String) -> AXState? {
     guard let n = nodes[e] else { return nil }
     var s = states[e] ?? AXState()
     s.secure = n.secure
-    s.value = n.secure ? nil : (values[e] ?? n.value)
+    s.value = n.secure || stateOmitsValue.contains(e) ? nil : (values[e] ?? n.value)
     return s
   }
   var parents: [String: String] = [:]

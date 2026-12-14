@@ -691,6 +691,23 @@ test('event acts carry the backend\'s method, and Layer 1 sends a background dra
   ])
 })
 
+test('an event backend can ask for a field\'s text to be replaced, and a refusal says where a value went instead', async () => {
+  const port = new MemoryHelper((_op, fields) => ({ method_used: fields.method, effect: 'changed' }))
+  const client = new HelperClient(port)
+  await new EventBackend(client, 'window').setValue(11, 'e5', 'Pier 9', { lease: 'L1' })
+  await new EventBackend(client, 'foreground').setValue(11, 'e5', 'Pier 9', { confirm: true })
+  assert.deepEqual(port.of('act'), [
+    { window: 11, lease: 'L1', act: 'set_value', target: { ref: 'e5' }, text: 'Pier 9', method: 'event' },
+    { window: 11, act: 'set_value', target: { ref: 'e5' }, text: 'Pier 9', confirm: true, method: 'foreground' },
+  ])
+  // The other field is named by role and label. What it holds is the text that was sent, and never rides along.
+  const elsewhere = refusalFromHelper({ error: 'failed', retryable: false, reason: 'wrong_field', focus_press: true, landed_in: { role: 'textField', label: 'Name', value: 'Window seat' } })
+  assert.deepEqual([elsewhere.retryable, elsewhere.detail?.reason, elsewhere.detail?.focusPress, elsewhere.detail?.landedIn], [false, 'wrong_field', true, { role: 'textField', label: 'Name' }])
+  assert.ok(!JSON.stringify(elsewhere.detail).includes('Window seat'))
+  const odd = refusalFromHelper({ error: 'failed', landed_in: 'Name', focus_press: 'yes' })
+  assert.deepEqual([odd.detail?.landedIn, odd.detail?.focusPress], [undefined, undefined])
+})
+
 // CDP
 
 class FakeSocket implements WebSocketLike {
