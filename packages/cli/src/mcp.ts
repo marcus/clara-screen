@@ -751,15 +751,17 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   const stray = Object.keys(args).filter(key => given(args, key) && !idle(args, key) && some.includes(key) && !reads.includes(key))
   if (!stray.length) return
   const suggestions: Record<string, string> = {}
-  const named = stray.map(key => {
-    const near = meant?.[kind]?.[key]
-    if (near) { suggestions[key] = near; return `${key} (did you mean ${near}?)` }
+  for (const key of stray) { const near = meant?.[kind]?.[key]; if (near) suggestions[key] = near }
+  // What this kind takes, beside the key that names the kind: the call has that one, or it would not be here.
+  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key)))
+  // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
+  const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
+    if (suggestions[key]) return `${key} (did you mean ${suggestions[key]}?)`
     const readers = Object.keys(takes).filter(k => takes[k]!.includes(key))
-    const aim = tool === 'desktop_act' && key === 'name' && typeof args.name === 'string' ? `, as its action: to aim at an element by name, give target ${shown(`name:${args.name}`)}` : ''
+    const aim = tool === 'desktop_act' && key === 'name' && typeof args.name === 'string' ? `, as its action; to aim by name give target ${echo ? JSON.stringify(`name:${args.name}`) : '"name:..."'}` : ''
     return `${key} (${readers.join(', ')} ${readers.length > 1 ? 'take' : 'takes'} it${aim})`
-  })
-  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => !some.includes(key) || reads.includes(key))
-  throw new ScreenRefusal('bad_request', `${by} ${kind} does not take ${named.join(', ')}. It takes ${accepted.join(', ')}`, { detail: { unknown: stray, suggestions } })
+  }).join(', ')}. It takes ${accepted.join(', ')}`
+  throw new ScreenRefusal('bad_request', Buffer.byteLength(say(true)) > 200 ? say(false) : say(true), { detail: { unknown: stray, suggestions } })
 }
 
 /**

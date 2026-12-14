@@ -2074,6 +2074,7 @@ for (const [tool, { by, always, base, value, idle, calls }] of Object.entries(KI
       const refused = await refusal(callTool(rt, tool, { ...base, [by]: kind, ...list[0], [key]: value[key] }))
       assert.equal(refused.code, 'bad_request', `${by} ${kind} with ${key}`)
       assert.ok(refused.message.startsWith(`${by} ${kind} does not take ${key} (`), refused.message)
+      assert.ok(Buffer.byteLength(refused.message) <= 200, `${Buffer.byteLength(refused.message)} bytes: ${refused.message}`)
       assert.deepEqual(refused.detail?.unknown, [key])
     }
     assert.deepEqual([helper.calls.length, rt.session.leases.all()], [heard, []], `${by} ${kind}: nothing was asked of the desktop`)
@@ -2094,7 +2095,7 @@ test('the reported case is refused on every surface: a name beside a type is not
   const refused = await refusal(callTool(rt, 'desktop_act', args))
   assert.deepEqual(refused.toJSON(), {
     code: 'bad_request',
-    message: 'act type does not take name (action takes it, as its action: to aim at an element by name, give target "name:Port"). It takes expect, act, window, target, method, text, confirm, sensitive, generation',
+    message: 'act type does not take name (action takes it, as its action; to aim by name give target "name:Port"). It takes expect, window, target, method, text, confirm, sensitive, generation',
     detail: { unknown: ['name'], suggestions: {} },
   })
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: args } })
@@ -2106,16 +2107,21 @@ test('the reported case is refused on every surface: a name beside a type is not
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
   // Which kinds read the key is said, several at once are named, and a word of the other tool is pointed at its own.
   const said = async (tool: string, call: Record<string, unknown>) => { const e = await refusal(callTool(rt, tool, { window: 11, ...call })); assert.equal(e.code, 'bad_request'); return e }
-  assert.match((await said('desktop_act', { act: 'click', target: 'point:4,5', to: 'point:40,50', dy: 3 })).message, /^act click does not take to \(drag takes it\), dy \(scroll takes it\)\. It takes expect, act, window, target, method, button, count, mods, sensitive, generation$/)
+  assert.match((await said('desktop_act', { act: 'click', target: 'point:4,5', to: 'point:40,50', dy: 3 })).message, /^act click does not take to \(drag takes it\), dy \(scroll takes it\)\. It takes expect, window, target, method, button, count, mods, sensitive, generation$/)
   assert.match((await said('desktop_act', { act: 'scroll', target: 'point:4,5', dy: 3, mods: ['shift'] })).message, /^act scroll does not take mods \(press, click, drag, keys take it\)\./)
-  assert.match((await said('desktop_act', { act: 'press', target: 'ref:e3', name: 'Save' })).message, /^act press does not take name \(action takes it, as its action: to aim at an element by name, give target "name:Save"\)\./)
-  assert.match((await said('desktop_intent', { verb: 'click', target: 'Search', text: 'ferry' })).message, /^verb click does not take text \(set_field takes it\)\. It takes roi, trace, noProgress, expect, verb, intent, window, target, strategy, hint, button, count, timeoutMs$/)
+  assert.match((await said('desktop_act', { act: 'press', target: 'ref:e3', name: 'Save' })).message, /^act press does not take name \(action takes it, as its action; to aim by name give target "name:Save"\)\./)
+  assert.match((await said('desktop_intent', { verb: 'click', target: 'Search', text: 'ferry' })).message, /^verb click does not take text \(set_field takes it\)\. It takes roi, trace, noProgress, expect, window, target, strategy, hint, button, count, timeoutMs$/)
   const drag = await said('desktop_intent', { verb: 'drag', target: 'Card', to: 'Done' })
   assert.match(drag.message, /^verb drag does not take target \(did you mean from\?\)\. It takes /)
   assert.deepEqual(drag.detail, { unknown: ['target'], suggestions: { target: 'from' } })
   assert.deepEqual((await said('desktop_intent', { intent: 'scroll_until', text: 'Sailing 9' })).detail, { unknown: ['text'], suggestions: { text: 'targetText' } })
-  assert.match((await refusal(callTool(rt, 'desktop_clipboard', { action: 'write', text: 'sample', window: 11 }))).message, /^action write does not take window \(copy takes it\)\. It takes action, text$/)
+  assert.match((await refusal(callTool(rt, 'desktop_clipboard', { action: 'write', text: 'sample', window: 11 }))).message, /^action write does not take window \(copy takes it\)\. It takes text$/)
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
+  // A refusal stays short. A long name is not said back, and the key that names the kind is not listed: the call has it.
+  const long = await said('desktop_act', { act: 'drag', target: 'point:4,5', to: 'point:40,50', name: 'The crossing that leaves the island at seven' })
+  assert.equal(long.message, 'act drag does not take name (action takes it, as its action; to aim by name give target "name:..."). It takes expect, window, target, to, path, method, button, mods, sensitive, generation')
+  for (const call of [{ act: 'drag', target: 'point:4,5', to: 'point:40,50', name: 'AXShowMenu' }, { act: 'type', text: 'Harbour', name: 'The crossing that leaves the island at seven' }]) assert.ok(Buffer.byteLength((await said('desktop_act', call)).message) <= 200)
+  assert.ok(Buffer.byteLength((await said('desktop_intent', { verb: 'scroll_until', targetText: 'Sailing 9', target: 'Timetable' })).message) <= 200)
   // A key given as null or left undefined is not given, as everywhere else.
   await callTool(rt, 'desktop_act', { act: 'type', window: 11, text: 'Harbour', name: null, to: undefined })
   assert.deepEqual(helper.of('act').map(a => [a.act, a.text, 'name' in a]), [['type', 'Harbour', false]])
