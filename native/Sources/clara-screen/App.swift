@@ -456,7 +456,9 @@ final class Helper {
     // Like input, managing a window needs core's lease on it: a caller that skips core cannot close or move windows.
     // A minimized window can be leased (Windows.info lists it), so restore works under the lease too.
     _ = try leases.check(lease: r.string("lease"), window: wid, foreground: false, now: Date())
-    guard let el = AX.window(w) else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(wid)", extra: Self.pixelFallback(w)) }
+    // By its number alone, as window_frame finds it. A frame or title match is enough to read a window, and here
+    // could close another one of the same app.
+    guard let el = AX.window(pid: w.pid, id: w.id) else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(wid)", extra: Self.pixelFallback(w)) }
     let focusBefore = Focus.focusedPid()
     func set(_ attr: String, _ v: CFTypeRef) throws {
       let err = AXUIElementSetAttributeValue(el, attr as CFString, v)

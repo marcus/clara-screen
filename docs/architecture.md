@@ -61,13 +61,13 @@ Each schema is the full list of what its tool takes. A key outside it is refused
 
 An action is a background act on that window. It needs the policy class of any background act there and the caller’s lease on the window, which the call takes itself, on a minimized window too. Nothing else decides. A caller that policy lets act in a window can close it, whoever opened it.
 
-The helper presses the window’s own close button or sets its minimized state. The result is what the window became: `closed`, `minimized`, `ok` when that is what was asked, and `effect`. Minimizing a minimized window, or restoring one that is not, is `ok` with `effect: "no_effect"`. A window that closed takes the caller’s lease on it along, and a batch that held it focused goes on without it.
+The helper finds the window by its number, never by a frame or title that matches, and presses its own close button or sets its minimized state. The result is what the window became: `closed`, `minimized`, `ok` when that is what was asked, and `effect`. Minimizing a minimized window, or restoring one that is not, is `ok` with `effect: "no_effect"`. A window that closed takes the caller’s lease on it along, and a batch that held it focused goes on without it.
 
 A close that leaves the window open is `ok: false`, exit status 1 on the command line. An app that asks about unsaved changes first opens a sheet or a Save panel, and `windows` lists it. Read that window with `ax`, answer it, then check that the first window is gone. An empty `windows` means the app opened nothing new: the window is as it was, or a question from an earlier close is still waiting. A window that went is closed, whatever its app showed in its place, such as a welcome window after the last document.
 
 | Refusal | When |
 | --- | --- |
-| `no_window` | The window is gone, or its app exposes no accessibility window for it |
+| `no_window` | The window is gone, or its app exposes no accessibility window with that number |
 | `unavailable` | The window has no close button, or the app refused the change. The message says which, and `error.detail.helperCode` is `failed` |
 | `busy` | Another caller of this session still holds the window’s lease after the lease wait |
 | `hidden_app`, `look_only` | Policy hides the app, or lets callers look at it only |
