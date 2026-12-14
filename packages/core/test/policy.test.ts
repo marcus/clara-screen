@@ -462,6 +462,33 @@ test('a family rule is read from the file', () => {
   assert.deepEqual([engine.access('com.example.Paint'), engine.access('com.example.NotesHelper'), engine.access('com.example.notes')], ['look', 'hidden', 'hidden'])
 })
 
+test('a key takes an underscore, which names itself: the rule is for that app and no other', () => {
+  // Real bundle ids carry one, so the file reads it. It is no wildcard, and nothing stands in for it.
+  const bundles = { 'com.example.some_app': 'hidden', 'com.example.Tools_*': 'look', 'com.example.tools_grep': 'drive' }
+  const { config, warnings } = parsePolicyConfig(JSON.stringify({ version: 1, bundles }))
+  assert.deepEqual([config.bundles, warnings], [bundles, []])
+  assert.deepEqual(parsePolicyConfig(serializePolicyConfig(config)), { config, warnings: [], migrated: false })
+  const engine = new PolicyEngine({ ...config, defaultProfile: 'unattended' })
+  const access = (bundle: string) => engine.access(bundle)
+  assert.deepEqual(['com.example.some_app', 'COM.Example.Some_App'].map(access), ['hidden', 'hidden'])
+  assert.deepEqual(['com.example.someXapp', 'com.example.some-app', 'com.example.some.app', 'com.example.someapp', 'com.example.some_app2', 'com.example.some_ap'].map(access), Array(6).fill('drive'))
+  // A family whose text ends in one is a family like any other, with an exact rule inside it.
+  assert.deepEqual(['com.example.tools_sort', 'com.example.TOOLS_sort.helper', 'com.example.tools_grep', 'com.example.tools_grep.helper'].map(access), ['look', 'look', 'drive', 'look'])
+  assert.deepEqual(['com.example.toolsXsort', 'com.example.tools-sort', 'com.example.tools.sort', 'com.example.tools'].map(access), Array(4).fill('drive'))
+  assert.equal(engine.evaluate({ caller: agent, actionClass: 'observe.ax', bundle: 'com.example.some_app' }).matchedRule, 'bundle:com.example.some_app:hidden')
+  // The helper is sent each rule as it was written.
+  assert.ok(engine.hiddenBundles().includes('com.example.some_app'))
+  assert.deepEqual(engine.visibleBundles().sort(), ['com.example.Tools_*', 'com.example.tools_grep'])
+  assert.deepEqual(engine.bundleRules().filter(r => r.source === 'set').map(r => r.bundle).sort(), ['com.example.Tools_*', 'com.example.some_app', 'com.example.tools_grep'])
+  // The other way round: a rule written with another character does not cover an id that has an underscore there.
+  const others = parsePolicyConfig({ bundles: { 'com.example.my-app': 'hidden', 'com.example.my.app': 'hidden', 'com.example.my.*': 'hidden', 'com.example.myXapp': 'hidden' } })
+  assert.equal(new PolicyEngine(others.config).access('com.example.my_app'), 'drive')
+  // Two keys that differ in an underscore are two apps. Two that differ in case are one, as for any key.
+  const two = parsePolicyConfig({ bundles: { 'com.example.my_app': 'hidden', 'com.example.my-app': 'look', 'com.example.My_App': 'drive' } })
+  assert.deepEqual(two.config.bundles, { 'com.example.my_app': 'hidden', 'com.example.my-app': 'look' })
+  assert.deepEqual(two.warnings, ['app com.example.My_App is also written com.example.my_app; keeping the stricter of the two rules, hidden'])
+})
+
 test('one app written twice in two cases keeps the stricter rule, whichever is read first', () => {
   const pairs: [string, string][] = [['hidden', 'drive'], ['look', 'prompt'], ['prompt', 'drive'], ['hidden', 'look'], ['look', 'drive']]
   for (const [strict, loose] of pairs) for (const order of ['strict first', 'loose first']) {
@@ -498,14 +525,15 @@ test('an app rule whose key cannot be read stops the file, as it stops the engin
     assert.throws(() => new PolicyEngine({ bundles: { [key]: 'hidden' } }), badConfig, key)
   }
   // A key that is not made of what a bundle id is made of. One with letters outside ASCII is among them: core and
-  // the helper lower-case a few of those differently, and a rule has to read the same on both sides.
-  for (const key of ['bad bundle!', 'com.example.my_app', '', '.com.example', 'com.example.\u039f\u03a3', 'com.ex\u00e4mple.app', 'com.example.' + 'a'.repeat(250)]) {
-    assert.match(refused({ [key]: 'hidden' }), /^app rule ".*cannot be read: a bundle id is up to 255 ASCII letters, digits, "\." and "-"$/, key)
+  // the helper lower-case a few of those differently, and a rule has to read the same on both sides. An underscore
+  // is read, but not in front: `__proto__` is no rule, and a plain object would swallow it without a word.
+  for (const key of ['bad bundle!', 'com.example.my app', '', '.com.example', '_com.example.app', '__proto__', 'com.example.\u039f\u03a3', 'com.ex\u00e4mple.app', 'com.example.' + 'a'.repeat(250)]) {
+    assert.match(refused({ [key]: 'hidden' }), /^app rule ".*cannot be read: a bundle id is up to 255 ASCII letters, digits, "\.", "-" and "_", and starts with a letter or digit$/, key)
   }
-  assert.equal(refused({ 'com.example.app': 'hidden', 'com.example.-app.9': 'look', '9com.example.*': 'drive' }), 'read')
+  assert.equal(refused({ 'com.example.app': 'hidden', 'com.example.-app.9': 'look', '9com.example.*': 'drive', 'com.example.my_app': 'prompt', 'a_': 'look' }), 'read')
   // The other rules in the file do not make up for it, and neither does a rule that would only have opened an app.
   assert.notEqual(refused({ 'com.example.Bank': 'hidden', 'com.*.vault': 'drive' }), 'read')
-  assert.equal(refused({ ['com.example.' + 'a'.repeat(250)]: 'hidden' }).length < 140, true, 'a long key is cut in the message')
+  assert.equal(refused({ ['com.example.' + 'a'.repeat(250)]: 'hidden' }).length < 180, true, 'a long key is cut in the message')
 })
 
 test('text that is not JSON is refused rather than read as an empty policy', () => {

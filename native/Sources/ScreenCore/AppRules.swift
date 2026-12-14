@@ -1,9 +1,12 @@
 // App rules as the helper applies them: which apps are hidden from agents. Policy lives in core
 // (packages/core/src/policy); the helper holds its last line. A rule reads the same on both sides:
 //   - bundle ids compare without regard to case, as macOS does
-//   - a rule is one bundle id, or the start of one followed by `*` for every app whose id starts with it
+//   - a rule is one bundle id, or the start of one followed by `*` for every app whose id starts with it. That
+//     final `*` is the only character with a meaning: every other one names itself, `_` and `.` too
 //   - of a client's own rules the most specific that matches decides: an exact id before any family, then the
 //     longest family
+// Which characters a key may hold is checked where the owner writes one, in the policy file (config.ts in core),
+// and not here: the helper compares whatever a client states.
 // Two things are the helper's own:
 //   - the built-in list is a floor: an app on it is hidden from every client, and no rule a client sends opens it
 //   - a request is judged by the rules it states. One that states none is judged by the built-in list alone, and

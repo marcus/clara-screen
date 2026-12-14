@@ -285,6 +285,47 @@ test('a policy file with an app rule that cannot be read answers no check, where
   assert.equal((await run('--socket', 'off', '--policy', path, 'policy', 'show')).json.error.code, 'bad_config')
 })
 
+test('a rule for an app whose id has an underscore is read from the file, shown, checked and stated to the helper', async () => {
+  const path = join(scratch, 'underscore.json')
+  writeFileSync(path, JSON.stringify({ version: 1, bundles: { 'com.example.some_app': 'hidden', 'com.example.tools_*': 'hidden', 'com.example.tools_grep': 'look' } }))
+  const at = ['--socket', 'off', '--policy', path]
+  const show = await run(...at, 'policy', 'show')
+  assert.deepEqual([show.code, show.json.warnings], [0, undefined])
+  assert.deepEqual(show.json.bundles, [
+    { bundle: 'com.example.some_app', access: 'hidden', source: 'set' }, { bundle: 'com.example.tools_*', access: 'hidden', source: 'set' },
+    { bundle: 'com.example.tools_grep', access: 'look', source: 'set' },
+  ])
+  // The underscore names itself: the rule is for that app, and for no app that has another character there.
+  const answers: Record<string, string> = {}
+  for (const bundle of ['com.example.some_app', 'COM.Example.Some_App', 'com.example.someXapp', 'com.example.some-app', 'com.example.tools_sort', 'com.example.tools_grep', 'com.example.toolsXsort']) {
+    const check = await run(...at, 'policy', 'check', '--class', 'observe.pixels', '--bundle', bundle)
+    answers[bundle] = check.json.code ?? check.json.effect
+  }
+  assert.deepEqual(answers, {
+    'com.example.some_app': 'hidden_app', 'COM.Example.Some_App': 'hidden_app', 'com.example.someXapp': 'allow', 'com.example.some-app': 'allow',
+    'com.example.tools_sort': 'hidden_app', 'com.example.tools_grep': 'allow', 'com.example.toolsXsort': 'allow',
+  })
+
+  const { helper, rt } = await runtime({ policyPath: path })
+  const frame = { x: 0, y: 0, width: 400, height: 300 }
+  helper.extraWindows = [
+    { window: 21, bundle: 'com.example.some_app', app: 'Some App', title: 'One', frame, onscreen: true }, { window: 22, bundle: 'com.example.someXapp', app: 'Other', title: 'Two', frame, onscreen: true },
+    { window: 23, bundle: 'com.example.tools_sort', app: 'Sort', title: 'Three', frame, onscreen: true }, { window: 24, bundle: 'com.example.tools_grep', app: 'Grep', title: 'Four', frame, onscreen: true },
+  ]
+  const listed = await callTool(rt, 'desktop_windows') as { windows: { window: number }[] }
+  assert.deepEqual(listed.windows.map(w => w.window), [22, 24, 11, 12])
+  const sent = helper.of('windows')[0]!
+  for (const rule of ['com.example.some_app', 'com.example.tools_*']) assert.ok(sent.hidden_bundles.includes(rule), rule)
+  assert.deepEqual(sent.visible_bundles, ['com.example.tools_grep'])
+  rt.session.close()
+
+  // A space is still no part of a key: read as an id it would name no app, so the file stops.
+  writeFileSync(path, JSON.stringify({ version: 1, bundles: { 'Some App': 'hidden' } }))
+  const space = await run(...at, 'policy', 'show')
+  assert.deepEqual([space.code, space.json.error.code], [1, 'bad_config'])
+  assert.equal(space.json.error.message, 'app rule "Some App" cannot be read: a bundle id is up to 255 ASCII letters, digits, ".", "-" and "_", and starts with a letter or digit')
+})
+
 test('with no helper, health still answers and screen commands fail with a structured refusal', async () => {
   const health = await run(...OFF, 'health')
   assert.equal(health.code, 0)

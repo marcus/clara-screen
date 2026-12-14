@@ -26,11 +26,12 @@ export interface ParsedPolicyConfig {
 
 /**
  * The key of an app rule: a bundle id, or the start of one followed by `*` for every app whose id starts with it.
- * ASCII letters, digits, `.` and `-` only, which is what a bundle id is made of. A letter outside ASCII is refused
- * on purpose: JS and Swift lower-case a few of them differently (a capital sigma at the end of a word), and a rule
+ * ASCII letters, digits, `.`, `-` and `_` only, the first a letter or digit. That is the documented alphabet of a
+ * bundle id and `_` besides, which macOS does not refuse and real ids carry. A letter outside ASCII is refused on
+ * purpose: JS and Swift lower-case a few of them differently (a capital sigma at the end of a word), and a rule
  * has to read the same in core and in the helper.
  */
-const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}\*?$/
+const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\*?$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const entries = (v: unknown): [string, unknown][] => isObject(v) ? Object.entries(v) : []
@@ -82,7 +83,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     const pattern = bundlePattern(bundle)
     // The engine refuses the same key. Dropped with a warning, a rule meant to hide an app would leave it open.
     if (!pattern) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a * goes once, at the end of a bundle id`)
-    if (!BUNDLE.test(bundle)) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id is up to 255 ASCII letters, digits, "." and "-"`)
+    if (!BUNDLE.test(bundle)) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id is up to 255 ASCII letters, digits, ".", "-" and "_", and starts with a letter or digit`)
     let access: BundleAccess = 'hidden'
     if (BUNDLE_ACCESS.includes(value as BundleAccess)) access = value as BundleAccess
     else warnings.push(`app ${bundle} has unknown access ${String(value)}; hiding it`)

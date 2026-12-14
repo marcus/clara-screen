@@ -63,6 +63,23 @@ final class AppRulesTests: XCTestCase {
     XCTAssertTrue(HiddenRules(builtin: [], hidden: ["com.example.app"], visible: ["com.example.app"]).isHidden("com.example.app"))
   }
 
+  func testAnUnderscoreNamesItselfInAKeyAndInAnId() {
+    // Real bundle ids carry one. It is no wildcard and nothing stands in for it: the rule names that app only.
+    let rules = HiddenRules(builtin: [], hidden: ["com.example.some_app", "com.example.Tools_*"], visible: ["com.example.tools_grep"])
+    let expected: [(String, Bool)] = [
+      ("com.example.some_app", true), ("COM.Example.Some_App", true),
+      ("com.example.someXapp", false), ("com.example.some-app", false), ("com.example.some.app", false), ("com.example.someapp", false),
+      ("com.example.some_app2", false), ("com.example.some_ap", false),
+      // A family whose text ends in one is a family like any other, with an exact rule inside it.
+      ("com.example.tools_sort", true), ("com.example.TOOLS_sort.helper", true), ("com.example.tools_grep", false), ("com.example.tools_grep.helper", true),
+      ("com.example.toolsXsort", false), ("com.example.tools-sort", false), ("com.example.tools.sort", false), ("com.example.tools", false),
+    ]
+    for (bundle, hidden) in expected { XCTAssertEqual(rules.isHidden(bundle), hidden, bundle) }
+    // The other way round: a rule written with another character does not cover an id that has an underscore there.
+    let others = HiddenRules(builtin: [], hidden: ["com.example.my-app", "com.example.my.app", "com.example.my.*", "com.example.myXapp"])
+    XCTAssertFalse(others.isHidden("com.example.my_app"))
+  }
+
   func testAStarAnywhereButTheEndMatchesNothing() {
     let rules = HiddenRules(builtin: [], hidden: ["com.*.vault", "*.example", "com.example.**", "*"])
     for bundle in ["com.example.vault", "com.example", "com.example.app", "anything"] {

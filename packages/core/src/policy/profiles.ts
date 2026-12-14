@@ -55,6 +55,8 @@ export const HIDDEN_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
  * How the key of an app rule is read, here and in the helper: one bundle id, or every id that starts with the text
  * before a final `*` (`com.example.*`, `com.example.Notes*`). Lower-cased, because bundle ids compare without regard
  * to case. `undefined` for a `*` anywhere else or on its own: such a rule would match nothing and say nothing.
+ * That final `*` is the only character with a meaning. Every other one names itself, `_` and `.` too: the text is
+ * compared, never run as a pattern.
  */
 export function bundlePattern(rule: string): { text: string; family: boolean } | undefined {
   const star = rule.indexOf('*')
