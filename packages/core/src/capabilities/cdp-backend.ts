@@ -66,6 +66,42 @@ export function pagePoint(frame: PageFrame | undefined, p: Point, window: number
 
 interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 
+/** Refusals of a call that was never written to the page: the connection could not be made. */
+const unwritten = new WeakSet<ScreenRefusal>()
+
+/** Whether a call that failed may have reached the page. Not one that was never written, and not one the browser answered by refusing it. */
+const mayHaveArrived = (error: unknown): boolean => !(error instanceof ScreenRefusal && (unwritten.has(error) || error.code === 'bad_request'))
+
+/**
+ * The refusal of an act on a page that stopped after some of its input was written. The page may have taken what
+ * went out, so the same act is not one to send again: the refusal is not retryable, in the words and fields used for
+ * any input whose reply was lost (`delivery_unknown`, which also keeps a caller from sending the input another way).
+ * `sent` adds what went out, under the helper's names for it: `combosSent`, `typedChars`.
+ */
+export function sentPartWay(error: unknown, sent: { method?: string; combosSent?: number; typedChars?: number } = {}): ScreenRefusal {
+  const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('unavailable', error instanceof Error ? error.message : String(error))
+  const said = refusal.detail?.reason === 'delivery_unknown'
+  return new ScreenRefusal(refusal.code, said ? refusal.message : `${refusal.message}. The input may have reached the page: read the page again before sending it again`,
+    { retryable: false, detail: { ...refusal.detail, reason: 'delivery_unknown', ...sent } })
+}
+
+/**
+ * What one call that presses keys or types has written so far, as the helper keeps it (Delivery in Runner.swift):
+ * `left` once anything went out, and how many combinations or characters did, under the name the helper reports.
+ */
+interface Delivery { left: boolean; sent: number; counts?: 'combosSent' | 'typedChars' }
+
+/** A failure as its caller gets it: as it is while nothing went out, and after that as input that stopped part-way. */
+const partWay = (error: unknown, d: Delivery, method: string): unknown => d.left ? sentPartWay(error, { method, ...(d.counts ? { [d.counts]: d.sent } : {}) }) : error
+
+/** One key's down and up exactly as given. */
+function keyPair(key: string, options: { code?: string; keyCode?: number; modifiers?: number; text?: string } = {}): { type: string; key: string; code?: string }[] {
+  const base = { key, ...(options.code ? { code: options.code } : {}), ...(options.keyCode ? { windowsVirtualKeyCode: options.keyCode } : {}), ...(options.modifiers ? { modifiers: options.modifiers } : {}) }
+  return [{ type: options.text ? 'keyDown' : 'rawKeyDown', ...base, ...(options.text ? { text: options.text } : {}) }, { type: 'keyUp', ...base }]
+}
+/** The Return that confirms typed text. */
+const CONFIRM = keyPair('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
+
 const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
 
 /** Page targets a browser lists at `http://host:port/json`. */
@@ -218,7 +254,9 @@ export class CdpBackend implements CapabilityBackend {
         clearTimeout(timer)
         this.opening = undefined
         this.lastError = message
-        reject(new ScreenRefusal('unavailable', `the DevTools target at ${this.wsUrl} is not reachable: ${message}`, { retryable: true }))
+        const refusal = new ScreenRefusal('unavailable', `the DevTools target at ${this.wsUrl} is not reachable: ${message}`, { retryable: true })
+        unwritten.add(refusal)
+        reject(refusal)
       }
       const timer = setTimeout(() => { try { socket?.close() } catch { /* already gone */ } failed('connect timed out') }, this.connectTimeoutMs)
       try { socket = this.factory(this.wsUrl) } catch (error) { failed(error instanceof Error ? error.message : String(error)); return }
@@ -245,10 +283,14 @@ export class CdpBackend implements CapabilityBackend {
     else pending.resolve(message.result ?? {})
   }
 
-  /** Any CDP method. The plumbing escape hatch for everything this class has no name for. */
-  async send<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  /**
+   * Any CDP method. The plumbing escape hatch for everything this class has no name for. With `reply` false the call
+   * is written and its answer is not waited for: that is how a key comes up while the page is not answering.
+   */
+  async send<T = any>(method: string, params: Record<string, unknown> = {}, reply = true): Promise<T> {
     await this.connect()
     const socket = this.socket!
+    if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); return undefined as T }
     const id = ++this.next
     return new Promise<T>((resolve, reject) => {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }
@@ -402,27 +444,61 @@ export class CdpBackend implements CapabilityBackend {
 
   insertText(text: string): Promise<unknown> { return this.send('Input.insertText', { text }) }
 
+  /**
+   * The events of one key press, in order: its modifiers down, the key down and up, its modifiers up. A key that
+   * went down comes up. When an event fails, the key-ups still owed are written without waiting for the page to
+   * answer them: a page that is busy answers nothing until it is done, and takes the key-ups in their turn when it
+   * is. (A page that shows a dialog takes no input at all: the browser drops key-ups written while it shows, as it
+   * does when a hand lets go of the keys with the dialog up.) `count` is what the press adds to the tally in `d`
+   * once its key has gone out.
+   */
+  private async press(events: readonly { type: string; key: string; code?: string }[], d: Delivery, count = 1): Promise<void> {
+    const downs = events.filter(e => e.type !== 'keyUp').length
+    let written = 0
+    const wrote = (): void => { d.left = true; written += 1; if (written === downs) d.sent += count }
+    try {
+      for (const event of events) { await this.send('Input.dispatchKeyEvent', { ...event }); wrote() }
+    } catch (error) {
+      // An event that timed out is with the browser and takes its turn. One that failed any other way may be lost
+      // with its connection: a key-down counts as sent, so the key is let go, and a key-up is written again.
+      const again = events[written]!.type === 'keyUp' && !(error instanceof ScreenRefusal && error.code === 'timeout')
+      if (mayHaveArrived(error) && !again) wrote()
+      const down = events.slice(0, written).filter(e => e.type !== 'keyUp')
+      const owed = events.slice(written).filter(e => e.type === 'keyUp' && down.some(k => k.key === e.key && k.code === e.code))
+      try { for (const up of owed) await this.send('Input.dispatchKeyEvent', { ...up }, false) } catch { /* the page is gone, and its keys with it */ }
+      throw partWay(error, d, 'Input.dispatchKeyEvent')
+    }
+  }
+
   /** One key event pair exactly as given. `keys()` and `type()` are the ones that know what a keyboard sends. */
   async key(key: string, options: { code?: string; keyCode?: number; modifiers?: number; text?: string } = {}): Promise<void> {
-    const base = { key, ...(options.code ? { code: options.code } : {}), ...(options.keyCode ? { windowsVirtualKeyCode: options.keyCode } : {}), ...(options.modifiers ? { modifiers: options.modifiers } : {}) }
-    await this.send('Input.dispatchKeyEvent', { type: options.text ? 'keyDown' : 'rawKeyDown', ...base, ...(options.text ? { text: options.text } : {}) })
-    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+    await this.press(keyPair(key, options), { left: false, sent: 0 })
   }
 
   /**
    * Key combinations in the native route's grammar ("cmd+a", "shift+right,return"), as the events a keyboard sends.
-   * The whole sequence is parsed first: a name it does not know is refused before any key is sent.
+   * The whole sequence is parsed first: a name it does not know is refused before any key is sent. One that fails
+   * later says how many combinations went out (`combosSent`: those whose key went down) and is not retryable.
    */
   async keys(sequence: string | readonly string[]): Promise<void> {
-    for (const combo of parseKeys(sequence)) for (const event of keyEvents(combo)) await this.send('Input.dispatchKeyEvent', { ...event })
+    const d: Delivery = { left: false, sent: 0, counts: 'combosSent' }
+    for (const combo of parseKeys(sequence)) await this.press(keyEvents(combo), d)
   }
 
-  /** Typed text as a keyboard gives it: a key press for each character it has a key for, Return and Tab as their keys, and anything else inserted whole. */
-  async type(text: string): Promise<void> {
+  /**
+   * Typed text as a keyboard gives it: a key press for each character it has a key for, Return and Tab as their keys,
+   * and anything else inserted whole. `confirm` presses Return after the text. Text that fails part-way says how many
+   * characters went out (`typedChars`, a line break of either kind as one) and is not retryable.
+   */
+  async type(text: string, options: { confirm?: boolean } = {}): Promise<void> {
+    const d: Delivery = { left: false, sent: 0, counts: 'typedChars' }
     for (const step of typingSteps(text)) {
-      if ('insert' in step) await this.insertText(step.insert)
-      else for (const event of step.events) await this.send('Input.dispatchKeyEvent', { ...event })
+      if ('events' in step) { await this.press(step.events, d); continue }
+      const wrote = (): void => { d.left = true; d.sent += Array.from(step.insert).length }
+      try { await this.insertText(step.insert) } catch (error) { if (mayHaveArrived(error)) wrote(); throw partWay(error, d, 'Input.insertText') }
+      wrote()
     }
+    if (options.confirm) await this.press(CONFIRM, d, 0)
   }
 
   /** Focuses an element and selects what it holds, so inserted text replaces it. False when there is no such element. */

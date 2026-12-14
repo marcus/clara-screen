@@ -120,7 +120,7 @@ function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; vi
     drag: async (from: { x: number; y: number }, to: { x: number; y: number }) => { log.push(`drag ${from.x},${from.y}>${to.x},${to.y}`) },
     focus: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : at(1, 1); log.push(`focus ${q.selector ?? q.name ?? q.text ?? (q.point ? `${q.point.x},${q.point.y}` : undefined)}${found ? '' : ' (none)'}`); return Boolean(found) },
     insertText: async (text: string) => { log.push(`insert ${text}`) },
-    type: async (text: string) => { log.push(`type ${text}`) },
+    type: async (text: string, options: { confirm?: boolean } = {}) => { log.push(`type ${text}${options.confirm ? ' and Return' : ''}`) },
     key: async (key: string) => { log.push(`key ${key}`) },
     keys: async (keys: string | readonly string[]) => { log.push(`keys ${keys}`) },
     wheel: async (_x: number, _y: number, _dx: number, dy: number) => { wheels += 1; log.push(`wheel ${dy}`) },
@@ -1166,7 +1166,7 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
     await session.act(alice, { act: 'click', window: page, target: { shot: look.shot, x: 300, y: 200 } })
     await session.act(alice, { act: 'type', window: page, text: 'hello', confirm: true })
     await session.act(alice, { act: 'scroll', window: page, target: { point: { x: 5, y: 5 } }, dy: 3 })
-    assert.deepEqual(log.slice(5), ['click 300,200', 'type hello', 'key Enter', 'wheel 120'])
+    assert.deepEqual(log.slice(5), ['click 300,200', 'type hello and Return', 'wheel 120'])
     await assert.rejects(session.act(alice, { act: 'click', window: page, target: { ref: 'e3' } }), refusal('bad_request'))
     assert.match((await session.ax(alice, { window: page, query: 'save' })).text, /^button "Save"/)
     assert.equal((await session.ax(alice, { window: page, query: 'save', waitMs: 0 })).reads, 1)

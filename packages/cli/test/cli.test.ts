@@ -374,6 +374,91 @@ test('a page attached with --cdp and no window answers to the browser rules in t
   assert.deepEqual(await under(undefined), { answers: all('unavailable'), windows: [[-1, 'org.chromium.Chromium']] })
 })
 
+type PageCall = { id: number; method: string; params: Record<string, any> }
+
+/**
+ * Just enough of a page's DevTools socket for a command to drive. Every call is answered with nothing in it, unless
+ * `drop` picks it: then the connection goes as the call arrives. What each connection was sent is kept.
+ */
+async function pageServer(drop: (call: PageCall) => boolean): Promise<{ url: string; connections: PageCall[][]; close(): Promise<void> }> {
+  const connections: PageCall[][] = [], open = new Set<{ destroy(): void }>()
+  const server = createServer((_req, res) => { res.statusCode = 404; res.end() })
+  server.on('upgrade', (req, socket) => {
+    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.on('error', () => {})
+    open.add(socket)
+    const calls: PageCall[] = []
+    connections.push(calls)
+    let unread = Buffer.alloc(0)
+    socket.on('data', chunk => {
+      unread = Buffer.concat([unread, chunk])
+      // Several frames can arrive at once, and one can arrive in pieces.
+      for (;;) {
+        if (unread.length < 2) return
+        let length = unread[1]! & 0x7f, offset = 2
+        if (length === 126) { if (unread.length < 4) return; length = unread.readUInt16BE(2); offset = 4 }
+        else if (length === 127) { if (unread.length < 10) return; length = Number(unread.readBigUInt64BE(2)); offset = 10 }
+        if (unread.length < offset + 4 + length) return
+        const opcode = unread[0]! & 0x0f, mask = unread.subarray(offset, offset + 4), payload = Buffer.from(unread.subarray(offset + 4, offset + 4 + length))
+        unread = unread.subarray(offset + 4 + length)
+        if (opcode === 8) { socket.end(Buffer.from([0x88, 0])); return }
+        if (opcode !== 1) continue
+        for (let i = 0; i < payload.length; i++) payload[i]! ^= mask[i % 4]!
+        const call = JSON.parse(payload.toString('utf8')) as PageCall
+        calls.push(call)
+        if (drop(call)) { socket.destroy(); return }
+        const reply = Buffer.from(JSON.stringify({ id: call.id, result: {} }))
+        socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]))
+      }
+    })
+  })
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  return {
+    url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/devtools/page/1`, connections,
+    close: () => new Promise(r => { for (const socket of open) socket.destroy(); server.closeAllConnections(); server.close(() => r()) }),
+  }
+}
+
+test('keys and text that a page takes only part of end a batch at that step, and a command prints the same refusal: not to be sent again, with what went out', async () => {
+  const keyEvent = (nth: number) => { let seen = 0; return (call: PageCall) => call.method === 'Input.dispatchKeyEvent' && ++seen === nth }
+  const keys = (calls: PageCall[]) => calls.filter(c => c.method === 'Input.dispatchKeyEvent').map(c => `${c.params.type === 'keyUp' ? 'up' : 'down'} ${c.params.key}`)
+  const partWay = (error: { code: string; message: string; retryable?: boolean; detail?: unknown } | undefined, sent: object): void => {
+    assert.deepEqual([error?.code, error?.retryable, error?.detail], ['unavailable', false, { reason: 'delivery_unknown', method: 'Input.dispatchKeyEvent', ...sent }])
+    assert.match(error!.message, /The input may have reached the page: read the page again before sending it again$/)
+  }
+
+  // The page goes as the s of cmd+s arrives. The step after it never runs, and the keys are let go on a new connection.
+  const first = await pageServer(keyEvent(2))
+  try {
+    const rt = await createRuntime({ socket: 'off', cdpUrl: first.url, policyPath: POLICY, caller: 'tester' })
+    const batch = await callTool(rt, 'desktop_batch', { steps: [
+      { tool: 'desktop_act', args: { act: 'keys', window: -1, keys: ['cmd+s', 'tab'] } }, { tool: 'desktop_act', args: { act: 'type', window: -1, text: 'after' } },
+    ] }) as { ok: boolean; completed: number; failedAt: number; stopped: boolean; results: { ok: boolean; error?: { code: string; message: string; retryable?: boolean; detail?: unknown } }[] }
+    assert.deepEqual([batch.ok, batch.completed, batch.failedAt, batch.stopped, batch.results.length], [false, 0, 0, true, 1])
+    partWay(batch.results[0]!.error, { combosSent: 1 })
+    assert.equal(toolFailed('desktop_batch', batch), true)
+    assert.deepEqual(first.connections.map(keys), [['down Meta', 'down s'], ['up s', 'up Meta']])
+    await rt.session.close()
+  } finally { await first.close() }
+
+  // The same from a command, which exits 1 with the refusal on its output.
+  const second = await pageServer(keyEvent(2))
+  try {
+    const chord = await run(...OFF, '--cdp-url', second.url, 'act', 'keys', '--window', '-1', '--keys', 'cmd+s,tab')
+    assert.equal(chord.code, 1, chord.out)
+    partWay(chord.json.error, { combosSent: 1 })
+    assert.deepEqual(second.connections.map(keys), [['down Meta', 'down s'], ['up s', 'up Meta']])
+  } finally { await second.close() }
+  const third = await pageServer(keyEvent(9))
+  try {
+    const text = await run(...OFF, '--cdp-url', third.url, 'act', 'type', '--window', '-1', '--text', 'north pier')
+    assert.equal(text.code, 1, text.out)
+    partWay(text.json.error, { typedChars: 5 })
+    assert.deepEqual(third.connections.map(keys), [['down n', 'up n', 'down o', 'up o', 'down r', 'up r', 'down t', 'up t', 'down h'], ['up h']])
+  } finally { await third.close() }
+})
+
 test('batch runs tool calls in order on one session and one lease, and stops at the first failure unless told to go on', async () => {
   assert.deepEqual(toolCall(['batch'], { steps: '[{"tool":"desktop_windows"},{"tool":"desktop_act","args":{"act":"type","window":11,"text":"12"}}]', 'continue-on-error': true }), {
     name: 'desktop_batch',

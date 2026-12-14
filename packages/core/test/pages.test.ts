@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { CapabilityRegistry, CdpBackend } from '../src/capabilities/index.ts'
+import type { WebSocketLike } from '../src/capabilities/index.ts'
 import { keyEvents, modifierFlags, parseKeyCombo, parseKeys, typingSteps } from '../src/capabilities/cdp-keys.ts'
 import type { PageKeyEvent } from '../src/capabilities/cdp-keys.ts'
 import { DesktopSession } from '../src/router/index.ts'
@@ -243,6 +244,223 @@ test('keys, typed text and held modifiers reach a page as a keyboard and mouse w
   await assert.rejects(session.act(agent, { act: 'keys', window, keys: ['cmd+shift+q'] }), refusal('bad_request'))
   await assert.rejects(session.act(agent, { act: 'click', window, target: { point: { x: 40, y: 30 } }, mods: ['hyper'] }), refusal('bad_request'))
   assert.deepEqual(sent, [])
+})
+
+// Keys and text that fail part-way
+
+type PageCall = { id: number; method: string; params: Record<string, any> }
+
+/** A connection to a page that is not there. Every call is answered unless `answer` says otherwise, and what was sent is kept. */
+class PageSocket implements WebSocketLike {
+  sent: PageCall[] = []
+  /** What a call gets, counted from 1: nothing at all for `undefined`, the connection gone as it arrives for `'close'`. */
+  answer: (call: PageCall, nth: number, socket: PageSocket) => unknown = () => ({})
+  private listeners: Record<string, ((event: any) => void)[]> = {}
+  private opens: boolean
+  constructor(opens = true) { this.opens = opens }
+  addEventListener(type: string, listener: (event: any) => void): void {
+    (this.listeners[type] ??= []).push(listener)
+    if (type === 'open' && this.opens) queueMicrotask(() => this.emit('open'))
+    if (type === 'error' && !this.opens) queueMicrotask(() => this.emit('error', { message: 'ECONNREFUSED' }))
+  }
+  emit(type: string, event: unknown = {}): void { for (const l of this.listeners[type] ?? []) l(event) }
+  send(data: string): void {
+    const call = JSON.parse(data) as PageCall
+    this.sent.push(call)
+    const answer = this.answer(call, this.sent.length, this)
+    if (answer === 'close') queueMicrotask(() => this.emit('close'))
+    else if (answer !== undefined) queueMicrotask(() => this.emit('message', { data: JSON.stringify({ id: call.id, ...(answer && typeof answer === 'object' && 'error' in answer ? answer : { result: answer }) }) }))
+  }
+  close(): void { queueMicrotask(() => this.emit('close')) }
+}
+
+/** What a page was sent, a word or two for each call: "down Meta", "up s", "insert é". */
+const brief = (calls: PageCall[]) => calls.map(c => c.method === 'Input.dispatchKeyEvent' ? `${c.params.type === 'keyUp' ? 'up' : 'down'} ${c.params.key}` : c.method === 'Input.insertText' ? `insert ${c.params.text}` : c.method === 'Input.dispatchMouseEvent' ? c.params.type : c.method)
+
+/** A page on connections that are not there. `sockets` is every connection it tried, the first one and any after it opening as told. */
+function scriptedPage(answer: PageSocket['answer'], { opens = true, reopens = true } = {}) {
+  const sockets: PageSocket[] = []
+  const page = new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', timeoutMs: 30, webSocket: () => {
+    const socket = new PageSocket(sockets.length === 0 ? opens : reopens)
+    socket.answer = answer
+    sockets.push(socket)
+    return socket
+  } })
+  return { page, sockets, heard: () => sockets.map(s => brief(s.sent)) }
+}
+
+/** The refusal of input that stopped part-way: not to be sent again, in the words and fields used for any input whose reply was lost, with what went out. */
+const partWay = (code: string, detail: Record<string, unknown>) => (error: unknown) => {
+  assert.ok(error instanceof ScreenRefusal, String(error))
+  assert.deepEqual([error.code, error.retryable, error.detail], [code, false, { reason: 'delivery_unknown', ...detail }])
+  assert.match(error.message, /[^.]\. The input may have reached the page: read the page again before sending it again$/)
+  return true
+}
+const KEY = 'Input.dispatchKeyEvent'
+
+test('a chord that fails part-way lets go of every key it pressed, counts the combinations that went out, and is not to be sent again', async () => {
+  // cmd+shift+s then tab is eight events. The chord, pressed and let go once, is the first six.
+  const chord = ['down Meta', 'down Shift', 'down s', 'up s', 'up Shift', 'up Meta']
+  const cases: [number, string[], number][] = [
+    [1, ['down Meta', 'up Meta'], 0], [2, ['down Meta', 'down Shift', 'up Shift', 'up Meta'], 0],
+    // The key itself went out: the page may have done what the chord does.
+    [3, chord, 1], [4, chord, 1], [5, chord, 1], [6, chord, 1],
+    [7, [...chord, 'down Tab', 'up Tab'], 2], [8, [...chord, 'down Tab', 'up Tab'], 2],
+  ]
+  for (const [silent, heard, combosSent] of cases) {
+    // A page that stops answering at one event answers none after it: it is busy, or showing a dialog the key opened.
+    const { page, sockets } = scriptedPage((_call, nth) => nth >= silent ? undefined : {})
+    await assert.rejects(page.keys(['cmd+shift+s', 'tab']), partWay('timeout', { method: KEY, combosSent }), `event ${silent}`)
+    assert.deepEqual(brief(sockets[0]!.sent), heard, `event ${silent}: every key that went down came up, once, and nothing was sent after`)
+  }
+  // The keys come up as a hand lets go of them: the key, then the modifiers in reverse, each with what is still held.
+  const { page, sockets } = scriptedPage((_call, nth) => nth >= 3 ? undefined : {})
+  await assert.rejects(page.keys(['cmd+shift+s', 'tab']))
+  assert.deepEqual(sockets[0]!.sent.slice(3).map(c => line(c.params as PageKeyEvent)), ['up s KeyS 83 12', 'up Shift ShiftLeft 16 4', 'up Meta MetaLeft 91 0'])
+
+  // A second combination that fails says the first one went out.
+  const later = scriptedPage((_call, nth) => nth >= 3 ? undefined : {})
+  await assert.rejects(later.page.keys(['a', 'cmd+s']), partWay('timeout', { method: KEY, combosSent: 1 }))
+  assert.deepEqual(later.heard(), [['down a', 'up a', 'down Meta', 'up Meta']])
+
+  // The connection goes as the key arrives: the keys are let go on a new one, since the page may still be there.
+  const dropped = scriptedPage((_call, nth) => nth === 3 ? 'close' : {})
+  await assert.rejects(dropped.page.keys(['cmd+shift+s', 'tab']), partWay('unavailable', { method: KEY, combosSent: 1 }))
+  assert.deepEqual(dropped.heard(), [['down Meta', 'down Shift', 'down s'], ['up s', 'up Shift', 'up Meta']])
+  // A key-up that went with its connection may never have arrived, so it is written again; one that only got no answer is not.
+  let once = true
+  const droppedUp = scriptedPage((_call, nth) => nth === 4 && once ? (once = false, 'close') : {})
+  await assert.rejects(droppedUp.page.keys(['cmd+shift+s', 'tab']), partWay('unavailable', { method: KEY, combosSent: 1 }))
+  assert.deepEqual(droppedUp.heard(), [['down Meta', 'down Shift', 'down s', 'up s'], ['up s', 'up Shift', 'up Meta']])
+  // With the page gone for good nothing can be let go, and the refusal is the same.
+  const gone = scriptedPage((_call, nth) => nth === 3 ? 'close' : {}, { reopens: false })
+  await assert.rejects(gone.page.keys(['cmd+shift+s', 'tab']), partWay('unavailable', { method: KEY, combosSent: 1 }))
+  assert.deepEqual(gone.heard(), [['down Meta', 'down Shift', 'down s'], []])
+
+  // A key the browser itself refuses did not go down, so it is not let go; the ones before it are.
+  const refused = scriptedPage((_call, nth) => nth === 3 ? { error: { code: -32602, message: 'Invalid parameters' } } : {})
+  await assert.rejects(refused.page.keys(['cmd+shift+s', 'tab']), partWay('bad_request', { cdp: { code: -32602, message: 'Invalid parameters' }, method: KEY, combosSent: 0 }))
+  assert.deepEqual(refused.heard(), [['down Meta', 'down Shift', 'down s', 'up Shift', 'up Meta']])
+
+  // Nothing went out: the same call is safe to send again, and says so as before.
+  const unreachable = scriptedPage(() => ({}), { opens: false, reopens: false })
+  for (const call of [() => unreachable.page.keys(['cmd+s']), () => unreachable.page.type('north pier'), () => unreachable.page.key('Enter')]) {
+    await assert.rejects(call(), (error: unknown) => refusal('unavailable')(error) && (error as ScreenRefusal).retryable === true && (error as ScreenRefusal).detail === undefined)
+  }
+  const refusedFirst = scriptedPage(() => ({ error: { code: -32602, message: 'Invalid parameters' } }))
+  await assert.rejects(refusedFirst.page.keys(['cmd+s']), (error: unknown) => refusal('bad_request')(error) && (error as ScreenRefusal).retryable === undefined && (error as ScreenRefusal).detail?.reason === undefined)
+  assert.deepEqual(refusedFirst.heard(), [['down Meta']])
+})
+
+test('typed text that fails part-way lets go of its key, counts the characters that went out, and is not to be sent again', async () => {
+  // With nothing in the way the text and the Return that confirms it all go out.
+  const whole = scriptedPage(() => ({}))
+  await whole.page.type('ok', { confirm: true })
+  assert.deepEqual(whole.heard(), [['down o', 'up o', 'down k', 'up k', 'down Enter', 'up Enter']])
+
+  const typed = ['down n', 'up n', 'down o', 'up o', 'down r', 'up r', 'down t', 'up t', 'down h', 'up h']
+  for (const silent of [9, 10]) {
+    const { page, heard } = scriptedPage((_call, nth) => nth >= silent ? undefined : {})
+    await assert.rejects(page.type('north pier'), partWay('timeout', { method: KEY, typedChars: 5 }), `event ${silent}`)
+    assert.deepEqual(heard(), [typed], `event ${silent}`)
+  }
+  // Text put in whole counts by its characters once it is written, a ship as one.
+  const inserted = scriptedPage((_call, nth) => nth >= 3 ? undefined : {})
+  await assert.rejects(inserted.page.type('aé\u{1F6A2}b'), partWay('timeout', { method: 'Input.insertText', typedChars: 3 }))
+  assert.deepEqual(inserted.heard(), [['down a', 'up a', 'insert é\u{1F6A2}']])
+  // A Return that confirms comes after all of the text: when it fails the text is out, and the Return is let go.
+  const confirmed = scriptedPage((_call, nth) => nth >= 5 ? undefined : {})
+  await assert.rejects(confirmed.page.type('ok', { confirm: true }), partWay('timeout', { method: KEY, typedChars: 2 }))
+  assert.deepEqual(confirmed.heard(), [['down o', 'up o', 'down k', 'up k', 'down Enter', 'up Enter']])
+  assert.deepEqual(confirmed.sockets[0]!.sent.slice(4).map(c => c.params), [{ type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' }, { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }])
+  // One key pair sent by itself is let go the same way, with nothing to count.
+  const single = scriptedPage(() => undefined)
+  await assert.rejects(single.page.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' }), partWay('timeout', { method: KEY }))
+  assert.deepEqual(single.heard(), [['down Enter', 'up Enter']])
+})
+
+test('an act on a page that fails part-way says so to its caller, and a click that aimed it counts as sent', async () => {
+  const acting = (answer: PageSocket['answer'], opening: { opens?: boolean; reopens?: boolean } = {}) => {
+    const { page, sockets, heard } = scriptedPage(answer, opening)
+    Object.assign(page, { viewport: async () => ({ width: 800, height: 600, scale: 1 }), pageInfo: async () => ({ title: 'Ferry manifest', url: 'https://ferry.example/manifest' }), blocker: async () => undefined })
+    const registry = new CapabilityRegistry()
+    return { window: registry.attachCdp(page), session: new DesktopSession({ registry }), sockets, heard }
+  }
+  const keyEvent = (nth: number) => { let seen = 0; return (call: PageCall) => call.method === KEY && ++seen >= nth ? undefined : {} }
+
+  const chord = acting(keyEvent(2))
+  await assert.rejects(chord.session.act(agent, { act: 'keys', window: chord.window, keys: ['cmd+s', 'tab'] }), partWay('timeout', { method: KEY, combosSent: 1 }))
+  assert.deepEqual(chord.heard(), [['down Meta', 'down s', 'up s', 'up Meta']])
+  // The helper's other form, one key in text with mods, is the same sequence.
+  const form = acting(keyEvent(2))
+  await assert.rejects(form.session.act(agent, { act: 'keys', window: form.window, text: 's', mods: ['cmd'] }), partWay('timeout', { method: KEY, combosSent: 1 }))
+
+  const text = acting(keyEvent(9))
+  await assert.rejects(text.session.act(agent, { act: 'type', window: text.window, text: 'north pier' }), partWay('timeout', { method: KEY, typedChars: 5 }))
+  const confirm = acting(keyEvent(5))
+  await assert.rejects(confirm.session.act(agent, { act: 'type', window: confirm.window, text: 'ok', confirm: true }), partWay('timeout', { method: KEY, typedChars: 2 }))
+  assert.deepEqual(confirm.heard(), [['down o', 'up o', 'down k', 'up k', 'down Enter', 'up Enter']])
+
+  // The click that aims the text went out and was answered, then the page went for good: nothing was typed, and the act is still not one to send again whole.
+  const thenGone: PageSocket['answer'] = (call, _nth, socket) => { if (call.params.type === 'mouseReleased') queueMicrotask(() => queueMicrotask(() => socket.emit('close'))); return {} }
+  const aimed = acting(thenGone, { reopens: false })
+  await assert.rejects(aimed.session.act(agent, { act: 'type', window: aimed.window, text: 'north pier', target: { point: { x: 40, y: 30 } } }), partWay('unavailable', {}))
+  assert.deepEqual(aimed.heard(), [['mouseMoved', 'mousePressed', 'mouseReleased'], []])
+  const aimedKeys = acting(thenGone, { reopens: false })
+  await assert.rejects(aimedKeys.session.act(agent, { act: 'keys', window: aimedKeys.window, keys: ['escape'], target: { point: { x: 40, y: 30 } } }), partWay('unavailable', {}))
+  // With nothing sent at all, the act is safe to send again.
+  const unreachable = acting(() => ({}), { opens: false, reopens: false })
+  await assert.rejects(unreachable.session.act(agent, { act: 'type', window: unreachable.window, text: 'north pier' }), (error: unknown) => refusal('unavailable')(error) && (error as ScreenRefusal).retryable === true)
+})
+
+test('a real page that is busy when a key arrives is left with no key held, hears each key once, and the refusal does not wait for it', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    // The first cmd+s, the first h and a k coming up keep the page busy for longer than a call waits for its answer.
+    await chrome.open(`<!doctype html><title>Ferry notes</title><input id="note" autofocus>
+      <script>
+        window.down = new Set(); window.heard = []; window.saves = 0; window.freedAt = 0
+        const busy = ms => { const end = Date.now() + ms; while (Date.now() < end) {} window.freedAt = Date.now() }
+        document.addEventListener('keydown', e => { down.add(e.key); heard.push('down ' + e.key)
+          if (e.key === 's' && e.metaKey) { e.preventDefault(); if (++saves === 1) busy(1500) }
+          if (e.key === 'h' && !window.stalled) { window.stalled = true; busy(1500) } }, true)
+        document.addEventListener('keyup', e => { down.delete(e.key); heard.push('up ' + e.key); if (e.key === 'k') busy(1500) }, true)
+      </script>`)
+    const at = `http://127.0.0.1:${chrome.port}`
+    const watcher = await CdpBackend.discover(at), quick = await CdpBackend.discover(at, { timeoutMs: 500 })
+    // What the page says once it is free again and has heard the keys that were waiting for it.
+    const once = async (expression: string, want: unknown): Promise<unknown> => {
+      let seen: unknown
+      for (let i = 0; i < 80; i += 1) {
+        seen = await watcher.evaluate(expression)
+        if (JSON.stringify(seen) === JSON.stringify(want)) break
+        await new Promise(r => setTimeout(r, 25))
+      }
+      return seen
+    }
+    try {
+      await watcher.evaluate('document.getElementById("note").focus()')
+      await assert.rejects(quick.keys(['cmd+s', 'tab']), partWay('timeout', { method: KEY, combosSent: 1 }))
+      const refusedAt = Date.now()
+      const heard = [['down Meta', 'down s', 'up s', 'up Meta'], [], 1, 'note']
+      assert.deepEqual(await once('[heard, Array.from(down), saves, document.activeElement.id]', heard), heard)
+      assert.ok(refusedAt < await watcher.evaluate<number>('freedAt'), 'the refusal came while the page was still busy')
+
+      // A key-up that got no answer was heard: it is not sent twice, and the modifier still comes up after it.
+      await watcher.evaluate('heard.length = 0')
+      await assert.rejects(quick.keys(['cmd+k', 'tab']), partWay('timeout', { method: KEY, combosSent: 1 }))
+      const released = [['down Meta', 'down k', 'up k', 'up Meta'], []]
+      assert.deepEqual(await once('[heard, Array.from(down)]', released), released)
+
+      await assert.rejects(quick.type('north pier'), partWay('timeout', { method: KEY, typedChars: 5 }))
+      const typedAt = Date.now()
+      const typed = ['north', [], ['down h', 'up h']]
+      assert.deepEqual(await once('[document.getElementById("note").value, Array.from(down), heard.slice(-2)]', typed), typed)
+      assert.ok(typedAt < await watcher.evaluate<number>('freedAt'))
+    } finally { watcher.close(); quick.close() }
+  } finally {
+    await chrome.stop()
+  }
 })
 
 test('a real page gets real keys: Return submits, arrows move a list, shortcuts edit, listeners see key and code, and typing fires input events', needsChrome, async () => {
