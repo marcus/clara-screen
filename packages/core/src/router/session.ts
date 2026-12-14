@@ -22,7 +22,7 @@ import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabili
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
-import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
+import type { ActMethod, ActRequest, ActResult, ActTarget, BlockedBy, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
 import { Leases, listedAs, shownName, type EndReason } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
@@ -511,6 +511,14 @@ export interface AxResult {
    * up looking for it (NEVER_SEEN_MS, or `waitMs` if that is less), or the filter never matched.
    */
   neverSeen?: true
+  /**
+   * On a read of the menu bar (`menubar` with no `ref`): the dialog of the app that its commands are held back for,
+   * as things stand. A press on one of them by ref is refused while it is there: one the dialog left enabled as
+   * `blocked`, with the dialog in the refusal, and one it disabled as `disabled`, like any disabled control, which
+   * names no window. So the read is where a caller that presses by ref learns of the dialog, and where to act
+   * first. A helper up to 0.2.3 names none.
+   */
+  blockedBy?: BlockedBy
 }
 export interface WindowsFilter {
   systemChrome?: boolean
@@ -2814,6 +2822,8 @@ export class DesktopSession {
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
       ...(Number(reply.raw.omitted) > 0 ? { omitted: Number(reply.raw.omitted) } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
+      // The dialog a read of the menu bar names: a caller that presses a command by its ref has it from here.
+      ...(reply.blockedBy ? { blockedBy: reply.blockedBy } : {}),
     }
   }
 

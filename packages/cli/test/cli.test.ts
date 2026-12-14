@@ -5699,6 +5699,38 @@ test('a read says that its lines carry the state an element is in, and hands tho
   rt.session.close()
 })
 
+test('a read of the menu bar hands on the dialog that holds its commands back, and the help says what a press by ref answers under one', async () => {
+  // A dialog of the app disables most of its menu commands, and a press by ref on a disabled one is refused as
+  // disabled, with no window named. The helper names the dialog on its read of the menu bar, which a caller makes to
+  // have a ref at all: it is in the answer, so that caller knows where to act first.
+  const tool = TOOLS.find(t => t.name === 'desktop_ax')!
+  assert.match(tool.description, /A menubar read names in blockedBy the dialog of the app that holds its menu commands back from the window, while one is open: act in that window first\./)
+  const help = (await run('help')).out
+  for (const words of [
+    'blockedBy in its answer names the dialog of the app that holds the menu',
+    'a command the dialog left enabled is refused with the reason blocked, in front or not, and the dialog',
+    'refused as disabled, like any disabled control, and names no dialog: ax --menubar names it, in blockedBy',
+  ]) assert.ok(help.includes(words), words)
+
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const dialog = { window: 17, title: 'Save changes?', app: 'Timetable' }
+  const menu = 'm5 AXMenuItem "Close" [cmd+w] cancel,press,pick disabled\n'
+  let open = true
+  // The same field on a read of the window is not taken for one: only a read of the menu bar carries it.
+  helper.tree = f => f.menubar ? { text: menu, refs: 1, truncated: false, ...(open ? { blocked_by: dialog } : {}) } : { text: 'e1 AXWindow "Sailings"\n', refs: 1, truncated: false, blocked_by: dialog }
+  const bar = await callTool(rt, 'desktop_ax', { window: 11, menubar: true }) as Record<string, any>
+  assert.deepEqual([bar.text, bar.blockedBy], [menu, dialog])
+  assert.equal('blockedBy' in (await callTool(rt, 'desktop_ax', { window: 11 }) as object), false)
+  // In a batch the read is a step that went through: the field is not read as input that another window took.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, menubar: true } }] }) as { ok: boolean; results: { ok: boolean; result: Record<string, any> }[] }
+  assert.deepEqual([batch.ok, batch.results.map(r => [r.ok, r.result.blockedBy])], [true, [[true, dialog]]])
+  // With the dialog answered the read names none.
+  open = false
+  assert.equal('blockedBy' in (await callTool(rt, 'desktop_ax', { window: 11, menubar: true }) as object), false)
+  rt.session.close()
+})
+
 test('a read says how a page attached over DevTools is read, and its answer has the counts it names', async () => {
   // What an agent on MCP is told of a page read. Each sentence is looked for, so that a merge cannot drop one unseen.
   const tool = TOOLS.find(t => t.name === 'desktop_ax')!

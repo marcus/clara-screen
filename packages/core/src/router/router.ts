@@ -291,13 +291,14 @@ function possiblyDelivered(outcome: Outcome): boolean {
 }
 
 /**
- * Keys or text that the helper held back for a dialog of the app, as the end of an intent: reason `blocked`, with
- * the dialog in blockedBy. The dialog has the keyboard with the app in front as well, so no route can do better and
- * none is tried. The intent ends as it does when a window in front took an input (`blocked`), as a menu command
- * held back for a dialog does, and the app is not brought forward for keys that would be held back again. A refusal
- * that names input it sent first (a click for the keyboard, typed characters) is not this one: what that did is the
- * caller's to read, under the refusal's own code. An older helper names the window and no reason, and says that the
- * same call may be sent again: that refusal goes on to the next route as it did.
+ * What the helper held back for a dialog of the app, as the end of an intent: keys or text, or a click on the ref of
+ * a menu bar command. Reason `blocked`, with the dialog in blockedBy. The dialog has the keyboard with the app in
+ * front as well, so no route can do better and none is tried. The intent ends as it does when a window in front took
+ * an input (`blocked`), as a menu path held back for a dialog does, and the app is not brought forward for keys or a
+ * command that would be held back again. A refusal that names input it sent first (a click for the keyboard, typed
+ * characters) is not this one: what that did is the caller's to read, under the refusal's own code. An older helper
+ * names the window and no reason, and says that the same call may be sent again: that refusal goes on to the next
+ * route as it did.
  */
 function heldForModalWindow(thrown: unknown): Outcome | undefined {
   if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true || thrown.detail.reason !== 'blocked' || sentInput(thrown.detail)) return undefined
@@ -988,13 +989,18 @@ export class IntentRouter {
     // A click goes out once per intent unless what comes back says that it did nothing. `known` is what the route
     // knows about its target, such as the ref: it is in the answer either way, so a check after a click that was not
     // confirmed looks where one after a confirmed click does.
+    //
+    // A click that the helper held back for a dialog of the app ends the intent as well (heldForModalWindow). It says
+    // so of the ref of a menu bar command, and no other route does better there: a click by events on the ref is held
+    // back the same way, and a click in front is not checked for the dialog, so the app would be brought forward for
+    // an item of a closed menu, which has no place in the window to click.
     const sent = async (step: RouteStep, click: Promise<ActResult | void>, known: Record<string, unknown> = {}): Promise<Outcome> => {
       try {
         const result = await click
         return result ? clicked(result, known) : ok(known)
       } catch (thrown) {
-        const unconfirmed = unconfirmedClick(thrown, step, strategyAfter(step), known)
-        if (unconfirmed) return unconfirmed
+        const ended = unconfirmedClick(thrown, step, strategyAfter(step), known) ?? heldForModalWindow(thrown)
+        if (ended) return ended
         throw thrown
       }
     }
