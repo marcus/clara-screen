@@ -887,12 +887,28 @@ export class DesktopSession {
 
   // Plumbing: observation
 
+  /**
+   * The part of a window a crop names, in window points: itself when it was given that way, and for a rectangle in
+   * the pixels of an earlier look the part of the window that picture shows there, under the checks a shot point
+   * gets. This is the one place that turns a picture's rectangle into window points, for a look and for anything
+   * else that reads a region of a window.
+   *
+   * No time of last use is passed for the picture (the 0), on purpose. A crop only chooses what to read, and a read
+   * returns what is there now: when the owner has used the window since, or the caller has scrolled it, the caller
+   * sees the content that moved in what comes back, and nothing was sent to the window. A click by a picture's
+   * pixels is another matter: it lands unseen on whatever is under them now, so act targets go through target()
+   * and spec(). A window that was resized or rebuilt since the picture is refused either way, because the rectangle
+   * no longer names the same part of it.
+   */
+  private cropRegion(crop: Frame | ShotRegion, info: WindowInfo): { rect: Frame } {
+    return { rect: 'shot' in crop ? windowRegion(this.shots.get(crop.shot), crop, info, 0, info.generation) : crop }
+  }
+
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
   async look(caller: Caller, options: LookOptions): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
     await this.authorize(caller, 'observe.pixels', info)
-    // A rectangle seen in an earlier look is that part of the window, under the checks a shot point gets.
-    const crop = options.crop && 'shot' in options.crop ? windowRegion(this.shots.get(options.crop.shot), options.crop, info, 0, info.generation) : options.crop
+    const crop = options.crop ? this.cropRegion(options.crop, info) : undefined
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
     let result: LookResult, shot: Shot
@@ -909,7 +925,7 @@ export class DesktopSession {
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
-      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(crop ? { rect: crop } : {}) })
+      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(crop ? { rect: crop.rect } : {}) })
       if (reply.edge !== undefined) edgeMax = reply.edge
       if (reply.clamped !== undefined) clamped = reply.clamped
       if (reply.rect) cropped = reply.rect
@@ -928,7 +944,7 @@ export class DesktopSession {
       const longest = Math.max(result.size.width, result.size.height)
       result.edge = { requested: options.edge, longest, clamped: clamped ?? longest < options.edge, ...(edgeMax !== undefined ? { max: edgeMax } : {}) }
     }
-    if (crop) result.crop = { requested: crop, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
+    if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
     this.shots.add(shot)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
     return result
