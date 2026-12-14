@@ -1063,6 +1063,25 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "the text is not written a second time")
     XCTAssertEqual(mac.values["field"], "Aft")
     XCTAssertEqual(mac.values["other"], " cabin, deck two")
+    // Keys that moved on to a password field: the reply calls it only that. Its label is not in the message or in
+    // any field of the refusal.
+    setUp()
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      if downs <= 3 { self.mac.values["field", default: ""] += s }
+      if downs == 3 { self.mac.focused = "pw" }
+    }
+    let secure = error { try self.act(.type, self.ref("field")) { $0.text = "Aft cabin" } }
+    XCTAssertEqual(secure?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(secure?.detail, "the field value did not match expected text (3 chars vs 9 expected); Target now has its keyboard focus on a password field, so part of the text may have gone there; read the window before typing again")
+    XCTAssertFalse(secure?.detail.contains("Passphrase") ?? true, "a password field is never named by its label")
+    XCTAssertFalse(secure?.extra.values.contains { "\($0)".contains("Passphrase") } ?? true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
   }
 
   func testOnlyAFieldTheAppStillNamesIsRepairedThroughItsSelection() throws {
