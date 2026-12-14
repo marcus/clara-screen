@@ -1785,10 +1785,11 @@ final class SafetyTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed")
     XCTAssertEqual(e?.extra["typed_chars"] as? Int, 4)
     XCTAssertEqual(e?.retryable, false)
+    // Each letter goes on the key a US keyboard has for it (A is 0, B is 11), between the Tab and the Return.
     XCTAssertEqual(mac.posted.compactMap { event -> UInt16? in
       if case let .key(k) = event { return k.keyCode }
       return nil
-    }, [0, 0, 48, 48, 0, 0, 36, 36])
+    }, [0, 0, 48, 48, 11, 11, 36, 36])
   }
 
   func testAnUnchangedFirstFieldNeverReplaysMultiFieldText() throws {
