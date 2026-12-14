@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, ScreenRefusal,
-  SocketHelperPort, VlaBackend, parsePolicyConfig,
+  SocketHelperPort, VlaBackend, parsePolicyConfig, refuseUnknownKeys,
 } from '../../core/src/index.ts'
 import { InitialFocusRefusal, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
@@ -102,7 +102,7 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
 
 // Tools
 
-export interface ToolDef { name: string; description: string; inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[]; additionalProperties?: boolean } }
+export interface ToolDef { name: string; description: string; inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[]; additionalProperties: false } }
 
 const STATUS_ITEMS = 'For right-side status items (NSStatusItem or tray icons), find app: "Window Server", title: "Menubar" in desktop_windows. Use that window number in desktop_ax with query for the app or icon label.'
 const MENUBAR = 'On an app window, menubar: true reads the left-side main menu bar (File, Edit). ' + STATUS_ITEMS
@@ -147,13 +147,25 @@ const EXPECT = {
       properties: { opened: BOOL, closed: BOOL, titleContains: { type: 'string' }, titleChanged: BOOL } },
   },
 }
+const REQUIRE_EFFECT = [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }]
+const STEP = {
+  type: 'object', additionalProperties: false, required: ['tool'],
+  properties: {
+    tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' },
+    args: { type: 'object' }, waitMs: WAIT, expect: EXPECT,
+    requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: REQUIRE_EFFECT },
+    expectChanged: { description: 'Alias for requireEffect.', anyOf: REQUIRE_EFFECT },
+  },
+}
 
+// Each schema lists every key its tool takes and is closed: callTool refuses what the schema does not list, so the
+// table is the only list there is and the two cannot drift.
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
     description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
-      type: 'object', required: ['window'],
+      type: 'object', additionalProperties: false, required: ['window'],
       properties: {
         ...VLA_CONTROLS, expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
         intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
@@ -178,11 +190,11 @@ export const TOOLS: readonly ToolDef[] = [
       includeTypes: { type: 'boolean', description: 'Include type names on read or copy.' },
     } },
   },
-  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
+  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
   {
     name: 'desktop_window',
     description: 'Move or resize a native app window in the background. Give at least one coordinate, dimension or display. Global points start at the main display’s top left. Returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame.',
-    inputSchema: { type: 'object', required: ['window'], properties: {
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: {
       window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' },
       x: { type: 'number', description: 'Global left edge, negative on displays to the left.' },
       y: { type: 'number', description: 'Global top edge, increasing downwards.' },
@@ -195,48 +207,49 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_look',
     description: 'Screenshot a window. Returns a shot id and the image path. When occluded is true, the windows in occludedBy cover the entire image region. Pixels may be stale, so prefer desktop_ax. Shot pixels can be used as targets in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied.',
-    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h".', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h".', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
   },
   {
     name: 'desktop_ax',
     description: 'Read a window as text with element refs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
-    inputSchema: { type: 'object', required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
   },
   {
     name: 'desktop_act',
     description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker.',
     inputSchema: {
-      type: 'object', required: ['act', 'window'],
+      type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
         mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
+        generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since.' },
       },
     },
   },
   {
     name: 'desktop_vla',
     description: 'Give Dexter-1 or another vla_protocol server one instruction or several for a window. Use roi to magnify small targets and trace to inspect each observation. Fails as vla_unavailable when none is configured or reachable.',
-    inputSchema: { type: 'object', required: ['window'], properties: { ...VLA_CONTROLS, window: WINDOW, instruction: { type: 'string' }, instructions: { type: 'array', items: { type: 'string' } }, endRule: { type: 'string', enum: ['release', 'status'] }, timeoutMs: { type: 'integer' }, foreground: { type: 'boolean' }, warmup: { type: 'boolean' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { ...VLA_CONTROLS, window: WINDOW, instruction: { type: 'string' }, instructions: { type: 'array', items: { type: 'string' } }, endRule: { type: 'string', enum: ['release', 'status'] }, timeoutMs: { type: 'integer' }, foreground: { type: 'boolean' }, warmup: { type: 'boolean' } } },
   },
   {
     name: 'desktop_open',
     description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled). unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts.',
-    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
     name: 'desktop_quit',
     description: 'Ask an app to quit, by name, and wait for it to stop and its windows to go. The app is asked, never killed: one that stops to ask about unsaved changes is still there at the deadline, and the reply has quit: false, timedOut and the windows it shows (the sheet or Save panel to answer). An app that was not running is quit: true at once. running is whether its process is still there. An app that policy hides or makes look-only is refused.',
-    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "TextEdit", or the path of its bundle.' }, timeoutMs: { type: 'integer', description: 'How long to wait for it to go (default 3000).' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "TextEdit", or the path of its bundle.' }, timeoutMs: { type: 'integer', description: 'How long to wait for it to go (default 3000).' } } },
   },
   {
     name: 'desktop_batch',
-    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify.',
+    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify. A step with an unknown tool, or a key its tool does not take, refuses the batch before step one: nothing runs.',
     inputSchema: {
-      type: 'object', required: ['steps'],
+      type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
-        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
+        steps: { type: 'array', minItems: 1, items: STEP },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
         expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean' },
       },
@@ -245,22 +258,22 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_cdp',
     description: 'Send any Chrome DevTools Protocol method to the page attached to a window.',
-    inputSchema: { type: 'object', required: ['window', 'method'], properties: { window: WINDOW, method: { type: 'string' }, params: { type: 'object' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window', 'method'], properties: { window: WINDOW, method: { type: 'string' }, params: { type: 'object' } } },
   },
   {
     name: 'desktop_lease',
     description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. Input calls hold their window on their own. For inline rename or popovers that dismiss on focus loss, use a single desktop_batch with holdForeground true.',
-    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground".' } } },
+    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground".' } } },
   },
   {
     name: 'desktop_health',
     description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla), the helper version and buildVersion in backends.ax.detail, any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, and the pointer model endpoints.',
-    inputSchema: { type: 'object', properties: { force: { type: 'boolean', description: 'Probe again, ignoring cached results and open circuits.' } } },
+    inputSchema: { type: 'object', additionalProperties: false, properties: { force: { type: 'boolean', description: 'Probe again, ignoring cached results and open circuits.' } } },
   },
   {
     name: 'desktop_policy',
     description: 'Policy: show (the caller\'s profile, app rules and the systemChrome preference), profiles (every profile and its effects), check (what would be decided for an action class and app).',
-    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
+    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
   },
 ]
 
@@ -330,6 +343,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   let anchor = -1
   const calls = steps.map((step, i): { tool: string; args: Args; requireEffect: boolean | 'changed' | undefined } => {
     const s = step as { tool?: unknown; args?: unknown; waitMs?: unknown; expect?: unknown; requireEffect?: unknown; expectChanged?: unknown } | null
+    if (isObject(s)) refuseUnknownKeys(`steps[${i}]`, s, Object.keys(STEP.properties), { name: 'tool', arguments: 'args' })
     if (!s || typeof s !== 'object' || typeof s.tool !== 'string') throw bad(`steps[${i}] needs a tool name`)
     if (s.tool === 'desktop_batch') throw bad(`steps[${i}]: a batch cannot hold a batch`)
     if (!TOOLS.some(t => t.name === s.tool)) throw bad(`steps[${i}]: unknown tool ${s.tool}`)
@@ -338,6 +352,12 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is false, true or "changed"`)
     if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
     const input = s.tool === 'desktop_ax' ? axArgs((s.args ?? {}) as Args) : { ...((s.args ?? {}) as Args) }
+    // Keys are settled for every step before the first one runs: a typo in step seven must not leave six done.
+    // What a target or a region holds is read when its step runs, on the desktop the step before it left.
+    // The wait for a new window may ride in the arguments of the step that waits: it is the batch's, not the tool's.
+    const { waitMs, ...own } = input
+    strictArgs(s.tool, isOpened(input.window) ? own : input, `steps[${i}]: `)
+    nestedKeys(s.tool, input, `steps[${i}]: `)
     const expectations = [input.expect, s.expect, i === lastAct ? args.expect : undefined].filter(v => v !== undefined)
     if (expectations.length) {
       if (!isMutation(s.tool) || expectations.length > 1) throw bad(`steps[${i}]: use one expect on an act or intent`)
@@ -503,12 +523,28 @@ const pointOf = (value: unknown, what: string): { x: number; y: number } => {
   return p
 }
 
+// The keys an object takes in each place one is read. The schemas say them in prose: listing them there too would
+// cost every client the bytes on every connection.
+const ACT_TARGET = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint', 'exactName', 'role']
+const INTENT_TARGET = ['ref', 'role', 'name', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
+const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
+const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
+
+/** Refuses a key a target does not take, in it and in the point or shot point it holds. Each tool's target is told the other's word for a name. */
+function targetKeys(value: unknown, what: string, accepted: readonly string[]): void {
+  if (!isObject(value)) return
+  refuseUnknownKeys(what, value, accepted, accepted === ACT_TARGET ? { name: 'exactName' } : { exactName: 'name' })
+  if (isObject(value.point)) refuseUnknownKeys(`${what}.point`, value.point, ['x', 'y'])
+  if (isObject(value.shotPoint)) refuseUnknownKeys(`${what}.shotPoint`, value.shotPoint, ['shot', 'x', 'y'])
+}
+
 /**
  * A desktop_act target in either spelling, as the session takes it: `{ref}`, `{point: {x, y}}` or `{shot, x, y}`.
  * Strings are `ref:e12` (or a bare ref), `point:120,40` (or a bare `120,40`) and `shot:<id>:x,y`.
  */
 export function actTargetOf(value: unknown, what = 'target'): Record<string, unknown> {
   const wrong = (): ScreenRefusal => bad(`${what} is {ref}, {point: {x, y}} or {shot, x, y}, or a string: "ref:e12", "point:120,40", "shot:<id>:x,y"`)
+  targetKeys(value, what, ACT_TARGET)
   if (what === 'target' && (typeof value === 'string' && value.startsWith('name:') || isObject(value) && 'exactName' in value)) {
     const named = typeof value === 'string' ? { exactName: value.slice(5).trim() } : value
     if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role')) throw wrong()
@@ -547,6 +583,7 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
     return { [m[1]!]: m[2] }
   }
   if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, text, selector, point, shotPoint, description`)
+  targetKeys(value, what, INTENT_TARGET)
   const { shot, x, y, ...rest } = value
   const out: Record<string, unknown> = typeof shot === 'string' ? { ...rest, shotPoint: { shot, x, y } } : finite(x) && finite(y) && rest.point === undefined ? { ...rest, point: { x, y } } : { ...value }
   if (out.point !== undefined) out.point = pointOf(out.point, what)
@@ -563,7 +600,7 @@ export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): { x: numb
   const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points, with a width and height above zero`)
   let n: unknown[]
   if (typeof value === 'string') { n = value.split(','); if (n.length !== 4 || n.some(v => !String(v).trim())) throw wrong(); n = n.map(Number) }
-  else if (isObject(value)) n = [value.x, value.y, value.width ?? value.w, value.height ?? value.h]
+  else if (isObject(value)) { refuseUnknownKeys(name, value, REGION); n = [value.x, value.y, value.width ?? value.w, value.height ?? value.h] }
   else throw wrong()
   const [x, y, width, height] = n
   if (!finite(x) || !finite(y) || !finite(width) || !finite(height) || x < 0 || y < 0 || width <= 0 || height <= 0) throw wrong()
@@ -573,7 +610,8 @@ export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): { x: numb
 export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
   if (trace !== undefined && typeof trace !== 'boolean') throw bad('trace must be a boolean')
   if (noProgress !== undefined) {
-    if (!isObject(noProgress) || Object.keys(noProgress).some(k => k !== 'windowMs' && k !== 'minCalls')) throw bad('noProgress takes windowMs and minCalls')
+    if (!isObject(noProgress)) throw bad('noProgress takes windowMs and minCalls')
+    refuseUnknownKeys('noProgress', noProgress, NO_PROGRESS)
     const { windowMs, minCalls } = noProgress
     if (windowMs !== undefined && (!finite(windowMs) || windowMs <= 0)) throw bad('noProgress.windowMs must be positive')
     if (minCalls !== undefined && (!finite(minCalls) || !Number.isSafeInteger(minCalls) || minCalls < 2)) throw bad('noProgress.minCalls must be an integer of at least 2')
@@ -587,10 +625,43 @@ export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
 
 const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(keys.filter(k => args[k] !== undefined && args[k] !== null).map(k => [k, args[k]]))
 
+const aims = (keys: readonly string[]): Record<string, string> => Object.fromEntries(keys.map(key => [key, 'target']))
+/** What spelling cannot tell about a key a tool does not take: the other tool's word for what to do, or an aim given beside target instead of in it. */
+const MEANT: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  desktop_act: { ...aims(ACT_TARGET), verb: 'act', from: 'target' },
+  desktop_intent: { ...aims(INTENT_TARGET), act: 'verb' },
+}
+
+/**
+ * Refuses a key the tool's schema does not list, before anything is asked of the desktop. A key that is dropped
+ * instead does something else than was asked: a filter lost lists every window, an aim lost types into whatever
+ * has the focus.
+ */
+function strictArgs(tool: string, args: unknown, at = ''): void {
+  const schema = TOOLS.find(t => t.name === tool)?.inputSchema
+  if (!schema) return
+  if (!isObject(args)) throw bad(`${at}${tool} takes its arguments as an object`)
+  refuseUnknownKeys(at + tool, args, Object.keys(schema.properties), MEANT[tool])
+}
+
+/**
+ * The keys of the targets and regions inside a tool's arguments, for a batch to settle before step one. Each tool
+ * refuses the same keys again where it reads them. The names mean the same on every tool that takes them, and
+ * strictArgs has refused them on one that does not.
+ */
+function nestedKeys(tool: string, args: Args, at = ''): void {
+  const targets = tool === 'desktop_act' ? ACT_TARGET : INTENT_TARGET
+  for (const key of ['target', 'from', 'to', 'container']) targetKeys(args[key], at + key, targets)
+  if (tool === 'desktop_act' && Array.isArray(args.path)) args.path.forEach((p, i) => targetKeys(p, `${at}path[${i}]`, targets))
+  for (const key of ['crop', 'roi']) if (isObject(args[key])) refuseUnknownKeys(at + key, args[key], REGION)
+  if (isObject(args.noProgress)) refuseUnknownKeys(`${at}noProgress`, args.noProgress, NO_PROGRESS)
+}
+
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
 export async function callTool(runtime: Runtime, name: string, args: Args = {}): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
+  strictArgs(name, args)
   if (isMutation(name) && args.expect !== undefined) validateExpectation(args.expect)
   switch (name) {
     case 'desktop_intent': {
@@ -709,7 +780,7 @@ export class McpServer {
       case 'tools/call': {
         const name = params?.name
         if (typeof name !== 'string' || !TOOLS.some(t => t.name === name)) return notification ? undefined : rpcError(id, -32602, `unknown tool ${String(name)}`)
-        const args: Args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}
+        const args: Args = params?.arguments ?? {}
         try {
           const result = await callTool(this.runtime, name, args)
           const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]

@@ -45,6 +45,52 @@ export class ScreenRefusal extends Error {
   }
 }
 
+/** How many letters are added, dropped, changed or swapped with a neighbour to turn one word into the other. */
+function edits(a: string, b: string): number {
+  let before: number[] = [], row = Array.from({ length: b.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i]
+    for (let j = 1; j <= b.length; j++) {
+      next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1))
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) next[j] = Math.min(next[j]!, before[j - 2]! + 1)
+    }
+    before = row
+    row = next
+  }
+  return row[b.length]!
+}
+
+/**
+ * The accepted key a caller plainly meant by one that is not accepted: the same letters whatever the case and
+ * separators (`exact_name`, `exactname` for `exactName`), else one edit away, or two for six letters and more
+ * (`apps` for `app`). Nothing for a key too short or too far off to guess at.
+ */
+export function nearestKey(key: string, accepted: readonly string[]): string | undefined {
+  const fold = (k: string): string => k.replace(/[-_\s]/g, '').toLowerCase()
+  const given = fold(key)
+  // A snake_case alias comes last, so the suggestion is the spelling the schema documents.
+  const keys = [...accepted].sort((a, b) => Number(a.includes('_')) - Number(b.includes('_')))
+  const same = keys.find(k => fold(k) === given)
+  if (same || given.length < 3) return same
+  let best: string | undefined, least = given.length < 6 ? 2 : 3
+  for (const k of keys) { const d = edits(given, fold(k)); if (d < least) { best = k; least = d } }
+  return best
+}
+
+/**
+ * Refuses a request that carries a key it does not take: names the key, the accepted one plainly meant (`meant`
+ * for what spelling cannot tell, then `nearestKey`) and the keys it does take, with the same in `detail`.
+ */
+export function refuseUnknownKeys(what: string, value: Record<string, unknown>, accepted: readonly string[], meant: Readonly<Record<string, string>> = {}): void {
+  const unknown = Object.keys(value).filter(key => !accepted.includes(key))
+  if (!unknown.length) return
+  const near = unknown.map(key => [key, Object.hasOwn(meant, key) ? meant[key] : nearestKey(key, accepted)] as const)
+  const named = near.map(([key, suggestion]) => suggestion ? `${key} (did you mean ${suggestion}?)` : key).join(', ')
+  throw new ScreenRefusal('bad_request', `${what} does not take ${named}. It takes ${accepted.join(', ')}`, {
+    detail: { unknown, accepted: [...accepted], suggestions: Object.fromEntries(near.filter(([, suggestion]) => suggestion)) },
+  })
+}
+
 /** A rectangle in global points, origin at the top left of the main display. */
 export interface Frame { x: number; y: number; width: number; height: number }
 export interface Size { width: number; height: number }

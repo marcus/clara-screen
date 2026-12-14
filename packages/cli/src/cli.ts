@@ -4,7 +4,7 @@
  * server exposes (`call <tool>` reaches any of them directly). Exit status: 0 done, 1 refused or failed (the JSON
  * says why), 2 the command line itself was wrong.
  */
-import { BACKEND_IDS, ScreenRefusal, VlaBackend } from '../../core/src/index.ts'
+import { BACKEND_IDS, ScreenRefusal, VlaBackend, nearestKey } from '../../core/src/index.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -114,6 +114,23 @@ Options
 
 const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
+/** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
+const EVERYWHERE = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'surface', 'audit', 'shots-file', 'compact', 'help']
+const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
+/** The options each command reads, beside those. install-skill checks its own. */
+export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
+  health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
+  windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display'],
+  open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
+  look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'],
+  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'fresh', 'max-bytes', 'wait-ms'],
+  intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect'],
+  vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
+  cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
+  lease: ['window'], call: ['args'],
+}
 
 class UsageError extends Error {}
 
@@ -132,10 +149,25 @@ function parse(argv: readonly string[]): Parsed {
       continue
     }
     const value = eq > 0 ? arg.slice(eq + 1) : argv[++i]
-    if (value === undefined) throw new UsageError(`--${name} needs a value`)
+    // Last on the line, a misspelt switch has no value to take: say it is not one of the command's, as anywhere else.
+    if (value === undefined) throw new UsageError(strayOption(positional[0] ?? '', { [name]: true }) ?? `--${name} needs a value`)
     flags[name] = REPEATED.has(name) && typeof flags[name] === 'string' ? `${flags[name]},${value}` : value
   }
   return { positional, flags }
+}
+
+/**
+ * What is wrong with an option the command does not take, if it was given one. Read as a value or left unread, it
+ * would run something else than was typed: `windows --apps Notes` lists every window, and a misspelt `--profile`
+ * runs under the default one.
+ */
+function strayOption(command: string, flags: Parsed['flags']): string | undefined {
+  if (!Object.hasOwn(COMMAND_OPTIONS, command)) return undefined
+  const takes = COMMAND_OPTIONS[command]!
+  const stray = Object.keys(flags).filter(name => !takes.includes(name) && !EVERYWHERE.includes(name))
+  if (!stray.length) return undefined
+  const named = stray.map(name => { const near = nearestKey(name, [...takes, ...EVERYWHERE]); return near ? `--${name} (did you mean --${near}?)` : `--${name}` })
+  return `${command} does not take ${named.join(', ')}. It takes ${takes.length ? takes.map(name => `--${name}`).join(', ') + ' and' : 'only'} the options every command does`
 }
 
 const text = (flags: Parsed['flags'], name: string): string | undefined => typeof flags[name] === 'string' ? flags[name] : undefined
@@ -297,6 +329,8 @@ export async function main(argv: readonly string[], out: (line: string) => void 
   const print = (value: unknown): void => out(flags.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2))
   const command = positional[0]
   if (flags.help || !command || command === 'help') { (command || flags.help ? out : err)(USAGE); return command || flags.help ? 0 : 2 }
+  const stray = strayOption(command, flags)
+  if (stray) { err(`clara-screen: ${stray}`); err('Run clara-screen help for the commands.'); return 2 }
   if (command === 'setup' || command === 'launch-at-login') {
     const executable = 'Clara Screen.app/Contents/MacOS/clara-screen'
     const native = [locations.system, locations.user].map(dir => join(dir, executable)).find(existsSync)
