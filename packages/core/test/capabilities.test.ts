@@ -220,6 +220,26 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
   assert.equal(port.of('lease_clear')[0]!.lease, 'L1')
 })
 
+test('a click says which ways it tried before the one that answered, on a reply and on a refusal', async () => {
+  const replies: HelperReply[] = [
+    { method_used: 'ax' },
+    { method_used: 'event', fallback: 'event', effect: 'changed', tried: [{ method: 'ax', result: 'still_closed' }, { method: 'ax_focus_key', result: 'no_key' }, { method: 7 }, 'ax'] },
+    { method_used: 'ax', tried: 'ax' },
+  ]
+  const client = new HelperClient(new MemoryHelper(() => replies.shift()!))
+  const click = () => client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e4' } })
+  assert.equal('tried' in await click(), false, 'the first way answered, so there is nothing to list')
+  const third = await click()
+  assert.deepEqual([third.methodUsed, third.tried], ['event', [{ method: 'ax', result: 'still_closed' }, { method: 'ax_focus_key', result: 'no_key' }]], 'an entry without both words is dropped')
+  assert.equal('tried' in await click(), false, 'a list that is not one is left out')
+
+  // A click that ran out of ways: the refusal names each one, and its reason says the control is known to be closed.
+  const closed = refusalFromHelper({ error: 'needs_foreground', detail: 'combo box "Port" still reads closed', retryable: false, reason: 'still_closed', tried: [{ method: 'ax', result: 'still_closed' }, { method: 'event', result: 'still_closed' }] })
+  assert.deepEqual([closed.code, closed.retryable, closed.detail?.reason, closed.detail?.tried],
+    ['needs_foreground', false, 'still_closed', [{ method: 'ax', result: 'still_closed' }, { method: 'event', result: 'still_closed' }]])
+  assert.equal('tried' in refusalFromHelper({ error: 'failed', detail: 'press may have happened' }).detail!, false)
+})
+
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
   let seq = 0
   const port = new MemoryHelper((op, fields) => {

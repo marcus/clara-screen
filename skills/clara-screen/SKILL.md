@@ -38,6 +38,16 @@ Native drags need `foreground`. Background menus that return `needs_foreground`,
 
 Group dependent actions in one `desktop_batch` with `holdForeground: true`. Put the target window first and set `method: "foreground"` on the actions that need it. For example, after verifying the Finder selection, send Return, type the new name and send Return in the same batch. Focus restores once at the end. Check top-level `tookFocus` and `focusRestored`. A null value leaves handback unconfirmed.
 
+## Click inside a web page
+
+Click page text or an icon by its ref. The helper presses the link or button around it and names it in `acted`. If a pop-up or a menu button stays closed, it tries keyboard focus plus the control's key, then a background pointer event. `methodUsed` names the way that answered (`ax`, `ax_focus_key` or `event`) and `tried` lists the ways before it.
+
+A refusal with `reason: "still_closed"` means the control still reads closed after every background way in `tried`. Retry once with `method: "foreground"`. A failed press with no `reason` may have happened. Read the element before sending anything else.
+
+On a canvas, such as a spreadsheet grid or a drawing, click by point. That click is always a pointer event at the point.
+
+In an Electron app, untargeted typing after a background click follows the last real keyboard focus, which can be another editor. Type into a ref, or put the click and the typing in one `desktop_batch` with `holdForeground: true`.
+
 ## Guide the optional visual pointer
 
 For `desktop_vla` (Dexter), pass a tight `roi` in window points with `x`, `y`, `width` and `height`. Aim for at least 2x magnification. Keep nearby landmarks and both drag endpoints visible. Exclude every forbidden control. If that is impossible, choose another method.

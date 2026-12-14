@@ -50,6 +50,13 @@ export interface HelperPort {
   close?(): void
 }
 
+/** The ways a click was tried, from a reply or a refusal; undefined when the helper named none. */
+const triedOf = (raw: unknown): ActResult['tried'] => {
+  if (!Array.isArray(raw)) return undefined
+  const out = raw.flatMap(t => t && typeof t.method === 'string' && typeof t.result === 'string' ? [{ method: t.method as string, result: t.result as string }] : [])
+  return out.length ? out : undefined
+}
+
 const HELPER_CODES: ReadonlySet<string> = new Set<ScreenErrorCode>([
   'not_leased', 'stale_ref', 'stale_generation', 'minimized', 'locked', 'stopped', 'user_active', 'needs_foreground',
   'hidden_app', 'no_grant', 'timeout', 'bad_request', 'no_window', 'user_denied',
@@ -89,6 +96,7 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.app === 'string' ? { app: message.app } : {}),
       ...(typeof message.title === 'string' ? { title: message.title } : {}),
       ...(typeof message.fallback === 'string' ? { fallback: message.fallback } : {}),
+      ...(triedOf(message.tried) ? { tried: triedOf(message.tried) } : {}),
       ...(typeof message.system_chrome === 'boolean' ? { systemChrome: message.system_chrome } : {}),
       ...(typeof message.index === 'number' ? { index: message.index } : {}),
       ...(typeof message.count === 'number' ? { count: message.count } : {}),
@@ -443,6 +451,7 @@ export class HelperClient {
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
     const chromeOpened = nums(reply.chrome_opened)
     const chromeClosed = nums(reply.chrome_closed)
+    const tried = triedOf(reply.tried)
     return {
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
@@ -456,6 +465,7 @@ export class HelperClient {
       ...(chromeClosed ? { chromeClosed } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
+      ...(tried ? { tried } : {}),
       raw: reply,
     }
   }

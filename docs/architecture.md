@@ -57,3 +57,17 @@ Run `node packages/cli/src/cli.ts tools` for the current schemas. The app handle
 AX refs belong to a window’s tree. Query again after UI changes. A `point:x,y` target uses window points from the top left. A `shot:id:x,y` target uses pixels of the recorded image, including its crop and scale. The session keeps a shot index so later CLI calls can resolve those coordinates.
 
 Low-level acts can report `changed`, `no_effect` or `unknown`. A batch stops on `no_effect` when a click or press precedes untargeted typing or keys in the same window. A ref-targeted type focuses its own element. Set `requireEffect` to `"changed"` on a prerequisite act to require a visible change. After partial keyboard delivery, focus loss returns `reason: "focus_changed"` with `typedChars` or `combosSent` in the refusal detail. Inspect the window before deciding what input remains. Inspect focus restoration separately. The [eval suite](../evals/README.md) uses independent verifiers for task state and focus changes.
+
+## Clicks in web content
+
+A plain left click on a ref inside a web page is a short ladder in the helper, not one method.
+
+1. A press on the element, or on the link or button around a text or an icon. `acted` names what was pressed.
+2. Keyboard focus on the control and the key for its role: Return on a link, Space on a button, a pop-up or a checkbox, Down on a combo box that only offers a list.
+3. A window-targeted pointer event at the middle of the ref.
+
+`method: "ax"` stops after the second, and `method: "event"` is the third alone. One way follows another only when the first is known to have missed: it could not be sent, the app refused it outright, or it left a button, a pop-up, a disclosure or a list-only combo box that lists `AXExpanded` still reading closed. A press that may have happened ends the click with the uncertain error it always had, so nothing is pressed twice. A place to type is never given a key or called closed, since a click there is for the caret. Neither is a row or a tree item, which a click selects.
+
+`methodUsed` is the way that answered (`ax`, `ax_focus_key` or `event`), and `tried` lists each earlier way with what came of it, such as `{"method":"ax","result":"still_closed"}`. A control that still reads closed after the last way is refused with `reason: "still_closed"` and the whole `tried` list: as `needs_foreground`, or under `method: "ax"` as the helper's `failed`, which a caller sees as `unavailable` with `detail.helperCode: "failed"`. An intent then moves to its next route. With `expect` it checks the postcondition and stops, as after any input that was delivered.
+
+A click by point on a page's canvas, such as a spreadsheet grid or a drawing, is always a pointer event at that point. A press carries no coordinates.

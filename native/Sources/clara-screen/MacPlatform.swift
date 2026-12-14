@@ -415,6 +415,12 @@ final class MacPlatform: Platform {
     }
     return false
   }
+  /// The element's own list of attribute names, which a read of the value does not show.
+  func listsAttribute(_ e: El, _ attribute: String) -> Bool {
+    var names: CFArray?
+    guard AXUIElementCopyAttributeNames(e.e, &names) == .success else { return false }
+    return (names as? [String])?.contains(attribute) == true
+  }
 
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {
     AX.triggerMenuShortcut(pid: pid, combo: combo, matching: path)

@@ -170,6 +170,9 @@ public protocol Platform: AnyObject {
   func isFocusedSecure(pid: Int32) -> Bool
   /// True when the element sits inside a browser's web area, where AXShowMenu opens the page's context menu.
   func isInsideWebArea(_ e: Element) -> Bool
+  /// True when the element names `attribute` among its own. Asked for AXExpanded outright, WebKit answers "not
+  /// expanded" for any element, so only one that lists it says whether it is open.
+  func listsAttribute(_ e: Element, _ attribute: String) -> Bool
 
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
   /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists).
@@ -285,6 +288,7 @@ public extension Platform {
   }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
+  func listsAttribute(_ e: Element, _ attribute: String) -> Bool { false }
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome { .unsupported("no selection write") }
   func elementWindowID(_ e: Element) -> UInt32? { nil }
   func elementWindowIDs(_ e: Element) -> Set<UInt32> { elementWindowID(e).map { [$0] } ?? [] }
@@ -514,7 +518,11 @@ public final class Runner<P: Platform> {
       throw ScreenError(.badRequest, "confirm needs a text field, combo box or stepper")
     }
     let globalPoint = try point(a.target, element: elementInfo, window: w)
-    var plan = try Methods.choose(a, actions: elementInfo?.actions ?? [])
+    // A plain left click on a ref inside web content is a ladder of ways rather than one (ClickLadder). Its control
+    // is what gets pressed, focused and read for the effect: the ref, or the pressable element just above it.
+    let ladder = try webClick(a, element, elementInfo)
+    var ladderBefore: AXState?
+    var plan: Plan = try ladder == nil ? Methods.choose(a, actions: elementInfo?.actions ?? []) : .webClick
 
     if let p = globalPoint, let top = platform.topWindow(at: p), top.id != w.id, platform.isHidden(bundle: top.bundle) {
       throw ScreenError(.hiddenApp, "\(top.app) is over that point and hidden from agents")
@@ -810,6 +818,20 @@ public final class Runner<P: Platform> {
         }
         axEffect = platform.openMenu(window: w) == nil ? .changed : .unknown
       }
+    case .webClick:
+      let c = ladder!
+      if c.above {
+        acted = c.info
+        extra["picked"] = Self.named(c.info)
+      }
+      if c.rungs.first == .press { try checkHeader(c.control, c.info) }
+      ladderBefore = platform.state(c.control)
+      let answer = try climb(c, a, w, ref: element!, at: globalPoint, before: ladderBefore, start: start, d)
+      methodUsed = answer.rung.rawValue
+      if !answer.outcome.earlier.isEmpty { extra["tried"] = answer.outcome.earlier.map(\.json) }
+      if answer.outcome.pointerIsFallback { extra["fallback"] = "event" }
+      if answer.seen == .opened { axEffect = .changed }
+      targeted = Self.toggles(c.info)
     case .pickThenEvents:
       let p = globalPoint!
       let allCands = platform.pickCandidates(pid: w.pid, at: p)
@@ -820,7 +842,8 @@ public final class Runner<P: Platform> {
       let cands = allCands.filter { $0.window == w.id || (w.systemChrome && $0.window == nil) }
       var handled = false
       var webMenu = false
-      if let (i, how) = AXTree.pick(cands.map { ($0.info, $0.selectable, $0.focusable) }, right: a.button == .right, showMenu: a.method == .ax) {
+      if let (i, how) = AXTree.pick(cands.map { ($0.info, $0.selectable, $0.focusable) }, right: a.button == .right, showMenu: a.method == .ax,
+                                    inPage: { platform.isInsideWebArea(cands[$0].element) }) {
         let e = cands[i].element
         if a.expectedFacts != nil, platform.policyHit(w, at: p)?.element != e {
           throw ScreenError(.staleRef, "the point resolved to a different control")
@@ -951,6 +974,11 @@ public final class Runner<P: Platform> {
       platform.pause(remaining)
     } else {
       platform.pause(a.settle)
+    }
+
+    // Where the ladder has not said what its click did, its control does: its state before and after.
+    if let ladder, axEffect == nil {
+      axEffect = Effect.ax(before: ladderBefore, after: platform.state(ladder.control), targeted: targeted)
     }
 
     // Typing by events into a text field: on a ref, if its value did not change, try AXSelectedText, then
@@ -1636,6 +1664,209 @@ public final class Runner<P: Platform> {
     try sendPointer(c, w, p, start: start, foreground: false, d)
     platform.pause(0.1)
     return true
+  }
+
+  // MARK: the click ladder in web content
+
+  /// What a plain left click on a ref inside web content will try, read before anything is sent.
+  private struct WebClick {
+    /// What is pressed, focused and read for its state: the ref, or the pressable element just above it.
+    let control: P.Element
+    let info: NodeInfo
+    /// The control is an element above the ref, such as the link around a text.
+    let above: Bool
+    /// The control is a place to type: focus is all a click does there.
+    let caret: Bool
+    let rungs: [ClickLadder.Rung]
+  }
+
+  /// Whether the element is a field that text goes into (ClickLadder.isField).
+  private func isField(_ e: P.Element, _ i: NodeInfo) -> Bool {
+    ClickLadder.isField(role: i.role, subrole: i.subrole, listsSelection: platform.listsAttribute(e, "AXSelectedTextRange"))
+  }
+
+  /// Whether a field sits just inside the element, as in a combo box built around its text field.
+  private func holdsField(_ e: P.Element, levels: Int = 2) -> Bool {
+    guard levels > 0 else { return false }
+    return platform.children(e).prefix(8).contains { child in
+      guard let info = platform.info(child) else { return false }
+      return isField(child, info) || holdsField(child, levels: levels - 1)
+    }
+  }
+
+  /// Whether the element is a place to type (ClickLadder.takesCaret).
+  private func takesCaret(_ e: P.Element, _ i: NodeInfo) -> Bool {
+    ClickLadder.takesCaret(role: i.role, subrole: i.subrole, listsSelection: platform.listsAttribute(e, "AXSelectedTextRange"),
+                           holdsField: holdsField(e))
+  }
+
+  /// A role and a name for a reply: `link "Fare rules"`.
+  static func named(_ i: NodeInfo) -> String {
+    AXTree.shortRole(i.role) + (i.label.isEmpty ? "" : " \"\(AXTree.clean(i.label, 40))\"")
+  }
+
+  /// The ladder for this act, or nil when it is not a plain left click on a ref inside web content, which goes the
+  /// way it always has. Under a guarded act policy saw the ref itself, so nothing above it is pressed in its place.
+  private func webClick(_ a: ActRequest, _ element: P.Element?, _ info: NodeInfo?) throws -> WebClick? {
+    guard let element, let info, a.op == .click || a.op == .press, a.button == .left, a.count == 1, a.mods.isEmpty,
+          a.method != .foreground, platform.isInsideWebArea(element) else { return nil }
+    var control = element, controlInfo = info, above = false
+    if !info.actions.contains("AXPress"), a.expectedFacts == nil {
+      var chain: [(element: P.Element, info: NodeInfo)] = [], current = element
+      while chain.count < ClickLadder.ancestorLevels, let parent = platform.parent(current), let node = platform.info(parent) {
+        chain.append((parent, node)); current = parent
+        if ClickLadder.pageRoles.contains(node.role) { break }
+      }
+      if let i = ClickLadder.pressableAncestor(of: info.frame, above: chain.map(\.info)) {
+        (control, controlInfo, above) = (chain[i].element, chain[i].info, true)
+      }
+    }
+    let caret = takesCaret(control, controlInfo)
+    let keyed = ClickLadder.activationKey(role: controlInfo.role, subrole: controlInfo.subrole, takesCaret: caret) != nil
+    let rungs = ClickLadder.plan(.init(method: a.method, pressable: controlInfo.actions.contains("AXPress"), keyed: keyed))
+    guard !rungs.isEmpty else {
+      throw ScreenError(.failed, "the element has no accessibility action for this click", extra: ["reason": "unsupported_action"])
+    }
+    return WebClick(control: control, info: controlInfo, above: above, caret: caret, rungs: rungs)
+  }
+
+  /// Whether `e` is `container` or sits inside it, at most `levels` up.
+  private func isInside(_ e: P.Element, _ container: P.Element, levels: Int = 6) -> Bool {
+    var current = e
+    for _ in 0...levels {
+      if current == container { return true }
+      guard let parent = platform.parent(current) else { return false }
+      current = parent
+    }
+    return false
+  }
+
+  /// Walks the ladder for one click and returns the rung that answered. Throws when none did. A rung that may have
+  /// acted ends it as an uncertain press always has, so nothing is pressed twice. A control that still says it is
+  /// closed after the last rung says so, and a click that nothing could send says why. Every rung tried is named.
+  private func climb(_ c: WebClick, _ a: ActRequest, _ w: WindowInfo, ref element: P.Element, at point: CGPoint?,
+                     before: AXState?, start: Date, _ d: Delivery) throws -> (rung: ClickLadder.Rung, seen: ClickLadder.Seen, outcome: ClickLadder.Outcome) {
+    // Only a control that lists AXExpanded and reads closed says afterwards whether the click opened it, and only
+    // where opening is what a click is for.
+    let saysClosed = ClickLadder.opens(role: c.info.role, expanded: before?.expanded, takesCaret: c.caret,
+                                       listsExpanded: platform.listsAttribute(c.control, "AXExpanded"))
+    func look() -> ClickLadder.Seen {
+      guard saysClosed else { return .unjudged }
+      for _ in 0..<ClickLadder.looks {
+        platform.pause(ClickLadder.lookGap)
+        let seen = ClickLadder.seen(expanded: platform.state(c.control)?.expanded)
+        if seen != .stillClosed { return seen }
+      }
+      // A pop-up's list can be a menu of the app's rather than part of the page.
+      return platform.openMenu(window: w) != nil ? .opened : .stillClosed
+    }
+    var pressed = AXOutcome.ok
+    var cover: NodeInfo?
+    let outcome = try ClickLadder.walk(c.rungs) { rung in
+      // The user arriving between two rungs stops the ladder, like any other input.
+      try checkCancelled(start, a, false)
+      switch rung {
+      case .press:
+        d.left = true
+        pressed = platform.perform(c.control, action: "AXPress", timeout: 2)
+        try refuseDenied(pressed)
+        switch pressed {
+        case .ok: return .delivered(look())
+        case .unsupported: return .refused
+        case .failed, .stillRunning: return .uncertain
+        }
+      case .focusKey:
+        // Keys go to the app's key window. Checked before focusing, so a rung that cannot go moves nothing.
+        guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
+        // A press often leaves keyboard focus on the control already. Focus is written only when it is not there,
+        // since the write can bring the app forward for a moment.
+        var focus = platform.focusedElement(pid: w.pid)
+        if focus.map({ isInside($0, c.control) }) != true {
+          d.left = true
+          guard platform.setFocused(c.control) else { return .skipped(.focusRefused) }
+          platform.pause(0.08)
+          focus = platform.focusedElement(pid: w.pid)
+        }
+        // A key goes to whatever has the focus, so one is sent only when focus is seen on the control or inside it.
+        guard let focus, isInside(focus, c.control) else { return .skipped(.focusElsewhere) }
+        let held = focus == c.control ? c.info : platform.info(focus)
+        guard held?.secure != true, !platform.isFocusedSecure(pid: w.pid) else { return .skipped(.secureFocus) }
+        guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
+        let typing = focus == c.control ? c.caret : held.map { takesCaret(focus, $0) } ?? false
+        guard let key = held.flatMap({ ClickLadder.activationKey(role: $0.role, subrole: $0.subrole, takesCaret: typing) }).flatMap({ Keys.named[$0] }) else {
+          // Focus alone opens some controls. Otherwise nothing has pressed this one.
+          return saysClosed && look() == .opened ? .delivered(.opened) : .skipped(.noKey)
+        }
+        try checkCancelled(start, a, false)
+        d.left = true
+        // A key that went down always comes up.
+        for k in Keys.events(Keys.Combo(mods: [], keyCode: key, char: nil)) {
+          platform.post(.key(k), pid: w.pid, window: w, foreground: false)
+          platform.pause(0.001)
+        }
+        return .delivered(look())
+      case .pointer:
+        guard let point else { return .skipped(.noPosition) }
+        guard inWindow(point, w) else { return .skipped(.outsideWindow) }
+        // The event lands on whatever is under the ref's middle in this window: never a password field, and never
+        // another control that covers the ref.
+        let under = platform.pickCandidates(pid: w.pid, at: point).filter { $0.window == nil || $0.window == w.id }
+        if under.contains(where: \.info.secure) { return .skipped(.secureField) }
+        guard under.isEmpty || under.contains(where: { $0.element == element || $0.element == c.control }) else {
+          cover = under.first?.info
+          return .skipped(.covered)
+        }
+        try sendPointer(a, w, point, start: start, foreground: false, d)
+        return .delivered(look())
+      }
+    }
+
+    var extra: JSON = outcome.tried.count > 1 ? ["tried": outcome.tried.map(\.json)] : [:]
+    let name = Self.named(c.info)
+    switch outcome.end {
+    case .delivered(let rung, let seen):
+      return (rung, seen, outcome)
+    case .uncertain:
+      try check(pressed, "AXPress")
+      throw ScreenError(.failed, "press may have happened; read the element before retrying")
+    case .stillClosed:
+      let sent = outcome.tried.filter { if case .delivered = $0.result { return true }; return false }.map(\.rung.words)
+      extra["reason"] = "still_closed"
+      extra["tried"] = outcome.tried.map(\.json)
+      let what = "\(name) still reads closed after \(sent.joined(separator: ", "))"
+      if a.method == .ax {
+        throw ScreenError(.failed, "\(what); nothing opened it through accessibility", retryable: false, extra: extra)
+      }
+      throw ScreenError(.needsForeground, "\(what) in the background; retry with method foreground", retryable: false, extra: extra)
+    case .nothingSent:
+      switch outcome.tried.last?.result {
+      case .refused?:
+        do { try check(pressed, "AXPress") } catch var e as ScreenError {
+          e.extra.merge(extra) { mine, _ in mine }
+          if e.extra["reason"] == nil { e.extra["reason"] = "unsupported_action" }
+          throw e
+        }
+        throw ScreenError(.failed, "press is not supported here", extra: ["reason": "unsupported_action"])
+      case .skipped(.outsideWindow)?:
+        throw ScreenError(.badRequest, "target point is outside the window; scroll it into view first", retryable: false, extra: extra)
+      case .skipped(.noPosition)?:
+        throw ScreenError(.badRequest, "no point for \(a.op.rawValue)", extra: extra)
+      case .skipped(.secureField)?:
+        extra["reason"] = "secure_field"
+        throw ScreenError(.failed, "a password field is under that point; nothing was clicked", extra: extra)
+      case .skipped(.secureFocus)?:
+        extra["reason"] = "secure_field"
+        throw ScreenError(.failed, "keyboard focus is in a password field, so no key was sent; nothing was pressed", extra: extra)
+      case .skipped(.covered)?:
+        extra["reason"] = "covered"
+        let over = cover.map(Self.named) ?? "another element"
+        throw ScreenError(.failed, "\(over) is over the middle of \(name); nothing was clicked. Scroll it clear or close what covers it; a click by point goes to whatever is there", extra: extra)
+      default:
+        extra["reason"] = "unsupported_action"
+        let ways = outcome.tried.map { "\($0.rung.rawValue) \($0.result.word)" }.joined(separator: ", ")
+        throw ScreenError(.failed, "nothing pressed \(name) through accessibility (\(ways))", extra: extra)
+      }
+    }
   }
 
   func point(_ t: Target?, element: NodeInfo?, window w: WindowInfo) throws -> CGPoint? {
