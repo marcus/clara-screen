@@ -16,7 +16,7 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, callerColour, hexColour, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
-import { InitialFocusRefusal, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import { InitialFocusRefusal, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
@@ -276,7 +276,7 @@ export const TOOLS: readonly ToolDef[] = [
         mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since.' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect.' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect. Refused over DevTools (method cdp, or a headless page), where no effect is read.' },
       },
     },
   },
@@ -1058,7 +1058,9 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   const suggestions: Record<string, string> = {}
   for (const key of stray) { const near = meant?.[kind]?.[key]; if (near) suggestions[key] = near }
   // What this kind takes, beside the key that names the kind: the call has that one, or it would not be here.
-  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key)))
+  // settleMs is every kind's for a window and none's for a page, where a dialog always is.
+  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
+    && !(tool === 'desktop_act' && key === 'settleMs' && (toPage(args) || kind === 'dialog')))
   // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
   const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
     if (suggestions[key]) return `${key} (did you mean ${suggestions[key]}?)`
@@ -1293,7 +1295,11 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       // they had been left out: the call that was let through is the call that arrives.
       if (args.act !== 'keys' && (picked.keys === '' || (Array.isArray(picked.keys) && !picked.keys.length))) delete picked.keys
       if (Array.isArray(picked.path) && !picked.path.length) delete picked.path
-      if (args.settleMs !== undefined && args.settleMs !== null) picked.settleMs = settleOf(args.settleMs)
+      if (args.settleMs !== undefined && args.settleMs !== null) {
+        picked.settleMs = settleOf(args.settleMs)
+        // The session refuses it for a page. Said here in the same words, so that a batch knows before its first step.
+        if (toPage(args)) throw bad(PAGE_SETTLE_ERROR)
+      }
       for (const key of ['target', 'to']) if (picked[key] !== undefined) picked[key] = actTargetOf(picked[key], key)
       if (picked.path !== undefined) {
         if (!Array.isArray(picked.path)) throw bad('path is a list of targets')

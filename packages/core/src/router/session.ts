@@ -271,6 +271,9 @@ export interface ClipboardResult {
   clipboardChanged?: boolean
 }
 
+/** settleMs is the wait before an act's effect is read. Nothing reads one on a page, so taken there it would be dropped. */
+export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs'
+
 export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
   /** A named target must resolve to one live AX ref in a fresh, complete read. */
   target?: PointInput | { exactName: string; role?: string }
@@ -2809,6 +2812,7 @@ export class DesktopSession {
     const window = info.window
     const page = this.registry.cdpFor(window)
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${window}`)
+    if (request.settleMs !== undefined) throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
     // A point is the window's, as on every other route. The page takes its own, so where the page shows in the window
     // is found first, once for an act, and every point is placed before any of them is sent.
     let frame: Promise<PageFrame | undefined> | undefined
