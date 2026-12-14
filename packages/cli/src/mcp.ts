@@ -21,7 +21,7 @@ import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.t
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
-import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActKind, ActionClass, AddressProbe, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.2.8'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -60,6 +60,10 @@ export interface RuntimeOptions {
   shotsPath?: string
   /** How long a window that has just opened is watched before desktop_open or "$new" answers with it (see SessionOptions.openSettleMs). */
   openSettleMs?: number
+  /** How many browser windows of its own a caller may have open at once (CLARA_SCREEN_OWN_WINDOWS, 1 to 64; see SessionOptions.ownWindows). Default 3. */
+  ownWindows?: number
+  /** For tests: what the address check of desktop_open with a url asks of this machine, instead of its interfaces and its resolver. */
+  addressProbe?: AddressProbe
   /** `false` sends each tools/call result as its text block alone (CLARA_SCREEN_STRUCTURED_CONTENT=off). */
   structuredContent?: boolean
 }
@@ -112,9 +116,13 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   if (asked !== undefined && !colour) warnings.push(`colour: ${String(asked).slice(0, 40)} is not a hex colour such as #2f6fd0; using the one for this caller id`)
   const shotsGiven = options.shotsPath ?? env('CLARA_SCREEN_SHOTS_FILE') ?? (options.helper ? 'off' : defaultShotsPath())
   const shotsPath = shotsGiven === 'off' ? undefined : shotsGiven
+  const ownGiven = options.ownWindows ?? (env('CLARA_SCREEN_OWN_WINDOWS') !== undefined ? Number(env('CLARA_SCREEN_OWN_WINDOWS')) : undefined)
+  const ownWindows = ownGiven !== undefined && Number.isInteger(ownGiven) && ownGiven >= 1 && ownGiven <= 64 ? ownGiven : undefined
+  if (ownGiven !== undefined && ownWindows === undefined) warnings.push('own windows: CLARA_SCREEN_OWN_WINDOWS is a whole number from 1 to 64; using 3')
   const session = new DesktopSession({
     registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
     ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
+    ...(ownWindows !== undefined ? { ownWindows } : {}), ...(options.addressProbe ? { addressProbe: options.addressProbe } : {}),
   })
   const copies = options.structuredContent === undefined ? env('CLARA_SCREEN_STRUCTURED_CONTENT') : undefined
   if (copies !== undefined && copies !== 'on' && copies !== 'off') warnings.push(`structured content: CLARA_SCREEN_STRUCTURED_CONTENT is ${JSON.stringify(copies)}, not on or off, and was not used`)
@@ -287,8 +295,8 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts. With url it opens a web page in a browser window of your own instead: app is then the browser (Safari when left out; Safari Technology Preview, Chrome, Chromium, Edge and Brave also work, and another is refused with reason browser_unsupported). Nothing comes forward without activate: the browser\'s front window is put back in front of yours (frontRestored: false when it could not be), and while the person is using that browser the call is refused user_active. The reply has window (desktop_windows marks it own), url as the browser was given it, and reused when the page went into a window you opened there before (reuse: false asks for a new one; 3 of your own at most unless the host set another number, then reason window_cap until one is closed). occluded: the window is wholly covered, and note says what that means for reading it. Only http and https addresses with no user name in them are opened (reason url_scheme_refused); this Mac, link-local addresses and the policy file\'s protectedHosts are refused (reason url_host_refused). The first page in a browser makes macOS ask a person whether Clara Screen may control it; until they allow it the call is no_grant with reason no_automation. inconclusive with reason open_url_unconfirmed: a window may have opened and is not yours. Do not open the page again: list the windows.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle. With url: the browser, Safari when left out.' }, url: { type: 'string', description: 'An http or https address to open in a browser window of your own, such as https://example.com/page.' }, reuse: { type: 'boolean', description: 'With url: false always opens a new window. Default: the page goes into the newest window you opened in that browser, when you have one.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
     name: 'desktop_quit',
@@ -324,7 +332,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_policy',
-    description: 'Policy: show (the caller\'s profile, app rules and the systemChrome preference), profiles (every profile and its effects), check (what would be decided for an action class and app).',
+    description: 'Policy: show (the caller\'s profile, app rules, the hosts no page is opened on and the systemChrome preference), profiles (every profile and its effects), check (what would be decided for an action class and app).',
     inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
   },
 ]
@@ -1247,6 +1255,7 @@ function windowLines(windows: readonly Listed[]): string[] {
   return windows.map(w => [
     w.window, w.app || w.bundle || '?', JSON.stringify(w.title ?? ''), `@${w.frame.x},${w.frame.y}`, `${w.frame.width}×${w.frame.height}`,
     ...(w.front ? ['front'] : []), ...(w.minimized ? ['minimized'] : []), ...(w.onScreen === false ? ['offscreen'] : []), ...(w.systemChrome ? ['system'] : []),
+    ...(w.own ? ['own'] : []),
     ...(displays.size > 1 && w.display ? [`display ${w.display}`] : []),
     ...(w.panelFor ? [`panel for ${JSON.stringify(w.panelFor)}`] : []), ...(w.heldBy ? [`held by ${JSON.stringify(w.heldBy)}`] : []),
   ].join(' '))
@@ -1352,8 +1361,19 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       return { results, ...vlaFocus(results), ...(blocker ? { blocker } : {}) }
     }
     case 'desktop_open': {
-      if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')
-      return session.open(caller, { app: args.app, ...(args.activate === true ? { activate: true } : {}), ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
+      // Null is not given, as everywhere else.
+      const page = given(args, 'url')
+      if (page && typeof args.url !== 'string') throw bad('url is the address of a page, such as https://example.com/page')
+      // A page opens in Safari when no browser is named; an app has to be named.
+      if (page ? given(args, 'app') && (typeof args.app !== 'string' || !args.app.trim()) : typeof args.app !== 'string' || !args.app.trim()) {
+        throw bad(page ? 'app is the browser to open the page in, such as "Safari"' : 'app is an app name such as "Numbers"')
+      }
+      if (given(args, 'reuse') && typeof args.reuse !== 'boolean') throw bad('reuse is true or false')
+      return session.open(caller, {
+        ...(typeof args.app === 'string' ? { app: args.app } : {}), ...(typeof args.url === 'string' ? { url: args.url } : {}),
+        ...(typeof args.reuse === 'boolean' ? { reuse: args.reuse } : {}),
+        ...(args.activate === true ? { activate: true } : {}), ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+      })
     }
     case 'desktop_quit': {
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "TextEdit"')
@@ -1401,7 +1421,9 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       // The user's rules in full, and the built-in hidden list by its keys alone: no rule replaces an entry on it.
       const rules = session.policy.bundleRules()
       const bundles = rules.filter(r => r.source === 'set'), builtinHidden = rules.filter(r => r.source === 'default').map(r => r.bundle)
-      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles, builtinHidden, ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
+      // The hosts no page is opened on for an agent, as the file has them. This Mac and link-local addresses are refused whatever it says.
+      const protectedHosts = session.policy.protectedHostEntries()
+      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles, builtinHidden, ...(protectedHosts.length ? { protectedHosts } : {}), ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     default: throw bad(`unknown tool ${name}`)
   }

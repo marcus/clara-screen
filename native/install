@@ -99,6 +99,9 @@ PL
   [ -f "$here/Resources/AppIcon.icns" ] && cp "$here/Resources/AppIcon.icns" "$dest/Contents/Resources/AppIcon.icns"
   if [ "$exe" = clara-screen ]; then
     plutil -insert ClaraScreenUpdateChannel -string local "$dest/Contents/Info.plist"
+    # What macOS shows a person the first time the helper asks a browser for a window (open with a url). Without
+    # it macOS refuses the request and never asks.
+    plutil -insert NSAppleEventsUsageDescription -string "Clara Screen opens web pages for agents in a browser window of their own." "$dest/Contents/Info.plist"
     cp "$here/../THIRD_PARTY_NOTICES.md" "$dest/Contents/Resources/"
     embed_sparkle "$bindir" "$dest/Contents" --force --sign "$id" --options runtime
   fi

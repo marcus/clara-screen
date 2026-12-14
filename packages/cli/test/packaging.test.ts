@@ -75,6 +75,22 @@ test('macOS manifests preserve the accessory app and isolate JIT to Node', { ski
   assert.deepEqual(plist('node.entitlements.plist'), { 'com.apple.security.cs.allow-jit': true, 'com.apple.security.cs.allow-unsigned-executable-memory': true })
 })
 
+test('the helper may ask a browser for a window: the entitlement, the sentence macOS shows, and both ways it is built', { skip: process.platform !== 'darwin' }, () => {
+  const plist = (name: string) => JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', join(mac, name)], { encoding: 'utf8' }))
+  // Under the hardened runtime macOS refuses an Apple event without this entitlement, and never asks the person.
+  assert.deepEqual(plist('app.entitlements.plist'), { 'com.apple.security.automation.apple-events': true })
+  assert.ok(read(release).includes('codesign "${sign[@]}" --entitlements "$here/app.entitlements.plist" "$app"'), 'the release signs the app with it')
+  // Node keeps the entitlements it has and is not given this one: it sends no Apple event.
+  assert.equal('com.apple.security.automation.apple-events' in plist('node.entitlements.plist'), false)
+  // Without the sentence macOS refuses the request too. It says what the helper itself asks a browser for.
+  const sentence = 'Clara Screen opens web pages for agents in a browser window of their own.'
+  assert.ok(String(plist('Info.plist').NSAppleEventsUsageDescription).startsWith(sentence))
+  // A helper built from source is given the sentence as well. It is not signed for the hardened runtime.
+  const install = read(join(root, 'native/install'))
+  assert.ok(install.includes(`plutil -insert NSAppleEventsUsageDescription -string "${sentence}" "$dest/Contents/Info.plist"`))
+  assert.ok(install.includes('\n  codesign --force -s "$id" -i "$ident" "$dest"\n'), 'signed that way it would need the entitlement too')
+})
+
 test('source CLI prefers the system app, honors compact JSON and falls back to the user app', async t => {
   const home = mkdtempSync(join(tmpdir(), 'screen-setup-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))

@@ -143,6 +143,22 @@ When two or more new windows stay, the `"$new"` step is refused as `stale_ref` w
 
 `desktop_open` waits out a starting app's first windows by the same rule, for a second and a half at most. `settling: true` in its reply means they were still changing then: list them again with `desktop_windows` before you choose one.
 
+## Open a web page in a window of your own
+
+`desktop_open` with `url` opens the page in a browser window that is yours: `{"url": "https://example.com/page"}`, with `app` for a browser other than Safari (Safari Technology Preview, Chrome, Chromium, Edge and Brave work). Use the `window` of the reply in the calls that follow. A browser window that was there before is the person's: open your own instead of typing an address into theirs.
+
+Your next page goes into the same window unless you say `reuse: false`. You have three windows at most, and `desktop_windows` marks them `own`: close one you are done with (`desktop_window` with `action: "close"`).
+
+Nothing comes forward. The window opens behind the person's, so read it with `desktop_ax` and work in it in the background like any window. When the reply says `occluded` and has a `note`, the window is wholly covered and a Chromium-family browser gives no page for it: move or resize your window with `desktop_window` so that part of it shows, or open the page with `activate`, before you read.
+
+Read a refusal before you try again:
+
+- `user_active`: the person is using that browser. Nothing was sent. Wait, then send the same call.
+- `no_grant` with `no_automation`, or `timeout` with `automation_unanswered`: macOS has not allowed Clara Screen to control that browser, and only a person can. Say so. Send the call again once they have answered.
+- `inconclusive` with `open_url_unconfirmed`: a window may have opened, and it is not yours. Do not open the page again and close nothing: list the windows and tell the person.
+- `policy_denied` with `url_host_refused`, or `bad_request` with `url_scheme_refused`: that address is not opened for an agent. Do not look for another way to it.
+- `unavailable` with `window_cap`: close one of the windows `error.detail.windows` lists.
+
 ## Guide the optional visual pointer
 
 For `desktop_vla` (Dexter), pass a tight `roi` in window points with `x`, `y`, `width` and `height`. Aim for at least 2x magnification. Keep nearby landmarks and both drag endpoints visible. Exclude every forbidden control. If that is impossible, choose another method.

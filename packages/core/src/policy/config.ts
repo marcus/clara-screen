@@ -11,7 +11,8 @@
  * A key the file does not take stops it as `bad_config`: a misspelt rule has no stricter reading, only the
  * default. Read loosely, `defaultProfle` is the default profile and `bundels` hides nothing. A key that begins
  * with `$` or `_` is the writer's own, a note or an editor's schema, and is passed over. A file or a section that
- * is no object stops it the same way.
+ * is no object stops it the same way, and so does a protected host that cannot be read (`protectedHosts`): it
+ * protects nothing, and read loosely nothing would say so.
  *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
@@ -19,14 +20,15 @@
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
 import { ScreenRefusal, refuseUnknownKeys } from '../types.ts'
+import { protectedHost } from './hosts.ts'
 import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundleKeyProblem, bundlePattern, hiddenDefaultsUnder, insideHiddenDefaults, stricter, unlikelyBundleId } from './profiles.ts'
 import type { ActionClass, BundleAccess, Effect, PolicyConfig, RiskProfile } from './types.ts'
 
 export const POLICY_CONFIG_VERSION = 1
 
 export interface ParsedPolicyConfig {
-  /** Every field present, safe to hand to PolicyEngine. */
-  config: Required<PolicyConfig>
+  /** Every field present, safe to hand to PolicyEngine. `protectedHosts` is there only when the file protects a host. */
+  config: Required<Omit<PolicyConfig, 'protectedHosts'>> & Pick<PolicyConfig, 'protectedHosts'>
   warnings: string[]
   /** The input was a legacy screen-control.json; save the config to finish the migration. */
   migrated: boolean
@@ -35,7 +37,7 @@ export interface ParsedPolicyConfig {
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const entries = (v: unknown): [string, unknown][] => isObject(v) ? Object.entries(v) : []
-const FILE_KEYS = ['version', 'defaultProfile', 'systemChrome', 'bundles', 'callers', 'trustTiers', 'profiles', 'apps']
+const FILE_KEYS = ['version', 'defaultProfile', 'systemChrome', 'bundles', 'callers', 'trustTiers', 'profiles', 'protectedHosts', 'apps']
 const PROFILE_KEYS = ['name', 'description', 'effects', 'idleOnlyForeground']
 /** A key of the writer's own, never a rule: a note such as `_comment` or `$comment`, or the `$schema` an editor reads. */
 const ownKey = (key: string): boolean => key.startsWith('$') || key.startsWith('_')
@@ -144,6 +146,15 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     return out
   }
 
+  // A list of hosts, each one readable: one that is not names no host to keep an agent from.
+  if (file.protectedHosts !== undefined && file.protectedHosts !== null && !Array.isArray(file.protectedHosts)) unreadable(`protectedHosts in the policy file is a list, not ${shown(file.protectedHosts)}`)
+  const protectedHosts: string[] = []
+  for (const entry of Array.isArray(file.protectedHosts) ? file.protectedHosts : []) {
+    let read
+    try { read = protectedHost(entry) } catch (error) { unreadable(error instanceof Error ? error.message : String(error)); continue }
+    if (!protectedHosts.includes(read.entry)) protectedHosts.push(read.entry)
+  }
+
   // A preference with a permissive default: only a plain `false` switches it off.
   const systemChrome = file.systemChrome !== false
   if (file.systemChrome !== undefined && typeof file.systemChrome !== 'boolean') warnings.push(`systemChrome is true or false, not ${JSON.stringify(file.systemChrome)}; leaving it on`)
@@ -152,6 +163,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     config: {
       defaultProfile: file.defaultProfile === undefined ? DEFAULT_PROFILE : profileRef('defaultProfile', file.defaultProfile),
       bundles, callers: bindings('caller', file.callers), trustTiers: bindings('trust tier', file.trustTiers), profiles, systemChrome,
+      ...(protectedHosts.length ? { protectedHosts } : {}),
     },
     warnings, migrated,
   }
@@ -168,5 +180,7 @@ export function serializePolicyConfig(config: PolicyConfig): string {
     callers: sorted(config.callers),
     trustTiers: sorted(config.trustTiers),
     profiles: sorted(config.profiles),
+    // Left out of a file that protects none, so a file written before the key reads as it did.
+    ...(config.protectedHosts?.length ? { protectedHosts: [...new Set(config.protectedHosts)].sort((a, b) => a.localeCompare(b)) } : {}),
   }, null, 2) + '\n'
 }

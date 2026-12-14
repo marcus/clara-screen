@@ -16,7 +16,7 @@ In Setup, choose **Open Settings** to register this copy in **System Settings â†
 | --- | --- |
 | [Accessibility](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac) | To read controls, send input and listen for the stop shortcut |
 | Screen & System Audio Recording (Screen Recording on some versions) | To capture windows or send frames to an optional pointer model |
-| Automation | Only when macOS prompts the host running the CLI or MCP client for an operation you intend, such as quitting an app |
+| Automation | For Clara Screen itself, once for each browser: macOS asks the first time an agent opens a web page there in a window of its own (`open --url`), and the page opens once you allow it. For anything else, only when macOS prompts the host running the CLI or MCP client for an operation you intend, such as quitting an app |
 
 Choose **Relaunch to Apply** when it appears after granting Screen Recording. Relaunching ends active sessions. Accessibility updates without a restart. A different signing identity or app location may require another grant. You can revoke grants in the same settings.
 

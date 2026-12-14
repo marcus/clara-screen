@@ -211,6 +211,7 @@ To leave the choice of element to a pointer model, give a `hint` and no target. 
 | Discover and observe | `windows`, `ax`, `look`, `read-text` | `desktop_windows`, `desktop_ax`, `desktop_look`, `desktop_read_text` | Session observations |
 | Place, close, minimize or restore a window | `window` | `desktop_window` | Session window frame and actions |
 | Open and quit apps | `open`, `quit` | `desktop_open`, `desktop_quit` | Session and app launcher |
+| Open a page in a browser window of the caller's own | `open --url` | `desktop_open` with `url` | Session, policy and the helper's `open_url` |
 | Route an intent | `intent` | `desktop_intent` | Session and intent router |
 | Choose a primitive | `act`, `cdp`, `vla` | `desktop_act`, `desktop_cdp`, `desktop_vla` | Session input methods |
 | Inspect or hold leases | `lease` | `desktop_lease` | Session and lease table |
@@ -245,7 +246,37 @@ A close that leaves the window open is `ok: false`, exit status 1 on the command
 
 Every read and act on a minimized window is refused as `minimized`. The message names the restore call to a caller that policy lets make it.
 
-`desktop_windows` returns one object per window. With `lines: true` (CLI `--lines`) it returns one line of text per window in about a third of the bytes: the number, app, quoted title and frame, written `@x,y width×height` in global points, then whichever of `front`, `minimized`, `offscreen` and `system` apply, `display N` when the list spans several displays (on one display no line names it), `panel for "App"` on an Open or Save panel and `held by "caller"` on a window another caller holds. Lines leave out the bundle id and pid. The tool's schema does not repeat this legend, which every connection would pay for: the words on a line say what they mean. `systemChrome: false` (CLI `--no-system-chrome`) leaves out of one list what sits above the app windows: the menu bar, the Dock, Control Center and the like, and also any app's status item and any pop-up or context menu that is open, since the helper marks those the same way. List without it after opening a menu. It narrows that one answer and changes nothing else: the policy preference stays as it is, and `desktop_health` and intents look for a blocker themselves, so it cannot hide one from them.
+`desktop_windows` returns one object per window. With `lines: true` (CLI `--lines`) it returns one line of text per window in about a third of the bytes: the number, app, quoted title and frame, written `@x,y width×height` in global points, then whichever of `front`, `minimized`, `offscreen` and `system` apply, `display N` when the list spans several displays (on one display no line names it), `panel for "App"` on an Open or Save panel, `held by "caller"` on a window another caller holds and `own` on a browser window this caller opened itself ([Open a page](#open-a-page)). Lines leave out the bundle id and pid. The tool's schema does not repeat this legend, which every connection would pay for: the words on a line say what they mean. `systemChrome: false` (CLI `--no-system-chrome`) leaves out of one list what sits above the app windows: the menu bar, the Dock, Control Center and the like, and also any app's status item and any pop-up or context menu that is open, since the helper marks those the same way. List without it after opening a menu. It narrows that one answer and changes nothing else: the policy preference stays as it is, and `desktop_health` and intents look for a blocker themselves, so it cannot hide one from them.
+
+## Open a page
+
+`desktop_open` with a `url` opens a web page in a browser window of the caller's own (CLI `open --url https://example.com/page`). `app` is the browser, Safari when it is left out. The reply has `window`, the `url` as the browser was given it, `reused`, and `windows` with that one window, marked `own`. From there the page is read and driven like any window: `desktop_ax`, `desktop_look`, `desktop_intent`.
+
+Session, policy and helper each do one part. The session reads the address and refuses what is no page an agent opens, then asks policy as it does for any act on that browser, then asks the helper. The helper asks the browser for the window through Apple events, tells the new window from the browser's others and keeps the windows each caller opened. [Pages an agent opens](security-and-policy.md#pages-an-agent-opens) has the rules: which addresses are refused, how `protectedHosts` is read, when a window is the caller's, and the macOS permission the helper needs.
+
+- With `reuse`, the default, the page goes into the newest window the caller opened in that browser before, and `reused` is true. `reuse: false` (CLI `--no-reuse`) always asks for a new window, and a caller has three at most unless the host set another number.
+- Nothing comes forward without `activate`. The browser's front window is put back in front of the new one, and `frontRestored: false` says when it could not be. With `activate` the browser comes forward with the page, under the foreground lease.
+- A browser that is not running is started first, as `open` starts any app, and `started` says so. The windows it shows by itself are the person's.
+- `occluded: true` means other windows cover the new one wholly. For a Chromium-family browser `note` says what that means for reading it.
+
+Every refusal says whether anything was sent. The reasons are in `detail.reason`, under the codes other refusals have.
+
+| `detail.reason` | Code | Asked of the browser | What it means |
+| --- | --- | --- | --- |
+| `url_scheme_refused` | `bad_request` | Nothing | Not an `http` or `https` address, or one with a user name or a password in it |
+| `url_host_refused` | `policy_denied` | Nothing | This Mac, a link-local address or a protected host. `detail.why` says which |
+| `browser_unsupported` | `unavailable` | Nothing | `app` is not a browser the helper can ask for a window. The message lists the ones that work |
+| `open_url_unsupported` | `unavailable` | Nothing | No helper, or one from before this call. The message says to update the app |
+| `no_automation` | `no_grant` | Nothing | macOS has not allowed Clara Screen to control that browser. A person allows it in System Settings |
+| `automation_unanswered` | `timeout`, `retryable: true` | Nothing | macOS is asking the person, and they have not answered. Send the call again once they have |
+| none | `user_active`, `retryable: true` | Nothing | The person is using that browser, and the window would come up in front of theirs |
+| `window_cap` | `unavailable` | Nothing | The caller has as many windows of its own as it may. `detail.windows` lists them: close one |
+| `browser_settling`, `browser_not_running`, `browser_unresponsive` | `unavailable` or `timeout`, `retryable: true` | No window | The browser was not ready to be asked for one. The session asks a browser it started itself again until `timeoutMs` |
+| `browser_refused` | `unavailable` | A window, or the page | The browser answered with an error, and no window opened. With `detail.window`, a window the caller has did not take the page and is as it was |
+| `delivery_unknown` | `unavailable` | The page | A window the caller has was sent the page and did not say whether it took it. Read `detail.window` before asking again |
+| `open_url_unconfirmed` | `inconclusive` | A window | A window may have opened, and it could not be told from the browser's others. It is nobody's. Do not open the page again: list the windows |
+
+A `retryable: true` among them means what it means everywhere: nothing went out that a second call would double, and the same call may work later. The last three are not retryable because a request for a window or a page went out. Two more are rare, and no window was asked for in either: `automation_unknown` (`unavailable`, `retryable: true`) when macOS did not say whether the helper may control the browser, and `browser_unreadable` (`unavailable`) when the browser answered a question about its windows in a form the helper does not read. A stop is `stopped` and a locked screen is `locked`, as for starting an app.
 
 ## State and verification
 

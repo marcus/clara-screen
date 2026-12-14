@@ -13,6 +13,8 @@
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, ApprovalResponse, AuditSink, Caller, ScreenErrorCode } from '../types.ts'
 import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, CHROMIUM_BUNDLES, CHROMIUM_CHANNEL_PREFIXES, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, UNIDENTIFIED_BROWSER, bundleKeyProblem, bundlePattern, insideHiddenDefaults, stricter, isActClass, isChromiumBundle } from './profiles.ts'
+import { coveringHost, protectedHost } from './hosts.ts'
+import type { ProtectedHost } from './hosts.ts'
 import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
 
 export interface PolicyPorts {
@@ -55,6 +57,8 @@ export class PolicyEngine {
   private defaultProfile: RiskProfile
   /** Whether macOS's own windows are listed and driven. A preference: on unless the config says `false`. */
   readonly systemChrome: boolean
+  /** The hosts no page is opened on at an agent's request, as the config lists them. */
+  private protectedHosts: ProtectedHost[]
   private ports: PolicyPorts
   private count = 0
 
@@ -62,6 +66,9 @@ export class PolicyEngine {
   constructor(config: PolicyConfig = {}, ports: PolicyPorts = {}) {
     this.ports = ports
     this.systemChrome = config.systemChrome !== false
+    this.protectedHosts = (config.protectedHosts ?? []).map(entry => {
+      try { return protectedHost(entry) } catch (error) { throw bad(error instanceof Error ? error.message : String(error)) }
+    })
     for (const [name, p] of Object.entries(config.profiles ?? {})) {
       if (Object.hasOwn(BUILTIN_PROFILES, name)) throw bad(`profile ${name} is built in and cannot be redefined`)
       if (p.name !== name) throw bad(`profile ${name} is named ${String(p.name)} inside`)
@@ -174,6 +181,15 @@ export class PolicyEngine {
   bundleRules(): BundleRule[] {
     return [...this.rules, ...HIDDEN].map(({ bundle, access, source, label }) => ({ bundle, access, source, ...(label ? { label } : {}) })).sort((a, b) => a.bundle.localeCompare(b.bundle))
   }
+
+  /**
+   * The entry of `protectedHosts` that keeps a page on this host from being opened: one that names the host or a
+   * name above it, or one that holds an address the host is or leads to (`addresses`, in any spelling).
+   */
+  protectedHost(host: string, addresses: readonly string[] = []): string | undefined { return coveringHost(this.protectedHosts, host, addresses) }
+
+  /** The protected hosts, as the config has them. */
+  protectedHostEntries(): string[] { return this.protectedHosts.map(host => host.entry) }
 
   /** Pure and synchronous: what policy says, before anyone is asked. */
   evaluate(request: PolicyRequest): PolicyDecision { return this.decideFor(request, this.rule(request.bundle)) }

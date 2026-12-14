@@ -10,6 +10,11 @@ final class Helper {
   let tap = InputTap()
   lazy var platform = MacPlatform(overlay: overlay)
   lazy var runner = Runner(platform: platform, leases: leases, refs: refs)
+  /// The windows agents opened themselves (open_url). In memory: a helper that restarts has forgotten them.
+  let ledger = WindowLedger()
+  lazy var opener = BrowserOpener(scripting: MacBrowserScripting(), desk: MacBrowserDesk(leases: leases), ledger: ledger) { [leases] w in
+    leases.lease(forWindow: w)?.agent.id
+  }
   var server: Server!
   let grantWatch = GrantWatch { (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()) }
   /// Stopped survives a restart (KeepAlive, doctor, install): only re-arming clears it.
@@ -46,6 +51,7 @@ final class Helper {
     tap.onActivity = { [unowned self] at in leases.noteUserActivity(now: at) }
     tap.onOwnControls = { [unowned self] p in overlay.promptContains(p) }
     runner.trace = { log($0) }
+    _ = opener   // made here, on one thread, before any request can ask for it
     // The watch an act leaves behind names the app that took focus. It is judged by that act's rules.
     runner.spawn = { work in DispatchQueue.global(qos: .userInitiated).async(execute: hiddenApps.carrying(work)) }
     runner.onLateFocus = { [unowned self] e in
@@ -68,6 +74,7 @@ final class Helper {
     timer.setEventHandler { [unowned self] in
       ticks += 1
       watchLeases()
+      if ticks % 4 == 0 { forgetClosed() }
       if ticks % 6 == 0 { DispatchQueue.main.async { self.watchGrants() } }
       if ticks % 120 == 0 { prune() }
       if ticks % 1200 == 0 { Capture.sweep() }
@@ -89,7 +96,7 @@ final class Helper {
     // lease_set. A window number alone does not identify the calling agent.
     switch r.op {
     case "ax", "ax_tree", "look", "capture", "read_text", "window_frame", "window_info", "windows",
-         "lease_set", "lease_renew", "stream_start", "stream_frame", "pointer_step", "act", "clipboard":
+         "lease_set", "lease_renew", "stream_start", "stream_frame", "pointer_step", "act", "clipboard", "open_url":
       if let id = Agent.parse(r.raw["agent"])?.id {
         overlay.touch(agent: id)
       } else if let lease = r.string("lease"), let owner = leases.all.first(where: { $0.id == lease }) {
@@ -106,9 +113,9 @@ final class Helper {
     case "windows":
       if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
       let list = Windows.list(displays: Displays.current(), systemChrome: try r.systemChrome(), app: r.string("app"),
-                              ownerBundle: WindowFilter.normalize(r.string("owner_bundle")), onScreenOnly: try r.flag("on_screen_only", default: false)) {
-        [leases] w in leases.holder(ofWindow: w)
-      }
+                              ownerBundle: WindowFilter.normalize(r.string("owner_bundle")), onScreenOnly: try r.flag("on_screen_only", default: false),
+                              opened: { [ledger] w, pid in ledger.mark(of: w, pid: pid) },
+                              leased: { [leases] w in leases.holder(ofWindow: w) })
       return ["windows": list]
     case "window_info": return try windowInfo(r)
     case "capture": return try capture(r)
@@ -187,6 +194,8 @@ final class Helper {
         guard result == .success else { throw ScreenError(.failed, "\(w.app) refused \(attr) (AXError \(result.rawValue))", retryable: false) }
       }
     case "window_manage": return try windowManage(r)
+    case "browser_info": return try browserInfo(r)
+    case "open_url": return try openURL(r)
     case "stop": stop(reason: "request"); return ["armed": false]
     case "arm": arm(); return ["armed": true]
     default: throw ScreenError(.badRequest, "unknown op \"\(r.op)\"")
@@ -205,7 +214,7 @@ final class Helper {
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
                              "set_value_keys": true, "watch_launch": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
-                             "ax_menubar_dialog": true]]
+                             "ax_menubar_dialog": true, "open_url": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -220,7 +229,92 @@ final class Helper {
     return ["window": w.listing(display: Displays.current().display(for: w.frame)?.id, front: front,
                                 heldBy: leases.holder(ofWindow: wid),
                                 panelFor: w.bundle == Stacking.openSavePanelBundle
-                                  ? Stacking.panelHost(serviceName: NSRunningApplication(processIdentifier: w.pid)?.localizedName) : nil)]
+                                  ? Stacking.panelHost(serviceName: NSRunningApplication(processIdentifier: w.pid)?.localizedName) : nil,
+                                openedBy: w.systemChrome ? nil : ledger.mark(of: wid, pid: w.pid))]
+  }
+
+  // MARK: a page in a browser window of the agent's own
+
+  /// A browser that is not one of the two families is refused before anything is sent to it or asked of anyone.
+  static func unsupportedBrowser(_ bundle: String) -> ScreenError {
+    ScreenError(.failed, "a page can be opened in \(BrowserFamily.named). \(Agent.shown(bundle, limit: 80)) is none of them, so nothing was sent to it",
+                retryable: false, extra: ["reason": "browser_unsupported"])
+  }
+
+  /// Whether a browser is one a page can be opened in, and whether it runs: what core asks before it asks anyone
+  /// for approval. Nothing is sent to the browser.
+  func browserInfo(_ r: Request) throws -> JSON {
+    let bundle = try r.require(r.string("bundle"), "bundle")
+    guard let family = BrowserFamily.of(bundle: bundle) else { throw Self.unsupportedBrowser(bundle) }
+    if hiddenApps.contains(bundle) { throw ScreenError(.hiddenApp, "\(Agent.shown(bundle, limit: 80)) is hidden from agents") }
+    var reply: JSON = ["bundle": bundle, "family": family.rawValue, "running": false]
+    if let app = Browsers.running(bundle: bundle) {
+      reply["running"] = true
+      reply["pid"] = Int(app.processIdentifier)
+      reply["launched"] = app.isFinishedLaunching
+    }
+    return reply
+  }
+
+  /// Opens a web address for an agent in a window of its own (BrowserOpener), or sends a window it has to the
+  /// address, and records a new window as the agent's. Core has judged the address against the policy; the helper's
+  /// own floor is that nothing but an http or https address is ever handed to a browser. The reply is the window as
+  /// a listing gives it, with what a caller needs to know before it reads it: whether it is covered, and whether
+  /// the browser's front window is as it was. The log holds the window and the app, never the address.
+  func openURL(_ r: Request) throws -> JSON {
+    guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped") }
+    guard !Session.shared.locked else { throw ScreenError(.locked, "the screen is locked or asleep", retryable: true, extra: ["reason": "locked"]) }
+    let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
+    let bundle = try r.require(r.string("bundle"), "bundle")
+    let url = try r.require(r.string("url"), "url")
+    let lower = url.lowercased()
+    let rest = lower.hasPrefix("https://") ? lower.dropFirst(8) : lower.hasPrefix("http://") ? lower.dropFirst(7) : Substring()
+    guard let first = rest.unicodeScalars.first, first != "/", first != "?", first != "#", url.utf8.count <= 4096,
+          !url.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7f }) else {
+      throw ScreenError(.badRequest, "url must be an http or https address with a host, without spaces, of 4096 bytes at most", retryable: false,
+                        extra: ["reason": "url_scheme_refused"])
+    }
+    let cap = try r.raw["cap"] == nil ? WindowLedger.defaultCap : r.require(r.int("cap"), "integer cap")
+    guard (1...64).contains(cap) else { throw ScreenError(.badRequest, "cap is a number of windows from 1 to 64") }
+    let reuse = try r.flag("reuse", default: true), activate = try r.flag("activate", default: false)
+    guard let family = BrowserFamily.of(bundle: bundle) else { throw Self.unsupportedBrowser(bundle) }
+    if hiddenApps.contains(bundle) { throw ScreenError(.hiddenApp, "\(Agent.shown(bundle, limit: 80)) is hidden from agents") }
+    guard let app = Browsers.running(bundle: bundle) else {
+      throw ScreenError(.failed, "\(Agent.shown(bundle, limit: 80)) is not running, so nothing was sent to it", retryable: true, extra: ["reason": "browser_not_running"])
+    }
+    let name = app.localizedName ?? bundle
+    guard app.isFinishedLaunching else {
+      throw ScreenError(.failed, "\(name) is still starting, so nothing was sent to it: try again in a moment", retryable: true,
+                        extra: ["reason": "browser_settling", "app": name])
+    }
+    let target = BrowserOpener.Target(pid: app.processIdentifier, bundle: bundle, name: name, family: family)
+    let opened = try opener.open(BrowserOpener.Request(agent: agent.id, url: url, cap: cap, reuse: reuse, activate: activate), in: target)
+    invalidate(opened.window)
+    // The title is the page's once it has one. A moment is given for it; the caller reads the page next in any case.
+    var info = Windows.info(opened.window)
+    for _ in 0..<10 where info?.title.isEmpty == true {
+      Thread.sleep(forTimeInterval: 0.1)
+      info = Windows.info(opened.window)
+    }
+    guard let w = info else {
+      ledger.forget(opened.window)
+      throw ScreenError(.noWindow, "window \(opened.window) of \(name) took the page and has closed since", retryable: false, extra: ["window": Int(opened.window), "app": name])
+    }
+    let front = w.onscreen && Windows.isFront(w.id)
+    var reply: JSON = ["window": w.listing(display: Displays.current().display(for: w.frame)?.id, front: front,
+                                           heldBy: leases.holder(ofWindow: w.id), openedBy: WindowLedger.mark(of: agent.id)),
+                       "reused": opened.reused, "family": family.rawValue]
+    if let restored = opened.frontRestored { reply["front_restored"] = restored }
+    let covers = w.onscreen ? Windows.occludedBy(w.id, region: w.frame) : []
+    if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
+    log("open_url: \(agent.name) \(opened.reused ? "sent a page to its window" : "opened window") \(w.id) in \(name)\(covers.isEmpty ? "" : ", covered")")
+    return reply
+  }
+
+  /// Forgets the windows of the ledger that are gone: one a person closed, or whose browser quit.
+  private func forgetClosed() {
+    guard !ledger.all.isEmpty else { return }
+    for gone in ledger.prune(alive: { Windows.info($0.window)?.pid == $0.pid }) { refs.forget(gone.window); invalidate(gone.window) }
   }
 
   func capture(_ r: Request) throws -> JSON {

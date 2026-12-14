@@ -52,6 +52,12 @@ export interface PolicyConfig {
    * listed and can be driven like any other. On unless set to `false`, under every profile.
    */
   systemChrome?: boolean
+  /**
+   * Hosts no page is opened on at an agent's request (`open` with a `url`), beside this machine itself, which is
+   * never opened: a host name, which covers the names under it, an address, or a block such as `192.0.2.0/24`.
+   * An address or a block also covers a name that leads to it. See `protectedHost` for how an entry is read.
+   */
+  protectedHosts?: string[]
 }
 
 /** Ephemeral, untrusted screen metadata for a trusted host. Never persist it in audit. */
