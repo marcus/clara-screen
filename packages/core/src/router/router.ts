@@ -502,6 +502,8 @@ export class IntentRouter {
       const t0 = this.now()
       let outcome: Outcome
       let attempted = false
+      // Input that was sent and whose reply was lost. A scroll whose connection went names no reason for that.
+      let lost = false
       let after: void | ((receipt: Outcome) => void | Promise<void>) = undefined
       try {
         after = await ctx.gate?.(step, intent)
@@ -509,6 +511,7 @@ export class IntentRouter {
         outcome = await route.run()
       } catch (thrown) {
         outcome = this.fromThrown(thrown)
+        lost = replyLost(thrown) && !outcome.ok && outcome.retryable === false
         // The helper names the way out of an act, `method foreground`. An intent takes no method: its way out is the strategy.
         if (!outcome.ok && outcome.detail?.helper) outcome = { ...outcome, message: outcome.message.replaceAll('with method foreground', 'with strategy foreground') }
         blocker ??= blockerFromError(thrown, this.registry.surface)
@@ -532,7 +535,7 @@ export class IntentRouter {
           if (!outcome.ok) {
             // For input that was sent and not confirmed, the message says what the check found. What that settles is
             // the caller's to judge: only a check that nothing but the input can satisfy shows that it arrived.
-            const found = outcome.detail?.reason !== 'delivery_unknown' ? undefined
+            const found = outcome.detail?.reason !== 'delivery_unknown' && !lost ? undefined
               : verification.outcome === 'verified' ? 'passed' : verification.outcome === 'failed' ? 'failed' : 'was inconclusive'
             outcome = { ...outcome, terminal: true, retryable: false, ...(found ? { message: `${outcome.message.replace(/[\s.]*$/, '')}. The check that was asked for ${found}.` } : {}) }
           }

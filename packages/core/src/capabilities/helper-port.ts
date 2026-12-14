@@ -285,15 +285,16 @@ interface Sent { op: string; input?: InputOp; scroll?: boolean }
  * ask again. An op that delivers input is not: the helper may have acted before the reply was lost, so the refusal
  * is not retryable and says what to do first. After a timeout the helper is still there and may not have finished:
  * a long type goes out a key at a time, and an act waits its turn behind another in the same app. It checks the
- * lease before each event, so giving the lease back stops it. A scroll keeps the flag and the sentence and names no
- * reason, so an intent goes on to its next route: see `isScroll`. Nothing here applies to a request that was never
- * written: see `send()`.
+ * lease before each event, so giving the lease back stops it. A scroll whose connection went keeps the flag and the
+ * sentence and names no reason, so an intent goes on to its next route: see `isScroll`. One that was not answered in
+ * time names the reason as any input does: the helper may still run it, and then it lands after the next route has
+ * read the window and gone on by what it read. Nothing here applies to a request that was never written: see `send()`.
  */
 function unanswered(sent: Sent, code: ScreenErrorCode, message: string): ScreenRefusal {
   if (!sent.input) return new ScreenRefusal(code, message, { retryable: true })
   const [what, check] = sent.input
   const running = code !== 'timeout' ? '' : sent.op === 'clipboard' || sent.op === 'open_url' ? 'may still be running or ' : 'may still be running (releasing its lease stops it) or '
-  return new ScreenRefusal(code, `${message}. The ${what} ${running}may have taken effect: ${check} before sending it again`, { retryable: false, detail: { ...(sent.scroll ? {} : { reason: 'delivery_unknown' }), op: sent.op } })
+  return new ScreenRefusal(code, `${message}. The ${what} ${running}may have taken effect: ${check} before sending it again`, { retryable: false, detail: { ...(sent.scroll && code !== 'timeout' ? {} : { reason: 'delivery_unknown' }), op: sent.op } })
 }
 
 export class SocketHelperPort implements HelperPort {
