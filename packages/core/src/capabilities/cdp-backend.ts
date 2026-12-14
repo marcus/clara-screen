@@ -46,7 +46,10 @@ export interface PageOutlineOptions { query?: string; role?: string; exactName?:
 export interface PageOutline { clipped?: number; text: string; shown: number; total: number; truncated: boolean }
 export interface CdpLocated {
   x: number; y: number; frame: Frame; tag?: string; text?: string
-  /** The element is a credential field (see SECRET_FIELD): its `text` is withheld, whatever it holds. */
+  /**
+   * The element is a credential field (see SECRET_FIELD): `text` never holds its value. Text that the element shows
+   * as its own, as a control the page builds can, is text on the page and is returned.
+   */
   secure?: true
 }
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
@@ -249,32 +252,38 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
  * password, a one-time code, a card number or a card security code. A page script says that such a field holds a
  * value and never copies the value out, however the field is shown on screen, and does not find the field by the
  * text it began with, which a text area's markup carries. The attribute marks a field, which has a value of its
- * own: an input, a text area, a control the page builds. Editable text that carries it has none, and what it holds
- * is text on the page.
+ * own: an input, a text area, a control the page builds, whose value may be of any type. Editable text that carries
+ * it has none, and what it holds is text on the page.
  *
  * A switch that shows the password makes a password box a text box, and nothing in the markup then says what it
  * holds. So a box that was a password box stays a credential field for the life of its document: each read notes the
  * password boxes it finds, and from the first read on a watcher notes every box whose type stops being `password`.
- * What is noted is kept with the document, under a key of this tool's own, and can be added to but not taken from:
- * the next connection to the page finds it, and the page's own switch, or a redraw of the form, does not undo it. A
- * box that was switched before the first read is not known to have been one.
+ * What is noted is kept with the document, under a key of this tool's own: the next connection to the page finds
+ * it, and the page's own switch, or a redraw of the form, does not undo it. Once a read has kept it, a page script
+ * can add to it and cannot take from it. A box that was switched before the first read is not known to have been
+ * one.
+ *
+ * A read keeps what it notes, and sets the watcher, only where the next read will find it: under a key the page
+ * gives the same twice, in a property that held. On a document where it would not be found again (a page that
+ * replaced what gives the key, or what stores it) every read would otherwise leave one more property and one more
+ * watcher. There the read goes by what it finds itself and leaves nothing.
  *
  * Evaluates to the test for one element. Run it once for each read, in the document that is read.
  */
 const SECRET_FIELD = `(() => {
-  const key = Symbol.for('clara-screen.credential-fields');
+  const name = 'clara-screen.credential-fields', key = Symbol.for(name);
   let kept = document[key];
   if (!kept) {
     const apply = Reflect.apply, has = WeakSet.prototype.has, add = WeakSet.prototype.add, seen = new WeakSet();
     kept = Object.freeze({ see: e => { apply(add, seen, [e]); }, has: e => apply(has, seen, [e]) });
     try {
-      Object.defineProperty(document, key, { value: kept });
-      new MutationObserver(changes => { for (const c of changes) if (/^password$/i.test(c.oldValue || '') && /^input$/i.test(c.target.tagName)) kept.see(c.target); })
+      if (Symbol.for(name) === key) Object.defineProperty(document, key, { value: kept });
+      if (document[Symbol.for(name)] === kept) new MutationObserver(changes => { for (const c of changes) if (/^password$/i.test(c.oldValue || '') && /^input$/i.test(c.target.tagName)) kept.see(c.target); })
         .observe(document, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
     } catch (_) { /* a document that takes no new property, or has nothing to watch with, is read by what this read finds */ }
   }
   for (const e of document.querySelectorAll('input')) if (e.type === 'password') kept.see(e);
-  return e => kept.has(e) || e.type === 'password' || (typeof e.value === 'string' && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
+  return e => kept.has(e) || e.type === 'password' || (e.value !== undefined && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
 })()`
 
 /** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
