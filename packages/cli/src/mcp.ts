@@ -556,10 +556,16 @@ const namesBlocker = (error: unknown): boolean => isObject(error) && isObject(er
 /** An error with a blocker in its detail, where a refused act has it. */
 const naming = (error: Failure, blocker: BlockerInfo | undefined): Failure => blocker ? { ...error, detail: { ...error.detail, blocker } } : error
 
-/** What is in the way right now, for a failure that does not say. The caller is being told all of it, or that there is none. */
+/**
+ * What is in the way right now, for a failure that does not say. The caller is being told all of it, or that there is
+ * none. The look is at the window the failed call named, read as that call read it (a number, or its digits as a
+ * string), since a page's wall is found only through its window. A call that named none is looked at on the desktop.
+ */
 async function lookForBlocker(runtime: Runtime, window: unknown): Promise<BlockerInfo | undefined> {
   let blocker: BlockerInfo | undefined
-  try { blocker = await runtime.session.blocker(Number.isInteger(window) ? window as number : undefined) } catch { /* nothing to add */ }
+  let where: number | undefined
+  try { where = windowOf({ window }) } catch { /* no window, or none that can be read: the desktop */ }
+  try { blocker = await runtime.session.blocker(where) } catch { /* nothing to add */ }
   tellBlocker(runtime, blocker)
   return blocker
 }

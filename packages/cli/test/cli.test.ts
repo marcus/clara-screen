@@ -1442,6 +1442,9 @@ test('a failed result says all of a blocker that is up, whatever was said before
   rt.registry.detectBlocker = async window => window === 11 ? wall as BlockerInfo : desktop(window)
   assert.deepEqual((await call('desktop_vla', point)).blocker, wall)
   assert.deepEqual(said(await batch([{ tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' }, requireEffect: 'changed' }])), [[false, 'no_effect', undefined, wall]])
+  // The window is read as the call read it. Its digits as a string, which a command line and some clients send, are the same window.
+  assert.deepEqual((await call('desktop_vla', { ...point, window: '11' })).blocker, wall)
+  assert.deepEqual(said(await batch([{ tool: 'desktop_act', args: { act: 'press', window: '11', target: 'ref:e3' }, requireEffect: 'changed' }])), [[false, 'no_effect', undefined, wall]])
   rt.registry.detectBlocker = desktop
   rt.session.vla = runs
 
