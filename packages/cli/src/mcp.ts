@@ -169,6 +169,18 @@ const POINT_TARGET = {
 export const MAX_BATCH_IMAGES = 8
 export const MAX_BATCH_REPLY_BYTES = 1_000_000
 
+/** What desktop_ax reads of a window when no size is asked for, and the least a read takes. */
+const DEFAULT_READ_BYTES = 8192, LEAST_READ_BYTES = 512
+/**
+ * How large the result of a desktop_windows call with `orient` may be, as JSON: the default read of a window, a
+ * quarter over for how JSON writes that text, and 2 KB for the listing and the rest of the block. Like any result
+ * it goes out as text and once more as structuredContent, and the picture asked for with `look` is beside it. To
+ * keep within it the listing gives way first, then the read (orientIn).
+ */
+export const MAX_ORIENT_REPLY_BYTES = 12_288
+/** How many of the other windows that fit an orient call names by number. Their lines are in its listing. */
+export const MAX_ORIENT_OTHERS = 8
+
 const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
 const BOOL = { type: 'boolean' }
 const VLA_CONTROLS = {
@@ -248,7 +260,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_windows',
-    description: 'List windows: number, app, bundle, title, frame. Start here. If only attached pages answered, nativeError says why. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).',
+    description: 'List windows: number, app, bundle, title, frame. Start here. If only attached pages answered, nativeError says why. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). orient: true with app or titleContains also reads the best window (the one in front, else the first on screen) in this call: orient has window, others that fit, any blocker, down (backends), policy (may: what each action class may do there) and ax, a first desktop_ax read. A part that failed has error in its place.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
       titleContains: { type: 'string', description: 'Only titles containing this, in any case.' },
@@ -256,6 +268,8 @@ export const TOOLS: readonly ToolDef[] = [
       waitMs: { ...WAIT, description: 'Wait this long for a window that fits app or titleContains. A timeout fails the call.' },
       gone: { type: 'boolean', description: 'With waitMs: wait until none fits. neverSeen: none ever did.' },
       lines: { type: 'boolean', description: 'A line per window instead of an object, in about a third of the bytes. No bundle id or pid.' }, systemChrome: { type: 'boolean', description: 'false leaves out what sits above app windows: the menu bar, the Dock, status items, open menus.' },
+      orient: { type: 'boolean', description: `Add orient. The listing is lines, the reply at most ${MAX_ORIENT_REPLY_BYTES} bytes.` },
+      look: { type: 'boolean', description: 'With orient: attach the annotated picture of that window.' },
     } },
   },
   {
@@ -1356,6 +1370,122 @@ function windowLines(windows: readonly Listed[]): string[] {
   ].join(' '))
 }
 
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
+/** A part of an orient block that could not be read: the refusal its call met, in the part's place. */
+const unread = (error: unknown): { error: Failure } =>
+  ({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
+/** The fields of a read beside its text (window, refs, truncated, generation, the counts), and the key they go under. */
+const READ_FIELDS_BYTES = 256
+/** The file of the picture an orient call took (`look: true`), when it took one. */
+const orientPicture = (result: unknown): string | undefined =>
+  isObject(result) && isObject(result.orient) && isObject(result.orient.look) && typeof result.orient.look.path === 'string' ? result.orient.look.path : undefined
+
+/** What an orient call asks of its arguments, asked before the listing is so that a batch knows before its first step. */
+function orientNeeds(args: Args): void {
+  const named = (key: string): boolean => typeof args[key] === 'string' && args[key].trim() !== ''
+  if (!named('app') && !named('titleContains')) throw bad('orient needs app or titleContains: say which window to start in')
+  if (args.gone === true) throw bad('orient reads a window that is there, and gone waits until none is: leave one of them out')
+}
+
+/**
+ * What policy decides for each action class on a window, with nobody asked: allow, prompt or deny. It is the
+ * decision `desktop_policy` with `action: "check"` previews, made with the window's own facts as an act on it
+ * gives them (its app, whether it is the system's own, a page whose browser is not known) and with the person idle,
+ * as the checks that come before any act are made. The clipboard is the person's and no app's, so its class is
+ * decided with no app, as a clipboard call is. A profile that gives the foreground only while the person is idle
+ * says so beside it.
+ */
+function mayIn({ session, caller }: Runtime, window: Listed): { profile: string; may: Record<string, string>; idleOnlyForeground?: true } {
+  const { profile } = session.policy.profileFor(caller)
+  const facts = {
+    ...(window.bundle ? { bundle: window.bundle } : {}), ...(window.systemChrome ? { systemChrome: true } : {}),
+    ...(window.detail ? { unidentified: window.detail.unidentified, ...(window.detail.undecided ? { undecided: true as const } : {}), ...(window.detail.unasked ? { unasked: true as const } : {}) } : {}),
+  }
+  const may = Object.fromEntries(ACTION_CLASSES.map(actionClass =>
+    [actionClass, session.policy.evaluate({ caller, actionClass: session.actionClassFor(actionClass, window.bundle), ...(actionClass === 'clipboard' ? {} : facts), userActive: false }).effect]))
+  return { profile: profile.name, may, ...(profile.idleOnlyForeground && may['act.foreground'] !== 'deny' ? { idleOnlyForeground: true } : {}) }
+}
+
+/**
+ * A desktop_windows call with `orient`: the listing as lines, and `orient`, one block for the best window with what
+ * a caller otherwise makes three more calls for before its first act.
+ *
+ * The best window is the one in front on the desktop when it is among those listed, else the first listed that is on
+ * screen and not minimized (the list runs front to back), an app's own window before a status item or other system
+ * chrome. `rule` says which, and `others` names the rest of those on screen by number.
+ *
+ * The block is built from calls that exist, each made as a caller makes it: desktop_health for the backends that are
+ * down and any blocker, desktop_ax for the first read, desktop_look for the picture. So each passes policy, is
+ * recorded and may ask a person exactly as when it is called alone, and an app policy hides is in no listing to be
+ * chosen from. A part whose call was refused has the refusal in its place, and the listing and the other parts
+ * stand. With no window on screen nothing is read, and `reason` says which it is.
+ *
+ * The result stays within MAX_ORIENT_REPLY_BYTES. The lines other than the best window's get half of it at most
+ * (`linesOmitted` counts those left out, from the back of the list), and the read is asked for what is left, between
+ * the least a read takes and its default. A read that still does not fit is left out and says so, and a reply that
+ * is over with no read in it is refused, before the picture and the read when the listing alone is over.
+ */
+async function orientIn(runtime: Runtime, windows: readonly Listed[], metadata: Record<string, unknown>, look: boolean, cancelled?: AbortSignal): Promise<unknown> {
+  const { session, registry, caller } = runtime
+  const shown = windows.filter(w => w.onScreen !== false && !w.minimized)
+  const best = shown.find(w => w.front) ?? shown.find(w => !w.systemChrome) ?? shown[0]
+  let head: Record<string, unknown>
+  if (best) {
+    const others = shown.filter(w => w !== best).map(w => w.window)
+    head = { window: best.window, rule: best.front ? 'front' : 'first', ...(others.length ? { others: others.slice(0, MAX_ORIENT_OTHERS) } : {}), ...(others.length > MAX_ORIENT_OTHERS ? { othersMore: others.length - MAX_ORIENT_OTHERS } : {}) }
+  } else if (!windows.length) {
+    head = { reason: 'no_window', message: 'no window fits, so none was read. desktop_open starts an app that is not running' }
+  } else {
+    // The call that brings one back is named to a caller policy would let make it, as a refused read names it.
+    const minimized = windows.find(w => w.minimized)
+    const restore = minimized && await session.mayAct(caller, minimized.window) ? '. desktop_window with action "restore" brings a minimized one back' : ''
+    head = { reason: 'none_on_screen', message: `every window that fits is minimized or off screen, so none was read${restore}` }
+  }
+
+  let health: { backends: Record<string, { available: boolean; reason?: string }>; blocker?: BlockerInfo } | undefined
+  let down: unknown
+  try {
+    health = await callTool(runtime, 'desktop_health', {}) as NonNullable<typeof health>
+    down = Object.fromEntries(Object.entries(health.backends).filter(([, state]) => !state.available).map(([id, state]) => [id, state.reason ?? 'unavailable']))
+  } catch (error) { down = unread(error) }
+  // A page's wall is found only through its window, so a best window that shows a page is asked itself.
+  const paged = best !== undefined && registry.cdpFor(best.window) !== undefined
+  const blocker = paged || !health ? await lookForBlocker(runtime, best?.window) : health.blocker
+  const policy = best ? mayIn(runtime, best) : undefined
+
+  const lines = windowLines(windows), at = best ? windows.indexOf(best) : -1
+  let room = MAX_ORIENT_REPLY_BYTES / 2
+  const kept = lines.filter((line, i) => i === at || (room -= jsonBytes(line) + 1) >= 0)
+  let picture: unknown, ax: unknown
+  const reply = (): Record<string, unknown> => ({
+    ...metadata, lines: kept, ...(kept.length < lines.length ? { linesOmitted: lines.length - kept.length } : {}),
+    orient: {
+      ...head, ...(blocker ? { blocker } : {}), down, ...(policy ? { policy } : {}), ...(ax !== undefined ? { ax } : {}),
+      ...(picture !== undefined ? { look: picture } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}),
+    },
+  })
+  const over = (): ScreenRefusal => new ScreenRefusal('unavailable', `an orient reply for these windows is over its ${MAX_ORIENT_REPLY_BYTES} bytes with no read in it. Narrow app or titleContains, or call desktop_windows, desktop_health and desktop_ax one by one`, { retryable: false, detail: { reason: 'over_budget' } })
+  // Said before a picture is taken or the window is read for a reply that could not carry them.
+  if (jsonBytes(reply()) > MAX_ORIENT_REPLY_BYTES) throw over()
+
+  if (best && look) {
+    // The tree an annotated look carries is the read below, so it is not said twice.
+    try { const { ax: _tree, window: _same, ...shot } = await callTool(runtime, 'desktop_look', { window: best.window, annotate: true }, cancelled) as Record<string, unknown>; picture = shot } catch (error) { picture = unread(error) }
+  }
+  if (best) {
+    // What is left for the text of the read, with a quarter held back for how JSON writes it. The default read is
+    // asked for as a caller asks for it, with no size, and a smaller one only when the rest of the reply needs the room.
+    const maxBytes = Math.max(LEAST_READ_BYTES, Math.floor((MAX_ORIENT_REPLY_BYTES - jsonBytes(reply()) - READ_FIELDS_BYTES) / 1.25))
+    try { ax = await callTool(runtime, 'desktop_ax', { window: best.window, ...(maxBytes < DEFAULT_READ_BYTES ? { maxBytes } : {}) }, cancelled) } catch (error) { ax = unread(error) }
+    const bytes = jsonBytes(reply())
+    if (bytes > MAX_ORIENT_REPLY_BYTES) {
+      ax = { error: { code: 'unavailable', message: `what the first read of window ${best.window} answered is left out: with it this reply is ${bytes} bytes, over its ${MAX_ORIENT_REPLY_BYTES}. Read the window with desktop_ax`, retryable: false, detail: { reason: 'over_budget', bytes } } }
+    }
+  }
+  if (jsonBytes(reply()) > MAX_ORIENT_REPLY_BYTES) throw over()
+  return reply()
+}
+
 /**
  * Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result.
  *
@@ -1413,11 +1543,15 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       return session.windowAction(caller, { window, action: args.action as WindowAction })
     }
     case 'desktop_windows': {
+      const orient = args.orient === true
+      if (orient) orientNeeds(args)
+      else if (args.look === true) throw bad('look is the picture of the window an orient call reads: give orient: true beside it. desktop_look takes a picture of any window')
       const filter = { ...(typeof args.app === 'string' ? { app: args.app } : {}), ...pick(args, ['titleContains', 'systemChrome']), onScreenOnly: args.onScreenOnly === true }
       // waitMs makes the listing a wait. gone alone goes there too, to be refused: listed, it would read as "none left".
       const wait = pick(args, ['waitMs', 'gone'])
       const { windows, ...metadata } = (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) ? await session.listing(caller, filter)
         : await session.waitWindows(caller, { ...filter, ...wait, ...(cancelled ? { signal: cancelled } : {}) } as WindowsWait)
+      if (orient) return orientIn(runtime, windows, metadata, args.look === true, cancelled)
       return args.lines === true ? { ...metadata, lines: windowLines(windows) } : { ...metadata, windows }
     }
     case 'desktop_look': {
@@ -1642,7 +1776,7 @@ export class McpServer {
           protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'clara-screen', version: VERSION },
-          instructions: 'See and drive desktop windows. Start with desktop_windows (desktop_open starts an app that is not running, desktop_quit stops one), then desktop_ax or desktop_look. ' + MENUBAR + ' Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. Send a run of steps you have already planned as one desktop_batch. A result with a blocker needs a person: stop and say so.',
+          instructions: 'See and drive desktop windows. Start with desktop_windows: with orient: true and an app or part of a title, that one call lists the windows and reads the best one, with any blocker and what policy lets you do there (desktop_open starts an app that is not running, desktop_quit stops one). Read more with desktop_ax or desktop_look. ' + MENUBAR + ' Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. Then send the steps you have planned as one desktop_batch that ends with its check: an expect, a read or a look. Read again when it stopped or lists a step as unverified. A result with a blocker needs a person: stop and say so.',
         })
       }
       case 'notifications/initialized': this.initialized = true; return undefined
@@ -1670,6 +1804,11 @@ export class McpServer {
           const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]
           if (name === 'desktop_look' && args.image !== false) {
             try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
+          }
+          // The picture an orient call asked for is attached as a look attaches its own.
+          const pictured = name === 'desktop_windows' ? orientPicture(result) : undefined
+          if (pictured) {
+            try { content.push({ type: 'image', data: (await readFile(pictured)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
           }
           if (pictures) content.push(...pictures.content)
           return reply({ content, ...structured(result), isError: toolFailed(name, result) })

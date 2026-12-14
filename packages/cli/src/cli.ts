@@ -11,6 +11,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
 import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, exitDialogs, menuPathOf, intentTargetOf, optionAsValue, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { MAX_ORIENT_REPLY_BYTES } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -28,6 +29,7 @@ Commands
                                         check takes --class, --bundle, --user-active|--user-idle
   clipboard read [--types] | write --text TEXT | copy --window N [--types]
   windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone] [--lines] [--no-system-chrome]
+          [--orient [--look]]
                                         filter by app name or bundle id, or by part of the title. Skip off-screen windows
                                         for a faster list. --wait-ms 5000 waits for a window that fits to exist, or with
                                         --gone for none to be left. A timeout fails, and says which windows are still there
@@ -38,6 +40,17 @@ Commands
                                         system, display N (only when the list spans several displays), panel for
                                         "App", held by "caller" and own (a browser window this caller opened with
                                         open --url). No bundle id or pid
+                                        --orient with --app or --title-contains also reads the best window in the same
+                                        call: the one in front when it fits, else the first on screen and not minimized,
+                                        an app's own window before a status item. The listing is lines, and orient has
+                                        window, rule (front or first), others (the rest on screen that fit), any blocker
+                                        in full, down (the backends that are not available, each with why), policy (the
+                                        profile, and may: allow, prompt or deny for each action class in that app with
+                                        the person idle; idleOnlyForeground when the foreground is given only then) and
+                                        ax, the first read. --look adds look, an annotated picture. A part that could
+                                        not be read has error in its place. No window on screen: reason says no_window
+                                        or none_on_screen and nothing is read. The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes: lines
+                                        past half of that are counted in linesOmitted, and the read gets what is left
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area
@@ -299,7 +312,7 @@ A value follows its option or is joined to it with =. The name of an option the 
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -319,7 +332,7 @@ const WORDS: Readonly<Record<string, string>> = {
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
-  windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
+  windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome', 'orient', 'look'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'url', 'no-reuse', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
@@ -498,7 +511,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         display: display === 'main' || display === 'secondary' ? display : number(flags, 'display'), action: text(flags, 'action') }) }
     }
     case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
-    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), lines: flags.lines, systemChrome: flags['no-system-chrome'] ? false : undefined, onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone }) }
+    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), lines: flags.lines, systemChrome: flags['no-system-chrome'] ? false : undefined, onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone, orient: flags.orient, look: flags.look }) }
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined
