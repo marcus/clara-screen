@@ -265,13 +265,14 @@ test('a profile that denies a class whatever the app is says so before any app i
     { now: () => 42, audit: { record: e => { entries.push(e) } } },
   )
   // What an app with no rule of its own would be told, with no app in it.
-  const denied = engine.deniedWhateverApp(agent, 'act.background')
+  const denied = engine.deniedWhateverApp(agent, 'act.background', 'quit Harbor Ledger')
   assert.deepEqual(denied, { effect: 'deny', reason: 'the default profile (readonly) denies act.background', profile: 'readonly', matchedRule: 'profile:readonly:act.background', requireApproval: false, code: 'policy_denied' })
   assert.deepEqual(denied, engine.evaluate({ caller: agent, actionClass: 'act.background', bundle: 'org.example.ferry-timetable' }))
-  // It is on the audit trail as any denial is, and names no app.
+  // It is on the audit trail as any denial is, with what was asked for in the caller's words. There is no bundle id
+  // on the line: that is what a lookup finds, and none was made.
   assert.deepEqual(entries, [{
     at: 42, event: 'policy.decision', caller: agent, actionClass: 'act.background', effect: 'deny', reason: 'the default profile (readonly) denies act.background',
-    detail: { profile: 'readonly', matchedRule: 'profile:readonly:act.background', requireApproval: false, code: 'policy_denied' },
+    detail: { profile: 'readonly', matchedRule: 'profile:readonly:act.background', requireApproval: false, code: 'policy_denied', targetDescription: 'quit Harbor Ledger' },
   }])
   // A profile that allows the class or asks about it waits for the app, and so does one that only keeps the
   // foreground for a person who is active: that is decided when the act is.
@@ -284,6 +285,7 @@ test('a profile that denies a class whatever the app is says so before any app i
   assert.equal(engine.deniedWhateverApp(agent, 'observe.metadata'), undefined)
   assert.equal(engine.deniedWhateverApp(agent, 'act.everything' as ActionClass), undefined)
   assert.equal(entries.length, 2, 'only the two denials were recorded')
+  assert.equal('targetDescription' in entries[1]!.detail!, false, 'and a denial asked about with no words has none on its line')
 })
 
 test('refusalFor turns a decision into a ScreenRefusal', async () => {

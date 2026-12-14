@@ -1514,18 +1514,24 @@ test('a caller whose profile lets it open nothing is refused before any app is l
     await assert.rejects(session.quit(bob, { app }), denied('readonly', 'act.background'), app)
   }
   assert.deepEqual([made.asked, made.listed, made.started, desktop.of('windows').length], [[], 0, [], 0])
-  // Each is on the audit trail as the denial it is, with no app in it.
-  const denials = audit.filter(e => e.event === 'policy.decision' && e.effect === 'deny')
-  assert.equal(denials.length, names.length * 2)
-  assert.ok(denials.every(e => e.caller?.id === 'agent-b' && e.actionClass === 'act.background' && e.bundle === undefined && e.detail?.code === 'policy_denied'))
+  // Each is on the audit trail as the denial it is, with what was asked for as it was typed. A bundle id is what a
+  // lookup finds, so there is none on these lines.
+  const denials = () => audit.filter(e => e.event === 'policy.decision' && e.effect === 'deny')
+  assert.deepEqual(denials().map(e => e.detail?.targetDescription), names.flatMap(app => [`open ${app}`, `quit ${app}`]))
+  assert.ok(denials().every(e => e.caller?.id === 'agent-b' && e.actionClass === 'act.background' && e.bundle === undefined && e.detail?.code === 'policy_denied'))
 
   // Bringing an app forward is a class of its own. A profile that denies only that refuses `activate` the same way,
   // and has the app looked up when it is to open in the background.
   await assert.rejects(session.open(carol, { app: 'Calculater', activate: true }), denied('backstage', 'act.foreground'))
   assert.deepEqual([made.asked, made.listed], [[], 0])
+  const forward = denials().at(-1)!
+  assert.deepEqual([forward.caller?.id, forward.actionClass, forward.bundle, forward.detail?.targetDescription], ['agent-c', 'act.foreground', undefined, 'open Calculater'])
   await assert.rejects(session.open(carol, { app: 'Calculater' }), noApp('there is no app named Calculater on this Mac. Did you mean Calculator?', ['Calculator']))
   // And the caller beside them, under the default profile, is answered as ever.
   await assert.rejects(session.quit(alice, { app: 'Passwords' }), refusal('hidden_app'))
+  // A denial that waited for the lookup has the same words on its line, and the bundle id the lookup found.
+  const hidden = denials().at(-1)!
+  assert.deepEqual([hidden.caller?.id, hidden.bundle, hidden.detail?.code, hidden.detail?.targetDescription], ['agent-a', 'com.apple.Passwords', 'hidden_app', 'quit Passwords'])
   await assert.rejects(session.quit(alice, { app: 'Notes' }), refusal('look_only'))
   assert.deepEqual(made.started, [])
 })

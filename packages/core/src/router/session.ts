@@ -714,10 +714,10 @@ export class DesktopSession {
 
   /**
    * A caller whose profile denies the act whatever the app is refused before anything is looked up for it, and so
-   * learns nothing about what is installed.
+   * learns nothing about what is installed. The audit trail keeps what it asked for, as it was typed.
    */
-  private refuseWhateverApp(caller: Caller, actionClass: ActionClass): void {
-    const denial = this.policy.deniedWhateverApp(caller, actionClass)
+  private refuseWhateverApp(caller: Caller, actionClass: ActionClass, asked: string): void {
+    const denial = this.policy.deniedWhateverApp(caller, actionClass, asked)
     if (denial) throw refusalFor(denial)
   }
 
@@ -868,7 +868,7 @@ export class DesktopSession {
     const launcher = this.options.launcher ?? macLauncher
     const activate = request.activate === true
     await this.authorize(caller, 'observe.metadata')
-    this.refuseWhateverApp(caller, activate ? 'act.foreground' : 'act.background')
+    this.refuseWhateverApp(caller, activate ? 'act.foreground' : 'act.background', `open ${app}`)
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw await this.noSuchApp(launcher, app)
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
@@ -935,7 +935,7 @@ export class DesktopSession {
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be quit on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
     await this.authorize(caller, 'observe.metadata')
-    this.refuseWhateverApp(caller, 'act.background')
+    this.refuseWhateverApp(caller, 'act.background', `quit ${app}`)
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw await this.noSuchApp(launcher, app)
     const actionClass: ActionClass = 'act.background'

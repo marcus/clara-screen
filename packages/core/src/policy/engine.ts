@@ -97,13 +97,15 @@ export class PolicyEngine {
   /**
    * The denial for a caller whose profile denies a class whatever the app is, or undefined when some app could be
    * allowed and the decision has to wait for it. A caller that may not act at all can be refused before anything is
-   * looked up for it, and so learns nothing about what is installed. Recorded like any other denial.
+   * looked up for it, and so learns nothing about what is installed. Recorded like any other denial, with
+   * `targetDescription` saying what was asked for in the caller's own words. The app's bundle id is not on that
+   * line: it is what a lookup finds, and none was made.
    */
-  deniedWhateverApp(caller: Caller, actionClass: PolicyRequest['actionClass']): PolicyDecision | undefined {
+  deniedWhateverApp(caller: Caller, actionClass: PolicyRequest['actionClass'], targetDescription?: string): PolicyDecision | undefined {
     // The profile's own answer: what `evaluate` says of an app that has no rule of its own.
     const decision = this.decideFor({ caller, actionClass, userActive: false }, { bundle: '', access: 'drive', source: 'default' })
     if (decision.effect !== 'deny' || decision.matchedRule !== `profile:${decision.profile}:${actionClass}`) return undefined
-    this.audit({ caller, actionClass }, decision)
+    this.audit({ caller, actionClass, ...(targetDescription ? { targetDescription } : {}) }, decision)
     return decision
   }
 
