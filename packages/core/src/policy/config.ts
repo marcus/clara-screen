@@ -26,7 +26,9 @@ export interface ParsedPolicyConfig {
 
 /**
  * The key of an app rule: a bundle id, or the start of one followed by `*` for every app whose id starts with it.
- * ASCII letters, digits, `.` and `-` only, which is what a bundle id is made of.
+ * ASCII letters, digits, `.` and `-` only, which is what a bundle id is made of. A letter outside ASCII is refused
+ * on purpose: JS and Swift lower-case a few of them differently (a capital sigma at the end of a word), and a rule
+ * has to read the same in core and in the helper.
  */
 const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}\*?$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
