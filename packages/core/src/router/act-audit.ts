@@ -3,9 +3,11 @@
  * target as the caller gave it, the element the helper names in its reply, the length of text and the names of
  * keys. Three rules keep the line from saying too much.
  *
- * - What was typed is never recorded. Text is a length. A key that types a character is written `char`, because a
- *   list of keys can spell text as well as `type` can. For the same reason a refusal that quotes keys it could not
- *   read is kept as its code (actRefusal).
+ * - What an act typed is never on its line. Text is a length. A key that types a character is written `char`,
+ *   because a list of keys can spell text as well as `type` can. For the same reason a refusal that quotes keys it
+ *   could not read is kept as its code (actRefusal), and a label that holds the act's own text is left out. That is
+ *   the whole of the claim: a label is whatever the screen shows, so a later act on text that shows what was typed
+ *   records it as a label.
  * - A label is on-screen text. It is cut to AUDIT_LABEL_LIMIT characters. It is left out when it reads like an
  *   address or a path (ADDRESS_OR_PATH), when the element is a password field, and when the act typed into
  *   something that its own content may name.
@@ -23,6 +25,8 @@ const AUDIT_LABEL_LIMIT = 64
 const MOST_KEYS = 32
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+/** Text on one line, as a label is compared and kept. */
+const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim()
 const clip = (text: string): string => {
   const chars = [...text]
   return chars.length > AUDIT_LABEL_LIMIT ? `${chars.slice(0, AUDIT_LABEL_LIMIT).join('')}…` : text
@@ -48,7 +52,7 @@ const ADDRESS_OR_PATH: readonly RegExp[] = [
 /** On-screen text short enough for a log line, or nothing when it should not be kept at all. */
 function shortLabel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
-  const text = value.replace(/\s+/g, ' ').trim()
+  const text = oneLine(value)
   return text && !ADDRESS_OR_PATH.some(test => test.test(text)) ? clip(text) : undefined
 }
 
@@ -146,12 +150,17 @@ const NAMED_APART_FROM_VALUE = new Set([
  * value and sends no name for it; a name that arrives with the mark, or with a role that says secure, is dropped
  * here too. A helper from before the mark sends the field's name and no mark, and then nothing tells it from any
  * other text field.
+ *
+ * `text` is what the act itself typed. A name that holds it is left out: an app can name a field by what the field
+ * holds, and a field that already held this text would put it on the line of the act that typed it.
  */
-function elementOf(acted: unknown, typing: boolean): { role?: string; label?: string; secure?: true } | undefined {
+function elementOf(acted: unknown, typing: boolean, text?: string): { role?: string; label?: string; secure?: true } | undefined {
   if (!isObject(acted)) return undefined
   const role = shortLabel(acted.role)
   const secure = acted.secure === true || /secure/i.test(role ?? '')
-  const named = !secure && (!typing || (role !== undefined && NAMED_APART_FROM_VALUE.has(role)))
+  const typed = oneLine(text ?? '')
+  const showsText = typed !== '' && typeof acted.label === 'string' && oneLine(acted.label).includes(typed)
+  const named = !secure && !showsText && (!typing || (role !== undefined && NAMED_APART_FROM_VALUE.has(role)))
   const label = named ? shortLabel(acted.label) : undefined
   return role || label || secure ? { ...(role ? { role } : {}), ...(label ? { label } : {}), ...(secure ? { secure: true } : {}) } : undefined
 }
@@ -163,14 +172,15 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
     const { act, target, to, path, text } = request
     const at = targetOf(target, guarded)
     const end = targetOf(Array.isArray(path) && path.length ? path.at(-1) : to, guarded)
-    const element = guarded ? undefined : elementOf(result?.acted, act === 'type' || act === 'set_value')
+    const typed = act !== 'keys' && typeof text === 'string' ? text : undefined
+    const element = guarded ? undefined : elementOf(result?.acted, act === 'type' || act === 'set_value', typed)
     const keys = act === 'keys' ? keyNames(request) : undefined
     return {
       ...base,
       ...(at ? { target: at } : {}),
       ...(end ? { to: end } : {}),
       ...(element ? { acted: element } : {}),
-      ...(act !== 'keys' && typeof text === 'string' ? { textLength: text.length } : {}),
+      ...(typed !== undefined ? { textLength: typed.length } : {}),
       ...(keys ? { keys } : {}),
     }
   } catch { return base }

@@ -1037,6 +1037,29 @@ test('an act line says what was acted on, and never what was typed', async () =>
   assert.doesNotMatch(JSON.stringify(audit), /hunter2|vault|token=|keys\.txt/i)
 })
 
+test('what an act typed stays out of its own line, and a later act on text that shows it records that text', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const named = () => audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.acted
+  const typed = async (reply: HelperReply, act: 'type' | 'set_value', text: string) => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: reply })
+    await session.act(alice, { act, window: MAIL, target: { ref: 'e5' }, text })
+    return named()
+  }
+  // A text control that the app names by what it holds, and that already holds the text: the name would be the text.
+  assert.deepEqual(await typed({ role: 'textField', label: 'sesame42' }, 'type', 'sesame42'), { role: 'textField' })
+  assert.deepEqual(await typed({ role: 'searchField', label: 'Find:  open sesame42' }, 'set_value', 'open\tsesame42'), { role: 'searchField' }, 'whatever the spacing')
+  assert.deepEqual(await typed({ role: 'textField', label: 'Subject' }, 'type', 'sesame42'), { role: 'textField', label: 'Subject' })
+  assert.deepEqual(await typed({ role: 'textField', label: 'Subject' }, 'set_value', ''), { role: 'textField', label: 'Subject' }, 'clearing a field types nothing')
+  assert.deepEqual(await typed({ role: 'textField', label: 'Subject' }, 'type', ' \n'), { role: 'textField', label: 'Subject' }, 'and neither does white space')
+  assert.doesNotMatch(JSON.stringify(audit), /sesame/)
+
+  // That is all "never what was typed" covers. A label is whatever the screen shows, so a later act on text that
+  // shows what was typed records it, cut like any label.
+  desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'staticText', label: 'You typed: sesame42' } })
+  await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 40, y: 110 } } })
+  assert.deepEqual(named(), { role: 'staticText', label: 'You typed: sesame42' })
+})
+
 test('an act line leaves out a label that reads like an address or a path, and keeps ordinary ones', async () => {
   const { desktop, session, audit } = sessionFor()
   const recorded = async (label: string) => {
