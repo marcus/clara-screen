@@ -42,7 +42,7 @@ export interface CdpOptions {
 export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
 export interface PageOutlineOptions { query?: string; role?: string; exactName?: string; maxBytes?: number }
 /** `shown` of `total` matching elements are in `text`. When some are not, `truncated` is true and the last line of `text` says how many. */
-export interface PageOutline { text: string; shown: number; total: number; truncated: boolean }
+export interface PageOutline { clipped?: number; text: string; shown: number; total: number; truncated: boolean }
 export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
 export interface PageLayout {
@@ -252,7 +252,7 @@ const OUTLINE = `(o => {
   if (role && !/^[a-z0-9_-]+$/.test(role)) return { lines: [], total: 0 };
   const kind = role ? tags[role] || role + ',[role=' + role + ']' : '';
   const query = o.query ? String(o.query).toLowerCase() : '';
-  const lines = []; let total = 0, used = 0;
+  const lines = [], cuts = []; let total = 0, used = 0;
   for (const e of document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')) {
     const r = e.getBoundingClientRect();
     if (!(r.width > 0 && r.height > 0)) continue;
@@ -260,13 +260,15 @@ const OUTLINE = `(o => {
     const hidden = secret(e);
     const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : e.value) || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
     if (typeof o.exactName === 'string' && name !== o.exactName) continue;
-    const line = (e.getAttribute('role') || e.tagName.toLowerCase()).replace(/\\s+/g, ' ') + ' "' + name.slice(0, 80).replace(/"/g, "'") + '" ' + (hidden ? e.value ? 'secure filled ' : 'secure empty ' : '') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
-    if (query && !line.toLowerCase().includes(query)) continue;
+    const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
+    const cut = label.length < name.length;
+    const line = (e.getAttribute('role') || e.tagName.toLowerCase()).replace(/\\s+/g, ' ') + ' "' + label.replace(/"/g, "'") + (cut ? '…' : '') + '" ' + (hidden ? e.value ? 'secure filled ' : 'secure empty ' : '') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
+    if (query && !line.toLowerCase().includes(query) && !name.toLowerCase().includes(query)) continue;
     total += 1;
     const size = bytes(line) + 1;
-    if (lines.length === total - 1 && used + size <= o.maxBytes) { lines.push(line); used += size; }
+    if (lines.length === total - 1 && used + size <= o.maxBytes) { if (cut) cuts.push(lines.length); lines.push(line); used += size; }
   }
-  return { lines, total };
+  return { lines, total, cuts };
 })`
 
 /** Whether text is on the page and inside the viewport, and how far the nearest scroller has scrolled. */
@@ -668,18 +670,23 @@ export class CdpBackend implements CapabilityBackend {
   async outline(options: PageOutlineOptions = {}): Promise<PageOutline> {
     const budget = Math.min(64 * 1024, Math.max(512, Math.floor(options.maxBytes ?? 8192) || 8192))
     const filters = { ...(options.query ? { query: options.query } : {}), ...(options.role ? { role: options.role } : {}), ...(options.exactName !== undefined ? { exactName: options.exactName } : {}) }
-    const read = await this.evaluate<{ lines: string[]; total: number } | string>(`${OUTLINE}(${JSON.stringify({ ...filters, maxBytes: budget })})`)
+    const read = await this.evaluate<{ lines: string[]; total: number; cuts?: number[] } | string>(`${OUTLINE}(${JSON.stringify({ ...filters, maxBytes: budget })})`)
     // A page that answers with the text itself, as an embedder's own may: taken whole, and searched here.
     if (typeof read === 'string' || !read) {
       const all = String(read ?? '').split('\n').filter(line => !options.query || line.toLowerCase().includes(options.query.toLowerCase()))
       return { text: all.join('\n'), shown: all.length, total: all.length, truncated: false }
     }
+    // Leave out labels on rows removed to fit the truncation notice.
+    const clipping = (shown: number) => {
+      const clipped = read.cuts?.filter(i => i < shown).length
+      return clipped ? { clipped } : {}
+    }
     let lines = read.lines
-    if (read.total <= lines.length) return { text: lines.join('\n'), shown: lines.length, total: read.total, truncated: false }
+    if (read.total <= lines.length) return { text: lines.join('\n'), shown: lines.length, total: read.total, ...clipping(lines.length), truncated: false }
     const notice = (left: number): string => `… ${left} more element${left === 1 ? '' : 's'} not listed; use query, role or exactName, or raise maxBytes`
     const size = (kept: string[]): number => Buffer.byteLength([...kept, notice(read.total - kept.length)].join('\n'))
     while (lines.length && size(lines) > budget) lines = lines.slice(0, -1)
-    return { text: [...lines, notice(read.total - lines.length)].join('\n'), shown: lines.length, total: read.total, truncated: true }
+    return { text: [...lines, notice(read.total - lines.length)].join('\n'), shown: lines.length, total: read.total, ...clipping(lines.length), truncated: true }
   }
 
   textState(text: string, containerSelector?: string): Promise<{ present: boolean; visible: boolean; scrollTop: number; scrollLeft: number; x: number; y: number }> {

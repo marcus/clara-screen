@@ -2204,7 +2204,7 @@ export class DesktopSession {
         : options.menubar ? 'menubar: a page has no menu bar' : options.skeleton ? 'skeleton: a page read has none' : undefined
       if (none) throw new ScreenRefusal('bad_request', `a page read does not take ${none}. Narrow it with query, role or exactName, and size it with maxBytes`)
       const read = await page.outline({ query: options.query, role: options.role, exactName: options.exactName, maxBytes: options.maxBytes })
-      return { window: options.window, text: read.text, refs: 0, truncated: read.truncated, ...('clipped' in read && typeof read.clipped === 'number' && read.clipped > 0 ? { clipped: read.clipped } : {}) }
+      return { window: options.window, text: read.text, refs: 0, truncated: read.truncated, ...(read.clipped ? { clipped: read.clipped } : {}) }
     }
     if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
     const reply = await this.registry.ax.tree(options)

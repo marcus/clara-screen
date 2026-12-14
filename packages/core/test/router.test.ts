@@ -4513,6 +4513,12 @@ test('a page outline marks and counts a label it cut, and has no whole-text read
   assert.deepEqual([outline.clipped, outline.truncated], [1, false])
   assert.equal('clipped' in await session.ax(alice, { window: page, query: 'save' }), false)
   assert.equal((await session.ax(alice, { window: page, query: 'quay' })).clipped, 1)
+  assert.equal((await session.ax(alice, { window: page, query: 'quay .' })).clipped, 1)
+  elements.splice(0, elements.length, ...Array.from({ length: 12 }, (_, i) => element('button', '🍊'.repeat(81), i)))
+  const limited = await session.ax(alice, { window: page, maxBytes: 512 })
+  assert.equal(limited.truncated, true)
+  assert.equal(limited.clipped, 1)
+  assert.ok(limited.text.includes('🍊'.repeat(80) + '…'))
   await assert.rejects(session.ax(alice, { window: page, full: true }), (e: unknown) => refusal('bad_request')(e) && /desktop_cdp/.test((e as ScreenRefusal).message))
 })
 
