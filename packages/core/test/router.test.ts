@@ -395,17 +395,25 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   // before it does, and the typed text is there at the first look after.
   assert.deepEqual([typed.attempts[0]?.code, empty.reads(), empty.waits], ['no_effect', 5, [150, 150]])
 
-  // An app that shows the write late is not typed into: the text is there at the second look.
+  // An app that shows the write late is not typed into: the text is there at the second look. The field did not
+  // hold it at the first, so the write changed it, and the result says that in place of the helper's early verdict.
   const late = wire(setup(), '', () => ({ method_used: 'ax', effect: 'no_effect' }))
   late.router = new IntentRouter(late.registry, { sleep: async ms => { late.waits.push(ms); late.field.value = 'Ada Harbour' } })
   const slow = await late.router.setField(MAIL, 'Subject', 'Ada Harbour')
-  assert.deepEqual([slow.ok, slow.backendUsed, late.desktop.acts(), late.waits, late.reads()], [true, 'ax', ['set_value:auto'], [150], 2])
+  assert.deepEqual([slow.ok, slow.backendUsed, slow.detail, late.desktop.acts(), late.waits, late.reads()], [true, 'ax', { methodUsed: 'ax', effect: 'changed', ref: 'e5' }, ['set_value:auto'], [150], 2])
 
-  // A field that already held the text reports no change too, and that is success: one act, nothing typed.
+  // A field that already held the text reports no change too, and that is success: one act, nothing typed. The
+  // result says `already`, so nobody takes it for a write that was sent and changed nothing.
   for (const [held, text] of [['Ferry Aurora', 'Ferry Aurora'], ['one\r\ntwo', 'one\ntwo'], ['Cafe\u0301 Aurora', 'Caf\u00e9 Aurora']] as const) {
     const same = wire(setup(), held, ignoresWrites)
     const kept = await same.router.setField(MAIL, 'Subject', text)
-    assert.deepEqual([kept.ok, kept.backendUsed, kept.detail?.effect, same.desktop.acts()], [true, 'ax', 'no_effect', ['set_value:auto']])
+    assert.deepEqual([kept.ok, kept.backendUsed, kept.detail, same.desktop.acts(), same.reads()], [true, 'ax', { methodUsed: 'ax', effect: 'no_effect', ref: 'e5', already: true }, ['set_value:auto'], 1])
+  }
+  // A write the helper had to repair did not find the text there, whatever its verdict: that is not `already`.
+  for (const reply of [{ method_used: 'ax', fallback: 'selected_text' }, { method_used: 'event', fallback: 'events' }, { method_used: 'ax_menu', fallback: 'paste' }]) {
+    const mended = wire(setup(), '', (f, field) => { field.value = f.text; return { ...reply, effect: 'no_effect' } })
+    const set = await mended.router.setField(MAIL, 'Subject', 'Ada Harbour')
+    assert.deepEqual([set.ok, set.detail, mended.desktop.acts(), mended.reads()], [true, { methodUsed: reply.method_used, effect: 'changed', ref: 'e5' }, ['set_value:auto'], 1], reply.fallback)
   }
 
   // Pinned to accessibility there is no other route, so the answer is the miss: in words, with lengths, never the text.
@@ -517,11 +525,11 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   assert.deepEqual([again.ok, again.error?.detail?.reason, masked.desktop.acts(), masked.field.value], [false, 'write_ignored', ['set_value:auto', 'type:event', 'set_value:auto'], '(555) 123-4567'])
 
   // What cannot be known keeps the answer it had: a password field, a value cut short, another kind of element, a
-  // read of another element, a read that fails, and a helper that sends no element at all.
+  // read of another element, a read that fails, and a helper that sends no element at all. None of it is `already`.
   for (const element of [{ secure: true }, { valueTruncated: true }, { role: 'AXSlider' }, { ref: 'e9' }]) {
     const unknown = wire(setup(), '', ignoresWrites, element)
     const kept = await unknown.router.setField(MAIL, 'Subject', 'Ada Harbour')
-    assert.deepEqual([kept.ok, kept.backendUsed, unknown.desktop.acts()], [true, 'ax', ['set_value:auto']], JSON.stringify(element))
+    assert.deepEqual([kept.ok, kept.backendUsed, kept.detail?.already, unknown.desktop.acts()], [true, 'ax', undefined, ['set_value:auto']], JSON.stringify(element))
   }
   const gone = wire(setup(), '', ignoresWrites)
   const read = gone.desktop.request.bind(gone.desktop)

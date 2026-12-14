@@ -505,13 +505,14 @@ export class IntentRouter {
       { ok: false, code: 'no_effect', message, retryable: true, ...(terminal ? { terminal } : {}), detail: { reason: 'write_ignored', effect: 'no_effect', methodUsed: how, ref, ...lengths(value) } })
     /**
      * What the field holds, when it can be read: the text, or something else. An app that shows a write late gets
-     * a moment before something else is believed, since typing on top of a write that did land would double the text.
+     * a moment before something else is believed, since typing on top of a write that did land would double the
+     * text. `late` is the text showing at a look after the first.
      */
-    const look = async (ref: string): Promise<{ holds: true } | { holds: false; value: string } | undefined> => {
+    const look = async (ref: string): Promise<{ holds: true; late: boolean } | { holds: false; value: string } | undefined> => {
       for (let again = 2; ; again--) {
         const value = await r.ax?.fieldValue(window, ref)
         if (value === undefined) return undefined
-        if (plain(value) === plain(text)) return { holds: true }
+        if (plain(value) === plain(text)) return { holds: true, late: again < 2 }
         if (!again) return { holds: false, value }
         await this.sleep(150)
       }
@@ -597,9 +598,14 @@ export class IntentRouter {
             // reports. Its value tells the two apart, when it can be read.
             if (!outcome.ok || intent.submit || wrote.effect !== 'no_effect') return outcome
             const seen = await look(ref)
-            if (!seen || seen.holds) return outcome
+            if (!seen) return outcome
+            // Nothing changed because the field already held the text: nothing needed doing, and the result says
+            // so. A field that shows the text only at a later look, or that the helper had to repair, did not hold
+            // it before, so the write changed it.
+            const typed = wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu'
+            if (seen.holds) return seen.late || typed || wrote.raw.fallback !== undefined ? this.acted({ ...wrote, effect: 'changed' }, { ref }) : this.acted(wrote, { ref, already: true })
             // The helper's repair typed or pasted the text already, and the field kept what it had.
-            if (wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu') return spent(wrote.methodUsed, ref, seen.value, seen.value)
+            if (typed) return spent(wrote.methodUsed, ref, seen.value, seen.value)
             ignored = seen.value
             // An empty field can be typed into by the next route. One that holds text cannot: the keys would add to
             // it. The typing routes stand aside then, and this miss says what does replace a field's text.
