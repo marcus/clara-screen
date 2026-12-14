@@ -160,7 +160,7 @@ export function describeTarget(target: TargetInput): string | undefined {
 }
 
 /** Evidence that is not at the click's target: a window above the app layer, and the picture of the window away from the point. */
-const ELSEWHERE: ReadonlySet<string> = new Set(['chrome', 'window_pixels'])
+export const ELSEWHERE: ReadonlySet<string> = new Set(['chrome', 'window_pixels'])
 
 /**
  * A change elsewhere in the window cannot establish that a left click reached its target: a new title, or a window
