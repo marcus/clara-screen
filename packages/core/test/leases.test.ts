@@ -215,6 +215,26 @@ test('Shots stores, refuses unknown ids, caps its size and prunes by age', () =>
   assert.equal(shots.get('c').id, 'c')
 })
 
+test('the newest picture a caller took of a window is found by time, among live window shots of that caller', () => {
+  let now = 1_000
+  const shots = new Shots({ keepMs: 100, now: () => now })
+  assert.equal(shots.newest('a', 7), undefined)
+  shots.add(shot({ id: 'newer', at: 960 }))
+  shots.add(shot({ id: 'older', at: 950 }))
+  shots.add(shot({ id: 'theirs', caller: 'b', at: 990 }))
+  shots.add(shot({ id: 'elsewhere', window: 8, at: 990 }))
+  shots.add(shot({ id: 'screen', kind: 'display', display: 1, at: 990 }))
+  assert.deepEqual([shots.newest('a', 7)?.id, shots.newest('b', 7)?.id, shots.newest('a', 8)?.id, shots.newest('a', 9)], ['newer', 'theirs', 'elsewhere', undefined])
+  // What the caller was told about a picture stays on it.
+  shots.noteHint(shots.get('newer'))
+  assert.equal(shots.newest('a', 7)?.hinted, true)
+  // A picture that has expired is nobody's newest.
+  now = 1_055
+  assert.deepEqual([shots.newest('a', 7)?.id, shots.newest('b', 7)?.id], ['newer', 'theirs'])
+  now = 1_061
+  assert.deepEqual([shots.newest('a', 7), shots.newest('b', 7)?.id], [undefined, 'theirs'])
+})
+
 test('a window shot maps pixels to window points and survives a move', () => {
   assert.deepEqual(windowPoint(shot(), { shot: 's1', x: 200, y: 100 }, win), { x: 100, y: 50 })
   const moved = { window: 7, frame: { ...win.frame, x: 900, y: 700 } }
@@ -232,6 +252,8 @@ test('stale and mismatched shots are refused', () => {
   assert.throws(() => windowPoint(shot({ generation: 1 }), p, win, 0, 2), refused('stale_shot'))
   assert.throws(() => windowPoint(shot(), p, win, 1_001), refused('stale_shot'))
   assert.throws(() => windowPoint(shot(), p, { ...win, window: 8 }), refused('bad_point'))
+  // A picture of another window is the wrong picture, not a stale one, even when this window was used since.
+  assert.throws(() => windowPoint(shot(), p, { ...win, window: 8 }, 1_001), refused('bad_point'))
   assert.deepEqual(windowPoint(shot({ generation: 1 }), p, win, 1_000, 1), { x: 5, y: 5 })
 })
 

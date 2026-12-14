@@ -20,6 +20,8 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 - Move or resize with `desktop_window` in global points. A display to the left can have negative X. Set `display` (CLI `--display main|secondary|id`) to center omitted axes and clamp placement to the visible work area.
 - For unlabeled controls, use `desktop_look` with a `crop` in window points. Target pixels in that returned image with `shot:<id>:x,y`. Never guess window coordinates. If `occluded: true`, macOS may have frozen the pixels. Use a fresh `desktop_ax` read instead.
 
+A `stale_shot` refusal means the window changed, or its owner used it, after that look. Look again and aim at the new image. A picture is a moment: on content that moves by itself, such as a live table or a feed, target by name or ref. A bare `point:x,y` is in window points, never image pixels. When a result carries a `hint`, read it before the next act.
+
 ## Find a menu or status item
 
 On an app window, `desktop_ax` with `menubar: true` (CLI `--menubar`) reads the left-side main menu bar, including File and Edit.

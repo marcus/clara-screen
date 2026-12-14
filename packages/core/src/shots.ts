@@ -2,6 +2,7 @@
  * Every screenshot gets a shot id, and points come back in that image's pixels. Core maps them to the window's own
  * points from the scale and frame it recorded, so the agent never does arithmetic. A window shot stays valid when
  * the window moves; one taken before a resize, or before the user touched the window, is refused as stale.
+ * A caller who sends a bare point after a look whose pixels are not window points is told so once (`hinted`).
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -28,6 +29,8 @@ export interface Shot {
   size: Size
   at: number
   path?: string
+  /** The caller has been told that a bare point is not a pixel of this picture. Said once, also across processes. */
+  hinted?: true
 }
 
 export const SHOT_KEEP_MS = 30 * 60_000
@@ -50,7 +53,7 @@ const isFrame = (v: unknown): v is Frame => !!v && typeof v === 'object' && (['x
 function stored(shot: Shot): Record<string, unknown> {
   return {
     id: shot.id, caller: shot.caller, kind: shot.kind, window: shot.window, display: shot.display, frame: shot.frame, windowFrame: shot.windowFrame,
-    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at,
+    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, hinted: shot.hinted,
   }
 }
 function revived(raw: unknown): Shot | undefined {
@@ -63,6 +66,7 @@ function revived(raw: unknown): Shot | undefined {
     id: r.id, caller: typeof r.caller === 'string' ? r.caller : '', kind, frame: r.frame, scale: r.scale as number, size: { width: r.width as number, height: r.height as number }, at: r.at as number,
     ...(typeof r.window === 'number' ? { window: r.window } : {}), ...(typeof r.display === 'number' ? { display: r.display } : {}),
     ...(typeof r.generation === 'number' ? { generation: r.generation } : {}), ...(isFrame(r.windowFrame) ? { windowFrame: r.windowFrame } : {}),
+    ...(r.hinted === true ? { hinted: true } : {}),
   }
 }
 
@@ -103,6 +107,28 @@ export class Shots {
       throw new ScreenRefusal('no_shot', `no shot ${String(id)}; points come from a look taken in the last ${Math.round(this.keepMs / 60_000)} minutes${where}`)
     }
     return shot
+  }
+
+  /** The newest picture `caller` took of `window` that has not expired: one this process took, else one in the file. */
+  newest(caller: string, window: number): Shot | undefined {
+    const now = this.clock()
+    const pick = (shots: Iterable<Shot>): Shot | undefined => {
+      let found: Shot | undefined
+      for (const s of shots) if (s.kind === 'window' && s.window === window && s.caller === caller && now - s.at <= this.keepMs && (!found || s.at >= found.at)) found = s
+      return found
+    }
+    let shot = pick(this.shots.values())
+    if (!shot && this.path) {
+      shot = pick(this.load().values())
+      if (shot) this.shots.set(shot.id, shot)
+    }
+    return shot
+  }
+
+  /** The caller was given the hint about this picture. Kept in the file too, so the next process does not repeat it. */
+  noteHint(shot: Shot): void {
+    shot.hinted = true
+    this.save(shot)
   }
 
   prune(now: number): void { for (const [id, s] of this.shots) if (now - s.at > this.keepMs) this.shots.delete(id) }
@@ -149,9 +175,10 @@ export function windowPoint(shot: Shot, p: ShotPoint, window: { window: number; 
   if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.y < 0 || p.x > shot.size.width || p.y > shot.size.height) {
     throw new ScreenRefusal('bad_point', `point ${p.x},${p.y} is outside shot ${shot.id} (${shot.size.width}x${shot.size.height})`)
   }
+  // A picture of another window is that, whatever the user did in this one.
+  if (shot.kind === 'window' && shot.window !== window.window) throw new ScreenRefusal('bad_point', `shot ${shot.id} is of window ${shot.window}, not ${window.window}`)
   if (touched > shot.at) throw new ScreenRefusal('stale_shot', `the user used window ${window.window} after shot ${shot.id}; look again`, { retryable: true, detail: { window: window.window } })
   if (shot.kind === 'window') {
-    if (shot.window !== window.window) throw new ScreenRefusal('bad_point', `shot ${shot.id} is of window ${shot.window}, not ${window.window}`)
     // A shot of only part of the window starts that far into it.
     const wf = shot.windowFrame ?? shot.frame
     if ((generation !== undefined && shot.generation !== undefined && generation !== shot.generation) || Math.abs(wf.width - window.frame.width) > 0.5 || Math.abs(wf.height - window.frame.height) > 0.5) {

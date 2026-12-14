@@ -598,6 +598,72 @@ test('a shot taken by one invocation resolves in the next through the shots file
   assert.equal(existsSync(join(scratch, 'shots.json')), false)
 })
 
+test('the owner using a window makes its pictures stale over MCP and in a batch, and a bare point after a scaled look carries a hint once', async () => {
+  // Events can be raised on this helper, as the app raises user_input for a window an agent holds.
+  class WatchedHelper extends ScriptedHelper {
+    private listeners = new Set<(e: HelperEvent) => void>()
+    override onEvent(listener: (e: HelperEvent) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+    async used(window: number): Promise<void> {
+      // The clock is the real one here, so the input is given a later millisecond than the picture.
+      await new Promise(r => setTimeout(r, 5))
+      for (const listener of this.listeners) listener({ event: 'user_input', kind: 'scroll', window, pid: 1 })
+    }
+  }
+  const helper = new WatchedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const server = new McpServer(rt)
+  const call = async (name: string, args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as { isError: boolean; structuredContent: any }
+  const look = async (): Promise<string> => (await call('desktop_look', { window: 11, image: false })).structuredContent.shot
+  const first = await look()
+  const click = { act: 'click', window: 11, target: `shot:${first}:400,300`, method: 'event' }
+  assert.equal((await call('desktop_act', click)).isError, false)
+  await helper.used(11)
+  const stale = await call('desktop_act', click)
+  assert.deepEqual([stale.isError, stale.structuredContent.error.code, stale.structuredContent.error.retryable], [true, 'stale_shot', true])
+  assert.match(stale.structuredContent.error.message, /^the user used window 11 after shot shot_[\w-]+; look again$/)
+  // A batch stops at the stale step: what follows it was planned on the same picture.
+  const batch = await call('desktop_batch', { steps: [{ tool: 'desktop_act', args: click }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }] })
+  assert.deepEqual([batch.isError, batch.structuredContent.failedAt, batch.structuredContent.results.length, batch.structuredContent.results[0].error.code], [true, 0, 1, 'stale_shot'])
+  assert.equal(helper.of('act').length, 1)
+  // Looking again is how a caller carries on. The fake's picture is 1600 by 1200 pixels of a window 800 by 600 points.
+  const second = await look()
+  assert.equal((await call('desktop_act', { ...click, target: { shot: second, x: 400, y: 300 } })).isError, false)
+  assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 200, y: 150 } })
+
+  // A bare point after that look: sent as given, with a hint in the reply. An intent says it too, and so does a compact batch receipt.
+  const said = (shot: string, x: number, y: number) => `point ${x},${y} was read as window points. The last look at this window, ${shot}, has 2 pixels a point: for a pixel of that image use shot:${shot}:${x},${y}`
+  const bare = await call('desktop_act', { act: 'click', window: 11, target: 'point:412,96', method: 'event' })
+  assert.deepEqual([bare.isError, bare.structuredContent.hint, helper.of('act').at(-1)!.target], [false, said(second, 412, 96), { point: { x: 412, y: 96 } }])
+  assert.equal('hint' in (await call('desktop_act', { act: 'click', window: 11, target: 'point:412,96', method: 'event' })).structuredContent, false)
+  const third = await look()
+  assert.equal((await call('desktop_intent', { verb: 'click', window: 11, target: 'point:30,40', strategy: 'event' })).structuredContent.hint, said(third, 30, 40))
+  const fourth = await look()
+  const receipt = await call('desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: { act: 'click', window: 11, target: { point: { x: 30, y: 40 } }, method: 'event' } }] })
+  assert.deepEqual([receipt.isError, receipt.structuredContent.results[0].result.hint], [false, said(fourth, 30, 40)])
+  await rt.session.close()
+
+  // The command line: a look in one invocation, a bare point in the next, through the shots file.
+  const file = join(mkdtempSync(join(scratch, 'hint-')), 'shots.json')
+  const invocation = async () => {
+    const scripted = new ScriptedHelper()
+    return { helper: scripted, rt: await createRuntime({ helper: scripted, policyPath: POLICY, caller: 'tester', shotsPath: file }) }
+  }
+  const one = await invocation()
+  const seen = await callTool(one.rt, 'desktop_look', { window: 11 }) as { shot: string }
+  await one.rt.session.close()
+  const point = toolCall(['act', 'click'], { window: '11', target: 'point:412,96', method: 'event' })
+  const two = await invocation()
+  assert.equal((await callTool(two.rt, point.name, point.args) as { hint?: string }).hint, said(seen.shot, 412, 96))
+  assert.deepEqual(two.helper.of('act').at(-1)!.target, { point: { x: 412, y: 96 } })
+  await two.rt.session.close()
+  // Said once for a picture, also to the next invocation. The picture still resolves.
+  const three = await invocation()
+  assert.equal('hint' in (await callTool(three.rt, point.name, point.args) as object), false)
+  await callTool(three.rt, 'desktop_act', { act: 'click', window: 11, target: `shot:${seen.shot}:412,96`, method: 'event' })
+  assert.deepEqual(three.helper.of('act').at(-1)!.target, { point: { x: 206, y: 48 } })
+  await three.rt.session.close()
+})
+
 test('CLI and MCP look preserve occlusion alongside the image, including for a covered crop', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

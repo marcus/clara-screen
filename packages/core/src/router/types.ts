@@ -104,6 +104,8 @@ export interface IntentResult {
   /** Why it failed: the last attempt's refusal, or why there was nothing to attempt. */
   error?: RouteError
   detail?: RouteDetail
+  /** Advice on an intent that was carried out as asked: a bare point may have been read off a picture whose pixels are not window points. */
+  hint?: string
 }
 
 /** What a host wraps around each attempt. DesktopSession supplies policy and leases here. */

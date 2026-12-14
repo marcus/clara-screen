@@ -914,6 +914,136 @@ test('shot pixels become window points, and a shot goes stale when the window ch
   await assert.rejects(session.act(alice, { act: 'click', window: 999, target: { point: { x: 1, y: 1 } } }), refusal('no_window'))
 })
 
+test('a picture is stale once the owner has used its window, for every way its pixels are given, and only for that window', async () => {
+  let clock = 10_000
+  const { desktop, session } = sessionFor({ now: () => clock })
+  const used = (window: number | null, kind: string) => { clock += 100; desktop.emit({ event: 'user_input', kind, window, pid: 1 }); clock += 100 }
+  const click = (window: number, shot: string) => session.act(alice, { act: 'click', window, target: { shot, x: 400, y: 300 }, method: 'event' })
+  const mail = await session.look(alice, { window: MAIL })
+  const notes = await session.look(alice, { window: NOTES })
+  // Input the helper could not place in a window, or placed in another one, leaves this picture as good as it was.
+  used(null, 'key')
+  used(NOTES, 'scroll')
+  await click(MAIL, mail.shot)
+  assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 200, y: 150 } })
+
+  // The owner scrolls the window: what the picture shows at a pixel may be somewhere else now.
+  used(MAIL, 'scroll')
+  const sent = desktop.of('act').length
+  await assert.rejects(click(MAIL, mail.shot), (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).retryable === true && /^the user used window 11 after shot shot_[\w-]+; look again$/.test((e as Error).message))
+  await assert.rejects(click(NOTES, notes.shot), refusal('stale_shot'))
+  // The end of a drag, a point on its way and an intent's target are held to the same rule.
+  const pixel = { shot: mail.shot, x: 400, y: 300 }
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { ref: 'e3' }, to: pixel }), refusal('stale_shot'))
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { ref: 'e3' }, path: [{ point: { x: 5, y: 5 } }, pixel] }), refusal('stale_shot'))
+  assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: pixel } })).error?.code, 'stale_shot')
+  assert.equal((await session.intent(alice, { verb: 'drag', window: MAIL, from: 'Save', to: { shotPoint: pixel } })).error?.code, 'stale_shot')
+  assert.equal(desktop.of('act').length, sent, 'nothing was sent')
+  // A ref and a window point do not come from the picture.
+  await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 10, y: 10 } }, method: 'event' })
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.equal(desktop.of('act').length, sent + 2)
+
+  // Looking again gives a picture newer than the owner's input.
+  const again = await session.look(alice, { window: MAIL })
+  await click(MAIL, again.shot)
+  // Input that arrives while a picture is being taken counts as after it: the pixels may be from before.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    if (op === 'capture') used(MAIL, 'key')
+    return request(op, fields)
+  }
+  const during = await session.look(alice, { window: MAIL })
+  await assert.rejects(click(MAIL, during.shot), refusal('stale_shot'))
+  await session.close()
+})
+
+test('a stale picture is refused before anyone is asked to approve its click, and a rule that denies still answers first', async () => {
+  let clock = 10_000
+  const asked: ApprovalRequest[] = []
+  let whileAsked = (): void => {}
+  const { desktop, session, audit } = sessionFor({
+    now: () => clock,
+    config: { bundles: { 'com.apple.Mail': 'prompt' }, callers: { 'agent-b': 'readonly' } },
+    approvals: { requestApproval: async request => { asked.push(request); whileAsked(); return { approved: true } } },
+  })
+  const used = (): void => { clock += 100; desktop.emit({ event: 'user_input', kind: 'scroll', window: MAIL, pid: 1 }); clock += 100 }
+  const click = (who: Caller, shot: string) => session.act(who, { act: 'click', window: MAIL, target: { shot, x: 400, y: 300 }, method: 'event' })
+  const look = await session.look(alice, { window: MAIL })
+  await click(alice, look.shot)
+  assert.deepEqual([asked.length, desktop.of('act').length], [1, 1])
+  used()
+  await assert.rejects(click(alice, look.shot), refusal('stale_shot'))
+  // The refusal is in the audit trail, as it is when nobody had to be asked.
+  assert.deepEqual([audit.at(-1)!.event, audit.at(-1)!.effect, /^the user used window 11 after shot/.test(audit.at(-1)!.reason ?? '')], ['screen.act', 'refused', true])
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { ref: 'e3' }, to: { shot: look.shot, x: 400, y: 300 } }), refusal('stale_shot'))
+  // What else needs no person to refuse: a picture nobody took, a pixel outside it.
+  await assert.rejects(click(alice, 'shot_nope'), refusal('no_shot'))
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 9999, y: 1 } }), refusal('bad_point'))
+  assert.deepEqual([asked.length, desktop.of('act').length], [1, 1], 'nobody was asked about a click that could not be sent')
+  // A caller the policy refuses hears that, whatever its picture.
+  await assert.rejects(click(bob, look.shot), refusal('policy_denied'))
+  await assert.rejects(click(bob, 'shot_nope'), refusal('policy_denied'))
+  // The owner uses the window while the question is up: the yes was for a picture that no longer holds.
+  const fresh = await session.look(alice, { window: MAIL })
+  whileAsked = used
+  await assert.rejects(click(alice, fresh.shot), refusal('stale_shot'))
+  assert.deepEqual([asked.length, desktop.of('act').length], [2, 1])
+  await session.close()
+})
+
+test('a bare point after a look whose pixels are not window points gets a hint once, and is sent as given', async () => {
+  const { desktop, session } = sessionFor()
+  let picture: Record<string, unknown> = {}
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { const reply = await request(op, fields); return op === 'capture' ? { ...reply, ...picture } : reply }
+  const at = (who: Caller, window: number, x: number, y: number) => session.act(who, { act: 'click', window, target: { point: { x, y } }, method: 'event' })
+  const said = (shot: string, how: string, x: number, y: number) => `point ${x},${y} was read as window points. The last look at this window, ${shot}, ${how}: for a pixel of that image use shot:${shot}:${x},${y}`
+  // No picture of the window yet: nothing to mix a point up with.
+  assert.equal((await at(alice, MAIL, 412, 96)).hint, undefined)
+
+  // The picture of this 800 by 600 point window is 1600 by 1200 pixels.
+  const first = await session.look(alice, { window: MAIL })
+  assert.equal((await at(alice, MAIL, 412, 96)).hint, said(first.shot, 'has 2 pixels a point', 412, 96))
+  assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 412, y: 96 } }, 'the click went where the caller said')
+  // Said once for a picture: a caller that takes its points from an AX read is not told again.
+  assert.equal((await at(alice, MAIL, 412, 96)).hint, undefined)
+
+  // A pixel of the picture and a ref need no hint, and do not use it up. Nor does an act that was refused.
+  const second = await session.look(alice, { window: MAIL })
+  assert.equal((await session.act(alice, { act: 'click', window: MAIL, target: { shot: second.shot, x: 412, y: 96 }, method: 'event' })).hint, undefined)
+  assert.equal((await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })).hint, undefined)
+  desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }) }
+  await assert.rejects(at(alice, MAIL, 30, 40), refusal('needs_foreground'))
+  desktop.onAct = fields => ({ method_used: fields.method ?? 'auto' })
+  // A picture of another window, or another caller's picture of this one, is not what this point was read off.
+  assert.equal((await at(alice, SETTINGS, 30, 40)).hint, undefined)
+  await session.look(alice, { window: NOTES })
+  assert.equal((await at(bob, NOTES, 30, 40)).hint, undefined)
+  // The far end of a drag is a point too.
+  const drag = await session.act(alice, { act: 'drag', window: MAIL, target: { ref: 'e3' }, to: { point: { x: 30, y: 40 } } })
+  assert.equal(drag.hint, said(second.shot, 'has 2 pixels a point', 30, 40))
+
+  // A picture at one pixel a point from the window's corner: its pixels are window points.
+  picture = { scale: 1, size: { width: 800, height: 600 } }
+  await session.look(alice, { window: MAIL })
+  assert.equal((await at(alice, MAIL, 412, 96)).hint, undefined)
+  // A crop starts somewhere in the window, so its pixels are not window points even at one pixel a point.
+  const window = { x: 0, y: 0, width: 800, height: 600 }, rect = { x: 100, y: 50, width: 200, height: 100 }
+  picture = { scale: 1, size: { width: 200, height: 100 }, frame: rect, window_frame: window, rect }
+  const crop = await session.look(alice, { window: MAIL, crop: rect })
+  assert.equal((await at(alice, MAIL, 150, 80)).hint, said(crop.shot, 'starts 100,50 into the window', 150, 80))
+  picture = { scale: 4, size: { width: 800, height: 400 }, frame: rect, window_frame: window, rect }
+  const zoom = await session.look(alice, { window: MAIL, crop: rect })
+  assert.equal((await session.intent(alice, { verb: 'click', window: MAIL, target: { point: { x: 150, y: 80 } }, strategy: 'event' })).hint, said(zoom.shot, 'starts 100,50 into the window and has 4 pixels a point', 150, 80))
+  // A wide window drawn smaller: a point past the picture's last pixel was not read off it.
+  picture = { scale: 0.8, size: { width: 640, height: 480 } }
+  const small = await session.look(alice, { window: MAIL })
+  assert.equal((await at(alice, MAIL, 700, 500)).hint, undefined)
+  assert.equal((await at(alice, MAIL, 600, 400)).hint, said(small.shot, 'has 0.8 pixels a point', 600, 400))
+  await session.close()
+})
+
 test('the pointer model plumbing refuses as vla_unavailable when there is none, and runs when there is', async () => {
   for (const vla of [undefined, new VlaBackend(), pointerModel({ down: true }).vla]) {
     const { desktop, session } = sessionFor(vla ? { vla } : {})

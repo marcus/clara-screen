@@ -177,6 +177,8 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   expect?: Expectation
 }
 export interface SessionActResult extends ActResult {
+  /** Advice, not a refusal: the act was sent as asked. Set when a bare point may have been read off a picture whose pixels are not window points. */
+  hint?: string
   matchedMenu?: string
   incidentalChange?: true
   verification?: Verification
@@ -283,6 +285,7 @@ const APP_POLL_MS = 150
 const PANEL_SERVICE_BUNDLE = 'com.apple.appkit.xpc.openandsavepanelservice'
 const HELPER_LEASE_MS = 60_000
 const WINDOW_CACHE_MS = 1_500
+const USED_WINDOWS_MAX = 256
 
 /** Interactive elements of a page, one per line, in the shape of an AX read. */
 const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
@@ -361,6 +364,12 @@ export class DesktopSession {
   private announced = new Map<string, number>()
   private windowCache = new Map<number, { info: WindowInfo; at: number }>()
   private lastUserInput?: number
+  /**
+   * When the owner last used a window, as far as the helper said: a click, a scroll, a key, or the pointer over it
+   * while an agent holds the foreground. A picture from before then is stale. The helper reports this only for a
+   * window some agent holds, and only while this session is connected.
+   */
+  private usedAt = new Map<number, number>()
   private watchingSince?: number
   private unsubscribe?: () => void
   private sensitive: Set<string>
@@ -390,7 +399,14 @@ export class DesktopSession {
       if (options.systemChrome !== undefined) helper.systemChrome = options.systemChrome
       else if (!this.policy.systemChrome) helper.systemChrome = false
       this.unsubscribe = helper.port.onEvent(event => {
-        if (event.event === 'user_input') this.lastUserInput = this.now()
+        if (event.event === 'user_input') {
+          this.lastUserInput = this.now()
+          if (typeof event.window === 'number') {
+            this.usedAt.delete(event.window)
+            this.usedAt.set(event.window, this.lastUserInput)
+            if (this.usedAt.size > USED_WINDOWS_MAX) this.usedAt.delete(this.usedAt.keys().next().value!)
+          }
+        }
         if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
       })
     }
@@ -428,7 +444,7 @@ export class DesktopSession {
   }
 
   /** Policy says yes, or this throws the refusal. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts): Promise<void> {
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, beforeAsking?: () => void): Promise<void> {
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
@@ -437,14 +453,17 @@ export class DesktopSession {
       await new Promise(r => setTimeout(r, Math.max(0, this.idleMs - (this.now() - this.watchingSince!))))
     }
     const userActive = this.userActive()
-    const decision = await this.policy.authorize({
+    const request = {
       caller, actionClass,
       ...(info?.bundle ? { bundle: info.bundle } : {}),
       ...(info?.systemChrome ? { systemChrome: true } : {}),
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
-    })
+    }
+    // A rule that denies answers first. What needs no person to refuse is refused before a person is asked.
+    if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
+    const decision = await this.policy.authorize(request)
     if (decision.effect !== 'allow') throw refusalFor(decision)
   }
 
@@ -895,6 +914,8 @@ export class DesktopSession {
     const page = this.registry.cdpFor(options.window)
     let result: LookResult, shot: Shot
     let edgeMax: number | undefined, clamped: boolean | undefined, cropped: Frame | undefined
+    // The picture is as old as the request for it: input that arrives while it is taken counts as after it.
+    const at = this.now()
     if (page && (options.window < 0 || !this.registry.helper)) {
       const [jpeg, view] = await Promise.all([page.screenshot({ format: 'jpeg', quality: Math.round((options.quality ?? 0.85) * 100) }), page.viewport()])
       const dir = this.options.shotDir ?? join(tmpdir(), 'clara-screen-shots')
@@ -903,7 +924,7 @@ export class DesktopSession {
       await writeFile(path, jpeg)
       const size = { width: Math.round(view.width * view.scale), height: Math.round(view.height * view.scale) }
       const frame = { x: 0, y: 0, width: view.width, height: view.height }
-      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at: this.now(), path }
+      shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at, path }
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
@@ -912,7 +933,7 @@ export class DesktopSession {
       if (reply.clamped !== undefined) clamped = reply.clamped
       if (reply.rect) cropped = reply.rect
       shot = {
-        id, caller: caller.id, kind: 'window', window: options.window, frame: reply.frame, scale: reply.scale, size: reply.size, at: this.now(), path: reply.path,
+        id, caller: caller.id, kind: 'window', window: options.window, frame: reply.frame, scale: reply.scale, size: reply.size, at, path: reply.path,
         ...(reply.windowFrame ? { windowFrame: reply.windowFrame } : {}), ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
       }
       result = { shot: id, path: reply.path, size: reply.size, scale: reply.scale, window: options.window, ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.ax ? { ax: reply.ax } : {}) }
@@ -1189,17 +1210,34 @@ export class DesktopSession {
     return helper
   }
 
-  /** A shot pixel as a point in the window; refs and window points pass through. */
+  /** A shot pixel as a point in the window; refs and window points pass through. A picture the owner has used the window since is stale. */
   private target(input: PointInput, info: WindowInfo): ActTarget {
     if (!isObject(input) || !('ref' in input || 'point' in input || 'shot' in input)) throw new ScreenRefusal('bad_request', 'a target is {ref}, {point: {x, y}} or {shot, x, y}')
     if (!isShotPoint(input)) return input
-    return { point: windowPoint(this.shots.get(input.shot), input, info, 0, info.generation) }
+    return { point: windowPoint(this.shots.get(input.shot), input, info, this.usedAt.get(info.window), info.generation) }
   }
 
   private spec(input: TargetInput, info: WindowInfo): TargetInput {
     if (typeof input !== 'object' || input === null || !input.shotPoint) return input
     const { shotPoint, ...rest } = input
-    return { ...rest, point: windowPoint(this.shots.get(shotPoint.shot), shotPoint, info, 0, info.generation) } satisfies TargetSpec
+    return { ...rest, point: windowPoint(this.shots.get(shotPoint.shot), shotPoint, info, this.usedAt.get(info.window), info.generation) } satisfies TargetSpec
+  }
+
+  /**
+   * A bare point is in window points. When the caller's newest picture of the window has pixels that are not (it is
+   * scaled, or a crop), the numbers may have been read off it: say so once for that picture, on the result of an
+   * act that was sent as asked. A point past the picture's last pixel was not read off it.
+   */
+  private pointHint(caller: Caller, info: WindowInfo, inputs: unknown[]): string | undefined {
+    const point = inputs.map(t => isObject(t) && !('shot' in t) && !('shotPoint' in t) ? t.point : undefined).find((p): p is Point => isObject(p) && Number.isFinite(p.x) && Number.isFinite(p.y))
+    const shot = point && this.shots.newest(caller.id, info.window)
+    if (!shot || shot.hinted) return undefined
+    const whole = shot.windowFrame ?? shot.frame, short = (n: number): number => Math.round(n * 100) / 100
+    const x = short(shot.frame.x - whole.x), y = short(shot.frame.y - whole.y), scale = short(shot.scale)
+    if ((scale === 1 && !x && !y) || point.x < 0 || point.y < 0 || point.x > shot.size.width || point.y > shot.size.height) return undefined
+    this.shots.noteHint(shot)
+    const how = [x || y ? `starts ${x},${y} into the window` : '', scale !== 1 ? `has ${scale} pixels a point` : ''].filter(Boolean).join(' and ')
+    return `point ${point.x},${point.y} was read as window points. The last look at this window, ${shot.id}, ${how}: for a pixel of that image use shot:${shot.id}:${point.x},${point.y}`
   }
 
   /**
@@ -1218,7 +1256,17 @@ export class DesktopSession {
       this.preflight(caller, info, foreground, sensitive)
       if (method === 'cdp' || info.window < 0) this.unsupportedTarget()
       await this.authorize(caller, 'observe.ax', info)
-    } else await this.authorize(caller, actionClass, info, describe)
+    } else {
+      // A picture that went stale is refused before a person is asked to approve the click it aims.
+      await this.authorize(caller, actionClass, info, describe, undefined, () => {
+        try {
+          for (const aim of [target, to, ...(path ?? [])].filter((t): t is ShotPoint => isObject(t) && 'shot' in t)) this.target(aim, info)
+        } catch (error) {
+          this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
+          throw error
+        }
+      })
+    }
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
@@ -1277,6 +1325,8 @@ export class DesktopSession {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
         if (typeof menu === 'string') result.matchedMenu = menu
       }
+      const hint = this.pointHint(caller, info, [target, to, ...(path ?? [])])
+      if (hint) result.hint = hint
       this.leases.touch(request.window)
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { window: request.window, act: request.act, methodUsed: result.methodUsed } })
       return result
@@ -1461,6 +1511,9 @@ export class DesktopSession {
       }),
     }), { now: this.options.now }) : this.router
     const result = await router.run(routed, ctx)
+    const aims = intent as { target?: unknown; from?: unknown; to?: unknown; container?: unknown }
+    const hint = this.pointHint(caller, info, [aims.target, aims.from, aims.to, aims.container])
+    if (hint) result.hint = hint
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
       const blocker = await this.blockerNow(intent.window)
