@@ -2114,8 +2114,15 @@ public final class Runner<P: Platform> {
         }
         // A click for focus leaves the caret where it landed, in the middle of what the field holds, and the text
         // would go in there. It is meant to follow what is there: the caret is put at the end, and the reply says
-        // whether it could be. An empty field has no middle.
-        if clicked, platform.value(e)?.isEmpty != true { extra["caret_at_end"] = platform.caretToEnd(e) }
+        // whether it could be. An empty field has no middle. A field whose value cannot be read has no end that can
+        // be named, so nothing is written to its caret and the reply says that it was not moved.
+        if clicked {
+          switch platform.value(e) {
+          case nil: extra["caret_at_end"] = false
+          case let held? where !held.isEmpty: extra["caret_at_end"] = platform.caretToEnd(e)
+          default: break
+          }
+        }
         return
       case .axFocus:
         let took = platform.setFocused(e)

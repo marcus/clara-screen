@@ -663,6 +663,21 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "harbour master")
   }
 
+  /// A value that cannot be read is not an empty one: its end cannot be named, so nothing is written to the caret,
+  /// and the reply does not say that the caret is at the end.
+  func testAFieldWhoseValueCannotBeReadGetsNoCaretWriteAfterTheClick() throws {
+    XCTAssertNil(mac.value("field"), "the field's value is not readable here")
+    mac.focused = "other"
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.focused = "field" } }
+    mac.onCaretToEnd = { _ in true }   // the app would take a caret write and report it done
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["focus_click"] as? Bool, true)
+    XCTAssertEqual(r["caret_at_end"] as? Bool, false, "an end that cannot be named was not reached")
+    XCTAssertFalse(mac.log.contains("caret-to-end field"), "no caret write goes to a field that cannot be read")
+    XCTAssertEqual(keysPosted, "hi")
+  }
+
   func testAFieldTheAppAlreadyNamesIsTypedIntoWithNothingWritten() throws {
     mac.values["field"] = ""
     mac.focused = "field"
