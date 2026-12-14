@@ -13,6 +13,8 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 **Stop immediately** on any `blocker`, including in `error.detail.blocker`, or if you see a permission prompt (`tcc_modal`), Gatekeeper, login or CAPTCHA. Tell the user what needs attention. Never dismiss or bypass security prompts. A blocker is described in full the first time and on every result or batch step that failed. A later result that succeeded carries only its `kind`, which still means stop. `desktop_health` has the app and window.
 
+**Use your judgement before a send.** Clara Screen does not ask before one. Check with the person you work for before anything that other people would read or receive, unless that person asked for exactly that.
+
 **Read a refusal** by what it says went out, then by `error.detail.reason`, then by `error.retryable`. A running helper gives the reason with `unavailable` when it refuses one act, and the message names the way that works:
 
 - A count in `typedChars` or `combosSent`, whatever the reason beside it: input was sent. The same for `delivery_unknown`, `value_mismatch`, `focus_changed` and `wrong_field`, and for `focusClick: true` beside any reason but `focus_elsewhere`. Read the window before sending anything again.

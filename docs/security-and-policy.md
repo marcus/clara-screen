@@ -1,6 +1,6 @@
 # Security and policy
 
-A macOS grant tells the helper what it can do. A policy tells the session what a caller may ask it to do. Use these controls with trusted clients. A process with your account’s privileges can connect to the helper directly, choose its own configuration or read local captures. See the [threat model and disclosure process](../SECURITY.md).
+A macOS grant tells the helper what it can do. A policy tells the session what a caller may ask it to do. Use these controls with trusted clients. A process with your account’s privileges can connect to the helper directly, choose its own configuration or read local captures. The library does not ask before a send: an agent uses its judgement, and checks with the person it works for before anything that other people would read or receive, unless that person asked for exactly that. See the [threat model and disclosure process](../SECURITY.md).
 
 ## Choose a profile
 
