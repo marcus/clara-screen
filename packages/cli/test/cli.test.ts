@@ -3730,7 +3730,7 @@ test('a named act says which element it found, and tells none from several with 
 test('an intent target takes exactName in every spelling, and a name that fits several comes back with its candidates', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
-  const lines = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press @12,13 14×14']
+  const lines = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press titlebar @12,13 14×14']
   helper.tree = f => f.exact_name
     ? { text: lines.filter(l => l.includes(`"${f.exact_name}"`)).join('\n'), refs: lines.filter(l => l.includes(`"${f.exact_name}"`)).length, generation: 3, cached: false, truncated: false, ...(f.exact_name === 'close' ? { unique_ref: 'e12' } : {}) }
     : { text: lines.join('\n'), refs: 3, generation: 3, truncated: false }
