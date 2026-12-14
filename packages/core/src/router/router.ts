@@ -7,10 +7,11 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
+import { choiceTarget } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
-import { HelperVlaSurface } from '../capabilities/helper-port.ts'
+import { HelperVlaSurface, replyLost } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
@@ -20,7 +21,7 @@ import type { Point } from '../types.ts'
 import type { Verification } from './session.ts'
 import { AUTO_ROUTES } from './types.ts'
 import type {
-  ClickIntent, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
+  ChooseIntent, ClickIntent, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
   ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec,
 } from './types.ts'
 
@@ -130,6 +131,15 @@ function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown 
   return { ...(typeof from?.restoration === 'string' ? { restoration: from.restoration } : {}), ...(from?.clipboardChanged === true ? { clipboardChanged: true } : {}) }
 }
 
+/**
+ * The helper's reasons for which a choose goes on to its next route: no option was sent, and with the window in
+ * front a menu can open (`opens_menu`), keys reach the control (`key_window`), and a list that could not be read,
+ * or not in full, may be read (`options_unread`).
+ */
+const CHOOSE_GOES_ON: ReadonlySet<string> = new Set(['opens_menu', 'key_window', 'options_unread'])
+/** The reasons with which the text itself is the trouble: it fits no option, several, or only part of one. Every route would read the same list. */
+const CHOOSE_NOT_FOUND: ReadonlySet<string> = new Set(['option_not_found', 'option_ambiguous', 'option_inexact'])
+
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
 /**
@@ -149,6 +159,8 @@ function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.detail?.pressed === false) return false
   if (outcome.code === 'not_found') return !!outcome.detail
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
+  // choose names the refusals after which no option was sent and another route may still choose.
+  if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
   return !TERMINAL.has(outcome.code)
 }
@@ -201,6 +213,9 @@ export class IntentRouter {
   }
   setField(window: number, target: TargetInput, text: string, options: Omit<SetFieldIntent, 'verb' | 'window' | 'target' | 'text'> = {}, ctx?: RouteContext): Promise<IntentResult> {
     return this.run({ verb: 'set_field', window, target, text, ...options }, ctx)
+  }
+  choose(window: number, target: TargetInput, text: string, options: Omit<ChooseIntent, 'verb' | 'window' | 'target' | 'text'> = {}, ctx?: RouteContext): Promise<IntentResult> {
+    return this.run({ verb: 'choose', window, target, text, ...options }, ctx)
   }
   menu(window: number, path: string[], options: Omit<MenuIntent, 'verb' | 'window' | 'path'> = {}, ctx?: RouteContext): Promise<IntentResult> {
     return this.run({ verb: 'menu', window, path, ...options }, ctx)
@@ -320,6 +335,7 @@ export class IntentRouter {
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
     if (intent.verb === 'drag' && (empty(intent.from) || empty(intent.to)) && !intent.hint) return 'drag needs from and to, or a hint for a pointer model'
     if (intent.verb === 'set_field' && (empty(intent.target) || typeof intent.text !== 'string')) return 'set_field needs a target and text'
+    if (intent.verb === 'choose' && (empty(intent.target) || typeof intent.text !== 'string' || !intent.text.trim())) return 'choose needs a target and text: the option to choose'
     if (intent.verb === 'menu' && (!Array.isArray(intent.path) || !intent.path.length || intent.path.some(p => typeof p !== 'string' || !p.trim()))) return 'menu needs a path of item names'
     if (intent.verb === 'scroll_until' && !intent.targetText?.trim()) return 'scroll_until needs targetText'
     return undefined
@@ -440,6 +456,7 @@ export class IntentRouter {
       case 'click': return this.clickRoutes(intent, ctx)
       case 'drag': return this.dragRoutes(intent, ctx)
       case 'set_field': return this.setFieldRoutes(intent, ctx)
+      case 'choose': return this.chooseRoutes(intent, ctx)
       case 'menu': return this.menuRoutes(intent, ctx)
       default: return this.scrollRoutes(intent, ctx)
     }
@@ -761,6 +778,79 @@ export class IntentRouter {
       window_event: typeRoute('window_event', r.windowEvent),
       foreground: typeRoute('foreground', r.foreground),
     }
+  }
+
+  // choose: the helper's own verb, in the background and then, where a menu has to open, with the window in front
+
+  private chooseRoutes(intent: ChooseIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+    const { window, text } = intent, t = spec(intent.target), r = this.registry
+    const lease = ctx.lease ? { lease: ctx.lease } : {}
+    const route = (step: 'ax' | 'foreground', send: (ref: string) => Promise<ActResult>): Route => ({
+      step,
+      skip: () => this.noHelper(window, step === 'ax' ? r.ax : r.foreground, step) ?? (named(t) ? undefined : { reason: `${step} needs a ref, a role or a name`, code: 'bad_request' }),
+      run: async () => {
+        // Both routes look the same way, so one miss is the answer. A name that fits several dropdowns alike, or
+        // only things that hold no options, is not resolved by taking the first: nothing is sent.
+        const aim = await this.choiceRef(window, t)
+        if (!aim) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
+        if (!('ref' in aim)) return fail('not_found', aim.message, { terminal: true, detail: aim.detail })
+        const ref = aim.ref
+        let result: ActResult
+        try { result = await send(ref) } catch (thrown) { return this.chooseRefused(thrown, step, ref) }
+        const outcome = this.acted(result, { ref, ...result.choice })
+        const choice = result.choice
+        // Sent, and the control still shows what it showed. Nothing was seen to change, and still the option may
+        // have acted (it can be a command, and the control then shows what it showed): it is not sent another way.
+        if (outcome.ok && choice?.verified === false && result.effect === 'no_effect') {
+          return { ok: false, code: 'no_effect', terminal: true, retryable: false, detail: outcome.detail,
+            message: `"${choice.chosen}" was sent once and nothing was seen to change: the control shows "${choice.valueAfter}". It is not sent again. Read the control before choosing again.` }
+        }
+        return outcome
+      },
+    })
+    return {
+      // Auto leaves the method to the helper, which may type a filter into a combo box's field or click an option.
+      // Pinned to ax it sends no key and no pointer event.
+      ax: route('ax', ref => r.ax!.choose(window, ref, text, { ...lease, ...(intent.strategy === 'ax' ? { axOnly: true } : {}) })),
+      foreground: route('foreground', ref => r.foreground!.send({ act: 'action', name: 'choose', window, target: { ref }, text, ...lease })),
+    }
+  }
+
+  /** The dropdown a target means: its ref as given, or the one dropdown its name fits (see choiceTarget). */
+  private async choiceRef(window: number, t: TargetSpec): Promise<ReturnType<typeof choiceTarget>> {
+    if (t.ref) return { ref: t.ref }
+    const ax = this.registry.ax
+    if (!ax || !(words(t) || t.role)) return undefined
+    const query = { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }
+    return choiceTarget(await ax.findAll(window, query), query)
+  }
+
+  /**
+   * A choose that did not come back with a choice, as the route's outcome. An option is sent once per intent: it may
+   * be a command, and a control may act on every change. So the next route runs only after a refusal that says no
+   * option was sent and that another route may do better: one of the reasons in CHOOSE_GOES_ON, or `retryable`
+   * (nothing at all was sent, and the same call may work). A text that fits no option, several, or only part of
+   * one is `not_found`, with what the helper read. Every other refusal of the helper ends the intent, above all one
+   * that follows a step that may have chosen (`reason: delivery_unknown`), and so does a request whose answer never
+   * came.
+   */
+  private chooseRefused(thrown: unknown, step: RouteStep, ref: string): Outcome {
+    if (!(thrown instanceof ScreenRefusal) || replyLost(thrown)) {
+      return {
+        ok: false, code: thrown instanceof ScreenRefusal ? thrown.code : 'failed', terminal: true, retryable: false,
+        message: `The option may have been chosen: ${step} sent the request once and no answer came back. No other route was tried. Read the control before choosing again. (${thrown instanceof Error ? thrown.message : String(thrown)})`,
+        detail: { ref, reason: 'delivery_unknown' },
+      }
+    }
+    const refused = this.fromThrown(thrown)
+    // A refusal of the session itself (policy, a lease) came before anything was written to the helper.
+    if (refused.ok || refused.detail?.helper !== true) return refused
+    // The helper names why nothing was chosen. A text that singles out no option is no reason to bring the window
+    // forward and look again: the list would be the same one.
+    const reason = String(refused.detail.reason ?? '')
+    if (CHOOSE_NOT_FOUND.has(reason)) return { ...refused, code: 'not_found', terminal: true, retryable: false }
+    if (refused.retryable === true || CHOOSE_GOES_ON.has(reason)) return refused
+    return { ...refused, terminal: true, retryable: false }
   }
 
   // menu: ax menu bar -> pointer model, one instruction per level -> the app brought forward and the ax walk again

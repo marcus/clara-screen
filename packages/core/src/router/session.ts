@@ -1482,7 +1482,7 @@ export class DesktopSession {
 
   private withPoints(intent: Intent, info: WindowInfo): Intent {
     switch (intent.verb) {
-      case 'click': case 'set_field': return { ...intent, target: this.spec(intent.target, info) }
+      case 'click': case 'set_field': case 'choose': return { ...intent, target: this.spec(intent.target, info) }
       case 'drag': return { ...intent, from: this.spec(intent.from, info), to: this.spec(intent.to, info) }
       case 'scroll_until': return intent.container !== undefined ? { ...intent, container: this.spec(intent.container, info) } : intent
       default: return intent

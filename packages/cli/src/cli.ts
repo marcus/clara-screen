@@ -4,7 +4,7 @@
  * server exposes (`call <tool>` reaches any of them directly). Exit status: 0 done, 1 refused or failed (the JSON
  * says why), 2 the command line itself was wrong.
  */
-import { BACKEND_IDS, ScreenRefusal, VlaBackend } from '../../core/src/index.ts'
+import { BACKEND_IDS, ScreenRefusal, VlaBackend, strayKeys } from '../../core/src/index.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -52,11 +52,22 @@ Commands
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
                                         --max-bytes is the budget for the text (512 to 65536)
-  intent <click|drag|set_field|menu|scroll_until> --window N
+  intent <click|drag|set_field|menu|scroll_until|choose> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
          menu takes --path as whole item titles from the menu bar down to a command; > or › separates them and
          a trailing … may be left out. A path that cannot be followed is refused with nothing pressed
+         intent choose --target "Deck" --text "Upper deck" brings a dropdown to that option: a pop-up button,
+         a page's select, a combo box or a list. set_field does not set one. The text is matched exactly,
+         then ignoring case, then as the one option it is part of, and the option is sent once. detail has
+         chosen, valueAfter, verified (the control read the option back) and already (it read as chosen, so
+         nothing was sent). A text that fits no option is not_found with error.detail.options; one that fits
+         several, or only part of a name where the name is needed in full, is not_found with candidates.
+         A list that could not be read in full is not a miss: error.detail.reason is options_unread.
+         What the call opened is closed again, or closed: false says that a list may still be open.
+         A list that only opens as a menu takes the keyboard of the whole desktop, so the background route
+         leaves it closed and the foreground route opens it. One approval per route covers what the route
+         sends: a focus, the keys, the presses, a click and the Escape
   act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
@@ -64,6 +75,9 @@ Commands
          a menu bar command by ref is needs_foreground, reason key_window, while another window of its app is
          the key window: press it in a batch with --hold-foreground. the Apple menu is refused by path and by ref
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
+         act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
+         method it stays in the background and answers needs_foreground where a menu has to open or keys
+         would not reach the window. retryable is true only where nothing was sent and the same call may work
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
          act action --target ref:e12 --name check|uncheck|expand|collapse|select|clear|scroll_to reaches that state
@@ -124,6 +138,25 @@ Options
 
 const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
+/** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
+const EVERYWHERE = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'surface', 'audit', 'shots-file', 'compact', 'help']
+const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
+/** An aim given as an option of its own. On act and intent it goes in --target. */
+const AIMS = Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'name', 'role', 'selector', 'description'].map(name => [name, 'target']))
+/** The options each command reads, beside those. install-skill checks its own. */
+export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
+  health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
+  windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display'],
+  open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
+  look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'],
+  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'fresh', 'max-bytes', 'wait-ms'],
+  intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect'],
+  vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
+  cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
+  lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
+}
 
 class UsageError extends Error {}
 
@@ -142,10 +175,25 @@ function parse(argv: readonly string[]): Parsed {
       continue
     }
     const value = eq > 0 ? arg.slice(eq + 1) : argv[++i]
-    if (value === undefined) throw new UsageError(`--${name} needs a value`)
+    // Last on the line, a misspelt switch has no value to take: say it is not one of the command's, as anywhere else.
+    if (value === undefined) throw new UsageError(strayOption(positional[0] ?? '', { [name]: true }) ?? `--${name} needs a value`)
     flags[name] = REPEATED.has(name) && typeof flags[name] === 'string' ? `${flags[name]},${value}` : value
   }
   return { positional, flags }
+}
+
+/**
+ * What is wrong with an option the command does not take, if it was given one. Read as a value or left unread, it
+ * would run something else than was typed: `windows --apps Notes` lists every window, and a misspelt `--profile`
+ * runs under the default one.
+ */
+function strayOption(command: string, flags: Parsed['flags']): string | undefined {
+  if (!Object.hasOwn(COMMAND_OPTIONS, command)) return undefined
+  const takes = COMMAND_OPTIONS[command]!
+  const { stray, more } = strayKeys(Object.keys(flags), [...takes, ...EVERYWHERE], command === 'act' || command === 'intent' ? AIMS : {})
+  if (!stray.length) return undefined
+  const named = stray.map(([name, near]) => near ? `--${name} (did you mean --${near}?)` : `--${name}`).join(', ')
+  return `${command} does not take ${named}${more ? ` and ${more} more` : ''}. It takes ${takes.length ? takes.map(name => `--${name}`).join(', ') + ' and' : 'only'} the options every command does`
 }
 
 const text = (flags: Parsed['flags'], name: string): string | undefined => typeof flags[name] === 'string' ? flags[name] : undefined
@@ -236,7 +284,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
     }
     case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
-      if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu or scroll_until')
+      if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu, scroll_until or choose')
       const path = text(flags, 'path')
       return {
         name: 'desktop_intent',
@@ -307,6 +355,8 @@ export async function main(argv: readonly string[], out: (line: string) => void 
   const print = (value: unknown): void => out(flags.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2))
   const command = positional[0]
   if (flags.help || !command || command === 'help') { (command || flags.help ? out : err)(USAGE); return command || flags.help ? 0 : 2 }
+  const stray = strayOption(command, flags)
+  if (stray) { err(`clara-screen: ${stray}`); err('Run clara-screen help for the commands.'); return 2 }
   if (command === 'setup' || command === 'launch-at-login') {
     const executable = 'Clara Screen.app/Contents/MacOS/clara-screen'
     const native = [locations.system, locations.user].map(dir => join(dir, executable)).find(existsSync)

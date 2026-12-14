@@ -141,6 +141,7 @@ export interface ActRequest {
    * A verb the element does not take is refused with `detail.reason: "unsupported_action"`, not retryable, in a
    * sentence that names the way that works. Where the element's state could not be read, `expand`, `collapse` and
    * `select` send nothing and are refused with `detail.reason: "state_unknown"`, retryable.
+   * For choose, text names the option.
    */
   name?: string
   dx?: number
@@ -156,6 +157,26 @@ export interface BlockedBy { window?: number; title?: string; app?: string; bund
 
 export type ActEffect = 'changed' | 'no_effect' | 'unknown'
 export const ACT_EFFECTS: readonly ActEffect[] = ['changed', 'no_effect', 'unknown']
+
+/** What the action `choose` came to: the option it meant, how that was chosen, and what the control shows now. */
+export interface Choice {
+  /** The option in full, as the list writes it. */
+  chosen: string
+  /** What the control showed afterwards. */
+  valueAfter: string
+  /** The control itself read the option as chosen afterwards: its value, a row that reads selected, or text it wrote into its field. Text the act typed there does not count. False is a choice nobody saw land: look before choosing again. */
+  verified: boolean
+  /** `ax_press`, `ax_select` or `click`: the one step that took the option. `none` when nothing was pressed. */
+  delivery: string
+  /** The control read the option as chosen and nothing was sent, not even to open its list. */
+  already?: true
+  /** How its list was opened, when it had to be: `ax_show_menu`, `ax_press`, `focus` or `click`. */
+  opened?: string
+  /** Present, and false, only while something this act opened is still open. */
+  closed?: false
+  /** The option's text was typed into the control's field to narrow its list. */
+  filtered?: true
+}
 
 export interface ActResult {
   clipboardChanged?: boolean
@@ -230,6 +251,8 @@ export interface ActResult {
    * `window_closed`, `window_minimized`, `window_frame`, `title` and `sort`.
    */
   basis?: string[]
+  /** What `choose` chose. */
+  choice?: Choice
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }

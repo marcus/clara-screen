@@ -74,6 +74,8 @@ export interface TargetFacts extends ElementFacts {
   hasNewline?: boolean
   confirm?: boolean
   action?: string
+  /** For the action `choose`: the option the request names. The helper then chooses only an option that reads exactly so. */
+  option?: string
 }
 
 export interface PolicyRequest {

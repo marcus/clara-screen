@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
 import { ACT_EFFECTS, clamp, RoiPressGuard } from './types.ts'
-import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
+import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, Choice, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -81,6 +81,19 @@ function landedInOf(raw: unknown): { role: string; label: string } | undefined {
   return typeof role === 'string' && typeof label === 'string' ? { role, label } : undefined
 }
 
+const CONNECTION_CLOSED = 'the helper connection was closed'
+const WENT_AWAY = 'Clara Screen went away'
+
+/**
+ * Whether a request reached the helper and its answer never came: the helper did not answer in time, or the
+ * connection dropped while the request was pending. What it asked for may have been done. A helper that is not
+ * running or not connected was never written to, and a refusal the helper sent is an answer.
+ */
+export function replyLost(error: unknown): boolean {
+  if (!(error instanceof ScreenRefusal) || error.detail?.helper === true) return false
+  return error.code === 'timeout' || error.message === CONNECTION_CLOSED || error.message.startsWith(`${WENT_AWAY}:`)
+}
+
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
 export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const helperCode = String(message.error ?? 'failed')
@@ -118,8 +131,34 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.count === 'number' ? { count: message.count } : {}),
       ...(typeof message.sent === 'number' ? { sent: message.sent } : {}),
       ...(typeof message.grammar === 'string' ? { grammar: message.grammar } : {}),
+      // A choose that chose nothing: what the control offers or which options the text fits (and where they are, when
+      // they read the same), how many entries could be read, what was opened for it, and whether the keyboard is back.
+      ...(Array.isArray(message.options) ? { options: message.options.filter((o: unknown) => typeof o === 'string') } : {}),
+      ...(Array.isArray(message.candidates) ? { candidates: message.candidates.filter((o: unknown) => typeof o === 'string') } : {}),
+      ...(typeof message.matches === 'number' ? { matches: message.matches } : {}),
+      ...(Array.isArray(message.positions) ? { positions: message.positions.filter((n: unknown) => typeof n === 'number') } : {}),
+      ...(typeof message.read === 'number' ? { read: message.read } : {}),
+      ...(typeof message.opened === 'string' ? { opened: message.opened } : {}),
+      ...(message.closed === false ? { closed: false } : {}),
+      ...(typeof message.value_after === 'string' ? { valueAfter: message.value_after } : {}),
+      ...(typeof message.took_focus === 'boolean' ? { tookFocus: message.took_focus } : {}),
+      ...(typeof message.focus_restored === 'boolean' ? { focusRestored: message.focus_restored } : {}),
+      // A choose aimed at what holds no options: the role that was found.
+      ...(typeof message.role === 'string' ? { role: message.role } : {}),
     },
   })
+}
+
+/** What a reply to the action `choose` says about the option, in this library's names. */
+function choiceOf(reply: HelperReply): Choice | undefined {
+  if (typeof reply.chosen !== 'string' || typeof reply.delivery !== 'string') return undefined
+  return {
+    chosen: reply.chosen, valueAfter: typeof reply.value_after === 'string' ? reply.value_after : '', verified: reply.verified === true, delivery: reply.delivery,
+    ...(reply.already === true ? { already: true as const } : {}),
+    ...(typeof reply.opened === 'string' ? { opened: reply.opened } : {}),
+    ...(reply.closed === false ? { closed: false as const } : {}),
+    ...(reply.filtered === true ? { filtered: true as const } : {}),
+  }
 }
 
 interface Pending { resolve(value: HelperReply): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
@@ -158,7 +197,7 @@ export class SocketHelperPort implements HelperPort {
   close(): void {
     this.closed = true
     this.socket?.destroy()
-    this.failAll('unavailable', 'the helper connection was closed')
+    this.failAll('unavailable', CONNECTION_CLOSED)
   }
 
   async request(op: string, fields: Record<string, unknown> = {}, timeoutMs = REQUEST_MS): Promise<HelperReply> {
@@ -185,7 +224,7 @@ export class SocketHelperPort implements HelperPort {
         this.error = message
         this.connecting = undefined
         this.log(`helper ${was ? 'disconnected' : 'unavailable'}: ${message}`)
-        this.failAll('unavailable', `Clara Screen went away: ${message}`)
+        this.failAll('unavailable', `${WENT_AWAY}: ${message}`)
         done(false)
       }
       this.socket = socket
@@ -469,6 +508,7 @@ export class HelperClient {
     const chromeClosed = nums(reply.chrome_closed)
     const tried = triedOf(reply.tried)
     const basis = Array.isArray(reply.basis) && reply.basis.length && reply.basis.every((b: unknown) => typeof b === 'string') ? reply.basis as string[] : undefined
+    const choice = choiceOf(reply)
     return {
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
@@ -495,6 +535,7 @@ export class HelperClient {
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
       ...(tried ? { tried } : {}),
       ...(basis ? { basis } : {}),
+      ...(choice ? { choice } : {}),
       raw: reply,
     }
   }

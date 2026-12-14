@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   AxBackend, CapabilityRegistry, CdpBackend, CdpVlaSurface, EventBackend, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, VlaBackend,
-  blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, listCdpTargets, matchAxNodes, parseAxText, refusalFromHelper,
+  blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, choiceTarget, listCdpTargets, matchAxNodes, parseAxText, refusalFromHelper,
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
@@ -205,6 +205,22 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })
   assert.deepEqual([badKey.code, badKey.detail?.reason, badKey.detail?.index, badKey.detail?.count, badKey.detail?.sent, badKey.detail?.grammar],
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
+  // A choose that found no such option: what is on offer, what was opened, and whether the keyboard is back.
+  const miss = refusalFromHelper({ error: 'failed', retryable: false, detail: 'no option matches "Lower"', reason: 'option_not_found', options: ['Main deck', 'Upper deck', 7],
+    opened: 'ax_press', closed: false, took_focus: true, focus_restored: false, value_after: 'Car deck' })
+  assert.deepEqual([miss.code, miss.detail?.reason, miss.detail?.options, miss.detail?.opened, miss.detail?.closed, miss.detail?.tookFocus, miss.detail?.focusRestored, miss.detail?.valueAfter],
+    ['unavailable', 'option_not_found', ['Main deck', 'Upper deck'], 'ax_press', false, true, false, 'Car deck'])
+  assert.equal('options' in refusalFromHelper({ error: 'failed', options: 'Main deck' }).detail!, false, 'a list or nothing')
+  // A text that fits several options, or part of one: the candidates, how many there are, where they are when
+  // they read the same, and how many entries of the list could be read.
+  const several = refusalFromHelper({ error: 'failed', retryable: false, detail: '2 options read "Main deck"', reason: 'option_ambiguous', matches: 2, candidates: ['Main deck', 'Main deck', 7], positions: [1, 3, 'x'] })
+  assert.deepEqual([several.detail?.reason, several.detail?.matches, several.detail?.candidates, several.detail?.positions], ['option_ambiguous', 2, ['Main deck', 'Main deck'], [1, 3]])
+  const partly = refusalFromHelper({ error: 'failed', retryable: false, detail: 'the list was not read in full', reason: 'options_unread', options: ['Main deck'], read: 1000 })
+  assert.deepEqual([partly.code, partly.retryable, partly.detail?.reason, partly.detail?.read, partly.detail?.options], ['unavailable', false, 'options_unread', 1000, ['Main deck']])
+  assert.deepEqual(['candidates' in refusalFromHelper({ error: 'failed', candidates: 'Main deck' }).detail!, 'read' in refusalFromHelper({ error: 'failed', read: 'all' }).detail!], [false, false])
+  // A choose aimed at what holds no options: the role that was found.
+  const notOne = refusalFromHelper({ error: 'bad_request', retryable: false, detail: 'e3 is a button "Save"; nothing was sent', reason: 'not_a_dropdown', role: 'AXButton' })
+  assert.deepEqual([notOne.code, notOne.retryable, notOne.detail?.reason, notOne.detail?.role], ['bad_request', false, 'not_a_dropdown', 'AXButton'])
 })
 
 test('what a type did to get the keyboard onto its field is on the result itself, not only in raw', async () => {
@@ -1850,6 +1866,57 @@ test('ranking is the same every time, and a menu-bar read is left in tree order'
   assert.deepEqual((await ax.findAll(11, { name: 'View' }, { menubar: true })).map(n => n.ref), ['m1', 'm9'])
   assert.deepEqual((await ax.findAll(11, { name: 'View' })).map(n => n.ref), ['m9', 'm1'], 'in a window, the open menu is on top')
   assert.equal((await ax.find(11, { name: 'View' }))?.ref, 'm9')
+})
+
+test('a name is taken for a dropdown only where it fits one: a control that holds options, and no other like it', () => {
+  const aim = (text: string, query: { name?: string; role?: string }) => choiceTarget(matchAxNodes(parseAxText(text), query), query)
+  // The dropdown, before the label that names it and the list it draws while it is open.
+  const page = [
+    'e1 AXStaticText "Meal plan"',
+    'e2 AXPopUpButton "Meal plan None" press',
+    'e3 AXList "Meal plan"',
+    '  e4 AXStaticText "None"',
+    'e5 AXStaticText "Deck"',
+    'e6 AXPopUpButton "Deck" value="Main deck" press',
+    'e7 AXComboBox "Deck type" value=""',
+    'e8 AXTable "Extras"',
+  ].join('\n')
+  assert.deepEqual(aim(page, { name: 'Meal plan' }), { ref: 'e2' })
+  assert.deepEqual(aim(page, { name: 'Deck' }), { ref: 'e6' }, 'the one that is named exactly, not the combo box that only holds the word')
+  assert.deepEqual(aim(page, { name: 'Extras' }), { ref: 'e8' }, 'a table an app draws a list as')
+  assert.deepEqual(aim(page, { name: 'deck type' }), { ref: 'e7' })
+  assert.equal(aim(page, { name: 'Cabin' }), undefined, 'nothing matches: there is nothing to say about it')
+
+  // Two dropdowns that the name fits alike: neither is taken, and both come back as lines that start with a ref.
+  const twins = ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e2 AXStaticText "Deck"', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'].join('\n')
+  assert.deepEqual(aim(twins, { name: 'Deck' }), {
+    message: '2 AXPopUpButton elements match "Deck". Aim at one by its ref.',
+    detail: { matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
+  })
+  assert.deepEqual(aim(twins, { role: 'popupbutton' }), {
+    message: '2 elements have role AXPopUpButton. Aim at one by its ref, or add a name.',
+    detail: { matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
+  })
+  const many = Array.from({ length: 11 }, (_, i) => `e${i + 1} AXComboBox "Berth"`).join('\n')
+  const crowd = aim(many, { name: 'Berth' })
+  assert.ok(crowd && !('ref' in crowd))
+  assert.deepEqual([crowd.detail.matches, crowd.detail.candidates.length, crowd.detail.candidates[7]], [11, 8, 'e8 AXComboBox "Berth"'], 'all are counted, eight are listed')
+  // What differs in kind, in exactness or in where it is open is not alike: the order already chose.
+  assert.deepEqual(aim('e1 AXPopUpButton "Deck"\ne2 AXComboBox "Deck"', { name: 'Deck' }), { ref: 'e1' })
+  assert.deepEqual(aim('e1 AXPopUpButton "Deck" press\ne2 AXPopUpButton "Deck" press in Sheet', { name: 'Deck' }), { ref: 'e2' }, 'the one in the sheet on top')
+  assert.deepEqual(aim('e1 AXPopUpButton "Upper deck"\ne2 AXPopUpButton "Deck"', { name: 'Deck' }), { ref: 'e2' })
+
+  // A name that fits only what holds no options is not a dropdown, whatever comes first.
+  const none = ['e1 AXCheckBox "Deck chair" press', 'e2 AXLink "Deck plan" press', 'e3 AXRadioButton "Main deck" press', 'e4 AXStaticText "Deck"', 'e5 AXTextField "Deck" value=""'].join('\n')
+  assert.deepEqual(aim(none, { name: 'Deck' }), {
+    message: 'Nothing that matches "Deck" holds options: choose acts on a pop-up button, a menu button, a combo box or a list. Aim at the dropdown by its ref.',
+    detail: { matches: 2, candidates: ['e5 AXTextField "Deck" value=""', 'e4 AXStaticText "Deck"'] },
+  })
+  assert.deepEqual(aim(none, { name: 'Deck c' }), {
+    message: 'Nothing that matches "Deck c" holds options: choose acts on a pop-up button, a menu button, a combo box or a list. Aim at the dropdown by its ref.',
+    detail: { matches: 1, candidates: ['e1 AXCheckBox "Deck chair" press'] },
+  })
+  assert.match((aim(none, { role: 'AXLink' }) as { message: string }).message, /^Nothing that has role AXLink holds options/)
 })
 
 // Round 4: live foreground pointer

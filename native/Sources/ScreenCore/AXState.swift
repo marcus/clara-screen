@@ -114,6 +114,8 @@ extension Effect {
 public enum Semantic: String, CaseIterable {
   case select, expand, collapse, check, uncheck, clear
   case scrollTo = "scroll_to"
+  /// Brings a dropdown to an option named by `text` (ChooseOption.swift).
+  case choose
   public static func parse(_ name: String) -> Semantic? {
     Semantic(rawValue: name.lowercased().replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: " ", with: "_"))
   }

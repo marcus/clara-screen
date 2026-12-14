@@ -261,6 +261,45 @@ function checkNames(path: readonly string[]): void {
   if (path.some(name => !withoutEllipsis(menuTitle(name)))) throw refused('every item of a menu path needs a name')
 }
 
+/**
+ * The roles `choose` takes a name for: the controls that hold options. A pop-up button (a page's select is one), a
+ * menu button, a combo box, and a list itself: a list box, or the table or outline an app draws one as. The helper
+ * holds a ref to the same rule, and there a text field counts too where it names a list of its own.
+ */
+export const AX_CHOICE_ROLES: ReadonlySet<string> = new Set(['popupbutton', 'menubutton', 'combobox', 'list', 'table', 'outline'])
+/** Why a name is not one dropdown: what to say, how many elements it fits, and up to eight of their lines. */
+export interface AxChoiceUnresolved { message: string; detail: { matches: number; candidates: string[] } }
+
+/**
+ * The dropdown a query means, among its matches, best first (see matchAxNodes). It is the first match that holds
+ * options, when no other match is like it: the same role, as exact, in the same open surface. Several alike are
+ * not resolved by taking the first, and a match that holds no options is never taken, since a press on a checkbox,
+ * a link or a button is that control's own command. Both come back as the lines of what the name fits, each
+ * starting with a ref. Nothing when nothing matches.
+ */
+export function choiceTarget(matches: readonly AxNode[], query: AxQuery): { ref: string } | AxChoiceUnresolved | undefined {
+  const words = query.name ?? query.text, want = fold(words ?? '')
+  const line = (n: AxNode): string => `${n.ref} ${n.role} "${n.label}"${n.rest ? ` ${n.rest}` : ''}`
+  const lines = (nodes: readonly AxNode[]): string[] => nodes.slice(0, 8).map(line)
+  const exact = (n: AxNode): boolean => !want || fold(n.label) === want || (n.value !== undefined && fold(n.value) === want)
+  const best = matches.find(n => AX_CHOICE_ROLES.has(normaliseRole(n.role)))
+  if (!best) {
+    if (!matches.length) return undefined
+    const named = words ? `matches ${JSON.stringify(words)}` : `has role ${query.role}`
+    return {
+      message: `Nothing that ${named} holds options: choose acts on a pop-up button, a menu button, a combo box or a list. Aim at the dropdown by its ref.`,
+      detail: { matches: matches.length, candidates: lines(matches) },
+    }
+  }
+  const role = normaliseRole(best.role), seen = new Set<string>()
+  const alike = matches.filter(n => normaliseRole(n.role) === role && exact(n) === exact(best) && n.surface === best.surface && !seen.has(n.ref) && seen.add(n.ref))
+  if (alike.length === 1) return { ref: best.ref }
+  return {
+    message: words ? `${alike.length} ${best.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${alike.length} elements have role ${best.role}. Aim at one by its ref, or add a name.`,
+    detail: { matches: alike.length, candidates: lines(alike) },
+  }
+}
+
 export class AxBackend implements CapabilityBackend {
   readonly id = 'ax' as const
   readonly surface: SurfaceTarget
@@ -307,6 +346,18 @@ export class AxBackend implements CapabilityBackend {
   /** A named accessibility action: `menu` (AXShowMenu), `scroll_to`, `expand`, `confirm` and the element's own. */
   action(window: number, ref: string, name: string, lease?: string): Promise<ActResult> {
     return this.helper.act({ act: 'action', window, target: { ref }, name, method: 'ax', ...(lease ? { lease } : {}) })
+  }
+
+  /**
+   * Brings a dropdown to the option `text` names: a pop-up button, a page's select, a combo box, a list. The helper
+   * reads the control first (an option already chosen is left alone), matches the text against what the control
+   * offers, and takes the one option in a single step that can land on no other: a press on the option, a row
+   * selected, a click on it. No key goes into a closed list. No method is named, so it may type a filter into a
+   * combo box's field or send a click; `axOnly` forbids both. Where the list can only open as a menu that takes
+   * the whole desktop's keyboard it refuses as `needs_foreground` and has sent nothing.
+   */
+  choose(window: number, ref: string, text: string, options: { lease?: string; axOnly?: boolean } = {}): Promise<ActResult> {
+    return this.helper.act({ act: 'action', window, target: { ref }, name: 'choose', text, ...(options.axOnly ? { method: 'ax' as const } : {}), ...(options.lease ? { lease: options.lease } : {}) })
   }
 
   /**

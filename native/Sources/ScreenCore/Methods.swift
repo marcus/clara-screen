@@ -99,7 +99,9 @@ public struct ActRequest {
     switch op {
     case .press: try need(target != nil, "press needs target")
     case .focus: try need(target != nil || method == .foreground, Self.focusNeedsTarget)
-    case .action: try need(target != nil && action != nil, "action needs target {ref} and name")
+    case .action:
+      try need(target != nil && action != nil, "action needs target {ref} and name")
+      if action.flatMap(Semantic.parse) == .choose { _ = try OptionFlow.wanted(text) }
     case .setValue: try need(target != nil && text != nil, "set_value needs target and text")
     case .click, .scroll: try need(target != nil, "\(op.rawValue) needs target")
     case .drag: try need(target != nil && to != nil, "drag needs target and to")

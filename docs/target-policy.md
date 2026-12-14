@@ -53,9 +53,21 @@ the destination. Point targets include `pointLabels` from the hit up to the
 selected control when labels are available. Menu items contribute their live ancestor path. Command
 shortcuts include a path when the app advertises an equivalent. Key names
 use canonical spellings. Text contributes its UTF-16 length and whether it
-contains a line break. Submission is a separate flag.
+contains a line break. Submission is a separate flag. The action `choose`
+contributes `option`, the option text the caller asked for, beside the
+dropdown's own role and label. The helper then chooses only an option that
+reads exactly so, apart from case and spacing. A text that names an option
+in part is refused with the options that hold it (`option_inexact`), because
+the host approved the text and not the match. One approval covers one route
+of a `choose`: the focus, the option's text typed into a combo box's field,
+the presses, a click and the Escape that closes a list the call opened are
+all part of the one act the host saw.
 
 Secure labels are blank. The description omits typed content and AX values.
+An option text is the caller's own word and is shown as written, whatever
+characters it holds: nothing in it is read as a URL or a path, and nothing is
+split. It has to be one line of at most 200 characters and 800 bytes.
+Anything else is a `bad_request` before anything is read.
 An HTTP or HTTPS window document contributes only its host when available.
 URL-like titles and labels are suppressed. Other visible labels or titles
 can still be private. Keep the facts ephemeral. Core omits them, custom
